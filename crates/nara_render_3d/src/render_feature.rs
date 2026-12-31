@@ -632,6 +632,8 @@ pub struct RenderFeature3dCascades<'a> {
     pub shadow_map: &'a wgpu::TextureView,
     /// World-to-light-clip matrices for each cascade (`0..3`).
     pub matrices: [Mat4; 3],
+    /// Origin-relative cascade projections matching the stock PBR shadow path at large coordinates.
+    pub projections: [ShadowProjection; 3],
     /// World-space unit direction of light travel.
     pub light_direction: Vec3,
     pub light_radiance: LinearRgb,
@@ -649,6 +651,15 @@ pub struct RenderFeature3dCascades<'a> {
     pub inverse_depth_spans: [f32; 3],
     /// Camera depth axis (`xyz`) and near-plane offset (`w`): `dot(world_pos, xyz) + w`.
     pub depth_axis: Vec4,
+}
+
+impl RenderFeature3dCascades<'_> {
+    /// Cascade light-clip matrices expressed relative to `origin` without an absolute f32 round-trip.
+    #[must_use]
+    pub fn matrices_relative_to(&self, origin: Vec3) -> [Mat4; 3] {
+        self.projections
+            .map(|projection| projection.relative_to(origin))
+    }
 }
 
 /// Directional light selected by the renderer for cascaded shadows in this view.
@@ -690,7 +701,7 @@ impl RenderFeature3dLocalShadowView<'_> {
     }
 }
 
-pub(crate) use nara_render_data_3d::local_shadows::ShadowProjection;
+pub use nara_render_data_3d::local_shadows::ShadowProjection;
 /// Camera and attachment information shared by a feature's preparation and recording.
 #[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {

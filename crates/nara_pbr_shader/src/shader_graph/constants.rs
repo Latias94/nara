@@ -122,10 +122,13 @@ impl ShaderNodeOp {
                     return Err(Error::InvalidDomain(id));
                 }
                 pair(a, b).zip(lane(c)).map(|((lo, hi), x)| {
-                    if hi - lo <= 1e-6 {
+                    let half_lo = lo * 0.5;
+                    let half_hi = hi * 0.5;
+                    let half_span = half_hi - half_lo;
+                    if half_span <= 5e-7 {
                         return f32::from(u8::from(x >= lo));
                     }
-                    let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
+                    let t = ((x * 0.5 - half_lo) / half_span).clamp(0., 1.);
                     t * t * (3. - 2. * t)
                 })
             }

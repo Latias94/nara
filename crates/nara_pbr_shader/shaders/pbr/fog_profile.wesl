@@ -60,7 +60,12 @@ fn fog_path(position: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec4f 
 
     var amount = 0.0;
     if mode == 1.0 {
-        amount = clamp((path - fog.profile.z) / max(fog.profile.w - fog.profile.z, 1e-6), 0.0, 1.0);
+        let span = fog.profile.w - fog.profile.z;
+        if span > 0.0 {
+            amount = clamp((path - fog.profile.z) / span, 0.0, 1.0);
+        } else {
+            amount = select(0.0, 1.0, path >= fog.profile.z);
+        }
     } else {
         var optical_depth = clamp(fog.profile.z * path, 0.0, 100.0);
         if mode == 3.0 {

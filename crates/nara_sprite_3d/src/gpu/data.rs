@@ -63,7 +63,7 @@ impl Uniform {
             u.normal_view = Mat4::from_mat3(camera.world_to_view_normal()).to_cols_array_2d();
         }
         if let Some(c) = view.shadow_cascades {
-            u.matrices = c.matrices.map(|m| m.to_cols_array_2d());
+            u.matrices = c.matrices_relative_to(origin).map(|m| m.to_cols_array_2d());
             u.splits = c.splits.to_array();
             u.texel_sizes = Vec3::from_array(c.texel_sizes).extend(c.pcss[0]).to_array();
             u.inverse_depth_spans = Vec3::from_array(c.inverse_depth_spans)
@@ -96,10 +96,6 @@ impl Uniform {
         let point = origin.extend(1.);
         let depth = nara_core::Vec4::from_array(self.depth_axis).as_dvec4();
         self.depth_axis[3] = depth.dot(point) as f32;
-        for matrix in &mut self.matrices {
-            let projection = Mat4::from_cols_array_2d(matrix).as_dmat4();
-            matrix[3] = (projection * point).as_vec4().to_array();
-        }
     }
 }
 fn v(p: Vec3) -> V {
@@ -178,7 +174,11 @@ impl Item {
                     .checked_center(center)?;
                 size.as_dvec2().abs() + Vec2::Y.as_dvec2() * f64::from(y_offset).abs()
             }
-            _ => self.offset.as_dvec2().abs() + self.extent.as_dvec2().abs() * 0.5,
+            Sprite3dShadowPolicy::FollowTransform | Sprite3dShadowPolicy::FaceLight => {
+                self.shadow(center, Vec3::Z.extend(0.))?
+                    .checked_center(center)?;
+                self.offset.as_dvec2().abs() + self.extent.as_dvec2().abs() * 0.5
+            }
         };
         let radius = self.scale.as_dvec2().abs().dot(size) as f32;
         Aabb3d::from_center_half_extents(center, Vec3::splat(radius))
@@ -355,18 +355,56 @@ mod tests {
         u.fog[1][0] = large;
         u.cloud_bounds = [large, large, 0.25, 1.];
         u.depth_axis = [1., 1. / 33554432., 0., -large];
-        let mut matrix = Mat4::from_translation(-origin);
-        matrix.y_axis.x = u.depth_axis[1];
-        u.matrices = [matrix.to_cols_array_2d(); 3];
         u.rebase(origin);
         assert_eq!(u.eye, [0., 0., 0., 1.]);
         assert_eq!(u.fog[4], [0., 0., 0., 2.]);
         assert_eq!(u.fog[1][0], 0.);
         assert_eq!(u.cloud_bounds, [0., 0., 0.25, 1.]);
         assert_eq!(u.depth_axis[3], 0.03125);
-        for matrix in u.matrices {
-            assert_eq!(matrix[3], [0.03125, 0., 0., 1.]);
-        }
+
+        // P2-13: origin-relative cascade projection preserves sub-texel offsets at 2^20.
+        let scale = 1. / 16.;
+        let sub_texel = -2. / 1024.;
+        let relative = Mat4::from_translation(Vec3::new(sub_texel, 0., 0.))
+            * Mat4::from_scale(Vec3::splat(scale));
+        let proj = nara_render_3d::ShadowProjection { origin, relative };
+        assert_eq!(proj.relative_to(origin).w_axis.x, sub_texel);
+    }
+
+    #[test]
+    fn degenerate_follow_transform_shadow_is_excluded_from_bounds() {
+        let mut sprite = crate::tests::sprite();
+        sprite.shadow_policy = Sprite3dShadowPolicy::FollowTransform;
+        // Parent Y scale = 0 with child Z rotation 45° produces collinear right/up axes.
+        let transform = GlobalTransform::from_affine(
+            nara_core::Affine3A::from_scale(Vec3::new(1., 0., 1.))
+                * nara_core::Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_4),
+        );
+        let card = sprite.resolve(&transform, Vec2::ONE, Vec3::Z, None, None);
+        let quad = card
+            .pick_quad(
+                Entity::from_bits(1),
+                &sprite,
+                nara_render_data::RenderLayers::DEFAULT,
+                None,
+            )
+            .unwrap();
+        let item = Item {
+            origin_exempt: false,
+            pose: card.pose,
+            quad,
+            normal: None,
+            sprite,
+            transform,
+            scale: Vec2::ONE,
+            offset: card.offset,
+            extent: card.extent,
+        };
+        assert!(
+            item.instance(Vec3::ZERO, None, Some(Vec3::Z.extend(0.)))
+                .is_none()
+        );
+        assert!(item.shadow_bounds().is_none());
     }
 
     #[test]

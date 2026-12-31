@@ -622,8 +622,8 @@ fn dynamic_domains_are_guarded_per_lane_after_cse() {
         assert!(source.contains("step(n0, n0)") && !source.contains("smoothstep("));
         assert!(source.contains(&format!("fn graph_smooth{width}(")));
         assert!(
-            source.contains("safe_span = select(span,")
-                && source.contains("saturate((x - edge0) / safe_span)")
+            source.contains("safe_span = select(half_span,")
+                && source.contains("saturate((x * 0.5 - half0) / safe_span)")
         );
         assert!(source.contains("clamp(n4, min(n2, n0), max(n2, n0))"));
         assert!(source.contains("if base == 0.0") && source.contains("max(0.0, select(exponent"));
@@ -632,6 +632,31 @@ fn dynamic_domains_are_guarded_per_lane_after_cse() {
                 .contains("(view.eye.xyz - view.camera_world_origin.xyz) - input.camera_relative")
         );
         assert!(!source.contains("- input.world_position"));
+        lower_and_compile(g);
+    }
+
+    // P2-06: extreme finite bounds [-f32::MAX, +f32::MAX] must fold without span overflow.
+    for (x, expected) in [(0.0, "0.5"), (f32::MAX, "1.0"), (-f32::MAX, "0.0")] {
+        let g = graph([
+            ConstFloat(-f32::MAX),
+            ConstFloat(f32::MAX),
+            ConstFloat(x),
+            Smoothstep(p(0), p(1), p(2)),
+            WorldNormal,
+            SurfaceOutput {
+                base_color: p(4),
+                roughness: p(3),
+                metallic: p(3),
+                emissive: p(4),
+                normal_strength: p(3),
+                alpha: p(3),
+            },
+        ]);
+        let source = g.emit_wesl().unwrap();
+        assert!(
+            source.contains(expected),
+            "smoothstep(-MAX, MAX, {x}) expected {expected} in:\n{source}"
+        );
         lower_and_compile(g);
     }
 }

@@ -72,10 +72,12 @@ fn {name}(input_value: {t}, fallback: {t}) -> {t} {{
             format!(
                 r#"
 fn {name}(edge0: {t}, edge1: {t}, x: {t}) -> {t} {{
-    let span = edge1 - edge0;
-    let degenerate = abs(span) <= {t}(1e-6);
-    let safe_span = select(span, {t}(1.0), degenerate);
-    let t = saturate((x - edge0) / safe_span);
+    let half0 = edge0 * 0.5;
+    let half1 = edge1 * 0.5;
+    let half_span = half1 - half0;
+    let degenerate = abs(half_span) <= {t}(5e-7);
+    let safe_span = select(half_span, {t}(1.0), degenerate);
+    let t = saturate((x * 0.5 - half0) / safe_span);
     return select(t * t * ({t}(3.0) - 2.0 * t), step(edge0, x), degenerate);
 }}
 "#

@@ -248,14 +248,12 @@ impl MToonParams {
         }
 
         let base = descriptor.base_color;
-        let shade = mtoon.shade_color.to_array().map(factor);
-        let emissive = descriptor
-            .emissive
-            .to_array()
-            .map(|v| finite(v, 0.0).max(0.0));
-        let matcap = mtoon.matcap_color.to_array().map(factor);
-        let rim = mtoon.parametric_rim_color.to_array().map(factor);
-        let outline = mtoon.outline_color.to_array().map(factor);
+        let nonneg_rgb = |c: nara_core::LinearRgb| c.to_array().map(|v| finite(v, 0.0).max(0.0));
+        let shade = nonneg_rgb(mtoon.shade_color);
+        let emissive = nonneg_rgb(descriptor.emissive);
+        let matcap = nonneg_rgb(mtoon.matcap_color);
+        let rim = nonneg_rgb(mtoon.parametric_rim_color);
+        let outline = nonneg_rgb(mtoon.outline_color);
 
         Self {
             base_color: [base.r, base.g, base.b, base.a].map(factor),
@@ -263,7 +261,7 @@ impl MToonParams {
                 shade[0],
                 shade[1],
                 shade[2],
-                finite(mtoon.shading_shift, 0.0).clamp(-1.0, 1.0),
+                finite(mtoon.shading_shift, 0.0),
             ],
             shading_params: [
                 factor(mtoon.shading_toony),
@@ -275,7 +273,7 @@ impl MToonParams {
                 emissive[0],
                 emissive[1],
                 emissive[2],
-                finite(descriptor.normal_scale, 1.0).max(0.0),
+                finite(descriptor.normal_scale, 1.0),
             ],
             matcap_color: [matcap[0], matcap[1], matcap[2], 0.0],
             rim_color_power: [
@@ -289,7 +287,7 @@ impl MToonParams {
                 .max(0.0),
             ],
             rim_outline_params: [
-                finite(mtoon.parametric_rim_lift, 0.0).clamp(-1.0, 1.0),
+                finite(mtoon.parametric_rim_lift, 0.0),
                 factor(mtoon.rim_lighting_mix),
                 factor(mtoon.outline_lighting_mix),
                 finite(mtoon.outline_width_factor, 0.0).max(0.0),
@@ -415,16 +413,37 @@ mod tests {
             }
         }
         assert_eq!(params.base_color, [0.0, 1.0, 0.0, 0.0]);
-        assert_eq!(params.emissive_normal, [4.0, 0.0, 0.0, 0.0]);
-        assert_eq!(params.shade_color_shift, [0.0, 0.0, 0.0, -1.0]);
+        assert_eq!(params.emissive_normal, [4.0, 0.0, 0.0, -1.0]);
+        assert_eq!(params.shade_color_shift, [0.0, 0.0, 0.0, -3.0]);
         assert_eq!(params.shading_params, [1.0, 1.0, 0.0, 0.0]);
         assert_eq!(params.rim_color_power, [0.0; 4]);
-        assert_eq!(params.rim_outline_params, [1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(params.rim_outline_params, [2.0, 0.0, 1.0, 0.0]);
         assert_eq!(params.uv_animation, [-2.0, 0.0, 0.0, 0.0]);
         assert_eq!(
             params.uv_offset_scale[MTOON_UV_SLOT_NORMAL],
             [0.0, 0.0, 1.0, -1.0]
         );
+
+        // Preserve valid HDR MToon colors and signed normal/shift/lift domains.
+        let hdr = MToonParams::from_descriptor(&Material3dDescriptor {
+            normal_scale: -1.5,
+            mtoon: Some(Box::new(MToonDescriptor {
+                shade_color: LinearRgb::new(1.5, 0.5, 2.0),
+                matcap_color: LinearRgb::new(2.0, 1.0, 0.5),
+                parametric_rim_color: LinearRgb::new(4.0, 0.25, 0.0),
+                outline_color: LinearRgb::new(3.0, 2.5, 0.0),
+                shading_shift: -2.0,
+                parametric_rim_lift: -1.5,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(hdr.shade_color_shift, [1.5, 0.5, 2.0, -2.0]);
+        assert_eq!(hdr.matcap_color, [2.0, 1.0, 0.5, 0.0]);
+        assert_eq!(hdr.rim_color_power[..3], [4.0, 0.25, 0.0]);
+        assert_eq!(hdr.outline_color, [3.0, 2.5, 0.0, 0.0]);
+        assert_eq!(hdr.emissive_normal[3], -1.5);
+        assert_eq!(hdr.rim_outline_params[0], -1.5);
     }
 
     #[test]

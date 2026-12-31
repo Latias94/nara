@@ -177,8 +177,8 @@ pub use render_feature::{
     FeatureTextureErrorKind, FeatureTextureRead, FeatureTextureWrite, ProjectedLightMask,
     Render3dShared, RenderFeature3d, RenderFeature3dAppExt, RenderFeature3dCascades,
     RenderFeature3dLightCookies, RenderFeature3dLighting, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ShadowStability,
-    ViewBlackboard, ViewMetadata,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ShadowProjection,
+    ShadowStability, ViewBlackboard, ViewMetadata,
 };
 #[cfg(feature = "wgpu")]
 pub use shadow::{

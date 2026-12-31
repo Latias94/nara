@@ -9,7 +9,19 @@ fn nara_surface_weighted(input: Varyings, front: bool, g: MaterialGradients) -> 
     let color = blended_color(input, front, g);
     let a = clamp(color.a, 0.0, 1.0);
     let fog = nara_surface_fog(input);
-    let rgb = color.rgb * fog.a + fog.rgb * (a * view.fog.near_center.w);
+    let raw_rgb = color.rgb * fog.a + fog.rgb * (a * view.fog.near_center.w);
+    // Keep finite HDR linear for OIT normalization while preventing +Inf * (16.0 / +Inf) -> NaN.
+    let finite_rgb = select(
+        raw_rgb,
+        vec3f(0.0),
+        (bitcast<vec3u>(raw_rgb) & vec3u(0x7f800000u)) == vec3u(0x7f800000u),
+    );
+    let saturated_rgb = select(
+        finite_rgb,
+        vec3f(1.0e30),
+        bitcast<vec3u>(raw_rgb) == vec3u(0x7f800000u),
+    );
+    let rgb = clamp(saturated_rgb, vec3f(0.0), vec3f(1.0e30));
     let view_z = (nara_surface_view.world_to_view_normal * input.relative).z;
     let z = max(abs(view_z), 0.001);
     // Floor the scaled curve: at alpha 0.002 even distant white contributes

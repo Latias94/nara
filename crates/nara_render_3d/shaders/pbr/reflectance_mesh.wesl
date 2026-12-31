@@ -57,14 +57,14 @@ fn nara_surface_reflectance(input: Varyings, surface_index: u32, surface: Surfac
         return nara_surface_Reflectance(vec4f(0.0), vec4f(0.0), vec4f(0.0));
     }
     let n = surface.world_normal;
-    let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), n);
+    let v = unit(toward_camera(input.relative), n);
     let lobe = nara_surface_lobe(input, surface_index, surface, g, front, v);
     let no_v = clamp(dot(n, v), 0.0, 1.0);
     let f0 = clamp(material_f0(surface.base_color.rgb, surface.metallic, surfaces[surface_index].transmission.y), vec3f(0.0), vec3f(1.0));
     let visibility = load_screen_indirect_ao(input.position.xy, (draw.flags & USES_SCENE_COLOR) == 0u).a;
     let weight = surface.ao * specular_occlusion(no_v, visibility, surface.roughness)
         * nara_surface_layer_weight(input, surface_index, g, front, n, v);
-    let transmission = fog_path(input.relative, view.fog, vec4f(0.0, 0.0, 0.0, view.eye.w), view.forward.xyz).w
+    let transmission = fog_path(input.relative, view.fog, camera_eye_relative(), view.forward.xyz).w
         * nara_surface_fog(input).a;
     var environment = vec3f(0.0);
     if view.counts.y != 0u || probe_data.header.reflection_count != 0u {

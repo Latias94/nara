@@ -279,7 +279,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         .rem_euclid(256.0) as f32;
         let mut uniform = GodrayUniform {
             view: VolumeView::new(view, extent, rays.max_distance, rays.temporal_blend),
-            csm: CascadeUniform::from(cascades).relative(view.raster_origin()),
+            csm: CascadeUniform::relative_from(cascades, view.raster_origin()),
             sun_direction: toward_caster.extend(0.0).to_array(),
             radiance: radiance.extend(0.0).to_array(),
             scattering: [

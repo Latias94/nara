@@ -83,9 +83,11 @@ impl Sprite3dPickQuad {
         if !max_distance.is_finite() || max_distance < 0.0 {
             return None;
         }
-        let a = self.right_half.dot(self.right_half);
-        let b = self.right_half.dot(self.up_half);
-        let c = self.up_half.dot(self.up_half);
+        let right_d = self.right_half.as_dvec3();
+        let up_d = self.up_half.as_dvec3();
+        let a = right_d.dot(right_d);
+        let b = right_d.dot(up_d);
+        let c = up_d.dot(up_d);
         let gram_det = a * c - b * b;
         if !a.is_finite()
             || !b.is_finite()
@@ -93,16 +95,17 @@ impl Sprite3dPickQuad {
             || !gram_det.is_finite()
             || a <= 1e-12
             || c <= 1e-12
+            || gram_det <= 1e-16
             || gram_det <= 1e-12 * a * c
         {
             return None;
         }
-        let raw_normal = self.right_half.cross(self.up_half);
+        let raw_normal = right_d.cross(up_d);
         let normal_len = raw_normal.length();
         if !normal_len.is_finite() || normal_len <= 1e-12 {
             return None;
         }
-        let mut normal = raw_normal / normal_len;
+        let mut normal = (raw_normal / normal_len).as_vec3();
         let denom = ray.direction().dot(normal);
         if denom.abs() <= 1e-6 {
             return None;
@@ -118,11 +121,11 @@ impl Sprite3dPickQuad {
             normal = -normal;
         }
         let point = ray.point_at(distance);
-        let offset = ray.direction() * distance - relative;
-        let rhs_x = offset.dot(self.right_half);
-        let rhs_y = offset.dot(self.up_half);
-        let local_x = (c * rhs_x - b * rhs_y) / gram_det;
-        let local_y = (a * rhs_y - b * rhs_x) / gram_det;
+        let offset = ray.direction().as_dvec3() * f64::from(distance) - relative.as_dvec3();
+        let rhs_x = offset.dot(right_d);
+        let rhs_y = offset.dot(up_d);
+        let local_x = ((c * rhs_x - b * rhs_y) / gram_det) as f32;
+        let local_y = ((a * rhs_y - b * rhs_x) / gram_det) as f32;
         if !(-1.0..=1.0).contains(&local_x) || !(-1.0..=1.0).contains(&local_y) {
             return None;
         }
@@ -138,12 +141,15 @@ impl Sprite3dPickQuad {
         if !uv.is_finite() || !self.uv_min.cmple(self.uv_max).all() {
             return None;
         }
-        if self.alpha_cutoff.is_finite()
-            && self.alpha_cutoff > 0.0
-            && let Some(image) = self.image.as_deref()
-            && !self.sample_coverage_passes(image, uv)
-        {
-            return None;
+        if self.alpha_cutoff.is_finite() && self.alpha_cutoff > 0.0 {
+            if let Some(image) = self.image.as_deref() {
+                if !self.sample_coverage_passes(image, uv) {
+                    return None;
+                }
+            } else if self.alpha_cutoff > 1.0 {
+                // Without an image the GPU samples a 1.0-alpha white fallback texture.
+                return None;
+            }
         }
         Some(Sprite3dPickHit {
             entity: self.entity,
@@ -173,8 +179,16 @@ impl Sprite3dPickQuad {
         }
         let format = image.format();
         let cutoff = self.alpha_cutoff;
-        let clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
-        let alpha = sample_uncompressed_alpha(format, mip, clamped, self.sharp_bilinear);
+        let raw_clamped = clamp_uv_inside_region(uv, self.uv_min, self.uv_max, mip.extent);
+        // Match GPU `pixel_uv`: sharp bilinear snaps to texel centers before both base and outline taps.
+        let center = if self.sharp_bilinear {
+            let extent = Vec2::new(mip.extent.width as f32, mip.extent.height as f32);
+            let snapped = ((raw_clamped * extent).floor() + Vec2::splat(0.5)) / extent;
+            clamp_uv_inside_region(snapped, self.uv_min, self.uv_max, mip.extent)
+        } else {
+            raw_clamped
+        };
+        let alpha = sample_uncompressed_alpha(format, mip, center, self.sharp_bilinear);
         if alpha >= cutoff {
             return true;
         }
@@ -191,7 +205,7 @@ impl Sprite3dPickQuad {
                 Vec2::new(0.0, dy),
                 Vec2::new(0.0, -dy),
             ] {
-                let candidate = clamped + offset;
+                let candidate = center + offset;
                 if candidate.x < self.uv_min.x
                     || candidate.y < self.uv_min.y
                     || candidate.x >= self.uv_max.x
@@ -322,10 +336,28 @@ struct Submission<S> {
     visible: Vec<RenderViewId>,
     views: Batches,
     displayed: bool,
+    sequence: u64,
 }
-type TargetViews<S> = HashMap<RenderTarget, Vec<Submission<S>>>;
+struct TargetQueue<S> {
+    targets: HashMap<RenderTarget, Vec<Submission<S>>>,
+    next_sequence: u64,
+}
+impl<S> Default for TargetQueue<S> {
+    fn default() -> Self {
+        Self {
+            targets: HashMap::new(),
+            next_sequence: 0,
+        }
+    }
+}
+impl<S> TargetQueue<S> {
+    fn alloc_sequence(&mut self) -> u64 {
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.next_sequence
+    }
+}
 #[derive(Clone, Resource)]
-pub struct PresentedSpriteQuads<S: Send + Sync + 'static>(Arc<std::sync::RwLock<TargetViews<S>>>);
+pub struct PresentedSpriteQuads<S: Send + Sync + 'static>(Arc<std::sync::RwLock<TargetQueue<S>>>);
 impl<S: Send + Sync + 'static> Default for PresentedSpriteQuads<S> {
     fn default() -> Self {
         Self(Default::default())
@@ -334,21 +366,23 @@ impl<S: Send + Sync + 'static> Default for PresentedSpriteQuads<S> {
 impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
     /// Replace an already confirmed presentation supplied by a host.
     pub fn publish(&self, target: RenderTarget, stamp: S, views: Batches) {
-        let entry = Submission {
-            stamp,
-            visible: views.keys().copied().collect(),
-            views,
-            displayed: true,
-        };
         let removed = {
-            let mut targets = self
+            let mut queue = self
                 .0
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sequence = queue.alloc_sequence();
+            let entry = Submission {
+                stamp,
+                visible: views.keys().copied().collect(),
+                views,
+                displayed: true,
+                sequence,
+            };
             if entry.views.is_empty() {
-                targets.remove(&target)
+                queue.targets.remove(&target)
             } else {
-                targets.insert(target, vec![entry])
+                queue.targets.insert(target, vec![entry])
             }
         };
         drop(removed);
@@ -372,23 +406,24 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
             .0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .targets
             .get(&target)
             .is_some_and(|frames| frames.iter().any(|f| f.stamp == stamp));
         let visible = (!existing).then(composited);
         let mut removed = Vec::new();
         let mut evicted = None;
         {
-            let mut targets = self
+            let mut queue = self
                 .0
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let frames = if existing {
-                let Some(frames) = targets.get_mut(&target) else {
+                let Some(frames) = queue.targets.get_mut(&target) else {
                     return;
                 };
                 frames
             } else {
-                targets.entry(target).or_default()
+                queue.targets.entry(target).or_default()
             };
             let i = match frames.iter().position(|f| f.stamp == stamp) {
                 Some(i) => i,
@@ -405,6 +440,7 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
                         visible,
                         views: Default::default(),
                         displayed: false,
+                        sequence: 0,
                     });
                     frames.len() - 1
                 }
@@ -421,17 +457,19 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
     /// Keep other outstanding submissions for out-of-order presentation.
     pub fn confirm(&self, target: RenderTarget, stamp: S) {
         let old = {
-            let mut targets = self
+            let mut queue = self
                 .0
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(frames) = targets.get_mut(&target) else {
+            let sequence = queue.alloc_sequence();
+            let Some(frames) = queue.targets.get_mut(&target) else {
                 return;
             };
             let Some(f) = frames.iter_mut().find(|f| f.stamp == stamp) else {
                 return;
             };
             f.displayed = true;
+            f.sequence = sequence;
             frames
                 .iter()
                 .position(|f| f.displayed && f.stamp != stamp)
@@ -449,6 +487,7 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
         self.0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .targets
             .iter()
             .flat_map(|(&target, t)| {
                 t.iter()
@@ -468,11 +507,11 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
         let mut removed = None;
         let mut empty = None;
         {
-            let mut targets = self
+            let mut queue = self
                 .0
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(t) = targets.get_mut(&target) else {
+            let Some(t) = queue.targets.get_mut(&target) else {
                 return;
             };
             let Some(i) = t.iter().position(|f| f.stamp == stamp) else {
@@ -485,7 +524,7 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
                 removed = Some(t.remove(i));
             }
             if t.is_empty() {
-                empty = targets.remove(&target);
+                empty = queue.targets.remove(&target);
             }
         }
         drop((batch, removed, empty));
@@ -496,11 +535,12 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
         view: RenderViewId,
         stamp: S,
     ) -> Option<Arc<Sprite3dPickBatch>> {
-        let targets = self
+        let queue = self
             .0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        targets
+        queue
+            .targets
             .get(&target)?
             .iter()
             .find(|f| f.displayed && f.stamp == stamp)?
@@ -509,17 +549,32 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
             .cloned()
     }
     pub fn sync_views(&self, snapshot: &mut Sprite3dPickSnapshot) {
-        let batches: Vec<_> = self
-            .0
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .flatten()
-            .filter(|f| f.displayed)
-            .flat_map(|f| f.views.iter().map(|(&id, b)| (id, b.clone())))
-            .collect();
+        let mut best: HashMap<RenderViewId, (u64, Arc<Sprite3dPickBatch>)> = HashMap::new();
+        {
+            let queue = self
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for frame in queue.targets.values().flatten().filter(|f| f.displayed) {
+                for (&id, batch) in &frame.views {
+                    match best.entry(id) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert((frame.sequence, batch.clone()));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot)
+                            if frame.sequence >= slot.get().0 =>
+                        {
+                            slot.insert((frame.sequence, batch.clone()));
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {}
+                    }
+                }
+            }
+        }
         snapshot.views.clear();
-        snapshot.views.extend(batches);
+        snapshot
+            .views
+            .extend(best.into_iter().map(|(id, (_, batch))| (id, batch)));
     }
 }
 
@@ -815,4 +870,99 @@ fn pipelines_merge_and_window_receipts_select_only_the_displayed_submission() {
     }
     assert_eq!(table.stamps().len(), 9);
     assert!(table.snapshot(target, a, 3).is_some());
+}
+
+#[test]
+fn pick_hardening_covers_gram_f64_fallback_alpha_sharp_outline_and_retained_sync() {
+    // P2-09: nearly parallel axes admitted in f64 solve consistently in ray picking.
+    let mut quad = Sprite3dPickQuad {
+        entity: Entity::from_bits(11),
+        render_layers: RenderLayers::DEFAULT,
+        center: Vec3::ZERO,
+        right_half: Vec3::new(3.0, 3.0, 0.0),
+        up_half: Vec3::new(3.0, 3.0012, 0.0),
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+        flip_x: false,
+        flip_y: false,
+        double_sided: true,
+        alpha_cutoff: 0.5,
+        sharp_bilinear: false,
+        outline_width_texels: 0.0,
+        outline_alpha: 0.0,
+        sort_key: 0.0,
+        image: None,
+    };
+    let ray = Ray3d::new(Vec3::new(0.0, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+    assert!(quad.intersect_ray(ray, 10.0).is_some());
+
+    // P2-10: missing image uses 1.0-alpha white fallback; cutoff > 1.0 must discard.
+    quad.alpha_cutoff = 2.0;
+    assert!(quad.intersect_ray(ray, 10.0).is_none());
+
+    // P2-12: sharp bilinear snaps both base and outline neighbor center to texel centers.
+    let mut bytes = Vec::with_capacity(256 * 2 * 4);
+    for _y in 0..2 {
+        for x in 0..256 {
+            bytes.extend_from_slice(&[255, 255, 255, if x < 128 { 255 } else { 0 }]);
+        }
+    }
+    let image = Arc::new(
+        nara_asset::image::ImageAsset::new(
+            nara_asset::image::ImageExtent::new(256, 2),
+            ImageFormat::Rgba8,
+            nara_asset::image::ImageColorSpace::Linear,
+            bytes,
+        )
+        .expect("rgba8"),
+    );
+    let sharp = Sprite3dPickQuad {
+        entity: Entity::from_bits(12),
+        render_layers: RenderLayers::DEFAULT,
+        center: Vec3::ZERO,
+        right_half: Vec3::new(1.0, 0.0, 0.0),
+        up_half: Vec3::new(0.0, 1.0, 0.0),
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+        flip_x: false,
+        flip_y: false,
+        double_sided: true,
+        alpha_cutoff: 0.75,
+        sharp_bilinear: true,
+        outline_width_texels: 1.0,
+        outline_alpha: 1.0,
+        sort_key: 0.0,
+        image: Some(image),
+    };
+    // u = 128.9 / 256 => local_x = 2*u - 1. Snaps to 128.5, left neighbor 127.5 is opaque.
+    let u = 128.9_f32 / 256.0;
+    let x = 2.0 * u - 1.0;
+    let outline_ray = Ray3d::new(Vec3::new(x, 0.0, 2.0), Vec3::NEG_Z).unwrap();
+    assert!(sharp.intersect_ray(outline_ray, 10.0).is_some());
+
+    // P1-03: same RenderViewId retained on Image A and redirected to Image B keeps both
+    // target snapshots and deterministically selects the newer confirmation in sync_views.
+    let table = PresentedSpriteQuads::default();
+    let view = RenderViewId::try_acquire().unwrap();
+    let img_a = RenderTarget::Image(nara_render_data::RenderImage2d::allocate_handle().unwrap());
+    let img_b = RenderTarget::Image(nara_render_data::RenderImage2d::allocate_handle().unwrap());
+    let mut batch_a = Sprite3dPickBatch::default();
+    batch_a.push(sharp.clone(), Vec3::ZERO, Vec3::ZERO);
+    let mut batch_b = Sprite3dPickBatch::default();
+    let mut quad_b = sharp;
+    quad_b.entity = Entity::from_bits(99);
+    batch_b.push(quad_b, Vec3::ZERO, Vec3::ZERO);
+    table.publish(img_a, 1u64, [(view, Arc::new(batch_a))].into());
+    table.publish(img_b, 2u64, [(view, Arc::new(batch_b))].into());
+    assert_eq!(
+        table.snapshot(img_a, view, 1).unwrap().quads()[0].entity,
+        Entity::from_bits(12)
+    );
+    assert_eq!(
+        table.snapshot(img_b, view, 2).unwrap().quads()[0].entity,
+        Entity::from_bits(99)
+    );
+    let mut snap = Sprite3dPickSnapshot::default();
+    table.sync_views(&mut snap);
+    assert_eq!(snap.views[&view].quads()[0].entity, Entity::from_bits(99));
 }

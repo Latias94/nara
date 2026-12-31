@@ -72,4 +72,13 @@ fn rejects_ambiguous_or_incomplete_bindings() {
         "incompatible custom shader sampler layout"
     );
     assert_eq!(invalid.sampler_binding_for_texture(4), None);
+
+    // P2-03: mixed Group 3 layouts with Storage/Texture2dArray still reject high-level slot
+    // resolution while preserving sampler pairing for Texture2d BaseOnly residency pinning.
+    let mixed = layout(&[(1, Storage { min_size: 16 }), (4, Texture2d), (5, Sampler)]);
+    assert_eq!(
+        resolve_custom_material_textures(&mixed, &[0]).unwrap_err(),
+        TextureLayoutError::UnsupportedResource
+    );
+    assert_eq!(mixed.sampler_binding_for_texture(4), Some(5));
 }

@@ -131,6 +131,7 @@ pub struct Sprite3dFeature {
     silhouettes: Silhouettes,
     // One ownership record covers camera/shadow slots, history and submitted picks.
     targets: HashMap<RenderViewId, SubmittedView>,
+    retained_targets: HashSet<RenderTarget>,
     retirements: HashSet<RenderViewId>,
     staged_views: HashSet<RenderViewId>,
     owners_by_target: HashMap<RenderTarget, Vec<RenderViewId>>,
@@ -240,13 +241,21 @@ impl RenderFeature3d for Sprite3dFeature {
         complete: bool,
     ) {
         self.retirements.clear();
+        self.retained_targets.clear();
         let active = Self::active_ids(frames);
+        let images = world.get_resource::<RenderImageTargets>();
+        if let Some(images) = images {
+            self.retained_targets
+                .extend(self.targets.values().filter_map(|owner| {
+                    images
+                        .is_retained_target(owner.target)
+                        .then_some(owner.target)
+                }));
+        }
         if complete {
-            let images = world.get_resource::<RenderImageTargets>();
             self.retirements
                 .extend(self.targets.iter().filter_map(|(&id, owner)| {
-                    let retained =
-                        images.is_some_and(|images| images.is_retained_target(owner.target));
+                    let retained = self.retained_targets.contains(&owner.target);
                     (!retained && !active.contains(&id)).then_some(id)
                 }));
         }
@@ -284,7 +293,8 @@ impl RenderFeature3d for Sprite3dFeature {
                 let toward = if camera.eye.w == 0. {
                     -camera.forward
                 } else {
-                    camera.relative_origin(None) - transform.translation()
+                    (camera.eye.truncate().as_dvec3() - transform.translation().as_dvec3())
+                        .as_vec3()
                 };
                 let sprite = sprite.sanitized();
                 let scale = crate::geometry::card_scale(&transform, entity.get());
@@ -334,6 +344,15 @@ impl RenderFeature3d for Sprite3dFeature {
         self.resources.begin();
         self.staged_views.clear();
         self.owners_by_target.clear();
+        self.retained_targets.clear();
+        if let Some(images) = world.get_resource::<RenderImageTargets>() {
+            self.retained_targets
+                .extend(self.targets.values().filter_map(|owner| {
+                    images
+                        .is_retained_target(owner.target)
+                        .then_some(owner.target)
+                }));
+        }
         for (&id, owner) in &self.targets {
             self.owners_by_target
                 .entry(owner.target)
@@ -395,6 +414,7 @@ impl RenderFeature3d for Sprite3dFeature {
                 )
                 && matches!(previous.presentation, RenderTarget::Image(_))
                 && previous.presentation != frame.presentation_target()
+                && !self.retained_targets.contains(&previous.target)
                 && let Some(queue) = &self.picks
             {
                 queue.retire(previous.presentation, previous.stamp, v.id);

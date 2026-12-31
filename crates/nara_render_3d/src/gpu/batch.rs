@@ -1433,11 +1433,25 @@ fn record_draw_mip_demands(
 mod tests;
 
 fn custom_base_only(custom: &ShaderMaterial3d, binding: u32) -> bool {
-    matches!(
-        custom.resource_layout().sampler_binding_for_texture(binding).and_then(|binding| custom.resource(binding)),
-        Some(crate::material::CustomResource::Sampler(s))
-            if s.mipmap_filter == MipmapFilterMode::BaseOnly
-    )
+    if let Some(sampler_binding) = custom
+        .resource_layout()
+        .sampler_binding_for_texture(binding)
+    {
+        return matches!(
+            custom.resource(sampler_binding),
+            Some(crate::material::CustomResource::Sampler(s))
+                if s.mipmap_filter == MipmapFilterMode::BaseOnly
+        );
+    }
+    // Conservative fallback for mixed layouts (e.g. Texture2dArray or ambiguous sampler counts):
+    // pin if any bound custom sampler requests BaseOnly so residency never drops mip 0.
+    custom.resource_layout().bindings().iter().any(|entry| {
+        matches!(
+            custom.resource(entry.binding),
+            Some(crate::material::CustomResource::Sampler(s))
+                if s.mipmap_filter == MipmapFilterMode::BaseOnly
+        )
+    })
 }
 
 #[cfg(all(test, feature = "shader-reflect"))]

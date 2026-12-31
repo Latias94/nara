@@ -786,3 +786,98 @@ fn window_discards_forward_exact_stamps_without_evicting_a_pending_receipt() {
         entity
     );
 }
+
+#[test]
+fn retained_image_keeps_pick_snapshot_when_view_redirects_to_new_target() {
+    use nara_render_core::RenderImageTargets;
+    let mut world = World::new();
+    world.init_resource::<CommittedPicks>();
+    let mut targets = RenderImageTargets::default();
+    let img_a = image_target();
+    let img_b = image_target();
+    targets.insert(img_a);
+    targets.retain_target(img_a.image());
+    targets.insert(img_b);
+    world.insert_resource(targets);
+    let cam = world.spawn_empty().id();
+    let view_id = RenderViewId::try_acquire().unwrap();
+    let sprite_entity = world
+        .spawn((
+            crate::tests::sprite(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let packet_a = packet(cam, view_id, img_a);
+    let packet_b = packet(cam, view_id, img_b);
+    let mut feature = Sprite3dFeature::default();
+    let queue = world.resource::<CommittedPicks>().clone();
+
+    // Frame 1: publish view_id into retained Image A.
+    feature.begin_frame_extraction(&world, &[&packet_a], true);
+    feature.extract(&world, &[&packet_a]);
+    feature.finish_frame_extraction(true);
+    feature.finish_target_publication(&packet_a, true);
+    assert!(
+        queue
+            .snapshot(
+                RenderTarget::Image(img_a.image()),
+                view_id,
+                packet_a.presentation_stamp(),
+            )
+            .is_some()
+    );
+
+    // Frame 2: redirect the same view_id to Image B while Image A remains retained.
+    feature.begin_frame_extraction(&world, &[&packet_b], true);
+    feature.extract(&world, &[&packet_b]);
+    feature.finish_frame_extraction(true);
+    feature.finish_target_publication(&packet_b, true);
+    assert_eq!(
+        queue
+            .snapshot(
+                RenderTarget::Image(img_a.image()),
+                view_id,
+                packet_a.presentation_stamp(),
+            )
+            .unwrap()
+            .quads()[0]
+            .entity,
+        sprite_entity
+    );
+    assert_eq!(
+        queue
+            .snapshot(
+                RenderTarget::Image(img_b.image()),
+                view_id,
+                packet_b.presentation_stamp(),
+            )
+            .unwrap()
+            .quads()[0]
+            .entity,
+        sprite_entity
+    );
+
+    // Explicit target retirement drops Image A's snapshot while preserving Image B.
+    feature.retire_targets(&|target, stamp| {
+        target == RenderTarget::Image(img_a.image()) && stamp == packet_a.presentation_stamp()
+    });
+    assert!(
+        queue
+            .snapshot(
+                RenderTarget::Image(img_a.image()),
+                view_id,
+                packet_a.presentation_stamp(),
+            )
+            .is_none()
+    );
+    assert!(
+        queue
+            .snapshot(
+                RenderTarget::Image(img_b.image()),
+                view_id,
+                packet_b.presentation_stamp(),
+            )
+            .is_some()
+    );
+}

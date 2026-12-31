@@ -34,23 +34,28 @@ impl From<TextureLayoutError> for String {
 pub(super) struct TextureLayout {
     pairs: Vec<(u32, Option<u32>)>,
     shared: Option<u32>,
+    has_unsupported_resource: bool,
 }
 
 impl TextureLayout {
     // Each binding stream is already sorted. Fill both columns by ordinal,
     // even when a sampler precedes its paired texture in the declaration.
+    // Record Storage/Texture2dArray so high-level texture slot resolution rejects
+    // them while runtime sampler-pairing queries still protect Texture2d bindings.
     pub(super) fn collect(
         bindings: &[super::Material3dBinding],
     ) -> Result<Self, TextureLayoutError> {
         use Material3dBindingKind::*;
         let mut pairs = Vec::new();
         let (mut textures, mut samplers) = (0, 0);
+        let mut has_unsupported_resource = false;
         for entry in bindings {
             let index = match entry.kind {
                 Texture2d => &mut textures,
                 Sampler => &mut samplers,
                 Storage { .. } | Texture2dArray => {
-                    return Err(TextureLayoutError::UnsupportedResource);
+                    has_unsupported_resource = true;
+                    continue;
                 }
                 Uniform { .. } | SceneColorImage | SceneColorSampler => continue,
             };
@@ -69,7 +74,11 @@ impl TextureLayout {
         }
         let shared = if samplers == 1 { pairs[0].1 } else { None };
         pairs.truncate(textures);
-        Ok(Self { pairs, shared })
+        Ok(Self {
+            pairs,
+            shared,
+            has_unsupported_resource,
+        })
     }
 
     fn resolve(&self, binding: u32) -> Result<Option<u32>, TextureLayoutError> {
@@ -95,6 +104,9 @@ pub fn resolve_custom_material_textures(
     slots: &[u32],
 ) -> Result<Vec<CustomMaterialTextureBinding>, TextureLayoutError> {
     let layout = layout.textures.as_ref().map_err(|error| *error)?;
+    if layout.has_unsupported_resource {
+        return Err(TextureLayoutError::UnsupportedResource);
+    }
     if slots.len() != layout.pairs.len() {
         return Err(TextureLayoutError::TextureCount);
     }

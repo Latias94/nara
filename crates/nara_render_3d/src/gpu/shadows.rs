@@ -432,6 +432,7 @@ impl Cascades {
         RenderFeature3dCascades {
             shadow_map,
             matrices: self.matrices.map(|matrix| matrix.relative_to(Vec3::ZERO)),
+            projections: self.matrices,
             light_direction: self.light_direction,
             light_radiance: self.light_radiance,
             is_dominant: self.light == 0,
