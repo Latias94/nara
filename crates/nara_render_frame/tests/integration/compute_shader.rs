@@ -2,9 +2,9 @@ use nara_render_frame::shader::*;
 
 const SIMPLE: &str = "@compute @workgroup_size(1) fn run() {}";
 
-// Construct an independent v3 fixture so shipping-only test builds exercise the decoder.
+// Construct an independent v1 fixture so shipping-only test builds exercise the decoder.
 fn product(names: &[&str]) -> Vec<u8> {
-    let mut bytes = b"NCSP\x03\x00".to_vec();
+    let mut bytes = b"NCSP\x01\x00".to_vec();
     bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&(SIMPLE.len() as u32).to_le_bytes());
@@ -23,6 +23,22 @@ fn sign(mut body: Vec<u8>) -> Vec<u8> {
     let digest = blake3::hash(&body);
     body.extend_from_slice(digest.as_bytes());
     body
+}
+
+#[test]
+fn rejects_unsupported_versions_even_with_a_valid_digest() {
+    let mut body = product(&["run"]);
+    body.truncate(body.len() - blake3::OUT_LEN);
+    for version in [0u16, 2, 3, 257, u16::MAX] {
+        body[4..6].copy_from_slice(&version.to_le_bytes());
+        assert!(
+            matches!(
+                ComputeShaderAsset::from_cooked(&sign(body.clone())),
+                Err(ComputeShaderError::Cooked("unsupported version"))
+            ),
+            "version {version}"
+        );
+    }
 }
 
 #[test]
@@ -52,7 +68,6 @@ fn portable_product_requires_complete_canonical_reflection() {
     // Recompute the digest so malformed fields must fail their own validation.
     for (index, value) in [
         (0, 0),
-        (4, 2),
         (9, 255),
         (17, 255),
         (18, 255),
@@ -89,7 +104,7 @@ var<workgroup> scratch: array<u32, 5>;
 fn wgsl_round_trip_keeps_the_exact_source_and_per_entry_abi() {
     use ComputeShaderBindingKind::*;
     let bytes = ComputeShaderAsset::cook_wgsl(WGSL).unwrap();
-    assert!(bytes.starts_with(b"NCSP\x03\x00"));
+    assert!(bytes.starts_with(b"NCSP\x01\x00"));
     let mut invalid = bytes[..bytes.len() - blake3::OUT_LEN].to_vec();
     invalid[10..14].copy_from_slice(&1u32.to_le_bytes());
     assert!(matches!(
@@ -182,6 +197,12 @@ fn compute_wgsl_importer_produces_ncsp() {
     use nara_asset_formats::authoring::{AssetMeta, ImportContext, ImporterRegistry};
     let mut registry = ImporterRegistry::new();
     register_compute_wesl_importer(&mut registry).unwrap();
+    let importer = registry.get(COMPUTE_SHADER_IMPORTER).unwrap();
+    assert!(
+        importer
+            .version()
+            .starts_with("nara.compute.ncsp.v1.cook2.")
+    );
     let path = AssetSourcePath::new("step.compute.wgsl").unwrap();
     assert_eq!(
         registry.importer_for_path(&path),
@@ -306,7 +327,7 @@ fn texture_access_and_sampler_tags_round_trip() {
     ";
     let bytes = ComputeShaderAsset::cook_wgsl(source).unwrap();
     let asset = ComputeShaderAsset::from_cooked(&bytes).unwrap();
-    assert!(bytes.starts_with(b"NCSP\x03\x00"));
+    assert!(bytes.starts_with(b"NCSP\x01\x00"));
     let kinds: Vec<_> = asset
         .primary_entry()
         .bindings

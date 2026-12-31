@@ -244,7 +244,7 @@ fn suspend_worker(case: WorkerCase) {
     let held = Arc::new(());
     let probe = Arc::downgrade(&held);
     // NOOP never yields swapchain textures. Use its real surface and render
-    // attachment with a discard-only continuation in the production reply.
+    // attachment with a discard-only probe in the production reply.
     let drawable = drawable::Drawable::probe(surface, renderer.context(), view.clone(), held);
     runtime
         .apply_command(|world: &mut World| {
@@ -280,7 +280,7 @@ fn suspend_worker(case: WorkerCase) {
             .submit_with_present(renderer, job, move |_, _| {
                 THREAD_LIFETIME.with(|slot| slot.set(lifetime).unwrap());
                 assert_ne!(case, WorkerCase::Panic, "injected worker failure");
-                vec![(target, target.extent(), drawable)]
+                vec![(window.id, target.extent(), drawable)]
             })
             .unwrap()
             .is_none()

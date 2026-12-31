@@ -98,7 +98,7 @@ impl AssetImporter for ComputeWeslImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.compute.ncsp.v1.uniformity{UNIFORMITY_RULES_VERSION}.{}",
+                "nara.compute.ncsp.v1.cook2.uniformity{UNIFORMITY_RULES_VERSION}.{}",
                 wesl_library_fingerprint()
             )
         });

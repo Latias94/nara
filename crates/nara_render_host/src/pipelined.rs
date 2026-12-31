@@ -38,11 +38,22 @@ pub(crate) fn publish_dispatch(world: &mut nara_ecs::World) {
 }
 
 type Task<T> = Box<dyn FnOnce() -> T + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flight {
+    Idle,
+    Pending,
+    Disconnected,
+}
+
+// Dropping the sender closes the queue. The JoinHandle then detaches, so unwinding
+// never waits on driver work or propagates a second panic. Hosts that must reclaim
+// a surface before returning use shutdown, which joins the one outstanding job.
 struct SingleFlight<T> {
-    sender: Option<SyncSender<Task<T>>>,
+    sender: SyncSender<Task<T>>,
     replies: Receiver<T>,
-    thread: Option<JoinHandle<()>>,
-    pending: bool,
+    thread: JoinHandle<()>,
+    state: Flight,
 }
 impl<T: Send + 'static> SingleFlight<T> {
     fn new() -> Result<Self, WgpuRenderError> {
@@ -59,51 +70,56 @@ impl<T: Send + 'static> SingleFlight<T> {
             })
             .map_err(|err| WgpuRenderError::Device(err.to_string()))?;
         Ok(Self {
-            sender: Some(sender),
+            sender,
             replies,
-            thread: Some(thread),
-            pending: false,
+            thread,
+            state: Flight::Idle,
         })
     }
     fn submit(&mut self, job: Task<T>) -> Result<Option<T>, WgpuRenderError> {
         let prior = self.drain()?;
-        self.sender
-            .as_ref()
-            .ok_or(WgpuRenderError::DeviceUnavailable)?
-            .send(job)
-            .map_err(|_| WgpuRenderError::DeviceUnavailable)?;
-        self.pending = true;
+        if self.sender.send(job).is_err() {
+            self.state = Flight::Disconnected;
+            return Err(WgpuRenderError::DeviceUnavailable);
+        }
+        self.state = Flight::Pending;
         Ok(prior)
     }
     fn drain(&mut self) -> Result<Option<T>, WgpuRenderError> {
-        if !std::mem::take(&mut self.pending) {
-            return Ok(None);
-        }
-        match self.replies.recv() {
-            Ok(reply) => Ok(Some(reply)),
-            Err(_) => {
-                self.join();
-                Err(WgpuRenderError::DeviceUnavailable)
-            }
-        }
-    }
-}
-impl<T> SingleFlight<T> {
-    fn stop(&mut self) -> thread::Result<()> {
-        self.sender.take();
-        self.thread.take().map_or(Ok(()), JoinHandle::join)
-    }
-    fn join(&mut self) {
-        if let Err(payload) = self.stop()
-            && !thread::panicking()
-        {
-            std::panic::resume_unwind(payload);
+        match self.state {
+            Flight::Idle => Ok(None),
+            Flight::Disconnected => Err(WgpuRenderError::DeviceUnavailable),
+            Flight::Pending => match self.replies.recv() {
+                Ok(reply) => {
+                    self.state = Flight::Idle;
+                    Ok(Some(reply))
+                }
+                Err(_) => {
+                    // Losing the renderer is terminal. A later flush must not
+                    // report success and expose the vacant handoff renderer.
+                    self.state = Flight::Disconnected;
+                    Err(WgpuRenderError::DeviceUnavailable)
+                }
+            },
         }
     }
-}
-impl<T> Drop for SingleFlight<T> {
-    fn drop(&mut self) {
-        self.join()
+
+    #[cfg(any(feature = "winit", feature = "offscreen-runtime"))]
+    fn shutdown(self) -> Result<Option<T>, WgpuRenderError> {
+        drop(self.sender);
+        // The reply channel has capacity one. Even the final job can finish
+        // before we receive its reply. Joining also waits for thread-local cleanup.
+        self.thread
+            .join()
+            .map_err(|_| WgpuRenderError::DeviceUnavailable)?;
+        if self.state == Flight::Pending {
+            self.replies
+                .recv()
+                .map(Some)
+                .map_err(|_| WgpuRenderError::DeviceUnavailable)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -140,15 +156,10 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
         })
     }
     pub fn in_flight_depth(&self) -> u32 {
-        u32::from(self.slot.pending)
+        u32::from(self.slot.state == Flight::Pending)
     }
     pub fn worker_thread_id(&self) -> ThreadId {
-        self.slot
-            .thread
-            .as_ref()
-            .expect("worker terminated")
-            .thread()
-            .id()
+        self.slot.thread.thread().id()
     }
     /// An idle worker holds no renderer. Both resources travel in a single reply.
     pub fn flush_and_sync(
@@ -159,14 +170,9 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
     /// One outstanding job and a one-slot reply channel guarantee that the
     /// worker can exit before we receive its final reply. A panic during teardown
     /// must not unwind past the owner's remaining surface releases.
-    #[cfg(feature = "winit")]
-    pub(crate) fn shutdown(
-        mut self,
-    ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
-        self.slot
-            .stop()
-            .map_err(|_| WgpuRenderError::DeviceUnavailable)?;
-        self.flush_and_sync()
+    #[cfg(any(feature = "winit", feature = "offscreen-runtime"))]
+    pub(crate) fn shutdown(self) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
+        Ok(self.slot.shutdown()?.map(Reply::unpack))
     }
 
     pub(crate) fn submit_with_present(
@@ -307,7 +313,7 @@ mod tests {
             None
         );
         assert_ne!(main, ready.recv().unwrap());
-        assert!(worker.pending);
+        assert!(worker.state == Flight::Pending);
         let simulated = (1..=100).sum::<u32>();
         thread::scope(|scope| {
             let (enter, entered) = mpsc::sync_channel(0);
@@ -321,32 +327,77 @@ mod tests {
             release.send(simulated).unwrap();
             assert_eq!(next.join().unwrap(), Some(5050));
         });
-        assert!(worker.pending);
+        assert!(worker.state == Flight::Pending);
         assert_eq!(worker.drain().unwrap(), Some(2));
-        assert!(!worker.pending);
+        assert!(worker.state == Flight::Idle);
         assert_eq!(worker.drain().unwrap(), None);
     }
+    #[cfg(any(feature = "winit", feature = "offscreen-runtime"))]
     #[test]
-    fn drop_joins_and_forwards_worker_panics_once() {
-        let (done, received) = mpsc::channel();
-        let mut worker = SingleFlight::new().unwrap();
-        worker
-            .submit(Box::new(move || done.send(()).unwrap()))
-            .unwrap();
-        drop(worker);
-        assert_eq!(received.try_recv(), Ok(()));
+    fn shutdown_reclaims_the_final_reply_or_reports_worker_failure() {
+        let mut slot = SingleFlight::new().unwrap();
+        slot.submit(Box::new(|| 42)).unwrap();
+        assert_eq!(slot.shutdown().unwrap(), Some(42));
         for drain in [true, false] {
-            let failure = std::panic::catch_unwind(|| {
-                let mut worker = SingleFlight::<()>::new().unwrap();
-                worker.submit(Box::new(|| panic!("render failed"))).unwrap();
-                if drain {
-                    worker.drain().unwrap();
+            let mut worker = PipelinedRenderWorker::<()>::new().unwrap();
+            worker
+                .slot
+                .submit(Box::new(|| panic!("render failed")))
+                .unwrap();
+            if drain {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        worker.flush_and_sync(),
+                        Err(WgpuRenderError::DeviceUnavailable)
+                    ));
                 }
-            });
-            assert_eq!(
-                failure.unwrap_err().downcast_ref::<&str>(),
-                Some(&"render failed")
-            );
+                assert_eq!(worker.in_flight_depth(), 0);
+            }
+            assert!(matches!(
+                worker.shutdown(),
+                Err(WgpuRenderError::DeviceUnavailable)
+            ));
         }
+    }
+
+    #[test]
+    fn dropping_a_panicked_worker_preserves_the_owners_unwind() {
+        for unwind in [false, true] {
+            let outcome = std::panic::catch_unwind(|| {
+                let mut slot = SingleFlight::<()>::new().unwrap();
+                slot.submit(Box::new(|| panic!("render failed"))).unwrap();
+                assert!(slot.replies.recv().is_err());
+                if unwind {
+                    panic!("owner failed");
+                }
+                drop(slot);
+            });
+            if unwind {
+                assert_eq!(
+                    outcome.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"owner failed")
+                );
+            } else {
+                outcome.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_drop_does_not_wait_for_a_blocked_worker() {
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let mut slot = SingleFlight::new().unwrap();
+        slot.submit(Box::new(move || {
+            started.send(()).unwrap();
+            let result = wait.recv_timeout(std::time::Duration::from_secs(5));
+            finished.send(result).unwrap();
+        }))
+        .unwrap();
+        ready.recv().unwrap();
+        drop(slot);
+        release.send(()).unwrap();
+        assert_eq!(done.recv().unwrap(), Ok(()));
     }
 }

@@ -8,6 +8,9 @@ use nara_render_core::{
     ViewMapping2d, ViewportRect, WorldCanvas, view::AdditionalViews,
 };
 
+use super::device::desktop_pipeline_cache_config;
+use super::draw::{capture_desktop_frame, propagate_image_redraws};
+use super::presentation::publish_ime;
 use super::*;
 
 #[path = "desktop/mobile.rs"]
@@ -1709,12 +1712,10 @@ fn expired_dependency_between_worker_recording_and_return_never_presents() {
         .unwrap();
     let mut count = 0;
     let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    finish_drawable(&reply.output, target, |present| {
-        if present {
-            count += 1;
-            assert!(publish_mock(&lease, stamp, &signal));
-        }
-    });
+    if should_present(&reply.output, &frame, window.id) {
+        count += 1;
+        assert!(publish_mock(&lease, stamp, &signal));
+    }
     assert_eq!(count, 0);
     assert!(handles.current_presentation(window.id).is_none());
     let report = reply.output.unwrap().report;
@@ -1993,4 +1994,90 @@ fn first_hook_error_still_settles_sibling_receipt_picking_and_ime() {
         let mut pointer = nara_ecs::bevy_ecs::system::SystemState::<WorldPointer>::new(&mut world);
         assert_eq!(pointer.get(&world).unwrap().frame_index(id), expected);
     }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[test]
+fn surface_unwind_reports_failure_once_and_releases_the_retirement_gate() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let (finished, receiver) = std::sync::mpsc::channel();
+    let mut driver = DesktopPresentationDriver {
+        surface_retirement: Some(receiver),
+        ..Default::default()
+    };
+    assert!(driver.retirement_pending().unwrap());
+    let completion = SurfaceRetirement {
+        finished,
+        wake: None,
+    };
+    let result = catch_unwind(AssertUnwindSafe(move || {
+        let _completion = completion;
+        panic!("surface drop");
+    }));
+    assert!(result.is_err());
+    assert!(driver.retirement_pending().is_err());
+    assert!(!driver.retirement_pending().unwrap());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn prewarm_bootstrap_publishes_only_validated_keys_and_waits_for_gpu_completion() {
+    use nara_render_core::gpu::{PsoPrewarmOutcome, PsoPrewarmQueue};
+    let timeline = StartupTimeline::default();
+    let mut queue = PsoPrewarmQueue::default();
+    queue.begin().extend(0..2);
+    let dispatched = queue.step(Some(2), |_| PsoPrewarmOutcome::Pending);
+    timeline.prewarm(dispatched);
+    assert_eq!(timeline.latest().unwrap().completed, 0);
+    let verified = queue.step(Some(1), |_| PsoPrewarmOutcome::Resident { cache_hit: true });
+    timeline.prewarm(verified);
+    timeline.prewarm(dispatched);
+    let progress = timeline.latest().unwrap();
+    assert_eq!(
+        (progress.phase, progress.completed, progress.total),
+        (StartupPhase::PipelinePrewarm, 2, Some(2))
+    );
+    timeline.enter(StartupPhase::FirstFrame);
+    let mut first = FirstFrame::default();
+    first.observe(Some(&1), |_| GpuWorkStatus::Pending, &timeline);
+    timeline.prewarm(verified);
+    assert_eq!(timeline.latest().unwrap().phase, StartupPhase::FirstFrame);
+    first.observe(None, |_| GpuWorkStatus::Complete, &timeline);
+    assert_eq!(timeline.latest().unwrap().phase, StartupPhase::Interactive);
+}
+
+#[test]
+fn degraded_desktop_requirements_settle_the_dispatched_ticket() {
+    let mut driver = DesktopPresentationDriver::default();
+    driver.transition.history.stats.breaker = crate::GpuBreakerState::Degraded;
+    let mut world = World::new();
+    let machine = Lifecycle::default();
+    machine.record(Event::ApplicationResumed).unwrap();
+    machine.record(Event::DeviceRequestFailed).unwrap();
+    let (deadline, ticket) = machine.next_retry().unwrap();
+    machine
+        .record_at(Event::RetryDue { ticket }, deadline)
+        .unwrap();
+    assert_eq!(machine.gpu().in_flight, Some(ticket));
+    world.insert_resource(machine);
+    world.insert_resource(GpuDeviceRequirements {
+        required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+        ..Default::default()
+    });
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    assert!(
+        driver
+            .ensure_renderer(&mut world, wgpu::Instance::new(desc), None)
+            .is_err()
+    );
+    assert!(world.resource::<Lifecycle>().gpu().in_flight.is_none());
+    let stats = world.resource::<crate::GpuRecoveryStats>();
+    assert_eq!(
+        stats.fault,
+        Some(crate::GpuRecoveryFault::IncompatibleRequirements)
+    );
+    assert_eq!(*stats, driver.transition.history.stats);
 }
