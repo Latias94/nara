@@ -287,6 +287,7 @@ pub(super) fn check_cluster_dispatch(gpu: GpuContext, readback: bool) {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cluster parity"),
             });
+        encoder.clear_buffer(masks.buffer(), 0, Some(input.mask_bytes()));
         culler.encode(
             &gpu,
             &mut encoder,
@@ -374,6 +375,7 @@ fn gpu_cluster_crossover_benchmark() {
                     if compute {
                         let input = prepare();
                         source.write_pod(&gpu, 0, &input.data).unwrap();
+                        encoder.clear_buffer(masks.buffer(), 0, Some(input.mask_bytes()));
                         culler.encode(
                             &gpu,
                             &mut encoder,

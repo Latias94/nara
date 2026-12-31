@@ -532,7 +532,7 @@ pub(super) fn trail_motion_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
-pub(super) trait TrailEncodeTarget {
+pub(super) trait TrailEncodeTarget: nara_render_core::gpu::PassEncoder {
     fn uploads(&mut self) -> PassUploads<'_>;
     fn gpu_context(&self) -> &GpuContext;
     fn device(&self) -> &wgpu::Device;
@@ -1241,12 +1241,10 @@ impl FoliageTrailShared {
                 );
             }
             {
-                let mut pass = target
-                    .encoder()
-                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("nara_foliage3d_trail"),
-                        timestamp_writes: None,
-                    });
+                let mut pass = target.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("nara_foliage3d_trail"),
+                    timestamp_writes: None,
+                });
                 pass.insert_debug_marker("world.foliage.trail");
                 pass.set_pipeline(&gpu.pipeline);
                 pass.set_bind_group(0, &ring.compute_groups[write_slot], &[]);

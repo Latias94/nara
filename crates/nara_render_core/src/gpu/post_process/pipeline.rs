@@ -308,7 +308,7 @@ impl FullscreenPipeline {
     /// Begins a single-attachment color pass targeting `target` with `load`.
     pub fn begin<'a>(
         &self,
-        encoder: &'a mut wgpu::CommandEncoder,
+        encoder: &'a mut (impl crate::gpu::PassEncoder + ?Sized),
         target: &'a wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'a> {
@@ -327,7 +327,7 @@ impl FullscreenPipeline {
     /// Clears `target` to transparent black and draws a single fullscreen triangle.
     pub fn draw_to(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut (impl crate::gpu::PassEncoder + ?Sized),
         target: &wgpu::TextureView,
         groups: &[&wgpu::BindGroup],
     ) {

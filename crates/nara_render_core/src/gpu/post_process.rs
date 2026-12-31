@@ -466,7 +466,7 @@ impl SceneComposite {
             .get_or_create(source.view, present.frame, || {
                 pipeline::bind_unfiltered_texture(&present.texture, device, source.view)
             });
-        pipeline.draw_to(context.encoder, target.view, &[source]);
+        pipeline.draw_to(context, target.view, &[source]);
         context.record_draw_calls(1);
     }
 
@@ -689,11 +689,11 @@ impl NativePostProcess {
             });
         let source = self.bindings.texture(context, source.view);
         if let Some(viewport) = context.active_viewport() {
-            let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Load);
+            let mut pass = pipeline.begin(context, target.view, wgpu::LoadOp::Load);
             set_scissor(&mut pass, viewport);
             pipeline.draw(&mut pass, &[&source]);
         } else {
-            pipeline.draw_to(context.encoder, target.view, &[&source]);
+            pipeline.draw_to(context, target.view, &[&source]);
         }
         context.record_draw_calls(1);
     }
@@ -764,7 +764,7 @@ impl NativePostProcess {
             .flatten();
         let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |_| settings.clear);
         let viewport = context.active_viewport();
-        let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Clear(clear));
+        let mut pass = pipeline.begin(context, target.view, wgpu::LoadOp::Clear(clear));
         if canvas.is_none_or(|canvas| canvas.apply(&mut pass)) {
             if canvas.is_none()
                 && let Some(viewport) = viewport

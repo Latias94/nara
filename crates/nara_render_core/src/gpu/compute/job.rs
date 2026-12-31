@@ -87,14 +87,14 @@ impl<'a> ComputeJob<'a> {
     pub fn record_into(
         self,
         gpu: &GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut (impl crate::gpu::PassEncoder + ?Sized),
     ) -> Result<(), WgpuRenderError> {
         pollster::block_on(self.record_into_async(gpu, encoder))
     }
     pub async fn record_into_async(
         self,
         gpu: &GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut (impl crate::gpu::PassEncoder + ?Sized),
     ) -> Result<(), WgpuRenderError> {
         let mut graph = GpuComputeGraph::new();
         self.record_async(gpu, &mut graph).await?;

@@ -1338,7 +1338,7 @@ impl GpuComputeGraph {
     pub fn record_into(
         &self,
         gpu: &GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut (impl crate::gpu::PassEncoder + ?Sized),
     ) -> Result<(), WgpuRenderError> {
         self.check_epoch(gpu)?;
         let has_image_bindings = self.passes.iter().any(|pass| !pass.images.is_empty());
@@ -1374,7 +1374,7 @@ impl GpuComputeGraph {
         check_epoch(gpu, self.epoch.unwrap_or_else(|| gpu.epoch()))
     }
 
-    fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode(&self, encoder: &mut (impl crate::gpu::PassEncoder + ?Sized)) {
         for dispatch in &self.passes {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(&dispatch.label),

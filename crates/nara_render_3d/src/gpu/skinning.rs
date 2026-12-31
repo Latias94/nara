@@ -371,12 +371,10 @@ impl RasterPass {
                 buffer_binding(4, &source.morph, 0, None),
             ],
         );
-        let mut pass = context
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_deform_pre_skin"),
-                timestamp_writes: None,
-            });
+        let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("nara_deform_pre_skin"),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&self.shader);
         pass.set_bind_group(0, &data, &[]);
         pass.set_bind_group(1, &inputs, &[]);

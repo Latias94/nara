@@ -712,7 +712,7 @@ impl DeviceData {
                 a: 1.0,
             };
             begin_raster_pass(
-                context.encoder,
+                context,
                 label,
                 &[
                     color_attachment(attachments.color.view, attachments.load, None),
@@ -725,7 +725,7 @@ impl DeviceData {
                 )),
             )
         } else {
-            attachments.begin(context.encoder, label)
+            attachments.begin(context, label)
         };
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
@@ -824,7 +824,7 @@ impl DeviceData {
                 attachments.load = wgpu::LoadOp::Load;
                 pass = attachments
                     .color_only()
-                    .begin(context.encoder, "nara_3d_after_opaque");
+                    .begin(context, "nara_3d_after_opaque");
             }
             draw_features(&mut pass, &view, features, graph, metadata)?;
         }
@@ -924,7 +924,7 @@ pub(super) fn record_feature_stage(
         metadata,
         stage.scene_lighting.map(|(layout, _)| layout),
     )?;
-    let mut pass = attachments.begin(context.encoder, stage.label);
+    let mut pass = attachments.begin(context, stage.label);
     draw_features(&mut pass, &view, features, graph, metadata)
 }
 
@@ -1170,7 +1170,7 @@ impl<'a> ColorAttachments<'a> {
 
     fn begin<'encoder>(
         self,
-        encoder: &'encoder mut wgpu::CommandEncoder,
+        encoder: &'encoder mut (impl nara_render_core::gpu::PassEncoder + ?Sized),
         label: &str,
     ) -> wgpu::RenderPass<'encoder> {
         let color = color_attachment(

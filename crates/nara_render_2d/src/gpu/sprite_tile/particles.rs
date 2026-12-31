@@ -546,7 +546,7 @@ impl SimulationFrame {
                 [] => {}
                 [params] => {
                     ctx.write_buffer(resident.params.buffer(), 0, bytemuck::bytes_of(params));
-                    resident.graph.record_into(gpu, ctx.encoder)?;
+                    resident.graph.record_into(gpu, ctx)?;
                 }
                 replay => {
                     let uniforms = ctx.upload_buffer(
@@ -563,7 +563,7 @@ impl SimulationFrame {
                             0,
                             stride,
                         );
-                        resident.graph.record_into(gpu, ctx.encoder)?;
+                        resident.graph.record_into(gpu, ctx)?;
                     }
                 }
             }

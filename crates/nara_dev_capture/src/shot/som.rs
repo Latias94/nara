@@ -131,7 +131,7 @@ impl SomCapture {
         }
         if bytes.is_empty() {
             begin_color_pass(
-                context.encoder,
+                context,
                 ids,
                 "nara-shot empty entity_id",
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -156,29 +156,27 @@ impl SomCapture {
                     resource: wgpu::BindingResource::TextureView(scene_depth),
                 }],
             });
-        let mut pass = context
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nara-shot entity_id"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: ids,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
+        let mut pass = context.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("nara-shot entity_id"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: ids,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
                 }),
-                ..Default::default()
-            });
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
         let viewport = input.view.viewport;
         pass.set_viewport(
             viewport.physical_x as f32,

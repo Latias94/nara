@@ -160,7 +160,7 @@ impl ViewMsaaPipelines {
 }
 
 pub(super) fn resolve(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut (impl nara_render_core::gpu::PassEncoder + ?Sized),
     source: RenderTargetView<'_>,
     destination: RenderTargetView<'_>,
 ) {

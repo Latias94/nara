@@ -330,7 +330,7 @@ impl MultiPassEffect {
                 bind_group(device, label, &native.layout, &entries)
             });
             let mut pass = begin_color_pass(
-                context.encoder,
+                context,
                 output.view,
                 label,
                 if stage.output.is_some() {

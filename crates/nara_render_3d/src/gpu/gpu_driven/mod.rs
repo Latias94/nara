@@ -95,12 +95,11 @@ impl<const N: usize, const SHADOW: bool> CullProgram<N, SHADOW> {
         (recover, layers): (bool, u32),
     ) {
         let limit = context.device.limits().max_compute_workgroups_per_dimension;
-        let mut pass = context
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
+        let device = context.device;
+        let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
         pass.set_bind_group(0, group, &[]);
         for &(pipeline, workgroups) in stages {
             let x = workgroups.min(limit).max(1);
@@ -108,13 +107,7 @@ impl<const N: usize, const SHADOW: bool> CullProgram<N, SHADOW> {
             pass.dispatch_workgroups(x, workgroups.div_ceil(x), 1);
         }
         if let Some(runs) = runs {
-            runs.dispatch(
-                &mut pass,
-                self.run_pipeline(context.device),
-                recover,
-                layers,
-                limit,
-            );
+            runs.dispatch(&mut pass, self.run_pipeline(device), recover, layers, limit);
         }
     }
 }

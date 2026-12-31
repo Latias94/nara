@@ -136,12 +136,7 @@ impl Gpu3dPass {
             }
             let target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
             if step == schedule::CLEAR {
-                begin_color_pass(
-                    context.encoder,
-                    target.view,
-                    "nara_3d_clear",
-                    color_load(view.load),
-                );
+                begin_color_pass(context, target.view, "nara_3d_clear", color_load(view.load));
                 return Ok(());
             }
             let Some(color) = view.load.clear_color() else {
@@ -256,7 +251,7 @@ impl Gpu3dPass {
         let feature_depth = topology.steps.feature_depth;
         if step == schedule::DEPTH && batches.opaque().is_empty() && !feature_depth {
             begin_depth_pass(
-                context.encoder,
+                context,
                 "nara_3d_depth_prepass",
                 pass.write(texture::DEPTH)?.target.view,
             );
@@ -402,7 +397,7 @@ impl Gpu3dPass {
             }
             let depth = depth_attachment(depth.target.view, None, wgpu::StoreOp::Store);
             let mut raster = begin_raster_pass(
-                context.encoder,
+                context,
                 label,
                 &[color_attachment(target.view, load, None)],
                 Some(depth),
@@ -764,7 +759,7 @@ impl Gpu3dPass {
             && let Some(clear) = &depth_clear
         {
             let mut raster = begin_depth_pass_with_load(
-                context.encoder,
+                context,
                 "nara_3d_depth_prepass",
                 pass.write(texture::DEPTH)?.target.view,
                 wgpu::LoadOp::Load,

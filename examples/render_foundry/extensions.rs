@@ -906,7 +906,7 @@ impl PostProcessPass for TacticalEdgePostProcess {
             },
         );
         let mut rpass = begin_color_pass(
-            context.encoder,
+            context,
             output.view,
             "foundry.tactical_edge",
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),

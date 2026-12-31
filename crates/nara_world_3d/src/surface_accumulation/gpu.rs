@@ -178,12 +178,10 @@ impl Compute {
         layers: u32,
     ) {
         gpu.encoder.insert_debug_marker("world.surface_accum");
-        let mut pass = gpu
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_world_surface_accum"),
-                timestamp_writes: None,
-            });
+        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("nara_world_surface_accum"),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
         let [x, y, z] =

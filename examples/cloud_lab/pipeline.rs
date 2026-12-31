@@ -234,12 +234,10 @@ impl Kernel {
         [x, y, z]: [u32; 3],
     ) {
         ctx.record_scope(self.layout.name, |ctx| {
-            let mut pass = ctx
-                .encoder
-                .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(self.layout.name),
-                    timestamp_writes: None,
-                });
+            let mut pass = ctx.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(self.layout.name),
+                timestamp_writes: None,
+            });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(x, y, z);
@@ -461,7 +459,7 @@ impl Resources {
             trace,
             [extent.width.div_ceil(8), extent.height.div_ceil(8), 1],
         );
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = ctx.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(self.resolve.name),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target,

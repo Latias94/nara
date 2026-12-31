@@ -525,7 +525,7 @@ impl GpuDecals {
         let Some(layout) = layout else {
             // A view can cull every projector and still be the final multisampled writer.
             if resolve.is_some() {
-                drop(begin_pass(context.encoder, color, resolve, preserve_color));
+                drop(begin_pass(context, color, resolve, preserve_color));
             }
             return Ok(());
         };
@@ -659,7 +659,7 @@ impl GpuDecals {
         }
         {
             context.insert_debug_marker("3d.decals");
-            let mut pass = begin_pass(context.encoder, color, resolve, preserve_color);
+            let mut pass = begin_pass(context, color, resolve, preserve_color);
             set_viewport(&mut pass, view.viewport);
             pass.set_pipeline(&pipeline);
             for (group, run) in groups.iter().zip(&self.runs) {
@@ -979,7 +979,7 @@ fn validate_targets(
 }
 
 fn begin_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
+    encoder: &'a mut (impl nara_render_core::gpu::PassEncoder + ?Sized),
     color: RenderTargetView<'_>,
     resolve: Option<RenderTargetView<'_>>,
     preserve_color: bool,

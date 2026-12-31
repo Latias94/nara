@@ -45,11 +45,15 @@ pub struct ImageProducerContext<'a, W = &'a World> {
     pub image: RenderImagePacket,
     pub gpu: &'a GpuContext,
     pub encoder: &'a mut wgpu::CommandEncoder,
+    #[cfg(feature = "timestamp-support")]
+    pub(super) timing: Option<&'a mut crate::gpu::timing::TimestampRecording>,
     pub work: &'a mut WgpuNativeWorkStats,
     pub committed: Option<&'a WgpuImageOutput>,
     pub(super) resources: &'a mut GpuFrameResources,
     pub(super) remaining: ImageProducerPlan,
 }
+
+crate::gpu::descriptor::impl_pass_encoder!(ImageProducerContext<'_, W>, W);
 
 impl<W> ImageProducerContext<'_, W> {
     pub fn epoch(&self) -> GpuEpoch {

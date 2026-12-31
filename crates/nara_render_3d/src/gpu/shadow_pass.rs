@@ -112,7 +112,7 @@ impl FeatureOperation<'_, '_, '_> {
         self.visit(FeatureHook::ShadowPrepare, enabled, |f, board| {
             f.prepare_shadow_cascade(cascade, &mut gpu, board)
         })?;
-        let mut pass = begin_depth_pass_with_load(context.encoder, label, depth, load);
+        let mut pass = begin_depth_pass_with_load(context, label, depth, load);
         draw(&mut pass)?;
         let side = cascade.resolution;
         self.visit(FeatureHook::ShadowDraw, enabled, |f, board| {
@@ -400,7 +400,7 @@ impl DeviceData {
             }
             let depth = graph.write(texture::ATLAS)?.target.view;
             context.insert_debug_marker("3d.shadow_atlas");
-            let mut pass = begin_depth_pass(context.encoder, "nara_3d_local_shadow_atlas", depth);
+            let mut pass = begin_depth_pass(context, "nara_3d_local_shadow_atlas", depth);
             let mut state = DrawState::resume(record);
             for i in 0..cameras.len() {
                 let tile = tile(i);
@@ -502,7 +502,11 @@ impl DeviceData {
                             for step in steps(i) {
                                 match step {
                                     CascadeStep::Copy(src, dst) => shadows::copy_cascade_layer(
-                                        encoder, src, dst, i as u32, side,
+                                        encoder.encoder(),
+                                        src,
+                                        dst,
+                                        i as u32,
+                                        side,
                                     ),
                                     CascadeStep::Draw(depth, compact, filter) => {
                                         let (label, load) = cascade_attachment(filter);

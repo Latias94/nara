@@ -190,8 +190,9 @@ impl DeviceData {
         let (pair, _) = self
             .pipelines
             .ssr_delta_pipelines(context.device, context.pipeline_cache());
+        let device = context.device;
         let mut pass = begin_raster_pass(
-            context.encoder,
+            context,
             "nara_ssr_delta",
             &[color_attachment(
                 graph.write(texture::COLOR)?.target.view,
@@ -207,7 +208,7 @@ impl DeviceData {
         {
             let input = graph.read(key)?;
             let group = self.surface_resolve_groups.group(
-                context.device,
+                device,
                 &pipeline.layout,
                 (
                     BindGroupKind::PostProcess,
@@ -266,7 +267,7 @@ impl DeviceData {
             },
         )?;
         let mut raster = begin_raster_pass(
-            context.encoder,
+            context,
             LABEL,
             &attachments[..output.target_count()],
             Some(depth_attachment(

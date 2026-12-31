@@ -168,8 +168,7 @@ impl MsaaPipelines {
         } else {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         };
-        let mut pass =
-            begin_color_pass(context.encoder, target.view, "nara_3d_clear_viewport", load);
+        let mut pass = begin_color_pass(context, target.view, "nara_3d_clear_viewport", load);
         set_viewport(&mut pass, viewport);
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &binding, &[]);
@@ -211,7 +210,7 @@ impl MsaaPipelines {
             "nara_3d_scene_color_copy"
         };
         let mut pass = begin_color_pass(
-            context.encoder,
+            context,
             color.view,
             label,
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -260,12 +259,8 @@ impl MsaaPipelines {
         } else {
             wgpu::LoadOp::Clear(0.0)
         };
-        let mut pass = begin_depth_pass_with_load(
-            context.encoder,
-            "nara_3d_msaa_resolve_depth",
-            target.view,
-            load,
-        );
+        let mut pass =
+            begin_depth_pass_with_load(context, "nara_3d_msaa_resolve_depth", target.view, load);
         if let Some(viewport) = viewport {
             set_viewport(&mut pass, viewport);
         }
@@ -331,7 +326,7 @@ impl MsaaPipelines {
     ) {
         let pipeline = self.outline_clear_pipeline(context.device, context.pipeline_cache());
         let mut pass = begin_color_pass(
-            context.encoder,
+            context,
             target.view,
             "nara_3d_outline_clear",
             wgpu::LoadOp::Load,

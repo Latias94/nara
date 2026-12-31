@@ -174,7 +174,7 @@ impl RenderPass for VideoCutscenePass {
         }
         self.stats.0.set(stats);
         let mut pass = begin_color_pass(
-            c.encoder,
+            c,
             c.target.view,
             "cutscene",
             if self.fit == VideoFit::Letterbox {

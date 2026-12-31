@@ -138,7 +138,7 @@ impl CanvasComposite {
             view.load = load;
         } else if let ViewLoadOp::Clear(color) = load {
             drop(begin_color_pass(
-                recorder.ctx.encoder,
+                recorder.ctx,
                 target.view,
                 "nara.2d.canvas_clear",
                 wgpu::LoadOp::Clear(premultiplied_clear_color(color)),
@@ -193,7 +193,7 @@ impl CanvasComposite {
                         stencil: recorder.stencil,
                     };
                     draw_list(
-                        recorder.ctx.encoder,
+                        recorder.ctx,
                         RasterTarget {
                             color: target.view,
                             resolve: None,
@@ -282,7 +282,7 @@ impl CanvasComposite {
             *slot = Some(pipeline);
         }
         let mut pass = begin_color_pass(
-            ctx.encoder,
+            ctx,
             target.view,
             "nara.2d.canvas_composite",
             wgpu::LoadOp::Load,
@@ -433,7 +433,7 @@ impl StencilWriter {
         // every ancestor clip. Unmasked runs start with full coverage.
         let ctx = &mut *recorder.ctx;
         let viewport = recorder.view.viewport;
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = ctx.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("nara.2d.canvas.stencil"),
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: stencil,

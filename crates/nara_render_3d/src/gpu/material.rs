@@ -882,7 +882,7 @@ impl ScalarPacker {
                     ],
                 );
                 dispatch_compute(
-                    context.encoder,
+                    context,
                     Some("nara_pbr_pack_layer"),
                     &self.pipeline,
                     &bindings,

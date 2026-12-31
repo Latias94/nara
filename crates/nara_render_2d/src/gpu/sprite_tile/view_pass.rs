@@ -687,7 +687,7 @@ impl RenderViewPass for SpriteTilePass {
         }
         if step == MSAA_RESOLVE {
             view_msaa::resolve(
-                ctx.encoder,
+                ctx,
                 pass.read(texture::MSAA_COLOR)?.target,
                 pass.write(texture::SCENE)?.target,
             );
@@ -878,7 +878,7 @@ impl RenderViewPass for SpriteTilePass {
                 None
             };
             draw_list(
-                ctx.encoder,
+                ctx,
                 RasterTarget {
                     color: pass.write(key)?.target.view,
                     resolve,

@@ -44,6 +44,8 @@ mod views;
 pub use bindings::{GraphPass, GraphTexture};
 #[cfg(not(target_family = "wasm"))]
 pub(super) use view::ParallelCommandBatch;
+#[cfg(not(target_family = "wasm"))]
+pub use view::ParallelCommandEncoder;
 
 /// Named bindings and the submission-local command channel for one view step.
 #[derive(Clone, Copy)]

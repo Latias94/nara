@@ -83,7 +83,7 @@ pub use debug::{
     render_pass_group,
 };
 pub use descriptor::{
-    RasterPipeline, begin_depth_pass_with_load, begin_raster_pass, bind_group,
+    PassEncoder, RasterPipeline, begin_depth_pass_with_load, begin_raster_pass, bind_group,
     bind_group_with_kind, binding, buffer_binding, color_attachment, compute_pipeline,
     depth_attachment, depth_state, dispatch_compute, material_blend_state, sampled_texture_layout,
     sampler_binding, set_viewport, texture_binding, validate_viewport,
@@ -108,6 +108,8 @@ pub use device::{GpuEnvConfig, NativeDeviceBundle, request_native_device_raw};
 pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
+#[cfg(not(target_family = "wasm"))]
+pub use frame_graph::ParallelCommandEncoder;
 pub use frame_graph::{
     AttachmentEscape, AttachmentInitial, AttachmentIntent, AttachmentRole, AttachmentWriteInfo,
     ComputeFeatureSpec, DepthUsage, FEATURE_DEPTH, FeaturePipeline, FullscreenEffectSpec,

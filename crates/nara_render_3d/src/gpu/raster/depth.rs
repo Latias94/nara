@@ -90,7 +90,7 @@ impl DeviceData {
         } else {
             "nara_3d_depth_prepass"
         };
-        let mut pass = begin_depth_pass_with_load(context.encoder, label, depth.view, load);
+        let mut pass = begin_depth_pass_with_load(context, label, depth.view, load);
         let executor = MeshReplayExecutor::begin(&mut pass, record, &self.commands, &views);
         let mut draws = 0;
         if let Some(pipeline) = clear {
@@ -157,7 +157,7 @@ impl DeviceData {
             (scene_color, None),
         )?;
 
-        let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");
+        let mut pass = attachments.begin(context, "nara_3d_outline_mask");
         let executor = MeshReplayExecutor::begin(&mut pass, record, &self.commands, &views);
         let draws = executor.draw_with(&mut pass, batches, |command, state, pass, batch| {
             command.draw(state, pass, record.scene, batch.instances.clone())

@@ -72,7 +72,7 @@ pub(super) struct RasterTarget<'a> {
 }
 
 pub(super) fn draw_list(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut (impl nara_render_core::gpu::PassEncoder + ?Sized),
     target: RasterTarget<'_>,
     view: &ExtractedView,
     prepared: &PreparedView,
@@ -109,7 +109,7 @@ pub(super) fn draw_list(
 }
 
 fn draw_run(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut (impl nara_render_core::gpu::PassEncoder + ?Sized),
     target: RasterTarget<'_>,
     view: &ExtractedView,
     prepared: &PreparedView,

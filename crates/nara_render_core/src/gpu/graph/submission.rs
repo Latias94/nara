@@ -237,12 +237,16 @@ impl SubmissionPlan {
 /// GPU recording and declared world-field bindings for one submission pass.
 pub struct SubmissionPassContext<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
+    #[cfg(feature = "timestamp-support")]
+    pub(super) timing: Option<&'a mut crate::gpu::timing::TimestampRecording>,
     pub(super) gpu: &'a GpuContext,
     pub(super) resources: &'a mut GpuFrameResources,
     pub(super) work: &'a mut WgpuNativeWorkStats,
     pub(super) plan: &'a SubmissionPlan,
     pub(super) pass: &'a CompiledPass<SubmissionStep>,
 }
+
+crate::gpu::descriptor::impl_pass_encoder!(SubmissionPassContext<'_>);
 
 impl<'a> SubmissionPassContext<'a> {
     pub fn uploads(&mut self) -> crate::gpu::PassUploads<'_> {

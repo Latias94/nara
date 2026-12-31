@@ -66,7 +66,7 @@ pub(super) fn fullscreen(
     group: &wgpu::BindGroup,
     colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
 ) {
-    let mut pass = nara_render_core::gpu::begin_raster_pass(context.encoder, label, colors, None);
+    let mut pass = nara_render_core::gpu::begin_raster_pass(context, label, colors, None);
     super::set_viewport(&mut pass, viewport);
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
