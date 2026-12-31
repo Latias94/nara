@@ -118,6 +118,8 @@ pub use writable::{FileAccess, FileEntry, StagedFile, single_link};
 /// A native directory held open for confined, symlink-rejecting file operations.
 #[derive(Debug)]
 pub struct SafeDir {
+    #[cfg(feature = "journal-fs")]
+    publication: std::sync::Mutex<std::sync::Weak<std::sync::Mutex<journal::Publication>>>,
     handle: fs::File,
     list: bool,
 }
@@ -150,7 +152,12 @@ impl SafeDir {
 
     fn open(path: &Path, list: bool) -> io::Result<Self> {
         let handle = native::open_root(path, list)?;
-        Ok(Self { handle, list })
+        Ok(Self {
+            #[cfg(feature = "journal-fs")]
+            publication: Default::default(),
+            handle,
+            list,
+        })
     }
 
     /// Opens one portable directory name relative to this handle, rejecting links.
@@ -158,6 +165,8 @@ impl SafeDir {
         check_name(name)?;
         let handle = native::open_dir(&self.handle, name, self.list)?;
         Ok(Self {
+            #[cfg(feature = "journal-fs")]
+            publication: Default::default(),
             handle,
             list: self.list,
         })

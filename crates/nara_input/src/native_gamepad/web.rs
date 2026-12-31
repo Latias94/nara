@@ -4,38 +4,11 @@ use wasm_bindgen::JsCast;
 use web_sys::{Gamepad, GamepadButton as WebButton, GamepadMappingType, Navigator};
 
 use super::{BackendEvent, DeviceInfo, GamepadPlugin, MAX_DEVICES};
-use crate::{
-    AxisValue, ButtonTransitionPhase, GamepadAxis, GamepadButton, GamepadInputKind, GamepadLayout,
-};
+use crate::{AxisValue, GamepadLayout};
 
 pub(super) type DeviceId = u32;
 
-// https://w3c.github.io/gamepad/#remapping
-const BUTTONS: [GamepadButton; 17] = [
-    GamepadButton::South,
-    GamepadButton::East,
-    GamepadButton::West,
-    GamepadButton::North,
-    GamepadButton::LeftShoulder,
-    GamepadButton::RightShoulder,
-    GamepadButton::LeftTrigger,
-    GamepadButton::RightTrigger,
-    GamepadButton::Select,
-    GamepadButton::Start,
-    GamepadButton::LeftThumb,
-    GamepadButton::RightThumb,
-    GamepadButton::DPadUp,
-    GamepadButton::DPadDown,
-    GamepadButton::DPadLeft,
-    GamepadButton::DPadRight,
-    GamepadButton::Mode,
-];
-
-#[derive(Default)]
-struct Samples {
-    buttons: [bool; BUTTONS.len()],
-    axes: [AxisValue; 8],
-}
+use super::sampling::{Fingerprint, Retry, Samples, select_device};
 
 impl Samples {
     fn read(gamepad: &Gamepad) -> Self {
@@ -59,32 +32,6 @@ impl Samples {
         samples.axes[7] = AxisValue::new(pressed(12) - pressed(13)).unwrap_or_default();
         samples
     }
-
-    fn next_change(&mut self, snapshot: &Self) -> Option<GamepadInputKind> {
-        for (index, pressed) in snapshot.buttons.iter().copied().enumerate() {
-            if self.buttons[index] != pressed {
-                self.buttons[index] = pressed;
-                return Some(GamepadInputKind::Button {
-                    button: BUTTONS[index],
-                    phase: if pressed {
-                        ButtonTransitionPhase::Pressed
-                    } else {
-                        ButtonTransitionPhase::Released
-                    },
-                });
-            }
-        }
-        for (index, value) in snapshot.axes.iter().copied().enumerate() {
-            if self.axes[index] != value {
-                self.axes[index] = value;
-                return Some(GamepadInputKind::Axis {
-                    axis: GamepadAxis::from_code(index as u16)?,
-                    value,
-                });
-            }
-        }
-        None
-    }
 }
 
 fn sample_axis(value: f32, min: f32) -> AxisValue {
@@ -99,10 +46,12 @@ struct Snapshot {
     pad: Gamepad,
     name: String,
     samples: Samples,
+    fingerprint: Fingerprint,
 }
 
 pub(super) struct Backend {
     navigator: Navigator,
+    cursor: u32,
     effects: BTreeMap<DeviceId, Effect>,
     current: BTreeMap<DeviceId, Snapshot>,
     emitted: BTreeMap<DeviceId, Snapshot>,
@@ -118,6 +67,7 @@ impl Backend {
             .map_err(|_| "Navigator.getGamepads is unavailable")?;
         Ok(Self {
             navigator,
+            cursor: 0,
             effects: BTreeMap::new(),
             current: BTreeMap::new(),
             emitted: BTreeMap::new(),
@@ -140,12 +90,26 @@ impl Backend {
                         pad.index(),
                         Snapshot {
                             name: pad.id(),
+                            fingerprint: Fingerprint {
+                                timestamp: pad.timestamp(),
+                                buttons: pad.buttons().length(),
+                                axes: pad.axes().length(),
+                            },
                             samples: Samples::read(&pad),
                             pad,
                         },
                     )
                 }),
         );
+        for (id, previous) in &mut self.emitted {
+            if let Some(current) = self.current.get(id)
+                && previous.name == current.name
+                && previous.fingerprint.continues(current.fingerprint)
+            {
+                previous.fingerprint = current.fingerprint;
+                previous.pad = current.pad.clone();
+            }
+        }
     }
 
     pub(super) fn connected(&self) -> impl Iterator<Item = DeviceInfo> + '_ {
@@ -160,7 +124,10 @@ impl Backend {
         let disconnected = self.emitted.iter().find_map(|(&id, previous)| {
             self.current
                 .get(&id)
-                .is_none_or(|current| previous.name != current.name)
+                .is_none_or(|current| {
+                    previous.name != current.name
+                        || !previous.fingerprint.continues(current.fingerprint)
+                })
                 .then_some(id)
         });
         if let Some(id) = disconnected {
@@ -171,23 +138,30 @@ impl Backend {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.emitted.entry(id) {
                 entry.insert(Snapshot {
                     name: pad.name.clone(),
+                    fingerprint: pad.fingerprint,
                     samples: Samples::default(),
                     pad: pad.pad.clone(),
                 });
                 return Some(BackendEvent::Connected(device_info(id, pad)));
             }
         }
-        // Keep connection observations for the inventory, but spend the input budget only on
-        // admitted, routed controllers. A newly routed controller replays its current state.
-        for (&id, pad) in &self.current {
-            if accepts_input(id)
-                && let Some(previous) = self.emitted.get_mut(&id)
-                && let Some(kind) = previous.samples.next_change(&pad.samples)
-            {
-                return Some(BackendEvent::Input(id, kind));
-            }
-        }
-        None
+        // Keep the latest browser snapshot only. Unsent axes coalesce in place.
+        let (id, urgent) = select_device(
+            &mut self.cursor,
+            self.current.iter().filter_map(|(&id, pad)| {
+                let old = self.emitted.get(&id)?;
+                accepts_input(id)
+                    .then(|| old.samples.priority(&pad.samples))
+                    .flatten()
+                    .map(|priority| (id, priority))
+            }),
+        )?;
+        let kind = self
+            .emitted
+            .get_mut(&id)?
+            .samples
+            .next_change(&self.current[&id].samples, urgent)?;
+        Some(BackendEvent::Input(id, kind))
     }
 
     pub(super) fn reset_samples(&mut self, id: DeviceId) {
@@ -254,6 +228,7 @@ struct Effect {
     actuator: JsValue,
     status: Rc<Cell<Capability>>,
     playing: bool,
+    retry: Retry,
 }
 impl Effect {
     fn send(&mut self, pulse: Option<Pulse>) {
@@ -305,9 +280,22 @@ impl Backend {
         let Some(snapshot) = self.emitted.get(&d.native) else {
             return Capability::Unknown;
         };
-        if let Some(effect) = self.effects.get(&d.native)
+        if let Some(effect) = self.effects.get_mut(&d.native)
             && effect.connection == d.id()
         {
+            let status = effect.status.get();
+            if !effect.retry.due(status) {
+                return status;
+            }
+            // Re-probe on a bounded poll cadence, with a new command cell so
+            // late Promise rejection cannot poison the recovered actuator.
+            match actuator(&snapshot.pad) {
+                Ok(actuator) => {
+                    effect.actuator = actuator;
+                    effect.status = Rc::new(Cell::new(Capability::Available));
+                }
+                Err(error) => effect.status = Rc::new(Cell::new(error)),
+            }
             return effect.status.get();
         }
         let actuator = match actuator(&snapshot.pad) {
@@ -321,6 +309,7 @@ impl Backend {
                 actuator,
                 status: Rc::new(Cell::new(Capability::Available)),
                 playing: false,
+                retry: Retry::default(),
             },
         );
         Capability::Available
@@ -338,9 +327,7 @@ impl Backend {
             && effect.connection == d.id()
             && effect.playing
         {
-            if effect.status.get() == Capability::Available {
-                effect.send(None);
-            }
+            effect.send(None);
         }
     }
     pub(super) fn retire(&mut self, d: &GamepadDevice) {

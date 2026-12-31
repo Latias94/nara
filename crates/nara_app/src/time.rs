@@ -419,6 +419,9 @@ pub struct FixedTime {
     max_debt_steps: NonZeroU32,
     catch_up_policy: FixedCatchUpPolicy,
     pending: Duration,
+    // Total pending includes the reserved ticks below. Only the remaining
+    // whole ticks count against the settled debt allowance.
+    unfinished: u32,
     scaled_remainder: ScaledTimeRemainder,
     delta: Duration,
     elapsed: Duration,
@@ -437,6 +440,7 @@ impl Default for FixedTime {
             max_debt_steps: NonZeroU32::new(Self::DEFAULT_MAX_DEBT_STEPS).unwrap(),
             catch_up_policy: FixedCatchUpPolicy::default(),
             pending: Duration::ZERO,
+            unfinished: 0,
             scaled_remainder: ScaledTimeRemainder::ZERO,
             delta: Duration::ZERO,
             elapsed: Duration::ZERO,
@@ -517,8 +521,18 @@ impl FixedTime {
         self.scaled_remainder
     }
 
+    /// Ticks admitted in an earlier elapsed batch and still awaiting execution.
+    pub const fn unfinished_steps(&self) -> u32 {
+        self.unfinished
+    }
+
     pub fn debt(&self) -> Duration {
-        self.pending - self.remainder()
+        let whole = self.pending - self.remainder();
+        if self.active_frame.is_some() {
+            whole
+        } else {
+            whole - self.timestep * self.unfinished
+        }
     }
 
     pub const fn delta(&self) -> Duration {
@@ -588,7 +602,7 @@ impl FixedTime {
     }
 
     fn ensure_inactive(&self) -> Result<(), TimeSettingsError> {
-        if self.active_frame.is_some() {
+        if self.active_frame.is_some() || self.unfinished > 0 {
             return Err(TimeSettingsError::FixedFrameActive);
         }
         Ok(())
@@ -636,7 +650,10 @@ impl FixedTime {
         let max_steps_per_frame = self.max_steps_per_frame();
         let max_debt_steps = self.max_debt_steps();
         if self.catch_up_policy == FixedCatchUpPolicy::PreserveDebt
-            && pending_steps > u128::from(max_steps_per_frame) + u128::from(max_debt_steps)
+            && pending_steps
+                > u128::from(self.unfinished.min(max_steps_per_frame))
+                    + u128::from(max_steps_per_frame)
+                    + u128::from(max_debt_steps)
         {
             return Err(FixedTimeError::CatchUpDebtExceeded {
                 pending_steps,
@@ -646,6 +663,20 @@ impl FixedTime {
         }
         let steps = pending_steps.min(u128::from(limit)) as u32;
         self.check_advance(self.timestep, steps)?;
+        // Keep the old batch in front of this frame's admission. A gate may
+        // close again before any of the newly planned work can run.
+        if self.catch_up_policy == FixedCatchUpPolicy::PreserveDebt {
+            let queued = pending_steps
+                .saturating_sub(u128::from(max_debt_steps))
+                .max(u128::from(steps))
+                .max(u128::from(self.unfinished));
+            self.unfinished =
+                u32::try_from(queued).map_err(|_| FixedTimeError::CatchUpDebtExceeded {
+                    pending_steps,
+                    max_steps_per_frame,
+                    max_debt_steps,
+                })?;
+        }
         Ok(steps)
     }
 
@@ -666,6 +697,7 @@ impl FixedTime {
 
     pub(crate) fn consume_tick(&mut self) {
         self.pending -= self.timestep;
+        self.unfinished = self.unfinished.saturating_sub(1);
         self.advance_tick(self.timestep);
     }
 

@@ -179,7 +179,7 @@ fn pending(delivery: AchievementDelivery) -> AchievementOutbox {
     let prepare = out.prepare(2, CapabilityStatus::Offline);
     let bytes = prepare.snapshot().encode_postcard().unwrap();
     assert!(
-        out.committed(prepare, 2, StorageDurability::Strict)
+        out.committed(&prepare, 2, StorageDurability::Strict)
             .unwrap()
             .is_none()
     );
@@ -199,7 +199,7 @@ fn rollback_offline_restart_lost_ack_and_duplicate_queries() {
     let prepare = out.prepare(3, CapabilityStatus::Available);
     let persisted = prepare.snapshot().clone();
     let command = out
-        .committed(prepare, 3, StorageDurability::Strict)
+        .committed(&prepare, 3, StorageDurability::Strict)
         .unwrap()
         .unwrap();
     sdk.inject(DropCallbackAfterCommit);
@@ -229,7 +229,7 @@ fn rollback_offline_restart_lost_ack_and_duplicate_queries() {
     }
     assert_eq!(out.entries()[0].state, AchievementState::AckPendingSave);
     let ack = out.prepare(4, CapabilityStatus::Available);
-    out.committed(ack, 4, StorageDurability::Strict).unwrap();
+    out.committed(&ack, 4, StorageDurability::Strict).unwrap();
     let e = &out.entries()[0];
     assert_eq!(e.logical_unlocks, 1);
     assert_eq!(e.duplicate_callbacks, 100);
@@ -261,22 +261,25 @@ fn crash_recovery_never_blindly_retries_unverifiable_unlocks() {
         for durability in [StorageDurability::Volatile, StorageDurability::Unknown] {
             let prepare = out.prepare(3, CapabilityStatus::Available);
             assert_eq!(
-                out.committed(prepare, 3, durability).err(),
+                out.committed(&prepare, 3, durability).err(),
                 Some(OutboxError::NotDurable)
             );
         }
         let prepare = out.prepare(3, CapabilityStatus::Available);
         assert_eq!(
-            out.committed(prepare, 4, StorageDurability::Strict).err(),
+            out.committed(&prepare, 4, StorageDurability::Strict).err(),
             Some(OutboxError::StaleReceipt)
         );
-        let prepare = out.prepare(3, CapabilityStatus::Available);
-        out.committed(prepare, 3, StorageDurability::Strict)
+        assert!(matches!(
+            out.prepare(3, CapabilityStatus::Available),
+            OutboxCommit::Busy
+        ));
+        out.committed(&prepare, 3, StorageDurability::Strict)
             .unwrap();
         out.complete(&key(), None).unwrap();
         assert_eq!(out.entries()[0].unknown_outcomes, 1);
         let retry = out.prepare(5, CapabilityStatus::Available);
-        let command = out.committed(retry, 5, StorageDurability::Strict).unwrap();
+        let command = out.committed(&retry, 5, StorageDurability::Strict).unwrap();
         assert_eq!(
             command.is_some(),
             matches!(delivery, IdempotencyKey | NaturallyIdempotent)
@@ -480,7 +483,7 @@ fn retry_uses_the_same_business_key_and_independent_request_ids() {
         for attempt in 1..=3 {
             let plan = out.prepare(attempt, CapabilityStatus::Available);
             let command = out
-                .committed(plan, attempt, StorageDurability::Strict)
+                .committed(&plan, attempt, StorageDurability::Strict)
                 .unwrap()
                 .unwrap();
             if attempt < 3 {
@@ -518,14 +521,32 @@ fn outbox_rejects_stale_receipts_and_invalid_restored_identity() {
     let mut foreign = pending(AchievementDelivery::Unverifiable);
     let foreign_commit = foreign.prepare(1, CapabilityStatus::Available);
     assert_eq!(
-        out.committed(foreign_commit, 1, StorageDurability::Strict)
+        out.committed(&foreign_commit, 1, StorageDurability::Strict)
             .err(),
         Some(OutboxError::StaleReceipt)
     );
     assert_eq!(
-        out.committed(commit, 2, StorageDurability::Strict).err(),
+        out.committed(&commit, 2, StorageDurability::Strict).err(),
         Some(OutboxError::StaleReceipt)
     );
+    assert!(matches!(
+        foreign.prepare(2, CapabilityStatus::Available),
+        OutboxCommit::Busy
+    ));
+    assert!(matches!(foreign.recover_writer(1), Err(OutboxError::Busy)));
+    assert_eq!(
+        out.committed(foreign_commit, 1, StorageDurability::Strict)
+            .err(),
+        Some(OutboxError::StaleReceipt)
+    );
+    let recovered = foreign.recover_writer(1).unwrap();
+    foreign.cancel(recovered).unwrap();
+    assert!(matches!(
+        out.prepare(2, CapabilityStatus::Available),
+        OutboxCommit::Busy
+    ));
+    out.committed(&commit, 1, StorageDurability::Strict)
+        .unwrap();
 }
 
 #[test]
@@ -653,7 +674,7 @@ fn independent_confirmations_wait_for_the_next_outbox_batch() {
     assert_eq!(same.try_snapshot(), Err(OutboxError::Busy));
     assert_eq!(first.snapshot().entries.len(), 1);
     assert!(
-        matches!(out.committed(first,1,StorageDurability::Strict),Ok(Some(PlatformCommand::Unlock(k))) if k==key())
+        matches!(out.committed(&first,1,StorageDurability::Strict),Ok(Some(PlatformCommand::Unlock(k))) if k==key())
     );
     assert_eq!(out.entries()[0].state, AchievementState::Staged);
     assert_eq!(
@@ -692,16 +713,16 @@ fn concurrent_writer_cannot_overwrite_a_later_retry() {
     let b = out.prepare(2, CapabilityStatus::Available);
     assert_eq!(b.try_snapshot(), Err(OutboxError::Busy));
     assert!(
-        out.committed(a, 1, StorageDurability::Strict)
+        out.committed(&a, 1, StorageDurability::Strict)
             .unwrap()
             .is_some()
     );
     out.complete(&key(), Some(false)).unwrap();
     let c = out.prepare(3, CapabilityStatus::Offline);
     let bytes = c.snapshot().encode_postcard().unwrap();
-    out.committed(c, 3, StorageDurability::Strict).unwrap();
+    out.committed(&c, 3, StorageDurability::Strict).unwrap();
     assert_eq!(
-        out.committed(b, 2, StorageDurability::Strict).err(),
+        out.committed(&b, 2, StorageDurability::Strict).err(),
         Some(OutboxError::Busy)
     );
     let restored = AchievementOutbox::restore(
@@ -750,4 +771,57 @@ fn account_switch_and_host_drop_revoke_without_another_poll() {
             assert!(ingress.drain().next().is_none());
         }
     }
+}
+
+#[test]
+fn clock_change_during_validation_replaces_all_account_state() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    #[derive(Default)]
+    struct Changing(Arc<AtomicU64>, std::cell::Cell<bool>);
+    impl PlatformAdapter for Changing {
+        fn provider(&self) -> String {
+            "store".into()
+        }
+        fn account_clock(&self) -> Arc<AtomicU64> {
+            self.0.clone()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            if self.1.replace(false) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+            Default::default()
+        }
+    }
+    impl PlatformEventSource for Changing {
+        fn poll(
+            &mut self,
+            _: PlatformPollBudget,
+            sink: &mut PlatformEventSink<'_>,
+        ) -> Result<(), PlatformError> {
+            let g = self.account_generation();
+            self.1.set(g == 0);
+            sink.overlay(g, "player".into(), true)?;
+            sink.join(
+                g,
+                JoinRequest {
+                    provider: self.provider(),
+                    lobby: "room".into(),
+                    join_descriptor: vec![1],
+                },
+            )
+        }
+    }
+    let mut host = PlatformHost::default();
+    host.register(Box::<Changing>::default()).unwrap();
+    pump(&mut host);
+    assert_eq!(host.capabilities().get("store").account_generation, 1);
+    assert!(!host.ingress().overlays.active());
+    assert!(take(&mut host).is_empty());
+    pump(&mut host);
+    assert!(
+        matches!(take(&mut host).as_slice(),[PlatformEvent::JoinRequested(join)] if join.is_current() && join.account_generation==1)
+    );
 }

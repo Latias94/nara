@@ -110,6 +110,9 @@ impl Plugin for InputPlugin {
                 crate::haptics::begin
                     .in_set(InputSet::ProjectInput)
                     .before(project_input),
+                apply_input_policy
+                    .in_set(InputSet::ProjectInput)
+                    .before(project_input),
                 project_input.in_set(InputSet::ProjectInput),
                 capture_input.in_set(InputSet::CaptureInput),
                 crate::virtual_controls::route.in_set(InputSet::RouteVirtualControls),
@@ -193,4 +196,19 @@ pub(crate) fn clear_frame(
     keyboard.clear_transitions();
     mouse.clear_transitions();
     pointers.clear_deltas();
+}
+
+fn apply_input_policy(
+    pause: Res<nara_app::EffectivePauseState>,
+    policy: Res<nara_app::PausePolicy>,
+    time: Res<nara_app::RealTime>,
+    start: Option<Res<nara_app::FrameExecutionStart>>,
+    mut maps: ResMut<ActionMaps>,
+) {
+    let block = pause.block_input.then_some(policy.mode);
+    if !start.is_some_and(|s| s.frame() == time.frame && s.is_historical())
+        && maps.input_block != block
+    {
+        maps.block_live_input(block);
+    }
 }

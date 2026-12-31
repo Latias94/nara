@@ -310,9 +310,13 @@ impl App {
                 .iter()
                 .position(|d| d.state_type == source)
                 .ok_or_else(|| invalid_registration::<S>("register all source states first"))?;
-            if self.state_drivers[index].cadence == StateCadence::Fixed {
-                cadence = StateCadence::Fixed;
+            let source_cadence = self.state_drivers[index].cadence;
+            if !sources.is_empty() && cadence != source_cadence {
+                return Err(invalid_registration::<S>(
+                    "derived sources must share one state cadence",
+                ));
             }
+            cadence = source_cadence;
             sources.push(index);
         }
         self.world.remove_resource::<NextState<S>>();
@@ -376,10 +380,11 @@ impl App {
         for index in 0..self.state_drivers.len() {
             let driver = &self.state_drivers[index];
             let refresh = driver.derive.filter(|_| {
-                driver
-                    .sources
-                    .iter()
-                    .any(|&i| self.state_drivers[i].changed)
+                driver.cadence == cadence
+                    && driver
+                        .sources
+                        .iter()
+                        .any(|&i| self.state_drivers[i].changed)
             });
             let result = if let Some(derive) = refresh {
                 derive(self)

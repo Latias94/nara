@@ -406,16 +406,19 @@ fn pass_deltas(a: &[ProfilePassTiming], b: &[ProfilePassTiming]) -> Vec<ProfileP
     let mut pairs = BTreeMap::new();
     for (side, passes) in [a, b].into_iter().enumerate() {
         let mut counts = BTreeMap::new();
+        let mut path = Vec::new();
         for pass in passes {
-            let key = (pass.depth, &pass.parent, &pass.name);
-            let occurrence = counts.entry(key).or_insert(0);
+            path.truncate(pass.depth as usize);
+            let key = (path.clone(), pass.depth, &pass.parent, &pass.name);
+            let occurrence = counts.entry(key.clone()).or_insert(0);
+            path.push((&pass.name, *occurrence));
             pairs.entry((key, *occurrence)).or_insert([None; 2])[side] = Some(pass.gpu_ns);
             *occurrence += 1;
         }
     }
     pairs
         .into_iter()
-        .map(|(((depth, parent, name), occurrence), [old, new])| {
+        .map(|(((_, depth, parent, name), occurrence), [old, new])| {
             let mut gpu_ns = ProfileDelta::new(old, new);
             // Both frames were measured. Added/removed scopes contribute their entire cost.
             gpu_ns.delta = Some(i128::from(new.unwrap_or(0)) - i128::from(old.unwrap_or(0)));
@@ -486,3 +489,30 @@ pub fn diff_profile_snapshots(
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn sibling_reordering_preserves_draw_scope() {
+    let tree = |roots: [(&str, u64); 2]| {
+        roots
+            .into_iter()
+            .flat_map(|(root, ns)| {
+                [
+                    (root, None),
+                    ("Lighting", Some(root)),
+                    ("Draw", Some("Lighting")),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(move |(depth, (name, parent))| ProfilePassTiming {
+                    name: name.into(),
+                    parent: parent.map(String::from),
+                    depth: depth as u32,
+                    gpu_ns: ns,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let deltas = pass_deltas(&tree([("A", 10), ("B", 90)]), &tree([("B", 90), ("A", 10)]));
+    assert_eq!(deltas.len(), 6);
+    assert!(deltas.iter().all(|d| d.gpu_ns.delta == Some(0)));
+}

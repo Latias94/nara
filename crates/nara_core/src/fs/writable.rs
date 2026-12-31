@@ -55,7 +55,12 @@ impl SafeDir {
             }
             result => result?,
         };
-        Ok(Self { handle, list: true })
+        Ok(Self {
+            #[cfg(feature = "journal-fs")]
+            publication: Default::default(),
+            handle,
+            list: true,
+        })
     }
 
     /// Opens a regular lock file beneath this directory. The file is never truncated.
@@ -245,16 +250,50 @@ impl StagedFile<'_> {
 
     /// Publishes the already-opened staging file with an atomic rename or creation.
     pub fn publish(&mut self, name: &str, replace: bool) -> io::Result<()> {
+        self.publish_in(self.directory, name, replace)
+    }
+
+    // A validated stage may have been opened through an equivalent directory
+    // handle. Enroll it with the handle owning the transaction.
+    pub(super) fn publish_in(
+        &mut self,
+        directory: &SafeDir,
+        name: &str,
+        replace: bool,
+    ) -> io::Result<()> {
         self.verify()?;
-        self.directory
-            .publish_staging(self.owner(), &self.name, name, replace)?;
+        #[cfg(feature = "journal-fs")]
+        let record = !self.published;
+        #[cfg(feature = "journal-fs")]
+        let replace = if record {
+            super::journal::prepare_publish(directory, name, Some(&mut self.file), replace)?
+        } else {
+            replace
+        };
+        directory.publish_staging(self.owner(), &self.name, name, replace)?;
         self.name = name.to_owned();
         self.published = true;
-        self.verify()
+        self.verify()?;
+        #[cfg(feature = "journal-fs")]
+        if record {
+            super::journal::complete_publish(directory, name)?;
+        }
+        Ok(())
     }
 
     /// Removes the opened file by identity.
     pub fn remove(self) -> io::Result<()> {
+        #[cfg(feature = "journal-fs")]
+        if self.published {
+            self.verify()?;
+            super::journal::prepare_publish(self.directory, &self.name, None, true)?;
+            self.directory.remove_staging(self.owner(), &self.name)?;
+            return super::journal::complete_publish(self.directory, &self.name);
+        }
+        self.remove_verified()
+    }
+
+    pub(super) fn remove_verified(self) -> io::Result<()> {
         self.verify()?;
         self.directory.remove_staging(self.owner(), &self.name)
     }

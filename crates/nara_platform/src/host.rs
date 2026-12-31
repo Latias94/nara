@@ -54,9 +54,34 @@ impl Queues {
             self.stats.duplicate_callbacks += 1
         }
     }
+    fn synchronize(&mut self, provider: &str, generation: u64, adapter: &dyn PlatformAdapter) {
+        if self
+            .accounts
+            .get(provider)
+            .is_some_and(|a| a.generation == generation)
+        {
+            return;
+        }
+        self.switch(provider);
+        self.accounts.insert(
+            provider.to_owned(),
+            std::sync::Arc::new(crate::lobby::Account {
+                provider: provider.to_owned(),
+                generation,
+                clock: adapter.account_clock(),
+            }),
+        );
+    }
     fn switch(&mut self, provider: &str) {
         self.accounts.remove(provider);
         self.ingress.overlays.reset(provider);
+        for event in &mut self.ingress.events {
+            if let PlatformEvent::Completed(id, result) = event
+                && id.provider_id == provider
+            {
+                *result = Err(PlatformError::StaleAccount);
+            }
+        }
         self.ingress.events.retain(|event| {
             !matches!(event, PlatformEvent::JoinRequested(request) if request.provider == provider)
         });
@@ -99,15 +124,16 @@ impl PlatformHost {
     }
     pub fn register(&mut self, mut adapter: Box<dyn PlatformAdapter>) -> Result<(), PlatformError> {
         let p = adapter.provider();
-        if p.is_empty() {
+        if p.is_empty() || p.len() > 256 {
             return Err(PlatformError::InvalidAdapter);
         }
         if self.adapters.contains_key(&p) {
             return Err(PlatformError::DuplicateProvider);
         }
-        self.snapshot
-            .0
-            .insert(p.clone(), adapter::validate(adapter.as_mut())?);
+        let capabilities = adapter::validate(adapter.as_mut())?;
+        self.queues
+            .synchronize(&p, capabilities.account_generation, adapter.as_ref());
+        self.snapshot.0.insert(p.clone(), capabilities);
         self.adapters.insert(p, adapter);
         Ok(())
     }
@@ -135,8 +161,18 @@ impl PlatformHost {
     /// Move completions only into empty ECS capacity. Overlay state is always projected.
     pub fn stage_ingress(&mut self, into: &mut PlatformIngress) {
         for (provider, adapter) in &self.adapters {
-            if self.snapshot.get(provider).account_generation != adapter.account_generation() {
-                self.queues.switch(provider);
+            let generation = adapter.account_generation();
+            self.queues
+                .synchronize(provider, generation, adapter.as_ref());
+            if self.snapshot.get(provider).account_generation != generation {
+                // No capabilities from the previous account survive projection.
+                self.snapshot.0.insert(
+                    provider.clone(),
+                    ProviderCapabilities {
+                        account_generation: generation,
+                        ..Default::default()
+                    },
+                );
             }
         }
         self.queues.ingress.prune_invites();
@@ -218,16 +254,7 @@ impl PlatformHost {
         providers.rotate_left(self.cursor);
         for (p, a) in providers {
             let generation = a.account_generation();
-            if self.snapshot.get(p).account_generation != generation {
-                self.queues.switch(p)
-            }
-            self.queues.accounts.entry(p.clone()).or_insert_with(|| {
-                std::sync::Arc::new(crate::lobby::Account {
-                    provider: p.clone(),
-                    generation,
-                    clock: a.account_clock(),
-                })
-            });
+            self.queues.synchronize(p, generation, a.as_ref());
             let mut sink = PlatformEventSink {
                 provider: p,
                 generation,
@@ -238,14 +265,14 @@ impl PlatformHost {
                 result = Err(error)
             }
             budget.max_events = sink.remaining();
-            if generation != a.account_generation() {
-                self.queues.switch(p)
-            }
             match adapter::validate(a.as_mut()) {
                 Ok(c) => {
+                    self.queues.synchronize(p, c.account_generation, a.as_ref());
                     self.snapshot.0.insert(p.clone(), c);
                 }
                 Err(e) => {
+                    self.queues
+                        .synchronize(p, a.account_generation(), a.as_ref());
                     self.snapshot.0.remove(p);
                     result = Err(e)
                 }

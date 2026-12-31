@@ -233,6 +233,17 @@ impl FrameTime {
             render_fixed.active_frame = None;
             get_mut::<RenderTime>(world)?.update_from_fixed(&render_fixed);
         } else {
+            // A paused or exact boundary must leave any suspended elapsed batch
+            // intact. Only elapsed ticks consume the reservation.
+            if !self.resuming
+                && self.exact_step.is_none()
+                && self.fixed.catch_up_policy == FixedCatchUpPolicy::PreserveDebt
+            {
+                debug_assert!(
+                    self.fixed.unfinished
+                        >= self.steps.saturating_sub(self.fixed.steps_this_frame())
+                );
+            }
             self.fixed.finish_frame(self.exact_step.is_some());
             *get_mut::<FixedTime>(world)? = self.fixed;
             if self.exact_step.is_none() {

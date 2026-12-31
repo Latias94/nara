@@ -271,9 +271,15 @@ impl ActionState {
             _ => true,
         });
         pending.relative_tail_open = false;
-        pending.buffer_discards.extend(discarded);
-        pending.buffer_discards.extend(changed.keys().copied());
-        pending.overflowed |= pending.buffer_discards.len() > MAX_SEAT_ACTION_MAPS;
+        for seat in discarded.into_iter().chain(changed.keys().copied()) {
+            if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
+                && !pending.buffer_discards.contains(&seat)
+            {
+                pending.overflowed = true;
+                break;
+            }
+            pending.buffer_discards.insert(seat);
+        }
     }
 
     fn reconcile_layers(&mut self, maps: &ActionMaps) {
@@ -391,7 +397,7 @@ impl ActionState {
         });
         // Multiple display frames may precede a fixed tick. A modal cancels
         // queued taps and motion, retaining only a release of a prior tick's hold.
-        if !maps.context_stack().is_empty() {
+        if maps.input_block.is_some() || !maps.context_stack().is_empty() {
             let pending = self.edges.pending.get_or_insert_default();
             for seat in maps.blocked_gameplay_seats() {
                 if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS

@@ -45,6 +45,7 @@ pub struct GamepadDevice {
     pub(super) layout: GamepadLayout,
     pub(super) route: Option<GamepadRoute>,
     pub(super) emitted_route: Option<GamepadRoute>,
+    pub(super) pending_stop: super::rumble::PendingStop,
     pub(super) native: DeviceId,
     pub(super) supports_rumble: bool,
     pub(super) hardware_deadzones: [f32; 4],

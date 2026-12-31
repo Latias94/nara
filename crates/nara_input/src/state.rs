@@ -44,10 +44,12 @@ pub const MAX_SEAT_ACTION_MAPS: usize = 64;
 pub struct ActionMaps {
     pub(crate) routing_owner: crate::BindingRevision,
     maps: BTreeMap<InputSeatId, ActionMap>,
+    pub(crate) input_block: Option<nara_app::SessionPauseMode>,
     stack: InputContextStack,
     pub(crate) navigation: crate::navigation::NavigationBindings,
     pub(crate) barriers: BTreeMap<InputSeatId, InputCancellationBarrier>,
     context_revision: crate::BindingRevision,
+    retired_through: crate::BindingRevision,
     seat_revisions: BTreeMap<InputSeatId, crate::BindingRevision>,
 }
 
@@ -61,13 +63,19 @@ impl ActionMaps {
     /// Installs an owned map for the default seat.
     #[must_use]
     pub fn new(primary: ActionMap) -> Self {
+        let routing_owner = next_revision();
         Self {
-            routing_owner: next_revision(),
+            routing_owner,
+            input_block: None,
             maps: BTreeMap::from([(InputSeatId::PRIMARY, primary)]),
-            stack: InputContextStack::default(),
+            stack: InputContextStack {
+                owner: routing_owner,
+                ..Default::default()
+            },
             navigation: Default::default(),
             barriers: Default::default(),
             context_revision: Default::default(),
+            retired_through: Default::default(),
             seat_revisions: Default::default(),
         }
     }
@@ -139,6 +147,7 @@ impl ActionMaps {
         let mut removed = self.maps.remove(&seat)?;
         removed.routing.take();
         self.seat_revisions.insert(seat, next_revision());
+        self.reclaim_inactive();
         Some(removed)
     }
 }
@@ -427,7 +436,7 @@ impl InputContextLayer {
 
 /// Opaque handle scoped to one action map collection and its timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InputContextToken(u64);
+pub struct InputContextToken(crate::BindingRevision, u64);
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -439,6 +448,7 @@ struct Entry {
 /// Cloneable routing checkpoint. Bindings and live hardware stay with their seat maps.
 #[derive(Debug, Clone, Default)]
 pub struct InputContextStack {
+    owner: crate::BindingRevision,
     entries: Vec<Entry>,
     next: u64,
 }
@@ -493,7 +503,7 @@ impl ActionMaps {
             return Ok(None);
         }
         self.stack.next = next;
-        let token = InputContextToken(next);
+        let token = InputContextToken(self.routing_owner, next);
         let scope = layer.seat;
         self.stack.entries.push(Entry {
             layer,
@@ -525,20 +535,61 @@ impl ActionMaps {
 
     /// Restore routing while keeping abandoned handles retired. Token numbers
     /// are local bookkeeping and never participate in priority or recorded input.
-    pub fn restore_context_stack(&mut self, mut stack: InputContextStack) {
+    pub fn restore_context_stack(&mut self, mut stack: InputContextStack) -> bool {
+        if stack.owner != self.routing_owner {
+            return false;
+        }
         stack.next = stack.next.max(self.stack.next);
         self.stack = stack;
         self.routing_changed(None);
+        true
     }
 
     pub(crate) fn seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
         self.maps.keys().copied()
     }
     pub(crate) fn context_revision(&self, seat: InputSeatId) -> crate::BindingRevision {
-        self.seat_revisions
-            .get(&seat)
-            .copied()
-            .unwrap_or(self.context_revision)
+        self.seat_revisions.get(&seat).copied().unwrap_or_else(|| {
+            if self.maps.contains_key(&seat) {
+                self.context_revision
+            } else {
+                self.retired_through.max(self.context_revision)
+            }
+        })
+    }
+    pub(crate) fn block_live_input(&mut self, mode: Option<nara_app::SessionPauseMode>) {
+        self.input_block = mode;
+        self.routing_changed(None);
+    }
+
+    // The primary seat belongs to the local host. During network play the
+    // other seats can be supplied by peers on the same fixed timeline.
+    fn policy_blocks(&self, seat: InputSeatId) -> bool {
+        self.input_block.is_some_and(|mode| {
+            mode != nara_app::SessionPauseMode::MultiplayerKeepSim || seat == InputSeatId::PRIMARY
+        })
+    }
+    // An absent map has no bindings to reactivate. Its next installation gets
+    // a fresh generation. A shared watermark fences pulses from retired seats.
+    fn reclaim_inactive(&mut self) {
+        let active = |seat: &InputSeatId| {
+            self.maps.contains_key(seat)
+                || *seat == InputSeatId::PRIMARY
+                || self
+                    .stack
+                    .entries
+                    .iter()
+                    .any(|e| e.layer.seat == Some(*seat))
+        };
+        self.seat_revisions.retain(|seat, rev| {
+            if active(seat) {
+                true
+            } else {
+                self.retired_through = self.retired_through.max(*rev);
+                false
+            }
+        });
+        self.barriers.retain(|seat, _| active(seat));
     }
     fn routing_changed(&mut self, scope: Option<InputSeatId>) {
         for (&seat, map) in &mut self.maps {
@@ -586,6 +637,7 @@ impl ActionMaps {
                 );
             }
         }
+        self.reclaim_inactive();
     }
     fn entry(&self, seat: InputSeatId, context: &ActionContext) -> Option<&Entry> {
         self.stack
@@ -627,17 +679,19 @@ impl ActionMaps {
     }
 
     pub(crate) fn blocked(&self, seat: InputSeatId, context: &ActionContext) -> bool {
-        self.stack.entries.iter().any(|e| {
-            let layer = &e.layer;
-            layer.policy == ModalPolicy::BlockLower
-                && layer.seat.is_none_or(|s| s == seat)
-                && layer.context != *context
-                && (layer.context.as_str() == crate::NAVIGATION_CONTEXT
-                    || self.get(seat).is_some_and(|map| {
-                        map.definition().context_index(&layer.context).is_some()
-                    }))
-                && (std::cmp::Reverse(layer.priority), &layer.context) < self.order(seat, context)
-        })
+        self.policy_blocks(seat)
+            || self.stack.entries.iter().any(|e| {
+                let layer = &e.layer;
+                layer.policy == ModalPolicy::BlockLower
+                    && layer.seat.is_none_or(|s| s == seat)
+                    && layer.context != *context
+                    && (layer.context.as_str() == crate::NAVIGATION_CONTEXT
+                        || self.get(seat).is_some_and(|map| {
+                            map.definition().context_index(&layer.context).is_some()
+                        }))
+                    && (std::cmp::Reverse(layer.priority), &layer.context)
+                        < self.order(seat, context)
+            })
     }
 
     pub(crate) fn effective_token(
@@ -677,4 +731,23 @@ pub(crate) fn next_revision() -> crate::BindingRevision {
         NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .expect("input revision exhausted"),
     )
+}
+
+#[test]
+fn seat_churn_reclaims_inactive_generations() {
+    let mut maps = ActionMaps::default();
+    for id in 2..2000 {
+        let seat = InputSeatId::new(id);
+        maps.insert(seat, ActionMap::default()).unwrap();
+        maps.remove(seat).unwrap();
+        let token = maps
+            .push_context(
+                InputContextLayer::new(ActionContext::navigation(), 1, ModalPolicy::BlockLower)
+                    .for_seat(seat),
+            )
+            .unwrap();
+        assert!(maps.pop_context(token));
+    }
+    assert!(maps.barriers.is_empty());
+    assert!(maps.seat_revisions.is_empty());
 }

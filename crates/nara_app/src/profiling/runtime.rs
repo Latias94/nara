@@ -428,7 +428,7 @@ impl RuntimeTelemetry {
 #[cfg(feature = "profiling")]
 #[derive(Default)]
 pub(crate) struct Invocation {
-    pool: OnceLock<Arc<SpanRecorder>>,
+    pool: std::sync::RwLock<Option<Arc<SpanRecorder>>>,
     frame: AtomicU64,
     context: AtomicU32,
     schedule: OnceLock<u32>,
@@ -452,17 +452,22 @@ impl Invocation {
         id
     }
     pub fn publish(&self, world: &mut World) -> Option<SpanGuard<'_>> {
-        let mut t = world.get_resource_mut::<RuntimeTelemetry>()?;
-        self.pool.get_or_init(|| t.pool.clone());
-        if self.names_dirty.load(Acquire) && self.names_dirty.swap(false, AcqRel) {
-            for (id, name) in self
-                .names
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain(..)
-            {
+        let mut binding = self.pool.write().unwrap_or_else(|e| e.into_inner());
+        let Some(mut t) = world.get_resource_mut::<RuntimeTelemetry>() else {
+            *binding = None;
+            return None;
+        };
+        let changed = binding.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &t.pool));
+        if changed {
+            *binding = Some(t.pool.clone());
+        }
+        drop(binding);
+        if changed || self.names_dirty.load(Acquire) {
+            let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+            self.names_dirty.store(false, Release);
+            for (id, name) in names.iter() {
                 if t.names.len() < 8192 {
-                    t.names.insert(id, name);
+                    t.names.entry(*id).or_insert_with(|| name.clone());
                 }
             }
         }
@@ -478,21 +483,25 @@ impl Invocation {
             static ORIGIN: OnceLock<Instant> = OnceLock::new();
             ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as u64
         }
-        self.pool.get()?.begin(
-            SpanRecord {
-                frame_sequence: self.frame.load(Acquire),
-                context_id: self.context.load(Relaxed),
-                parent_id: if flags == 0 {
-                    0
-                } else {
-                    self.parent.load(Acquire)
+        self.pool
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?
+            .begin_owned(
+                SpanRecord {
+                    frame_sequence: self.frame.load(Acquire),
+                    context_id: self.context.load(Relaxed),
+                    parent_id: if flags == 0 {
+                        0
+                    } else {
+                        self.parent.load(Acquire)
+                    },
+                    name_id,
+                    flags,
+                    ..Default::default()
                 },
-                name_id,
-                flags,
-                ..Default::default()
-            },
-            now,
-        )
+                now,
+            )
     }
 }
 
@@ -524,7 +533,14 @@ mod tests {
             .unwrap();
         app.add_systems(CoreStage::Update, || {}).unwrap();
         app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let first = app.world().resource::<RuntimeTelemetry>().pool.clone();
+        app.world_mut()
+            .unwrap()
+            .insert_resource(RuntimeTelemetry::default());
+        app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        first.drain(|_| panic!("span published to retired recorder"));
         let t = app.world().resource::<RuntimeTelemetry>();
+        assert!(!t.names.is_empty());
         let key = t.frame.unwrap();
         assert!(t.spans.iter().all(|s| s.frame_sequence == key.sequence));
         assert!(

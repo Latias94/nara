@@ -19,9 +19,10 @@ pub enum PlatformEvent {
 #[derive(Default, Clone, Resource)]
 pub struct OverlayStateTable {
     pub sequence: u64,
-    open: BTreeMap<(String, String), u64>,
+    open: std::sync::Arc<BTreeMap<(String, String), u64>>,
 }
 impl OverlayStateTable {
+    pub const CAPACITY: usize = 256;
     pub fn active(&self) -> bool {
         !self.open.is_empty()
     }
@@ -32,7 +33,10 @@ impl OverlayStateTable {
     }
     pub(crate) fn reset(&mut self, provider: &str) {
         let n = self.open.len();
-        self.open.retain(|(p, _), _| p != provider);
+        if !self.open.keys().any(|(p, _)| p == provider) {
+            return;
+        }
+        std::sync::Arc::make_mut(&mut self.open).retain(|(p, _), _| p != provider);
         if n != self.open.len() {
             self.sequence += 1
         }
@@ -108,11 +112,21 @@ impl PlatformEventSink<'_> {
             return Ok(());
         }
         let table = &mut self.queues.ingress.overlays;
+        if user.len() > 256 {
+            return Err(PlatformError::InvalidAdapter);
+        }
         let key = (self.provider.to_owned(), user);
+        if table.open.contains_key(&key) == open {
+            return Ok(());
+        }
+        if open && table.open.len() >= OverlayStateTable::CAPACITY {
+            return Err(PlatformError::QueueFull);
+        }
+        let entries = std::sync::Arc::make_mut(&mut table.open);
         let changed = if open {
-            table.open.insert(key, generation).is_none()
+            entries.insert(key, generation).is_none()
         } else {
-            table.open.remove(&key).is_some()
+            entries.remove(&key).is_some()
         };
         if changed {
             table.sequence += 1
@@ -144,4 +158,30 @@ impl PlatformEventSink<'_> {
             }));
         Ok(())
     }
+}
+
+#[test]
+fn overlay_capacity_and_shared_projection() {
+    let mut queues = crate::host::Queues::default();
+    let mut sink = PlatformEventSink {
+        provider: "sdk",
+        generation: 1,
+        remaining: 300,
+        queues: &mut queues,
+    };
+    for i in 0..OverlayStateTable::CAPACITY {
+        sink.overlay(1, i.to_string(), true).unwrap();
+    }
+    assert_eq!(
+        sink.overlay(1, "extra".into(), true),
+        Err(PlatformError::QueueFull)
+    );
+    let prior = sink.queues.ingress.overlays.clone();
+    sink.overlay(1, "0".into(), true).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &prior.open,
+        &sink.queues.ingress.overlays.open
+    ));
+    sink.overlay(1, "0".into(), false).unwrap();
+    assert_eq!(prior.open.len(), OverlayStateTable::CAPACITY);
 }

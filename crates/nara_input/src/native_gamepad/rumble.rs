@@ -49,16 +49,31 @@ pub(super) fn apply_native_rumble(
         }
     }
 }
+/// One coalescing stop slot per connected device, independent of seat assignment.
+#[derive(Default, Debug)]
+pub(super) struct PendingStop(bool);
+impl PendingStop {
+    pub(super) fn request(&mut self) {
+        self.0 = true;
+    }
+    pub(super) fn take_live(&mut self, suppressed: bool) -> bool {
+        !suppressed && std::mem::take(&mut self.0)
+    }
+}
+
 pub(super) fn dispatch(
     native: NonSendMut<NativeGamepads>,
-    devices: Res<GamepadDevices>,
+    mut devices: nara_ecs::ResMut<GamepadDevices>,
     mixer: Res<crate::HapticsMixer>,
 ) {
     let mut native = native.0.borrow_mut();
     let Some(backend) = native.backend.as_mut() else {
         return;
     };
-    for d in devices.connected() {
+    for d in &mut devices.devices {
+        if d.pending_stop.take_live(mixer.frame_suppressed()) {
+            backend.stop_rumble(d);
+        }
         dispatch_device(&mixer, d.id(), |submission| match submission {
             Some(GamepadRumble::Pulse {
                 strong,
@@ -223,6 +238,29 @@ mod tests {
     use super::*;
     use crate::MAX_GAMEPAD_RUMBLE_DURATION;
 
+    #[test]
+    fn suppressed_reroutes_coalesce_until_first_live_dispatch() {
+        let mut pending = PendingStop::default();
+        let mut mixer = crate::HapticsMixer::default();
+        mixer.set_speculative(true);
+        for seat in 1..20 {
+            mixer.route_device(
+                1,
+                1,
+                InputSeatId::new(seat),
+                crate::HapticCapability::Available,
+            );
+            mixer.disconnect(1, 1);
+            pending.request();
+            mixer.finish_frame();
+            assert!(!pending.take_live(mixer.frame_suppressed()));
+        }
+        mixer.set_speculative(false);
+        mixer.end_replay_fence();
+        mixer.finish_frame();
+        assert!(pending.take_live(mixer.frame_suppressed()));
+        assert!(!pending.take_live(false));
+    }
     #[test]
     fn replay_defers_hardware_stop_until_the_first_live_dispatch() {
         use crate::{

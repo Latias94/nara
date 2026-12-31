@@ -14,7 +14,7 @@ pub(crate) use native::sync_directory_handle;
 pub use native::verify_filesystem_path;
 #[cfg(any(unix, windows))]
 pub use native::{
-    DirAssetSource, lock_file_exclusive_with_timeout, lock_file_shared_with_timeout,
+    CommitPhase, DirAssetSource, lock_file_exclusive_with_timeout, lock_file_shared_with_timeout,
     open_and_read_bounded, open_regular, read_bounded, sync_file_path, sync_parent_directory,
     wait_for_lock, write_atomic, write_atomic_ephemeral,
 };

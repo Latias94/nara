@@ -322,8 +322,21 @@ impl App {
         started_at: Instant,
         poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        // A live service may be the only consumer able to reopen a full gate.
+        // A blocked drive consumes neither elapsed time nor frame input.
+        let mut run_services = poll_services;
         if time.steps > 0 && !self.fixed_tick_admitted() {
-            return self.blocked_fixed_outcome();
+            if poll_services {
+                self.frame_schedule(CoreStage::TaskUpdate)?;
+                run_services = false;
+            }
+            if !self.fixed_tick_admitted() {
+                let mut outcome = self.blocked_fixed_outcome()?;
+                if poll_services {
+                    outcome.exit = time::get_mut::<AppExitRequests>(&mut self.world)?.0.take();
+                }
+                return Ok(outcome);
+            }
         }
         time.start(&mut self.world, started_at, !poll_services);
         #[cfg(feature = "telemetry")]
@@ -334,7 +347,7 @@ impl App {
             self.run_fixed_ticks(&mut time, false)?
         } else if time.is_exact() {
             let intent = (|| {
-                if poll_services {
+                if run_services {
                     self.frame_schedule(CoreStage::TaskUpdate)?;
                 }
                 self.frame_schedule(FrameIntent)
@@ -347,7 +360,7 @@ impl App {
         } else {
             let mut status = RuntimeFrameStatus::default();
             for stage in CoreStage::ALL {
-                if !poll_services && stage == CoreStage::TaskUpdate {
+                if !run_services && stage == CoreStage::TaskUpdate {
                     continue;
                 }
                 if stage == CoreStage::FixedUpdate {
@@ -507,4 +520,101 @@ fn require_runtime_schedules(world: &mut World) -> Result<(), RuntimeFault> {
         RuntimeFaultKind::RuntimeAuthority,
         "nara.app.schedules-removed",
     ))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::{
+        AppExit, FixedCatchUpPolicy, FixedTime, RuntimeTimeContinuation, RuntimeTimeSettings,
+    };
+    #[derive(nara_ecs::Resource, Default)]
+    struct Pump(usize);
+    #[test]
+    fn blocked_live_drives_pump_once_and_deliver_exit() {
+        for release in [false, true] {
+            let mut app = App::new();
+            app.init_resource::<Pump>().unwrap();
+            app.add_systems(CoreStage::TaskUpdate, |mut p: nara_ecs::ResMut<Pump>| {
+                p.0 += 1
+            })
+            .unwrap();
+            if release {
+                app.add_fixed_tick_gate(|w| w.resource::<Pump>().0 > 0);
+            } else {
+                app.add_fixed_tick_gate(|_| false);
+                app.world.resource_mut::<AppExitRequests>().request_exit();
+            }
+            let outcome = app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            assert_eq!(outcome.status.fixed_steps, u32::from(release));
+            assert_eq!(outcome.exit, (!release).then_some(AppExit::Requested));
+            assert_eq!(app.world.resource::<Pump>().0, 1);
+        }
+    }
+    #[test]
+    fn replay_bypasses_the_service_pump_and_elapsed_gate_rechecks_it_once() {
+        let mut app = App::new();
+        app.init_resource::<Pump>().unwrap();
+        app.add_systems(CoreStage::TaskUpdate, |mut p: nara_ecs::ResMut<Pump>| {
+            p.0 += 1
+        })
+        .unwrap();
+        app.add_fixed_tick_gate(|w| w.resource::<Pump>().0 > 0);
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        assert_eq!(
+            app.replay_fixed_frame(step, NonZeroU32::MIN)
+                .unwrap()
+                .status
+                .fixed_steps,
+            0
+        );
+        assert_eq!(app.world.resource::<Pump>().0, 0);
+        assert_eq!(app.update_with_delta(step).unwrap().status.fixed_steps, 1);
+        assert_eq!(app.world.resource::<Pump>().0, 1);
+    }
+    #[test]
+    fn interrupted_batch_is_resumable_without_charging_settled_debt() {
+        let mut app = App::new();
+        let step = Duration::from_millis(10);
+        app.world.insert_resource(
+            FixedTime::new(step)
+                .unwrap()
+                .with_max_steps_per_frame(4)
+                .unwrap()
+                .with_max_debt_steps(1)
+                .unwrap()
+                .with_catch_up_policy(FixedCatchUpPolicy::PreserveDebt),
+        );
+        app.add_fixed_tick_gate(|w| {
+            w.resource::<FixedTime>().tick() != 1 || w.contains_resource::<Pump>()
+        });
+        let outcome = app.update_with_delta(step * 5).unwrap();
+        assert_eq!(outcome.status.fixed_steps, 1);
+        let fixed = app.world.resource::<FixedTime>();
+        let continuation = RuntimeTimeContinuation::from_clocks(
+            app.world.resource::<RuntimeTimeSettings>(),
+            fixed,
+        )
+        .unwrap();
+        assert_eq!(continuation.debt(), step);
+        assert_eq!(continuation.unfinished_steps(), 3);
+        let clock = app.capture_fixed_clock().unwrap();
+        assert_eq!(
+            crate::FixedClockSnapshot::try_from_parts(clock.parts()).unwrap(),
+            clock
+        );
+        continuation.apply(&mut app.world).unwrap();
+        app.world.insert_resource(Pump::default());
+        assert_eq!(
+            app.update_with_delta(step * 2).unwrap().status.fixed_steps,
+            4
+        );
+        assert_eq!(
+            app.update_with_delta(Duration::ZERO)
+                .unwrap()
+                .status
+                .fixed_tick,
+            7
+        );
+    }
 }

@@ -30,6 +30,8 @@ mod devices;
 #[cfg(any(windows, target_os = "linux"))]
 mod gilrs;
 mod rumble;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod sampling;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 #[cfg(target_arch = "wasm32")]
@@ -327,6 +329,7 @@ fn connect(
         layout: info.layout,
         route: config.default_route,
         emitted_route: None,
+        pending_stop: Default::default(),
         native: info.id,
         supports_rumble: info.supports_rumble,
         hardware_deadzones: info.hardware_deadzones,
@@ -370,11 +373,11 @@ fn update_route(
     }
     if let Some(route) = device.emitted_route {
         mixer.disconnect(device.id(), device.id());
-        if !mixer.suppressed() {
+        // A logical route change must not retire the physical actuator.
+        device.pending_stop.request();
+        if device.pending_stop.take_live(mixer.suppressed()) {
             backend.stop_rumble(device);
         }
-        #[cfg(target_arch = "wasm32")]
-        backend.retire(device);
         send(output, route, device.id(), GamepadInputKind::Disconnected);
     }
     if let Some(route) = device.route {

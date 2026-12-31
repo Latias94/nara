@@ -38,6 +38,20 @@ pub trait PlatformAdapter: PlatformEventSource {
 pub(crate) fn validate(
     adapter: &mut dyn PlatformAdapter,
 ) -> Result<ProviderCapabilities, PlatformError> {
+    // Retry once when capability collection straddles an SDK account switch.
+    for _ in 0..2 {
+        let generation = adapter.account_generation();
+        let c = capabilities(adapter)?;
+        if adapter.account_generation() == generation {
+            return Ok(ProviderCapabilities {
+                capabilities: c,
+                account_generation: generation,
+            });
+        }
+    }
+    Err(PlatformError::StaleAccount)
+}
+fn capabilities(adapter: &mut dyn PlatformAdapter) -> Result<PlatformCapabilities, PlatformError> {
     let c = adapter.capabilities();
     use CapabilityStatus::Available;
     if (c.identity == Available && adapter.identity().is_none())
@@ -48,8 +62,5 @@ pub(crate) fn validate(
     {
         return Err(PlatformError::InvalidAdapter);
     }
-    Ok(ProviderCapabilities {
-        capabilities: c,
-        account_generation: adapter.account_generation(),
-    })
+    Ok(c)
 }

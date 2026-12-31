@@ -96,6 +96,36 @@ impl FixedClockSnapshot {
             max_debt_steps: parts.max_debt_steps,
             catch_up_policy: parts.catch_up_policy,
             pending: parts.pending,
+            unfinished: if parts.catch_up_policy == FixedCatchUpPolicy::PreserveDebt {
+                // Portable clock parts carry the total duration. Rebuild the
+                // unconsumed frame reservation before classifying settled debt.
+                let whole = parts.pending.as_nanos() / parts.timestep.as_nanos();
+                let interrupted = if parts.steps_this_frame > 0
+                    && !parts.capped_this_frame
+                    && parts.delta == parts.timestep
+                {
+                    whole.min(u128::from(
+                        parts
+                            .max_steps_per_frame
+                            .get()
+                            .saturating_sub(parts.steps_this_frame),
+                    ))
+                } else {
+                    0
+                };
+                u32::try_from(
+                    whole
+                        .saturating_sub(u128::from(parts.max_debt_steps.get()))
+                        .max(interrupted),
+                )
+                .map_err(|_| {
+                    FixedCheckpointError::InvalidClockSnapshot(
+                        "interrupted batch exceeds tick range",
+                    )
+                })?
+            } else {
+                0
+            },
             scaled_remainder: parts.scaled_remainder,
             delta: parts.delta,
             elapsed: parts.elapsed,
