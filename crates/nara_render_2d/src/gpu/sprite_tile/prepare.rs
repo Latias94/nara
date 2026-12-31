@@ -692,13 +692,9 @@ impl NativeScene {
                 Some(material),
             )
         } else {
-            let pipelines = self.pipelines.stock(
-                ctx.device,
-                ctx.pipeline_cache(),
-                &self.textures.layout,
-                key,
-                self.frame,
-            )?;
+            let pipelines =
+                self.pipelines
+                    .stock(ctx.gpu_context(), &self.textures.layout, key, self.frame)?;
             let texture = original
                 .then(|| {
                     self.textures.bind_texture(

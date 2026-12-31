@@ -407,7 +407,11 @@ impl TaaPass {
         kernel.draw(
             context,
             false,
-            (&current, [0, 0, extent.width, extent.height]),
+            (
+                &current,
+                [0, 0, extent.width, extent.height],
+                crate::Coverage::Full,
+            ),
             [
                 scene,
                 depth,
@@ -419,7 +423,11 @@ impl TaaPass {
         kernel.draw(
             context,
             true,
-            (graph.write(0)?.target.view, uniform.scissor()),
+            (
+                graph.write(0)?.target.view,
+                uniform.scissor(),
+                crate::Coverage::Viewport,
+            ),
             [&current, depth, velocity, scene, scene],
         );
         context.mark_history_written(id, TAA_HISTORY);
@@ -511,7 +519,11 @@ impl MotionBlurPass {
             kernel.draw(
                 context,
                 false,
-                (graph.write(0)?.target.view, uniform.scissor()),
+                (
+                    graph.write(0)?.target.view,
+                    uniform.scissor(),
+                    crate::Coverage::Viewport,
+                ),
                 [scene, depth, velocity, scene, scene],
             );
             return Ok(());
@@ -527,13 +539,18 @@ impl MotionBlurPass {
                     view.viewport.physical_width.div_ceil(tile_size),
                     view.viewport.physical_height.div_ceil(tile_size),
                 ],
+                crate::Coverage::Full,
             ),
             [scene, depth, velocity, scene, scene],
         );
         kernel.draw(
             context,
             false,
-            (graph.write(0)?.target.view, uniform.scissor()),
+            (
+                graph.write(0)?.target.view,
+                uniform.scissor(),
+                crate::Coverage::Viewport,
+            ),
             [scene, depth, velocity, tiles, scene],
         );
         Ok(())
@@ -714,7 +731,11 @@ impl DepthOfFieldPass {
         kernel.draw(
             context,
             false,
-            (graph.write(0)?.target.view, uniform.scissor()),
+            (
+                graph.write(0)?.target.view,
+                uniform.scissor(),
+                crate::Coverage::Viewport,
+            ),
             [scene, depth, gathered[0], gathered[1], scene],
         );
         Ok(())
@@ -865,7 +886,11 @@ impl SsrPass {
         kernel.draw(
             context,
             false,
-            (graph.write(0)?.target.view, uniform.scissor()),
+            (
+                graph.write(0)?.target.view,
+                uniform.scissor(),
+                crate::Coverage::Viewport,
+            ),
             [scene, depth, surface, material, environment, &current],
         );
         context.mark_history_written(id, SSR_HISTORY);

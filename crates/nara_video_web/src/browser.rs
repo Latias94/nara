@@ -6,6 +6,7 @@ use web_sys::VideoFrame;
 // Each generation owns a distinct callback queue. The callbacks never call back
 // into Rust, even if a browser delivers output after close or a rejected flush.
 #[wasm_bindgen(inline_js = r#"
+const progressTimeoutMs=5000;
 export async function probe(codec,w,h) {
   if (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk) return false;
   const r=await VideoDecoder.isConfigSupported({codec,codedWidth:w,codedHeight:h});
@@ -14,7 +15,7 @@ export async function probe(codec,w,h) {
 export function revoke(s) {
   if (!s.active) return;
   s.active=false;
-  s.reserved=0;
+  s.reorder=0;
   s.inFlight.length=0;
   for(const f of s.issued) f.close();
   s.issued.clear();
@@ -22,17 +23,19 @@ export function revoke(s) {
   if(s.decoder.state!=='closed') s.decoder.close();
 }
 export function create(codec,w,h) {
-  const s={active:true,reserved:0,lastProgress:performance.now(),issued:new Set(),inFlight:[],frames:[],credit:3,outputLimit:3,failed:false,draining:false,done:false};
+  const s={active:true,reorder:0,lastProgress:performance.now(),issued:new Set(),inFlight:[],frames:[],credit:3,outputLimit:3,failed:false,draining:false,done:false};
   const fail=()=>{if(s.active){s.failed=true; revoke(s)}};
   s.decoder=new VideoDecoder({output(f){
+    // A hidden Matroska block can still produce a decoded picture. Its private
+    // timestamp is outside the accepted media domain, so it needs no side table.
+    if(f.timestamp===-9007199254740992){f.close();return;}
     if(!s.active) { f.close();return; }
-    if(!s.reserved || s.frames.length+s.issued.size>=s.outputLimit){
+    if(!s.reorder || s.frames.length+s.issued.size>=s.outputLimit){
       s.overflow=true;
       f.close();fail();return;
     }
-    // Each admitted picture reserves a slot through reorder, callback and release.
-    // Dequeue returns compressed bytes only. Flush settles invisible pictures.
-    s.reserved--;
+    // Transfer one display reservation to a delivered frame. Dequeue only frees input.
+    s.reorder--;
     s.lastProgress=performance.now();
     s.frames.push(f);
   },error:fail});
@@ -50,25 +53,46 @@ export function credit(s,n){
   if(!s.started)s.outputLimit=n;
 }
 export function waiting(s){
-  if(s.issued.size && s.frames.length+s.issued.size+s.reserved>=s.outputLimit)return 1;
-  if(!s.draining && !s.reserved && !s.inFlight.length)return 0;
-  return performance.now()-s.lastProgress<5000 ? 2 : 0;
+  // Reorder reservations can still be settled by output or keyframe flush.
+  if(!s.boundary && !s.draining && !s.reorder && !s.inFlight.length &&
+     s.issued.size && s.issued.size>=s.outputLimit)return 1;
+  if(!s.draining && !s.reorder && !s.inFlight.length)return 0;
+  return performance.now()-s.lastProgress<progressTimeoutMs ? 2 : 0;
 }
 export function overflowed(s){return s.overflow===true}
 export function queued(s){return s.inFlight.length}
 export function pending(s){return s.inFlight.reduce((a,p)=>a+p.bytes,0)}
 export function release(s,f){if(s.issued.delete(f)){s.lastProgress=performance.now();f.close()}}
-export function send(s,key,pts,duration,bytes){
+export function send(s,key,pts,duration,bytes,invisible=false){
   if(s.failed || !s.active || s.draining)throw Error('decoder unavailable');
-  if(s.frames.length+s.reserved>=s.credit || s.frames.length+s.issued.size+s.reserved>=s.outputLimit ||
-     queued(s)>=3 || s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608)return false;
-  const init={type:key?'key':'delta',timestamp:pts,data:bytes};
+  if(s.boundary || queued(s)>=3 || s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608)return false;
+  // Once a stalled dependency chain is broken, only a key can restart it.
+  // Consume the intervening deltas within the player's normal pump budget.
+  if(s.awaitKey && !key)return true;
+  const full=s.frames.length+s.reorder>=s.credit || s.frames.length+s.issued.size+s.reorder>=s.outputLimit;
+  if((s.awaitKey && s.reorder) || (!invisible && full)){
+    // If output count was unknown, flush only before an independently decodable key.
+    // Retrying a dependent chunk after flush would violate the WebCodecs contract.
+    if(s.reorder && !s.inFlight.length && !s.frames.length){
+      if(!key){
+        if(performance.now()-s.lastProgress<progressTimeoutMs)return false;
+        s.awaitKey=true;
+        return true;
+      }
+      s.lastProgress=performance.now();s.boundary=s.decoder.flush().then(()=>{
+        if(s.active){s.reorder=0;s.boundary=null;s.lastProgress=performance.now()}
+      },()=>{if(s.active){s.failed=true;revoke(s)}});
+    }
+    return false;
+  }
+  const init={type:key?'key':'delta',timestamp:invisible?-9007199254740992:pts,data:bytes};
   if(duration>0)init.duration=duration;
+  s.awaitKey=false;
   s.started=true;
-  s.reserved++;
+  if(!invisible)s.reorder++;
   s.lastProgress=performance.now();
   s.inFlight.push({bytes:bytes.length});
-  try{s.decoder.decode(new EncodedVideoChunk(init))}catch(e){s.inFlight.pop();s.reserved--;throw e}
+  try{s.decoder.decode(new EncodedVideoChunk(init))}catch(e){s.inFlight.pop();if(!invisible)s.reorder--;throw e}
   return true;
 }
 export function receive(s){if(s.failed)throw Error('decode failed');const f=s.frames.shift();if(f)s.issued.add(f);return f}
@@ -78,7 +102,7 @@ export function drain(s){
     s.draining=true;
     s.lastProgress=performance.now();
     s.decoder.flush().then(
-      ()=>{if(s.active){s.inFlight.length=0;s.reserved=0;s.done=true}},
+      ()=>{if(s.active){s.inFlight.length=0;s.reorder=0;s.done=true}},
       ()=>{if(s.active){s.failed=true;revoke(s)}}
     );
   }
@@ -105,6 +129,7 @@ extern "C" {
         pts: f64,
         duration: f64,
         bytes: &[u8],
+        invisible: bool,
     ) -> Result<bool, JsValue>;
     #[wasm_bindgen(catch)]
     fn receive(state: &JsValue) -> Result<JsValue, JsValue>;
@@ -253,6 +278,13 @@ impl VideoDecoder for WebVideoDecoder {
             .map_or((0, 0), |s| (queued(s) as usize, pending(s) as usize))
     }
     fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
+        self.enqueue_picture(p, false)
+    }
+    fn enqueue_picture(
+        &mut self,
+        p: EncodedVideoPacket,
+        invisible: bool,
+    ) -> Result<EnqueueResult, VideoError> {
         if p.generation != self.generation {
             return Err(VideoError::StaleGeneration);
         }
@@ -268,6 +300,7 @@ impl VideoDecoder for WebVideoDecoder {
             p.pts.0 as f64,
             p.duration.as_micros() as f64,
             &p.data,
+            invisible,
         )
         .map_err(|_| VideoError::Decoder)?
         {

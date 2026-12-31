@@ -173,6 +173,13 @@ impl RenderTest {
         }
     }
 
+    pub(super) fn active_textures(&self, frame: &Frame) -> u64 {
+        let mut budget = nara_app::profiling::RuntimeBudgetSnapshot::default();
+        self.renderer
+            .populate_gpu_budget(&mut budget, &frame.report);
+        budget.gpu_active_textures
+    }
+
     pub(super) fn gi_status(&mut self) -> Gi3dViewStatus {
         self.renderer
             .passes_mut()

@@ -574,6 +574,16 @@ pub fn remove_empty_directory(
     name: &str,
     path: &std::path::Path,
 ) -> io::Result<()> {
+    remove_empty_directory_unsynced(parent, name, path)?;
+    parent.sync_entries()
+}
+
+/// Removes an empty directory. The caller must sync the parent after recording the unlink.
+pub fn remove_empty_directory_unsynced(
+    parent: &SafeDir,
+    name: &str,
+    path: &std::path::Path,
+) -> io::Result<()> {
     super::check_name(name)?;
     #[cfg(unix)]
     {
@@ -596,7 +606,7 @@ pub fn remove_empty_directory(
         }
         parent.remove_staging(&handle, name)?;
     }
-    parent.sync_entries()
+    Ok(())
 }
 
 fn finish_commit_with<E>(

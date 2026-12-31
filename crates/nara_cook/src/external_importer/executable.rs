@@ -1,10 +1,7 @@
 //! Resolve, fingerprint and freeze the executable before invoking the tool.
 use super::*;
-use nara_core::fs::{LinkedEntry, is_link};
-use std::{
-    io::{Read as _, Write as _},
-    path::Component,
-};
+use nara_core::fs::{FileAccess, LinkedEntry, is_link};
+use std::{io::Read as _, path::Component};
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 fn hash_len_field(hasher: &mut hash::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
@@ -258,11 +255,11 @@ fn open_verified_executable(
         .map_err(map_link_io_error)
 }
 
-/// Computes the BLAKE3 digest of a configured external importer executable read-only without
-/// creating any snapshot or spawning any subprocess.
-fn hash_verified_executable(
+/// The read-only fingerprint and executable snapshot must cover exactly the same bytes.
+fn stream_executable(
     project_root: &CanonicalPath,
     spec: &ExternalToolSpec,
+    destination: &mut dyn io::Write,
 ) -> Result<String, ExternalToolError> {
     let mut src = open_verified_executable(project_root, &spec.executable)?;
     let metadata = src.metadata()?;
@@ -280,18 +277,28 @@ fn hash_verified_executable(
     let mut buffer = [0u8; 64 * 1024];
     let mut read_total = 0u64;
     loop {
-        let count = src.read(&mut buffer)?;
+        let count = match src.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if count == 0 {
             break;
         }
         read_total = read_total.saturating_add(count as u64);
-        if read_total > MAX_EXECUTABLE_BYTES {
+        if read_total > metadata.len() {
             return Err(ExternalToolError::Invalid(
-                "external importer executable exceeds maximum snapshot size".into(),
+                "external importer executable grew while reading".into(),
             ));
         }
         hasher.update(&buffer[..count]);
+        destination.write_all(&buffer[..count])?;
     }
+    if read_total != metadata.len() {
+        return Err(ExternalToolError::Invalid(
+            "external importer executable shrank while reading".into(),
+        ));
+    }
+    destination.flush()?;
     let actual_binary_blake3 = hasher.finalize().to_hex().to_string();
     if let Some(expected) = &spec.content_digest
         && actual_binary_blake3 != *expected
@@ -317,11 +324,18 @@ pub(crate) fn fingerprint_selected_specs(
     table: &toml::Table,
     include: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, ExternalImporterFingerprint>, ExternalToolError> {
-    let specs = parse_manifest_specs(table)?;
+    fingerprint_specs(project, parse_manifest_specs(table)?, &include)
+}
+
+fn fingerprint_specs(
+    project: &Path,
+    specs: Vec<ExternalToolSpec>,
+    include: &dyn Fn(&str) -> bool,
+) -> Result<BTreeMap<String, ExternalImporterFingerprint>, ExternalToolError> {
     let project_root = CanonicalPath::resolve_existing(project)?;
     let mut fingerprints = BTreeMap::new();
     for spec in specs.into_iter().filter(|spec| include(&spec.tool_id)) {
-        let binary_blake3 = hash_verified_executable(&project_root, &spec)?;
+        let binary_blake3 = stream_executable(&project_root, &spec, &mut io::sink())?;
         let cache_fingerprint = compute_cache_fingerprint(&spec, &binary_blake3);
         fingerprints.insert(
             spec.tool_id.clone(),
@@ -357,80 +371,22 @@ impl VerifiedExecutableSnapshot {
         spec: &ExternalToolSpec,
         scratch_dir: Option<&Path>,
     ) -> Result<Self, ExternalToolError> {
-        let mut src = open_verified_executable(project_root, &spec.executable)?;
-        let metadata = src.metadata()?;
-        if !metadata.is_file() || is_link(&metadata) {
-            return Err(ExternalToolError::Invalid(
-                "external importer executable must be a regular file".into(),
-            ));
-        }
-        if metadata.len() > MAX_EXECUTABLE_BYTES {
-            return Err(ExternalToolError::Invalid(
-                "external importer executable exceeds maximum snapshot size".into(),
-            ));
-        }
-
-        let parent = scratch_dir
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                std::env::var_os("NARA_COOK_SCRATCH_DIR")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from)
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        let parent = std::path::absolute(parent)?;
-        fs::create_dir_all(&parent)?;
-        let dir = private_tempdir_in(&parent, "nara-tool-bin-")?;
-        let executable = dir.path().join(snapshot_executable_name(&spec.executable));
-
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        let (dir, root) = staging::private_workspace(scratch_dir, "nara-tool-bin-")?;
+        let name = snapshot_executable_name(&spec.executable);
+        let executable = dir.path().join(&name);
+        let mut dst = root.open_file_with(&name, FileAccess::Stage)?;
+        let binary_blake3 = stream_executable(project_root, spec, &mut dst)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o700);
+            use std::os::unix::fs::PermissionsExt as _;
+            dst.set_permissions(fs::Permissions::from_mode(0o700))?;
         }
-        let mut dst = options.open(&executable)?;
-
-        let mut hasher = hash::Hasher::new();
-        let mut buffer = [0u8; 64 * 1024];
-        let mut copied = 0u64;
-        loop {
-            let count = src.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            copied = copied.saturating_add(count as u64);
-            if copied > MAX_EXECUTABLE_BYTES {
-                return Err(ExternalToolError::Invalid(
-                    "external importer executable exceeds maximum snapshot size".into(),
-                ));
-            }
-            let chunk = &buffer[..count];
-            hasher.update(chunk);
-            dst.write_all(chunk)?;
-        }
-        dst.flush()?;
-        // Release the write handle before any process can execute this snapshot (avoids Linux
-        // ETXTBSY and Windows sharing violations).
+        // Release the write handle before spawning (ETXTBSY and Windows sharing violations).
         drop(dst);
-        drop(src);
-
-        let actual_binary_blake3 = hasher.finalize().to_hex().to_string();
-        if let Some(expected) = &spec.content_digest
-            && actual_binary_blake3 != *expected
-        {
-            return Err(ExternalToolError::BinaryDigestMismatch {
-                tool_id: spec.tool_id.clone(),
-                expected: expected.clone(),
-                actual: actual_binary_blake3,
-            });
-        }
-
         Ok(Self {
             _dir: dir,
             executable,
-            binary_blake3: actual_binary_blake3,
+            binary_blake3,
         })
     }
 }

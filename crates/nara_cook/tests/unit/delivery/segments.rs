@@ -1170,7 +1170,7 @@ fn preset_caps_both_web_payload_and_encoded_pack_without_raising_tighter_limits(
 
 #[test]
 fn cook_streaming_compression_policy_applies_on_cold_and_warm_nic1_cache() {
-    use crate::delivery::{ProjectTrust, cook_project};
+    use crate::{delivery::cook_project, process::ProjectTrust};
 
     const SCENE_ID: &str = "0193f500-1111-7000-8000-000000000001";
     const LARGE_TEX_ID: &str = "0193f500-1111-7000-8000-000000000002";

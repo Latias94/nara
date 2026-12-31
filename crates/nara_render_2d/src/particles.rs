@@ -653,7 +653,7 @@ fn retry_deferred_particle_images(
         };
         if let Some(LoadState::NotResident { reference: missing }) =
             states.state(handle.id()).map(|state| state.load_state())
-            && images.get(handle).is_none()
+            && crate::published_asset(&images, Some(&states), handle).is_none()
             && checked.insert(handle)
             && source.backend().is_resident(*missing, None)
         {

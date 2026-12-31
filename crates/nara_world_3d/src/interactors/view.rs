@@ -184,8 +184,7 @@ impl InteractorView {
     ) {
         let samples = samples.iter().filter_map(|sample| {
             sample
-                .render_layers
-                .is_none_or(|layers| view_mask.intersects(layers))
+                .eligible(view_mask)
                 .then_some((sample.entity, &sample.row))
         });
         self.select(selection, samples, influence_margin, eligible);

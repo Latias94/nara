@@ -373,6 +373,11 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
         .passes_mut()
         .on_presented(world, presented)
         .unwrap();
+    {
+        let mut history = world.resource_mut::<nara_picking::OriginHistory>();
+        let lease = history.lease();
+        history.bind_presentation(presented, &lease).unwrap();
+    }
     publish_presented_world_frame(world, presented, Some(WorldInputMapping2d::identity()));
 
     let checks = [

@@ -447,3 +447,59 @@ mod ldtk_tests;
 #[cfg(feature = "2d")]
 #[path = "tmx.rs"]
 mod tmx_tests;
+
+#[test]
+fn ldtk_layer_rules_precede_global_rules_in_specificity_order() {
+    let config = MapImportSemanticConfig::strict()
+        .with_rule(MapSemanticRule::new("Hero", SemanticRole::Ignore))
+        .with_rule(MapSemanticRule::new("Hero", SemanticRole::Trigger).in_layer("Actors"))
+        .with_rule(MapSemanticRule::new("Hero", SemanticRole::Spawn).in_layer("Start/Actors"));
+    for (layers, expected) in [
+        (["Start/Actors", "Actors"], SemanticRole::Spawn),
+        (["End/Actors", "Actors"], SemanticRole::Trigger),
+        (["End/Other", "Other"], SemanticRole::Ignore),
+    ] {
+        assert_eq!(
+            config.match_rule_in_layers(&layers, "Hero").unwrap().role,
+            expected
+        );
+    }
+}
+
+#[cfg(feature = "2d")]
+#[test]
+fn tiled_spline_origins_count_as_spawns_but_tagged_paths_are_not_colliders() {
+    use nara_scene::{
+        Tags,
+        components::{ColliderSource, Spline2d},
+        cooked::{CookedRegistry, CookedScene},
+    };
+    let mut doc = tiled();
+    doc["layers"][0]["id"] = json!(1);
+    doc["layers"][1]["id"] = json!(2);
+    doc["layers"][1]["objects"] = json!([
+        {"id":1,"class":"start","x":0,"y":0,"polyline":[{"x":0,"y":0},{"x":1,"y":1}]},
+        {"id":2,"class":"area","x":0,"y":0,"polygon":[{"x":0,"y":0},{"x":1,"y":1},{"x":1,"y":0}]},
+        {"id":3,"class":"wall","x":0,"y":0,"polyline":[{"x":0,"y":0},{"x":1,"y":1}]}
+    ]);
+    let map = import_tiled_json(doc.to_string().as_bytes()).unwrap();
+    let config = MapImportSemanticConfig::strict()
+        .with_rule(MapSemanticRule::new("start", SemanticRole::Spawn))
+        .with_rule(MapSemanticRule::new("area", SemanticRole::Trigger))
+        .with_rule(MapSemanticRule::new("wall", SemanticRole::Blocker));
+    let lowered = lower_tiled_scene(image_id(), &map, &config).unwrap();
+    let report = lowered.report;
+    assert_eq!((report.spawns, report.triggers, report.blockers), (1, 0, 0));
+    let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+    for tag in ["spawn", "trigger", "blocker"] {
+        let row = prepared
+            .rows()
+            .find(|row| row.get::<Tags>().is_some_and(|tags| tags.contains(tag)))
+            .unwrap();
+        assert!(row.get::<Spline2d>().is_some());
+        assert!(row.get::<ColliderSource>().is_none());
+    }
+}

@@ -201,7 +201,7 @@ pub(crate) struct WorldLighting {
     pub(crate) layout: wgpu::BindGroupLayout,
     comparison: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
-    fallback: wgpu::TextureView,
+    fallback: Option<wgpu::TextureView>,
     screen_fallbacks: Option<nara_render_3d::ScreenLightingFallbacks>,
     bindings: ResidencyBindGroupCache<LightingKey>,
     directional_cookies: bool,
@@ -278,27 +278,11 @@ impl WorldLighting {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let fallback = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("nara_world_empty_cascades"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 3,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
         Self {
             layout,
             comparison,
             linear_clamp,
-            fallback,
+            fallback: None,
             screen_fallbacks: None,
             bindings: ResidencyBindGroupCache::new(16, 3),
             directional_cookies,
@@ -338,9 +322,31 @@ impl WorldLighting {
         };
         let cookie_key = cookies.map(CookieBindingKey::from);
 
-        let shadow = view
-            .shadow_cascades
-            .map_or(&self.fallback, |csm| csm.shadow_map);
+        let shadow = if let Some(csm) = view.shadow_cascades {
+            csm.shadow_map
+        } else {
+            if self.fallback.is_none() {
+                let allocation = gpu.uploads().create_texture(
+                    &wgpu::TextureDescriptor {
+                        label: Some("nara_world_empty_cascades"),
+                        size: wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 3,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Depth32Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    None,
+                )?;
+                self.fallback = Some(allocation.get(gpu.epoch)?.create_view(&Default::default()));
+            }
+            self.fallback.as_ref().expect("empty cascades initialized")
+        };
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             nara_render_3d::ScreenLightingFallbacks::new(gpu.device(), gpu.queue())
         });

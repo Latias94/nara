@@ -44,6 +44,20 @@ const PERSPECTIVE: CameraProjection = CameraProjection::Perspective {
     far: Some(60.0),
 };
 
+fn publish_texture(world: &mut World, handle: nara_asset::Handle<ImageAsset>, image: ImageAsset) {
+    let mut states = world.remove_resource::<nara_asset::AssetStates>().unwrap();
+    world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .commit_loaded(
+            handle,
+            image,
+            &mut states,
+            &mut nara_asset::AssetEvents::new(),
+        )
+        .unwrap();
+    world.insert_resource(states);
+}
+
 fn fixture() -> OffscreenRunnerBuilder {
     let (backends, expected) = match std::env::var("WGPU_BACKEND").as_deref() {
         Ok("dx12") => (wgpu::Backends::DX12, wgpu::Backend::Dx12),
@@ -552,7 +566,8 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
             texels.extend(color);
         }
     }
-    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+    publish_texture(
+        world,
         handle,
         ImageAsset::with_mips(
             size,
@@ -1824,7 +1839,8 @@ fn ssr_uses_the_metal_tint_and_normal_map() {
         .resource_mut::<AssetServer>()
         .reserve_product::<ImageAsset>(image)
         .unwrap();
-    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+    publish_texture(
+        world,
         handle,
         ImageAsset::new(
             ImageExtent::new(1, 1),
@@ -2247,7 +2263,8 @@ fn depth_of_field_tilt_shift_band_and_cutout_are_sharp() {
     let pixels = (0..64)
         .flat_map(|i| [0, 255, 0, if (i + i / 8) % 2 == 0 { 255 } else { 0 }])
         .collect();
-    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+    publish_texture(
+        world,
         handle,
         ImageAsset::new(
             ImageExtent::new(8, 8),
@@ -2378,6 +2395,8 @@ fn ssr_reflects_dark_hits_and_preserves_msaa_samples() {
             camera,
             pose,
             HdrSettings::linear(),
+            // Give both surfaces a known specular IBL term, independent of sky baking.
+            nara_render_3d::EnvironmentMap::try_equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap(),
             Skybox {
                 procedural: Some(ProceduralSky {
                     zenith: Color::WHITE,
@@ -2441,6 +2460,10 @@ fn ssr_reflects_dark_hits_and_preserves_msaa_samples() {
         assert!(!passes.contains(&PassId("3d.ssr_msaa_seed")));
         let on = Pixels::read(&runner, &result, primary);
         let off = Pixels::read(&runner, &result, reference);
+        if index == 4 {
+            on.capture("ssr-dark-on");
+            off.capture("ssr-dark-off");
+        }
         if index < 4 {
             continue;
         }

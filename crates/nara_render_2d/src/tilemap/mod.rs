@@ -559,13 +559,22 @@ impl Tilemap {
         self
     }
 
-    /// Resolve the selected handle or the tileset embedded by scene hydration.
+    /// Resolve an unmanaged tileset or the tileset embedded by scene hydration.
+    /// Runtime extraction uses the publication-aware lookup below.
     pub fn resolved_tileset<'a>(
         &'a self,
         assets: Option<&'a nara_asset::Assets<TileSet>>,
     ) -> Option<&'a TileSet> {
+        self.published_tileset(assets, None)
+    }
+
+    pub(crate) fn published_tileset<'a>(
+        &'a self,
+        assets: Option<&'a nara_asset::Assets<TileSet>>,
+        states: Option<&nara_asset::AssetStates>,
+    ) -> Option<&'a TileSet> {
         match self.tileset {
-            Some(handle) => assets?.get(handle),
+            Some(handle) => crate::published_asset(assets?, states, handle),
             None => self.authored_tileset(),
         }
     }

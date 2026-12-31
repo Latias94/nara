@@ -37,6 +37,7 @@ struct DecoderThreads {
 }
 
 struct DecoderThread {
+    _output_lease: Arc<()>,
     handle: JoinHandle<()>,
     state: Arc<DecoderState>,
 }
@@ -44,7 +45,7 @@ struct DecoderThread {
 #[derive(Default)]
 struct DecoderState {
     lease: Arc<()>,
-    _output_lease: Arc<()>,
+    worker: std::sync::OnceLock<Thread>,
     stopping: AtomicBool,
     panicked: AtomicBool,
     exited: AtomicBool,
@@ -62,7 +63,18 @@ impl Drop for DecoderExit<'_> {
     }
 }
 
+impl super::cooperative::CancelTask for DecoderState {
+    fn cancel(&self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+}
+
 fn spawn_decoder(
+    pump: &super::PcmPump,
+    output_lease: Arc<()>,
     state: &Arc<DecoderState>,
     run: impl FnOnce(&DecoderState) + Send + 'static,
 ) -> Result<Thread, AudioStreamError> {
@@ -108,6 +120,11 @@ fn spawn_decoder(
         })
         .map_err(AudioStreamError::DecoderThread)?;
     let thread = handle.thread().clone();
+    state
+        .worker
+        .set(thread.clone())
+        .expect("one worker per decoder");
+    pump.register_cancel(state.clone());
     // A worker can exit before registration. Publish its join handle before
     // notifying the supervisor again, including during teardown after poison.
     let mut threads = DECODER_THREADS
@@ -115,6 +132,7 @@ fn spawn_decoder(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     drop(reservation);
     threads.workers.push(DecoderThread {
+        _output_lease: output_lease,
         handle,
         state: Arc::clone(state),
     });
@@ -254,8 +272,10 @@ impl SampleWindow for NativeWindow {
     ) -> Result<Self, AudioStreamError> {
         // Register before preparation. DecoderThread holds state through join,
         // even when a changed output rejects publication and drops the window.
+        let output_lease = pump
+            .task_lease()
+            .map_err(|_| AudioStreamError::SourceChanged)?;
         let state = Arc::new(DecoderState {
-            _output_lease: pump.worker_lease(),
             lease: pump.reservation.clone().unwrap_or_default(),
             ..Default::default()
         });
@@ -263,7 +283,7 @@ impl SampleWindow for NativeWindow {
         let window = DecodedWindow::new(decoder, range)?;
         let (send, batches) = pcm_queue();
         let (requests, read_requests) = command_writer_and_reader();
-        let worker = spawn_decoder(&state, move |state| {
+        let worker = spawn_decoder(pump, output_lease, &state, move |state| {
             if let Err(_panic) = catch_unwind(AssertUnwindSafe(|| {
                 prefetch(window, send, read_requests, &state.stopping, &mut errors);
             })) {
@@ -324,6 +344,99 @@ impl Drop for NativeWindow {
     }
 }
 
+/// File I/O and decoding share the bounded native worker pool. Control consumes
+/// only complete batches and publishes a new read origin after a long stall.
+pub(super) struct MusicWorker {
+    window: NativeWindow,
+    range: ReadRange,
+    base: u64,
+    next: u64,
+    errors: rtrb::Consumer<AudioStreamError>,
+}
+impl MusicWorker {
+    pub(super) fn open(
+        stream: super::AudioStream,
+        range: ReadRange,
+        pump: &super::PcmPump,
+        lease: Arc<()>,
+    ) -> Result<Self, AudioStreamError> {
+        let output_lease = pump
+            .task_lease()
+            .map_err(|_| AudioStreamError::SourceChanged)?;
+        let state = Arc::new(DecoderState {
+            lease,
+            ..Default::default()
+        });
+        let (send, batches) = pcm_queue();
+        let (requests, read_requests) = command_writer_and_reader();
+        let (tx, errors) = rtrb::RingBuffer::new(8);
+        let mut failures = DecodeErrors(tx);
+        let worker = spawn_decoder(pump, output_lease, &state, move |state| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let decoder = super::open_decoder(&stream)?;
+                let window = DecodedWindow::new(decoder, range)?;
+                prefetch(window, send, read_requests, &state.stopping, &mut failures);
+                Ok::<_, AudioStreamError>(())
+            }));
+            match result {
+                Err(_) => state.panicked.store(true, Ordering::Release),
+                Ok(Err(e)) => {
+                    failures.stage(e);
+                }
+                Ok(Ok(())) => {}
+            }
+        })?;
+        let window = NativeWindow {
+            request: ReadRequest {
+                range,
+                generation: 0,
+            },
+            requests,
+            batches,
+            state,
+            worker,
+            previous: None,
+            current: None,
+        };
+        Ok(Self {
+            window,
+            range,
+            base: 0,
+            next: 0,
+            errors,
+        })
+    }
+    pub(super) fn request(&mut self, phase: u64) {
+        if phase.saturating_sub(self.next) > (QUEUED_BATCHES * BATCH_FRAMES) as u64 {
+            self.base = phase;
+            self.next = phase;
+            self.window.reset(ReadRange {
+                start: self.range.frame(phase).unwrap(),
+                ..self.range
+            });
+        }
+    }
+    pub(super) fn frame(&mut self, phase: u64) -> Result<Option<Frame>, AudioStreamError> {
+        if self.window.state.stopping.load(Ordering::Acquire) {
+            return Err(AudioStreamError::SourceChanged);
+        }
+        if let Ok(e) = self.errors.pop() {
+            return Err(e);
+        }
+        if self.window.state.panicked.load(Ordering::Acquire) {
+            return Err(AudioStreamError::DecoderPanicked);
+        }
+        let sample = self.window.frame(phase - self.base).map_err(|_| {
+            self.errors
+                .pop()
+                .unwrap_or(AudioStreamError::DecoderPanicked)
+        })?;
+        if sample.is_some() {
+            self.next = phase + 1;
+        }
+        Ok(sample)
+    }
+}
 fn prefetch(
     mut window: DecodedWindow,
     mut send: Producer,
@@ -530,3 +643,29 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/stream/native_retirement.rs"]
 mod retirement_tests;
+
+#[test]
+fn music_worker_seeks_to_requested_loop_phase_after_long_stall() {
+    let stream = super::AudioStream::from_bytes(super::test_ogg::fixture()).unwrap();
+    let range = ReadRange {
+        start: 0,
+        end: stream.frame_count(),
+        loop_start: Some(0),
+    };
+    let pump = super::PcmPump::default();
+    let mut worker = MusicWorker::open(stream.clone(), range, &pump, Arc::default()).unwrap();
+    let phase = range.end as u64 * 1000 + 1200;
+    worker.request(phase);
+    let mut reference = DecodedWindow::new(super::open_decoder(&stream).unwrap(), range).unwrap();
+    let expected = reference.frame(1200).unwrap().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(actual) = worker.frame(phase).unwrap() {
+            assert_eq!(actual, expected);
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        thread::yield_now();
+    }
+    assert_eq!(worker.base, phase);
+}
