@@ -101,6 +101,19 @@ fn grading_identity_dual_top_two_and_unavailable() {
     );
 }
 #[test]
+fn tiny_positive_lut_mass_still_counts_as_a_truncation() {
+    let base = ColorGradingSettings::with_lut_blend(lut(1), lut(2), 0.5);
+    let region = AtmosphereSettings {
+        lut: Some(lut(3)),
+        ..Default::default()
+    };
+    let mut stats = VolumeDiagnostics::default();
+    let result = blend_color_grading(&base, &[(2.0_f32.powi(-60), &region)], |_| true, &mut stats);
+    assert_eq!(result, base);
+    assert_eq!(stats.lut_truncations, 1);
+}
+
+#[test]
 fn volume_scalar_arithmetic_preserves_order_and_signed_zero() {
     assert_eq!(blend_volume_scalar(2., [(0.5, 10.), (0.5, 4.)]), 6.5);
     assert_eq!(blend_volume_scalar(2., [(0.5, 4.), (0.5, 10.)]), 5.);

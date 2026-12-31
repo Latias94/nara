@@ -157,7 +157,7 @@ pub(crate) fn request_textures(
         &mut nara_ecs::QueryState<&Sprite>,
         &mut nara_ecs::QueryState<&ShaderMaterial2d>,
     ),
-    tilemaps: &mut nara_ecs::QueryState<&Tilemap>,
+    tilemaps: &mut nara_ecs::QueryState<&mut Tilemap>,
     lighting_images: &mut nara_ecs::QueryState<LightingImageSources, LightingImageFilter>,
     #[cfg(feature = "wgpu")] mut scene: nara_ecs::Local<super::scene::SceneCapture>,
 ) -> Result<(), BevyError> {
@@ -185,6 +185,11 @@ pub(crate) fn request_textures(
     }
     for binding in bindings.iter(world) {
         binding.textures().values().for_each(&mut note);
+    }
+    for mut map in tilemaps.iter_mut(world) {
+        if map.needs_visual_sync() {
+            map.sync_visual_layers();
+        }
     }
     let tilesets = world.get_resource::<Assets<TileSet>>();
     for map in tilemaps.iter(world) {

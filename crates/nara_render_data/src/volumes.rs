@@ -219,6 +219,7 @@ pub fn blend_color_grading_resolved(
         }
     };
     let mut r = 1.;
+    let mut contributed = false;
     for &(w, s) in inputs {
         if !valid_weight(w) {
             continue;
@@ -230,12 +231,13 @@ pub fn blend_color_grading_resolved(
         }
         let w = f64::from(w);
         add(Some(lut), r * w);
+        contributed = true;
         r *= 1. - w;
         if r == 0. {
             break;
         }
     }
-    if r == 1. {
+    if !contributed {
         return out;
     }
     let primary = base.lut.as_ref().filter(|v| ready(v));

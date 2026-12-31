@@ -200,6 +200,33 @@ fn poisoned_particle_device_is_skipped_and_replaced_on_attach() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+#[ignore = "requires a native WGPU adapter"]
+fn native_particle_captures_release_buffers_and_isolate_late_submissions() {
+    use crate::gpu::sprite_tile::ParticleDevice;
+    let mut harness = NativeSceneTest::new();
+    let gpu = harness.renderer.context();
+    eprintln!("Particle lifetime adapter: {:?}", gpu.adapter().get_info());
+    let mut app = sprite_scene(&harness, Color::BLACK);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            nara_render_data::GpuParticleEmitter2d {
+                max_particles: 4,
+                initial_burst: 1,
+                ..Default::default()
+            },
+            Transform::default(),
+        ))
+        .id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    ParticleDevice::default().verify_capture_retirement(&mut runtime, gpu, entity);
+    harness.renderer.check_errors().unwrap();
+    runtime.finish().unwrap();
+}
+
+#[test]
 #[ignore = "requires a native WGPU adapter"]
 fn native_particles_extract_after_fixed_step_and_add_to_the_target() {
     let mut harness = NativeSceneTest::new();

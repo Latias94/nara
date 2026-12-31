@@ -160,7 +160,20 @@ impl Tilemap {
     /// Visual revisions stay monotonic even when simulation time rewinds.
     pub fn sync_visual_layers(&mut self) {
         let log = self.mutations.clone();
-        let mut state = log.snapshot();
+        self.rebuild_visuals(&mut log.snapshot());
+    }
+    pub(crate) fn visuals_current(&self, epoch: u64) -> bool {
+        self.visual_epoch == epoch
+    }
+    pub(crate) fn needs_visual_sync(&self) -> bool {
+        !self.visuals_current(self.mutations.epoch())
+    }
+    pub(super) fn reconcile_visuals(&mut self, state: &mut TilemapSnapshot) {
+        if !self.visuals_current(state.epoch()) {
+            self.rebuild_visuals(state);
+        }
+    }
+    fn rebuild_visuals(&mut self, state: &mut TilemapSnapshot) {
         self.tile_size = state.tile_size();
         let mut manual = BTreeMap::new();
         for ((x, y), cell) in state.logical_cells() {
@@ -176,8 +189,9 @@ impl Tilemap {
                 );
             }
         }
-        self.replace_plane(&mut state, None, manual);
-        self.rebuild_planes(&mut state);
+        self.replace_plane(state, None, manual);
+        self.rebuild_planes(state);
+        self.visual_epoch = state.epoch();
     }
     pub fn terrain_at(&self, coord: TileCoord) -> Option<TileTerrainId> {
         self.mutations.snapshot().terrain_at(coord.point())
@@ -221,6 +235,7 @@ impl Tilemap {
             self.refresh_terrain_tiles(tileset, self.terrain_seed())?;
         }
         let mut state = log.snapshot();
+        self.reconcile_visuals(&mut state);
         let point = coord.point();
         if state.terrain_at(point) == terrain {
             return Ok(false);
@@ -294,6 +309,7 @@ impl Tilemap {
     pub(super) fn apply_terrain_refresh(&mut self, refresh: Option<TerrainRefresh>) {
         let log = self.mutations.clone();
         let mut state = log.snapshot();
+        self.reconcile_visuals(&mut state);
         let mut obsolete: BTreeSet<_> = state
             .logical_cells()
             .filter_map(|(p, c)| matches!(c, LogicalTile::Terrain { .. }).then_some(p))

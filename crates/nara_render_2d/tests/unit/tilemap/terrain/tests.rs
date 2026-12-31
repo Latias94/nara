@@ -250,3 +250,30 @@ fn manual_flip_keeps_the_input_revision_contract_and_skips_simulation() {
     }
     assert!(state.solid((-1, -1)));
 }
+
+#[test]
+#[cfg(panic = "unwind")]
+fn terrain_edit_after_recovery_preserves_rules_and_drops_old_planes() {
+    let mut map = Tilemap::default();
+    let mut asset = tileset();
+    asset.terrains[0].collision.solid = true;
+    let old = TileCoord::new(0, 0);
+    let new = TileCoord::new(32, 32);
+    map.refresh_terrain_tiles(&asset, 123).unwrap();
+    map.set_terrain(old, Some(LAND), &asset).unwrap();
+    assert!(map.auto_cell(0, old).is_some());
+    let log = map.mutation_log().clone();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = log.snapshot();
+            panic!("interrupted terrain edit");
+        }))
+        .is_err()
+    );
+    map.set_terrain(new, Some(LAND), &asset).unwrap();
+    assert_eq!(map.terrain_seed(), 123);
+    assert!(map.auto_cell(0, old).is_none());
+    assert!(map.auto_cell(0, new).is_some());
+    assert!(log.snapshot().solid(new.point()));
+    assert_eq!(log.snapshot().solid_count(), 1);
+}

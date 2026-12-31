@@ -407,3 +407,121 @@ fn poisoned_playback_retires_buffers_and_ignores_a_late_commit() {
             .reset
     );
 }
+
+#[cfg(all(not(target_family = "wasm"), panic = "unwind"))]
+impl super::super::ParticleDevice {
+    pub(in crate::gpu::sprite_tile) fn verify_capture_retirement(
+        &mut self,
+        runtime: &mut nara_app::RuntimeInstance,
+        gpu: &nara_render_core::gpu::GpuContext,
+        entity: nara_ecs::Entity,
+    ) {
+        use super::super::SimulationFrame;
+        use std::{
+            panic::{AssertUnwindSafe, catch_unwind},
+            sync::Arc,
+        };
+        enum Invalidation {
+            Playback,
+            Device,
+            Removal,
+        }
+        let capture = |device: &Self, runtime: &mut nara_app::RuntimeInstance| {
+            for _ in 0..64 {
+                runtime
+                    .drive(nara_app::FixedTime::DEFAULT_TIMESTEP)
+                    .unwrap();
+                let state = device.prepared().unwrap();
+                assert!(
+                    state.error.is_none() && state.skip.is_none(),
+                    "{:?} {:?}",
+                    state.error,
+                    state.skip
+                );
+                if let Some(emitter) = state.emitters.iter().find(|e| e.entity == entity) {
+                    return emitter.clone();
+                }
+                gpu.device().poll(wgpu::PollType::Poll).unwrap();
+            }
+            panic!("particle GPU preparation did not finish");
+        };
+        self.attach(runtime.world(), gpu);
+        for invalidation in [
+            Invalidation::Playback,
+            Invalidation::Device,
+            Invalidation::Removal,
+        ] {
+            let old = capture(self, runtime);
+            let buffers = Arc::downgrade(&old.gpu);
+            let timeline = Arc::downgrade(&old.playback);
+            let mut frame = SimulationFrame::default();
+            let recorded = {
+                let mut playback = old.playback.lock().unwrap();
+                playback.restart();
+                playback
+                    .plan(None, old.origin, &mut frame.uniforms)
+                    .unwrap()
+            };
+            frame.advanced.push((old.playback.clone(), recorded));
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
+            old.gpu.record_reset(&mut encoder);
+            match invalidation {
+                Invalidation::Playback => assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = old.playback.lock().unwrap();
+                        panic!("interrupted playback");
+                    }))
+                    .is_err()
+                ),
+                Invalidation::Device => {
+                    assert!(
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let _guard = self.prepared().unwrap();
+                            panic!("interrupted device");
+                        }))
+                        .is_err()
+                    );
+                    assert!(self.prepared().is_none());
+                }
+                Invalidation::Removal => {
+                    let removed = runtime
+                        .with_driver_scope(|scope| {
+                            scope.with_world_mut(|world| {
+                                world.entity_mut(entity).remove::<GpuParticleEmitter2d>();
+                            })
+                        })
+                        .unwrap();
+                    assert!(removed.post_operation_fault.is_none());
+                    runtime.drive(Duration::ZERO).unwrap();
+                    assert!(!self.prepared().unwrap().residents.contains_key(&entity));
+                    let added = runtime
+                        .with_driver_scope(|scope| {
+                            scope.with_world_mut(|world| {
+                                world.entity_mut(entity).insert(old.settings.clone());
+                            })
+                        })
+                        .unwrap();
+                    assert!(added.post_operation_fault.is_none());
+                }
+            }
+            self.attach(runtime.world(), gpu);
+            let fresh = capture(self, runtime);
+            assert!(!Arc::ptr_eq(&fresh.gpu, &buffers.upgrade().unwrap()));
+            assert!(!Arc::ptr_eq(&fresh.playback, &timeline.upgrade().unwrap()));
+            fresh.playback.lock().unwrap().restart();
+            drop(old);
+            assert!(timeline.upgrade().is_some());
+            let submission = gpu.queue().submit([encoder.finish()]);
+            frame.finish(true);
+            gpu.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(10)),
+                })
+                .unwrap();
+            assert!(fresh.playback.lock().unwrap().pending_reset);
+            assert!(buffers.upgrade().is_none());
+            assert!(timeline.upgrade().is_none());
+        }
+    }
+}

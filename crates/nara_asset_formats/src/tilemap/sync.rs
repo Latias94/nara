@@ -225,9 +225,11 @@ impl TilemapMutationLog {
             };
             // Logical cells and raw collisions can be edited independently. Neither
             // plane can reconstruct the other after an interrupted mutation. Publish
-            // an empty epoch until the owner restores a checkpoint or repopulates it.
+            // an empty epoch. Immutable configuration still applies to future edits.
             let empty = TilemapSnapshot {
                 tile_size: state.tile_size,
+                definitions: Arc::clone(&state.definitions),
+                terrain: state.terrain.clone(),
                 epoch: state.epoch.wrapping_add(1),
                 nav_rebuild: true,
                 ..Default::default()
@@ -237,6 +239,11 @@ impl TilemapMutationLog {
             drop(state);
             drop(retired);
         }
+    }
+    /// Non-rewinding invalidation token for derived planes. Reading it also
+    /// completes any pending poison recovery, even without a logical edit.
+    pub fn epoch(&self) -> u64 {
+        self.snapshot().epoch()
     }
     /// Register a presentation cache rebuilder without depending on a specific renderer.
     pub fn with_restore_handler(mut self, handler: RestoreHandler) -> Self {
