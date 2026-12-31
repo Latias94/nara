@@ -884,8 +884,20 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// Settles CPU extraction at submission admission. World-field writes settle on the GPU ticket.
     fn finish_frame_extraction(&mut self, _submitted: bool) {}
 
-    /// Commits or discards results recorded for this destination.
+    /// Settle GPU work even if a dependency prevented publication.
     fn finish_target(&mut self, _frame: &RenderFramePacket, _submitted: bool) {}
+
+    /// Settle CPU observations after GPU settlement. Only published destinations may
+    /// advance visible history. Window picks still wait for a presentation receipt.
+    fn finish_target_publication(&mut self, _frame: &RenderFramePacket, _published: bool) {}
+
+    /// Drop one outstanding window receipt without retiring the destination.
+    fn discard_presentation(
+        &mut self,
+        _target: nara_render_core::RenderTarget,
+        _stamp: nara_render_core::RenderPresentationStamp,
+    ) {
+    }
 
     /// Releases submitted resources for outputs whose presentation lifetime has ended.
     fn retire_targets(

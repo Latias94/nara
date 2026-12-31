@@ -280,6 +280,7 @@ impl Gpu3dPass {
         }
         for feature in self.submission_features_mut() {
             feature.finish_target(frame, submitted);
+            feature.finish_target_publication(frame, publish);
         }
     }
 
@@ -1100,6 +1101,9 @@ impl RenderPresentationHook for Gpu3dPass {
         let target = RenderTarget::Window(window);
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.discard(target, Some(stamp));
+        }
+        for feature in self.submission_features_mut() {
+            feature.discard_presentation(target, stamp);
         }
     }
 

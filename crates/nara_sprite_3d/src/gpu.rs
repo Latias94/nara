@@ -1,4 +1,4 @@
-use crate::{Sprite3d, Sprite3dShadowPolicy};
+use crate::Sprite3d;
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetSnapshots, image::ImageAsset};
 use nara_core::{Aabb3d, Vec3};
@@ -18,7 +18,7 @@ use nara_render_data::{CameraPresentationPoses, RenderLayers};
 use nara_render_data_3d::{PresentedSpriteQuads, Sprite3dPickBatch, Sprite3dPickSnapshot};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, is_origin_exempt};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 mod data;
@@ -79,9 +79,9 @@ pub(crate) fn publish_views(
 
 // Only demand crosses feature boundaries. Prepared handles live on the view blackboard.
 #[derive(Clone, Default)]
-struct Silhouettes(Arc<Mutex<std::collections::HashSet<RenderViewId>>>);
+struct Silhouettes(Arc<Mutex<HashSet<RenderViewId>>>);
 impl Silhouettes {
-    fn active(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<RenderViewId>> {
+    fn active(&self) -> std::sync::MutexGuard<'_, HashSet<RenderViewId>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -131,20 +131,47 @@ pub struct Sprite3dFeature {
     silhouettes: Silhouettes,
     // One ownership record covers camera/shadow slots, history and submitted picks.
     targets: HashMap<RenderViewId, SubmittedView>,
-    retirements: Vec<RenderViewId>,
+    retirements: HashSet<RenderViewId>,
+    staged_views: HashSet<RenderViewId>,
+    owners_by_target: HashMap<RenderTarget, Vec<RenderViewId>>,
+    inspected_ids: Option<HashSet<RenderViewId>>,
 }
 impl Sprite3dFeature {
-    fn retire(&mut self, id: RenderViewId) {
-        if let Some(owner) = self.targets.remove(&id)
-            && let Some(queue) = &self.picks
-            && matches!(owner.presentation, RenderTarget::Image(_))
-        {
-            queue.retire(owner.presentation, owner.stamp, id);
+    fn retire(&mut self, ids: &HashSet<RenderViewId>) {
+        if ids.is_empty() {
+            return;
         }
-        self.views.remove(&id);
-        self.silhouettes.active().remove(&id);
-        self.histories.remove(&id);
-        self.resources.retire(id);
+        for &id in ids {
+            if let Some(owner) = self.targets.remove(&id)
+                && let Some(queue) = &self.picks
+                && matches!(owner.presentation, RenderTarget::Image(_))
+            {
+                queue.retire(owner.presentation, owner.stamp, id);
+            }
+            self.views.remove(&id);
+            self.histories.remove(&id);
+        }
+        self.silhouettes.active().retain(|id| !ids.contains(id));
+        self.resources.retire(ids);
+    }
+    fn cancel(&mut self, ids: impl Iterator<Item = RenderViewId>) {
+        let mut unowned = HashSet::new();
+        for id in ids {
+            if let Some(history) = self.histories.get_mut(&id) {
+                history.finish(false);
+                if !self.targets.contains_key(&id) {
+                    unowned.insert(id);
+                }
+            }
+        }
+        self.retire(&unowned);
+    }
+    fn active_ids(frames: &[&RenderFramePacket]) -> HashSet<RenderViewId> {
+        frames
+            .iter()
+            .flat_map(|f| f.views())
+            .map(|v| v.id)
+            .collect()
     }
     fn prepare_view(
         &mut self,
@@ -154,16 +181,11 @@ impl Sprite3dFeature {
         board: Option<&ViewBlackboard<'_, '_>>,
     ) -> Result<(), WgpuRenderError> {
         let id = view.view.id;
-        self.resources.prepare(
-            gpu,
-            view,
-            &self.views[&id],
-            &self.histories[&id],
-            kind,
-            Slot::Camera,
-            None,
-            board,
-        )
+        let (Some(items), Some(history)) = (self.views.get(&id), self.histories.get(&id)) else {
+            return Err(WgpuRenderError::StaleExtraction);
+        };
+        self.resources
+            .prepare(gpu, view, items, history, kind, Slot::Camera, None, board)
     }
     fn prepare_shadow<const LOCAL: bool>(
         &mut self,
@@ -177,11 +199,14 @@ impl Sprite3dFeature {
         } else {
             Slot::Cascade(shadow.cascade_index)
         };
+        let (Some(items), Some(history)) = (self.views.get(&id), self.histories.get(&id)) else {
+            return Err(WgpuRenderError::StaleExtraction);
+        };
         self.resources.prepare(
             gpu,
             view,
-            &self.views[&id],
-            &self.histories[&id],
+            items,
+            history,
             Pass::Shadow,
             slot,
             Some(shadow.clip_from_origin(view.raster_origin())),
@@ -215,21 +240,25 @@ impl RenderFeature3d for Sprite3dFeature {
         complete: bool,
     ) {
         self.retirements.clear();
+        let active = Self::active_ids(frames);
         if complete {
             let images = world.get_resource::<RenderImageTargets>();
             self.retirements
                 .extend(self.targets.iter().filter_map(|(&id, owner)| {
                     let retained =
                         images.is_some_and(|images| images.is_retained_target(owner.target));
-                    let active = frames.iter().any(|f| f.views().iter().any(|v| v.id == id));
-                    (!retained && !active).then_some(id)
+                    (!retained && !active.contains(&id)).then_some(id)
                 }));
         }
+        self.inspected_ids = Some(active);
     }
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         let poses = world.get_resource::<CameraPresentationPoses>();
-        self.views
-            .retain(|id, _| frames.iter().any(|f| f.views().iter().any(|v| v.id == *id)));
+        let active = self
+            .inspected_ids
+            .take()
+            .unwrap_or_else(|| Self::active_ids(frames));
+        self.views.retain(|id, _| active.contains(id));
         for view in frames.iter().flat_map(|f| f.views()) {
             let items = self.views.entry(view.id).or_default();
             items.clear();
@@ -287,13 +316,13 @@ impl RenderFeature3d for Sprite3dFeature {
                     .then_with(|| b.quad.entity.cmp(&a.quad.entity))
             });
         }
-        let mut active = self.silhouettes.active();
-        active.clear();
-        active.extend(
-            self.views.iter().filter_map(|(&id, items)| {
-                items.iter().any(Item::silhouette_enabled).then_some(id)
-            }),
-        );
+        let active = self
+            .views
+            .iter()
+            .filter_map(|(&id, items)| items.iter().any(Item::silhouette_enabled).then_some(id))
+            .collect();
+        let old = std::mem::replace(&mut *self.silhouettes.active(), active);
+        drop(old);
         self.images.prune();
     }
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
@@ -302,10 +331,19 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.picks = world.get_resource::<CommittedPicks>().cloned();
-        self.resources.begin(&self.views);
+        self.resources.begin();
+        self.staged_views.clear();
+        self.owners_by_target.clear();
+        for (&id, owner) in &self.targets {
+            self.owners_by_target
+                .entry(owner.target)
+                .or_default()
+                .push(id);
+        }
         for frame in frames {
             for view in frame.views() {
                 if let Some(items) = self.views.get(&view.id) {
+                    self.staged_views.insert(view.id);
                     self.histories.entry(view.id).or_default().stage(
                         frame.world_origin_offset(),
                         items
@@ -316,38 +354,34 @@ impl RenderFeature3d for Sprite3dFeature {
             }
         }
     }
-    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+    fn finish_target_publication(&mut self, frame: &RenderFramePacket, published: bool) {
         let target = frame.temporal_target();
-        if submitted {
-            let expired = frame.image_registration().is_some_and(|r| !r.is_live());
-            let missing: Vec<_> = self
-                .targets
-                .iter()
-                .filter_map(|(&id, owner)| {
-                    // A camera may move to another target in this same submission.
-                    let absent = !self.views.contains_key(&id);
-                    (owner.target == target && (expired || absent)).then_some(id)
-                })
-                .collect();
-            for id in missing {
-                self.retire(id);
-            }
-            if expired {
-                for view in frame.views() {
-                    self.retire(view.id);
-                }
-                return;
-            }
+        if !published {
+            self.cancel(frame.views().iter().map(|v| v.id));
+            return;
         }
+        let expired = frame.image_registration().is_some_and(|r| !r.is_live());
+        let mut missing: HashSet<_> = self
+            .owners_by_target
+            .remove(&target)
+            .into_iter()
+            .flatten()
+            .filter(|id| {
+                self.targets
+                    .get(id)
+                    .is_some_and(|owner| owner.target == target)
+                    && (expired || !self.views.contains_key(id))
+            })
+            .collect();
+        if expired {
+            missing.extend(frame.views().iter().map(|v| v.id));
+            self.retire(&missing);
+            return;
+        }
+        self.retire(&missing);
         for v in frame.views() {
             if let Some(history) = self.histories.get_mut(&v.id) {
-                history.finish(submitted);
-            }
-            if !submitted {
-                if !self.targets.contains_key(&v.id) {
-                    self.retire(v.id);
-                }
-                continue;
+                history.finish(true);
             }
             if self.views.contains_key(&v.id)
                 && let Some(previous) = self.targets.insert(
@@ -366,7 +400,7 @@ impl RenderFeature3d for Sprite3dFeature {
                 queue.retire(previous.presentation, previous.stamp, v.id);
             }
         }
-        if submitted && let Some(queue) = &self.picks {
+        if let Some(queue) = &self.picks {
             let views = frame
                 .views()
                 .iter()
@@ -398,11 +432,21 @@ impl RenderFeature3d for Sprite3dFeature {
     }
     fn finish_frame_extraction(&mut self, submitted: bool) {
         if submitted {
-            while let Some(id) = self.retirements.pop() {
-                self.retire(id);
-            }
+            let ids = std::mem::take(&mut self.retirements);
+            self.retire(&ids);
+            self.retirements = ids;
+        } else {
+            let staged = std::mem::take(&mut self.staged_views);
+            self.cancel(staged.into_iter());
+            self.owners_by_target.clear();
         }
+        self.staged_views.clear();
         self.retirements.clear();
+    }
+    fn discard_presentation(&mut self, target: RenderTarget, stamp: RenderPresentationStamp) {
+        if let Some(queue) = &self.picks {
+            queue.discard(target, stamp);
+        }
     }
     fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
         if let Some(queue) = &self.picks {
@@ -412,7 +456,7 @@ impl RenderFeature3d for Sprite3dFeature {
                 }
             }
         }
-        let ids: Vec<_> = self
+        let ids: HashSet<_> = self
             .targets
             .iter()
             .filter_map(|(&id, owner)| {
@@ -422,21 +466,14 @@ impl RenderFeature3d for Sprite3dFeature {
                 .then_some(id)
             })
             .collect();
-        for id in ids {
-            self.retire(id);
-        }
+        self.retire(&ids);
     }
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.views.get(&view.id).is_some_and(|v| !v.is_empty())
     }
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
         for item in self.views.get(&view.id).into_iter().flatten() {
-            if item.sprite.shadow_policy == Sprite3dShadowPolicy::None {
-                continue;
-            }
-            let center = item.transform.translation();
-            let radius = Vec3::splat(item.radius());
-            if let Some(bounds) = Aabb3d::new(center - radius, center + radius) {
+            if let Some(bounds) = item.shadow_bounds() {
                 visit(bounds);
             }
         }
@@ -501,9 +538,7 @@ impl RenderFeature3d for Sprite3dFeature {
         let view = board.attachments();
         self.prepare_view(gpu, view, Pass::Color, Some(board))?;
         if self.silhouettes.is_active_for_view(view.view)
-            && let Some(draws) = self
-                .resources
-                .silhouette(gpu, view, &self.views[&view.view.id])
+            && let Some(draws) = self.resources.silhouette(gpu, view)
         {
             board.insert(draws);
         }
@@ -536,12 +571,16 @@ impl RenderFeature3d for Sprite3dFeature {
         Ok(())
     }
     fn clear_caches(&mut self) {
-        self.retire_targets(&|_, _| true);
-        self.retirements.clear();
-        self.views.clear();
-        self.silhouettes.active().clear();
         self.resources = Resources::default();
-        self.histories.clear();
+        // Device loss invalidates displayed image attachments. Preserve extracted poses,
+        // temporal ownership and outstanding window receipts across the rebuild.
+        if let Some(queue) = &self.picks {
+            for (&id, owner) in &self.targets {
+                if matches!(owner.presentation, RenderTarget::Image(_)) {
+                    queue.retire(owner.presentation, owner.stamp, id);
+                }
+            }
+        }
     }
 }
 

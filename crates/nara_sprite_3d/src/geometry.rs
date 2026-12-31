@@ -4,7 +4,10 @@ use nara_scene::spatial::{GlobalTransform, Transform};
 use nara_sprite_anim::{SpriteFrameState, TextureRegion};
 
 fn horizontal(v: Vec3) -> Option<Vec3> {
-    Vec3::new(v.x, 0., v.z).try_normalize()
+    Vec3::new(v.x, 0., v.z)
+        .as_dvec3()
+        .try_normalize()
+        .map(|v| v.as_vec3())
 }
 
 impl Sprite3dDirectionalSet {
@@ -15,7 +18,7 @@ impl Sprite3dDirectionalSet {
         toward_view: Vec3,
     ) -> ResolvedSprite3dDirection<'_> {
         let front = horizontal(self.logical_facing)
-            .or_else(|| horizontal(transform.rotation() * Vec3::Z))
+            .or_else(|| horizontal(transform.affine().matrix3.z_axis.into()))
             .unwrap_or(Vec3::Z);
         let look = horizontal(toward_view).unwrap_or(front);
         let angle = front.cross(look).y.atan2(front.dot(look));
@@ -41,6 +44,29 @@ pub struct Pose {
 }
 
 impl Pose {
+    pub(crate) fn from_axes(
+        anchor: Vec3,
+        [x, y]: [Vec3; 2],
+        offset: [f64; 2],
+        extent: Vec2,
+    ) -> Self {
+        let (x, y) = (x.as_dvec3(), y.as_dvec3());
+        Self {
+            anchor,
+            local_center_offset: (x * offset[0] + y * offset[1]).as_vec3(),
+            right: (x * (f64::from(extent.x) * 0.5)).as_vec3(),
+            up: (y * (f64::from(extent.y) * 0.5)).as_vec3(),
+        }
+    }
+    // Keep the f32 Gram matrix used by ray picking and shader normals representable.
+    pub(crate) fn checked_center(self, origin: Vec3) -> Option<Vec3> {
+        let center = self.relative_center(origin);
+        let (x, y) = (self.right.as_dvec3(), self.up.as_dvec3());
+        (center.is_finite()
+            && crate::basis::usable(x.length_squared(), y.length_squared(), x.dot(y)))
+        .then_some(center)
+    }
+
     pub fn relative_center(self, origin: Vec3) -> Vec3 {
         ((self.anchor.as_dvec3() - origin.as_dvec3()) + self.local_center_offset.as_dvec3())
             .as_vec3()
@@ -66,7 +92,10 @@ pub struct Card<'a> {
 // mirror signs from the authored card plane. The normal never flips a UV.
 pub(crate) fn card_scale(transform: &GlobalTransform, local: Option<&Transform>) -> Vec2 {
     let basis = transform.affine().matrix3;
-    let lengths = Vec2::new(basis.x_axis.length(), basis.y_axis.length());
+    let lengths = Vec2::new(
+        basis.x_axis.as_dvec3().length() as f32,
+        basis.y_axis.as_dvec3().length() as f32,
+    );
     let signs = if let Some(local) = local {
         local.scale.truncate()
     } else if basis.x_axis.y == 0.
@@ -101,7 +130,8 @@ fn axes(
     };
     let scale = scale.abs();
     let front = horizontal(toward).unwrap_or(Vec3::Z);
-    let angle = toward.y.atan2(Vec2::new(toward.x, toward.z).length()) * pitch;
+    let angle =
+        f64::from(toward.y).atan2(f64::from(toward.x).hypot(f64::from(toward.z))) as f32 * pitch;
     let (sin, cos) = angle.sin_cos();
     [
         Vec3::Y.cross(front) * scale.x,
@@ -164,15 +194,16 @@ impl Sprite3d {
         let [x, y] = axes(transform, self.facing_mode, toward, scale);
         Card {
             // Untrimmed canvas foot stays stable across animation frames.
-            foot_y: transform.translation().y
-                - x.y * pivot.x * self.size.x
-                - y.y * (pivot.y + 0.5) * self.size.y,
-            pose: Pose {
-                anchor: transform.translation(),
-                local_center_offset: x * offset.x + y * offset.y,
-                right: x * (extent.x * 0.5),
-                up: y * (extent.y * 0.5),
-            },
+            foot_y: (f64::from(transform.translation().y)
+                - f64::from(x.y) * f64::from(pivot.x) * f64::from(self.size.x)
+                - f64::from(y.y) * (f64::from(pivot.y) + 0.5) * f64::from(self.size.y))
+                as f32,
+            pose: Pose::from_axes(
+                transform.translation(),
+                [x, y],
+                offset.as_dvec2().to_array(),
+                extent,
+            ),
             region,
             flip_x,
             flip_y,
