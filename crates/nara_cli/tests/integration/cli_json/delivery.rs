@@ -193,6 +193,10 @@ pub(super) fn exercise_trusted_delivery() {
     assert!(String::from_utf8_lossy(&cooked.stderr).contains("schema exporter log"));
     let lockfile = fs::read(root.join("Cargo.lock")).unwrap();
 
+    let targeted = payload(
+        &run(&["build", "--preset", "release", "--trusted", "--json"]),
+        true,
+    );
     let exported = run(&[
         "export",
         "--preset",
@@ -204,6 +208,11 @@ pub(super) fn exercise_trusted_delivery() {
     ]);
     let report = payload(&exported, true);
     assert_eq!(report["ok"], true);
+    assert_eq!(targeted["export_profile"], report["export_profile"]);
+    assert_eq!(
+        targeted["texture_package"]["required"],
+        report["texture_package"]["required"]
+    );
     let inspected = run(&["inspect", "export-profile", "--preset=release", "--json"]);
     assert!(inspected.status.success());
     let profile = payload(&inspected, true);

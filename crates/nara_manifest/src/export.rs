@@ -70,7 +70,7 @@ pub struct ResolvedExportProfile {
     pub target: TargetProfileId,
     pub features: Vec<String>,
     pub feature_tags: Vec<String>,
-    pub texture_profile: Option<String>,
+    pub texture_profile: Option<super::TextureProfile>,
     pub audio_profile: Option<String>,
     pub max_segment_mib: Option<u32>,
 }
@@ -89,8 +89,6 @@ pub enum ManifestError {
         target: String,
         explicit: String,
     },
-    #[error("unknown texture profile {0:?}")]
-    UnknownTextureProfile(String),
     #[error("unknown audio profile {0:?}")]
     UnknownAudioProfile(String),
     #[error("max_segment_mib must be between 1 and {DEFAULT_SEGMENT_MIB}, got {0}")]
@@ -135,14 +133,6 @@ impl<A> ProjectDelivery<A> {
                     explicit: explicit.into(),
                 });
             }
-            if let Some(texture) = selected.texture_profile.as_deref()
-                && !matches!(
-                    texture,
-                    "default" | "rgba8" | "bc" | "bc7" | "etc2" | "astc"
-                )
-            {
-                return Err(ManifestError::UnknownTextureProfile(texture.into()));
-            }
             if let Some(audio) = selected.audio_profile.as_deref()
                 && !matches!(audio, "default" | "pcm" | "vorbis" | "opus")
             {
@@ -153,7 +143,7 @@ impl<A> ProjectDelivery<A> {
                 target: TargetProfileId(target.into()),
                 features: selected.features.clone(),
                 feature_tags: FeatureTags::try_from(selected.feature_tags.clone())?.into_vec(),
-                texture_profile: selected.texture_profile.clone(),
+                texture_profile: selected.texture_profile,
                 audio_profile: selected.audio_profile.clone(),
                 max_segment_mib: selected
                     .max_segment_mib

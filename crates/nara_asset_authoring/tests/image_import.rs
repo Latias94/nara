@@ -60,7 +60,7 @@ fn png_baking_selects_the_requested_formats_and_preserves_metadata() {
         ),
         (
             "compression: Auto, normal_map: true, srgb: false, premultiplied_alpha: true",
-            ImageFormat::Bc5,
+            ImageFormat::Bc7,
             ImageFlags::NORMAL_MAP | ImageFlags::PREMULTIPLIED_ALPHA,
         ),
     ] {
@@ -283,5 +283,63 @@ fn hdr_importer_registers_hdr_and_exr_and_cooks_linear_rgba16f_nimg() {
             decoded.pixels()[1],
         ]));
         assert!((r - 12.0).abs() < 0.25, "{label} r={r}");
+    }
+}
+
+#[test]
+fn auto_cache_isolates_texture_targets_and_preserves_every_container_codec() {
+    use nara_asset_authoring::cook::ImportCache;
+    use nara_asset_core::TextureProfile;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(dir.path()).unwrap();
+    let mut registry = ImporterRegistry::default();
+    register_image_importer(&mut registry).unwrap();
+    let source = png(8, 8, &[128, 128, 255, 255].repeat(64));
+    for (setting, codec) in [
+        ("None", NimgPayloadCodec::Raw),
+        ("Lz4", NimgPayloadCodec::Lz4),
+        ("Zstd", NimgPayloadCodec::Zstd),
+    ] {
+        let meta = sidecar(&format!(
+            "(compression:Auto,srgb:false,normal_map:true,mipmaps:true,container_compression:{setting})"
+        ));
+        let mut hashes = Vec::new();
+        for (profile, expected, hit) in [
+            (TextureProfile::Bc, ImageFormat::Bc5, false),
+            (TextureProfile::Astc, ImageFormat::Astc4x4Unorm, false),
+            (TextureProfile::Etc2, ImageFormat::Etc2Rgb8Unorm, false),
+            (TextureProfile::Bc, ImageFormat::Bc5, true),
+        ] {
+            let ctx = ImportContext::new(&meta, "same-platform").with_texture_profile(profile);
+            let (bundle, cached) = cache
+                .get_or_import_bundle(&registry, &source, &ctx)
+                .unwrap();
+            assert_eq!(cached, hit);
+            let product = bundle.primary();
+            assert_eq!(
+                product.reference,
+                nara_asset_core::AssetProductRef::primary(meta.id())
+            );
+            assert_eq!(
+                ImageAsset::inspect_cooked(&product.bytes)
+                    .unwrap()
+                    .payload_codec(),
+                codec
+            );
+            let asset = ImageAsset::from_cooked(&product.bytes).unwrap();
+            assert_eq!(asset.format(), expected);
+            assert_eq!(asset.flags(), ImageFlags::NORMAL_MAP);
+            assert_eq!(asset.color_space(), ImageColorSpace::Linear);
+            assert_eq!(
+                asset.mips().map(|m| m.extent.width).collect::<Vec<_>>(),
+                [8, 4, 2, 1]
+            );
+            if hit {
+                assert_eq!(asset.content_hash(), hashes[0]);
+            } else {
+                assert!(!hashes.contains(&asset.content_hash()));
+            }
+            hashes.push(asset.content_hash());
+        }
     }
 }

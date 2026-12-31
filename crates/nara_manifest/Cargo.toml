@@ -8,7 +8,7 @@ description = "Project manifest, paths, and schema label configuration for Nara.
 repository.workspace = true
 
 [dependencies]
-nara_asset_core.workspace = true
+nara_asset_core = { workspace = true, features = ["serde"] }
 nara_core = { workspace = true, features = ["serde"] }
 nara_reflect.workspace = true
 serde.workspace = true

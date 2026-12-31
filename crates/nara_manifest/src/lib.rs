@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 
 mod capabilities;
 pub use capabilities::*;
+pub use nara_asset_core::TextureProfile;
 mod export;
 pub use export::{
     DEFAULT_SEGMENT_MIB, FeatureTags, GpuCoverageBps, ManifestError, ResolvedExportProfile,
@@ -461,8 +462,8 @@ pub struct ExportPreset {
     pub features: Vec<String>,
     #[serde(default, deserialize_with = "feature_tags")]
     pub feature_tags: Vec<String>,
-    /// Importer policy name. Built-in and project adapters choose their supported encodings.
-    pub texture_profile: Option<String>,
+    /// Texture storage policy shared by Cook and Export.
+    pub texture_profile: Option<TextureProfile>,
     pub audio_profile: Option<String>,
     /// Web pack cap in MiB for both uncompressed products and the encoded file.
     #[serde(default, deserialize_with = "segment_limit")]

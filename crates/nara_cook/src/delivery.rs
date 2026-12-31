@@ -19,6 +19,7 @@ mod static_files;
 #[cfg(all(test, feature = "2d", feature = "3d"))]
 #[path = "../tests/unit/delivery/mod.rs"]
 mod tests;
+pub mod texture_package;
 #[cfg(feature = "web-export")]
 mod web;
 
@@ -170,13 +171,10 @@ pub(crate) fn inspect_delivery_closure(
 }
 
 pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -> bool {
-    // These stock geometry, material, and image adapters ignore ImportContext::target().
+    // Raster and model importers select target-specific texture payloads.
     matches!(
         importer.id(),
-        nara_asset::MODEL_IMPORTER
-            | nara_asset::MATERIAL_3D_IMPORTER
-            | nara_asset::IMAGE_IMPORTER
-            | nara_asset::HDR_IMAGE_IMPORTER
+        nara_asset::MATERIAL_3D_IMPORTER | nara_asset::HDR_IMAGE_IMPORTER
     ) && assets::importers::is_stock(importer).unwrap_or(false)
 }
 

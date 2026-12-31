@@ -259,6 +259,10 @@ impl Cooker {
     ) -> Result<Pack, DeliveryError> {
         let (pack, links, walk) = self.walk_products(scenes, assets, inputs, stop, budget, None)?;
         self.check_orphan_sidecars()?;
+        self.required_textures = crate::delivery::texture_package::requirements(
+            pack.keys()
+                .filter_map(|id| links.image_meta.get(id).map(|&(format, _)| format)),
+        );
         let mut pack = links.finish(self, pack, stop).map_err(|error| {
             let diagnostic = Diagnostic::from(&error);
             let reference = diagnostic

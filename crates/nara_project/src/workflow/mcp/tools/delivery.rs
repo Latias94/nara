@@ -135,6 +135,8 @@ pub(super) fn cook_with_options(
     ToolOutput::report(
         &json!({
             "archive": report.archive.to_string_lossy(),
+            "texture_package": {"required": report.required_textures, "source":report.archive.to_string_lossy()},
+            "export_profile":report.export_profile,
             "asset_manifest": segmented.map(|assets| assets.manifest.to_string_lossy()),
             "packs": segmented.map(|assets| assets.packs.to_string_lossy()),
             "segmented_bytes": segmented.map(|assets| assets.bytes),

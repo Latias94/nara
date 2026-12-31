@@ -13,7 +13,7 @@ use super::{
 use crate::{
     cargo::{BuildEvent, BuildRequest},
     process::ProjectTrust,
-    project::{AuthoringSession, CargoPackage, ProjectCheckError, read_manifest_config},
+    project::{AuthoringSession, CargoPackage, ProjectCheckError},
     schema::{
         SCHEMA_BINARY, SCHEMA_CACHE_PATH, produce_schema, read_at, read_schema_cache, scene_schemas,
     },
@@ -30,7 +30,7 @@ pub(super) fn prepare(
     let project = session.project();
     check_stop(stop)?;
     let profile = super::delivery_profile(manifest)?;
-    // Editor Cook and capture always use the local host configuration.
+    // One-off capture uses the local host configuration.
     let (target, features) = if let Some(plan) = export {
         policy.limits = plan.limits(policy.limits);
         (plan.target, &plan.profile.features)
@@ -54,14 +54,15 @@ fn profile_uses_project_schemas(profile: &ProjectDelivery) -> bool {
 
 pub(super) fn active_cook_schema_fingerprint(
     project: &Path,
+    delivery: &ProjectDelivery,
+    plan: &ExportPlan,
 ) -> Result<nara_reflect::CatalogFingerprint, DeliveryError> {
-    let manifest = read_manifest_config(project)?;
     let mut schemas = ComponentSchemaCatalog::default();
-    if let Some(profile) = manifest.delivery.filter(profile_uses_project_schemas) {
+    if profile_uses_project_schemas(delivery) {
         schemas = load_schemas(
             project,
-            &profile.features,
-            ExportTarget::Host,
+            &plan.profile.features,
+            plan.target,
             &ProjectTrust::Untrusted.into(),
             &mut || false,
             &mut |_| {},

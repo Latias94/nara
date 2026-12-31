@@ -180,7 +180,8 @@ fn cook_with_policy_inner(
     )?;
     let manifest = session.manifest();
     let profile = super::delivery_profile(manifest)?;
-    let mut cooker = prepare(&session, None, policy, stop, emit)?;
+    let plan = super::ExportPlan::resolve(profile, policy.preset.as_deref(), None)?;
+    let mut cooker = prepare(&session, Some(&plan), policy, stop, emit)?;
     cooker.contracts = importers.contracts;
     let roots = cooker.resolve_roots(profile, stop)?;
     let mut inputs = CookInputs::default();
@@ -196,6 +197,7 @@ fn cook_with_policy_inner(
         CookReceipt::new(
             &manifest.paths.assets,
             Some(profile),
+            &plan,
             cooker.catalog_fingerprint(),
             cooker.external_importer_fingerprints(),
             inputs,

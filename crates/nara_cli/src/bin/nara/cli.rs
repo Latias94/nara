@@ -431,7 +431,11 @@ fn execute(command: Command, g: &Global) -> Outcome {
             Ok(result.text(text))
         }
         #[cfg(feature = "delivery")]
-        Command::Cook { project, trusted } => deliver(g, &project, None, |stop, emit| {
+        Command::Cook {
+            project,
+            trusted,
+            preset,
+        } => deliver(g, &project, None, |stop, emit| {
             cook_project_with_options(
                 &project,
                 if trusted {
@@ -439,7 +443,10 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 } else {
                     ProjectTrust::Untrusted
                 },
-                CookOptions::default().with_env_shared_ddc(),
+                CookOptions {
+                    preset,
+                    ..CookOptions::default().with_env_shared_ddc()
+                },
                 default_importers()?,
                 stop,
                 emit,
@@ -796,6 +803,7 @@ fn published_delivery_data(r: &DeliveryReport) -> serde_json::Result<Value> {
     if let Some(b) = &r.build {
         data["build"] = serde_json::to_value(b)?;
     }
+    data["texture_package"] = serde_json::to_value(r.texture_package())?;
     if let Some(p) = &r.export_profile {
         data["export_profile"] = serde_json::to_value(p)?;
     }
@@ -984,6 +992,7 @@ mod tests {
             executable: None,
             web_wasm: None,
             build: None,
+            required_textures: Default::default(),
             export_profile: None,
             bytes: 0,
             assets: 0,

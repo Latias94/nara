@@ -164,6 +164,7 @@ pub(super) enum Command {
     },
     #[cfg(feature = "delivery")]
     Cook {
+        preset: Option<String>,
         project: PathBuf,
         trusted: bool,
     },
@@ -295,7 +296,11 @@ enum CliCommand {
     Run(RunArgs),
     /// Cook runtime assets.
     #[cfg(feature = "delivery")]
-    Build,
+    Build {
+        /// Select a named delivery preset, as for export.
+        #[arg(long)]
+        preset: Option<String>,
+    },
     /// Package a desktop or WebGPU build.
     #[cfg(feature = "delivery")]
     Export(ExportArgs),
@@ -1035,7 +1040,8 @@ pub(super) fn parse_with(
             }
         }
         #[cfg(feature = "delivery")]
-        CliCommand::Build => Command::Cook {
+        CliCommand::Build { preset } => Command::Cook {
+            preset,
             project: p,
             trusted: g.trusted,
         },

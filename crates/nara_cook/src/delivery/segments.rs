@@ -629,6 +629,7 @@ fn cleanup_warns_about_linked_stale_packs_without_invalidating_the_commit() {
     let receipt = CookReceipt::new(
         "assets",
         None,
+        &crate::delivery::ExportPlan::resolve(&Default::default(), None, None).unwrap(),
         nara_reflect::ComponentSchemaCatalog::default().fingerprint(),
         Default::default(),
         Default::default(),

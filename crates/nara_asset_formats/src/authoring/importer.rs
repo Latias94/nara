@@ -87,6 +87,7 @@ pub struct ImportContext<'a> {
     source_id: AssetId,
     meta: &'a AssetMeta,
     target: &'a str,
+    texture_profile: nara_asset_core::TextureProfile,
     source: DependencySource<'a>,
     source_path: Option<&'a AssetSourcePath>,
     #[cfg(all(feature = "project-import", any(unix, windows)))]
@@ -108,11 +109,22 @@ impl<'a> ImportContext<'a> {
             source_id,
             meta,
             target,
+            texture_profile: Default::default(),
             source: DependencySource::Unavailable,
             source_path: None,
             #[cfg(all(feature = "project-import", any(unix, windows)))]
             project: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_texture_profile(mut self, profile: nara_asset_core::TextureProfile) -> Self {
+        self.texture_profile = profile;
+        self
+    }
+
+    pub const fn texture_profile(&self) -> nara_asset_core::TextureProfile {
+        self.texture_profile
     }
 
     /// Gives uncached importers access to raw source bytes through the standard UUID paths.

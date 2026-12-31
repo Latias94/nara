@@ -671,6 +671,7 @@ fn cook(
     let receipt = CookReceipt::new(
         "assets",
         None,
+        &crate::delivery::ExportPlan::resolve(&Default::default(), None, None).unwrap(),
         fingerprint,
         Default::default(),
         Default::default(),
@@ -863,6 +864,7 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
     let receipt = CookReceipt::new(
         "assets",
         None,
+        &crate::delivery::ExportPlan::resolve(&Default::default(), None, None).unwrap(),
         fingerprint,
         Default::default(),
         Default::default(),
