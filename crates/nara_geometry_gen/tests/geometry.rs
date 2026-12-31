@@ -307,3 +307,159 @@ fn twisted_ribbon_normals_follow_each_edge() {
     }
     assert!(v[2].normal.z * v[3].normal.z < 0.);
 }
+
+#[test]
+fn stock_poles_are_referenced_and_survive_normal_edits() {
+    let sphere = sphere(1., 3, 2).unwrap();
+    assert_eq!(sphere.positions().len(), 10);
+    assert_eq!(
+        sphere.attributes().tex_coords_0.as_ref().unwrap()[0].x,
+        1. / 3.
+    );
+    assert_eq!(
+        sphere.attributes().tex_coords_0.as_ref().unwrap()[9].x,
+        2. / 3.
+    );
+    assert_eq!(capsule(1., f32::from_bits(1), 3, 1).unwrap(), sphere);
+    let mut outline = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y, Vec2::ZERO];
+    let forward = lathe(&outline, 4).unwrap();
+    outline.reverse();
+    for asset in [
+        sphere,
+        capsule(1., 2., 4, 2).unwrap(),
+        forward,
+        lathe(&outline, 4).unwrap(),
+    ] {
+        let mut seen = vec![false; asset.positions().len()];
+        for id in asset.draw_triangles().flatten() {
+            seen[id as usize] = true;
+        }
+        assert!(seen.into_iter().all(|used| used));
+        let mut builder = MeshBuilder3d::from_mesh(&asset).unwrap();
+        builder.recompute_smooth_normals().unwrap();
+        deform_positions(&mut builder, |p, _, _| p, true).unwrap();
+        assert_eq!(
+            builder.build().unwrap().indices().len(),
+            asset.indices().len()
+        );
+    }
+}
+
+#[test]
+fn unused_normals_survive_but_incident_cancellation_is_an_error() {
+    let mut m = MeshBuilder3d::new();
+    for p in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+        m.push_vertex(p, Vec3::X, Vec2::ZERO, None).unwrap();
+    }
+    m.push_triangle(0, 1, 2).unwrap();
+    deform_positions(&mut m, |p, _, _| p, true).unwrap();
+    assert_eq!(m.vertices()[3].normal, Vec3::X);
+    assert_eq!(m.vertices()[0].normal, Vec3::Z);
+    m.push_triangle(2, 1, 0).unwrap();
+    let before = m.vertices().to_vec();
+    assert!(matches!(
+        m.recompute_smooth_normals(),
+        Err(GeometryGenError::InvalidParameter("degenerate normal"))
+    ));
+    assert_eq!(m.vertices(), before);
+}
+
+#[test]
+fn mixed_scale_extrusion_round_trips_in_either_winding() {
+    use nara_core::Affine3A;
+    let h = (1_u64 << 60) as f32;
+    for scale in [1e-13, 1., 1e6] {
+        let mut outline = [Vec2::Y, Vec2::ZERO, Vec2::splat(h)].map(|p| p * scale);
+        for _ in 0..2 {
+            for _ in 0..3 {
+                let asset = extrude(&outline, 1.).unwrap();
+                let mut part = MeshBuilder3d::from_mesh(&asset).unwrap();
+                part.recompute_smooth_normals().unwrap();
+                let mut combined = MeshBuilder3d::new();
+                combined.merge(part, Affine3A::IDENTITY).unwrap();
+                let built = combined.build().unwrap();
+                assert_eq!(built.indices().len(), 24);
+                let mut assembly = MeshAssembly3d::new();
+                let id = assembly.add_slot(AssemblySlotDesc::new("shape")).unwrap();
+                assembly.add_mesh(id, &built, Affine3A::IDENTITY).unwrap();
+                assert_eq!(assembly.build_combined().unwrap().mesh.indices().len(), 24);
+                outline.rotate_left(1);
+            }
+            outline.reverse();
+        }
+    }
+}
+
+#[test]
+fn periodic_rings_and_polar_projection_are_scale_independent() {
+    for r in [1e-7, 1e-13, 1., 1e6] {
+        let grid = |pole: bool| {
+            parametric_grid(8, 1, true, false, |u, v| {
+                let (s, c) = (u * TAU).sin_cos();
+                let radius = if pole { r * v } else { r };
+                Vec3::new(radius * c, v, radius * s)
+            })
+            .unwrap()
+        };
+        for (mut m, count) in [
+            (grid(false), 48),
+            (grid(true), 24),
+            (
+                cylinder_between(Vec3::ZERO, Vec3::Y, r, r, 8, false).unwrap(),
+                48,
+            ),
+        ] {
+            assert_eq!(m.indices().len(), count);
+            uv_project(
+                &mut m,
+                UvProjection::Cylindrical {
+                    center: Vec3::ZERO,
+                    axis: Vec3::Y,
+                    radius_scale: 1.,
+                    height_scale: 1.,
+                },
+            )
+            .unwrap();
+            assert_eq!(m.indices().len(), count);
+            assert!(m.vertices().iter().all(|v| v.uv.is_finite()));
+            m.build().unwrap();
+        }
+    }
+}
+
+#[test]
+fn short_final_segments_keep_distinct_arc_coordinates() {
+    let points = [Vec2::X, Vec2::X * 1e6, Vec2::new(1e6, 0.01)];
+    let profile = Profile2d::from_points(points, false).unwrap();
+    let strip = extrude_profile(&profile, 1., false, false).unwrap();
+    assert!(strip.vertices()[2].uv.x < strip.vertices()[3].uv.x);
+    let revolved = lathe_profile(&profile, 4).unwrap();
+    assert!(revolved.vertices()[10].uv.y < revolved.vertices()[11].uv.y);
+    let ribbon =
+        ribbon_along_points(&points.map(|p| (p - Vec2::X * 1e6).extend(0.)), 0.001, None).unwrap();
+    assert!(ribbon.vertices()[2].uv.y < ribbon.vertices()[4].uv.y);
+    assert_eq!(ribbon.vertices()[4].uv.y, 1.);
+}
+
+#[test]
+fn split_sweep_corner_still_shares_the_last_column_v_seam() {
+    let path = Spline3d::try_catmull_rom(
+        [Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Z],
+        Default::default(),
+        true,
+    )
+    .unwrap();
+    let mut mesh =
+        sweep_profile(&Profile2d::rect(Vec2::splat(0.1)).unwrap(), &path, 16, true).unwrap();
+    deform_positions(
+        &mut mesh,
+        |p, _, uv| if uv.x == 1. { p + Vec3::Y * 0.01 } else { p },
+        true,
+    )
+    .unwrap();
+    assert_ne!(mesh.vertices()[0].position, mesh.vertices()[4].position);
+    assert_eq!(mesh.vertices()[4].normal, mesh.vertices()[84].normal);
+    let built = mesh.build().unwrap();
+    let ts = built.attributes().tangents.as_ref().unwrap();
+    assert_eq!(ts[4], ts[84]);
+}

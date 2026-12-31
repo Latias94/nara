@@ -93,8 +93,7 @@ fn facet(mesh: &mut MeshBuilder, points: &[Vec3], normal: Vec3) {
     let axis = (points[1].as_dvec3() - points[0].as_dvec3())
         .normalize()
         .as_vec3();
-    let area = (points[1].as_dvec3() - points[0].as_dvec3())
-        .cross(points[2].as_dvec3() - points[0].as_dvec3());
+    let area = crate::triangle::area_normal([points[0], points[1], points[2]]);
     let positive = area.dot(normal.as_dvec3()) > 0.0;
     for (&point, uv) in points.iter().zip([Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]) {
         mesh.vertex_with_handedness(

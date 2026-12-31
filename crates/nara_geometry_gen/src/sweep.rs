@@ -3,6 +3,7 @@ use crate::{
     Invalid, MeshBuilder3d, Profile2d, Result,
     builder::{budget, grid_budget, unit},
     positive,
+    procedural::arc_length_uv,
 };
 use nara_core::{Quat, Vec2, Vec3, spline::Spline3d};
 use std::f32::consts::TAU;
@@ -88,8 +89,12 @@ pub fn ribbon_along_points(
         points.len().saturating_mul(2),
         points.len().saturating_mul(6),
     )?;
-    let total = points.windows(2).map(|p| p[0].distance(p[1])).sum::<f32>();
-    positive(total)?;
+    let total = points
+        .windows(2)
+        .map(|p| p[0].as_dvec3().distance(p[1].as_dvec3()))
+        .sum::<f64>();
+    positive(total as f32)?;
+    let mut v = 0.;
     let mut z = unit(points[1] - points[0])?;
     let mut x = z.any_orthonormal_vector();
     let mut length = 0.;
@@ -108,14 +113,15 @@ pub fn ribbon_along_points(
             x = Quat::from_rotation_arc(z, next) * x;
             x = unit(next.cross(x).cross(next))?;
             z = next;
-            length += p.distance(points[i - 1]);
+            length += p.as_dvec3().distance(points[i - 1].as_dvec3());
+            v = arc_length_uv(length, total, v, points.len() - 1 - i);
         }
         path.push(Frame {
             p,
             x,
             y: z.cross(x),
             z,
-            v: length / total,
+            v,
         });
     }
     ribbon(&path, half_width, twist_fn, false)
@@ -229,9 +235,8 @@ pub fn sweep_profile(
         }
     }
     if spline.is_closed() {
-        let cols = stride - u32::from(profile.is_closed());
         mesh.seams
-            .extend((0..cols).map(|i| (i, samples * stride + i)));
+            .extend((0..stride).map(|i| (i, samples * stride + i)));
     }
     Ok(mesh)
 }
@@ -262,13 +267,13 @@ fn sections(
     } else {
         Vec::new()
     };
-    let perimeter = contour.perimeter();
+    let perimeter = contour.perimeter_f64();
+    let mut u = 0.;
     let mut section = Vec::with_capacity(stride);
     let normal = |i| -(contour.point(i + 1) - contour.point(i)).normalize().perp();
     let mut distance = 0.;
     for i in 0..=edges {
         let p = contour.point(i);
-        let u = distance / perimeter;
         let incoming = normal((i + edges - 1) % edges);
         let outgoing = normal(i % edges);
         if flat {
@@ -289,7 +294,8 @@ fn sections(
             section.push((p, n, u));
         }
         if i < edges {
-            distance += p.distance(contour.point(i + 1));
+            distance += contour.edge_length(i);
+            u = arc_length_uv(distance, perimeter, u, edges - 1 - i);
         }
     }
     let mut mesh = MeshBuilder3d::new();
@@ -345,12 +351,13 @@ pub fn lathe_profile(profile: &Profile2d, segments: u32) -> Result<MeshBuilder3d
         .sum::<f64>();
     let mut mesh = MeshBuilder3d::new();
     let mut distance = 0.;
-    let total = profile.perimeter();
+    let total = profile.perimeter_f64();
+    let mut v1 = 0.;
     for i in 0..profile.edges() {
         let (a, b) = (profile.point(i), profile.point(i + 1));
-        let v0 = distance / total;
-        distance += a.distance(b);
-        let v1 = distance / total;
+        let v0 = v1;
+        distance += profile.edge_length(i);
+        v1 = arc_length_uv(distance, total, v0, profile.edges() - 1 - i);
         if a.x == 0. && b.x == 0. {
             continue;
         }

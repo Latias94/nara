@@ -61,6 +61,7 @@ pub mod spline_terrain;
 mod stock;
 mod surfaces;
 pub mod sweep;
+mod triangle;
 
 pub use assembly::{
     AssemblySlotDesc, AssemblySlotId, AssemblySocket3d, BuiltAssembly3d, BuiltAssemblyPart,

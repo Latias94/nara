@@ -80,13 +80,14 @@ pub fn capsule(
     let stacks = hemisphere_stacks
         .checked_mul(2)
         .ok_or(GeometryGenError::TessellationLimit)?;
-    if cylinder_height == 0.0 {
+    if half_height == 0.0 {
         return sphere(radius, sectors, stacks);
     }
     let strips = stacks + 1;
     let cap_length = std::f64::consts::PI * f64::from(radius);
     let cylinder_height = f64::from(cylinder_height);
     let total_length = cap_length + cylinder_height;
+    let mut v = 0.;
     rounded_surface(radius, sectors, strips, |row| {
         let (stack, offset_y, distance) = if row <= hemisphere_stacks {
             (row, half_height, 0.0)
@@ -94,7 +95,14 @@ pub fn capsule(
             (row - 1, -half_height, cylinder_height)
         };
         let t = stack as f32 / stacks as f32;
-        let v = ((cap_length * f64::from(t) + distance) / total_length) as f32;
+        if row > 0 {
+            v = crate::procedural::arc_length_uv(
+                cap_length * f64::from(t) + distance,
+                total_length,
+                v,
+                (strips - row) as usize,
+            );
+        }
         Ring { t, offset_y, v }
     })
 }
@@ -117,7 +125,7 @@ fn rounded_surface(
     radius: f32,
     sectors: u32,
     strips: u32,
-    ring: impl Fn(u32) -> Ring,
+    mut ring: impl FnMut(u32) -> Ring,
 ) -> Result<Arc<MeshAsset>, GeometryGenError> {
     if sectors < 3 {
         return Err(GeometryGenError::TooFewSegments("sectors", 3));
@@ -129,11 +137,22 @@ fn rounded_surface(
     let index_count = sectors as usize * (strips as usize - 1) * 6;
     let mut mesh = MeshBuilder::with_capacity(vertex_count as usize, index_count)?;
 
-    let row_width = sectors + 1;
+    let mut previous = 0;
     for row in 0..=strips {
         let Ring { t, offset_y, v } = ring(row);
         let (radial, up) = polar_sin_cos(t);
-        for sector in 0..=sectors {
+        let start = mesh.positions.len() as u32;
+        if row > 0 {
+            crate::procedural::append_strip(
+                &mut mesh,
+                [previous, start],
+                sectors,
+                [row == 1, row == strips],
+            );
+        }
+        previous = start;
+        // The north fan uses the right sector endpoint, the south fan the left.
+        for sector in u32::from(row == 0)..=sectors - u32::from(row == strips) {
             let u = sector as f32 / sectors as f32;
             // Keep the duplicated seam positions and normals identical.
             let (sin, cos) = if sector == sectors {
@@ -147,21 +166,6 @@ fn rounded_surface(
         }
     }
 
-    for row in 0..strips {
-        for sector in 0..sectors {
-            let a = row * row_width + sector;
-            let b = a + 1;
-            let c = a + row_width;
-            let d = c + 1;
-            // Each pole has one triangle per sector and duplicated UVs.
-            if row != 0 {
-                mesh.indices.extend([a, b, c]);
-            }
-            if row + 1 != strips {
-                mesh.indices.extend([b, d, c]);
-            }
-        }
-    }
     mesh.finish()
 }
 
@@ -236,26 +240,10 @@ impl MeshBuilder {
     }
 
     pub(super) fn finish(self) -> Result<Arc<MeshAsset>, GeometryGenError> {
-        self.finish_with_validated_triangles(0)
-    }
-
-    // Extrusion already validates cap triangles with an exact-sign planar predicate.
-    pub(super) fn finish_with_validated_triangles(
-        self,
-        validated_prefix: usize,
-    ) -> Result<Arc<MeshAsset>, GeometryGenError> {
-        for (index, triangle) in self
-            .indices
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .enumerate()
-            .skip(validated_prefix)
-        {
-            let a = self.positions[triangle[0] as usize].as_dvec3();
-            let b = self.positions[triangle[1] as usize].as_dvec3();
-            let c = self.positions[triangle[2] as usize].as_dvec3();
-            if (b - a).cross(c - a).length_squared() == 0.0 {
+        for (index, triangle) in self.indices.as_chunks::<3>().0.iter().enumerate() {
+            if crate::triangle::checked_area_normal(triangle.map(|i| self.positions[i as usize]))
+                .is_none()
+            {
                 return Err(GeometryGenError::DegenerateTriangle(index));
             }
         }
