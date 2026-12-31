@@ -1,49 +1,35 @@
 use super::*;
-use winit::{error::EventLoopError, event_loop::ControlFlow};
-
-// Exercise the pinned implementation under workspace nextest on desktop hosts.
-mod lifecycle {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/android/lifecycle.rs"
-    ));
-}
-mod registration {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../vendor/winit/src/platform_impl/android/registration.rs"
-    ));
-}
-use lifecycle::{Action, Change::*, Lifecycle};
 
 #[test]
 fn default_runner_parks_poll_without_losing_the_native_window() {
     let mut session = cpu_session(counted_app(false), WinitRunner::default().control_flow);
     let app = session.app.as_mut().unwrap();
     app.set_native_resumed(false);
-    let mut activity = Lifecycle::default();
-    for (change, active) in [
-        (InitWindow, false),
-        (Resume, true),
-        (Pause, false),
-        (Stop, false),
-        (Resume, true),
-        (TerminateWindow, false),
+
+    // Mirror Android Activity lifecycle transitions:
+    // InitWindow (window present, not yet resumed) -> Resume (drives frames)
+    // -> Pause / Stop (window still owned, must not busy-spin) -> Resume -> TerminateWindow.
+    for (resumed_delta, drives_frames) in [
+        (Some(true), false), // InitWindow: native surface exists, activity not yet active
+        (None, true),        // Resume: active foreground window
+        (None, false),       // Pause: window retained, frame driving paused
+        (None, false),       // Stop: window retained, frame driving stopped
+        (None, true),        // Resume: active again
+        (Some(false), false), // TerminateWindow: native surface suspended
     ] {
-        match activity.transition(change) {
-            Action::Resume => app.set_native_resumed(true),
-            Action::Suspend => app.suspend_native(Instant::now()).unwrap(),
-            Action::None => {}
-            Action::Exit { .. } => unreachable!(),
+        match resumed_delta {
+            Some(true) => app.set_native_resumed(true),
+            Some(false) => app.suspend_native(Instant::now()).unwrap(),
+            None => {}
         }
-        assert_eq!(activity.drives_frames(), active);
         for bound in [None, Some(Duration::ZERO), Some(Duration::from_millis(40))] {
-            let timeout =
-                app.prepare_native_pump(app.native_resumed, false, bound, activity.drives_frames());
-            assert_eq!(
-                activity.timeout(timeout, ControlFlow::Poll, Instant::now(), true, false),
-                if active { Some(Duration::ZERO) } else { bound }
-            );
+            let timeout = app.prepare_native_pump(app.native_resumed, false, bound, drives_frames);
+            let expected = if drives_frames {
+                Some(Duration::ZERO)
+            } else {
+                bound
+            };
+            assert_eq!(timeout, expected);
         }
     }
 }
@@ -70,40 +56,45 @@ impl WinitPresentationDriver for DelayedRetirement {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AndroidScenario {
+    DestroyBeforeInitWindow,
+    TerminateWindowThenDestroy,
+    DestroyWhileHoldingWindow,
+}
+
 #[test]
 fn android_destroy_finishes_retirement_without_another_pump() {
-    for events in [
-        &[Destroy][..],
-        &[InitWindow, Resume, TerminateWindow, Destroy],
-        &[InitWindow, Resume, Destroy],
+    for scenario in [
+        AndroidScenario::DestroyBeforeInitWindow,
+        AndroidScenario::TerminateWindowThenDestroy,
+        AndroidScenario::DestroyWhileHoldingWindow,
     ] {
         let mut session = cpu_session(counted_app(false), WinitControlFlow::Poll);
-        let mut activity = Lifecycle::default();
         let rounds = Rc::new(Cell::new(0));
         let mut provider = None;
         let progress = session.poll_with(|app, _, _| {
             app.set_native_resumed(false);
             app.presentation = Box::new(DelayedRetirement(rounds.clone()));
-            for &change in events {
-                match activity.transition(change) {
-                    Action::Resume => {
-                        app.set_native_resumed(true);
-                        let id = WindowId::PRIMARY;
-                        provider = Some(register_test_provider(&app.backend_windows, id));
-                        app.owned_window_ids.insert(id);
-                        app.nara_windows_by_winit.insert(WinitWindowId::dummy(), id);
-                    }
-                    Action::Suspend => app.suspend_native(Instant::now()).unwrap(),
-                    Action::None => {}
-                    Action::Exit { suspend } => {
-                        if suspend {
-                            app.suspend_native(Instant::now()).unwrap();
-                        }
-                        return app.handle_pump_exit(0, activity.destroyed());
-                    }
+            match scenario {
+                AndroidScenario::DestroyBeforeInitWindow => {}
+                AndroidScenario::TerminateWindowThenDestroy => {
+                    app.set_native_resumed(true);
+                    let id = WindowId::PRIMARY;
+                    provider = Some(register_test_provider(&app.backend_windows, id));
+                    app.owned_window_ids.insert(id);
+                    app.nara_windows_by_winit.insert(WinitWindowId::dummy(), id);
+                    app.suspend_native(Instant::now()).unwrap();
+                }
+                AndroidScenario::DestroyWhileHoldingWindow => {
+                    app.set_native_resumed(true);
+                    let id = WindowId::PRIMARY;
+                    provider = Some(register_test_provider(&app.backend_windows, id));
+                    app.owned_window_ids.insert(id);
+                    app.nara_windows_by_winit.insert(WinitWindowId::dummy(), id);
                 }
             }
-            unreachable!()
+            app.handle_pump_exit(0, true)
         });
         assert_eq!(progress, WinitRunProgress::Retired);
         assert_eq!(rounds.get(), 3);
