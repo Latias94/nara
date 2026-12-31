@@ -347,16 +347,7 @@ impl BaryxWorld2d {
             .get(&e)
             .or_else(|| self.network.parked.get(&e));
         out.option(body.and_then(|b| b.collider.as_ref()), |out, c| {
-            match &c.spec {
-                ColliderSpec::Primitive(shape) => {
-                    out.tag(0);
-                    shape.encode_geometry(out);
-                }
-                ColliderSpec::Compound(parts) => {
-                    out.tag(1);
-                    parts.encode_checkpoint(out);
-                }
-            }
+            c.spec.encode_geometry(out);
             out.option(c.mass, |out, properties| {
                 match properties.mass {
                     ColliderMass2d::Mass(value) => {

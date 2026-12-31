@@ -81,11 +81,19 @@ impl CharacterPosture {
     pub fn from_snapshot(state: PostureSnapshot) -> Option<Self> {
         let (standing_height, crouched_height, speed, crouching, stand_blocked, bits) = state;
         let half_remainder = f64::from_bits(bits);
+        // Only speed-limited steps accumulate rounding error. Their starting collider
+        // can exceed the standing pose. The snapshot omits its dimensions, so use
+        // the largest finite height here and check the actual half in adjustment.
+        let max_height = if speed.is_some() {
+            f32::MAX
+        } else {
+            standing_height
+        };
         (standing_height.is_finite()
             && standing_height > crouched_height
             && crouched_height > 0.
             && speed.is_none_or(|s| s.is_finite() && s > 0.)
-            && half_remainder.abs() <= f64::from(standing_height) * 0.5 * f64::from(f32::EPSILON)
+            && half_remainder.abs() <= f64::from(max_height) * 0.5 * f64::from(f32::EPSILON)
             && (!stand_blocked || half_remainder == 0.))
             .then_some(Self {
                 standing_height,
@@ -327,6 +335,38 @@ mod tests {
         assert!(CharacterPosture::from_snapshot(state).is_none());
     }
     #[test]
+    fn slow_posture_round_trips_each_step_above_standing_height() {
+        for (initial, speed) in [
+            (16., 5e-7),
+            (2., 1e-8),
+            (1e10, 100.),
+            (1e30, 1e22),
+            (f32::MAX * 0.5, 1e30),
+        ] {
+            for radius in [0., 0.25] {
+                let mut posture = CharacterPosture::new(2., 1.);
+                posture.speed = Some(speed);
+                let mut half = initial;
+                for frame in 0..64 {
+                    let step = posture.adjustment(half, radius, 1.).unwrap();
+                    half = step.next_half;
+                    posture.commit_adjustment(step, false);
+                    if frame == 0 {
+                        assert_eq!(half, initial);
+                        assert_eq!(posture.half_remainder, -f64::from(speed) * 0.5);
+                    }
+                    let state = posture.snapshot().unwrap();
+                    let restored = CharacterPosture::from_snapshot(state).unwrap();
+                    assert!(posture.same_fixed_state(&restored));
+                    assert_eq!(restored.snapshot(), Some(state));
+                    posture = restored;
+                }
+                assert!(half < initial);
+            }
+        }
+    }
+
+    #[test]
     fn residual_bits_and_collider_scale_gate_restore() {
         let original = CharacterPosture::new(2., 1.);
         assert_eq!(original.adjustment(1e30, 0., 1.).unwrap().next_half, 1.);
@@ -344,6 +384,14 @@ mod tests {
         assert_ne!(encode(original), encode(other));
         state.5 = 1.0_f64.to_bits();
         assert!(CharacterPosture::from_snapshot(state).is_none());
+        state.2 = Some(2.);
+        let large = CharacterPosture::from_snapshot(state).unwrap();
+        assert!(large.adjustment(1., 0., 1.).is_none());
+        assert!(large.adjustment(1e8, 0., 1.).is_some());
+        state.4 = true;
+        assert!(CharacterPosture::from_snapshot(state).is_none());
+        state.4 = false;
+        state.2 = None;
         state.5 = 1e-7_f64.to_bits();
         let posture = CharacterPosture::from_snapshot(state).unwrap();
         assert!(posture.adjustment(0.1, 0.4, 0.1).is_none());

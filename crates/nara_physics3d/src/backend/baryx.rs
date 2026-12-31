@@ -347,12 +347,7 @@ impl BaryxWorld3d {
     }
 
     fn shape_part_index(&self, entity: Entity, sid: ShapeId) -> u32 {
-        self.state
-            .bodies
-            .get(&entity)
-            .and_then(|entry| entry.collider.as_ref())
-            .and_then(|col| col.shapes.iter().position(|&id| id == sid))
-            .unwrap_or(usize::MAX) as u32
+        self.state.shape_part_index(entity, sid)
     }
 
     pub(crate) fn is_initialized(&self) -> bool {
@@ -485,6 +480,14 @@ impl BaryxWorld3d {
 }
 
 impl BaryxWorldState3d {
+    fn shape_part_index(&self, entity: Entity, sid: ShapeId) -> u32 {
+        self.bodies
+            .get(&entity)
+            .and_then(|entry| entry.collider.as_ref())
+            .and_then(|col| col.shapes.iter().position(|&id| id == sid))
+            .unwrap_or(usize::MAX) as u32
+    }
+
     pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
         self.bodies
             .get(&entity)
