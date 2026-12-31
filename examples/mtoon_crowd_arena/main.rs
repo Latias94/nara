@@ -34,18 +34,41 @@ const SIZE: Extent2d = Extent2d {
 fn main() -> DemoResult {
     use showcase_cli::Mode;
     let help = "Celestial Parade · MToon 1.0 & Crowd
-Usage: mtoon_crowd_arena [--verify [--output-dir DIR] | --help]
+Usage: mtoon_crowd_arena [--verify [--output-dir DIR] | --bench [--resolution WIDTHxHEIGHT] [--frames N] | --help]
+       mtoon_crowd_arena --bench WIDTHxHEIGHT N
 1 / 2 / 3    1,000 / 5,000 / 10,000 heralds
 C            Parade / Hero Close-up / Wide Crowd
 T / O        Sunlit or Twilight / toggle ink outlines
 M / H        Vault to the next mark / hit reaction
 Space / F3   Pause / debug HUD";
-    match showcase_cli::parse(help, Default::default(), |_, _| unreachable!()) {
+    let options = showcase_cli::Options {
+        benchmark_warmup: Some(verify::BENCH_WARMUP),
+        ..Default::default()
+    };
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let mode = match args.as_slice() {
+        [bench, size, frames]
+            if bench == "--bench" && !size.as_encoded_bytes().starts_with(b"-") =>
+        {
+            showcase_cli::parse_args(
+                [
+                    bench.clone(),
+                    "--resolution".into(),
+                    size.clone(),
+                    "--frames".into(),
+                    frames.clone(),
+                ]
+                .into_iter(),
+                options,
+                |_, _| unreachable!(),
+            )?
+        }
+        _ => showcase_cli::parse(help, options, |_, _| unreachable!()),
+    };
+    match mode {
         Some(Mode::Interactive) => interactive(),
         Some(Mode::Verify { output_dir }) => verify::run(output_dir),
-        Some(Mode::Bench { extent, frames }) => {
-            unreachable!("benchmark disabled {extent:?} {frames}")
-        }
+        Some(Mode::Bench { extent, frames }) => verify::bench(extent, frames),
         None => Ok(()),
     }
 }

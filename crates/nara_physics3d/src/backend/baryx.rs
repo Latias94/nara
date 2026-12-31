@@ -181,6 +181,8 @@ pub(super) struct BaryxWorldState3d {
 /// Reusable step-local buffers. No references to native events survive a tick.
 #[derive(Default)]
 pub(super) struct BaryxStepScratch3d {
+    #[cfg(feature = "baryx-afterpose")]
+    afterpose_exclusions: queries::ExclusionLists,
     contacts: contacts::ContactScratch,
     step_area_forces: EntityHashMap<Vec3>,
     vehicle_wrenched_this_step: EntityHashSet,

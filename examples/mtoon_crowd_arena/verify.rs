@@ -35,6 +35,9 @@ fn inspect(world: &World, count: usize, close: bool) {
         raw.angle_between(solved).abs()
     };
     let (ik, spring, hit) = (delta(2), delta(12), delta(7));
+    let head = delta(8);
+    assert!(head > 0.001, "head did not track the camera: {head}");
+    assert_eq!(player.current_state(), Some("parade"));
     let z = world.get::<Transform>(hero.owner).unwrap().translation.z;
     let crowd = world.resource::<Crowd>();
     let skin = world
@@ -44,7 +47,7 @@ fn inspect(world: &World, count: usize, close: bool) {
         .next()
         .unwrap();
     println!(
-        "agents={count} lod={:?} palettes={} shared={} ik={ik:.5} spring={spring:.5} hit={hit:.5} warp_z={z:.3}",
+        "agents={count} lod={:?} palettes={} shared={} head={head:.5} ik={ik:.5} spring={spring:.5} hit={hit:.5} warp_z={z:.3}",
         crowd.tiers,
         skin.palettes.palette_count(),
         crowd.shared
@@ -100,7 +103,16 @@ pub fn run(dir: Option<PathBuf>) -> DemoResult {
         let mut runner = builder.start()?;
         let dt = Duration::from_millis(80);
         if shot == 1 {
+            // Capture outgoing pose and velocity before triggering the transition.
+            runner.step_frames(2, dt)?;
             tap(&mut runner, &[KeyCode::KeyM])?;
+            runner.step_frames(2, dt)?;
+            let world = runner.runtime().world();
+            let player = world
+                .get::<AnimationGraphPlayer>(world.resource::<motion::Hero>().owner)
+                .unwrap();
+            assert_eq!(player.current_state(), Some("vault"));
+            assert!(player.is_inertializing());
         }
         runner.step_frames(10, dt)?;
         let palette = |world: &World| {
@@ -244,5 +256,60 @@ pub fn run(dir: Option<PathBuf>) -> DemoResult {
         runner.finish()?;
     }
     println!("Celestial Parade verification passed");
+    Ok(())
+}
+
+pub const BENCH_WARMUP: u64 = 16;
+
+pub fn bench(extent: Extent2d, frames: u32) -> DemoResult {
+    let (gpu, mut config) = showcase_verify::request_offscreen()?;
+    println!(
+        "adapter={} agents=10000 shot=2 size={}x{} warmup={BENCH_WARMUP} frames={frames}",
+        gpu.adapter().get_info().name,
+        extent.width,
+        extent.height
+    );
+    config.warmup_frames = BENCH_WARMUP;
+    config.assert_zero_steady_allocations = true;
+    config.collect_timings = true;
+    config.diagnostics = true;
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
+    let image = builder.primary_image();
+    configure(
+        builder.app_mut(),
+        RenderTarget::Image(image.image()),
+        Director::new(2, false, 10_000),
+    )?;
+    let mut runner = builder.start()?;
+    let dt = FixedTime::DEFAULT_TIMESTEP;
+    runner.step_frames(BENCH_WARMUP, dt)?;
+    let (mut buffers, mut textures) = (0, 0);
+    for _ in 0..frames {
+        let frame = runner.step(dt)?;
+        assert!(
+            frame
+                .report
+                .world_instances(RenderFrameTarget::Image(image))
+                >= 10_000
+        );
+        buffers += frame.report.work.created_buffer_calls;
+        textures += frame.report.work.created_texture_calls;
+    }
+    let timing = runner.timing_summary();
+    for (unit, summary) in [("cpu", timing.cpu), ("gpu", timing.gpu)] {
+        let t = summary.ok_or_else(|| format!("{unit} timestamps unavailable"))?;
+        assert_eq!(t.samples, frames as usize);
+        println!(
+            "clock={unit} samples={} p50_ms={:.4} p95_ms={:.4} p99_ms={:.4}",
+            t.samples,
+            t.median.as_secs_f64() * 1000.,
+            t.p95.as_secs_f64() * 1000.,
+            t.p99.as_secs_f64() * 1000.
+        );
+    }
+    println!("steady created_buffers={buffers} created_textures={textures}");
+    runner.finish()?;
     Ok(())
 }

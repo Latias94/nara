@@ -25,6 +25,8 @@ impl BaryxWorld3d {
                 return;
             }
         };
+        #[cfg(feature = "baryx-afterpose")]
+        self.scratch.afterpose_exclusions.clear();
         self.scratch.consumed_inputs.clear();
         self.scratch.area_events.clear();
         let dt = time.delta().as_secs_f32();

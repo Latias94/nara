@@ -29,6 +29,9 @@ pub(crate) const ARM_LENGTHS: [f32; 3] = [0.79, 0.73, 0.62];
     expect(dead_code, reason = "native probes inspect these scene handles")
 )]
 pub(crate) struct PoseLab {
+    pub(crate) body: Entity,
+    pub(crate) ankles: [Entity; 2],
+    lift: Entity,
     pub(crate) arm: [Entity; 4],
     pub(crate) beacon: Entity,
     pub(crate) scarf: [Entity; SCARF_LINKS + 1],
@@ -49,8 +52,6 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
         (0.11, Vec3::new(3.65, 0.22, 3.65), Finish::Ink),
         (0.24, Vec3::new(3.46, 0.09, 3.46), Finish::Orange),
         (0.32, Vec3::new(3.35, 0.09, 3.35), Finish::Pale),
-        (0.52, Vec3::new(1.27, 0.35, 1.27), Finish::Ink),
-        (0.74, Vec3::new(0.94, 0.13, 0.94), Finish::Alloy),
     ] {
         kit.part(
             world,
@@ -77,37 +78,40 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
         Quat::IDENTITY,
     )?;
     world.entity_mut(plate).insert(NotShadowCaster);
-    for x in [-0.23, 0.23] {
-        kit.part(
-            world,
-            parent,
-            Shape::Cylinder,
-            Finish::Alloy,
-            pose(
-                Vec3::new(x, 1.30, 0.0),
-                Vec3::new(0.21, 1.04, 0.21),
-                Quat::IDENTITY,
-            ),
-        );
-        kit.part(
-            world,
-            parent,
-            Shape::Bevel,
-            Finish::Ink,
-            pose(
-                Vec3::new(x, 1.10, 0.0),
-                Vec3::new(0.23, 0.57, 0.23),
-                Quat::IDENTITY,
-            ),
-        );
-        kit.block(
-            world,
-            parent,
-            Finish::AmberLight,
-            Vec3::new(x, 1.1, 0.12),
-            Vec3::new(0.045, 0.37, 0.022),
-        );
-    }
+    let body = world
+        .spawn((
+            ChildOf(robot),
+            Transform::from_xyz(0., 1.87, 0.),
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(0.445, 0.125, 0.305),
+            },
+        ))
+        .id();
+    let ankles = [-0.34, 0.34].map(|x| spawn_leg(world, kit, robot, x));
+    kit.solid(
+        world,
+        Finish::Ink,
+        ROBOT + Vec3::new(-0.34, 0.43, 0.),
+        Vec3::new(0.66, 0.14, 1.05),
+        FLOOR,
+    );
+    kit.solid(
+        world,
+        Finish::Alloy,
+        ROBOT + Vec3::new(0.34, 0.50, 0.),
+        Vec3::new(0.50, 0.28, 0.81),
+        FLOOR,
+    );
+    let lift = kit.solid(
+        world,
+        Finish::Teal,
+        ROBOT + Vec3::new(0.34, 0.67, 0.),
+        Vec3::new(0.66, 0.24, 1.05),
+        FLOOR,
+    );
+    world
+        .entity_mut(lift)
+        .insert(RigidBody3d::KinematicPosition);
     kit.part(
         world,
         parent,
@@ -328,6 +332,9 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
         ]
     });
     Ok(PoseLab {
+        body,
+        ankles,
+        lift,
         arm,
         beacon,
         scarf,
@@ -335,6 +342,88 @@ pub(crate) fn spawn_pose_lab(world: &mut World, kit: &Kit, verify: bool) -> Demo
         ribbon,
         controls,
     })
+}
+
+pub(crate) const SOLE: f32 = 0.14;
+
+fn spawn_leg(world: &mut World, kit: &Kit, robot: Entity, x: f32) -> Entity {
+    const LINK: f32 = 0.65;
+    let hip = world
+        .spawn((ChildOf(robot), Transform::from_xyz(x, 1.83, 0.)))
+        .id();
+    let knee = world
+        .spawn((ChildOf(hip), Transform::from_xyz(0., -LINK, 0.)))
+        .id();
+    let ankle = world
+        .spawn((ChildOf(knee), Transform::from_xyz(0., -LINK, 0.)))
+        .id();
+    for (joint, finish) in [(hip, Finish::Alloy), (knee, Finish::Ink)] {
+        kit.part(
+            world,
+            Some(joint),
+            Shape::Ball,
+            Finish::Orange,
+            pose(Vec3::ZERO, Vec3::splat(0.26), Quat::IDENTITY),
+        );
+        kit.part(
+            world,
+            Some(joint),
+            Shape::Bevel,
+            finish,
+            pose(
+                Vec3::NEG_Y * (LINK * 0.5),
+                Vec3::new(0.22, LINK - 0.09, 0.22),
+                Quat::IDENTITY,
+            ),
+        );
+    }
+    kit.block(
+        world,
+        Some(knee),
+        Finish::AmberLight,
+        Vec3::new(0., -0.32, 0.115),
+        Vec3::new(0.045, 0.37, 0.022),
+    );
+    kit.block(
+        world,
+        Some(ankle),
+        Finish::Orange,
+        Vec3::new(0., -0.04, 0.075),
+        Vec3::new(0.35, 0.20, 0.55),
+    );
+    let target = ROBOT + Vec3::new(x, 0.65, 0.);
+    let mut ik = TwoBoneIk3d::new(hip, knee, ankle, target)
+        .with_pole(IkPole3d::WorldPosition(target + Vec3::Z));
+    ik.align_tip_rotation = Some(Quat::IDENTITY);
+    world.entity_mut(ankle).insert(ik);
+    ankle
+}
+
+pub(crate) fn lift_step(arena: Res<Arena>, time: Res<FixedTime>, mut poses: Query<&mut Transform>) {
+    poses.get_mut(arena.pose.lift).unwrap().translation.y =
+        0.67 + 0.08 * (time.elapsed_seconds() as f32 * 2.4).sin();
+}
+
+pub(crate) fn plant_feet(
+    arena: Res<Arena>,
+    physics: Res<PhysicsWorld3d>,
+    mut legs: Query<&mut TwoBoneIk3d>,
+) -> SystemResult {
+    use nara::animation::SpatialQuery;
+    let ground = physics
+        .afterpose_query_with_filter(PhysicsQueryFilter3d {
+            exclude: Some(arena.pose.body),
+            ..Default::default()
+        })?
+        .ok_or("the pose lab requires Baryx")?;
+    for ankle in arena.pose.ankles {
+        let mut leg = legs.get_mut(ankle)?;
+        let origin = leg.target.with_y(2.1);
+        if let Some(hit) = ground.cast_ray(origin, Vec3::NEG_Y, 2.1) {
+            leg.target = hit.point + Vec3::Y * SOLE;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn shoulder_mount() -> Vec3 {
@@ -857,7 +946,7 @@ mod tests {
     #[test]
     fn early_release_configures_all_proxies_before_switching_to_physical() -> DemoResult {
         let mut app = App::new();
-        app.add_plugins((SpatialPlugin, Physics3dPlugin, Ragdoll3dPlugin))?;
+        app.add_plugins((SpatialPlugin, Physics3dPlugin::baryx(), Ragdoll3dPlugin))?;
         app.insert_resource(FixedTime::new(STEP)?)?;
         app.add_systems(FixedUpdate, animate_dummy.in_set(FixedUpdateSet::Prepare))?;
         let world = app.world_mut()?;
