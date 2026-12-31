@@ -29,6 +29,8 @@ pub enum SurfaceError {
 
 pub struct DesktopSurface {
     pub window: WindowId,
+    // WGPU drops its backend surface before the owned WindowSurfaceHandleSource.
+    // Keep this before the lease on implicit Drop (including cancelled worker replies).
     handle: wgpu::Surface<'static>,
     lease: WindowSurfaceLease,
     configured: Option<ConfiguredSurface>,
@@ -407,9 +409,19 @@ impl DesktopSurface {
         self.lease.invalidate_presentation();
     }
 
+    #[cfg(all(test, feature = "winit", not(target_family = "wasm")))]
+    pub(crate) fn probe_permit(&self, gpu: &GpuContext) -> nara_window::PresentationPermit {
+        self.lease
+            .acquire_permit(self.lease.ready().unwrap().stamp, gpu.epoch().nonzero())
+            .unwrap()
+    }
+
+    /// The owned source inside the WGPU surface acknowledges physical release on
+    /// drop. Only verify the lease after that destructor has completed.
     pub fn release(self) -> Result<(), WindowTargetError> {
-        drop(self.handle);
-        self.lease.confirm_owner_dropped()
+        let Self { handle, lease, .. } = self;
+        drop(handle);
+        lease.confirm_owner_dropped()
     }
 }
 

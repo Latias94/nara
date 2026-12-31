@@ -1,7 +1,7 @@
 use super::*;
 use nara_app::{
-    CoreStage, FixedCatchUpPolicy, FixedTime, RenderTime, RuntimeControlFailure,
-    RuntimeFaultReporter, RuntimeTimeSettings, ScaledTimeRemainder, VirtualTime,
+    CoreStage, FixedCatchUpPolicy, FixedTime, RenderTime, RuntimeFaultReporter,
+    RuntimeTimeSettings, ScaledTimeRemainder, VirtualTime,
 };
 use nara_ecs::{Res, ResMut, Resource};
 
@@ -104,6 +104,50 @@ fn suspend_blocks_redraw_and_presentation_until_resume() {
     }
 }
 
+#[test]
+fn os_owned_and_retained_loops_share_frame_suspend_and_retirement_transitions() {
+    let exercise = |app: &mut WinitApp, os_owned| {
+        assert_eq!(app.os_owned, os_owned);
+        let now = Instant::now();
+        app.service_boundary_transition(now);
+        app.suspend_native(now).unwrap();
+        assert_eq!(
+            app.service_boundary_transition(now),
+            EventLoopDirective::Wait
+        );
+        app.set_native_resumed(true);
+        app.service_boundary_transition(Instant::now());
+        let mut directive = app.begin_shutdown_transition(Instant::now());
+        for _ in 0..8 {
+            if directive == EventLoopDirective::Exit {
+                break;
+            }
+            directive = app.service_boundary_transition(Instant::now());
+        }
+        assert_eq!(directive, EventLoopDirective::Exit);
+    };
+    for flow in [WinitControlFlow::Wait, WinitControlFlow::Poll] {
+        let mut owned = cpu_session(counted_app(false), flow);
+        let mut retained = cpu_session(counted_app(false), flow);
+        let progress = owned.run_owned_with(|app| {
+            exercise(app, true);
+            Ok(())
+        });
+        let pumped = retained.poll_with(|app, _, _| {
+            exercise(app, false);
+            false
+        });
+        assert_eq!(progress, WinitRunProgress::Retired);
+        assert_eq!(progress, pumped);
+        assert_eq!(counts(&owned).last, 2);
+        assert_eq!(counts(&owned), counts(&retained));
+        assert_eq!(
+            owned.into_retired().unwrap().result,
+            retained.into_retired().unwrap().result
+        );
+    }
+}
+
 fn poll_cpu(session: &mut WinitSession) -> WinitRunProgress {
     poll_cpu_at(session, Instant::now())
 }
@@ -148,8 +192,10 @@ fn accepted(result: RuntimeControlRequestResult) -> RuntimeControlTicket {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 struct ReleaseOnDrop(Arc<AtomicBool>);
 
+#[cfg(not(target_os = "ios"))]
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
@@ -193,6 +239,7 @@ fn repeated_poll_boundaries_keep_the_original_live_runtime_and_driver() {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn unexecuted_start_retains_admission_failure_until_the_first_poll() {
     let calls = Rc::new(Cell::new(0));
@@ -1062,6 +1109,7 @@ fn driver_scope_retains_owned_success_or_rejection_and_the_original_post_fault()
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn accepted_stop_supersedes_pending_control_and_fences_driver_input_before_the_next_poll() {
     for control in [RuntimeControl::Pause, RuntimeControl::Resume] {
@@ -1081,7 +1129,7 @@ fn accepted_stop_supersedes_pending_control_and_fences_driver_input_before_the_n
         assert_eq!(
             session.control_status(pending),
             Some(RuntimeControlStatus::Failed(
-                RuntimeControlFailure::SupersededByStop
+                nara_app::RuntimeControlFailure::SupersededByStop
             ))
         );
         assert!(session.app.as_ref().unwrap().shutdown.is_started());
@@ -1116,6 +1164,7 @@ fn accepted_stop_supersedes_pending_control_and_fences_driver_input_before_the_n
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn incomplete_runtime_close_stays_with_the_original_owner_until_explicit_retry() {
     let released = Arc::new(AtomicBool::new(false));
@@ -1156,6 +1205,7 @@ fn incomplete_runtime_close_stays_with_the_original_owner_until_explicit_retry()
     assert_eq!(retired.result, Err(original.unwrap()));
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn bounded_presentation_cleanup_is_latched_without_renewing_its_budget() {
     let app = window_app();
@@ -1274,4 +1324,236 @@ fn wait_uses_the_live_recovery_clock_and_cancels_on_close() {
         None
     );
     finish_unit_app(state);
+}
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn handoff_replays_original_warning_times_once_after_resume() {
+    use crate::{MemoryPressureLevel::*, PlatformServiceState};
+    let mut app = platform_app(start_runtime(window_app()));
+    let now = Instant::now();
+    let mut warnings = vec![now, now + Duration::from_secs(6)];
+    app.replay_memory_warnings(&mut warnings).unwrap();
+    assert!(warnings.is_empty());
+    app.service_boundary_transition(now);
+    assert_eq!(
+        app.runtime
+            .world()
+            .resource::<PlatformServiceState>()
+            .memory_pressure,
+        Warning
+    );
+    app.deliver_memory_warning(now + Duration::from_secs(11))
+        .unwrap();
+    app.service_boundary_transition(now);
+    assert_eq!(
+        app.runtime
+            .world()
+            .resource::<PlatformServiceState>()
+            .memory_pressure,
+        Critical
+    );
+    finish_unit_app(app);
+}
+
+#[test]
+fn os_owned_budget_expiry_keeps_a_bounded_deadline_for_late_retirement() {
+    let mut state = platform_app(start_runtime(window_app()));
+    state.os_owned = true;
+    state.native_retirement_budget = Duration::ZERO;
+    let driver = TestPresentation::new(state.backend_windows.clone());
+    driver.released.set(false);
+    let released = driver.released.clone();
+    state.presentation = Box::new(driver);
+    let now = Instant::now();
+    state.begin_shutdown_transition(now);
+    assert!(
+        matches!(state.about_to_wait_transition(now), EventLoopDirective::WaitUntil(at) if at > now)
+    );
+    let deadline = state.retirement_deadline.unwrap();
+    assert!(!state.cleanup_incomplete);
+    assert!(matches!(
+        state.about_to_wait_transition(now + RUNTIME_CLOSE_POLL_INTERVAL),
+        EventLoopDirective::WaitUntil(_)
+    ));
+    assert_eq!(state.retirement_deadline, Some(deadline));
+    assert_eq!(
+        state.about_to_wait_transition(deadline),
+        EventLoopDirective::Exit
+    );
+    assert!(state.cleanup_incomplete);
+    assert_eq!(state.shutdown, WinitShutdownState::Retiring);
+    released.set(true);
+    state.finish_os_shutdown();
+    assert_eq!(state.shutdown, WinitShutdownState::Complete);
+    assert!(
+        state
+            .failure()
+            .unwrap()
+            .to_string()
+            .contains("budget expired")
+    );
+}
+
+#[test]
+fn os_owned_retries_close_without_renewing_the_deadline() {
+    let released = Arc::new(AtomicBool::new(false));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let mut state = platform_app(pending_runtime(
+        window_app(),
+        released.clone(),
+        polls.clone(),
+        Duration::ZERO,
+    ));
+    state.os_owned = true;
+    let now = Instant::now();
+    state.begin_shutdown_transition(now);
+    let deadline = state.retirement_deadline;
+    assert!(
+        matches!(state.about_to_wait_transition(now), EventLoopDirective::WaitUntil(at) if at > now)
+    );
+    assert_eq!(state.runtime.state(), RuntimeState::CloseIncomplete);
+    let before = polls.load(Ordering::SeqCst);
+    released.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        if state.about_to_wait_transition(now) == EventLoopDirective::Exit {
+            break;
+        }
+    }
+    assert!(polls.load(Ordering::SeqCst) > before);
+    assert_eq!(state.retirement_deadline, deadline);
+    assert_eq!(state.shutdown, WinitShutdownState::Complete);
+    assert_eq!(state.runtime.state(), RuntimeState::Stopped);
+}
+
+#[test]
+fn destroyed_then_exiting_finishes_without_another_wait_boundary() {
+    exercise_final_close(WinitApp::finish_os_shutdown);
+}
+
+fn exercise_final_close(exit: impl FnOnce(&mut WinitApp)) {
+    let released = Arc::new(AtomicBool::new(false));
+    let runtime = pending_runtime(
+        window_app(),
+        released.clone(),
+        Arc::default(),
+        Duration::ZERO,
+    );
+    let mut state = platform_app(runtime);
+    state.os_owned = true;
+    let id = WindowId::PRIMARY;
+    let native = WinitWindowId::dummy();
+    let events = register_test_provider(&state.backend_windows, id);
+    let mut driver = TestPresentation::new(state.backend_windows.clone());
+    driver.add_surface(id, events.clone());
+    driver.released.set(false);
+    let ready = driver.released.clone();
+    state.presentation = Box::new(driver);
+    state.owned_window_ids.insert(id);
+    state.nara_windows_by_winit.insert(native, id);
+    state
+        .handle_destroyed_window(native, Instant::now())
+        .unwrap();
+    assert_eq!(state.shutdown, WinitShutdownState::Retiring);
+    ready.set(true);
+    released.store(true, Ordering::SeqCst);
+    exit(&mut state);
+    assert_eq!(state.runtime.state(), RuntimeState::Stopped);
+    assert_eq!(state.shutdown, WinitShutdownState::Complete);
+    assert_eq!(*events.lock().unwrap(), vec!["surface", "provider"]);
+}
+
+#[test]
+fn synthetic_and_real_destruction_share_one_accessibility_close() {
+    struct Accessibility(Rc<Cell<usize>>);
+    impl crate::WindowAccessibilityHost for Accessibility {
+        fn closed(&self, id: WindowId) {
+            assert_eq!(id, WindowId::PRIMARY);
+            self.0.set(self.0.get() + 1);
+        }
+        fn poll(&self, _: &mut crate::WindowAccessibilityState) {}
+        fn flush(&self, _: &nara_ecs::World) {}
+    }
+    for synthetic_first in [false, true] {
+        let calls = Rc::new(Cell::new(0));
+        let mut app = window_app();
+        crate::register_accessibility_host(app.world_mut().unwrap(), Accessibility(calls.clone()));
+        let mut state = platform_app(start_runtime(app));
+        let id = WindowId::PRIMARY;
+        let native = WinitWindowId::dummy();
+        register_test_provider(&state.backend_windows, id);
+        state.owned_window_ids.insert(id);
+        state.accessibility_windows.insert(id);
+        state.nara_windows_by_winit.insert(native, id);
+        if synthetic_first {
+            state.close_accessibility(id);
+            assert_eq!(calls.get(), 1);
+        }
+        state
+            .handle_destroyed_window(native, Instant::now())
+            .unwrap();
+        state.close_accessibility(id);
+        finish_unit_app(state);
+        assert_eq!(calls.get(), 1);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn os_owned_callbacks_wait_for_delayed_destroyed_and_drain_memory_warnings() {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    // Obtain an actual ActiveEventLoop without creating a visible platform window.
+    struct Probe(bool);
+    impl ApplicationHandler<WinitUserEvent> for Probe {
+        fn resumed(&mut self, _: &ActiveEventLoop) {}
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WinitWindowId, _: WinitWindowEvent) {}
+        fn about_to_wait(&mut self, active: &ActiveEventLoop) {
+            if std::mem::replace(&mut self.0, true) {
+                return;
+            }
+            exercise_final_close(|app| app.exiting(active));
+            let mut warnings = Vec::new();
+            let mut resumed = true;
+            let mut drain = event_loop::WinitHandoffDrain::new(&mut resumed, &mut warnings, None);
+            drain.memory_warning(active);
+            drain.memory_warning(active);
+            assert_eq!(warnings.len(), 2);
+            let mut state = platform_app(start_runtime(window_app()));
+            state.os_owned = true;
+            state.replay_memory_warnings(&mut warnings).unwrap();
+            state.about_to_wait(active);
+            assert_eq!(
+                state
+                    .runtime
+                    .world()
+                    .resource::<crate::PlatformServiceState>()
+                    .memory_pressure,
+                crate::MemoryPressureLevel::Critical
+            );
+
+            let id = WindowId::PRIMARY;
+            let native = WinitWindowId::dummy();
+            register_test_provider(&state.backend_windows, id);
+            state.owned_window_ids.insert(id);
+            state.nara_windows_by_winit.insert(native, id);
+            state.native_retirement_budget = Duration::ZERO;
+            state.begin_shutdown_transition(Instant::now());
+            state.about_to_wait(active);
+            assert!(!active.exiting());
+            assert!(matches!(active.control_flow(), ControlFlow::WaitUntil(_)));
+            assert!(state.providers_released);
+            assert_eq!(state.shutdown, WinitShutdownState::Retiring);
+            state.window_event(active, native, WinitWindowEvent::Destroyed);
+            assert_eq!(state.shutdown, WinitShutdownState::Complete);
+            assert!(active.exiting());
+            state.exiting(active);
+        }
+    }
+    let mut event_loop = EventLoop::<WinitUserEvent>::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let mut probe = Probe(false);
+    event_loop.pump_app_events(Some(Duration::ZERO), &mut probe);
+    assert!(probe.0);
 }

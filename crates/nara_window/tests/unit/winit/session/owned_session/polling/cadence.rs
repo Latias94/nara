@@ -437,6 +437,7 @@ fn cadence_is_refused_after_an_original_runtime_fault_before_the_next_poll() {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 #[test]
 fn cadence_refusal_preserves_original_incomplete_retirement_until_explicit_retry() {
     for flow in [WinitControlFlow::Poll, WinitControlFlow::Wait] {

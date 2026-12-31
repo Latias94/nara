@@ -29,6 +29,10 @@ pub(super) struct NativeWindowControls {
     pub(super) id: WindowId,
     entity: Entity,
     pub(super) close_pending: bool,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(super) padding: crate::WindowSafeAreaInsets,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(super) last_system_safe_area: super::safe_area::SystemSafeArea,
     requested_mode: WindowMode,
     pending_mode: Option<ModeRequest>,
     properties: AppliedWindowProperties,
@@ -63,6 +67,10 @@ impl NativeWindowControls {
             id: window.id,
             entity,
             close_pending: false,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            padding: window.resolution.safe_area_insets,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            last_system_safe_area: Default::default(),
             requested_mode: window.mode,
             pending_mode: deferred_fullscreen.map(ModeRequest::Startup),
             properties: AppliedWindowProperties::new(window, scale_factor),
@@ -109,7 +117,7 @@ impl NativeWindowControls {
         }
     }
 
-    fn window<'w>(&self, world: &'w World) -> Option<(Entity, &'w Window)> {
+    pub(super) fn window<'w>(&self, world: &'w World) -> Option<(Entity, &'w Window)> {
         if let Some(window) = world.get::<Window>(self.entity)
             && window.id == self.id
         {
@@ -300,9 +308,13 @@ impl WinitApp {
             .filter(|_| target == ClientResizeTarget::Windowed)
             .map(|extent| WindowSizeLimits::from(window).constrain(PhysicalSize::from(extent)))
             .filter(|size| *size != reported_size);
-        let insets = sync
-            .requested_insets(window)
-            .unwrap_or(reported.safe_area_insets);
+        let requested = sync.requested_insets(window);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let insets = requested.unwrap_or(reported.safe_area_insets);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let insets = self
+            .mobile_geometry(id, reported, requested)
+            .safe_area_insets;
         // Some backends return the applied size immediately and never emit a resize event.
         let resized = request
             .and_then(request_inner_size)
@@ -322,7 +334,7 @@ impl WinitApp {
             }
             self.request_frame();
         }
-        if extent.is_none() && actual == reported {
+        if extent.is_none() && requested.is_none() && actual == reported {
             return Ok(());
         }
         let deferred = nonzero.filter(|_| target == ClientResizeTarget::AwaitingWindowed);
@@ -568,6 +580,12 @@ pub(super) fn window_attributes(window: &Window, visible: bool) -> WindowAttribu
         .with_visible(visible)
         .with_active(visible);
     let limits = WindowSizeLimits::from(window);
+    // UIKit and Android own the native bounds. The web canvas supplies its own extent.
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
+    {
+        attributes.inner_size =
+            Some(PhysicalSize::<u32>::from(window.resolution.physical_extent()).into());
+    }
     attributes.min_inner_size = limits.min.map(Into::into);
     attributes.max_inner_size = limits.max.map(Into::into);
     attributes

@@ -7,15 +7,25 @@ use nara_app::{
     RuntimeScopeError, RuntimeScopeOutcome, RuntimeState, RuntimeTimeContinuation,
     RuntimeTimeContinuationError, RuntimeTimeContinuationRejection,
 };
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
 use winit::{event_loop::ControlFlow, platform::pump_events::PumpStatus};
 
+#[cfg(not(target_os = "ios"))]
+use super::EventLoopDirective;
 use crate::backend::WindowTargetPhase;
 
-#[cfg(all(feature = "supervised-play", any(unix, windows)))]
-use super::supervised;
 use super::{
-    EventLoopDirective, RUNTIME_CLOSE_POLL_INTERVAL, WinitApp, WinitControlFlow, WinitEventLoop,
-    WinitMaintenanceWake, WinitRetiredSession, WinitRunProgress, WinitSession, WinitShutdownState,
+    RUNTIME_CLOSE_POLL_INTERVAL, WinitApp, WinitControlFlow, WinitEventLoop, WinitMaintenanceWake,
+    WinitRetiredSession, WinitRunProgress, WinitSession, WinitShutdownState,
     event_loop::bounded_pump_timeout, runtime_fault_error,
 };
 
@@ -35,6 +45,11 @@ impl std::fmt::Debug for WinitSession {
 impl WinitSession {
     pub(super) fn start(mut app: WinitApp, mut event_loop: Option<WinitEventLoop>) -> Self {
         if event_loop.is_none() && app.primary_failure.is_none() {
+            #[cfg(target_os = "android")]
+            app.record_primary_failure(AppRunError::runner(
+                "Android requires WinitEventLoop::new(app) from android_main",
+            ));
+            #[cfg(not(target_os = "android"))]
             match WinitEventLoop::new() {
                 Ok(created) => event_loop = Some(created),
                 Err(error) => {
@@ -84,44 +99,6 @@ impl WinitSession {
             .expect("live session owns its Runtime")
             .runtime
             .restore_fixed_timeline(snapshot)
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn bridge_phase(&self) -> supervised::LiveSamplePhase {
-        self.app
-            .as_ref()
-            .map_or(supervised::LiveSamplePhase::PreFixed, |app| {
-                app.bridge_phase
-            })
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn bridge_control(&mut self) -> (u64, bool) {
-        let app = self.app.as_mut().expect("live session owns its Runtime");
-        app.sync_bridge_control();
-        (app.bridge_control_gen, app.bridge_control_ticket.is_some())
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn with_bridge_scope<R>(
-        &mut self,
-        operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
-    ) -> Result<RuntimeScopeOutcome<R>, RuntimeScopeError> {
-        let app = self.app.as_mut().expect("live session owns its Runtime");
-        if app.shutdown.is_started() {
-            return Err(RuntimeScopeError::Unavailable {
-                state: app.runtime.state(),
-            });
-        }
-        app.runtime.with_driver_scope(operation)
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn bridge_world_changed(&mut self) {
-        self.app
-            .as_mut()
-            .expect("live session owns its Runtime")
-            .request_frame();
     }
 
     #[must_use]
@@ -346,8 +323,56 @@ impl WinitSession {
     ///
     /// `max_wait` bounds native waiting, not time spent in callbacks, drivers or App execution.
     /// Repeated polls preserve a live session and never renew an incomplete cleanup budget.
+    #[cfg(not(target_os = "ios"))]
     pub fn poll(&mut self, max_wait: Duration) -> WinitRunProgress {
         self.poll_native(Some(max_wait))
+    }
+
+    /// Transfers a fresh loop to the OS. On iOS UIKit normally never returns.
+    /// Retained sessions must keep using their original pump through retirement.
+    pub fn run_app(&mut self) -> WinitRunProgress {
+        if self.executed || self.app.as_ref().is_none_or(|app| !app.is_healthy_live()) {
+            return self.drive_to_completion();
+        }
+        #[cfg(not(target_os = "ios"))]
+        if self
+            .event_loop
+            .as_ref()
+            .is_some_and(|owner| owner.needs_drain)
+        {
+            return self.drive_to_completion();
+        }
+        let Some(owner) = self.event_loop.take() else {
+            return self.drive_to_completion();
+        };
+        self.run_owned_with(|app| owner.event_loop.run_app(app))
+    }
+
+    pub(super) fn run_owned_with(
+        &mut self,
+        run: impl FnOnce(&mut WinitApp) -> Result<(), winit::error::EventLoopError>,
+    ) -> WinitRunProgress {
+        self.poll_with(move |app, _, _| {
+            if !app.shutdown.is_started() {
+                app.os_owned = true;
+                if let Err(error) = run(app) {
+                    app.record_primary_failure(AppRunError::runner(format!(
+                        "winit run_app failed: {error}"
+                    )));
+                }
+                if !app.shutdown.is_started() {
+                    app.record_primary_failure(AppRunError::runner(
+                        "winit exited before controlled retirement",
+                    ));
+                }
+                // Some platforms can return an error without calling exiting.
+                if !app.cleanup_incomplete {
+                    app.finish_os_shutdown();
+                }
+            }
+            false
+        });
+        self.drive_to_completion()
     }
 
     /// Blocks on the original session, or explicitly retries its retained incomplete cleanup.
@@ -359,6 +384,13 @@ impl WinitSession {
             app.cleanup_incomplete = false;
             app.prepare_retirement_retry(Instant::now());
         }
+        #[cfg(target_os = "ios")]
+        return self.run_app();
+        #[cfg(not(target_os = "ios"))]
+        self.drive_to_completion()
+    }
+
+    fn drive_to_completion(&mut self) -> WinitRunProgress {
         loop {
             match self.poll_native(None) {
                 WinitRunProgress::Running | WinitRunProgress::Retiring => {}
@@ -416,88 +448,66 @@ impl WinitSession {
         first_native_pump: bool,
         max_wait: Option<Duration>,
     ) -> bool {
+        #[cfg(target_os = "ios")]
+        let _ = (event_loop, first_native_pump);
+        #[cfg(not(target_os = "ios"))]
         if let Some(event_loop) = event_loop.filter(|_| app.event_proxy.is_some()) {
-            #[cfg(any(
-                target_os = "windows",
-                target_os = "macos",
-                target_os = "linux",
-                target_os = "android",
-                target_os = "freebsd",
-                target_os = "dragonfly",
-                target_os = "netbsd",
-                target_os = "openbsd"
-            ))]
-            {
-                if !app.shutdown.is_started() && event_loop.needs_drain {
-                    if let Err(error) = event_loop
-                        .prepare_handoff(app.native_retirement_budget, app.session_wake_id)
-                    {
-                        app.record_primary_failure(error);
-                        app.begin_shutdown_transition(Instant::now());
-                    }
-                    return false;
-                }
-                let timeout =
-                    app.prepare_native_pump(event_loop.resumed, first_native_pump, max_wait);
-                let status = event_loop.pump(timeout, app);
-                if !app.boundary_serviced {
-                    let now = Instant::now();
-                    let directive = if app.shutdown.is_started() {
-                        app.poll_native_shutdown_once(now)
-                    } else {
-                        app.maintain_transition(now)
-                    };
-                    match directive {
-                        EventLoopDirective::Poll => {
-                            event_loop.event_loop.set_control_flow(ControlFlow::Poll)
-                        }
-                        EventLoopDirective::Wait => {
-                            event_loop.event_loop.set_control_flow(ControlFlow::Wait)
-                        }
-                        EventLoopDirective::WaitUntil(wake) => event_loop
-                            .event_loop
-                            .set_control_flow(ControlFlow::WaitUntil(wake)),
-                        EventLoopDirective::None | EventLoopDirective::Exit => {}
-                    }
-                }
-                if let PumpStatus::Exit(code) = status
-                    && app.shutdown != WinitShutdownState::Complete
+            if !app.shutdown.is_started() && event_loop.needs_drain {
+                if let Err(error) =
+                    event_loop.prepare_handoff(app.native_retirement_budget, app.session_wake_id)
                 {
-                    app.record_primary_failure(AppRunError::runner(format!(
-                        "winit event pump exited before controlled retirement (code {code})"
-                    )));
+                    app.record_primary_failure(error);
                     app.begin_shutdown_transition(Instant::now());
-                    return true;
                 }
+                return false;
             }
-            #[cfg(not(any(
-                target_os = "windows",
-                target_os = "macos",
-                target_os = "linux",
-                target_os = "android",
-                target_os = "freebsd",
-                target_os = "dragonfly",
-                target_os = "netbsd",
-                target_os = "openbsd"
-            )))]
-            {
-                let _ = (event_loop, first_native_pump, max_wait);
-                app.record_primary_failure(AppRunError::runner(
-                    "retained Winit event pumping is unavailable on this platform",
-                ));
+            let timeout = app.prepare_native_pump(event_loop.resumed, first_native_pump, max_wait);
+            if let Err(error) = app.replay_memory_warnings(&mut event_loop.handoff_warnings) {
+                app.record_primary_failure(error);
                 app.begin_shutdown_transition(Instant::now());
+                return false;
             }
-        } else {
-            app.begin_shutdown_transition(Instant::now());
-            app.poll_native_shutdown_once(Instant::now());
-            if app.shutdown != WinitShutdownState::Complete
-                && !app.retirement_drive_incomplete(Instant::now())
-            {
-                let timeout = bounded_pump_timeout(app.pump_timeout(Instant::now()), max_wait)
-                    .unwrap_or(RUNTIME_CLOSE_POLL_INTERVAL);
-                if !timeout.is_zero() {
-                    std::thread::sleep(timeout);
+            let status = event_loop.pump(timeout, app);
+            if !app.boundary_serviced {
+                let now = Instant::now();
+                let directive = if app.shutdown.is_started() {
+                    app.poll_native_shutdown_once(now)
+                } else {
+                    app.maintain_transition(now)
+                };
+                match directive {
+                    EventLoopDirective::Poll => {
+                        event_loop.event_loop.set_control_flow(ControlFlow::Poll)
+                    }
+                    EventLoopDirective::Wait => {
+                        event_loop.event_loop.set_control_flow(ControlFlow::Wait)
+                    }
+                    EventLoopDirective::WaitUntil(wake) => event_loop
+                        .event_loop
+                        .set_control_flow(ControlFlow::WaitUntil(wake)),
+                    EventLoopDirective::None | EventLoopDirective::Exit => {}
                 }
+            }
+            if let PumpStatus::Exit(code) = status
+                && app.shutdown != WinitShutdownState::Complete
+            {
+                app.record_primary_failure(AppRunError::runner(format!(
+                    "winit event pump exited before controlled retirement (code {code})"
+                )));
+                app.begin_shutdown_transition(Instant::now());
+                return true;
+            }
+            return false;
+        }
+        app.begin_shutdown_transition(Instant::now());
+        app.poll_native_shutdown_once(Instant::now());
+        if app.shutdown != WinitShutdownState::Complete
+            && !app.retirement_drive_incomplete(Instant::now())
+        {
+            let timeout = bounded_pump_timeout(app.pump_timeout(Instant::now()), max_wait)
+                .unwrap_or(RUNTIME_CLOSE_POLL_INTERVAL);
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout);
             }
         }
         false
@@ -513,15 +523,15 @@ impl WinitSession {
             return Err(Box::new(self));
         };
         let result = app.failure().map_or(Ok(app.exit), Err);
-        let mut event_loop = self.event_loop.take();
-        if let Some(event_loop) = event_loop.as_mut() {
+        #[cfg(not(target_os = "ios"))]
+        if let Some(event_loop) = self.event_loop.as_mut() {
             event_loop.needs_drain = true;
             event_loop.handoff_deadline = None;
         }
         Ok(WinitRetiredSession {
             runtime: app.runtime,
             result,
-            event_loop,
+            event_loop: self.event_loop.take(),
         })
     }
 }
@@ -545,7 +555,18 @@ impl Drop for WinitSession {
 }
 
 impl WinitApp {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn replay_memory_warnings(
+        &mut self,
+        warnings: &mut Vec<Instant>,
+    ) -> Result<(), AppRunError> {
+        for at in warnings.drain(..) {
+            self.deliver_memory_warning(at)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, not(target_os = "ios")))]
     pub(super) fn prepare_native_pump(
         &mut self,
         resumed: bool,

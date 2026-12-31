@@ -319,11 +319,11 @@ fn sample_phase_requires_an_executed_fixed_tick_or_published_frame() {
     let mut session = session();
     let app = session.app.as_mut().unwrap();
     app.run_frame_transition(Duration::ZERO);
-    assert_eq!(app.bridge_phase, LiveSamplePhase::PreFixed);
+    assert_eq!(app.bridge.phase, LiveSamplePhase::PreFixed);
     app.run_frame_transition(Duration::from_millis(100));
-    assert_eq!(app.bridge_phase, LiveSamplePhase::PostFixed);
+    assert_eq!(app.bridge.phase, LiveSamplePhase::PostFixed);
     app.run_frame_transition(Duration::ZERO);
-    assert_eq!(app.bridge_phase, LiveSamplePhase::PreFixed);
+    assert_eq!(app.bridge.phase, LiveSamplePhase::PreFixed);
 }
 
 #[test]

@@ -7,10 +7,20 @@ use nara_app::RuntimeInstance;
 use std::time::Duration;
 use winit::event_loop::EventLoop;
 #[cfg(not(target_arch = "wasm32"))]
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent as WinitWindowEvent,
-    event_loop::{ActiveEventLoop, ControlFlow},
     platform::pump_events::{EventLoopExtPumpEvents, PumpStatus},
     window::WindowId as WinitWindowId,
 };
@@ -28,6 +38,7 @@ use super::{
 };
 use super::{WinitControlFlow, WinitRunner, WinitUserEvent};
 
+#[cfg(not(target_os = "android"))]
 pub(super) fn build_event_loop() -> Result<EventLoop<WinitUserEvent>, AppRunError> {
     EventLoop::<WinitUserEvent>::with_user_event()
         .build()
@@ -41,16 +52,35 @@ impl WinitEventLoop {
     /// # Panics
     ///
     /// Winit requires the main thread and may panic if called from another thread.
+    #[cfg(not(target_os = "android"))]
     pub fn new() -> Result<Self, AppRunError> {
         build_event_loop().map(Self::from_native)
+    }
+
+    /// Binds the activity supplied by android_main before Winit can access the native window.
+    #[cfg(target_os = "android")]
+    pub fn new(app: super::AndroidApp) -> Result<Self, AppRunError> {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        EventLoop::<WinitUserEvent>::with_user_event()
+            .with_android_app(app)
+            .build()
+            .map(Self::from_native)
+            .map_err(|error| {
+                AppRunError::runner(format!("failed to create Android event loop: {error}"))
+            })
     }
 
     pub(super) fn from_native(event_loop: EventLoop<WinitUserEvent>) -> Self {
         Self {
             event_loop,
+            #[cfg(not(target_os = "ios"))]
             resumed: false,
+            #[cfg(not(target_os = "ios"))]
             needs_drain: false,
+            #[cfg(not(target_os = "ios"))]
             handoff_deadline: None,
+            #[cfg(not(target_os = "ios"))]
+            handoff_warnings: Vec::new(),
             next_wake_id: 1,
         }
     }
@@ -92,12 +122,11 @@ impl WinitEventLoop {
         let deadline = *self
             .handoff_deadline
             .get_or_insert_with(|| now.checked_add(budget).unwrap_or(now));
-        let mut drain = WinitHandoffDrain {
-            resumed: &mut self.resumed,
-            received_event: false,
+        let mut drain = WinitHandoffDrain::new(
+            &mut self.resumed,
+            &mut self.handoff_warnings,
             session_wake_id,
-            maintenance_wake: None,
-        };
+        );
         let status = self
             .event_loop
             .pump_app_events(Some(Duration::ZERO), &mut drain);
@@ -152,18 +181,58 @@ impl std::fmt::Debug for WinitEventLoop {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct WinitHandoffDrain<'a> {
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+pub(super) struct WinitHandoffDrain<'a> {
     resumed: &'a mut bool,
+    warnings: &'a mut Vec<Instant>,
     received_event: bool,
     session_wake_id: Option<SessionWakeId>,
     maintenance_wake: Option<SessionWakeId>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+impl<'a> WinitHandoffDrain<'a> {
+    pub(super) fn new(
+        resumed: &'a mut bool,
+        warnings: &'a mut Vec<Instant>,
+        session_wake_id: Option<SessionWakeId>,
+    ) -> Self {
+        Self {
+            resumed,
+            warnings,
+            received_event: false,
+            session_wake_id,
+            maintenance_wake: None,
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
 impl ApplicationHandler<WinitUserEvent> for WinitHandoffDrain<'_> {
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
         *self.resumed = true;
+    }
+
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        self.warnings.push(Instant::now());
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -323,6 +392,7 @@ impl WinitControlFlow {
 pub(super) fn apply_event_loop_directive(
     event_loop: &ActiveEventLoop,
     directive: EventLoopDirective,
+    os_owned: bool,
 ) {
     match directive {
         EventLoopDirective::None => {}
@@ -330,6 +400,13 @@ pub(super) fn apply_event_loop_directive(
         EventLoopDirective::Wait => event_loop.set_control_flow(ControlFlow::Wait),
         EventLoopDirective::WaitUntil(deadline) => {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        }
+        // UIKit owns process termination and ignores exit requests. Park after cleanup.
+        EventLoopDirective::Exit if os_owned => {
+            #[cfg(target_os = "ios")]
+            event_loop.set_control_flow(ControlFlow::Wait);
+            #[cfg(not(target_os = "ios"))]
+            event_loop.exit();
         }
         // The aggregate, rather than a native exit flag, ends a logical session. Keeping the
         // physical pump alive also works on X11/Wayland, whose pump exit flag is not reset.

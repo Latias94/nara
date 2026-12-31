@@ -282,6 +282,24 @@ impl LifecycleStateMachine {
         let mut state = self.read();
         state.now = state.now.max(ms);
     }
+    // OS withdrawal is not a failed recovery attempt. Preserve the high-water
+    // binding and pending device tickets, but refuse even model acquisitions
+    // until a newer SurfaceBound arrives. First may not run until after resume.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn invalidate_native_surface(&self, id: WindowId, generation: WindowGeneration) {
+        let mut state = self.read();
+        if let Some(window) = state.windows.get_mut(&id)
+            && window.generation == generation
+        {
+            if window.recovery.phase == RecoveryPhase::Available {
+                window.recovery.settle(RecoveryPhase::Invalidated);
+                window.refresh();
+            }
+            window.last_presented = None;
+            state.presentations.remove(&id);
+        }
+    }
+
     /// Admit only the permit consumed under the physical presentation lock.
     #[cfg(feature = "runtime")]
     pub(crate) fn confirm_native(
