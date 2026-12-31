@@ -14,7 +14,7 @@ else:
     import check_boundaries
 
 
-PIN = "68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+PIN = "7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
@@ -2906,6 +2906,11 @@ class GameplayBoundaryTests(unittest.TestCase):
             wgpu = next(p for p in entries if p["name"] == "wgpu")
             with self.assertRaisesRegex(SystemExit, "wgpu"):
                 check_boundaries.check_gameplay_lock(path, [*entries, wgpu])
+
+    def test_adr021_gate_g6_bans_subsetters_and_woff2_in_shipping(self):
+        for pkg in ("skera", "write-fonts", "woff", "woff2", "woff2-patched"):
+            with self.subTest(pkg=pkg), self.assertRaisesRegex(SystemExit, pkg):
+                check_boundaries.check_dependency_bans("nara", {pkg}, check_boundaries.SHIPPING_BANS, ("full-2d",))
 
 
 if __name__ == "__main__":

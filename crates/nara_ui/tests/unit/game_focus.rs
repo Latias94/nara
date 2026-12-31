@@ -644,7 +644,7 @@ const options: List<ChoiceItem> = [{ id: 1, label: "A" }]
 const tabs: List<TabItem> = [{ id: 1, label: "A", closable: true }]
 export component Menu() {
     col {
-        Accordion::<RowKey?>(items: sections)
+        Accordion(items: sections)
         RadioGroup(items: options)
         Tabs(items: tabs)
     }

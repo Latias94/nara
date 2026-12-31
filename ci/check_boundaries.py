@@ -22,7 +22,7 @@ LOCKFILES = (
     "reference-game/Cargo.lock",
     "reference-game-3d/Cargo.lock",
 )
-FRET_REVISION = "68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+FRET_REVISION = "7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 WORKSPACE_ADR = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
@@ -46,7 +46,7 @@ DEV_SESSION_PACKAGES = {"nara_dev_runtime"}
 FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
 ATLAS_TOOLS = r"^(?:tex-packer-core|tex-packer-layout|jagua-rs)$"
 SPRITE_ANIM_BANS = re.compile(rf"{ATLAS_TOOLS}|^(?:wgpu|winit|nara_render_core|nara_render_2d|nara_render_3d|image)$")
-SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|hodox-bake|hodox-oracle|rerecast|spade|nara_dev_protocol|nara_dev_runtime|krisix-cook)$")
+SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{ATLAS_TOOLS}|{FRET_SOURCE_BANS}|^(?:nara_nav_bake|hodox-bake|hodox-oracle|rerecast|spade|nara_dev_protocol|nara_dev_runtime|krisix-cook|skera|write-fonts|woff2?(?:[-_].*)?)$")
 ASSET_CRATES = ("nara_asset", "nara_asset_core", "nara_asset_npak", "nara_asset_formats", "nara_asset_authoring")
 ASSET_CLASSIFICATION = Path("crates/nara_asset_core/src/classification.rs")
 SHIPPING_ASSET_BANS = re.compile(
@@ -2652,12 +2652,12 @@ GAMEPLAY_BANS = re.compile(
     rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
     r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
 )
-# Audited external identities include Hodox 0.4, hodox-grid for 2D and allocation-counter for host tests.
+# Audited external identities include Hodox 0.4, Fret 7eb91f49bb, offline nara_cook skera/write-fonts, and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (816, "2b70ac9e9dede4246adb503314211bce810a4ab4692ddb81f74011037292107d"),
+    "Cargo.lock": (818, "903d6dcbb2cbba43cf15e5f12490835c0aee35af4f1422fb45352aa2468f4c70"),
     # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
-    "reference-game/Cargo.lock": (533, "df198026615befa6c645df98587af786a287cb15266d55b12edac8c29336aca8"),
-    "reference-game-3d/Cargo.lock": (552, "967627ebd489dd8489f899a0b7fbe09b5cf3f83f345a25f5259dd83b8d3d5002"),
+    "reference-game/Cargo.lock": (535, "9b9bbe3c6f5864866fd8a53726d2996f6cfe14596deb3ab33304c2aeae9ea1ab"),
+    "reference-game-3d/Cargo.lock": (554, "d0b9d7eeca691842e1b2fd8c86294916959a98dfc501788dec95b272b3f43bfb"),
 }
 
 

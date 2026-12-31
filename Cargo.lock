@@ -2300,7 +2300,7 @@ dependencies = [
 [[package]]
 name = "fret-a11y"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "accesskit",
  "fret-core",
@@ -2309,7 +2309,7 @@ dependencies = [
 [[package]]
 name = "fret-base"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "fret-core",
  "fret-data",
@@ -2324,7 +2324,7 @@ dependencies = [
 [[package]]
 name = "fret-canvas"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "fret-core",
  "fret-render",
@@ -2333,7 +2333,7 @@ dependencies = [
 [[package]]
 name = "fret-compiler"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "fret-loader",
  "fret-syntax",
@@ -2345,7 +2345,7 @@ dependencies = [
 [[package]]
 name = "fret-core"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "bitflags 2.13.2",
  "fret-render",
@@ -2366,7 +2366,7 @@ dependencies = [
 [[package]]
 name = "fret-data"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "fret-compiler",
  "fret-core",
@@ -2386,7 +2386,7 @@ dependencies = [
 [[package]]
 name = "fret-devtools"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "fret-base",
  "fret-canvas",
@@ -2400,7 +2400,7 @@ dependencies = [
 [[package]]
 name = "fret-dockspace"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "dockspace",
  "dockspace_chrome",
@@ -2416,7 +2416,7 @@ dependencies = [
 [[package]]
 name = "fret-driver"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "fret-base",
  "fret-core",
@@ -2433,7 +2433,7 @@ dependencies = [
 [[package]]
 name = "fret-host"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "accesskit",
  "accesskit_xplat",
@@ -2482,17 +2482,17 @@ dependencies = [
 [[package]]
 name = "fret-loader"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 
 [[package]]
 name = "fret-platform-linux"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 
 [[package]]
 name = "fret-platform-macos"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2503,7 +2503,7 @@ dependencies = [
 [[package]]
 name = "fret-platform-windows"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "windows",
 ]
@@ -2511,7 +2511,7 @@ dependencies = [
 [[package]]
 name = "fret-render"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "bytemuck",
  "png",
@@ -2524,12 +2524,12 @@ dependencies = [
 [[package]]
 name = "fret-syntax"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 
 [[package]]
 name = "fret-ui-assets"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "fret-data",
  "fret-syntax",
@@ -2540,7 +2540,7 @@ dependencies = [
 [[package]]
 name = "fret-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=68f3d4d16816c269bf5b9c511238e32a8a75d3f3#68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
+source = "git+https://github.com/fret-ui/fret?rev=7eb91f49bbf98addbf021f1fbd59576350a8bd33#7eb91f49bbf98addbf021f1fbd59576350a8bd33"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -4235,6 +4235,7 @@ dependencies = [
  "blake3",
  "brotli",
  "flate2",
+ "harfrust 0.16.2",
  "krisix",
  "krisix-cook",
  "krisix-htn",
@@ -4276,6 +4277,8 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "skera",
+ "skrifa",
  "tempfile",
  "tex-packer-core",
  "tex-packer-layout",
@@ -7674,6 +7677,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "skera"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02fa4a4dc04b2d2326e4cfdcf890234a58419d00953e512fbf2823d33965d26b"
+dependencies = [
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
+ "read-fonts 0.47.0",
+ "skrifa",
+ "thiserror 2.0.24",
+ "write-fonts",
+]
+
+[[package]]
 name = "skrifa"
 version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9757,6 +9774,17 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "write-fonts"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "944049531d52f9002812ea9de23ec8aa4e9577a7bee6869a1d0f297c679817ea"
+dependencies = [
+ "font-types",
+ "log",
+ "read-fonts 0.47.0",
 ]
 
 [[package]]

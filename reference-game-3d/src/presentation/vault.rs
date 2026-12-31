@@ -686,7 +686,7 @@ fn draw_pulses(
 #[test]
 fn pulse_fired_bursts_sparks_and_leaves_impact_for_collisions() {
     use nara::asset::{
-        AssetPlugin, AssetServer, Assets,
+        AssetEvents, AssetPlugin, AssetServer, AssetStates, Assets,
         vfx::{VfxEffect3dAsset, VfxEffect3dDescriptor, VfxEmitterDef3d},
     };
     use nara::render_data::GpuParticleDimension;
@@ -706,20 +706,27 @@ fn pulse_fired_bursts_sparks_and_leaves_impact_for_collisions() {
         .resource_mut::<AssetServer>()
         .reserve_product::<VfxEffect3dAsset>(effect)
         .unwrap();
-    world.resource_mut::<Assets<VfxEffect3dAsset>>().insert(
-        h,
-        VfxEffect3dAsset::new(VfxEffect3dDescriptor {
-            emitters: ["impact", "sparks"]
-                .map(|name| VfxEmitterDef3d {
-                    name: name.into(),
-                    spawn_rate: 0.,
-                    ..Default::default()
-                })
-                .into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
+    let mut states = world.remove_resource::<AssetStates>().unwrap();
+    world
+        .resource_mut::<Assets<VfxEffect3dAsset>>()
+        .commit_loaded(
+            h,
+            VfxEffect3dAsset::new(VfxEffect3dDescriptor {
+                emitters: ["impact", "sparks"]
+                    .map(|name| VfxEmitterDef3d {
+                        name: name.into(),
+                        spawn_rate: 0.,
+                        ..Default::default()
+                    })
+                    .into(),
+                ..Default::default()
+            })
+            .unwrap(),
+            &mut states,
+            &mut AssetEvents::new(),
+        )
+        .unwrap();
+    world.insert_resource(states);
     let owner = world
         .spawn((
             PulseGpuVfx,

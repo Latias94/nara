@@ -24,12 +24,15 @@ web-export = ["delivery", "dep:brotli", "dep:wasmparser"]
 gameplay = ["delivery", "dep:nara_gameplay"]
 delivery = [
     "dep:flate2",
+    "dep:harfrust",
     "dep:nara_animation",
     "dep:nara_dev_protocol",
     "dep:nara_narrative",
     "dep:nara_render_frame",
     "dep:nara_ui",
     "dep:nara_video",
+    "dep:skera",
+    "dep:skrifa",
     "private-tempdir",
     "nara_asset/cook",
     "nara_asset_formats/font",
@@ -51,6 +54,9 @@ base64 = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 ruzstd = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
+harfrust = { workspace = true, optional = true }
+skera = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true, features = ["cook"] }
 nara_asset_formats = { workspace = true, optional = true }
 nara_asset = { workspace = true, features = ["heightfield-import"] }

@@ -130,6 +130,7 @@ pub fn seed_shared(store: &mut DataStore, project_name: &str, project_open: bool
     ] {
         set_value(store, name, UiValue::F64(value.into()));
     }
+    set_bool(store, "nara.window.macos", cfg!(target_os = "macos"));
     set_bool(store, "nara.play.active", false);
     set_str(store, "nara.play.status_label", "Idle");
     set_bool(store, "nara.play.can_start", trusted && project_open);

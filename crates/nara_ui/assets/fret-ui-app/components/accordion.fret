@@ -12,16 +12,16 @@ export struct AccordionItem {
     content: String = ""
 }
 
-export component Accordion<T>(
+export component Accordion(
     items: List<AccordionItem>,
-    inout? expanded: T?,
+    inout? expanded: RowKey?,
     reveal_duration: Int = 160,
     multiple: Bool = false,
     collapsible: Bool = true,
     heading_level: Int = 3,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Accordion {
-    event toggle(T?)
+    event toggle(RowKey?)
     col(
         key: "accordion_sections",
         w: 100%,
