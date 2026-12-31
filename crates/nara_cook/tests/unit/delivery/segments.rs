@@ -127,10 +127,12 @@ fn boot_index_is_charged_exactly_once_to_the_project_total() {
             assert_eq!(output.into_inner().is_empty(), limit < exact);
         }
         let dir = SourceDirectory::open_root(temp.path()).unwrap();
-        let result = publish_packs(
+        let result = publish_packs_with_budget(
             Grouping::boot(&project, &[], &declared).complete(&[]),
             &dir,
             false,
+            #[cfg(feature = "web-export")]
+            None,
             None,
             &mut || false,
         );
@@ -222,10 +224,12 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     let state = SourceDirectory::open_root(root).unwrap();
     let packs = state.ensure_dir("packs").unwrap();
     let declared = [ui.source_id()];
-    let first_publish = publish_packs(
+    let first_publish = publish_packs_with_budget(
         Grouping::boot(&pack, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        #[cfg(feature = "web-export")]
+        None,
         None,
         &mut || false,
     )
@@ -298,10 +302,12 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     let published = fs::read(&manifest_file).unwrap();
     assert_eq!(&AssetBuildManifest::decode(&published).unwrap(), manifest);
 
-    let again = publish_packs(
+    let again = publish_packs_with_budget(
         Grouping::boot(&pack, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        #[cfg(feature = "web-export")]
+        None,
         None,
         &mut || false,
     )
@@ -311,10 +317,12 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     let mut changed = pack;
     changed.products.get_mut(&third).unwrap().bytes = b"third changed".to_vec();
     let mut writes = 0;
-    let error = publish_packs(
+    let error = publish_packs_with_budget(
         Grouping::boot(&changed, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        #[cfg(feature = "web-export")]
+        None,
         None,
         &mut || {
             writes += 1;
@@ -323,10 +331,12 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     );
     assert!(matches!(error, Err(DeliveryError::Interrupted)));
     assert_eq!(fs::read(&manifest_file).unwrap(), published);
-    let changed = publish_packs(
+    let changed = publish_packs_with_budget(
         Grouping::boot(&changed, &scenes, &declared).complete(&scenes),
         &packs,
         false,
+        #[cfg(feature = "web-export")]
+        None,
         None,
         &mut || false,
     )
@@ -620,10 +630,12 @@ fn pack_pruning_keeps_manual_names_and_active_packs() {
     let mut source = SourceDirectory::open_root(path).unwrap();
     let pack = two_scene_pack(b"current");
     let scenes = scene_ids();
-    let active = publish_packs(
+    let active = publish_packs_with_budget(
         Grouping::boot(&pack, &scenes, &[]).complete(&scenes),
         &source,
         false,
+        #[cfg(feature = "web-export")]
+        None,
         None,
         &mut || false,
     )
@@ -671,11 +683,22 @@ fn cook(
     let receipt = CookReceipt::new(
         "assets",
         None,
+        &crate::delivery::ExportPlan::resolve(&Default::default(), None, None).unwrap(),
         fingerprint,
         Default::default(),
         Default::default(),
     )?;
-    super::cook(pack, scenes, declared, root, receipt, stop)
+    super::cook(
+        pack,
+        scenes,
+        declared,
+        root,
+        #[cfg(feature = "web-export")]
+        None,
+        receipt,
+        stop,
+    )
+    .map(|(packs, bytes, _)| (packs, bytes))
 }
 
 #[test]
@@ -839,10 +862,12 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
         directory: &directory,
         created: Vec::new(),
     };
-    let packs = publish_packs(
+    let packs = publish_packs_with_budget(
         Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
         &directory,
         false,
+        #[cfg(feature = "web-export")]
+        None,
         Some(&mut unpublished),
         &mut || false,
     )
@@ -863,6 +888,7 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
     let receipt = CookReceipt::new(
         "assets",
         None,
+        &crate::delivery::ExportPlan::resolve(&Default::default(), None, None).unwrap(),
         fingerprint,
         Default::default(),
         Default::default(),
@@ -1162,6 +1188,48 @@ fn preset_caps_both_web_payload_and_encoded_pack_without_raising_tighter_limits(
         error.web_segment_budget().unwrap().budget,
         WebSegmentLimit::Encoded
     );
+    // Both paths accept the exact encoded boundary and reject one extra byte,
+    // even though the uncompressed product fits in either case.
+    let overhead = bytes.len() - cap;
+    for extra in [0, 1] {
+        let mut candidate = self::pack([(
+            key(2),
+            payload(NpakEntryKind::Raw, vec![], &vec![0; cap - overhead + extra]),
+        )]);
+        candidate.limits = plan.limits(candidate.limits);
+        let build = tempfile::tempdir().unwrap();
+        let export = tempfile::tempdir().unwrap();
+        let receipt = CookReceipt::new(
+            "assets",
+            Some(&delivery),
+            &plan,
+            nara_reflect::ComponentSchemaCatalog::default().fingerprint(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let local = super::cook(
+            &candidate,
+            &[],
+            &[],
+            build.path(),
+            Some(SegmentBudgetConfig::wasm_standard()),
+            receipt,
+            &mut || false,
+        )
+        .map(|(packs, _, _)| packs);
+        let public = export_web(&candidate, &[], &[], export.path(), &mut || false);
+        for result in [local, public] {
+            if extra == 0 {
+                assert_eq!(result.unwrap().manifest.segments()[0].byte_len, cap as u64);
+            } else {
+                let err = result.err().unwrap();
+                let failure = err.web_segment_budget().unwrap();
+                assert_eq!(failure.budget, WebSegmentLimit::Encoded);
+                assert_eq!(failure.bytes, cap as u64 + 1);
+            }
+        }
+    }
     pack.products.get_mut(&key(2)).unwrap().bytes = vec![0; cap + 1];
     assert!(pack.check_segment([key(2)].iter(), None).is_err());
     pack.limits.max_pack_bytes = 42;

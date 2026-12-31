@@ -54,6 +54,7 @@ pub(super) struct Cooker {
     cache: Option<ImportCache>,
     cache_warnings: Vec<Diagnostic>,
     importers: std::sync::Arc<ImporterRegistry>,
+    required_textures: nara_asset::image::TextureCapabilities,
     platform: String,
     export_profile: Option<nara_manifest::ResolvedExportProfile>,
     cache_hits: usize,
@@ -130,10 +131,7 @@ impl Cooker {
         let scan = session.scan()?;
         // Only Cook admits new sources. Export packages the same indexed roots
         // without changing authoring files. Capture follows explicit roots only.
-        let scan = if matches!(
-            policy.schema_publication,
-            super::SchemaPublication::DeliveryAndAuthoring
-        ) {
+        let scan = if policy.discover_sources {
             discovery::admit(session, scan)?
         } else {
             scan
@@ -187,6 +185,7 @@ impl Cooker {
             cache_warnings,
             importers,
             platform: export.map_or_else(host_platform, |plan| plan.import_target.clone()),
+            required_textures: Default::default(),
             export_profile: export.map(|plan| plan.profile.clone()),
             cache_hits: 0,
             cache_misses: 0,
@@ -221,6 +220,7 @@ impl Cooker {
             cache_warnings: vec![],
             importers: index.importers.clone(),
             platform: host_platform(),
+            required_textures: Default::default(),
             export_profile: None,
             cache_hits: 0,
             cache_misses: 0,
@@ -243,6 +243,12 @@ impl Cooker {
         mode: crate::source::InspectionMode,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<DeliveryScene>, DeliveryError> {
+        if let Some(delivery) = profile {
+            let plan = super::ExportPlan::resolve(delivery, None, None)?;
+            self.target = plan.target;
+            self.platform = plan.import_target;
+            self.export_profile = Some(plan.profile);
+        }
         let mut scenes = Vec::new();
         let mut assets = Vec::new();
         let mut freshness = Vec::new();
@@ -469,6 +475,8 @@ impl Cooker {
     pub(super) fn report(
         self,
         archive: PathBuf,
+        archive_kind: nara_asset::image::TexturePackageKind,
+        archive_digest: blake3::Hash,
         executable: Option<PathBuf>,
         bytes: u64,
         assets: usize,
@@ -479,9 +487,12 @@ impl Cooker {
             pso_manifest_cooked: cfg!(feature = "3d")
                 .then(|| archive.with_file_name(PSO_MANIFEST_COOKED)),
             archive,
+            archive_kind,
+            archive_digest: archive_digest.to_hex().to_string(),
             segmented: None,
             executable,
             web_wasm: None,
+            required_textures: self.required_textures,
             export_profile: self.export_profile,
             build: None,
             assets,

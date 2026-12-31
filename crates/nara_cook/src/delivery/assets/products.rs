@@ -3,7 +3,10 @@ use crate::delivery::product_validation::{self, Decoded};
 use nara_asset::cooked::NpakEntryKind;
 use nara_asset::{
     AssetProductRef, ImportedProduct,
-    image::{ImageAsset, ImageColorSpace, ImageFlags, ImageFormat},
+    image::{
+        ImageAsset, ImageFormat, NimgCompression, NimgEncodeOptions, NimgPayloadCodec,
+        selection::{ImageUsage, select_format},
+    },
     model::Material3dAsset,
 };
 use nara_audio::{AudioCodec, cooked_audio_fits_static_limit};
@@ -209,13 +212,31 @@ impl Cooker {
                 let extent = image.extent();
                 let mut final_format = image.format();
                 let color_space = image.color_space();
-                if let Some(profile) = self
-                    .export_profile
-                    .as_ref()
-                    .and_then(|p| p.texture_profile.as_deref())
+                let exact = links
+                    .textures
+                    .get(&reference.source_id())
+                    .is_some_and(|c| c.rgba8.contains(&reference));
+                if exact && image.format() != ImageFormat::Rgba8 {
+                    return Err(DeliveryError::RequiresRgba8 {
+                        reference,
+                        actual: image.format(),
+                    });
+                }
+                if !exact
+                    && let Some(profile) =
+                        self.export_profile.as_ref().and_then(|p| p.texture_profile)
                 {
-                    let format =
-                        texture_format(profile, &image).map_err(|message| asset.error(message))?;
+                    // The stock model importer owns material semantics. In particular, an
+                    // aligned RGBA8 mask retains exact alpha codes across every target.
+                    let exact_model_image = image.format() == ImageFormat::Rgba8
+                        && asset.meta.importer() == nara_asset::MODEL_IMPORTER
+                        && super::importers::is_stock(self.importers.resolve(asset.meta)?)?;
+                    let usage = if exact_model_image {
+                        ImageUsage::AlphaCoverage
+                    } else {
+                        ImageUsage::Standard
+                    };
+                    let format = select_format(profile, &image, usage);
                     if image.format() != format {
                         if image.format() != ImageFormat::Rgba8 {
                             return Err(asset.error(format!(
@@ -225,8 +246,19 @@ impl Cooker {
                         }
                         let encoded = image.compress(format).map_err(|error| asset.error(error))?;
                         final_format = encoded.format();
+                        let compression = match ImageAsset::inspect_cooked(&bytes)
+                            .map_err(|error| asset.error(error))?
+                            .payload_codec()
+                        {
+                            NimgPayloadCodec::Raw => NimgCompression::Raw,
+                            NimgPayloadCodec::Lz4 => NimgCompression::Lz4,
+                            NimgPayloadCodec::Zstd => NimgCompression::Zstd,
+                        };
                         bytes = encoded
-                            .encode_cooked()
+                            .encode_cooked_with(NimgEncodeOptions {
+                                compression,
+                                ..Default::default()
+                            })
                             .map_err(|error| asset.error(error))?;
                     }
                 }
@@ -357,6 +389,18 @@ impl Cooker {
                 }
             }
             Decoded::Material(material) => {
+                // Embedded masks have already been filtered by Baozi. Inspect resolved
+                // external bindings on both fresh imports and NIC1 hits.
+                let descriptor = material.descriptor();
+                if let nara_asset::AlphaMode::Mask { cutoff } = descriptor.alpha_mode
+                    && let Some(image) = descriptor
+                        .base_color_texture
+                        .as_ref()
+                        .and_then(|binding| binding.texture.product_ref())
+                    && image.source_id() != reference.source_id()
+                {
+                    links.require_mask(image, descriptor.base_color.a, cutoff);
+                }
                 #[cfg(feature = "3d")]
                 links
                     .pso
@@ -416,39 +460,4 @@ impl Cooker {
 fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
     let (uv0, uv1) = material.descriptor().required_uv_sets();
     [uv0, uv1]
-}
-
-fn texture_format(profile: &str, image: &ImageAsset) -> Result<ImageFormat, &'static str> {
-    use ImageFormat::*;
-    if !matches!(
-        profile,
-        "default" | "rgba8" | "bc" | "bc7" | "etc2" | "astc"
-    ) {
-        return Err("unsupported texture profile");
-    }
-    if image.format().is_hdr() {
-        return Ok(image.format());
-    }
-    let srgb = image.color_space() == ImageColorSpace::Srgb;
-    Ok(match profile {
-        "default" => image.format(),
-        "rgba8" => Rgba8,
-        "bc" if matches!(image.format(), Bc4 | Bc5 | Bc7) => image.format(),
-        "bc" if image.flags().contains(ImageFlags::NORMAL_MAP) => Bc5,
-        "bc" | "bc7" => Bc7,
-        "etc2" if matches!(image.format(), Etc2Rgb8Unorm | Etc2Rgb8UnormSrgb) => image.format(),
-        "etc2" if srgb => Etc2Rgba8UnormSrgb,
-        "etc2" => Etc2Rgba8Unorm,
-        "astc"
-            if matches!(
-                image.format(),
-                Astc6x6Unorm | Astc6x6UnormSrgb | Astc8x8Unorm | Astc8x8UnormSrgb
-            ) =>
-        {
-            image.format()
-        }
-        "astc" if srgb => Astc4x4UnormSrgb,
-        "astc" => Astc4x4Unorm,
-        _ => unreachable!("profile validated above"),
-    })
 }

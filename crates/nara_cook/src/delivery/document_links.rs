@@ -145,27 +145,13 @@ pub(crate) fn visit_component_links(
             .and_then(|particles| particles.config.texture),
     ]
     .into_iter()
-    .chain(
-        row.get::<ColorGradingSettings>()
-            .into_iter()
-            .flat_map(ColorGradingSettings::lut_products),
-    )
     .flatten()
     {
         visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);
     }
-    #[cfg(feature = "schema-3d")]
-    for image in [
-        row.get::<CloudWeatherMap3d>()
-            .and_then(|map| map.image.as_ref()?.product_ref()),
-        row.get::<LightCookie3d>()
-            .and_then(|cookie| cookie.texture.as_ref()?.product_ref()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);
-    }
+    visit_rgba8_links(row, |image| {
+        visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate)
+    });
     #[cfg(feature = "schema-3d")]
     {
         let terrain = row.get::<Terrain3dSource>();
@@ -182,25 +168,6 @@ pub(crate) fn visit_component_links(
                 NpakEntryKind::Heightfield,
                 AssetReferenceDemand::Immediate,
             );
-        }
-        if let Some(terrain) = terrain {
-            for layer in &terrain.settings.layers {
-                for texture in [
-                    layer.albedo_texture.as_ref(),
-                    layer.normal_texture.as_ref(),
-                    layer.ao_roughness_height_texture.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .filter_map(AssetSlot::product_ref)
-                {
-                    visit(
-                        texture,
-                        NpakEntryKind::Image,
-                        AssetReferenceDemand::Immediate,
-                    );
-                }
-            }
         }
         if let Some(multi) = row.get::<MultiMesh3d>() {
             for mesh in std::iter::once(&multi.mesh)
@@ -295,6 +262,50 @@ pub(crate) fn visit_component_links(
             NpakEntryKind::Scene,
             AssetReferenceDemand::Deferred,
         );
+    }
+}
+
+/// Consumers whose runtime loaders read exact RGBA8 pixels. The weather map
+/// also accepts BC, but RGBA8 is common to every delivery target.
+pub(crate) fn visit_rgba8_links(
+    row: &PreparedSceneRow<'_>,
+    mut visit: impl FnMut(AssetProductRef),
+) {
+    for image in row
+        .get::<ColorGradingSettings>()
+        .into_iter()
+        .flat_map(ColorGradingSettings::lut_products)
+        .flatten()
+    {
+        visit(image);
+    }
+    #[cfg(feature = "schema-3d")]
+    for image in [
+        row.get::<CloudWeatherMap3d>()
+            .and_then(|map| map.image.as_ref()?.product_ref()),
+        row.get::<LightCookie3d>()
+            .and_then(|cookie| cookie.texture.as_ref()?.product_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visit(image);
+    }
+    #[cfg(feature = "schema-3d")]
+    if let Some(terrain) = row.get::<Terrain3dSource>() {
+        for layer in &terrain.settings.layers {
+            for texture in [
+                layer.albedo_texture.as_ref(),
+                layer.normal_texture.as_ref(),
+                layer.ao_roughness_height_texture.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(AssetSlot::product_ref)
+            {
+                visit(texture);
+            }
+        }
     }
 }
 

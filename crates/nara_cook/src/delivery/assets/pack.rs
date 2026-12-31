@@ -84,19 +84,42 @@ impl PackBudget {
     }
 }
 
+/// New edges always re-enter this ordering, including deferred scenes. Drain
+/// document links before embedded textures, and resolved mask bindings before PNGs.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ImportPhase {
+    Dependencies,
+    Model,
+    Raster,
+}
+
 /// Each product gets one predecessor on first discovery. This gives deterministic root paths
 /// without keeping a copy of every prefix or looping over cycles.
 #[derive(Default)]
 struct DependencyWalk {
-    pending: BTreeSet<AssetProductRef>,
+    pending: BTreeSet<(ImportPhase, AssetProductRef)>,
     parents: BTreeMap<AssetProductRef, Option<AssetProductRef>>,
 }
 
 impl DependencyWalk {
-    fn schedule(&mut self, reference: AssetProductRef, parent: Option<AssetProductRef>) {
+    fn schedule(
+        &mut self,
+        cooker: &Cooker,
+        reference: AssetProductRef,
+        parent: Option<AssetProductRef>,
+    ) {
         if let std::collections::btree_map::Entry::Vacant(entry) = self.parents.entry(reference) {
             entry.insert(parent);
-            self.pending.insert(reference);
+            let phase = match cooker
+                .asset(reference.source_id())
+                .ok()
+                .map(|source| source.meta.importer())
+            {
+                Some(nara_asset::IMAGE_IMPORTER) => ImportPhase::Raster,
+                Some(nara_asset::MODEL_IMPORTER) => ImportPhase::Model,
+                _ => ImportPhase::Dependencies,
+            };
+            self.pending.insert((phase, reference));
         }
     }
 
@@ -259,6 +282,10 @@ impl Cooker {
     ) -> Result<Pack, DeliveryError> {
         let (pack, links, walk) = self.walk_products(scenes, assets, inputs, stop, budget, None)?;
         self.check_orphan_sidecars()?;
+        self.required_textures = crate::delivery::texture_package::requirements(
+            pack.keys()
+                .filter_map(|id| links.image_meta.get(id).map(|&(format, _)| format)),
+        );
         let mut pack = links.finish(self, pack, stop).map_err(|error| {
             let diagnostic = Diagnostic::from(&error);
             let reference = diagnostic
@@ -322,7 +349,7 @@ impl Cooker {
         let mut walk = DependencyWalk::default();
         for &id in scenes.iter().chain(assets) {
             check_stop(stop)?;
-            walk.schedule(AssetProductRef::primary(id), None);
+            walk.schedule(self, AssetProductRef::primary(id), None);
         }
         let mut imported = BTreeSet::new();
         let mut pack = BTreeMap::new();
@@ -337,7 +364,8 @@ impl Cooker {
             check_stop(stop)?;
             links.require_primary(AssetProductRef::primary(id), id, NpakEntryKind::Scene);
         }
-        while let Some(reference) = walk.pending.pop_first() {
+        let mut image_products = BTreeMap::new();
+        while let Some((_, reference)) = walk.pending.pop_first() {
             check_stop(stop)?;
             let id = reference.source_id();
             let result = (|| {
@@ -377,8 +405,12 @@ impl Cooker {
                     let mut options =
                         ImportCacheOptions::bounded(budget.bytes, budget.entries, stop);
                     options.product_byte_limit = crate::delivery::product_byte_limit;
-                    let (bundle, hit) =
-                        self.cook_asset(source, inputs.as_deref_mut(), &mut options)?;
+                    let (bundle, hit) = self.cook_asset(
+                        source,
+                        links.textures.get(&id),
+                        inputs.as_deref_mut(),
+                        &mut options,
+                    )?;
                     check_stop(stop)?;
                     for product in bundle.products() {
                         check_stop(stop)?;
@@ -392,7 +424,7 @@ impl Cooker {
                         check_stop(stop)?;
                         let product_ref = product.reference;
                         if product_ref != reference {
-                            walk.schedule(product_ref, Some(reference));
+                            walk.schedule(self, product_ref, Some(reference));
                         }
                         // Both cache hits and fresh imports pass here before metadata shortcuts.
                         if let Some(contracts) = &self.contracts
@@ -416,7 +448,21 @@ impl Cooker {
                         }
                         let kind = product.kind;
                         let inspection = spec(kind).inspection;
-                        let (payload, edges) = if metadata_only && inspection.can_skip_decode() {
+                        // NIMG has no embedded edges. Defer validation and any delivery
+                        // encoding of custom bundle images until all usages are known.
+                        let (payload, edges) = if kind == NpakEntryKind::Image && !metadata_only {
+                            normalize_product_dependencies(
+                                source,
+                                product_ref,
+                                &mut product.dependencies,
+                                &mut Vec::new(),
+                                &mut budget,
+                            )
+                            .map_err(|error| walk.locate(error, product_ref))?;
+                            let edges = product.dependencies.clone();
+                            image_products.insert(product_ref, product);
+                            (None, edges)
+                        } else if metadata_only && inspection.can_skip_decode() {
                             let mut hard = product.dependencies;
                             #[cfg(feature = "3d")]
                             if inspection == Inspection::PoseClips
@@ -451,7 +497,7 @@ impl Cooker {
                         };
                         for &dependency in &edges {
                             check_stop(stop)?;
-                            walk.schedule(dependency, Some(product_ref));
+                            walk.schedule(self, dependency, Some(product_ref));
                         }
                         product_graph.insert(product_ref, edges);
                         if diagnostics.is_some() {
@@ -477,6 +523,7 @@ impl Cooker {
                     self.cache_misses += usize::from(!hit);
                 }
                 if !pack.contains_key(&reference)
+                    && !image_products.contains_key(&reference)
                     && !inspected.contains_key(&reference)
                     && !skipped_external_sources.contains(&id)
                 {
@@ -496,6 +543,25 @@ impl Cooker {
                     }
                 } else {
                     return Err(error);
+                }
+            }
+        }
+        for (reference, product) in image_products {
+            check_stop(stop)?;
+            let source = self.asset(reference.source_id())?;
+            match self.pack_product(source, product, &mut links, stop) {
+                Ok(payload) => {
+                    if diagnostics.is_none() {
+                        pack.insert(reference, payload);
+                    }
+                }
+                Err(error) => {
+                    let error = walk.locate(error, reference);
+                    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                        diagnostics.push(Diagnostic::from(&error));
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
         }

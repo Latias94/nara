@@ -302,8 +302,8 @@ fn tool_list_preserves_four_kib_headroom_with_escaped_id() {
         (
             "nara_asset",
             "op",
-            "apply sprite_slice aseprite_slices",
-            "path options",
+            "apply sprite_slice aseprite_slices cook",
+            "path options preset",
         ),
         (
             "nara_observe",
@@ -1822,4 +1822,61 @@ fn cancelled_asset_publications_do_not_modify_sources() {
     .unwrap();
     assert!(result.failure.is_some() && polls.get() >= 3);
     assert!(!project.join("assets/image.flipbook.ron").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn asset_cook_accepts_only_a_string_preset_and_reports_the_selected_package() {
+    use std::fs;
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let id = "0193a100-1111-7000-8000-000000000042";
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(root.join("nara.toml"),format!("[project]\nname='Fixture'\nversion='0.1.0'\n[delivery]\nassets=['{id}']\n[delivery.presets.phone]\ntarget='host'\ntexture_profile='etc2'\n")).unwrap();
+    fs::write(
+        root.join("assets/test.png"),
+        nara_asset::image::encode_rgba8_png(4, 4, &[127; 64]).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/test.png.meta"),
+        format!(r#"AssetMeta(id:"{id}",importer:"nara.image",settings:())"#),
+    )
+    .unwrap();
+    let options = McpOptions {
+        trusted: true,
+        ..Default::default()
+    };
+    let mut session = Session::new(root, &options, None);
+    session.lifecycle = Lifecycle::Ready;
+    for args in [
+        json!({"op":"cook","preset":null}),
+        json!({"op":"cook","preset":42}),
+        json!({"op":"cook","options":{"preset":"phone"}}),
+        json!({"op":"plan","preset":"phone"}),
+    ] {
+        let (_, out) = call(&mut session, "nara_asset", args);
+        assert_eq!(out["ok"], false, "{out}");
+    }
+    let (_, out) = call(
+        &mut session,
+        "nara_asset",
+        json!({"op":"cook","preset":"phone"}),
+    );
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["export_profile"]["preset"], "phone");
+    assert_eq!(out["texture_package"]["required"]["etc2"], true);
+    assert_eq!(out["texture_package"]["source"], out["archive"]);
+    assert_eq!(
+        out["texture_package"]["archive_digest"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
 }

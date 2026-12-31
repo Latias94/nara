@@ -129,6 +129,7 @@ fn cook_capture_archive_inner(
         None,
         CookPolicy {
             use_import_cache: false,
+            discover_sources: false,
             schema_publication: SchemaPublication::None,
             ..trust.into()
         },
@@ -180,7 +181,8 @@ fn cook_with_policy_inner(
     )?;
     let manifest = session.manifest();
     let profile = super::delivery_profile(manifest)?;
-    let mut cooker = prepare(&session, None, policy, stop, emit)?;
+    let plan = super::ExportPlan::resolve(profile, policy.preset.as_deref(), None)?;
+    let mut cooker = prepare(&session, Some(&plan), policy, stop, emit)?;
     cooker.contracts = importers.contracts;
     let roots = cooker.resolve_roots(profile, stop)?;
     let mut inputs = CookInputs::default();
@@ -188,14 +190,18 @@ fn cook_with_policy_inner(
         cooker.build_pack_with_inputs(&roots.scenes, &roots.assets, Some(&mut inputs), stop)?;
     let state = ProjectWorkspaceLayout::new(&project).cook_dir();
     let archive = project_archive(&project);
-    let (packs, bytes) = segments::cook(
+    let (packs, bytes, digest) = segments::cook(
         &pack,
         &roots.scenes,
         &roots.boot_assets,
         &project,
+        #[cfg(feature = "web-export")]
+        (plan.target == super::ExportTarget::Web)
+            .then(nara_asset::cooked::SegmentBudgetConfig::wasm_standard),
         CookReceipt::new(
             &manifest.paths.assets,
             Some(profile),
+            &plan,
             cooker.catalog_fingerprint(),
             cooker.external_importer_fingerprints(),
             inputs,
@@ -203,7 +209,14 @@ fn cook_with_policy_inner(
         stop,
     )?;
     let cache_stats = cooker.cache_stats();
-    let mut report = cooker.report(archive, None, bytes, pack.len());
+    let mut report = cooker.report(
+        archive,
+        nara_asset::image::TexturePackageKind::NpakArchive,
+        digest,
+        None,
+        bytes,
+        pack.len(),
+    );
     report.segmented = Some(packs.report(&state));
     report.diagnostics.extend(packs.cleanup_warning);
     Ok((report, cache_stats))

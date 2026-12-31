@@ -35,7 +35,7 @@ type ExternalImporters = BTreeMap<String, crate::external_importer::ExternalImpo
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
-const COOK_ABI: &str = "nara.cook.mtoon.v2";
+const COOK_ABI: &str = "nara.cook.texture-target.v4";
 const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -87,6 +87,9 @@ fn primary_kind(archive: &NpakArchive, id: AssetId) -> io::Result<NpakEntryKind>
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CookReceipt {
+    preset: Option<String>,
+    import_target: String,
+    texture_profile: nara_manifest::TextureProfile,
     asset_root: AssetSourcePath,
     #[serde(default)]
     delivery: Option<ProjectDelivery>,
@@ -113,9 +116,22 @@ struct ArchiveReceipt {
 }
 
 impl CookReceipt {
+    pub(super) fn import_context<'a>(
+        &'a self,
+        meta: &'a nara_asset::AssetMeta,
+    ) -> nara_asset::ImportContext<'a> {
+        let context = nara_asset::ImportContext::new(meta, &self.import_target)
+            .with_texture_profile(self.texture_profile);
+        match self.inputs.textures.get(&meta.id()) {
+            Some(constraints) => context.with_texture_constraints(constraints),
+            None => context,
+        }
+    }
+
     pub(super) fn new(
         asset_root: &str,
         delivery: Option<&ProjectDelivery>,
+        plan: &super::ExportPlan,
         schema_fingerprint: CatalogFingerprint,
         external_importers: ExternalImporters,
         inputs: CookInputs,
@@ -123,6 +139,9 @@ impl CookReceipt {
         Ok(Self {
             asset_root: AssetSourcePath::new(asset_root).map_err(io::Error::other)?,
             delivery: delivery.cloned(),
+            preset: plan.profile.preset.clone(),
+            import_target: plan.import_target.clone(),
+            texture_profile: plan.profile.texture_profile.unwrap_or_default(),
             compatibility: Some(CookCompatibility {
                 abi: COOK_ABI.to_owned(),
                 schema_fingerprint,
@@ -207,6 +226,7 @@ impl CookReceipt {
             &(&manifest.paths).into(),
             archive,
             &external_importers,
+            &self.import_target,
         )
     }
 
@@ -222,6 +242,7 @@ impl CookReceipt {
             id,
             primary_kind(archive, id)?,
             &self.external_importers,
+            &self.import_target,
             bake,
         )
     }
@@ -262,8 +283,26 @@ pub(super) fn verify(
     if compatibility.abi != COOK_ABI {
         return Err(invalid("the Cook ABI changed since Cook"));
     }
-    let schema_fingerprint =
-        super::active_cook_schema_fingerprint(project).map_err(io::Error::other)?;
+    let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
+    let delivery = manifest.delivery.unwrap_or_default();
+    let cooked = &receipt.cook;
+    let previous_default = cooked
+        .delivery
+        .as_ref()
+        .and_then(|d| d.default_preset.as_deref());
+    let plan = super::ExportPlan::resolve(&delivery, cooked.preset.as_deref(), None)
+        .map_err(|e| invalid(e.to_string()))?;
+    if previous_default != delivery.default_preset.as_deref()
+        || plan.profile.preset != cooked.preset
+        || plan.import_target != cooked.import_target
+        || plan.profile.texture_profile.unwrap_or_default() != cooked.texture_profile
+    {
+        return Err(invalid(
+            "the delivery preset or import target changed since Cook",
+        ));
+    }
+    let schema_fingerprint = super::active_cook_schema_fingerprint(project, &delivery, &plan)
+        .map_err(io::Error::other)?;
     if compatibility.schema_fingerprint != schema_fingerprint {
         return Err(invalid("the Cook Schema catalog changed since Cook"));
     }

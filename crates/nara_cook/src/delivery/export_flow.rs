@@ -189,6 +189,7 @@ fn export_with_policy(
         CookPolicy {
             lockfile,
             use_import_cache: !force,
+            discover_sources: false,
             schema_publication: SchemaPublication::Delivery,
             ..policy
         },
@@ -247,16 +248,18 @@ fn export_with_policy(
     if locked_hash.is_some_and(|expected| expected != lockfile_blake3) {
         return Err(DeliveryError::LockfileChanged(lockfile_path));
     }
-    let (asset_file, bytes, segmented) = match target {
+    use nara_asset::image::TexturePackageKind;
+    let (asset_file, kind, bytes, segmented) = match target {
         ExportTarget::Host => {
             let bytes = stage_host_archive(temporary.path(), &pack, &roots)?;
-            (GAME_ARCHIVE, bytes, None)
+            (GAME_ARCHIVE, TexturePackageKind::NpakArchive, bytes, None)
         }
         #[cfg(feature = "web-export")]
         ExportTarget::Web => {
             let segmented = web_packs.expect("staged Web packs").report(&output);
             (
                 nara_asset::cooked::ASSET_BUILD_MANIFEST,
+                TexturePackageKind::WebManifest,
                 segmented.bytes,
                 Some(segmented),
             )
@@ -267,11 +270,16 @@ fn export_with_policy(
     if target == ExportTarget::Web {
         web::prepare_publication(temporary.path())?;
     }
+    let digest = nara_core::fs::journal::hash_file(
+        &mut SafeDir::open_root(temporary.path())?.open_file(asset_file)?,
+    )?;
     publish_export(temporary, &output, stop, || {
         SafeDir::open_root(&parent)?.sync_entries()
     })?;
     let mut report = cooker.report(
         output.join(asset_file),
+        kind,
+        digest,
         Some(output.join(executable_name)),
         bytes,
         pack.len(),

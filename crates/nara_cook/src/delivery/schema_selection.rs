@@ -13,7 +13,7 @@ use super::{
 use crate::{
     cargo::{BuildEvent, BuildRequest},
     process::ProjectTrust,
-    project::{AuthoringSession, CargoPackage, ProjectCheckError, read_manifest_config},
+    project::{AuthoringSession, CargoPackage, ProjectCheckError},
     schema::{
         SCHEMA_BINARY, SCHEMA_CACHE_PATH, produce_schema, read_at, read_schema_cache, scene_schemas,
     },
@@ -30,15 +30,30 @@ pub(super) fn prepare(
     let project = session.project();
     check_stop(stop)?;
     let profile = super::delivery_profile(manifest)?;
-    // Editor Cook and capture always use the local host configuration.
-    let (target, features) = if let Some(plan) = export {
+    // One-off capture uses the local host configuration.
+    let (target, features, tags) = if let Some(plan) = export {
         policy.limits = plan.limits(policy.limits);
-        (plan.target, &plan.profile.features)
+        // Discovery is a Cook operation, but only local authoring features may seed the shared catalog.
+        if matches!(
+            policy.schema_publication,
+            SchemaPublication::DeliveryAndAuthoring
+        ) && (plan.target != ExportTarget::Host
+            || !plan.profile.feature_tags.is_empty()
+            || plan.profile.features.iter().collect::<BTreeSet<_>>()
+                != profile.features.iter().collect::<BTreeSet<_>>())
+        {
+            policy.schema_publication = SchemaPublication::Delivery;
+        }
+        (
+            plan.target,
+            &plan.profile.features,
+            plan.profile.feature_tags.as_slice(),
+        )
     } else {
-        (ExportTarget::Host, &profile.features)
+        (ExportTarget::Host, &profile.features, &[][..])
     };
     let project_schemas = if profile_uses_project_schemas(profile) {
-        load_schemas(project, features, target, &policy, stop, emit)?
+        load_schemas(project, features, tags, target, &policy, stop, emit)?
     } else {
         ComponentSchemaCatalog::default()
     };
@@ -54,14 +69,16 @@ fn profile_uses_project_schemas(profile: &ProjectDelivery) -> bool {
 
 pub(super) fn active_cook_schema_fingerprint(
     project: &Path,
+    delivery: &ProjectDelivery,
+    plan: &ExportPlan,
 ) -> Result<nara_reflect::CatalogFingerprint, DeliveryError> {
-    let manifest = read_manifest_config(project)?;
     let mut schemas = ComponentSchemaCatalog::default();
-    if let Some(profile) = manifest.delivery.filter(profile_uses_project_schemas) {
+    if profile_uses_project_schemas(delivery) {
         schemas = load_schemas(
             project,
-            &profile.features,
-            ExportTarget::Host,
+            &plan.profile.features,
+            &plan.profile.feature_tags,
+            plan.target,
             &ProjectTrust::Untrusted.into(),
             &mut || false,
             &mut |_| {},
@@ -73,6 +90,7 @@ pub(super) fn active_cook_schema_fingerprint(
 pub(super) fn load_schemas(
     project: &Path,
     selected_features: &[String],
+    tags: &[String],
     target: ExportTarget,
     policy: &CookPolicy,
     stop: &mut dyn FnMut() -> bool,
@@ -103,7 +121,16 @@ pub(super) fn load_schemas(
     );
     features.sort_unstable();
     features.dedup();
-    let cache = || schema_cache_path(target, package.name(), game, &features);
+    // Feature tags affect release identity even when Cargo features coincide.
+    let cache = || {
+        let tags = tags
+            .iter()
+            .map(|tag| format!("#tag:{tag}"))
+            .collect::<Vec<_>>();
+        let mut keys = features.clone();
+        keys.extend(tags.iter().map(String::as_str));
+        schema_cache_path(target, package.name(), game, &keys)
+    };
     if trusted && package.has_binary(project, SCHEMA_BINARY) {
         let artifacts = tempfile::tempdir()?;
         // Run nara_schema on the host with the delivery target's features.
@@ -186,6 +213,7 @@ fn a_dangling_cargo_manifest_is_not_a_source_only_project() {
     std::os::unix::fs::symlink("missing", root.path().join("Cargo.toml")).unwrap();
     let result = load_schemas(
         root.path(),
+        &[],
         &[],
         ExportTarget::Host,
         &ProjectTrust::Untrusted.into(),

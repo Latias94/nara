@@ -73,6 +73,8 @@ pub(super) struct TileSurfaceMapCheck {
 
 #[derive(Default)]
 pub(super) struct ProductLinks {
+    // Set union gives exact-pixel consumers precedence over ordinary sampled uses.
+    pub(super) textures: BTreeMap<AssetId, nara_asset::image::TextureConstraints>,
     #[cfg(feature = "3d")]
     pub(super) pso: pso::PsoProducts,
     pub(super) meshes: BTreeMap<AssetProductRef, MeshTopology>,
@@ -130,6 +132,27 @@ fn reserve_hull(
 }
 
 impl ProductLinks {
+    pub(super) fn require_rgba8(&mut self, product: AssetProductRef) {
+        self.textures
+            .entry(product.source_id())
+            .or_default()
+            .rgba8
+            .insert(product);
+    }
+
+    pub(super) fn require_mask(&mut self, image: AssetProductRef, alpha: f32, cutoff: f32) {
+        self.require_rgba8(image);
+        if image.is_primary()
+            && let Some(code) = (0..=u8::MAX).find(|&a| f32::from(a) / 255.0 * alpha >= cutoff)
+        {
+            self.textures
+                .entry(image.source_id())
+                .or_default()
+                .alpha_cutoffs
+                .insert(code);
+        }
+    }
+
     /// Merge wire links into the declared dependency list without reordering positional edges.
     pub(super) fn record_references(
         &mut self,

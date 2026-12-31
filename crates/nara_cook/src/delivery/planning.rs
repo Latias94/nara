@@ -10,6 +10,8 @@ use crate::{baked_scene::DeliveryScene, cargo::LockfilePolicy, process::ProjectT
 /// Explicit options controlling Cook payload limits, cache usage, and L2 Shared DDC.
 #[derive(Debug, Clone)]
 pub struct CookOptions {
+    /// Named delivery preset, falling back to the manifest default.
+    pub preset: Option<String>,
     pub limits: CookPackLimits,
     pub shared_ddc: Option<SharedDdcConfig>,
     pub use_import_cache: bool,
@@ -18,6 +20,7 @@ pub struct CookOptions {
 impl Default for CookOptions {
     fn default() -> Self {
         Self {
+            preset: None,
             limits: CookPackLimits::default(),
             shared_ddc: None,
             use_import_cache: true,
@@ -62,11 +65,13 @@ impl CookOptions {
 
 #[derive(Clone)]
 pub(super) struct CookPolicy {
+    pub(super) preset: Option<String>,
     pub(super) limits: CookPackLimits,
     pub(super) trust: ProjectTrust,
     pub(super) lockfile: LockfilePolicy,
     pub(super) use_import_cache: bool,
     pub(super) shared_ddc: Option<SharedDdcConfig>,
+    pub(super) discover_sources: bool,
     pub(super) schema_publication: SchemaPublication,
 }
 
@@ -87,10 +92,12 @@ impl CookPolicy {
     pub(super) fn new(trust: ProjectTrust, options: CookOptions) -> Self {
         Self {
             trust,
+            preset: options.preset,
             limits: options.limits,
             lockfile: LockfilePolicy::Unlocked,
             use_import_cache: options.use_import_cache,
             shared_ddc: options.shared_ddc,
+            discover_sources: true,
             schema_publication: SchemaPublication::DeliveryAndAuthoring,
         }
     }
@@ -139,7 +146,7 @@ impl ExportTarget {
 pub(crate) struct ExportPlan {
     pub(crate) profile: ResolvedExportProfile,
     pub(super) target: ExportTarget,
-    pub(super) import_target: String,
+    pub(crate) import_target: String,
 }
 
 impl ExportPlan {
@@ -192,10 +199,13 @@ impl ExportPlan {
 
 #[derive(Debug)]
 pub struct DeliveryReport {
+    pub required_textures: nara_asset::image::TextureCapabilities,
     /// The manifest selection used by both schema discovery and the game build.
     pub export_profile: Option<ResolvedExportProfile>,
     /// Primary asset entry point. Cook and host export report `game.npak`. Web export reports `assets.manifest`.
     pub archive: PathBuf,
+    pub archive_kind: nara_asset::image::TexturePackageKind,
+    pub archive_digest: String,
     /// JSON description of logical render pipelines for the delivered products.
     pub pso_manifest: Option<PathBuf>,
     /// Cooked logical render pipelines for runtime prewarming.

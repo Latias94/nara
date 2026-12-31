@@ -274,6 +274,7 @@ fn export_includes_indexed_flipbooks_without_admitting_new_sources() {
     let (report, _) = cook_with_policy(
         root,
         CookPolicy {
+            discover_sources: false,
             schema_publication: SchemaPublication::Delivery,
             ..ProjectTrust::Untrusted.into()
         },

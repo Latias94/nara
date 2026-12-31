@@ -17,8 +17,9 @@ use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     image::{
         CookedImageError, ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent,
-        ImageFormat, ImageMipFilter, MAX_IMPORT_DIMENSION as MAX_DIMENSION,
-        MAX_IMPORT_PIXELS as MAX_PIXELS, MAX_PNG_BYTES as MAX_ENCODED_BYTES,
+        ImageFlags, ImageFormat, ImageMipFilter, MAX_IMPORT_DIMENSION as MAX_DIMENSION,
+        MAX_IMPORT_PIXELS as MAX_PIXELS, MAX_PNG_BYTES as MAX_ENCODED_BYTES, TextureProfile,
+        selection::{ImageUsage, select_rgba8},
     },
     model::{AlphaMode, Material3dDescriptor},
 };
@@ -35,7 +36,7 @@ pub(crate) struct Images<'scene> {
 
 struct ImageVariants<'scene> {
     source: &'scene Image,
-    products: BTreeMap<ImageProfile, AssetProductRef>,
+    products: BTreeMap<ImageProfile, (AssetProductRef, TextureProfile)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,6 +60,7 @@ impl ArtifactBudget {
         identity: &str,
         profile: ImageProfile,
         (mut w, mut h): (u32, u32),
+        format: ImageFormat,
     ) -> Result<(), ImportError> {
         let fail = || {
             ImportError::adapter(crate::ModelImportError::ImageVariantBudgetExceeded {
@@ -67,24 +69,11 @@ impl ArtifactBudget {
                 limit: IMAGE_ARTIFACT_LIMIT,
             })
         };
-        // BC5 and BC7 have identical block sizes. Coverage mips always remain RGBA8.
-        let compressed = w.is_multiple_of(4)
-            && h.is_multiple_of(4)
-            && !matches!(profile, ImageProfile::AlphaCoverage { .. });
+        let block = format.block_width();
+        let stride = u64::from(format.bytes_per_block());
         let mut bytes = 256u64;
         loop {
-            let (units, stride) = if compressed {
-                (
-                    u64::from(w.div_ceil(4)) * u64::from(h.div_ceil(4)),
-                    if profile == ImageProfile::Occlusion {
-                        8
-                    } else {
-                        16
-                    },
-                )
-            } else {
-                (u64::from(w) * u64::from(h), 4)
-            };
+            let units = u64::from(w.div_ceil(block)) * u64::from(h.div_ceil(block));
             bytes = units
                 .checked_mul(stride)
                 .and_then(|n| n.checked_add(64))
@@ -113,6 +102,7 @@ fn sixty_four_cutoffs_exceed_artifact_limit_before_decode() {
                 "gltf:42",
                 ImageProfile::AlphaCoverage { cutoff },
                 (4096, 4096),
+                ImageFormat::Rgba8,
             )
         })
         .unwrap_err();
@@ -149,41 +139,68 @@ impl ImageProfile {
         }
     }
 
-    fn bake(self, extent: ImageExtent, pixels: Vec<u8>) -> Result<ImageAsset, ImageError> {
-        let color_space = match self {
+    fn color(self) -> ImageColorSpace {
+        match self {
             Self::Srgb | Self::AlphaCoverage { .. } => ImageColorSpace::Srgb,
             _ => ImageColorSpace::Linear,
-        };
-        let image = ImageAsset::new(extent, ImageFormat::Rgba8, color_space, pixels)?;
-        if let Self::AlphaCoverage { cutoff } = self {
-            // Retain exact alpha codes for masked sampling. BC7 can move them across the cutoff.
-            return Ok(image.generate_mips(ImageMipFilter::AlphaCoverage {
-                cutoff: f32::from(cutoff) / 255.0,
-            })?);
         }
-        let filter = if self == Self::Normal {
-            ImageMipFilter::Normal
+    }
+    fn flags(self) -> ImageFlags {
+        if self == Self::Normal {
+            ImageFlags::NORMAL_MAP
         } else {
-            ImageMipFilter::Color
-        };
-        let image = image.generate_mips(filter)?;
-        if !extent.width.is_multiple_of(4) || !extent.height.is_multiple_of(4) {
-            return Ok(image);
+            ImageFlags::empty()
         }
-        let format = match self {
-            Self::Normal
-                if image
-                    .pixels()
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(reconstructible) =>
-            {
-                ImageFormat::Bc5
-            }
-            Self::Occlusion => ImageFormat::Bc4,
-            _ => ImageFormat::Bc7,
+    }
+    fn storage(
+        self,
+        target: TextureProfile,
+        extent: ImageExtent,
+        image: Option<&ImageAsset>,
+    ) -> ImageFormat {
+        let usage = match self {
+            Self::AlphaCoverage { .. } => ImageUsage::AlphaCoverage,
+            Self::Occlusion => ImageUsage::Occlusion,
+            _ => ImageUsage::Standard,
         };
+        let target = if target == TextureProfile::Default {
+            TextureProfile::Bc
+        } else {
+            target
+        };
+        select_rgba8(
+            target,
+            extent,
+            self.color(),
+            self.flags(),
+            usage,
+            image
+                .into_iter()
+                .flat_map(|image| image.mips().map(|m| m.bytes)),
+        )
+    }
+    fn bake(
+        self,
+        extent: ImageExtent,
+        pixels: Vec<u8>,
+        target: TextureProfile,
+        identity: &str,
+        budget: &mut ArtifactBudget,
+    ) -> Result<ImageAsset, ImageError> {
+        let filter = match self {
+            Self::AlphaCoverage { cutoff } => ImageMipFilter::AlphaCoverage {
+                cutoff: f32::from(cutoff) / 255.0,
+            },
+            Self::Normal => ImageMipFilter::Normal,
+            _ => ImageMipFilter::Color,
+        };
+        let image = ImageAsset::new(extent, ImageFormat::Rgba8, self.color(), pixels)?
+            .with_flags(self.flags())
+            .generate_mips(filter)?;
+        let format = self.storage(target, extent, Some(&image));
+        budget
+            .charge(identity, self, (extent.width, extent.height), format)
+            .map_err(ImageError::Budget)?;
         Ok(image.compress(format)?)
     }
 }
@@ -200,14 +217,6 @@ impl fmt::Display for ImageProfile {
             }
         }
     }
-}
-
-fn reconstructible([red, green, blue, _]: &[u8; 4]) -> bool {
-    let signed = |code: u8| f32::from(code) * (2.0 / 255.0) - 1.0;
-    let xx = signed(*red);
-    let yy = signed(*green);
-    let zz = signed(*blue);
-    zz >= 0.0 && ((1.0 - xx * xx - yy * yy).max(0.0).sqrt() - zz).abs() <= 8.0 / 255.0
 }
 
 impl<'scene> Images<'scene> {
@@ -298,7 +307,7 @@ impl<'scene> Images<'scene> {
                     products: BTreeMap::new(),
                 })
                 .products
-                .insert(profile, embedded);
+                .insert(profile, (embedded, ctx.product_texture_profile(embedded)));
             embedded
         };
         self.slots.insert(slot, reference);
@@ -333,8 +342,14 @@ impl<'scene> Images<'scene> {
                     source,
                 })
             })?;
-            for &profile in variants.products.keys() {
-                budget.charge(identity, profile, dimensions)?;
+            for (&profile, &(_, target)) in &variants.products {
+                let extent = ImageExtent::new(dimensions.0, dimensions.1);
+                budget.charge(
+                    identity,
+                    profile,
+                    dimensions,
+                    profile.storage(target, extent, None),
+                )?;
             }
         }
         Ok(())
@@ -345,10 +360,15 @@ impl<'scene> Images<'scene> {
         products: &mut Vec<ImportedProduct>,
     ) -> Result<BTreeMap<String, AssetProductRef>, ImportError> {
         self.admit(format)?;
+        // ETC2 alpha requirements become known only after decoding. Charge the
+        // resolved format before allocating each compressed mip chain.
+        let mut budget = ArtifactBudget::default();
         for (identity, variants) in self.variants {
-            variants.encode(format, products).map_err(|source| {
-                ImportError::adapter(ImageConversionError { identity, source })
-            })?;
+            variants
+                .encode(format, products, &identity, &mut budget)
+                .map_err(|source| {
+                    ImportError::adapter(ImageConversionError { identity, source })
+                })?;
         }
         Ok(self.slots)
     }
@@ -378,7 +398,13 @@ impl ImageVariants<'_> {
             .dimensions())
         }
     }
-    fn encode(self, format: &str, products: &mut Vec<ImportedProduct>) -> Result<(), ImageError> {
+    fn encode(
+        self,
+        format: &str,
+        products: &mut Vec<ImportedProduct>,
+        identity: &str,
+        budget: &mut ArtifactBudget,
+    ) -> Result<(), ImageError> {
         let ImageData::Encoded {
             bytes, media_type, ..
         } = &self.source.data
@@ -395,13 +421,13 @@ impl ImageVariants<'_> {
         let extent = ImageExtent::new(rgba.width(), rgba.height());
         let mut pixels = rgba.into_raw();
         let mut variants = self.products.into_iter().peekable();
-        while let Some((profile, reference)) = variants.next() {
+        while let Some((profile, (reference, target))) = variants.next() {
             let pixels = if variants.peek().is_some() {
                 pixels.clone()
             } else {
                 std::mem::take(&mut pixels)
             };
-            let asset = profile.bake(extent, pixels)?;
+            let asset = profile.bake(extent, pixels, target, identity, budget)?;
             let cooked = asset.encode_cooked()?;
             let compression =
                 ImageAsset::inspect_cooked(&cooked)?.recommended_product_compression();
@@ -608,6 +634,8 @@ struct ImageConversionError {
 
 #[derive(Debug, thiserror::Error)]
 enum ImageError {
+    #[error(transparent)]
+    Budget(ImportError),
     #[error("encoded payload has {0} bytes and exceeds the {MAX_ENCODED_BYTES}-byte limit")]
     EncodedLimit(usize),
     #[error("KTX2: {0}")]
@@ -647,10 +675,50 @@ mod tests {
     #[test]
     fn a_normal_with_negative_z_retains_three_channels() {
         let image = ImageProfile::Normal
-            .bake(ImageExtent::new(4, 4), [128, 128, 0, 255].repeat(16))
+            .bake(
+                ImageExtent::new(4, 4),
+                [128, 128, 0, 255].repeat(16),
+                TextureProfile::Bc,
+                "normal",
+                &mut ArtifactBudget::default(),
+            )
             .unwrap();
         assert_eq!(image.format(), ImageFormat::Bc7);
         assert_eq!(image.mip_level_count(), 3);
+    }
+
+    #[test]
+    fn normal_and_occlusion_variants_charge_the_resolved_mip_sizes() {
+        use ImageFormat::*;
+        use ImageProfile::{Normal, Occlusion};
+        for (role, profile, expected, bytes) in [
+            (Normal, TextureProfile::Bc, Bc5, 48),
+            (Normal, TextureProfile::Bc7, Bc7, 48),
+            (Normal, TextureProfile::Astc, Astc4x4Unorm, 48),
+            (Normal, TextureProfile::Etc2, Etc2Rgba8Unorm, 48),
+            (Normal, TextureProfile::Rgba8, Rgba8, 84),
+            (Occlusion, TextureProfile::Bc, Bc4, 24),
+            (Occlusion, TextureProfile::Etc2, Etc2Rgb8Unorm, 24),
+            (Occlusion, TextureProfile::Astc, Astc4x4Unorm, 48),
+        ] {
+            let mut budget = ArtifactBudget::default();
+            let asset = role
+                .bake(
+                    ImageExtent::new(4, 4),
+                    [128, 128, 255, 255].repeat(16),
+                    profile,
+                    "shared",
+                    &mut budget,
+                )
+                .unwrap();
+            assert_eq!(asset.format(), expected);
+            assert_eq!(asset.color_space(), ImageColorSpace::Linear);
+            assert_eq!(
+                asset.flags().contains(ImageFlags::NORMAL_MAP),
+                role == Normal
+            );
+            assert_eq!(budget.0, 256 + 3 * 64 + bytes);
+        }
     }
 
     #[test]

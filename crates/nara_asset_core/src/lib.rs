@@ -21,6 +21,8 @@ mod world_view;
 #[cfg(feature = "runtime")]
 pub use world_view::AssetWorldView;
 pub mod source;
+pub mod texture;
+pub use texture::*;
 
 #[cfg(feature = "runtime")]
 pub use asset_set::*;

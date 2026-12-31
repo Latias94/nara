@@ -340,7 +340,14 @@ fn rename_candidates(
             .or_default()
             .push((old, meta, db));
     }
-    let target = host_import_target();
+    // The source itself has moved, so verify the receipt and archive generation only.
+    let host = host_import_target();
+    let verified =
+        match crate::delivery::open_bake_archive(project, Path::new(root.as_str()), &mut *stop) {
+            Ok(archive) => Some(archive),
+            Err(e) if e.is_interrupted() => return Err(crate::source::Cancelled.into()),
+            Err(_) => None,
+        };
     let mut pairs = vec![];
     // Cap context lookups and diagnostics even for a Cartesian product of identical assets.
     const MAX_COMPARISONS: usize = 16_384;
@@ -374,9 +381,18 @@ fn rename_candidates(
                 return Err(crate::source::Cancelled.into());
             }
             let source = ProjectAssetSource::new(&directory, db);
-            let context = ImportContext::new(meta, &target)
-                .with_project_source(&source, AssetPathScope::under(root.clone()));
-            if !evidence.matches_prefix(old, &prefix, digest, &context, importers) {
+            // At most one published target in addition to local preview.
+            let published = verified
+                .as_ref()
+                .map(|archive| archive.import_context(meta));
+            if !std::iter::once(ImportContext::new(meta, &host))
+                .chain(published)
+                .any(|context| {
+                    let context =
+                        context.with_project_source(&source, AssetPathScope::under(root.clone()));
+                    evidence.matches_prefix(old, &prefix, digest, &context, importers)
+                })
+            {
                 continue;
             }
             pairs.push(Rename {

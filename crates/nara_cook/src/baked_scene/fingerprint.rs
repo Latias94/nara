@@ -465,7 +465,10 @@ impl BakedSceneFreshness {
                     ),
                 );
             }
-            if live.target != import_target && !crate::delivery::portable_bake_importer(importer) {
+            // A stock lighting input is identified by source, sidecar, companions and
+            // adapter version above. Only target-dependent adapters also bind the bake
+            // to a delivery platform and preset.
+            if !crate::delivery::portable_bake_importer(importer) && live.target != import_target {
                 return changed(
                     path,
                     format!(

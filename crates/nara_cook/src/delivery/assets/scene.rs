@@ -245,6 +245,7 @@ pub(super) fn record_component_links(
                 row.id()
             )));
         }
+        document_links::visit_rgba8_links(&row, |image| links.require_rgba8(image));
         document_links::visit_component_links(&row, |reference, kind, demand| {
             links.product_kinds.push((
                 owner,

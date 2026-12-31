@@ -27,6 +27,8 @@ use crate::{
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::delivery) struct CookInputs {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::delivery) textures: BTreeMap<AssetId, nara_asset::image::TextureConstraints>,
     files: BTreeMap<AssetSourcePath, ObservedFile>,
     imports: BTreeMap<AssetId, ObservedImport>,
     incomplete: Option<AssetSourcePath>,
@@ -120,6 +122,7 @@ impl CookInputs {
         id: AssetId,
         primary: NpakEntryKind,
         external_importers: &ExternalImporters,
+        import_target: &str,
         bake: &mut BakeDependencies,
     ) -> io::Result<()> {
         let import = self
@@ -147,7 +150,7 @@ impl CookInputs {
         } else {
             external_importers
         };
-        import.admit(id, database, primary, tools, Some(index))?;
+        import.admit(id, database, primary, tools, import_target, Some(index))?;
         let source = index.source();
         let companions = import
             .companions
@@ -223,6 +226,7 @@ impl CookInputs {
         options: &AssetScanOptions,
         archive: &NpakArchive,
         external_importers: &ExternalImporters,
+        import_target: &str,
     ) -> io::Result<()> {
         if let Some(path) = &self.incomplete {
             return Err(invalid(format!(
@@ -246,6 +250,7 @@ impl CookInputs {
                 &scan.database,
                 primary_kind(archive, id)?,
                 external_importers,
+                import_target,
                 None,
             )?;
         }
@@ -263,8 +268,15 @@ impl ObservedImport {
         database: &ProjectAssetDatabase,
         primary: NpakEntryKind,
         external_importers: &ExternalImporters,
+        import_target: &str,
         inspection: Option<&Inspection>,
     ) -> io::Result<()> {
+        if self.target != import_target {
+            return Err(invalid(format!(
+                "import target changed for '{}' since Cook",
+                self.entry
+            )));
+        }
         let meta = database
             .record_for_path(&self.entry)
             .and_then(nara_asset::AssetRecord::meta)
@@ -406,6 +418,7 @@ pub fn import_bake_model(
         })?;
     let platform = nara_asset::cook::host_import_target();
     let context = ImportContext::new(asset.meta(), &platform)
+        .with_texture_profile(nara_manifest::TextureProfile::Rgba8)
         .with_project_source(&source, AssetPathScope::under(index.asset_root().clone()));
     let (bundle, dependencies) = importers
         .import_with_dependencies(&bytes, &context)
@@ -428,6 +441,7 @@ pub fn import_bake_model(
             asset.id(),
             bundle.primary().kind,
             &BTreeMap::new(),
+            &platform,
             &mut bake,
         )
         .map_err(|error| DeliveryError::Asset {
@@ -478,6 +492,7 @@ fn ai_receipt_requires_the_builtin_importer() {
             &AssetScanOptions::default(),
             &archive,
             &BTreeMap::new(),
+            "desktop",
         )
         .unwrap_err();
     use crate::delivery::assets::importers::ImportMismatch;
@@ -607,6 +622,9 @@ max_stderr_bytes=128
         blake3: String::new(),
         receipt: CookReceipt {
             asset_root: index.asset_root().clone(),
+            preset: None,
+            import_target: "desktop".into(),
+            texture_profile: Default::default(),
             delivery: None,
             compatibility: None,
             external_importers: recorded,
@@ -661,7 +679,7 @@ fn reserved_catalog_receipt_requires_its_declared_primary_kind() {
         companions: BTreeMap::new(),
         stems: BTreeSet::new(),
     };
-    let admit = |kind| receipt.admit(id, &database, kind, &BTreeMap::new(), None);
+    let admit = |kind| receipt.admit(id, &database, kind, &BTreeMap::new(), "desktop", None);
     admit(NpakEntryKind::Gameplay).unwrap();
     assert_eq!(
         admit(NpakEntryKind::Image).unwrap_err().kind(),

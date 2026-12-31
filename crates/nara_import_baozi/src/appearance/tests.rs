@@ -338,7 +338,7 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
         (
             normal.texture.product_ref().unwrap(),
             ImageColorSpace::Linear,
-            ImageFormat::Bc5,
+            ImageFormat::Bc7,
         ),
         (
             d.occlusion_texture
@@ -354,6 +354,12 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
         assert!(product(selected).dependencies.contains(&image_ref));
         let image = ImageAsset::from_cooked(&product(image_ref).bytes).unwrap();
         assert_eq!(image.color_space(), color);
+        assert_eq!(
+            image
+                .flags()
+                .contains(nara_asset::image::ImageFlags::NORMAL_MAP),
+            image_ref == normal.texture.product_ref().unwrap()
+        );
         assert_eq!(image.format(), format);
         assert_eq!(image.mip_level_count(), 3);
         let tail = image.mips().last().unwrap();

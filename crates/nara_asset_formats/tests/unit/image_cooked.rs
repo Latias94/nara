@@ -542,6 +542,33 @@ fn streamable_image_descriptor_separates_identical_tails_and_materializes_bit_id
         (ImageAsset::from_streamable(desc), calls)
     };
 
+    {
+        use crate::image::{
+            ImageFlags, TextureProfile,
+            selection::{ImageUsage, select_format},
+        };
+        let mut pixels = [128, 128, 255, 255].repeat(tex_a.mips().map(|m| m.bytes.len() / 4).sum());
+        pixels[..4].copy_from_slice(&[128, 128, 0, 127]);
+        let normal = ImageAsset::with_mips(
+            tex_a.extent(),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            tex_a.mip_level_count(),
+            pixels,
+        )
+        .unwrap()
+        .with_flags(ImageFlags::NORMAL_MAP);
+        let (stream, calls) = build_streamable(normal.encode_cooked().unwrap(), b"negative-z");
+        assert_eq!(
+            select_format(TextureProfile::Bc, &stream, ImageUsage::Standard),
+            ImageFormat::Bc7
+        );
+        assert_eq!(
+            select_format(TextureProfile::Etc2, &stream, ImageUsage::Occlusion),
+            ImageFormat::Etc2Rgba8Unorm
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
     let (stream_a, calls_a) = build_streamable(enc_a, b"product-a-rev-1");
     let (stream_b, _) = build_streamable(enc_b, b"product-b-rev-1");
 

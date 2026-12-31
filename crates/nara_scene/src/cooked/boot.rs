@@ -121,6 +121,55 @@ pub fn project_cooked_archive(project: &std::path::Path) -> std::path::PathBuf {
     nara_core::ProjectWorkspaceLayout::new(project).cook_archive()
 }
 
+#[cfg(all(feature = "runtime", any(unix, windows)))]
+#[derive(Debug, thiserror::Error)]
+pub enum PackageOpenError {
+    #[error("no scene package matches enabled texture features {enabled:?}")]
+    Incompatible {
+        enabled: nara_asset::image::TextureCapabilities,
+    },
+    #[error("failed to mount scene package {index} at {path}: {source}")]
+    Archive {
+        index: usize,
+        path: std::path::PathBuf,
+        source: NpakError,
+    },
+}
+
+/// Chooses before opening any files. The returned index is zero for the preferred
+/// package and positive for an explicit fallback. Corruption is reported directly.
+#[cfg(all(feature = "runtime", any(unix, windows)))]
+pub fn open_compatible_scene_archive<P: AsRef<std::path::Path>>(
+    candidates: &[nara_asset::image::TexturePackage<P>],
+    enabled: nara_asset::image::TextureCapabilities,
+) -> Result<(usize, nara_asset::RuntimeAssetSource), PackageOpenError> {
+    use nara_asset::image::TexturePackageKind;
+    let index = candidates
+        .iter()
+        .position(|p| p.kind == TexturePackageKind::NpakArchive && enabled.supports(p.required))
+        .ok_or(PackageOpenError::Incompatible { enabled })?;
+    let candidate = &candidates[index];
+    let path = candidate.source.as_ref();
+    // Hash and mount the same open file even if a later Cook replaces the path.
+    let mount = || -> Result<_, NpakError> {
+        let mut file = nara_core::vfs::open_regular(path)?;
+        let digest = blake3::Hasher::new().update_reader(&mut file)?.finalize();
+        if digest.to_hex().as_str() != candidate.archive_digest {
+            return Err(NpakError::InvalidHeader(
+                "texture package archive digest mismatch",
+            ));
+        }
+        open_archive(nara_asset::cooked::NpakArchive::from_file(file)?)
+    };
+    mount()
+        .map(|source| (index, source))
+        .map_err(|source| PackageOpenError::Archive {
+            index,
+            path: path.to_owned(),
+            source,
+        })
+}
+
 /// Opens a desktop scene archive and reads its startup products before mounting it. Other
 /// products remain file-backed. Works with archives that declare no startup products.
 #[cfg(all(feature = "runtime", any(unix, windows)))]
@@ -255,6 +304,67 @@ pub async fn open_web_scene_archive_with_budget(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[cfg(all(feature = "cook", feature = "runtime", any(unix, windows)))]
+    #[test]
+    fn incompatible_paths_are_never_opened_and_fallback_mounts_the_entry_scene() {
+        use nara_asset::{
+            cooked::{NpakCompression, NpakInput, encode_npak},
+            image::{TextureCapabilities, TexturePackage, TexturePackageKind},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let entry =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000007".parse().unwrap());
+        let index = encode_boot_index(Some(entry), &[entry]).unwrap();
+        let bytes = encode_npak(&[
+            boot_index_entry(&index),
+            NpakInput::new(
+                entry.source_id(),
+                NpakEntryKind::Scene,
+                b"entry",
+                NpakCompression::None,
+            ),
+        ])
+        .unwrap();
+        let fallback = tmp.path().join("fallback.npak");
+        std::fs::write(&fallback, &bytes).unwrap();
+        let enabled = TextureCapabilities::default();
+        let astc = TextureCapabilities {
+            astc: true,
+            ..enabled
+        };
+        let packages = [
+            TexturePackage {
+                kind: TexturePackageKind::NpakArchive,
+                archive_digest: String::new(),
+                required: astc,
+                source: tmp.path().join("missing.npak"),
+            },
+            TexturePackage {
+                kind: TexturePackageKind::WebManifest,
+                archive_digest: String::new(),
+                required: enabled,
+                source: tmp.path().join("assets.manifest"),
+            },
+            TexturePackage {
+                kind: TexturePackageKind::NpakArchive,
+                archive_digest: blake3::hash(&bytes).to_hex().to_string(),
+                required: enabled,
+                source: fallback,
+            },
+        ];
+        assert!(matches!(
+            open_compatible_scene_archive(&packages[..1], enabled),
+            Err(PackageOpenError::Incompatible { .. })
+        ));
+        let (index, source) = open_compatible_scene_archive(&packages, enabled).unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(entry_scene(&source).unwrap(), entry);
+        assert!(matches!(
+            open_compatible_scene_archive(&packages, astc),
+            Err(PackageOpenError::Archive { index: 0, .. })
+        ));
+    }
 
     #[test]
     fn project_cook_helpers_return_canonical_three_tier_paths() {

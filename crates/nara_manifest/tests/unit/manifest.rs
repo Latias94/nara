@@ -269,8 +269,8 @@ texture_profile = "etc2"
         ["mobile", "gpu.astc"]
     );
     assert_eq!(
-        profile.presets["android_etc2"].texture_profile.as_deref(),
-        Some("etc2")
+        profile.presets["android_etc2"].texture_profile,
+        Some(TextureProfile::Etc2)
     );
     let text = toml::to_string(&profile).unwrap();
     assert_eq!(toml::from_str::<ProjectDelivery>(&text).unwrap(), profile);
@@ -430,11 +430,11 @@ fn export_profiles_resolve_defaults_overrides_and_invalid_inputs() {
         d.resolve_export_profile(Some("local"), None),
         Err(Error::UnknownAudioProfile(_))
     ));
-    d.presets.get_mut("local").unwrap().texture_profile = Some("oops".into());
-    assert!(matches!(
-        d.resolve_export_profile(Some("local"), None),
-        Err(Error::UnknownTextureProfile(_))
-    ));
+    let error =
+        toml::from_str::<ExportPreset>("target='host'\ntexture_profile='oops'").unwrap_err();
+    assert!(error.to_string().contains("unknown texture profile"));
+    assert!(error.to_string().contains("oops"));
+    assert!(error.to_string().contains("astc"));
 }
 
 #[test]

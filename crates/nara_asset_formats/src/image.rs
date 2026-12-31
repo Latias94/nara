@@ -12,6 +12,8 @@ mod hdr;
 #[cfg(any(feature = "image-import", feature = "mip-bake"))]
 mod mipmap;
 mod mobile;
+pub mod selection;
+pub use nara_asset_core::texture::*;
 #[cfg(all(feature = "authoring", feature = "image-import"))]
 mod source_import;
 
@@ -28,7 +30,8 @@ pub use mobile::{
 #[cfg(all(feature = "authoring", feature = "image-import"))]
 pub use source_import::{
     ImageImportCompression, ImageImportError, ImageImportFilter, ImageImportSettings,
-    decode_image_source, decode_image_with_settings, decode_png_source, decode_png_with_settings,
+    decode_image_for_profile, decode_image_source, decode_image_with_coverage,
+    decode_image_with_settings, decode_png_source, decode_png_with_settings,
 };
 
 #[cfg(feature = "cooked-portable")]

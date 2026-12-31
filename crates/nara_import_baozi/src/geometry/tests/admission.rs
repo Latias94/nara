@@ -112,7 +112,7 @@ fn v1_cache_cannot_bypass_cumulative_budget() {
     let current = registry();
     assert_eq!(
         current.resolve(&meta).unwrap().version(),
-        "nara.baozi.v2+baozi-0.4.0"
+        "nara.baozi.v3+baozi-0.4.0"
     );
     let Err(error) = current.import(&bytes, &ctx) else {
         panic!("25 mask products must exceed the image budget");

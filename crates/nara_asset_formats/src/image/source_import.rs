@@ -4,7 +4,8 @@ use crate::{AssetMeta, IMAGE_IMPORTER};
 
 use super::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContainerCompression,
-    ImageDecodeError, ImageExtent, ImageFlags, ImageFormat, ImageMipFilter,
+    ImageDecodeError, ImageFlags, ImageFormat, ImageMipFilter, TextureProfile,
+    selection::{ImageUsage, select_format},
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -26,7 +27,7 @@ pub enum ImageImportCompression {
     Etc2Rgb8,
     Etc2Rgba8,
     Astc4x4,
-    /// Choose BC5 for normals or BC7 for color when both base dimensions are block-aligned.
+    /// Choose by target, using desktop BC when the target has no preference.
     Auto,
 }
 
@@ -70,10 +71,18 @@ impl ImageImportSettings {
             return Ok(Self::default());
         }
         let settings = meta.settings::<Self>()?;
-        if settings.srgb && settings.normal_map {
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    fn validate(self) -> Result<(), ImageImportError> {
+        if self.premultiplied_alpha && self.compression == ImageImportCompression::Bc4 {
+            return Err(ImageImportError::PremultipliedBc4);
+        }
+        if self.srgb && self.normal_map {
             return Err(ImageImportError::SrgbNormalMap);
         }
-        Ok(settings)
+        Ok(())
     }
 
     #[must_use]
@@ -85,7 +94,18 @@ impl ImageImportSettings {
         }
     }
 
-    fn pixel_format(self, extent: ImageExtent) -> ImageFormat {
+    fn pixel_format(self, image: &ImageAsset, profile: TextureProfile) -> ImageFormat {
+        if profile != TextureProfile::Default {
+            let usage = if self.compression == ImageImportCompression::Bc4
+                && !self.normal_map
+                && !self.srgb
+            {
+                ImageUsage::Occlusion
+            } else {
+                ImageUsage::Standard
+            };
+            return select_format(profile, image, usage);
+        }
         match self.compression {
             ImageImportCompression::Rgba8 => ImageFormat::Rgba8,
             ImageImportCompression::Bc4 => ImageFormat::Bc4,
@@ -98,13 +118,7 @@ impl ImageImportSettings {
             ImageImportCompression::Astc4x4 if self.srgb => ImageFormat::Astc4x4UnormSrgb,
             ImageImportCompression::Astc4x4 => ImageFormat::Astc4x4Unorm,
             ImageImportCompression::Auto => {
-                if !extent.width.is_multiple_of(4) || !extent.height.is_multiple_of(4) {
-                    ImageFormat::Rgba8
-                } else if self.normal_map {
-                    ImageFormat::Bc5
-                } else {
-                    ImageFormat::Bc7
-                }
+                select_format(TextureProfile::Bc, image, ImageUsage::Standard)
             }
         }
     }
@@ -130,6 +144,8 @@ pub enum ImageImportError {
     Settings(#[from] ron::error::SpannedError),
     #[error("normal map import requires srgb: false")]
     SrgbNormalMap,
+    #[error("Bc4 discards alpha and cannot encode premultiplied alpha")]
+    PremultipliedBc4,
     #[cfg(not(feature = "mip-bake"))]
     #[error("PNG import to {0:?} requires the 'mip-bake' feature")]
     CompressionUnavailable(ImageFormat),
@@ -153,16 +169,45 @@ pub fn decode_image_with_settings(
     bytes: &[u8],
     settings: ImageImportSettings,
 ) -> Result<ImageAsset, ImageImportError> {
-    let mut image = ImageAsset::from_encoded(bytes, settings.color_space())?;
-    let format = settings.pixel_format(image.extent());
+    decode_image_for_profile(bytes, settings, TextureProfile::Default)
+}
+
+/// Resolves target storage after mip generation and before block compression.
+pub fn decode_image_for_profile(
+    bytes: &[u8],
+    settings: ImageImportSettings,
+    profile: TextureProfile,
+) -> Result<ImageAsset, ImageImportError> {
+    decode_image_with_coverage(bytes, settings, profile, None)
+}
+
+/// Use the material's inclusive passing code when generating external mask mips.
+pub fn decode_image_with_coverage(
+    bytes: &[u8],
+    settings: ImageImportSettings,
+    profile: TextureProfile,
+    alpha_cutoff: Option<u8>,
+) -> Result<ImageAsset, ImageImportError> {
+    settings.validate()?;
+    let mut image =
+        ImageAsset::from_encoded(bytes, settings.color_space())?.with_flags(settings.flags());
     if settings.mipmaps {
-        let filter = if settings.normal_map {
+        let filter = if let Some(code) = alpha_cutoff {
+            ImageMipFilter::AlphaCoverage {
+                cutoff: f32::from(code) / 255.0,
+            }
+        } else if settings.normal_map {
             ImageMipFilter::Normal
         } else {
             ImageMipFilter::Color
         };
         image = image.generate_mips(filter)?;
     }
+    let format = if alpha_cutoff.is_some() {
+        ImageFormat::Rgba8
+    } else {
+        settings.pixel_format(&image, profile)
+    };
     if format != ImageFormat::Rgba8 {
         #[cfg(feature = "mip-bake")]
         {
@@ -171,7 +216,7 @@ pub fn decode_image_with_settings(
         #[cfg(not(feature = "mip-bake"))]
         return Err(ImageImportError::CompressionUnavailable(format));
     }
-    Ok(image.with_flags(settings.flags()))
+    Ok(image)
 }
 
 /// Interprets a raster image using its `nara.image` sidecar, shared by authoring and Cook.

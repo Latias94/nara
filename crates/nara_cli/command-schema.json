@@ -303,6 +303,11 @@
       "about": "Cook runtime assets",
       "arguments": [
         {
+          "id": "preset",
+          "long": "preset",
+          "takes_value": true
+        },
+        {
           "id": "help",
           "long": "help",
           "short": "h"
