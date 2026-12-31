@@ -328,7 +328,8 @@ pub(crate) fn verify_gpu(
                         .is_some_and(|settings| {
                             settings.sub_emitters.iter().any(|rule| {
                                 rule.trigger == nara::vfx3d::SubEmitterTrigger3d::OnCollision
-                                    && instance.emitters().get(rule.emitter as usize) == Some(&impact)
+                                    && instance.emitters().get(rule.emitter as usize)
+                                        == Some(&impact)
                             })
                         })
             });
@@ -482,10 +483,61 @@ pub(crate) fn verify_gpu(
     {
         return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, gpu_sparks_fired {gpu_sparks_fired}, drone moving {drone_moved}").into());
     }
+    verify_quality_transitions(&mut runner)?;
     runner.finish()?;
     println!(
         "{backend:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} steady GPU frames",
     );
+    Ok(())
+}
+
+// New attachment sizes can allocate on a transition. Each preset must return
+// to the same steady budget, including after revisiting the original tier.
+fn verify_quality_transitions(runner: &mut OffscreenRunner) -> GameResult<()> {
+    use nara::{core::MemoryPressureLevel, render_wgpu::RenderMemoryPressure};
+
+    let initial = *runner.runtime().world().resource::<RenderQualityTier>();
+    for index in 1..=RenderQualityTier::ALL.len() {
+        let tiers = RenderQualityTier::ALL;
+        let expected = tiers[(initial as usize + index) % tiers.len()];
+        key(
+            runner.runtime_mut(),
+            KeyCode::F6,
+            ButtonTransitionPhase::Pressed,
+        )?;
+        runner.step(STEP)?;
+        key(
+            runner.runtime_mut(),
+            KeyCode::F6,
+            ButtonTransitionPhase::Released,
+        )?;
+        runner.step_frames(4, STEP)?;
+        if *runner.runtime().world().resource::<RenderQualityTier>() != expected {
+            return Err(format!("quality shortcut did not select {expected}").into());
+        }
+        for _ in 0..MIN_WARM_FRAMES {
+            let work = runner.step(STEP)?.report.work;
+            if !steady_gpu_work(work) {
+                return Err(
+                    format!("{expected} did not return to steady GPU work: {work:?}").into(),
+                );
+            }
+        }
+    }
+    runner.runtime_mut().with_driver_scope(|scope| {
+        scope.with_world_mut(|world| {
+            world.insert_resource(RenderMemoryPressure(MemoryPressureLevel::Critical))
+        })
+    })?;
+    runner.step(STEP)?;
+    let world = runner.runtime().world();
+    let mut views = world
+        .try_query::<(&BloomSettings, &VolumetricFog3d, &SsrSettings)>()
+        .ok_or("missing survey camera effects")?;
+    let (bloom, fog, ssr) = views.single(world)?;
+    if bloom.enabled || fog.enabled || ssr.enabled {
+        return Err("critical pressure did not retire optional camera effects".into());
+    }
     Ok(())
 }
 

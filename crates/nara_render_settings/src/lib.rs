@@ -5,12 +5,17 @@ use nara_asset_formats::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat},
 };
 
+mod degradation;
 mod dynamic_resolution;
 mod metrics;
 mod volumes;
 pub use volumes::*;
 mod shadow;
 mod temporal;
+pub use degradation::{
+    EffectDegradationConfig, EffectDegradationController, EffectDegradationStep,
+    ResolvedEffectLadder,
+};
 pub use dynamic_resolution::{
     DynamicResolutionConfig, DynamicResolutionController, FramePacingConfig,
     HostDynamicResolutionPolicy, ResolutionTimingSource,

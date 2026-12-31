@@ -375,3 +375,94 @@ fn observe(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
         },
     ))
 }
+
+#[test]
+fn display_quality_and_pressure_leave_every_fixed_digest_unchanged() -> GameResult<()> {
+    use super::{STEP, send_key};
+    use nara::{
+        core::MemoryPressureLevel,
+        input::{
+            ButtonTransitionPhase::{Pressed, Released},
+            KeyCode,
+        },
+        prelude::{
+            BloomSettings, FramePacingConfig, GtaoSettings, HostDynamicResolutionPolicy,
+            RenderQualityTier, RenderTarget, ShadowConfig3d, SsrSettings, VolumetricFog3d,
+        },
+        render_host::desktop::DesktopGpuHealth,
+        render_wgpu::RenderMemoryPressure,
+    };
+
+    let source = crate::test_support::cooked_room()?;
+    let mut baseline = app(&source)?;
+    let mut live = app(&source)?;
+    let camera = crate::presentation::install_camera(&mut live, RenderTarget::PrimaryWindow)?;
+    live.insert_resource(RenderQualityTier::Ultra)?;
+    for frame in 0..72 {
+        if frame == 10 {
+            for game in [&mut baseline, &mut live] {
+                send_key(game, KeyCode::KeyW, Pressed)?;
+            }
+        }
+        if frame < 8 {
+            send_key(
+                &mut live,
+                KeyCode::F6,
+                if frame % 2 == 0 { Pressed } else { Released },
+            )?;
+        }
+        if frame == 8 {
+            live.insert_resource(DesktopGpuHealth {
+                drs_scale: Some(0.875),
+                ..Default::default()
+            })?;
+        }
+        if frame == 68 {
+            live.insert_resource(RenderMemoryPressure(MemoryPressureLevel::Critical))?;
+        }
+        for game in [&mut baseline, &mut live] {
+            assert_eq!(game.update_with_delta(STEP)?.status.fixed_steps, 1);
+        }
+        let world = live.world();
+        assert_eq!(
+            observe(world)?.digest,
+            observe(baseline.world())?.digest,
+            "frame {frame}"
+        );
+        let tier = RenderQualityTier::ALL[(frame / 2).min(3)];
+        assert_eq!(*world.resource::<RenderQualityTier>(), tier);
+        let drs = world.resource::<HostDynamicResolutionPolicy>().0;
+        assert!(drs.enabled);
+        assert_eq!(drs.min_scale, tier.dynamic_resolution_defaults().min_scale);
+        assert_eq!(
+            world.resource::<FramePacingConfig>().effective_limit(),
+            if tier == RenderQualityTier::Low { 1 } else { 2 }
+        );
+        assert_eq!(
+            world.get::<GtaoSettings>(camera).unwrap().half_resolution,
+            tier != RenderQualityTier::Ultra || frame >= 67
+        );
+        assert_eq!(
+            world.get::<SsrSettings>(camera).unwrap().enabled,
+            tier >= RenderQualityTier::High && frame < 37
+        );
+        assert_eq!(
+            world.get::<BloomSettings>(camera).unwrap().enabled,
+            frame < 68
+        );
+        assert_eq!(
+            world.get::<VolumetricFog3d>(camera).unwrap().enabled,
+            frame < 68
+        );
+        let scale = match frame {
+            0..=66 => 1.0,
+            67 => 0.75,
+            _ => 0.5,
+        };
+        assert_eq!(
+            world.resource::<ShadowConfig3d>().cascade_resolution,
+            (1024.0 * tier.shadow_resolution_scale() * scale) as u32
+        );
+    }
+    Ok(())
+}
