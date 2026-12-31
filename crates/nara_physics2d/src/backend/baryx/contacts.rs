@@ -1,5 +1,6 @@
 use super::one_way::OneWayShape;
 use super::*;
+use nara_physics::{canonical_entity_pair, prefer_contact};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContactSource {
@@ -51,6 +52,7 @@ struct ManifoldSample {
     pair: (Entity, Entity),
     parts: (u32, u32),
     point: Vec2,
+    deepest_point: Vec2,
     normal: Vec2,
     penetration: f32,
     normal_sum: f32,
@@ -67,25 +69,39 @@ impl ManifoldSample {
         normal: Vec2,
         ppm: f32,
     ) -> Option<Self> {
-        let mut point = None;
+        let mut point: Option<Vec2> = None;
+        let mut deepest_point = Vec2::ZERO;
         let mut penetration = 0.0f32;
         let mut normal_sum = 0.;
         let mut tangent_sum = 0.;
         let mut peak = 0.;
         for p in manifold.points() {
-            penetration = penetration.max(-p.separation * ppm);
+            let world_point = from_bx_vec2(p.point) * ppm;
+            let depth = (-p.separation * ppm).max(0.);
+            if point.is_none()
+                || prefer_contact(
+                    (depth, world_point.to_array()),
+                    (penetration, deepest_point.to_array()),
+                )
+            {
+                penetration = depth;
+                deepest_point = world_point;
+            }
             let impulse = p.normal_impulse * ppm;
             normal_sum += impulse;
             tangent_sum += p.tangent_impulse.abs() * ppm;
-            if point.is_none() || impulse >= peak {
+            if point.is_none_or(|prev| {
+                prefer_contact((impulse, world_point.to_array()), (peak, prev.to_array()))
+            }) {
                 peak = impulse;
-                point = Some(from_bx_vec2(p.point) * ppm);
+                point = Some(world_point);
             }
         }
         Some(Self {
             pair,
             parts,
             point: point?,
+            deepest_point,
             normal,
             penetration,
             normal_sum,
@@ -110,6 +126,7 @@ impl ManifoldSample {
 
 #[derive(Default)]
 pub(super) struct ContactScratch {
+    pub(super) retiring: EntityHashSet,
     samples: Vec<ManifoldSample>,
     sample_by_shape: HashMap<ShapePairKey2d, usize>,
     force_pairs: Vec<((Entity, Entity), PairForceAccum2d)>,
@@ -117,7 +134,41 @@ pub(super) struct ContactScratch {
     active_forces: HashMap<(Entity, Entity), PairForceAccum2d>,
 }
 
+// Baryx can use its first argument as the numerical origin. Keep the lookup
+// key independent from this order, even for bodies without authored IDs.
+fn reverse_query(a: &BaryxBodyEntry, ta: Transform2, b: &BaryxBodyEntry, tb: Transform2) -> bool {
+    let pose_key = |tf: Transform2| [tf.p.x, tf.p.y, tf.q.cos, tf.q.sin].map(f32::to_bits);
+    let authored = |entry: &BaryxBodyEntry| match entry.order.0 {
+        EntityOrderKey::Authored(id) => Some(id),
+        EntityOrderKey::Runtime(_) => None,
+    };
+    // Only coincident, otherwise indistinguishable bodies need the geometry bytes.
+    let geometry = |entry: &BaryxBodyEntry| {
+        let mut out = FixedBytes::new(&|_| None);
+        if let Some(col) = &entry.collider {
+            col.spec.encode_geometry(&mut out);
+        }
+        out.finish()
+    };
+    authored(a)
+        .cmp(&authored(b))
+        .then_with(|| pose_key(ta).cmp(&pose_key(tb)))
+        .then_with(|| (a.motion as u8).cmp(&(b.motion as u8)))
+        .then_with(|| geometry(a).cmp(&geometry(b)))
+        .is_gt()
+}
+
 impl BaryxWorld2d {
+    pub(super) fn flush_contact_retirements(&mut self) {
+        let retiring = &mut self.scratch.contacts.retiring;
+        self.state.active_contacts.retire_entities(
+            retiring,
+            &mut self.state.active_shape_pairs,
+            &mut self.state.pending_rebase_contacts,
+        );
+        retiring.clear();
+    }
+
     pub(super) fn is_sensor_entity(&self, e: Entity) -> bool {
         self.state.is_sensor_entity(e)
     }
@@ -202,7 +253,8 @@ impl BaryxWorld2d {
         };
         if self.state.kinematic_solid_pair(a, b) {
             if let Some(active) = self.state.active_shape_pairs.pairs(a, b, false) {
-                self.visit_pair_geometry(
+                self.state.visit_pair_geometry(
+                    self.storage.world(),
                     a,
                     b,
                     self.storage.world().config().linear_slop,
@@ -224,7 +276,7 @@ impl BaryxWorld2d {
         contacts.clear();
         for pair in self.state.active_contacts.values() {
             if pair.a == entity || pair.b == entity {
-                contacts.push(*pair);
+                contacts.push(pair.ordered_by(|e| self.body_order_key(e)));
             }
         }
         contacts.sort_unstable_by_key(|pair| {
@@ -234,10 +286,6 @@ impl BaryxWorld2d {
                 pair.is_sensor,
             )
         });
-    }
-
-    pub(super) fn close_contacts_for(&mut self, entity: Entity) {
-        self.close_contacts_matching(entity, |_, _| true);
     }
 
     pub(super) fn close_contacts_matching(
@@ -305,7 +353,83 @@ impl BaryxWorld2d {
     }
 }
 
+fn include_manifold(
+    best: &mut Option<(Vec2, Vec2, f32)>,
+    manifold: &baryx_2d::geom::Manifold2d,
+    slop: f32,
+    ppm: f32,
+) -> bool {
+    let mut touching = false;
+    for p in manifold.points().iter().filter(|p| p.separation <= slop) {
+        touching = true;
+        let point = from_bx_vec2(p.point) * ppm;
+        let depth = (-p.separation).max(0.) * ppm;
+        if best.is_none_or(|(prev, _, pen)| {
+            prefer_contact((depth, point.to_array()), (pen, prev.to_array()))
+        }) {
+            *best = Some((point, from_bx_vec2(manifold.normal), depth));
+        }
+    }
+    touching
+}
+
 impl BaryxWorldState2d {
+    fn visit_pair_geometry(
+        &self,
+        world: &World2d,
+        a: Entity,
+        b: Entity,
+        slop: f32,
+        mut visit: impl FnMut(ShapeId, ShapeId, &baryx_2d::geom::Manifold2d),
+    ) {
+        let (Some(ea), Some(eb)) = (self.bodies.get(&a), self.bodies.get(&b)) else {
+            return;
+        };
+        let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
+            return;
+        };
+        let (Some(tfa), Some(tfb)) = (
+            world.body_transform(ea.body_id),
+            world.body_transform(eb.body_id),
+        ) else {
+            return;
+        };
+        let reverse = reverse_query(ea, tfa, eb, tfb);
+        let (ca, tfa, cb, tfb) = if reverse {
+            (cb, tfb, ca, tfa)
+        } else {
+            (ca, tfa, cb, tfb)
+        };
+        for ma in &ca.shapes {
+            let Some(da) = world.shape(ma.id) else {
+                continue;
+            };
+            let wa = compose_tf2(tfa, da.local_transform);
+            for mb in &cb.shapes {
+                let Some(db) = world.shape(mb.id) else {
+                    continue;
+                };
+                let wb = compose_tf2(tfb, db.local_transform);
+                let mut m = collide_shapes_2d(&da.shape, wa, &db.shape, wb, slop);
+                if m.points().is_empty() {
+                    continue;
+                }
+                // Match the native visitor's body-local anchors for compound shapes.
+                for point in m.points_mut() {
+                    point.local_anchor_a =
+                        da.local_transform.p + da.local_transform.q.rotate(point.local_anchor_a);
+                    point.local_anchor_b =
+                        db.local_transform.p + db.local_transform.q.rotate(point.local_anchor_b);
+                }
+                if reverse {
+                    visit(mb.id, ma.id, &m.flip());
+                } else {
+                    visit(ma.id, mb.id, &m);
+                }
+            }
+        }
+    }
+
     // Baryx generates solid contacts only when at least one body is dynamic.
     pub(super) fn kinematic_solid_pair(&self, a: Entity, b: Entity) -> bool {
         let (Some(a), Some(b)) = (self.bodies.get(&a), self.bodies.get(&b)) else {
@@ -334,6 +458,12 @@ impl BaryxWorldState2d {
         };
         let (first, ta) = fixture(a, sa)?;
         let (second, tb) = fixture(b, sb)?;
+        let reverse = reverse_query(&self.bodies[&a], ta, &self.bodies[&b], tb);
+        let (first, ta, second, tb) = if reverse {
+            (second, tb, first, ta)
+        } else {
+            (first, ta, second, tb)
+        };
         let closest = baryx_2d::geom::closest_points_2d(&first, ta, &second, tb);
         let (pa, pb) = closest.map_or((ta.p, tb.p), |p| (p.point_a, p.point_b));
         let normal = from_bx_vec2(pb - pa)
@@ -341,7 +471,7 @@ impl BaryxWorldState2d {
             .unwrap_or_else(|| from_bx_vec2(tb.p - ta.p).normalize_or_zero());
         Some((
             from_bx_vec2(pa * 0.5 + pb * 0.5) * self.pixels_per_meter,
-            normal,
+            if reverse { -normal } else { normal },
         ))
     }
 
@@ -378,11 +508,8 @@ impl BaryxWorldState2d {
             {
                 return;
             }
-            let (a, b, sign) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb, 1.0)
-            } else {
-                (eb, ea, -1.0)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
+            let sign = if a == ea { 1.0 } else { -1.0 };
             let normal = from_bx_vec2(m.normal) * sign;
             let Some(mut sample) = ManifoldSample::from_manifold(
                 (a, b),
@@ -430,10 +557,11 @@ impl BaryxWorldState2d {
             {
                 continue;
             }
-            let (a, b, sa, sb) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb, shape_a, shape_b)
+            let (a, b) = canonical_entity_pair(ea, eb);
+            let (sa, sb) = if ea == a {
+                (shape_a, shape_b)
             } else {
-                (eb, ea, shape_b, shape_a)
+                (shape_b, shape_a)
             };
             let Some((point, normal)) = self.separated_hit_geometry(world, (a, b), (sa, sb)) else {
                 continue;
@@ -443,6 +571,7 @@ impl BaryxWorldState2d {
                 pair: (a, b),
                 parts: self.manifold_parts(sa, sb, true),
                 point,
+                deepest_point: point,
                 normal,
                 penetration: 0.,
                 normal_sum: impulse,
@@ -451,11 +580,25 @@ impl BaryxWorldState2d {
                 awake: true,
             });
         }
-        // Stable part order resolves equal penetration and peak impulses, and fixes floating-point addition order.
-        samples.sort_unstable_by_key(|s| (s.pair, s.parts));
+        // Direct part indices before sorting so runtime IDs cannot change summation order.
+        for sample in samples.iter_mut() {
+            let (a, b) = sample.pair;
+            let (ea, eb) = (&self.bodies[&a], &self.bodies[&b]);
+            if sample.parts.0 != sample.parts.1
+                && let (Some(ta), Some(tb)) = (
+                    world.body_transform(ea.body_id),
+                    world.body_transform(eb.body_id),
+                )
+                && reverse_query(ea, ta, eb, tb)
+            {
+                sample.parts = (sample.parts.1, sample.parts.0);
+            }
+        }
+        samples.sort_by_key(|s| (s.pair, s.parts));
         for &ManifoldSample {
             pair: (a, b),
             point: best_point,
+            deepest_point,
             normal,
             penetration: best_pen,
             normal_sum: manifold_n,
@@ -468,13 +611,16 @@ impl BaryxWorldState2d {
             manifold_geom
                 .entry((a, b))
                 .and_modify(|geom| {
-                    if best_pen > geom.2 {
-                        geom.0 = best_point;
+                    if prefer_contact(
+                        (best_pen, deepest_point.to_array()),
+                        (geom.2, geom.0.to_array()),
+                    ) {
+                        geom.0 = deepest_point;
                         geom.1 = normal;
                         geom.2 = best_pen;
                     }
                 })
-                .or_insert((best_point, normal, best_pen));
+                .or_insert((deepest_point, normal, best_pen));
 
             if !awake {
                 continue;
@@ -514,11 +660,7 @@ impl BaryxWorldState2d {
             if ea == eb {
                 continue;
             }
-            let (a, b) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb)
-            } else {
-                (eb, ea)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
             let shape_pair = canonical_shape_pair_2d(ev.shape_a, ev.shape_b);
             let (point, normal, penetration) =
                 manifold_geom.get(&(a, b)).copied().unwrap_or_else(|| {
@@ -589,17 +731,18 @@ impl BaryxWorldState2d {
             if ea == eb {
                 continue;
             }
-            let (a, b) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb)
-            } else {
-                (eb, ea)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
             let shape_pair = canonical_shape_pair_2d(ev.sensor_shape, ev.visitor_shape);
             if ev.entered {
                 if !self.active_shape_pairs.begin_pair(a, b, true, shape_pair) {
                     continue;
                 }
-                let (mut point, mut normal, mut penetration) = {
+                // The first native sensor event may describe either part of a compound.
+                let mut best = None;
+                self.visit_pair_geometry(world, a, b, 0., |_, _, m| {
+                    include_manifold(&mut best, m, 0., ppm);
+                });
+                let (point, normal, penetration) = best.unwrap_or_else(|| {
                     let pa = world
                         .body_transform(ev.sensor_body)
                         .map_or(Vec2::ZERO, |t| from_bx_vec2(t.p) * ppm);
@@ -607,31 +750,7 @@ impl BaryxWorldState2d {
                         .body_transform(ev.visitor_body)
                         .map_or(Vec2::ZERO, |t| from_bx_vec2(t.p) * ppm);
                     ((pa + pb) * 0.5, Vec2::ZERO, 0.0)
-                };
-                if let (Some(sa_desc), Some(sb_desc), Some(tfa), Some(tfb)) = (
-                    world.shape(ev.sensor_shape),
-                    world.shape(ev.visitor_shape),
-                    world.body_transform(ev.sensor_body),
-                    world.body_transform(ev.visitor_body),
-                ) {
-                    let m = collide_shapes_2d(
-                        &sa_desc.shape,
-                        compose_tf2(tfa, sa_desc.local_transform),
-                        &sb_desc.shape,
-                        compose_tf2(tfb, sb_desc.local_transform),
-                        0.0,
-                    );
-                    if let Some(best) = m
-                        .points()
-                        .iter()
-                        .min_by(|x, y| x.separation.total_cmp(&y.separation))
-                    {
-                        let sign = if a == ea { 1.0 } else { -1.0 };
-                        point = from_bx_vec2(best.point) * ppm;
-                        normal = from_bx_vec2(m.normal) * sign;
-                        penetration = (-best.separation).max(0.0) * ppm;
-                    }
-                }
+                });
                 let pair = ContactPair {
                     a,
                     b,
@@ -681,10 +800,17 @@ impl BaryxWorldState2d {
         if dt > 0.0 {
             let force_pairs = &mut scratch.force_pairs;
             force_pairs.clear();
-            force_pairs.extend(scratch.active_forces.drain());
-            force_pairs.sort_unstable_by_key(|&((a, b), _)| {
-                (self.body_order_key(a), self.body_order_key(b), a, b)
-            });
+            force_pairs.extend(scratch.active_forces.drain().map(|((a, b), mut sample)| {
+                if self.body_order_key(a) > self.body_order_key(b) {
+                    sample.strongest_normal = -sample.strongest_normal;
+                    sample.force_vec = -sample.force_vec;
+                    ((b, a), sample)
+                } else {
+                    ((a, b), sample)
+                }
+            }));
+            force_pairs
+                .sort_by_key(|&((a, b), _)| (self.body_order_key(a), self.body_order_key(b), a, b));
             for ((a, b), accum) in force_pairs.drain(..) {
                 if accum.max_n > 0.0 {
                     messages.impacts.write(ImpactEvent2d {
@@ -767,51 +893,6 @@ impl BaryxWorld2d {
         ))
     }
 
-    fn visit_pair_geometry(
-        &self,
-        a: Entity,
-        b: Entity,
-        slop: f32,
-        mut visit: impl FnMut(ShapeId, ShapeId, &baryx_2d::geom::Manifold2d),
-    ) {
-        let (Some(ea), Some(eb)) = (self.state.bodies.get(&a), self.state.bodies.get(&b)) else {
-            return;
-        };
-        let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
-            return;
-        };
-        let (Some(tfa), Some(tfb)) = (
-            self.storage.world().body_transform(ea.body_id),
-            self.storage.world().body_transform(eb.body_id),
-        ) else {
-            return;
-        };
-        for ma in &ca.shapes {
-            let Some(da) = self.storage.world().shape(ma.id) else {
-                continue;
-            };
-            let wa = compose_tf2(tfa, da.local_transform);
-            for mb in &cb.shapes {
-                let Some(db) = self.storage.world().shape(mb.id) else {
-                    continue;
-                };
-                let wb = compose_tf2(tfb, db.local_transform);
-                let mut m = collide_shapes_2d(&da.shape, wa, &db.shape, wb, slop);
-                if m.points().is_empty() {
-                    continue;
-                }
-                // Match the native visitor's body-local anchors for compound shapes.
-                for point in m.points_mut() {
-                    point.local_anchor_a =
-                        da.local_transform.p + da.local_transform.q.rotate(point.local_anchor_a);
-                    point.local_anchor_b =
-                        db.local_transform.p + db.local_transform.q.rotate(point.local_anchor_b);
-                }
-                visit(ma.id, mb.id, &m);
-            }
-        }
-    }
-
     pub(super) fn collide_entity_pair(
         &self,
         a: Entity,
@@ -829,54 +910,44 @@ impl BaryxWorld2d {
         let mut best: Option<(Vec2, Vec2, f32)> = None;
         let one_way = !is_sensor && (self.is_one_way_entity(a) || self.is_one_way_entity(b));
         let active = self.state.active_shape_pairs.pairs(a, b, false);
-        self.visit_pair_geometry(a, b, slop, |sa, sb, m| {
-            if one_way {
-                let (Some(first), Some(second)) =
-                    (self.one_way_shape(a, sa), self.one_way_shape(b, sb))
-                else {
-                    return;
-                };
-                let pair = ContactContext2d {
-                    a: (sa, self.state.bodies[&a].body_id),
-                    b: (sb, self.state.bodies[&b].body_id),
-                    normal: m.normal,
-                    continuous: false,
-                };
-                // The active shape pair is the supplement's supported latch. Its lifetime
-                // follows the contact through origin shifts and checkpoint restores.
-                let supported =
-                    active.is_some_and(|pairs| pairs.contains(&canonical_shape_pair_2d(sa, sb)));
-                let mut latch = if supported { 3 } else { 0 };
-                if BaryxOneWayHooks::suppresses(
-                    pair,
-                    [&first, &second],
-                    &mut latch,
-                    false,
-                    self.inv_ppm(),
-                    ignored,
-                    |body, point| {
-                        self.body_velocity_at_point_2d(body, point)
-                            .unwrap_or_default()
-                    },
-                ) {
-                    return;
+        self.state
+            .visit_pair_geometry(self.storage.world(), a, b, slop, |sa, sb, m| {
+                if one_way {
+                    let (Some(first), Some(second)) =
+                        (self.one_way_shape(a, sa), self.one_way_shape(b, sb))
+                    else {
+                        return;
+                    };
+                    let pair = ContactContext2d {
+                        a: (sa, self.state.bodies[&a].body_id),
+                        b: (sb, self.state.bodies[&b].body_id),
+                        normal: m.normal,
+                        continuous: false,
+                    };
+                    // The active shape pair is the supplement's supported latch. Its lifetime
+                    // follows the contact through origin shifts and checkpoint restores.
+                    let supported = active
+                        .is_some_and(|pairs| pairs.contains(&canonical_shape_pair_2d(sa, sb)));
+                    let mut latch = if supported { 3 } else { 0 };
+                    if BaryxOneWayHooks::suppresses(
+                        pair,
+                        [&first, &second],
+                        &mut latch,
+                        false,
+                        self.inv_ppm(),
+                        ignored,
+                        |body, point| {
+                            self.body_velocity_at_point_2d(body, point)
+                                .unwrap_or_default()
+                        },
+                    ) {
+                        return;
+                    }
                 }
-            }
-            if let Some(deepest) = m
-                .points()
-                .iter()
-                .filter(|p| p.separation <= slop)
-                .min_by(|x, y| x.separation.total_cmp(&y.separation))
-            {
-                shape_pairs.push(canonical_shape_pair_2d(sa, sb));
-                let point = from_bx_vec2(deepest.point) * ppm;
-                let normal = from_bx_vec2(m.normal);
-                let penetration = (-deepest.separation).max(0.0) * ppm;
-                if best.is_none_or(|(_, _, prev)| penetration > prev) {
-                    best = Some((point, normal, penetration));
+                if include_manifold(&mut best, m, slop, ppm) {
+                    shape_pairs.push(canonical_shape_pair_2d(sa, sb));
                 }
-            }
-        });
+            });
         best.map(|(point, normal, penetration)| {
             (
                 ContactPair {
@@ -920,6 +991,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(sample.point, Vec2::ZERO);
+            assert_eq!(sample.deepest_point, Vec2::X * 10.);
             assert_eq!(sample.peak, 30.);
             assert_eq!(sample.penetration, 4.);
             assert_eq!(sample.normal_sum, 40.);

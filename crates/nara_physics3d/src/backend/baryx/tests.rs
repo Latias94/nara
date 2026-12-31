@@ -1336,3 +1336,132 @@ fn finite_motor_parameters_cannot_overflow_native_drive() {
         Some(PhysicsError3d::InvalidJoint)
     );
 }
+
+#[test]
+fn identity_reordering_preserves_active_solids_and_sensors_across_rebase() {
+    use crate::{CollisionEvent3d, Sensor3d, SensorEvent3d};
+    use nara_ecs::Messages;
+    use nara_scene::EntityIdentity;
+    use nara_scene::spatial::{FloatingOrigin3d, FloatingOriginSettings3d};
+    let mut app = baryx_app();
+    let ecs = app.world_mut().unwrap();
+    ecs.insert_resource(FloatingOriginSettings3d {
+        enabled: true,
+        rebase_threshold: 500.,
+        ..Default::default()
+    });
+    let anchor = ecs.spawn((FloatingOrigin3d, Transform::default())).id();
+    let id = |n| EntityIdentity(nara_core::EntityUuid::try_from_bytes([n; 16]).unwrap());
+    let mut pairs = Vec::new();
+    for (n, x) in [(1, 0.), (4, 10.)] {
+        let shape = Collider3d::Cuboid {
+            half_extents: Vec3::ONE,
+        };
+        let a = ecs
+            .spawn((
+                id(n),
+                RigidBody3d::KinematicPosition,
+                shape.clone(),
+                Transform::from_xyz(x, 0., 0.),
+            ))
+            .id();
+        let b = ecs
+            .spawn((
+                id(n + 1),
+                RigidBody3d::Static,
+                shape,
+                Transform::from_xyz(x + 1., 0., 0.),
+            ))
+            .id();
+        if n == 4 {
+            ecs.entity_mut(b).insert(Sensor3d);
+        }
+        pairs.push((a, b, n));
+    }
+    app.step_fixed(STEP).unwrap();
+    let ecs = app.world_mut().unwrap();
+    let drain = |ecs: &mut nara_ecs::World| {
+        (
+            ecs.resource_mut::<Messages<CollisionEvent3d>>()
+                .drain()
+                .collect::<Vec<_>>(),
+            ecs.resource_mut::<Messages<SensorEvent3d>>()
+                .drain()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (solids, sensors) = drain(ecs);
+    assert_eq!(
+        solids,
+        [CollisionEvent3d::Started {
+            a: pairs[0].0,
+            b: pairs[0].1
+        }]
+    );
+    assert_eq!(
+        sensors,
+        [SensorEvent3d::Entered {
+            a: pairs[1].0,
+            b: pairs[1].1
+        }]
+    );
+    let before = ecs.resource::<PhysicsWorld3d>().committed_contacts();
+    assert_eq!(before.len(), 2);
+    for &(a, _, n) in &pairs {
+        ecs.entity_mut(a).insert(id(n + 2));
+    }
+    for tick in 0..3 {
+        if tick == 1 {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(anchor)
+                .insert(Transform::from_xyz(1024., 0., 0.));
+        }
+        app.step_fixed(STEP).unwrap();
+        let ecs = app.world_mut().unwrap();
+        assert_eq!(drain(ecs), (vec![], vec![]));
+        let contacts = ecs.resource::<PhysicsWorld3d>().committed_contacts();
+        assert_eq!(contacts.len(), 2);
+        for (old, new) in before.iter().zip(contacts) {
+            assert_eq!((old.a, old.b), (new.b, new.a));
+            assert_eq!(old.normal, -new.normal);
+            assert_eq!(old.penetration, new.penetration);
+            let shift = if tick == 0 { 0. } else { 1024. };
+            assert_eq!(new.point, old.point - Vec3::X * shift);
+        }
+    }
+    let ecs = app.world_mut().unwrap();
+    for &(a, b, _) in &pairs {
+        ecs.despawn(a);
+        ecs.despawn(b);
+    }
+    app.step_fixed(STEP).unwrap();
+    let ecs = app.world_mut().unwrap();
+    let (solids, sensors) = drain(ecs);
+    assert_eq!(
+        solids,
+        [CollisionEvent3d::Stopped {
+            a: pairs[0].1,
+            b: pairs[0].0
+        }]
+    );
+    assert_eq!(
+        sensors,
+        [SensorEvent3d::Exited {
+            a: pairs[1].1,
+            b: pairs[1].0
+        }]
+    );
+    assert!(
+        baryx_ref(ecs.resource())
+            .state
+            .active_shape_pairs
+            .is_empty()
+    );
+}
+
+impl BaryxWorld3d {
+    pub(crate) fn enqueue_test_push(&mut self, push: PendingCharacterPush<Vec3>) {
+        self.state.pending_pushes.push(push);
+    }
+}

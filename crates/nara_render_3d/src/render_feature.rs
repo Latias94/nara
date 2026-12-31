@@ -632,6 +632,8 @@ pub struct RenderFeature3dCascades<'a> {
     pub shadow_map: &'a wgpu::TextureView,
     /// World-to-light-clip matrices for each cascade (`0..3`).
     pub matrices: [Mat4; 3],
+    /// Origin-relative cascade projections matching the stock PBR shadow path at large coordinates.
+    pub projections: [ShadowProjection; 3],
     /// World-space unit direction of light travel.
     pub light_direction: Vec3,
     pub light_radiance: LinearRgb,
@@ -649,6 +651,15 @@ pub struct RenderFeature3dCascades<'a> {
     pub inverse_depth_spans: [f32; 3],
     /// Camera depth axis (`xyz`) and near-plane offset (`w`): `dot(world_pos, xyz) + w`.
     pub depth_axis: Vec4,
+}
+
+impl RenderFeature3dCascades<'_> {
+    /// Cascade light-clip matrices expressed relative to `origin` without an absolute f32 round-trip.
+    #[must_use]
+    pub fn matrices_relative_to(&self, origin: Vec3) -> [Mat4; 3] {
+        self.projections
+            .map(|projection| projection.relative_to(origin))
+    }
 }
 
 /// Directional light selected by the renderer for cascaded shadows in this view.
@@ -690,7 +701,7 @@ impl RenderFeature3dLocalShadowView<'_> {
     }
 }
 
-pub(crate) use nara_render_data_3d::local_shadows::ShadowProjection;
+pub use nara_render_data_3d::local_shadows::ShadowProjection;
 /// Camera and attachment information shared by a feature's preparation and recording.
 #[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {
@@ -884,8 +895,20 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// Settles CPU extraction at submission admission. World-field writes settle on the GPU ticket.
     fn finish_frame_extraction(&mut self, _submitted: bool) {}
 
-    /// Commits or discards results recorded for this destination.
+    /// Settle GPU work even if a dependency prevented publication.
     fn finish_target(&mut self, _frame: &RenderFramePacket, _submitted: bool) {}
+
+    /// Settle CPU observations after GPU settlement. Only published destinations may
+    /// advance visible history. Window picks still wait for a presentation receipt.
+    fn finish_target_publication(&mut self, _frame: &RenderFramePacket, _published: bool) {}
+
+    /// Drop one outstanding window receipt without retiring the destination.
+    fn discard_presentation(
+        &mut self,
+        _target: nara_render_core::RenderTarget,
+        _stamp: nara_render_core::RenderPresentationStamp,
+    ) {
+    }
 
     /// Releases submitted resources for outputs whose presentation lifetime has ended.
     fn retire_targets(

@@ -1145,3 +1145,97 @@ fn uv0_reads_survive_nm3s_and_ignore_stock_code_and_comments() {
         );
     }
 }
+
+#[test]
+fn hdr_finalization_covers_opaque_mrt_and_blend_but_leaves_oit_radiance_linear() {
+    for source in [
+        crate::builtin::PBR(),
+        crate::builtin::PBR_LEAN(),
+        crate::builtin::PBR_TRANSMISSION(),
+        crate::builtin::MTOON(),
+        crate::builtin::MTOON_OUTLINE(),
+    ] {
+        let module = parse_wgsl(source).unwrap();
+        let compact: String = source.split_whitespace().collect();
+        assert!(compact.contains("clamp(saturated,vec3f(0.0),vec3f(65504.0))"));
+        assert!(compact.contains("hdr_output(color.rgb/color.a)"));
+        assert!(compact.contains("hdr_output(shade_radiance("));
+        for entry in &module.entry_points {
+            let calls = reachable_functions(&module, entry);
+            let color = matches!(
+                entry.name.as_str(),
+                "fs_opaque"
+                    | "fs_mask"
+                    | "fs_blend"
+                    | "fs_opaque_lod"
+                    | "fs_mask_lod"
+                    | "fs_blend_lod"
+                    | "fs_sky"
+            );
+            assert_eq!(calls.contains("hdr_output"), color, "{}", entry.name);
+        }
+        let (_, blended) = compact.split_once("fnblended_color(").unwrap();
+        let (body, _) = blended.split_once('}').unwrap();
+        assert!(body.contains("shade_radiance(") && !body.contains("hdr_output("));
+    }
+}
+
+#[test]
+fn coaxial_ggx_peak_is_finite_before_fp16_saturation() {
+    for raw in [
+        0.0_f32,
+        0.001,
+        -1.0,
+        0.045,
+        1.0,
+        2.0,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
+        let rough = if raw.is_finite() {
+            raw.clamp(0.045, 1.0)
+        } else {
+            1.0
+        };
+        let a2 = rough.powi(4);
+        for cosine in [0.0_f32, 0.99999994, 1.0, 1.0000001] {
+            let h = cosine.clamp(0.0, 1.0);
+            let d = (1.0 - h * h).max(0.0) + h * h * a2;
+            let peak = a2 / (std::f32::consts::PI * d * d).max(1e-12);
+            assert!(peak.is_finite() && peak > 0.0);
+            if h == 1.0 && rough == 0.045 {
+                assert!(peak > 65504.0);
+                assert!((peak * std::f32::consts::PI * a2 - 1.0).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_shadow_hooks_keep_the_displaced_camera_baseline() {
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let hook = SURFACE.replace("input.uv0.x", "input.camera_relative.x");
+        let shader = compile_material_3d(
+            &hook,
+            None,
+            Material3dOptions {
+                tier,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for source in [shader.source().to_owned(), shader.gpu_source(false)] {
+            let compact: String = source.split_whitespace().collect();
+            assert!(compact.contains("varying_relative=camera_relative+displaced.world_offset"));
+            assert!(compact.contains("SurfaceOverrideInput(input.relative,input.world,"));
+            assert!(compact.contains("projection*vec4f(displaced_relative,1.0)"));
+            assert!(compact.contains(
+                "select(-view.forward.xyz,camera_eye_relative().xyz-relative,view.eye.w!=0.0)"
+            ));
+        }
+    }
+}

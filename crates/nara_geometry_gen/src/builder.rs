@@ -84,16 +84,29 @@ pub(crate) fn unit(v: Vec3) -> Result<Vec3> {
 }
 
 pub(crate) fn face_cross(corners: [Vertex3d; 3]) -> DVec3 {
-    let [a, b, c] = corners.map(|v| v.position.as_dvec3());
-    (b - a).cross(c - a)
+    crate::triangle::area_normal(corners.map(|v| v.position))
 }
 
 pub(crate) fn face(corners: [Vertex3d; 3]) -> Result<DVec3> {
-    let cross = face_cross(corners);
-    if !cross.is_finite() || cross == DVec3::ZERO {
-        return Err(Invalid("degenerate or non-finite face"));
+    crate::triangle::checked_area_normal(corners.map(|v| v.position))
+        .ok_or(Invalid("degenerate or non-finite face"))
+}
+
+// A collapsed UV chart contributes neither a split nor a signed-zero handedness.
+pub(crate) fn face_tangent([a, b, c]: [Vertex3d; 3]) -> Option<(DVec3, f64)> {
+    let det = crate::triangle::orient2d(a.uv, b.uv, c.uv);
+    if det == 0. {
+        return None;
     }
-    Ok(cross)
+    let derivative = [0, 1, 2].map(|axis| {
+        let point = |v: Vertex3d| Vec2::new(v.position[axis], v.uv.y);
+        crate::triangle::orient2d(point(a), point(b), point(c))
+    });
+    let sign = det.signum();
+    Some((
+        DVec3::from_array(derivative).normalize_or_zero() * sign,
+        sign,
+    ))
 }
 
 pub(crate) fn orthogonal(n: Vec3, tangent: Vec3) -> Vec3 {
@@ -325,27 +338,33 @@ impl MeshBuilder3d {
     }
 
     pub fn transform(&mut self, m: Mat4) -> Result<()> {
+        let det = crate::triangle::checked_affine_determinant(&m)
+            .ok_or(Invalid("expected an invertible affine transform"))?;
         let wide = m.as_dmat4();
-        let det = wide.determinant();
-        if !m.is_finite() || m.row(3) != Vec4::W || det == 0.0 {
-            return Err(Invalid("expected an invertible affine transform"));
-        }
+        let mut aux = self.normalized_aux()?;
         if m == Mat4::IDENTITY {
+            self.aux = aux;
             return Ok(());
         }
-        let normals = wide.inverse().transpose();
-        let normal = |n: Vec3| {
-            normals
-                .transform_vector3(n.as_dvec3())
-                .normalize()
-                .as_vec3()
-        };
+        // The cofactor matrix is det * inverse-transpose. Normalization
+        // removes its scale, so avoid dividing by a second, rounded determinant.
+        let [x, y, z] = [wide.x_axis, wide.y_axis, wide.z_axis].map(|v| v.truncate());
+        let normals = glam::DMat3::from_cols(y.cross(z), z.cross(x), x.cross(y));
+        let normal = |n: Vec3| ((normals * n.as_dvec3()).normalize() * det.signum()).as_vec3();
         let mut vertices = try_copy(&self.vertices)?;
         for v in &mut vertices {
             v.position = wide.transform_point3(v.position.as_dvec3()).as_vec3();
             v.normal = normal(v.normal);
         }
         self.validate_vertices(&vertices)?;
+        for row in aux.iter_mut().flatten().flatten() {
+            let transformed = normal(Vec3::from_array(row.geo_normal));
+            if !transformed.is_normalized() {
+                return Err(Invalid("invalid transformed geometric normal"));
+            }
+            row.geo_normal = transformed.to_array();
+        }
+        self.aux = aux;
         self.vertices = vertices;
         if det < 0. {
             self.reverse_triangles();
@@ -361,12 +380,20 @@ impl MeshBuilder3d {
                 }
             }
         }
-        if let Some(rows) = &mut self.aux {
-            for row in rows.iter_mut().flatten() {
-                row.geo_normal = normal(Vec3::from_array(row.geo_normal)).to_array();
-            }
-        }
         Ok(())
+    }
+
+    fn normalized_aux(&self) -> Result<Option<Vec<Option<MeshAuxVertex>>>> {
+        let mut rows = self.aux.as_deref().map(try_copy).transpose()?;
+        for row in rows.iter_mut().flatten().flatten() {
+            row.geo_normal = Vec3::from_array(row.geo_normal)
+                .as_dvec3()
+                .try_normalize()
+                .ok_or(Invalid("invalid geometric normal"))?
+                .as_vec3()
+                .to_array();
+        }
+        Ok(rows)
     }
 
     pub(crate) fn replace_vertices(&mut self, vertices: Vec<Vertex3d>) -> Result<()> {
@@ -445,9 +472,13 @@ impl MeshBuilder3d {
         let mut sums = Vec::new();
         sums.try_reserve_exact(self.vertices.len())?;
         sums.resize(self.vertices.len(), DVec3::ZERO);
+        let mut incident = Vec::new();
+        incident.try_reserve_exact(self.vertices.len())?;
+        incident.resize(self.vertices.len(), false);
         for tri in self.indices.as_chunks::<3>().0 {
             let cross = face(self.triangle(tri))?;
             for &i in tri {
+                incident[i as usize] = true;
                 sums[i as usize] += cross;
             }
         }
@@ -456,8 +487,12 @@ impl MeshBuilder3d {
             self.seams.iter().map(|&(i, j)| (i as usize, j as usize)),
             |a, b| *a += b,
         )?;
-        for n in &mut sums {
-            *n = n.try_normalize().ok_or(Invalid("degenerate normal"))?;
+        for ((n, used), vertex) in sums.iter_mut().zip(incident).zip(&self.vertices) {
+            *n = if used {
+                n.try_normalize().ok_or(Invalid("degenerate normal"))?
+            } else {
+                vertex.normal.as_dvec3()
+            };
         }
         for (v, n) in self.vertices.iter_mut().zip(sums) {
             v.normal = n.as_vec3();
@@ -566,20 +601,12 @@ impl MeshBuilder3d {
         let mut splits = Vec::new();
         let mut sums = Vec::new();
         sums.try_reserve_exact(self.vertices.len())?;
-        sums.resize(self.vertices.len(), (DVec3::ZERO, DVec3::ZERO));
+        sums.resize(self.vertices.len(), (DVec3::ZERO, 1.0));
         for tri in indices.as_chunks_mut::<3>().0 {
-            let [a, b, c] = self.triangle(tri);
-            let e = b.position.as_dvec3() - a.position.as_dvec3();
-            let f = c.position.as_dvec3() - a.position.as_dvec3();
-            let u = b.uv.as_dvec2() - a.uv.as_dvec2();
-            let v = c.uv.as_dvec2() - a.uv.as_dvec2();
-            let det = u.perp_dot(v);
-            if det == 0. {
+            let Some((tangent, sign)) = face_tangent(self.triangle(tri)) else {
                 continue;
-            }
-            let side = usize::from(det < 0.);
-            let tangent = ((e * v.y - f * u.y) / det).normalize_or_zero();
-            let bitangent = ((f * u.x - e * v.x) / det).normalize_or_zero();
+            };
+            let side = usize::from(sign < 0.);
             for index in tri {
                 let chart = &mut charts[*index as usize];
                 *index = if let Some(existing) = chart[side] {
@@ -590,7 +617,7 @@ impl MeshBuilder3d {
                         splits.try_reserve(1)?;
                         sums.try_reserve(1)?;
                         splits.push(*index as usize);
-                        sums.push((DVec3::ZERO, DVec3::ZERO));
+                        sums.push((DVec3::ZERO, 1.0));
                         (sums.len() - 1) as u32
                     } else {
                         *index
@@ -600,7 +627,7 @@ impl MeshBuilder3d {
                 };
                 let sum = &mut sums[*index as usize];
                 sum.0 += tangent;
-                sum.1 += bitangent;
+                sum.1 = sign as f32;
             }
         }
         // Unify periodic charts only within a matching UV handedness.
@@ -615,8 +642,18 @@ impl MeshBuilder3d {
         };
         merge_seams(&mut sums, pairs(), |a, b| {
             a.0 += b.0;
-            a.1 += b.1;
         })?;
+        // Keep the chart pairs for subsequent recomputations after a split.
+        let mut split_seams = Vec::new();
+        if !splits.is_empty() {
+            for (a, b) in pairs() {
+                if a >= self.vertices.len() || b >= self.vertices.len() {
+                    split_seams.try_reserve(1)?;
+                    split_seams.push((a as u32, b as u32));
+                }
+            }
+            self.seams.try_reserve(split_seams.len())?;
+        }
         self.reserve_vertices(splits.len())?;
         if let Some(rows) = &mut preserved {
             rows.try_reserve(splits.len())?;
@@ -635,27 +672,18 @@ impl MeshBuilder3d {
                 rows.push(rows[i]);
             }
         }
+        self.seams.extend(split_seams);
         self.indices = indices;
         let preserved_rows = preserved.as_deref();
-        tangents.extend(
-            self.vertices
-                .iter()
-                .zip(sums)
-                .enumerate()
-                .map(|(index, (v, (t, b)))| {
-                    if let Some(custom) = preserved_rows.and_then(|rows| rows[index]) {
-                        return Some(custom);
-                    }
-                    let tangent = orthogonal(v.normal, t.normalize_or_zero().as_vec3());
-                    Some(
-                        tangent.extend(if v.normal.cross(tangent).as_dvec3().dot(b) < 0. {
-                            -1.
-                        } else {
-                            1.
-                        }),
-                    )
-                }),
-        );
+        tangents.extend(self.vertices.iter().zip(sums).enumerate().map(
+            |(index, (v, (t, sign)))| {
+                if let Some(custom) = preserved_rows.and_then(|rows| rows[index]) {
+                    return Some(custom);
+                }
+                let tangent = orthogonal(v.normal, t.normalize_or_zero().as_vec3());
+                Some(tangent.extend(sign))
+            },
+        ));
         self.tangents = Some(tangents);
         Ok(())
     }
@@ -710,9 +738,12 @@ impl MeshBuilder3d {
     }
 }
 
-fn validate_triangles(vertices: &[Vertex3d], indices: &[u32]) -> Result<()> {
+pub(crate) fn validate_triangles(vertices: &[Vertex3d], indices: &[u32]) -> Result<()> {
     for (i, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
-        if face_cross(tri.map(|id| vertices[id as usize])) == DVec3::ZERO {
+        if tri.iter().any(|&id| id as usize >= vertices.len()) {
+            return Err(Invalid("index out of bounds"));
+        }
+        if face(tri.map(|id| vertices[id as usize])).is_err() {
             return Err(GeometryGenError::DegenerateTriangle(i));
         }
     }

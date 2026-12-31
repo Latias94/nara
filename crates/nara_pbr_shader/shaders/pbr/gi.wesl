@@ -74,7 +74,7 @@ fn irradiance_probe_weight(first: u32, world: vec3f, view_mask: u32) -> f32 {
     if any(edge <= vec3f(0.0)) {
         return 0.0;
     }
-    if center_blend.w == 0.0 {
+    if !(center_blend.w > 0.0) {
         return 1.0;
     }
     let distances = edge * vec3f(x.w, y.w, z.w);
@@ -117,7 +117,9 @@ fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
             let hi = bitcast<vec3f>(probe_data.words[first + 1u].xyz);
             if all(world >= lo) && all(world <= hi) {
                 let size = probe_data.words[first + 2u].xyz;
-                let coord = clamp((world - lo) / (hi - lo), vec3f(0.0), vec3f(1.0)) * vec3f(size - vec3u(1u));
+                if any(size == vec3u(0u)) { continue; }
+                let extent = select(hi - lo, vec3f(1.0), hi <= lo);
+                let coord = clamp((world - lo) / extent, vec3f(0.0), vec3f(1.0)) * vec3f(size - vec3u(1u));
                 let a = vec3u(coord);
                 let b = min(a + vec3u(1u), size - vec3u(1u));
                 let fraction = fract(coord);

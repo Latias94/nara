@@ -100,6 +100,10 @@ fn cascade_uniform_preserves_pcss() {
     let csm = RenderFeature3dCascades {
         shadow_map: &shadow_map,
         matrices: [Mat4::IDENTITY; 3],
+        projections: [nara_render_3d::ShadowProjection {
+            origin: Vec3::ZERO,
+            relative: Mat4::IDENTITY,
+        }; 3],
         light_direction: Vec3::NEG_Y,
         light_radiance: LinearRgb::WHITE,
         is_dominant: true,
@@ -116,18 +120,16 @@ fn cascade_uniform_preserves_pcss() {
 }
 
 impl CascadeUniform {
-    pub(crate) fn relative(mut self, origin: Vec3) -> Self {
-        for matrix in &mut self.matrices {
-            matrix[3] = (nara_core::Mat4::from_cols_array_2d(matrix).as_dmat4()
-                * origin.as_dvec3().extend(1.))
-            .as_vec4()
-            .to_array();
-        }
-        self.depth_axis[3] = (f64::from(self.depth_axis[3])
-            + Vec3::from_slice(&self.depth_axis)
+    pub(crate) fn relative_from(csm: RenderFeature3dCascades<'_>, origin: Vec3) -> Self {
+        let mut uniform = Self::from(csm);
+        uniform.matrices = csm
+            .matrices_relative_to(origin)
+            .map(|m| m.to_cols_array_2d());
+        uniform.depth_axis[3] = (f64::from(uniform.depth_axis[3])
+            + Vec3::from_slice(&uniform.depth_axis)
                 .as_dvec3()
                 .dot(origin.as_dvec3())) as f32;
-        self
+        uniform
     }
 }
 pub(super) fn relative_fog(view: &RenderFeature3dView<'_>) -> [[f32; 4]; 5] {
@@ -154,7 +156,7 @@ impl ViewUniform {
             ),
             |csm| {
                 (
-                    CascadeUniform::from(csm).relative(view.raster_origin()),
+                    CascadeUniform::relative_from(csm, view.raster_origin()),
                     (-csm.light_direction)
                         .extend(if csm.is_dominant { 2.0 } else { 1.0 })
                         .to_array(),

@@ -143,8 +143,8 @@ impl BaryxWorld3d {
             .pending_pushes
             .retain(|push| push.target_entity != entity);
         self.state.zero_mask_entities.remove(&entity);
-        // Close any active contact/sensor pairs involving this entity in deterministic order.
-        self.close_entity_contacts(entity, None);
+        // Retire contacts together after all body edits have committed.
+        self.scratch.contacts.retiring.insert(entity);
         if let Some(entry) = self.state.bodies.remove(&entity) {
             self.state.retired_order.insert(entity, entry.order);
             if let Some(col) = entry.collider {
@@ -592,7 +592,7 @@ impl BaryxWorld3d {
         }
         // Publish contact transitions and handle changes only after the native commit.
         if !created && (remount || plan.type_changed) {
-            self.close_entity_contacts(entity, None);
+            self.scratch.contacts.retiring.insert(entity);
         } else if let Some(sensor) = old_sensor
             && sensor != input.sensor
         {

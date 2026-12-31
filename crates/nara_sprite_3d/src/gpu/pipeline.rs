@@ -120,11 +120,6 @@ fn layouts() -> [Vec<Entry>; 3] {
     ]
 }
 
-pub(super) struct Lighting {
-    textures: [wgpu::TextureView; 4],
-    pub group: wgpu::BindGroup,
-}
-
 pub(super) struct Pipelines {
     pub layouts: [wgpu::BindGroupLayout; 3],
     shader: wgpu::ShaderModule,
@@ -133,6 +128,7 @@ pub(super) struct Pipelines {
     compare: wgpu::Sampler,
     empty: wgpu::TextureView,
     screen: ScreenLightingFallbacks,
+    pub lighting_groups: nara_render_core::gpu::ResidencyBindGroupCache<[wgpu::TextureView; 4]>,
 }
 impl Pipelines {
     pub fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
@@ -180,6 +176,7 @@ impl Pipelines {
             compare: sampler(Some(wgpu::CompareFunction::GreaterEqual)),
             empty,
             screen: ScreenLightingFallbacks::for_pass(gpu),
+            lighting_groups: Default::default(),
         }
     }
     pub fn pipeline(
@@ -266,45 +263,44 @@ impl Pipelines {
             .clone()
     }
     pub fn lighting(
-        &self,
+        &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
         board: &ViewBlackboard<'_, '_>,
-        cached: &mut Option<Lighting>,
-    ) -> Result<(), WgpuRenderError> {
-        let cloud = match board.optional_read(CLOUD)? {
-            Some((texture, _)) => texture.clone(),
-            None => gpu.white_image()?,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let (cloud, cloud_id) = match board.optional_read(CLOUD)? {
+            Some((texture, id)) => (texture.clone(), Some(id)),
+            None => (gpu.white_image()?, None),
         };
+        let residency = [
+            view.shadow_cascades_residency,
+            view.screen_indirect_ao_residency,
+            view.contact_shadows_residency,
+            cloud_id,
+        ]
+        .map(|id| id.and_then(draw::tracked));
         let textures = [
             view.shadow_cascades.map_or(&self.empty, |c| c.shadow_map),
             view.screen_indirect_ao.unwrap_or(&self.screen.indirect),
             view.contact_shadows.unwrap_or(&self.screen.contact_shadows),
             &cloud,
         ];
-        if cached
-            .as_ref()
-            .is_some_and(|old| old.textures.each_ref() == textures)
-        {
-            return Ok(());
-        }
-        let group = bind_group(
-            gpu.device(),
-            "sprite lighting",
-            &self.layouts[2],
-            &[
-                texture_binding(0, textures[0]),
-                sampler_binding(1, &self.compare),
-                texture_binding(2, textures[1]),
-                texture_binding(3, textures[2]),
-                texture_binding(4, textures[3]),
-            ],
-        );
-        *cached = Some(Lighting {
-            textures: textures.map(Clone::clone),
-            group,
-        });
-        Ok(())
+        Ok(self
+            .lighting_groups
+            .optional(textures.map(Clone::clone), residency, || {
+                bind_group(
+                    gpu.device(),
+                    "sprite lighting",
+                    &self.layouts[2],
+                    &[
+                        texture_binding(0, textures[0]),
+                        sampler_binding(1, &self.compare),
+                        texture_binding(2, textures[1]),
+                        texture_binding(3, textures[2]),
+                        texture_binding(4, textures[3]),
+                    ],
+                )
+            }))
     }
 }
 

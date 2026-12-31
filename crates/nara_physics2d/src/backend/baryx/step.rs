@@ -56,6 +56,7 @@ impl BaryxWorld2d {
             default_mode,
             &mut consumed_inputs,
         );
+        self.flush_contact_retirements();
         #[cfg(feature = "reelback")]
         let proceed = self.failure.is_none();
         #[cfg(not(feature = "reelback"))]

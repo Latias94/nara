@@ -57,7 +57,7 @@ fn local_visibility(
         return 1.0;
     }
     let tile = local_shadow_tiles[index];
-    if tile.atlas_rect.z == 0u {
+    if any(tile.atlas_rect.zw == vec2u(0u)) {
         return 1.0;
     }
     let world_to_clip = tile.world_to_clip;
@@ -67,7 +67,10 @@ fn local_visibility(
     }
     let clip_x = vec3f(world_to_clip[0].x, world_to_clip[1].x, world_to_clip[2].x);
     let size = vec2f(tile.atlas_rect.zw);
-    let world_texel = (receiver.w / size.x) * (2.0 / length(clip_x));
+    let scale = length(clip_x);
+    if !(scale > 1e-12) { return 1.0; }
+    let inset = min(vec2f(0.55), 0.5 * size);
+    let world_texel = (receiver.w / size.x) * (2.0 / scale);
     let no_l = clamp(dot(geometric, to_light), -1.0, 1.0);
     let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
     var offset_normal = geometric;
@@ -79,7 +82,7 @@ fn local_visibility(
     let settings = light.shadow_filter.xyz;
     let offset = world_to_clip * vec4(offset_normal * (0.3 * settings.y * world_texel * grazing), 0.0);
     let clip = receiver + offset;
-    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2(clip.w)) {
+    if clip.w <= 1e-12 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2(clip.w)) {
         return 1.0;
     }
     let ndc = clip.xyz / clip.w;
@@ -90,7 +93,7 @@ fn local_visibility(
     let depth_bias = settings.x * (ndc.z * 0.0001 + 0.0000001);
     if single {
         // A point in the medium has no receiver plane. Keep the bilinear footprint inside its tile.
-        let texel = clamp(sample_center, vec2f(0.55), size - vec2f(0.55));
+        let texel = clamp(sample_center, inset, size - inset);
         return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler,
             (origin + texel) / atlas_size, clamp(ndc.z + depth_bias, 0.0, 1.0));
     }
@@ -102,7 +105,7 @@ fn local_visibility(
     var visibility = 0.0;
     for (var tap = 0u; tap < 9u; tap += 1u) {
         // Keep the entire bilinear footprint inside this tile, even at point-face seams.
-        let texel = clamp(sample_center + shadow_sample_offset(tap, 9u, rotation, settings.z), vec2f(0.55), size - vec2f(0.55));
+        let texel = clamp(sample_center + shadow_sample_offset(tap, 9u, rotation, settings.z), inset, size - inset);
         let atlas_uv = (origin + texel) / atlas_size;
         let depth = clamp(ndc.z + bias + dot(texel - sample_center, slope), 0.0, 1.0);
         visibility += textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, depth);

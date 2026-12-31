@@ -347,16 +347,7 @@ impl BaryxWorld2d {
             .get(&e)
             .or_else(|| self.network.parked.get(&e));
         out.option(body.and_then(|b| b.collider.as_ref()), |out, c| {
-            match &c.spec {
-                ColliderSpec::Primitive(shape) => {
-                    out.tag(0);
-                    shape.encode_geometry(out);
-                }
-                ColliderSpec::Compound(parts) => {
-                    out.tag(1);
-                    parts.encode_checkpoint(out);
-                }
-            }
+            c.spec.encode_geometry(out);
             out.option(c.mass, |out, properties| {
                 match properties.mass {
                     ColliderMass2d::Mass(value) => {
@@ -396,9 +387,23 @@ impl BaryxWorld2d {
         w.put(self.storage.host().ok_or(Invalid)?.driver().dt)?;
         self.network.area_exits.write(&mut w)?;
         self.state.gravity.write(&mut w)?;
-        self.state.pending_pushes.write(&mut w)?;
+        let mut pushes = self.state.pending_pushes.clone();
+        pushes.sort_unstable_by_key(|p| {
+            p.sort_key(self.network.keys.get(&p.target_entity).copied(), |v| {
+                v.to_array()
+            })
+        });
+        pushes.write(&mut w)?;
         self.state.moving_bodies.write(&mut w)?;
-        self.state.pending_rebase_contacts.write(&mut w)?;
+        let key = |e: Entity| self.network.keys.get(&e).copied();
+        let mut transitions: Vec<_> = self
+            .state
+            .pending_rebase_contacts
+            .iter()
+            .map(|&(pair, started)| (pair.for_checkpoint(key, Vec2::ZERO), started))
+            .collect();
+        transitions.sort_by_key(|(pair, _)| (key(pair.a), key(pair.b)));
+        transitions.write(&mut w)?;
         self.state.configured.write(&mut w)?;
         self.state.custom_gravity.write(&mut w)?;
         self.state.pixels_per_meter.write(&mut w)?;
@@ -482,12 +487,11 @@ impl BaryxWorld2d {
             }
             w.put(self.state.areas.applied.get(&e).copied())?;
         }
-        let key = |e: Entity| self.network.keys.get(&e).copied();
         let mut contacts: Vec<_> = self
             .state
             .active_contacts
             .values()
-            .map(|p| p.ordered_by(key))
+            .map(|p| p.for_checkpoint(key, Vec2::ZERO))
             .collect();
         contacts.sort_unstable_by_key(|p| (key(p.a), key(p.b), p.is_sensor));
         w.put(contacts)?;

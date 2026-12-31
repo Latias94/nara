@@ -1,3 +1,4 @@
+import package::pbr::vertex::toward_camera;
 import package::core::math::{PI, unit};
 import package::mtoon::bindings::{
     MTOON_DERIVATIVE_TANGENT, MTOON_HAS_MATCAP_TEX, MTOON_HAS_NORMAL_MAP,
@@ -236,7 +237,7 @@ fn mtoon_matcap_uv(n: vec3f, v: vec3f) -> vec2f {
 
 fn mtoon_toon_ramp(no_l: f32, shading_shift: f32, toony: f32) -> f32 {
     let feather = max(1.0 - clamp(toony, 0.0, 1.0), 1e-4);
-    let center = -shading_shift;
+    let center = clamp(-shading_shift, -2.0, 2.0);
     return smoothstep(center - feather, center + feather, no_l);
 }
 
@@ -380,7 +381,7 @@ fn mtoon_shade(
     }
 
     let screen = mtoon_load_screen_indirect_ao(input.position.xy, opaque_depth);
-    let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
+    let v = unit(toward_camera(input.relative), surface.world_normal);
     let lit = mtoon_shade_lit(input, raw_uv, surface, g, anim, v, screen, opaque_depth);
     return apply_fog(lit.color, input.relative);
 }
@@ -401,7 +402,7 @@ fn mtoon_shade_outline(
         return clamp(surface.world_normal * 0.5 + vec3f(0.5), vec3f(0.0), vec3f(1.0));
     }
     let screen = mtoon_load_screen_indirect_ao(input.position.xy, opaque_depth);
-    let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
+    let v = unit(toward_camera(input.relative), surface.world_normal);
     let lit = mtoon_shade_lit(input, raw_uv, surface, g, anim, v, screen, opaque_depth);
     let outline_mix = clamp(mtoon.rim_outline_params.z, 0.0, 1.0);
     let shaded_outline = mtoon.outline_color.rgb * mix(vec3f(1.0), lit.color, outline_mix);

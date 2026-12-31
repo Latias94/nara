@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use nara_ecs::Component;
+use nara_app::{FixedBytes, FixedCheckpoint};
+use nara_ecs::{Component, Entity, World};
 
 /// Grounded grace period refreshed by support during a fixed tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,6 +66,8 @@ impl JumpBuffer {
 }
 
 /// Fixed-step jump timing shared by planar and spatial characters.
+/// Checkpoint registration is opt-in. Portable rollback also needs a matching
+/// participant for this gameplay component in the application's network plan.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JumpTimers {
     pub coyote: CoyoteTimer,
@@ -92,5 +95,44 @@ impl JumpTimers {
         } else {
             false
         }
+    }
+}
+
+impl FixedCheckpoint for JumpTimers {
+    const KEY: &'static str = "nara.jump-timers.v1";
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
+    fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+        out.duration(self.coyote.duration);
+        out.duration(self.coyote.remaining);
+        out.duration(self.buffer.duration);
+        out.duration(self.buffer.remaining);
+    }
+}
+
+#[test]
+fn jump_checkpoint_tracks_both_configuration_and_remaining_time() {
+    let mut world = World::new();
+    let entity = world.spawn_empty().id();
+    let bytes = |timers: JumpTimers| {
+        let mut out = FixedBytes::new(&|_| None);
+        timers.encode(&world, entity, &mut out);
+        out.try_finish().unwrap()
+    };
+    let step = Duration::from_nanos(1);
+    let initial = JumpTimers::new(step, step);
+    let mut supported = initial;
+    let mut buffered = initial;
+    assert!(!supported.tick(step, true, false));
+    assert!(!buffered.tick(step, false, true));
+    for other in [
+        JumpTimers::new(step, step * 2),
+        JumpTimers::new(step * 2, step),
+        supported,
+        buffered,
+    ] {
+        assert!(!initial.same_fixed_state(&other));
+        assert_ne!(bytes(initial), bytes(other));
     }
 }

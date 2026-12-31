@@ -179,13 +179,9 @@ impl BaryxWorld2d {
         out.flag(self.state.custom_gravity);
 
         nara_physics::encode_pending_pushes(&self.state.pending_pushes, out, |v| v.to_array());
-        let transitions: Vec<_> = self
-            .state
-            .pending_rebase_contacts
-            .iter()
-            .map(|&(pair, phase)| (pair.ordered_by(|e| out.order(e)), phase))
-            .collect();
-        nara_physics::encode_contact_transitions(&transitions, out, |v| v.to_array());
+        nara_physics::encode_contact_transitions(&self.state.pending_rebase_contacts, out, |v| {
+            v.to_array()
+        });
         nara_physics::encode_active_contacts(&self.state.active_contacts, out, |v| v.to_array());
         // Active shape-pair refcount state mapped to canonical (entity_order, part_index) pairs.
         let mut shape_key_map: HashMap<ShapeKey2d, (u64, u32)> = HashMap::new();

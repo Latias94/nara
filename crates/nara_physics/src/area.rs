@@ -107,10 +107,14 @@ impl AreaOverlaps {
         order: impl Fn(Entity, Entity) -> K,
         mut transition: impl FnMut(Entity, Entity, bool),
     ) {
-        self.sampled.sort_unstable();
-        self.sampled.dedup();
+        // Discard an unfinished sample if ordering panics. Commit before calling
+        // listeners so unwinding cannot replay a partially delivered sample.
+        let mut next = std::mem::take(&mut self.sampled);
+        self.changed.clear();
+        next.sort_unstable();
+        next.dedup();
         let mut previous = self.previous.iter().copied().peekable();
-        let mut sampled = self.sampled.iter().copied().peekable();
+        let mut sampled = next.iter().copied().peekable();
         while let (Some(&old), Some(&new)) = (previous.peek(), sampled.peek()) {
             match old.cmp(&new) {
                 std::cmp::Ordering::Less => {
@@ -131,11 +135,11 @@ impl AreaOverlaps {
         self.changed.extend(sampled.map(|pair| (pair, true)));
         self.changed
             .sort_unstable_by_key(|&((area, body), _)| (order(area, body), area, body));
+        self.sampled = std::mem::replace(&mut self.previous, next);
+        self.sampled.clear();
         for ((area, body), entered) in self.changed.drain(..) {
             transition(area, body, entered);
         }
-        std::mem::swap(&mut self.previous, &mut self.sampled);
-        self.sampled.clear();
     }
 
     /// Encodes all active overlaps whose entities are tracked by `out` in canonical entity order.
@@ -158,6 +162,45 @@ impl AreaOverlaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_callbacks_leave_no_partial_sample() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut world = nara_ecs::World::new();
+        let [area, a, b] = std::array::from_fn(|_| world.spawn_empty().id());
+        let mut overlaps = AreaOverlaps::default();
+        overlaps.sample(area, a);
+        overlaps.sample(area, b);
+        assert!(
+            catch_unwind(AssertUnwindSafe(
+                || overlaps.finish_sample(|_, _| panic!(), |_, _, _| {})
+            ))
+            .is_err()
+        );
+        overlaps.finish_sample(|_, _| (), |_, _, _| panic!());
+        overlaps.sample(area, a);
+        assert!(
+            catch_unwind(AssertUnwindSafe(
+                || overlaps.finish_sample(|_, _| (), |_, _, _| panic!())
+            ))
+            .is_err()
+        );
+        assert_eq!(overlaps.pairs().collect::<Vec<_>>(), [(area, a)]);
+        let mut events = Vec::new();
+        overlaps.finish_sample(|_, _| (), |a, b, on| events.push((a, b, on)));
+        assert_eq!(events, [(area, a, false)]);
+    }
+
+    #[test]
+    fn invalid_area_inputs_are_inert() {
+        assert_eq!(submerged_fraction(1., 1., 2.), 0.);
+        assert_eq!(submerged_fraction(1., 2., f32::NAN), 0.);
+        assert_eq!(point_acceleration(1., 1., 0., 0.), 0.);
+        assert_eq!(point_acceleration(1., 1., 1., f64::NAN), 0.);
+        assert_eq!(point_acceleration(f32::INFINITY, 0., 1., 2.), 0.);
+        assert_eq!(point_acceleration(-2., 1., 2., 0.), -0.5);
+        assert_eq!(point_acceleration(-2., 0., 0., 0.), -2.);
+    }
 
     #[test]
     fn overlap_samples_coalesce_duplicates_and_preserve_tied_enter_exit_order() {
@@ -188,7 +231,12 @@ mod tests {
 
 /// Vertical fraction of a nonempty world-space AABB below a horizontal fluid surface.
 pub fn submerged_fraction(bottom: f32, top: f32, surface: f32) -> f64 {
-    if surface <= bottom {
+    if !bottom.is_finite()
+        || !top.is_finite()
+        || !surface.is_finite()
+        || bottom >= top
+        || surface <= bottom
+    {
         0.0
     } else if surface >= top {
         1.0
@@ -204,12 +252,31 @@ pub fn point_acceleration(
     min_distance: f32,
     distance: f64,
 ) -> f64 {
+    if !strength.is_finite()
+        || !unit_distance.is_finite()
+        || unit_distance < 0.
+        || !min_distance.is_finite()
+        || min_distance < 0.
+        || !distance.is_finite()
+        || distance < 0.
+    {
+        return 0.;
+    }
     let strength = f64::from(strength);
     if unit_distance == 0.0 {
         strength
     } else {
-        let ratio = f64::from(unit_distance) / distance.max(f64::from(min_distance));
-        strength * ratio * ratio
+        let distance = distance.max(f64::from(min_distance));
+        if distance == 0. {
+            return 0.;
+        }
+        let ratio = f64::from(unit_distance) / distance;
+        let acceleration = strength * ratio * ratio;
+        if acceleration.is_finite() {
+            acceleration
+        } else {
+            0.
+        }
     }
 }
 

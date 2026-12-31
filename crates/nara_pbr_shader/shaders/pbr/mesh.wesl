@@ -4,6 +4,7 @@
 @if(PBR_LIT) import package::pbr::bindings::DIRECTIONAL;
 @if(PBR_LIT && VIEW_CLOUD_SHADOW) import package::pbr::bindings::cloud_shadow_map;
 @if(PBR_LIT) import package::pbr::reflections::ibl_sampler;
+import package::pbr::vertex::toward_camera;
 import package::core::math::unit;
 import package::pbr::bindings::{
     SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, STRAIGHT_BLEND_OUTPUT, USES_SCENE_COLOR, Vertex,
@@ -23,6 +24,7 @@ import package::pbr::fragment::{
 @if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative, punctual_light_relative};
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
+import package::pbr::numeric::{hdr_output, surface_ior};
 @if(CUSTOM_SHADOW_COVERAGE) import package::pbr::hooks::{ShadowCoverageInput, shadow_coverage};
 @if(CUSTOM_SHADOW_COVERAGE) import package::pbr::fragment::{TRIPLANAR, base_color, coverage_value};
 @if(CUSTOM_SHADOW_COVERAGE && !PBR_LIT) import package::pbr::fragment::geometric_normal;
@@ -63,7 +65,7 @@ import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 fn material_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool) -> Varyings {
     @if(PBR_FULL) if nara_spec_tier2 {
         return parallax_varyings(input, surface_index, g, front,
-            select(-view.forward.xyz, -input.relative, view.eye.w != 0.0));
+            toward_camera(input.relative));
     }
     return input;
 }
@@ -184,7 +186,14 @@ fn evaluate_lighting_hook(input: Varyings, raw_uv: vec4f, surface: SurfaceOverri
     ));
 }
 
-fn shade(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
+// Opaque color and MRT replay share this final write. Blending needs the raw
+// radiance until after alpha and any additional volume fog have been applied.
+fn shade(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOverrideOutput,
+    g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
+    return hdr_output(shade_radiance(input, raw_uv, surface_index, surface, g, front, opaque_depth));
+}
+
+fn shade_radiance(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
     let shading = view.reflection_view.z;
     if shading == SHADING_UNLIT {
         return surface.base_color.rgb;
@@ -197,7 +206,7 @@ fn shade(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOve
     }
 
     let screen = load_screen_indirect_ao(input.position.xy, opaque_depth);
-    let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
+    let v = unit(toward_camera(input.relative), surface.world_normal);
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
     @if(PBR_LIT) if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {
         let lit = shade_lit(input, raw_uv, surface_index, surface, g, front, v, screen, opaque_depth);
@@ -224,7 +233,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
     let rough = surface.roughness;
     let ao = surface.ao;
     let n = surface.world_normal;
-    let f0 = material_f0(base, metal, surfaces[surface_index].transmission.y);
+    let f0 = material_f0(base, metal, surface_ior(surfaces[surface_index].transmission.y));
     var transmitted = 0.0;
     @if(PBR_FULL) var anisotropy: AnisotropicLobe;
     @if(PBR_FULL) var subsurface: SubsurfaceLobe;
@@ -510,15 +519,15 @@ fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = material_surface(mapped, input.uv, surface_index, g, front);
     let alpha = surface.base_color.a;
-    return vec4(shade(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
+    return vec4(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
 }
 
 fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
     let flags = surfaces[draws[input.draw_index].surface_index].flags.w;
     if (flags & STRAIGHT_BLEND_OUTPUT) != 0u && color.a > 0.0 {
-        return vec4f(color.rgb / color.a, color.a);
+        return vec4f(hdr_output(color.rgb / color.a), color.a);
     }
-    return color;
+    return vec4f(hdr_output(color.rgb), color.a);
 }
 
 @fragment
@@ -629,8 +638,12 @@ fn clip_depth_coverage(input: Varyings, front: bool) {
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     let surface_index = draws[input.draw_index].surface_index;
     let g = material_gradients_with_bias(input, 0.0);
+    // Only the parallax ray is light-relative. Keep the hook on the camera baseline.
+    @if(PBR_FULL && MATERIAL_HOOKS) let shadow_relative = input.relative +
+        (view.camera_world_origin.xyz - shadow_camera.world_origin.xyz);
+    @if(PBR_FULL && !MATERIAL_HOOKS) let shadow_relative = input.relative;
     @if(PBR_FULL) let mapped = parallax_varyings(input, surface_index, g, front,
-        shadow_camera.light_source.xyz - input.relative * shadow_camera.light_source.w);
+        shadow_camera.light_source.xyz - shadow_relative * shadow_camera.light_source.w);
     @if(!PBR_FULL) let mapped = input;
     // Transmissive shadows also need the authored metallic value for attenuation.
     @if(CUSTOM_SHADOW_COVERAGE && !PBR_TRANSMISSION) clip_custom_coverage(mapped, input.uv, surface_index, g, front);
@@ -736,12 +749,10 @@ fn fs_sky(input: SkyVertex) -> @location(0) vec4<f32> {
     if view.counts.y != 0u {
         let near = view.clip_to_world * vec4(input.clip, 1.0, 1.0);
         let far = view.clip_to_world * vec4(input.clip, 0.0, 1.0);
-        let direction = unit(far.xyz - near.xyz * (far.w / near.w), view.forward.xyz);
+        let direction = unit(far.xyz * near.w - near.xyz * far.w, view.forward.xyz);
         let color = environment(direction);
-        return vec4(color.rgb * (color.a * view.fog.near_center.w), color.a);
+        return vec4(hdr_output(color.rgb * (color.a * view.fog.near_center.w)), color.a);
     }
-    return vec4(
-        view.sky_color.rgb * (view.environment.x * view.sky_color.a * view.fog.near_center.w),
-        view.sky_color.a,
-    );
+    let sky = view.sky_color.rgb * (view.environment.x * view.sky_color.a * view.fog.near_center.w);
+    return vec4(hdr_output(sky), view.sky_color.a);
 }

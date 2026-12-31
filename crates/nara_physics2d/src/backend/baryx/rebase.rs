@@ -230,9 +230,10 @@ impl BaryxWorld2d {
                 .unwrap_or((EntityOrderKey::Runtime(e), None))
         };
         // Stable sort preserves per-(a, b, is_sensor) chronological enter/exit sequence.
-        self.state
-            .pending_rebase_contacts
-            .sort_by_key(|(pair, _)| (order(pair.a), order(pair.b), pair.is_sensor));
+        self.state.pending_rebase_contacts.sort_by_key(|(pair, _)| {
+            let (a, b) = (order(pair.a), order(pair.b));
+            (a.min(b), a.max(b), pair.is_sensor)
+        });
     }
 
     pub(super) fn refresh_contacts(
@@ -369,11 +370,7 @@ impl BaryxWorld2d {
                 {
                     continue;
                 }
-                let (a, b) = if self.body_order_key(entity) <= self.body_order_key(other) {
-                    (entity, other)
-                } else {
-                    (other, entity)
-                };
+                let (a, b) = nara_physics::canonical_entity_pair(entity, other);
                 let is_sensor = self.is_sensor_entity(a) || self.is_sensor_entity(b);
                 if rebase.is_none()
                     && (is_sensor

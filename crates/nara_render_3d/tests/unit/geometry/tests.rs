@@ -58,18 +58,22 @@ fn rounded_primitives_reject_unusable_inputs_and_duplicate_the_uv_seam() {
 
     let sphere = sphere(1.0, 8, 8).unwrap();
     assert_eq!(capsule(1.0, 0.0, 8, 4).unwrap(), sphere);
+    let positions = sphere.positions();
     let uvs = sphere.attributes().tex_coords_0.as_ref().unwrap();
-    for (positions, uvs) in sphere
-        .positions()
+    // 8 north-pole fan vertices + 7 interior rings of 9 seam-duplicated vertices + 8 south-pole vertices.
+    assert_eq!(positions.len(), 8 + 7 * 9 + 8);
+    assert!(positions[..8].iter().all(|&p| p == Vec3::Y));
+    assert!(positions[71..].iter().all(|&p| p == Vec3::NEG_Y));
+    for (ring_pos, ring_uv) in positions[8..71]
         .as_chunks::<9>()
         .0
         .iter()
-        .zip(uvs.as_chunks::<9>().0.iter())
+        .zip(uvs[8..71].as_chunks::<9>().0.iter())
     {
-        assert_eq!(positions[0], positions[8]);
-        assert_eq!(uvs[0].x, 0.0);
-        assert_eq!(uvs[8].x, 1.0);
-        assert_eq!(uvs[0].y, uvs[8].y);
+        assert_eq!(ring_pos[0], ring_pos[8]);
+        assert_eq!(ring_uv[0].x, 0.0);
+        assert_eq!(ring_uv[8].x, 1.0);
+        assert_eq!(ring_uv[0].y, ring_uv[8].y);
     }
 }
 

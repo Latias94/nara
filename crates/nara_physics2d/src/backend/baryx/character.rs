@@ -571,6 +571,15 @@ impl BaryxWorld2d {
     }
 
     pub(super) fn apply_character_pushes(&mut self) {
+        self.state.pending_pushes.sort_unstable_by_key(|p| {
+            p.sort_key(
+                self.state
+                    .bodies
+                    .get(&p.target_entity)
+                    .map(|body| body.order),
+                |v| v.to_array(),
+            )
+        });
         let ppm = self.state.pixels_per_meter;
         let inv_ppm = 1.0 / ppm;
         for PendingCharacterPush {

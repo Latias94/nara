@@ -1,10 +1,9 @@
 //! Multi-slot pure-CPU 3D mesh assembly, compaction, sockets, and GLB export.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
-use glam::DVec3;
 use nara_asset_formats::model::{GlbExportMaterial, GlbExportMesh, MeshAsset, export_scene_to_glb};
-use nara_core::{Aabb3d, Affine3A, Mat4, Vec4};
+use nara_core::{Aabb3d, Affine3A, Mat4};
 
 use crate::builder::{BuiltMesh3d, MeshBuilder3d, budget, gather};
 use crate::{GeometryGenError, Invalid, Result};
@@ -138,6 +137,20 @@ struct SlotEntry {
     builder: MeshBuilder3d,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+    vertices: usize,
+    indices: usize,
+}
+
+impl Counts {
+    fn include(&mut self, part: &MeshBuilder3d) -> Result<()> {
+        self.vertices = self.vertices.saturating_add(part.vertices.len());
+        self.indices = self.indices.saturating_add(part.indices.len());
+        budget(self.vertices, self.indices)
+    }
+}
+
 /// Composes static triangle geometry into named material/shadow slots with optional sockets.
 ///
 /// Reuses [`MeshBuilder3d`] invariants: static triangles only, finite invertible transforms
@@ -146,9 +159,10 @@ struct SlotEntry {
 #[derive(Debug, Clone, Default)]
 pub struct MeshAssembly3d {
     slots: Vec<SlotEntry>,
-    slot_names: BTreeMap<String, AssemblySlotId>,
+    slot_names: HashMap<String, AssemblySlotId>,
     sockets: Vec<AssemblySocket3d>,
-    socket_names: BTreeMap<String, usize>,
+    socket_names: HashMap<String, usize>,
+    totals: Counts,
 }
 
 impl MeshAssembly3d {
@@ -165,7 +179,9 @@ impl MeshAssembly3d {
         }
         let raw = u32::try_from(self.slots.len()).map_err(|_| GeometryGenError::IndexLimit)?;
         let id = AssemblySlotId(raw);
-        self.slot_names.insert(desc.name.clone(), id);
+        self.slots.try_reserve(1)?;
+        self.slot_names.try_reserve(1)?;
+        self.slot_names.insert(copy_name(&desc.name)?, id);
         self.slots.push(SlotEntry {
             id,
             desc,
@@ -212,7 +228,9 @@ impl MeshAssembly3d {
             return Err(GeometryGenError::DuplicateSocketName(socket.name));
         }
         let index = self.sockets.len();
-        self.socket_names.insert(socket.name.clone(), index);
+        self.sockets.try_reserve(1)?;
+        self.socket_names.try_reserve(1)?;
+        self.socket_names.insert(copy_name(&socket.name)?, index);
         self.sockets.push(socket);
         Ok(self)
     }
@@ -225,18 +243,17 @@ impl MeshAssembly3d {
     /// Returns `true` when no slot contains any triangles.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.slots
-            .iter()
-            .all(|entry| entry.builder.indices.is_empty())
+        self.totals.indices == 0
     }
 
-    fn total_counts(&self) -> (usize, usize) {
-        self.slots.iter().fold((0usize, 0usize), |(v, i), entry| {
-            (
-                v.saturating_add(entry.builder.vertices.len()),
-                i.saturating_add(entry.builder.indices.len()),
-            )
-        })
+    fn append_part(&mut self, index: usize, part: MeshBuilder3d) -> Result<&mut Self> {
+        let mut totals = self.totals;
+        totals.include(&part)?;
+        let builder = &mut self.slots[index].builder;
+        let streams = builder.reserve_append(&part)?;
+        builder.append_reserved(part, streams);
+        self.totals = totals;
+        Ok(self)
     }
 
     /// Appends a procedural [`MeshBuilder3d`] into `slot` under `transform`.
@@ -251,19 +268,20 @@ impl MeshAssembly3d {
         transform: Affine3A,
     ) -> Result<&mut Self> {
         let slot_index = self.checked_slot_index(slot)?;
-        validate_affine(transform)?;
-        let mut compacted = compact_builder(&builder, &builder.indices, slot.raw())?;
-        compacted.transform(transform.into())?;
+        let transform = validate_affine(transform)?;
+        self.append_compacted(slot_index, &builder, transform)
+    }
+
+    fn append_compacted(
+        &mut self,
+        slot_index: usize,
+        builder: &MeshBuilder3d,
+        transform: Mat4,
+    ) -> Result<&mut Self> {
+        let mut compacted = compact_builder(builder, &builder.indices, slot_index as u32)?;
+        compacted.transform(transform)?;
         compacted.ensure_tangents()?;
-        let (total_v, total_i) = self.total_counts();
-        budget(
-            total_v.saturating_add(compacted.vertices.len()),
-            total_i.saturating_add(compacted.indices.len()),
-        )?;
-        self.slots[slot_index]
-            .builder
-            .merge(compacted, Affine3A::IDENTITY)?;
-        Ok(self)
+        self.append_part(slot_index, compacted)
     }
 
     /// Appends all drawn triangles of a static `MeshAsset` into `slot` under `transform`.
@@ -275,20 +293,9 @@ impl MeshAssembly3d {
         mesh: &MeshAsset,
         transform: Affine3A,
     ) -> Result<&mut Self> {
-        let slot_index = self.checked_slot_index(slot)?;
-        validate_affine(transform)?;
-        let mut staged = MeshBuilder3d::new();
-        staged.add_mesh(mesh, transform, slot.raw())?;
-        let compacted = compact_builder(&staged, &staged.indices, slot.raw())?;
-        let (total_v, total_i) = self.total_counts();
-        budget(
-            total_v.saturating_add(compacted.vertices.len()),
-            total_i.saturating_add(compacted.indices.len()),
-        )?;
-        self.slots[slot_index]
-            .builder
-            .merge(compacted, Affine3A::IDENTITY)?;
-        Ok(self)
+        let index = self.checked_slot_index(slot)?;
+        let transform = validate_affine(transform)?;
+        self.append_compacted(index, &MeshBuilder3d::from_mesh(mesh)?, transform)
     }
 
     /// Splits a static multi-submesh `MeshAsset` into assembly slots using `slot_for_submesh`.
@@ -310,7 +317,7 @@ impl MeshAssembly3d {
         for ordinal in 0..submesh_count {
             let slot = slot_for_submesh(ordinal)?;
             let slot_index = self.checked_slot_index(slot)?;
-            target_slots.push((slot, slot_index));
+            target_slots.push((slot_index, ordinal));
         }
 
         let mut partitions: Vec<Vec<u32>> = Vec::new();
@@ -323,37 +330,45 @@ impl MeshAssembly3d {
             partition.extend_from_slice(tri);
         }
 
+        // Group touched slots without allocating tree nodes. The ordinal
+        // preserves source order when several submeshes share a slot.
+        target_slots.sort_unstable();
         let mut staged_parts = Vec::new();
-        staged_parts.try_reserve_exact(self.slots.len())?;
-        staged_parts.resize_with(self.slots.len(), || None);
+        staged_parts.try_reserve_exact(submesh_count.min(self.slots.len()))?;
         let mut scratch = PartitionScratch::new(&imported)?;
-        let (mut total_v, mut total_i) = self.total_counts();
-        for ((slot, slot_index), indices) in target_slots.into_iter().zip(partitions) {
-            if indices.is_empty() {
-                continue;
+        let mut totals = self.totals;
+        for group in target_slots.chunk_by(|a, b| a.0 == b.0) {
+            let slot_index = group[0].0;
+            let mut builder = MeshBuilder3d::new();
+            for &(_, ordinal) in group {
+                let indices = &partitions[ordinal];
+                if indices.is_empty() {
+                    continue;
+                }
+                let mut compacted =
+                    scratch.compact(&imported, indices, self.slots[slot_index].id.raw())?;
+                compacted.transform(transform.into())?;
+                compacted.ensure_tangents()?;
+                totals.include(&compacted)?;
+                let streams = builder.reserve_append(&compacted)?;
+                builder.append_reserved(compacted, streams);
             }
-            let mut compacted = scratch.compact(&imported, &indices, slot.raw())?;
-            compacted.transform(transform.into())?;
-            compacted.ensure_tangents()?;
-            total_v = total_v.saturating_add(compacted.vertices.len());
-            total_i = total_i.saturating_add(compacted.indices.len());
-            budget(total_v, total_i)?;
-            let builder = staged_parts[slot_index].get_or_insert_with(MeshBuilder3d::new);
-            builder.merge(compacted, Affine3A::IDENTITY)?;
+            if !builder.indices.is_empty() {
+                staged_parts.push((slot_index, builder));
+            }
         }
         let mut reserved = Vec::new();
-        reserved.try_reserve_exact(submesh_count.min(self.slots.len()))?;
-        for (slot_index, part) in staged_parts.into_iter().enumerate() {
-            if let Some(part) = part {
-                let streams = self.slots[slot_index].builder.reserve_append(&part)?;
-                reserved.push((slot_index, part, streams));
-            }
+        reserved.try_reserve_exact(staged_parts.len())?;
+        for (slot_index, part) in staged_parts {
+            let streams = self.slots[slot_index].builder.reserve_append(&part)?;
+            reserved.push((slot_index, part, streams));
         }
         for (slot_index, part, streams) in reserved {
             self.slots[slot_index]
                 .builder
                 .append_reserved(part, streams);
         }
+        self.totals = totals;
         Ok(self)
     }
 
@@ -367,75 +382,88 @@ impl MeshAssembly3d {
     pub fn merge(&mut self, other: &Self, transform: Affine3A) -> Result<&mut Self> {
         validate_affine(transform)?;
 
-        // Phase 1: Validate all slot and socket conflicts without mutating `self`.
-        let mut new_slots: Vec<AssemblySlotDesc> = Vec::new();
-        let mut slot_mapping: Vec<(usize, AssemblySlotId)> = Vec::with_capacity(other.slots.len());
-        let mut next_slot_raw = self.slots.len();
-        for entry in &other.slots {
-            if let Some(&existing_id) = self.slot_names.get(&entry.desc.name) {
-                if self.slots[existing_id.0 as usize].desc != entry.desc {
-                    return Err(GeometryGenError::DuplicateSlotName(entry.desc.name.clone()));
-                }
-                slot_mapping.push((existing_id.0 as usize, existing_id));
-            } else {
-                let raw = u32::try_from(next_slot_raw).map_err(|_| GeometryGenError::IndexLimit)?;
-                let id = AssemblySlotId(raw);
-                next_slot_raw += 1;
-                new_slots.push(entry.desc.clone());
-                slot_mapping.push((raw as usize, id));
-            }
-        }
-
-        let mut transformed_sockets = Vec::with_capacity(other.sockets.len());
+        // Each source name is unique, so each destination is reserved once.
+        // Keep new slots private until all transforms and allocations succeed.
+        let mut totals = self.totals;
+        let mut additions = Vec::new();
+        let mut reserved = Vec::new();
+        let mut sockets = Vec::new();
+        sockets.try_reserve_exact(other.sockets.len())?;
         for socket in &other.sockets {
             if self.socket_names.contains_key(&socket.name) {
-                return Err(GeometryGenError::DuplicateSocketName(socket.name.clone()));
+                return Err(GeometryGenError::DuplicateSocketName(copy_name(
+                    &socket.name,
+                )?));
             }
             let combined = transform * socket.transform;
             validate_affine(combined)?;
-            transformed_sockets.push(AssemblySocket3d {
-                name: socket.name.clone(),
-                transform: combined,
-            });
+            sockets.push((
+                copy_name(&socket.name)?,
+                AssemblySocket3d::new(copy_name(&socket.name)?, combined),
+            ));
         }
-
-        // Phase 2: Stage transformed geometry and check total vertex/index budgets.
-        let (mut total_v, mut total_i) = self.total_counts();
-        let mut staged_geometry: Vec<(usize, MeshBuilder3d)> = Vec::new();
-        for (entry, &(target_index, target_id)) in other.slots.iter().zip(&slot_mapping) {
-            if entry.builder.indices.is_empty() {
-                continue;
+        for entry in &other.slots {
+            let existing = self.slot_id(&entry.desc.name);
+            let id = if let Some(id) = existing {
+                if self.slots[id.0 as usize].desc != entry.desc {
+                    return Err(GeometryGenError::DuplicateSlotName(copy_name(
+                        &entry.desc.name,
+                    )?));
+                }
+                id
+            } else {
+                let index = self
+                    .slots
+                    .len()
+                    .checked_add(additions.len())
+                    .ok_or(GeometryGenError::IndexLimit)?;
+                AssemblySlotId(u32::try_from(index).map_err(|_| GeometryGenError::IndexLimit)?)
+            };
+            let mut part = MeshBuilder3d::new();
+            if !entry.builder.indices.is_empty() {
+                part = compact_builder(&entry.builder, &entry.builder.indices, id.raw())?;
+                part.transform(transform.into())?;
+                part.ensure_tangents()?;
+                totals.include(&part)?;
             }
-            let mut part =
-                compact_builder(&entry.builder, &entry.builder.indices, target_id.raw())?;
-            part.transform(transform.into())?;
-            part.ensure_tangents()?;
-            total_v = total_v.saturating_add(part.vertices.len());
-            total_i = total_i.saturating_add(part.indices.len());
-            budget(total_v, total_i)?;
-            staged_geometry.push((target_index, part));
+            if existing.is_some() {
+                let index = id.0 as usize;
+                let streams = self.slots[index].builder.reserve_append(&part)?;
+                reserved.try_reserve(1)?;
+                reserved.push((index, part, streams));
+            } else {
+                additions.try_reserve(1)?;
+                additions.push((
+                    copy_name(&entry.desc.name)?,
+                    SlotEntry {
+                        id,
+                        desc: AssemblySlotDesc {
+                            name: copy_name(&entry.desc.name)?,
+                            ..entry.desc
+                        },
+                        builder: part,
+                    },
+                ));
+            }
         }
+        self.slots.try_reserve(additions.len())?;
+        self.slot_names.try_reserve(additions.len())?;
+        self.sockets.try_reserve(sockets.len())?;
+        self.socket_names.try_reserve(sockets.len())?;
 
-        // Phase 3: Commit validated slots, geometry, and sockets.
-        for desc in new_slots {
-            let id = AssemblySlotId(self.slots.len() as u32);
-            self.slot_names.insert(desc.name.clone(), id);
-            self.slots.push(SlotEntry {
-                id,
-                desc,
-                builder: MeshBuilder3d::new(),
-            });
+        // Commit only moves and writes to reserved storage.
+        for (index, part, streams) in reserved {
+            self.slots[index].builder.append_reserved(part, streams);
         }
-        for (target_index, part) in staged_geometry {
-            self.slots[target_index]
-                .builder
-                .merge(part, Affine3A::IDENTITY)?;
+        for (name, entry) in additions {
+            self.slot_names.insert(name, entry.id);
+            self.slots.push(entry);
         }
-        for socket in transformed_sockets {
-            let index = self.sockets.len();
-            self.socket_names.insert(socket.name.clone(), index);
+        for (name, socket) in sockets {
+            self.socket_names.insert(name, self.sockets.len());
             self.sockets.push(socket);
         }
+        self.totals = totals;
         Ok(self)
     }
 
@@ -531,6 +559,13 @@ pub fn export_assembly_to_glb_default(assembly: &BuiltAssembly3d) -> Result<Vec<
     })
 }
 
+fn copy_name(name: &str) -> Result<String> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(name.len())?;
+    copy.push_str(name);
+    Ok(copy)
+}
+
 fn validate_name(name: &str, message: &'static str) -> Result<()> {
     if name.trim().is_empty() {
         return Err(Invalid(message));
@@ -540,11 +575,8 @@ fn validate_name(name: &str, message: &'static str) -> Result<()> {
 
 fn validate_affine(transform: Affine3A) -> Result<Mat4> {
     let matrix: Mat4 = transform.into();
-    let wide = matrix.as_dmat4();
-    let det = wide.determinant();
-    if !matrix.is_finite() || matrix.row(3) != Vec4::W || !det.is_finite() || det == 0.0 {
-        return Err(Invalid("expected an invertible finite affine transform"));
-    }
+    crate::triangle::checked_affine_determinant(&matrix)
+        .ok_or(Invalid("expected an invertible finite affine transform"))?;
     Ok(matrix)
 }
 
@@ -587,26 +619,7 @@ impl PartitionScratch {
         if indices.is_empty() || !indices.len().is_multiple_of(3) {
             return Err(GeometryGenError::UnsupportedMesh);
         }
-        for (tri_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
-            let [a, b, c] = *tri;
-            let va = source
-                .vertices
-                .get(a as usize)
-                .ok_or(Invalid("index out of bounds"))?;
-            let vb = source
-                .vertices
-                .get(b as usize)
-                .ok_or(Invalid("index out of bounds"))?;
-            let vc = source
-                .vertices
-                .get(c as usize)
-                .ok_or(Invalid("index out of bounds"))?;
-            let cross = (vb.position.as_dvec3() - va.position.as_dvec3())
-                .cross(vc.position.as_dvec3() - va.position.as_dvec3());
-            if !cross.is_finite() || cross == DVec3::ZERO {
-                return Err(GeometryGenError::DegenerateTriangle(tri_idx));
-            }
-        }
+        crate::builder::validate_triangles(&source.vertices, indices)?;
 
         self.generation += 1;
         let generation = self.generation;
@@ -657,4 +670,85 @@ impl PartitionScratch {
             seams,
         })
     }
+}
+
+#[test]
+fn late_merge_capacity_failure_keeps_slots_sockets_and_counts() {
+    let mut base = MeshAssembly3d::new();
+    let mut other = MeshAssembly3d::new();
+    let quad = crate::quad(nara_core::Vec2::ONE).unwrap();
+    let id = base.add_slot(AssemblySlotDesc::new("existing")).unwrap();
+    base.add_mesh(id, &quad, Affine3A::IDENTITY).unwrap();
+    base.add_mesh_by_submesh(&quad, Affine3A::IDENTITY, |_| Ok(id))
+        .unwrap();
+    assert_eq!(
+        base.totals,
+        Counts {
+            vertices: 8,
+            indices: 12
+        }
+    );
+    for name in ["existing", "new"] {
+        let slot = other.add_slot(AssemblySlotDesc::new(name)).unwrap();
+        other.add_mesh(slot, &quad, Affine3A::IDENTITY).unwrap();
+    }
+    other
+        .add_socket(AssemblySocket3d::new("extra", Affine3A::IDENTITY))
+        .unwrap();
+    let before = base.build_parts().unwrap();
+    let initial = base.totals;
+    // Simulate the last available quad without allocating a million vertices.
+    for counts in [
+        Counts {
+            vertices: crate::MAX_VERTICES - 4,
+            ..initial
+        },
+        Counts {
+            indices: crate::MAX_INDICES - 6,
+            ..initial
+        },
+    ] {
+        base.totals = counts;
+        assert!(matches!(
+            base.merge(&other, Affine3A::IDENTITY),
+            Err(GeometryGenError::Capacity("runtime mesh"))
+        ));
+        assert_eq!(base.totals, counts);
+        assert_eq!(base.build_parts().unwrap(), before);
+        assert_eq!(base.slot_id("new"), None);
+        assert!(base.socket_names.is_empty());
+    }
+    base.totals = initial;
+    base.merge(&other, Affine3A::IDENTITY).unwrap();
+    assert_eq!(
+        base.totals,
+        Counts {
+            vertices: 16,
+            indices: 24
+        }
+    );
+}
+
+#[test]
+fn late_submesh_capacity_failure_keeps_prepopulated_slots() {
+    let mut source = MeshAssembly3d::new();
+    let quad = crate::quad(nara_core::Vec2::ONE).unwrap();
+    for name in ["left", "right", "top"] {
+        let id = source.add_slot(AssemblySlotDesc::new(name)).unwrap();
+        source.add_mesh(id, &quad, Affine3A::IDENTITY).unwrap();
+    }
+    let mesh = source.build_combined().unwrap().mesh;
+    let mut target = MeshAssembly3d::new();
+    let [first, _, last] = ["first", "empty", "last"]
+        .map(|name| target.add_slot(AssemblySlotDesc::new(name)).unwrap());
+    target.add_mesh(last, &quad, Affine3A::IDENTITY).unwrap();
+    let before = target.build_parts().unwrap();
+    target.totals.vertices = crate::MAX_VERTICES - 8;
+    let counts = target.totals;
+    assert!(matches!(
+        target.add_mesh_by_submesh(&mesh, Affine3A::IDENTITY, |i| Ok([last, first, last][i])),
+        Err(GeometryGenError::Capacity("runtime mesh"))
+    ));
+    assert_eq!(target.totals, counts);
+    assert_eq!(target.build_parts().unwrap(), before);
 }

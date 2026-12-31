@@ -1,5 +1,6 @@
 import package::pbr::bindings::{surfaces, draws, view};
 import package::pbr::brdf::fresnel;
+import package::pbr::numeric::{finite_scalar, surface_ior};
 import package::pbr::fragment::{MaterialGradients, material_coordinates, sample_scalar_map};
 import package::pbr::reflections::ibl_sampler;
 import package::pbr::vertex::Varyings;
@@ -10,11 +11,11 @@ import package::pbr::vertex::Varyings;
 fn transmission_uv(attachment_uv: vec2f) -> vec2f {
     let inset = view.attachment_inverse_size.xy * 0.5;
     let bounds = view.scene_color_bounds;
-    return (attachment_uv - bounds.xy + inset) / (bounds.zw - bounds.xy + 2.0 * inset);
+    return (attachment_uv - bounds.xy + inset) / max(bounds.zw - bounds.xy + 2.0 * inset, vec2f(1e-8));
 }
 
 fn transmission_amount(input: Varyings, surface_index: u32, g: MaterialGradients) -> f32 {
-    return clamp(surfaces[surface_index].transmission.x * sample_scalar_map(
+    return clamp(finite_scalar(surfaces[surface_index].transmission.x, 0.0) * sample_scalar_map(
         surfaces[surface_index].layer_sources[3], material_coordinates(input, surface_index, g, 10u),
     ), 0.0, 1.0);
 }
@@ -22,7 +23,7 @@ fn transmission_amount(input: Varyings, surface_index: u32, g: MaterialGradients
 fn transmit_scene(input: Varyings, surface_index: u32, g: MaterialGradients, geometric: vec3f,
     n: vec3f, v: vec3f, roughness: f32, base: vec3f, f0: vec3f, front_scattering: vec3f,
 ) -> vec3f {
-    let ior = surfaces[surface_index].transmission.y;
+    let ior = surface_ior(surfaces[surface_index].transmission.y);
     // The explicit zero IOR is a perfect dielectric reflector.
     if ior == 0.0 {
         return vec3f(0.0);
@@ -38,7 +39,7 @@ fn transmit_scene(input: Varyings, surface_index: u32, g: MaterialGradients, geo
     let path = world_thickness / max(-dot(boundary, ray), 0.001);
     let exit = view.world_to_clip * vec4f(input.relative + ray * path, 1.0);
     var uv = transmission_uv(input.position.xy * view.attachment_inverse_size.xy);
-    if exit.w > 0.0 {
+    if exit.w > 1e-8 {
         uv = exit.xy / exit.w * vec2f(0.5, -0.5) + 0.5;
     }
     let max_level = f32(textureNumLevels(scene_color_image) - 1u);
@@ -48,7 +49,7 @@ fn transmit_scene(input: Varyings, surface_index: u32, g: MaterialGradients, geo
     let background = textureSampleLevel(scene_color_image, sampler_binding, clamp(uv, vec2f(0.0), vec2f(1.0)), lod).rgb;
     var attenuation = vec3f(1.0);
     if path > 0.0 && surfaces[surface_index].transmission.w > 0.0 {
-        let optical_depth = min(path * surfaces[surface_index].transmission.w, 1e6);
+        let optical_depth = clamp(path * surfaces[surface_index].transmission.w, 1e-12, 1e6);
         attenuation = pow(clamp(surfaces[surface_index].attenuation.rgb, vec3f(0.0), vec3f(1.0)), vec3f(optical_depth));
     }
     let reflectance = select(fresnel(f0, clamp(dot(n, v), 0.0, 1.0)), f0, ior == 1.0);

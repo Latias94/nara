@@ -145,20 +145,28 @@ pub(crate) struct PendingPush {
 }
 
 #[cfg(feature = "rapier")]
+impl PendingPush {
+    fn resolve(
+        &self,
+        target_entity: nara_ecs::Entity,
+    ) -> nara_physics::PendingCharacterPush<Vector> {
+        nara_physics::PendingCharacterPush {
+            target_entity,
+            local_point: self.local_point,
+            direction: self.direction,
+            velocity: self.velocity,
+            push: self.push,
+        }
+    }
+}
+
+#[cfg(feature = "rapier")]
 impl RapierWorld2d {
     pub(crate) fn encode_pending_pushes(&self, out: &mut nara_app::FixedBytes<'_>) {
         let pushes: Vec<_> = self
             .pending_pushes
             .iter()
-            .filter_map(|pending| {
-                Some(nara_physics::PendingCharacterPush {
-                    target_entity: self.collider_entity(pending.handle)?,
-                    local_point: pending.local_point,
-                    direction: pending.direction,
-                    velocity: pending.velocity,
-                    push: pending.push,
-                })
-            })
+            .filter_map(|p| Some(p.resolve(self.collider_entity(p.handle)?)))
             .collect();
         nara_physics::encode_pending_pushes(&pushes, out, |v| v.to_array());
     }
@@ -211,6 +219,13 @@ impl RapierWorld2d {
     }
 
     pub(crate) fn apply_character_pushes(&mut self) {
+        self.pending_pushes.sort_unstable_by_key(|p| {
+            let &entity = self.collider_entities.get(&p.handle)?;
+            Some(
+                p.resolve(entity)
+                    .sort_key(self.bodies.get(&entity)?.order, |v| v.to_array()),
+            )
+        });
         for PendingPush {
             local_point,
             handle,
@@ -241,5 +256,123 @@ impl RapierWorld2d {
                 body.apply_impulse(direction * impulse, true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod push_tests {
+    use crate::{
+        Collider2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d, Velocity2d, backend::WorldInner2d,
+    };
+    use nara_app::{App, FixedBytes, FixedTime};
+    use nara_core::Vec2;
+    use nara_physics::{CharacterPush, PendingCharacterPush, PhysicsBackend};
+    use nara_scene::spatial::{SpatialPlugin, Transform};
+
+    fn enqueue(world: &mut PhysicsWorld2d, p: PendingCharacterPush<Vec2>) {
+        match &mut world.inner {
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(w) => w.enqueue_test_push(p),
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(w) => {
+                let entry = &w.bodies[&p.target_entity];
+                let hit = super::PushHit {
+                    handle: entry.collider.as_ref().unwrap().handle,
+                    normal: crate::native_vector(-p.direction),
+                    point: *w.native.bodies[entry.handle].position()
+                        * crate::native_vector(p.local_point),
+                    velocity: crate::native_vector(p.velocity),
+                };
+                w.push_hits(p.push, &[hit]);
+            }
+        }
+    }
+
+    fn check_permutations(backend: PhysicsBackend) {
+        let run = |indices: [usize; 5]| {
+            let mut app = App::new();
+            app.add_plugins((SpatialPlugin, Physics2dPlugin::with_backend(backend)))
+                .unwrap();
+            let ecs = app.world_mut().unwrap();
+            ecs.resource_mut::<PhysicsWorld2d>()
+                .set_gravity(Vec2::ZERO)
+                .unwrap();
+            let [a, b, other] = [0., 10., 20.].map(|x| {
+                ecs.spawn((
+                    RigidBody2d::Dynamic,
+                    Collider2d::Box {
+                        half_extents: Vec2::splat(0.5),
+                    },
+                    Transform::from_xyz(x, 0., 0.),
+                    Velocity2d::default(),
+                ))
+                .id()
+            });
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let world = app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<PhysicsWorld2d>()
+                .into_inner();
+            let push = |target_entity, speed: f32, y, character_mass| PendingCharacterPush {
+                target_entity,
+                local_point: Vec2::Y * y,
+                direction: Vec2::X * speed.signum(),
+                velocity: Vec2::X * speed,
+                push: CharacterPush {
+                    character_mass,
+                    ..Default::default()
+                },
+            };
+            let pushes = [
+                push(a, 2., 0., 1.),
+                push(a, 4., 0., 1.),
+                push(a, -1., 0.25, 0.25),
+                push(b, -3., -0.5, 4.),
+                push(b, 1., 0.5, 0.125),
+            ];
+            let digest = |physics: &PhysicsWorld2d, ids: &[_]| {
+                let ordinal = |e| [b, a].iter().position(|&id| e == id).map(|i| i as u64);
+                let mut bytes = FixedBytes::new(&ordinal);
+                physics.encode_solver_state(ids, &mut bytes);
+                bytes.try_finish().unwrap()
+            };
+            let empty = digest(world, &[b, a]);
+            for i in indices {
+                enqueue(world, pushes[i]);
+            }
+            let checkpoint = digest(world, &[b, a]);
+            assert_ne!(checkpoint, empty);
+            if backend == PhysicsBackend::Rapier {
+                enqueue(world, push(other, 8., 0., 1.));
+                assert_eq!(checkpoint, digest(world, &[b, other, a]));
+            }
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let velocities = [a, b].map(|e| {
+                let v = app.world().get::<Velocity2d>(e).unwrap();
+                assert!(v.linear.is_finite() && v.linear.x != 0.);
+                (v.linear.to_array().map(f32::to_bits), v.angular.to_bits())
+            });
+            (checkpoint, velocities)
+        };
+        let expected = run([0, 1, 2, 3, 4]);
+        for order in [
+            [4, 3, 2, 1, 0],
+            [1, 0, 2, 3, 4],
+            [3, 1, 4, 2, 0],
+            [2, 4, 0, 3, 1],
+        ] {
+            assert_eq!(run(order), expected);
+        }
+    }
+    #[cfg(feature = "rapier")]
+    #[test]
+    fn rapier_push_permutations_match_checkpoint_and_next_tick() {
+        check_permutations(PhysicsBackend::Rapier);
+    }
+    #[cfg(feature = "baryx")]
+    #[test]
+    fn baryx_push_permutations_match_checkpoint_and_next_tick() {
+        check_permutations(PhysicsBackend::Baryx);
     }
 }

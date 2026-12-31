@@ -12,6 +12,7 @@ import package::pbr::bindings::{
 };
 import package::pbr::fragment::{MaterialGradients, material_gradients, material_gradients_with_bias};
 import package::pbr::hooks::SurfaceOverrideOutput;
+import package::pbr::numeric::hdr_output;
 import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 
 @if(MTOON_OUTLINE)
@@ -59,7 +60,7 @@ fn mtoon_outline_varyings(
         let proj_up = raw_up - cam_fwd * dot(raw_up, cam_fwd);
         let view_x_scale = max(length(proj_right), 1e-4);
         let view_y_scale = max(length(proj_up), 1e-4);
-        let aspect = view_y_scale / view_x_scale;
+        let aspect = max(view_y_scale / view_x_scale, 1e-6);
         let cam_right = proj_right / view_x_scale;
         let cam_up = proj_up / view_y_scale;
         let n_screen = vec2f(dot(cam_right, n), dot(cam_up, n));
@@ -189,7 +190,14 @@ fn lit_material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: M
     return surface;
 }
 
-fn shade(
+// Opaque color and MRT replay share this final write. Blending needs the raw
+// radiance until after alpha and any additional volume fog have been applied.
+fn shade(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOverrideOutput,
+    g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
+    return hdr_output(shade_radiance(input, raw_uv, surface_index, surface, g, front, opaque_depth));
+}
+
+fn shade_radiance(
     input: Varyings,
     raw_uv: vec4f,
     surface_index: u32,
@@ -263,14 +271,14 @@ fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = material_surface(mapped, input.uv, surface_index, g, front);
     let alpha = surface.base_color.a;
-    return vec4f(shade(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
+    return vec4f(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
 }
 
 fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
     if (mtoon.flags.w & STRAIGHT_BLEND_OUTPUT) != 0u && color.a > 0.0 {
-        return vec4f(color.rgb / color.a, color.a);
+        return vec4f(hdr_output(color.rgb / color.a), color.a);
     }
-    return color;
+    return vec4f(hdr_output(color.rgb), color.a);
 }
 
 @fragment

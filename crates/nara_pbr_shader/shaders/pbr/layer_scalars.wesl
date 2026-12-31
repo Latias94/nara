@@ -3,6 +3,7 @@ import package::pbr::bindings::{ScalarSource, layer_scalars};
 // Address the original mip before translating to the linear atlas. Filter footprints
 // can cross a source edge without reading texels from another source or mip.
 fn scalar_address(pixel: i32, size: i32, mode: u32) -> i32 {
+    if size <= 1 { return 0; }
     if mode == 0u {
         return clamp(pixel, 0, size - 1);
     }
@@ -17,7 +18,7 @@ fn scalar_texel(pixel: vec2i, extent: vec2u, start: u32, source: ScalarSource) -
     let component = (source.filters >> 4u) & 3u;
     let wide = (source.filters & 64u) != 0u;
     let lanes = select(4u, 2u, wide);
-    let pixels = (source.filters >> 7u) & 7u;
+    let pixels = max((source.filters >> 7u) & 7u, 1u);
     let words = (source.filters >> 10u) & 3u;
     let atlas = textureDimensions(layer_scalars);
     let row_words = (extent.x + pixels - 1u) / pixels * words;
@@ -33,7 +34,7 @@ fn scalar_texel(pixel: vec2i, extent: vec2u, start: u32, source: ScalarSource) -
 fn scalar_mip(source: ScalarSource, uv: vec2f, level: u32, linear: bool) -> f32 {
     var size = vec2u(source.width, source.height);
     var start = source.first_texel;
-    let pixels = (source.filters >> 7u) & 7u;
+    let pixels = max((source.filters >> 7u) & 7u, 1u);
     let words = (source.filters >> 10u) & 3u;
     for (var mip = 0u; mip < level; mip += 1u) {
         start += ((size.x + pixels - 1u) / pixels) * words * size.y;
@@ -57,7 +58,7 @@ fn scalar_mip(source: ScalarSource, uv: vec2f, level: u32, linear: bool) -> f32 
 }
 
 fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
-    if source.mip_count == 0u {
+    if source.mip_count == 0u || source.width == 0u || source.height == 0u {
         return 1.0;
     }
     let linear = (source.filters & select(2u, 1u, lod <= 0.0)) != 0u;
@@ -86,7 +87,7 @@ fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradi
     let dy = length(gradient_y * size);
     let major = max(dx, dy);
     let minor = max(min(dx, dy), 1.0);
-    let taps = min(source.filters >> 16u, max(1u, u32(ceil(major / minor))));
+    let taps = max(1u, min(source.filters >> 16u, u32(ceil(major / minor))));
     let lod = log2(max(major / f32(taps), 1e-6)) + lod_bias;
     let axis = select(gradient_y, gradient_x, dx >= dy);
     var sum = 0.0;

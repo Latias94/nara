@@ -1,9 +1,10 @@
 import package::core::math::{PI, unit};
 import package::pbr::bindings::surfaces;
-import package::pbr::brdf::{BrdfTerms, brdf_terms, fresnel};
+import package::pbr::brdf::{BrdfTerms, brdf_terms, fresnel, ggx_distribution};
 import package::pbr::fragment::{MaterialGradients, material_coordinates, sample_scalar_map, tangent_frame};
 import package::pbr::ibl::{EnvironmentSpecular, brdf_lookup, environment_radiance};
 import package::pbr::vertex::Varyings;
+import package::pbr::numeric::{finite_rgb, finite_scalar};
 
 struct AnisotropicLobe {
     frame: mat3x3f,
@@ -14,7 +15,7 @@ struct AnisotropicLobe {
 fn anisotropic_lobe(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool, n: vec3f, rough: f32) -> AnisotropicLobe {
     let alpha = rough * rough;
     var lobe = AnisotropicLobe(mat3x3f(), vec2f(alpha), false);
-    var strength = surfaces[surface_index].anisotropy_height.x;
+    var strength = saturate(finite_scalar(surfaces[surface_index].anisotropy_height.x, 0.0));
     if strength <= 0.0 {
         return lobe;
     }
@@ -29,7 +30,7 @@ fn anisotropic_lobe(input: Varyings, surface_index: u32, g: MaterialGradients, f
         strength *= sample_scalar_map(surfaces[surface_index].layer_sources[8], coord);
     }
     let frame = tangent_frame(input, surface_index, g, front, n, 13u, coord);
-    let angle = surfaces[surface_index].anisotropy_height.y;
+    let angle = finite_scalar(surfaces[surface_index].anisotropy_height.y, 0.0);
     let cs = cos(angle);
     let sn = sin(angle);
     direction = vec2f(cs * direction.x - sn * direction.y, sn * direction.x + cs * direction.y);
@@ -101,13 +102,13 @@ struct SubsurfaceLobe {
 
 fn subsurface_lobe(input: Varyings, surface_index: u32, g: MaterialGradients) -> SubsurfaceLobe {
     var amount = 0.0;
-    let radius = surfaces[surface_index].anisotropy_height.w;
+    let radius = max(finite_scalar(surfaces[surface_index].anisotropy_height.w, 0.0), 0.0);
     if surfaces[surface_index].subsurface.w > 0.0 && radius > 0.0 {
         amount = clamp(surfaces[surface_index].subsurface.w * sample_scalar_map(
             surfaces[surface_index].layer_sources[5], material_coordinates(input, surface_index, g, 12u),
         ), 0.0, 1.0);
     }
-    return SubsurfaceLobe(surfaces[surface_index].subsurface.rgb, amount, radius / (1.0 + radius));
+    return SubsurfaceLobe(saturate(finite_rgb(surfaces[surface_index].subsurface.rgb, vec3f(0.0))), finite_scalar(amount, 0.0), radius / (1.0 + radius));
 }
 
 fn direct_tier2(base: vec3f, f0: vec3f, metal: f32, rough: f32, n: vec3f, v: vec3f, l: vec3f,
@@ -130,13 +131,12 @@ fn direct_tier2(base: vec3f, f0: vec3f, metal: f32, rough: f32, n: vec3f, v: vec
         * (vec3f(1.0) - fresnel(f0, clamp(no_v, 0.0, 1.0)));
     let diffuse_light = diffuse * mix((vec3f(1.0) - f) * no_l,
         through * subsurface.tint * (wrapped + backlit), subsurface.amount);
-    let no_h = dot(n, h);
+    let no_h = saturate(dot(n, h));
     if !(no_l > 0.0 && n_dot_v > 0.0 && no_h > 0.0) {
         return BrdfTerms(diffuse_light, vec3f(0.0));
     }
     let a2 = pow(rough, 4.0);
-    let d = (no_h * a2 - no_h) * no_h + 1.0;
-    var distribution = a2 / (PI * d * d);
+    var distribution = ggx_distribution(no_h, a2);
     var smith_v = sqrt(no_v * no_v * (1.0 - a2) + a2);
     var smith_l = sqrt(no_l * no_l * (1.0 - a2) + a2);
     if anisotropy.enabled {
@@ -144,7 +144,7 @@ fn direct_tier2(base: vec3f, f0: vec3f, metal: f32, rough: f32, n: vec3f, v: vec
         let alpha = anisotropy.alpha;
         let stretched_h = vec3f((basis * h).xy / alpha, no_h);
         let e = max(dot(stretched_h, stretched_h), 0.0001);
-        distribution = 1.0 / (PI * alpha.x * alpha.y * e * e);
+        distribution = 1.0 / max(PI * alpha.x * alpha.y * e * e, 1e-12);
         smith_v = length(vec3f((basis * v).xy * alpha, no_v));
         smith_l = length(vec3f((basis * l).xy * alpha, no_l));
     }

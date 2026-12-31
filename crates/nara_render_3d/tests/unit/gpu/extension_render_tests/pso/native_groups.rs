@@ -198,9 +198,22 @@ impl Wake for CompileFinished {
 #[ignore = "requires a native WGPU adapter"]
 fn failed_native_prewarm_yields_one_frame_and_expires_after_reporting() {
     let gpu = request_gpu();
-    let compiled = compiled_shader();
-    let material = MaterialPipelineKey::custom(&compiled);
-    let pass = mesh_variant(wgpu::TextureFormat::Depth32Float, false);
+    // Pair a FullPbr shader with an UnlitCustom pipeline key so per-pipeline admission succeeds
+    // on a valid color target while the background wgpu validation fails on the mismatched layout.
+    let compiled = Arc::new(
+        compile_material_3d(
+            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 1.0, 0.0); }",
+            None,
+            Material3dOptions {
+                tier: MaterialLayoutTier::FullPbr,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut material = MaterialPipelineKey::custom(&compiled);
+    material.tier = MaterialLayoutTier::UnlitCustom;
+    let pass = mesh_variant(wgpu::TextureFormat::Rgba16Float, false);
     let group_key = GroupKey {
         material: material.clone(),
         passes: PassSet(HashSet::from([pass])),

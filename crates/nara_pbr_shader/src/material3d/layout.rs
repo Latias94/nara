@@ -8,44 +8,85 @@ pub struct CustomMaterialTextureBinding {
     pub sampler_binding: Option<u32>,
 }
 
-struct TextureLayout {
-    textures: Vec<u32>,
-    samplers: Vec<u32>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum TextureLayoutError {
+    #[error("unsupported custom shader resource kind")]
+    UnsupportedResource,
+    #[error("incompatible custom shader sampler layout")]
+    SamplerLayout,
+    #[error("missing custom shader texture binding {0}")]
+    MissingBinding(u32),
+    #[error("incompatible custom shader texture count")]
+    TextureCount,
+    #[error("duplicate custom shader texture slot {0}")]
+    DuplicateSlot(u32),
+    #[error("custom shader texture slot overflow at {0}")]
+    SlotOverflow(u32),
+}
+
+impl From<TextureLayoutError> for String {
+    fn from(error: TextureLayoutError) -> Self {
+        error.to_string()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct TextureLayout {
+    pairs: Vec<(u32, Option<u32>)>,
+    shared: Option<u32>,
+    has_unsupported_resource: bool,
 }
 
 impl TextureLayout {
-    fn collect(layout: &Material3dResourceLayout) -> Result<Self, &'static str> {
+    // Each binding stream is already sorted. Fill both columns by ordinal,
+    // even when a sampler precedes its paired texture in the declaration.
+    // Record Storage/Texture2dArray so high-level texture slot resolution rejects
+    // them while runtime sampler-pairing queries still protect Texture2d bindings.
+    pub(super) fn collect(
+        bindings: &[super::Material3dBinding],
+    ) -> Result<Self, TextureLayoutError> {
         use Material3dBindingKind::*;
-        let mut textures = Vec::new();
-        let mut samplers = Vec::new();
-        for entry in layout.bindings() {
-            match entry.kind {
-                Texture2d => textures.push(entry.binding),
-                Sampler => samplers.push(entry.binding),
+        let mut pairs = Vec::new();
+        let (mut textures, mut samplers) = (0, 0);
+        let mut has_unsupported_resource = false;
+        for entry in bindings {
+            let index = match entry.kind {
+                Texture2d => &mut textures,
+                Sampler => &mut samplers,
                 Storage { .. } | Texture2dArray => {
-                    return Err("unsupported custom shader resource kind");
+                    has_unsupported_resource = true;
+                    continue;
                 }
-                Uniform { .. } | SceneColorImage | SceneColorSampler => {}
+                Uniform { .. } | SceneColorImage | SceneColorSampler => continue,
+            };
+            if *index == pairs.len() {
+                pairs.push((0, None));
             }
+            if entry.kind == Texture2d {
+                pairs[*index].0 = entry.binding;
+            } else {
+                pairs[*index].1 = Some(entry.binding);
+            }
+            *index += 1;
         }
-        textures.sort_unstable();
-        samplers.sort_unstable();
-        if samplers.len() > 1 && samplers.len() != textures.len() {
-            return Err("incompatible custom shader sampler layout");
+        if samplers > 1 && samplers != textures {
+            return Err(TextureLayoutError::SamplerLayout);
         }
-        Ok(Self { textures, samplers })
+        let shared = if samplers == 1 { pairs[0].1 } else { None };
+        pairs.truncate(textures);
+        Ok(Self {
+            pairs,
+            shared,
+            has_unsupported_resource,
+        })
     }
 
-    fn resolve(&self, binding: u32) -> Result<Option<u32>, &'static str> {
+    fn resolve(&self, binding: u32) -> Result<Option<u32>, TextureLayoutError> {
         let index = self
-            .textures
-            .binary_search(&binding)
-            .map_err(|_| "missing custom shader texture binding")?;
-        Ok(match self.samplers.as_slice() {
-            [] => None,
-            [shared] => Some(*shared),
-            paired => Some(paired[index]),
-        })
+            .pairs
+            .binary_search_by_key(&binding, |pair| pair.0)
+            .map_err(|_| TextureLayoutError::MissingBinding(binding))?;
+        Ok(self.shared.or(self.pairs[index].1))
     }
 }
 
@@ -53,10 +94,7 @@ impl Material3dResourceLayout {
     /// Returns the shared or positionally paired sampler for a custom texture, if available.
     #[must_use]
     pub fn sampler_binding_for_texture(&self, texture_binding: u32) -> Option<u32> {
-        TextureLayout::collect(self)
-            .ok()?
-            .resolve(texture_binding)
-            .ok()?
+        self.textures.as_ref().ok()?.resolve(texture_binding).ok()?
     }
 }
 
@@ -64,21 +102,24 @@ impl Material3dResourceLayout {
 pub fn resolve_custom_material_textures(
     layout: &Material3dResourceLayout,
     slots: &[u32],
-) -> Result<Vec<CustomMaterialTextureBinding>, &'static str> {
-    let layout = TextureLayout::collect(layout)?;
-    if slots.len() != layout.textures.len() {
-        return Err("incompatible custom shader texture count");
+) -> Result<Vec<CustomMaterialTextureBinding>, TextureLayoutError> {
+    let layout = layout.textures.as_ref().map_err(|error| *error)?;
+    if layout.has_unsupported_resource {
+        return Err(TextureLayoutError::UnsupportedResource);
+    }
+    if slots.len() != layout.pairs.len() {
+        return Err(TextureLayoutError::TextureCount);
     }
     slots
         .iter()
         .enumerate()
         .map(|(i, &slot)| {
             if slots[..i].contains(&slot) {
-                return Err("duplicate custom shader texture slot");
+                return Err(TextureLayoutError::DuplicateSlot(slot));
             }
             let texture_binding = slot
                 .checked_add(4)
-                .ok_or("custom shader texture slot overflow")?;
+                .ok_or(TextureLayoutError::SlotOverflow(slot))?;
             Ok(CustomMaterialTextureBinding {
                 slot,
                 texture_binding,

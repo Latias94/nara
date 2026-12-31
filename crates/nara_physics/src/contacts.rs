@@ -1,7 +1,7 @@
 use crate::ContactPair;
 use nara_app::FixedBytes;
-use nara_ecs::{Entity, Message};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use nara_ecs::{Entity, EntityHashSet, Message};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Rank stateless hits and character supports without consulting allocation order.
 /// Treat signed zero as a tie and prefer the most upward-facing support.
@@ -132,6 +132,23 @@ pub fn canonical_entity_pair(a: Entity, b: Entity) -> (Entity, Entity) {
     (a.min(b), a.max(b))
 }
 
+/// Prefer deeper contacts, then the lexicographically first world point. Compound
+/// part iteration and native manifold visitation can both change across peers.
+#[must_use]
+pub fn prefer_contact<const N: usize>(
+    (depth, point): (f32, [f32; N]),
+    (previous_depth, previous_point): (f32, [f32; N]),
+) -> bool {
+    depth > previous_depth
+        || (depth == previous_depth
+            && point
+                .iter()
+                .zip(previous_point)
+                .map(|(a, b)| a.total_cmp(&b))
+                .find(|order| !order.is_eq())
+                .is_some_and(|order| order.is_lt()))
+}
+
 impl<V: std::ops::Neg<Output = V>> ContactPair<V> {
     /// Preserve the point and direct the normal from the first authored identity to the second.
     #[must_use]
@@ -142,20 +159,37 @@ impl<V: std::ops::Neg<Output = V>> ContactPair<V> {
         }
         self
     }
+
+    /// Portable writers preserve raw float bits. Match FixedBytes by removing
+    /// signed zeros after orienting the normal in checkpoint order.
+    #[must_use]
+    pub fn for_checkpoint<K: Ord>(self, order: impl Fn(Entity) -> K, zero: V) -> Self
+    where
+        V: Copy + std::ops::Add<Output = V>,
+    {
+        let mut pair = self.ordered_by(order);
+        pair.normal = pair.normal + zero;
+        pair.point = pair.point + zero;
+        pair.penetration += 0.;
+        pair
+    }
 }
 
 /// Stable sorting preserves same-pair CCD enter/exit order, including queued rebase events.
-pub fn drain_contact_transitions<V, K: Ord>(
+pub fn drain_contact_transitions<V: Copy + std::ops::Neg<Output = V>, K: Ord>(
     transitions: &mut Vec<(ContactPair<V>, bool)>,
     order: impl Fn(Entity) -> K,
 ) -> std::vec::Drain<'_, (ContactPair<V>, bool)> {
+    for (pair, _) in transitions.iter_mut() {
+        *pair = pair.ordered_by(&order);
+    }
     transitions.sort_by_key(|(pair, _)| (order(pair.a), order(pair.b)));
     transitions.drain(..)
 }
 
 /// Active pairs retain the entry geometry until exit, even across a rebase or a CCD substep.
 #[derive(Clone, Debug, Default)]
-pub struct ContactLifecycle<V>(HashMap<(Entity, Entity, bool), ContactPair<V>>);
+pub struct ContactLifecycle<V>(BTreeMap<(Entity, Entity, bool), ContactPair<V>>);
 
 impl<V: Copy> ContactLifecycle<V> {
     /// A repeated start is a stay. Ignore unmatched stops and keep sensors independent of solids.
@@ -167,7 +201,7 @@ impl<V: Copy> ContactLifecycle<V> {
         let (a, b) = canonical_entity_pair(pair.a, pair.b);
         let key = (a, b, pair.is_sensor);
         if started {
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.0.entry(key) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(key) {
                 slot.insert(pair);
                 return Some((pair, true));
             }
@@ -176,6 +210,28 @@ impl<V: Copy> ContactLifecycle<V> {
             self.0.remove(&key).map(|pair| (pair, false))
         }
     }
+    /// Retire a whole synchronization batch in one traversal. Each lifecycle
+    /// record owns all of its shape references. The common event drain performs
+    /// the stable identity sort once, together with any previous CCD transitions.
+    pub fn retire_entities<S: Ord>(
+        &mut self,
+        entities: &EntityHashSet,
+        shapes: &mut ActiveShapePairs<S>,
+        events: &mut Vec<(ContactPair<V>, bool)>,
+    ) {
+        if entities.is_empty() {
+            return;
+        }
+        self.0.retain(|key @ (a, b, _), pair| {
+            if !entities.contains(a) && !entities.contains(b) {
+                return true;
+            }
+            shapes.0.remove(key);
+            events.push((*pair, false));
+            false
+        });
+    }
+
     /// Compact new callbacks in place after any already reconstructed rebase events.
     pub fn reconstruct(&mut self, events: &mut Vec<(ContactPair<V>, bool)>, start: usize) {
         let mut write = start;
@@ -304,62 +360,90 @@ impl<S: Ord> ActiveShapePairs<S> {
     }
 }
 
-/// Encodes queued contact transitions (filtered to tracked entities, stably sorted by pair order).
+/// A tracked pair in checkpoint order. Native payloads remain in the adapter.
+pub struct TrackedPair<T> {
+    pub lo: u64,
+    pub hi: u64,
+    pub flipped: bool,
+    pub is_sensor: bool,
+    pub value: T,
+}
+
+/// Resolve both endpoints before counting. Preserve callback order within each
+/// undirected pair and contact kind, even across changes in presentation order.
+pub fn tracked_contact_pairs<T>(
+    out: &FixedBytes<'_>,
+    pairs: impl Iterator<Item = (Entity, Entity, bool, T)>,
+) -> Vec<TrackedPair<T>> {
+    let mut tracked: Vec<_> = pairs
+        .filter_map(|(a, b, sensor, value)| {
+            let (a, b) = (out.order(a), out.order(b));
+            if a == u64::MAX || b == u64::MAX {
+                return None;
+            }
+            Some(TrackedPair {
+                lo: a.min(b),
+                hi: a.max(b),
+                flipped: a > b,
+                is_sensor: sensor,
+                value,
+            })
+        })
+        .collect();
+    tracked.sort_by_key(|p| (p.lo, p.hi, p.is_sensor));
+    tracked
+}
+
+fn encode_contacts<V: Copy, const N: usize>(
+    contacts: impl Iterator<Item = (ContactPair<V>, Option<bool>)>,
+    out: &mut FixedBytes<'_>,
+    to_array: impl Fn(V) -> [f32; N],
+) {
+    let tracked = tracked_contact_pairs(
+        out,
+        contacts.map(|(p, phase)| (p.a, p.b, p.is_sensor, (p, phase))),
+    );
+    out.len_prefix(tracked.len());
+    for TrackedPair {
+        lo,
+        hi,
+        flipped,
+        value: (pair, phase),
+        ..
+    } in tracked
+    {
+        out.u64(lo);
+        out.u64(hi);
+        if let Some(started) = phase {
+            out.flag(started);
+        }
+        out.flag(pair.is_sensor);
+        out.floats(to_array(pair.point));
+        out.floats(to_array(pair.normal).map(|n| if flipped { -n } else { n }));
+        out.f32(pair.penetration);
+    }
+}
+
+/// Encodes tracked transitions with stable per-pair chronology.
 pub fn encode_contact_transitions<V: Copy, const N: usize>(
     transitions: &[(ContactPair<V>, bool)],
     out: &mut FixedBytes<'_>,
     to_array: impl Fn(V) -> [f32; N],
 ) {
-    let mut tracked: Vec<_> = transitions
-        .iter()
-        .filter(|(pair, _)| out.order(pair.a) != u64::MAX && out.order(pair.b) != u64::MAX)
-        .collect();
-    tracked.sort_by_key(|(pair, _)| (out.order(pair.a), out.order(pair.b), pair.is_sensor));
-    out.len_prefix(tracked.len());
-    for (pair, started) in tracked {
-        out.entity(pair.a);
-        out.entity(pair.b);
-        out.flag(*started);
-        out.flag(pair.is_sensor);
-        out.floats(to_array(pair.point));
-        out.floats(to_array(pair.normal));
-        out.f32(pair.penetration);
-    }
+    encode_contacts(
+        transitions.iter().map(|&(p, on)| (p, Some(on))),
+        out,
+        to_array,
+    );
 }
 
-/// Encodes active entity-level contacts (filtered to tracked entities, normalized in entity order).
+/// Encodes tracked first-enter geometry in canonical checkpoint order.
 pub fn encode_active_contacts<V: Copy, const N: usize>(
     contacts: &ContactLifecycle<V>,
     out: &mut FixedBytes<'_>,
     to_array: impl Fn(V) -> [f32; N],
 ) {
-    let mut active: Vec<_> = contacts
-        .values()
-        .filter_map(|pair| {
-            let oa = out.order(pair.a);
-            let ob = out.order(pair.b);
-            if oa == u64::MAX || ob == u64::MAX {
-                return None;
-            }
-            let (lo, hi, sign) = if oa <= ob {
-                (oa, ob, 1.0_f32)
-            } else {
-                (ob, oa, -1.0_f32)
-            };
-            Some(((lo, hi, pair.is_sensor), *pair, sign))
-        })
-        .collect();
-    active.sort_unstable_by_key(|(key, ..)| *key);
-    out.len_prefix(active.len());
-    for ((lo, hi, is_sensor), pair, sign) in active {
-        out.u64(lo);
-        out.u64(hi);
-        out.flag(is_sensor);
-        out.floats(to_array(pair.point));
-        let normal = to_array(pair.normal).map(|c| c * sign);
-        out.floats(normal);
-        out.f32(pair.penetration);
-    }
+    encode_contacts(contacts.values().map(|&p| (p, None)), out, to_array);
 }
 
 #[test]
@@ -409,8 +493,8 @@ fn pair_order_is_symmetric_and_stays_do_not_reorder_substeps() {
     let pair = ContactPair {
         a,
         b,
-        point: (),
-        normal: (),
+        point: 0,
+        normal: 0,
         penetration: 0.0,
         is_sensor: false,
     };
@@ -545,4 +629,43 @@ fn canonical_contact_encoders_filter_untracked_and_normalize_direction() {
     let mut bytes_ba = FixedBytes::new(&ordinal);
     encode_active_contacts(&lifecycle_ba, &mut bytes_ba, |v| v);
     assert_eq!(bytes_ab.finish(), bytes_ba.finish());
+    let ab = *lifecycle_ab.values().find(|p| p.b == b).unwrap();
+    let ba = *lifecycle_ba.values().next().unwrap();
+    let encode = |events: &[_]| {
+        let mut out = FixedBytes::new(&ordinal);
+        encode_contact_transitions(events, &mut out, |v| v);
+        out.try_finish().unwrap()
+    };
+    let canonical = encode(&[(ab, true), (ab, false)]);
+    assert_eq!(canonical, encode(&[(ba, true), (ab, false)]));
+    assert_ne!(canonical, encode(&[(ab, false), (ba, true)]));
+}
+
+#[test]
+fn batch_retirement_closes_shared_endpoints_once_and_keeps_other_shapes() {
+    let mut world = nara_ecs::World::new();
+    let [a, b, c, d] = std::array::from_fn(|_| world.spawn_empty().id());
+    let mut lifecycle = ContactLifecycle::default();
+    let mut shapes = ActiveShapePairs::default();
+    let mut events = Vec::new();
+    for (a, b, is_sensor) in [(a, b, false), (b, a, true), (b, c, false), (c, d, false)] {
+        let pair = ContactPair {
+            a,
+            b,
+            point: 1,
+            normal: 2,
+            penetration: 0.,
+            is_sensor,
+        };
+        lifecycle.transition(pair, true);
+        shapes.begin_pair(a, b, is_sensor, 1);
+        shapes.begin_pair(a, b, is_sensor, 2);
+    }
+    lifecycle.retire_entities(&[a, b].into_iter().collect(), &mut shapes, &mut events);
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|(p, on)| !on && p.point == 1));
+    assert_eq!(lifecycle.values().count(), 1);
+    assert_eq!(shapes.len(), 1);
+    assert!(!shapes.end_pair(d, c, false, &1));
+    assert!(shapes.end_pair(d, c, false, &2));
 }

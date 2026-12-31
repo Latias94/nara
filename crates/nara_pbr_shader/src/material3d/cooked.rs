@@ -85,6 +85,11 @@ impl Shader3dAsset {
             .put_f32(shader.options.vertex_bounds_padding)
             .map_err(map_wire_err)?;
         let base = shader.options.shader_base(shader.hooks);
+        if !shader.source.is_char_boundary(shader.authored_offset)
+            || shader.authored_offset >= shader.source.len()
+        {
+            return Err(Shader3dAssetError::Metadata);
+        }
         let source = shader
             .source
             .strip_prefix(base)
@@ -169,7 +174,8 @@ impl Shader3dAsset {
             tier,
             uses_scene_color: flags & SCENE_COLOR != 0,
             vertex_bounds_padding: f32::from_le_bytes(input.read()?),
-        };
+        }
+        .canonical();
         let source_len = u32::from_le_bytes(input.read()?) as usize;
         let authored_offset = u32::from_le_bytes(input.read()?) as usize;
         let parameters = read_parameters(&mut input)?;
@@ -213,7 +219,8 @@ impl Shader3dAsset {
         {
             return Err(Error::Limit);
         }
-        let resource_layout = Material3dResourceLayout::from_cooked(bindings, options)?;
+        let (resource_layout, cloud_slot_occupied) =
+            Material3dResourceLayout::validate_abi(bindings, options, view & CLOUD != 0)?;
         if parameters
             .as_ref()
             .is_some_and(|p| Some(u64::from(p.byte_size())) != resource_layout.uniform_size())
@@ -225,7 +232,7 @@ impl Shader3dAsset {
         let view_resources = Material3dViewResources {
             cloud_shadow: view & CLOUD != 0,
             wind_field: view & WIND != 0,
-            cloud_slot_occupied: resource_layout.cloud_slot_occupied(tier, view & CLOUD != 0)?,
+            cloud_slot_occupied,
         };
         let previous_parameters_binding =
             (view & HISTORY != 0).then(|| resource_layout.previous_slot());
@@ -409,8 +416,8 @@ fn read_binding(input: &mut Reader<'_>) -> Result<Material3dBinding, Shader3dAss
     let tag = input.byte()?;
     let min_size = u64::from_le_bytes(input.read()?);
     let kind = match (tag, min_size) {
-        (0, 1..) => Uniform { min_size },
-        (1, 1..) => Storage { min_size },
+        (0, _) => Uniform { min_size },
+        (1, _) => Storage { min_size },
         (2, 0) => SceneColorImage,
         (3, 0) => SceneColorSampler,
         (4, 0) => Texture2d,

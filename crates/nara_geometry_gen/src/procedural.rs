@@ -11,6 +11,7 @@ use nara_core::{Vec2, Vec3};
 use crate::{
     GeometryGenError, MAX_PRIMITIVE_VERTICES,
     stock::{MeshBuilder, validate_radius},
+    triangle::orient2d,
 };
 
 const MAX_CONCAVE_EAR_CHECKS: usize = 1_000_000;
@@ -188,7 +189,11 @@ pub fn lathe(profile: &[Vec2], segments: u32) -> Result<Arc<MeshAsset>, Geometry
             along = arc_length_uv(distance, length, along, last - row);
         }
         let pole = point.x == 0.0;
-        if pole && profile[next].x == 0.0 && profile[previous].x == 0.0 {
+        // The two copies at a closed V seam each serve only one strip.
+        if pole
+            && (row == last || profile[row + 1].x == 0.0)
+            && (row == 0 || profile[row - 1].x == 0.0)
+        {
             continue;
         }
         let normal = direction * lathe_profile_normal(profile[previous], point, profile[next])?;
@@ -276,7 +281,12 @@ fn lathe_profile_normal(previous: Vec2, point: Vec2, next: Vec2) -> Result<Vec2,
     Ok(Vec2::new(slope.y, -slope.x))
 }
 
-fn append_strip(mesh: &mut MeshBuilder, rings: [u32; 2], segments: u32, poles: [bool; 2]) {
+pub(crate) fn append_strip(
+    mesh: &mut MeshBuilder,
+    rings: [u32; 2],
+    segments: u32,
+    poles: [bool; 2],
+) {
     if poles == [true, true] {
         return;
     }
@@ -338,7 +348,6 @@ pub fn extrude(polygon: &[Vec2], depth: f32) -> Result<Arc<MeshAsset>, GeometryG
     let weakly_convex = validate_outline(&outline, usize::from(size.y > size.x))?;
     let mut mesh = MeshBuilder::with_capacity(vertices, (outline.len() - 1) * 12)?;
     append_extrusion_cap_triangles(&mut mesh, &outline, weakly_convex)?;
-    let cap_triangles = mesh.indices.len() / 3;
     for (height, normal) in [(half, Vec3::Z), (-half, Vec3::NEG_Z)] {
         for &point in &outline {
             let mut uv = ((point.as_dvec2() - min.as_dvec2()) / size).as_vec2();
@@ -349,7 +358,7 @@ pub fn extrude(polygon: &[Vec2], depth: f32) -> Result<Arc<MeshAsset>, GeometryG
         }
     }
     append_extrusion_sides(&mut mesh, &outline, half);
-    mesh.finish_with_validated_triangles(cap_triangles)
+    mesh.finish()
 }
 
 fn polygon_bounds(polygon: &[Vec2]) -> Result<(Vec2, Vec2, usize), GeometryGenError> {
@@ -598,7 +607,7 @@ fn append_extrusion_sides(mesh: &mut MeshBuilder, outline: &[Vec2], half: f32) {
     }
 }
 
-fn arc_length_uv(distance: f64, length: f64, previous: f32, remaining: usize) -> f32 {
+pub(crate) fn arc_length_uv(distance: f64, length: f64, previous: f32, remaining: usize) -> f32 {
     if remaining == 0 {
         return 1.0;
     }
@@ -612,69 +621,6 @@ fn arc_length_uv(distance: f64, length: f64, previous: f32, remaining: usize) ->
 fn polygon_edges(polygon: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
     let points = polygon.iter().copied();
     points.clone().zip(points.cycle().skip(1))
-}
-
-fn orient2d(a: Vec2, b: Vec2, c: Vec2) -> f64 {
-    let [a, b, c] = [a, b, c].map(Vec2::as_dvec2);
-    let left = (b.x - a.x) * (c.y - a.y);
-    let right = (b.y - a.y) * (c.x - a.x);
-    let det = left - right;
-    let detsum = left.abs() + right.abs();
-    // Shewchuk's first orient2d error bound. Finite f32 inputs keep the f64
-    // differences, products, and their residuals in range on both paths.
-    if detsum == 0.0 || det.abs() > 3.330_669_073_875_471_6e-16 * detsum {
-        return det;
-    }
-    exact_orientation(
-        [two_diff(b.x, a.x), two_diff(c.y, a.y)],
-        [two_diff(b.y, a.y), two_diff(a.x, c.x)], // Negate the second product.
-    )
-}
-
-fn two_diff(a: f64, b: f64) -> [f64; 2] {
-    let diff = a - b;
-    let rounded_b = a - diff;
-    let error = (a - (diff + rounded_b)) + (rounded_b - b);
-    [error, diff]
-}
-
-#[cold]
-fn exact_orientation(left: [[f64; 2]; 2], negated_right: [[f64; 2]; 2]) -> f64 {
-    // Two products of two-component differences yield up to eight exact two-products.
-    // Grow a nonoverlapping expansion with error-free sums. Its highest term gives the sign.
-    let mut expansion = [0.0; 16];
-    let mut len = 0;
-    for [xs, ys] in [left, negated_right] {
-        for x in xs {
-            for y in ys {
-                let product = x * y;
-                for term in [x.mul_add(y, -product), product] {
-                    if term == 0.0 {
-                        continue;
-                    }
-                    let mut carry = term;
-                    let mut used = 0;
-                    for i in 0..len {
-                        let value = expansion[i];
-                        let sum = carry + value;
-                        let rounded = sum - carry;
-                        let error = (carry - (sum - rounded)) + (value - rounded);
-                        if error != 0.0 {
-                            expansion[used] = error;
-                            used += 1;
-                        }
-                        carry = sum;
-                    }
-                    len = used;
-                    if carry != 0.0 {
-                        expansion[len] = carry;
-                        len += 1;
-                    }
-                }
-            }
-        }
-    }
-    expansion[..len].last().copied().unwrap_or_default()
 }
 
 fn straddles(first: f64, second: f64) -> bool {

@@ -118,11 +118,17 @@ impl ShaderNodeOp {
                 pair(b, c).zip(lane(a)).map(|((lo, hi), x)| x.clamp(lo, hi))
             }
             Smoothstep(a, b, c) => {
-                if a == b || pair(a, b).is_some_and(|(lo, hi)| lo >= hi) {
+                if pair(a, b).is_some_and(|(lo, hi)| lo >= hi) {
                     return Err(Error::InvalidDomain(id));
                 }
                 pair(a, b).zip(lane(c)).map(|((lo, hi), x)| {
-                    let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
+                    let half_lo = lo * 0.5;
+                    let half_hi = hi * 0.5;
+                    let half_span = half_hi - half_lo;
+                    if half_span <= 5e-7 {
+                        return f32::from(u8::from(x >= lo));
+                    }
+                    let t = ((x * 0.5 - half_lo) / half_span).clamp(0., 1.);
                     t * t * (3. - 2. * t)
                 })
             }
@@ -151,10 +157,15 @@ impl ShaderNodeOp {
                 normal,
                 view_dir,
                 power: exponent,
-            } => dot(normal, view_dir)
-                .zip(lane(exponent))
-                .map(|(x, y)| power(1. - x.clamp(0., 1.), y))
-                .transpose()?,
+            } => {
+                if lane(exponent).is_some_and(|y| y < 0.) {
+                    return Err(Error::InvalidDomain(id));
+                }
+                dot(normal, view_dir)
+                    .zip(lane(exponent))
+                    .map(|(x, y)| power(1. - x.clamp(0., 1.), y))
+                    .transpose()?
+            }
             Swizzle { value, ref mask } => {
                 let index = b"xyzwrgba"
                     .iter()

@@ -673,6 +673,21 @@ impl BaryxWorld2d {
     }
 }
 
+impl ColliderSpec {
+    pub(super) fn encode_geometry(&self, out: &mut FixedBytes<'_>) {
+        match self {
+            ColliderSpec::Primitive(shape) => {
+                out.tag(0);
+                shape.encode_geometry(out);
+            }
+            ColliderSpec::Compound(parts) => {
+                out.tag(1);
+                parts.encode_checkpoint(out);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

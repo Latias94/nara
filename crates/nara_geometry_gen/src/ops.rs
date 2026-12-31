@@ -5,7 +5,7 @@ use crate::{
     positive,
 };
 use nara_core::{Vec2, Vec3};
-use std::f32::consts::TAU;
+use std::f64::consts::TAU;
 
 #[derive(Debug, Clone, Copy)]
 pub enum UvProjection {
@@ -85,7 +85,10 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
         } => {
             positive(radius_scale)?;
             positive(height_scale)?;
-            let axis = unit(axis)?;
+            let axis = axis
+                .as_dvec3()
+                .try_normalize()
+                .ok_or(Invalid("invalid cylinder axis"))?;
             let x = axis.any_orthonormal_vector();
             let y = axis.cross(x);
             let mut output = MeshBuilder3d {
@@ -97,11 +100,15 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             let mut poles = Vec::new();
             poles.try_reserve_exact(projected.len())?;
             for v in &mut projected {
-                let d = v.position - center;
-                poles.push(d.dot(x).hypot(d.dot(y)) <= 1e-6);
+                let d = v.position.as_dvec3() - center.as_dvec3();
+                let (dx, dy) = (d.dot(x), d.dot(y));
+                // Bound dot-product cancellation in the radial plane. A long
+                // axial component alone must not hide a thin cylinder.
+                let scale = d.abs().dot(x.abs() + y.abs());
+                poles.push(dx.hypot(dy) <= 8.0 * f64::EPSILON * scale);
                 v.uv = Vec2::new(
-                    (d.dot(y).atan2(d.dot(x)) / TAU + 0.5) * radius_scale,
-                    d.dot(axis) * height_scale,
+                    ((dy.atan2(dx) / TAU + 0.5) * f64::from(radius_scale)) as f32,
+                    (d.dot(axis) * f64::from(height_scale)) as f32,
                 );
                 if !v.uv.is_finite() {
                     return Err(Invalid("non-finite cylindrical UV"));

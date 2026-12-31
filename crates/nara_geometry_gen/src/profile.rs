@@ -73,9 +73,17 @@ impl Profile2d {
     }
 
     pub fn perimeter(&self) -> f32 {
-        (0..self.edges())
-            .map(|i| self.point(i).distance(self.point(i + 1)))
-            .sum()
+        self.perimeter_f64() as f32
+    }
+
+    pub(crate) fn perimeter_f64(&self) -> f64 {
+        (0..self.edges()).map(|i| self.edge_length(i)).sum()
+    }
+
+    pub(crate) fn edge_length(&self, i: usize) -> f64 {
+        self.point(i)
+            .as_dvec2()
+            .distance(self.point(i + 1).as_dvec2())
     }
 
     pub fn bounds(&self) -> (Vec2, Vec2) {

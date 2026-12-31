@@ -174,13 +174,9 @@ impl BaryxWorld3d {
         out.f32(self.state.last_step_dt);
 
         nara_physics::encode_pending_pushes(&self.state.pending_pushes, out, |v| v.to_array());
-        let transitions: Vec<_> = self
-            .state
-            .pending_rebase_contacts
-            .iter()
-            .map(|&(pair, started)| (pair.ordered_by(|e| out.order(e)), started))
-            .collect();
-        nara_physics::encode_contact_transitions(&transitions, out, |v| v.to_array());
+        nara_physics::encode_contact_transitions(&self.state.pending_rebase_contacts, out, |v| {
+            v.to_array()
+        });
         // The network v1 envelope already writes contacts before the pending wakes.
         if include_native {
             nara_physics::encode_active_contacts(&self.state.active_contacts, out, |v| {
@@ -571,7 +567,12 @@ impl BaryxWorld3d {
     }
 
     pub(crate) fn committed_contacts(&self) -> Vec<ContactPair<Vec3>> {
-        let mut contacts: Vec<_> = self.state.active_contacts.values().copied().collect();
+        let mut contacts: Vec<_> = self
+            .state
+            .active_contacts
+            .values()
+            .map(|p| p.ordered_by(|e| self.entity_order(e)))
+            .collect();
         contacts.sort_unstable_by_key(|pair| {
             (
                 self.entity_order(pair.a),

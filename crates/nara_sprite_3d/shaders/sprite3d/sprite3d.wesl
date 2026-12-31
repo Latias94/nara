@@ -7,7 +7,6 @@ struct SpriteView {
     current: mat4x4f,
     previous: mat4x4f,
     normal_view: mat4x4f,
-    origin: vec4f,
     eye: vec4f,
     forward: vec4f,
     prev_depth_axis: vec4f,
@@ -32,7 +31,7 @@ struct Instance {
     old_right: vec4f,
     old_up: vec4f,
     region: vec4f,
-    trim_flip: vec4f, // zw mirror UVs and tangent normals, leaving vertex winding unchanged
+    logical_size_flip: vec4f, // logical sheet size in xy, UV and tangent signs in zw
     tint: vec4f,
     outline: vec4f,
     rim: vec4f,
@@ -67,7 +66,7 @@ fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
     let s = sprites[index];
     let pos = s.center.xyz + s.right.xyz * p.x + s.up.xyz * p.y;
     let old = s.old_center.xyz + s.old_right.xyz * p.x + s.old_up.xyz * p.y;
-    let uv = p * vec2f(0.5,-0.5) * s.trim_flip.zw + 0.5;
+    let uv = p * vec2f(0.5,-0.5) * s.logical_size_flip.zw + 0.5;
     return Vertex(camera.raster * vec4f(pos,1), mix(s.region.xy,s.region.zw,uv), pos,
         camera.current * vec4f(pos,1), camera.previous * vec4f(old,1), index, dot(old,camera.prev_depth_axis.xyz));
 }
@@ -80,9 +79,13 @@ fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
     let gap = params.x;
     // Move only the tested depth towards the eye. Preserve XY/W and the UV footprint
     // even under perspective, and clip gaps that would cross the near plane.
-    if gap > 0.0 {
+    if gap > 0.0 && v.position.w > 0.0 {
         let closer = v.position - camera.raster * vec4f(camera.forward.xyz * gap,0);
-        v.position.z = closer.z * v.position.w / max(closer.w,0.000001);
+        if closer.w > 0.0 {
+            v.position.z = (closer.z / closer.w) * v.position.w;
+        } else {
+            v.position.z = 2.0 * v.position.w;
+        }
     }
     return v;
 }
@@ -115,16 +118,21 @@ fn ring_alpha(uv: vec2f, s: Instance, d: vec2f) -> f32 {
     let diagonal = max(max(neighbor(uv+x+y,s),neighbor(uv-x-y,s)),max(neighbor(uv+x-y,s),neighbor(uv-x+y,s)));
     return max(axial,diagonal);
 }
+// An overflowing HDR product followed by a zero weight can also produce NaN.
+fn hdr(value: vec4f) -> vec4f {
+    let nan = (bitcast<vec4u>(value) & vec4u(0x7fffffffu)) > vec4u(0x7f800000u);
+    return select(clamp(value,vec4f(0.0),vec4f(65504.0)),vec4f(0.0),nan);
+}
 @fragment fn fs_occluded_silhouette(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let s = sprites[v.index];
     // Test logical bounds before clamping, including on the padded outer rim.
     let uv = filtered_uv(v,s);
     if (!front && s.flags.y == 0.0) || neighbor(uv,s) >= s.surface.x { discard; }
-    let d = s.gap_width.y / vec2f(textureDimensions(albedo));
-    if ring_alpha(uv,s,d) >= s.surface.x { return s.silhouette; }
+    let d = s.gap_width.y / s.logical_size_flip.xy;
+    if ring_alpha(uv,s,d) >= s.surface.x { return hdr(s.silhouette); }
     let glow = ring_alpha(v.uv,s,d*1.5);
     if glow == 0.0 || s.surface.x > 1.0 { discard; }
-    return vec4f(s.silhouette.rgb,s.silhouette.a*0.22*glow);
+    return hdr(vec4f(s.silhouette.rgb,s.silhouette.a*0.22*glow));
 }
 // All solid passes share the same coverage decision.
 fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
@@ -132,7 +140,7 @@ fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
     let base = textureSampleLevel(albedo,linear_clamp,uv,0.0);
     if base.a >= s.surface.x { return vec4f(base.rgb*s.tint.rgb,0.0); }
     if s.outline.a > 0.0 && s.surface.y > 0.0 {
-        let d = s.surface.y/vec2f(textureDimensions(albedo));
+        let d = s.surface.y / s.logical_size_flip.xy;
         let x = vec2f(d.x,0.0);
         let y = vec2f(0.0,d.y);
         if max(max(neighbor(uv+x,s),neighbor(uv-x,s)),max(neighbor(uv+y,s),neighbor(uv-y,s))) >= s.surface.x {
@@ -142,13 +150,13 @@ fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
     discard;
 }
 fn shading_normal(s: Instance, uv: vec2f, front: bool) -> vec3f {
-    let t = normalize(s.right.xyz);
-    let b = normalize(s.up.xyz);
-    let n = normalize(cross(t,b))*select(-1.0,1.0,front);
+    let t = unit(s.right.xyz,vec3f(1,0,0));
+    let b = unit(s.up.xyz,vec3f(0,1,0));
+    let n = unit(cross(t,b),vec3f(0,0,1))*select(-1.0,1.0,front);
     var result = n;
     if s.lighting.w > 0.0 {
         let local = textureSampleLevel(normals,linear_clamp,uv,0.0).xyz*2.0-1.0;
-        result = unit(mat3x3f(t,b,n)*(local*vec3f(s.trim_flip.zw,1.0)),n);
+        result = unit(mat3x3f(t,b,n)*(local*vec3f(s.logical_size_flip.zw,1.0)),n);
     }
     return unit(mix(result,vec3f(0,1,0),s.lighting.x),n);
 }
@@ -171,7 +179,6 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
     let uv = pixel_uv(v,s);
     let base = coverage(uv,s,front);
     let n = shading_normal(s,uv,front);
-    let world = v.relative + camera.origin.xyz;
     let pixel = vec2i(v.position.xy);
     let fill = textureLoad(indirect,min(pixel,vec2i(textureDimensions(indirect))-1),0);
     let sky = hemisphere_radiance(camera.horizon.rgb,camera.zenith.rgb,n);
@@ -179,11 +186,11 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
     var visibility = 1.0;
     var cloud = 1.0;
     if s.lighting.z > 0.0 {
-        cloud = cloud_shadow_visibility(clouds,linear_clamp,camera.cloud_bounds,world.xz);
+        cloud = cloud_shadow_visibility(clouds,linear_clamp,camera.cloud_bounds,v.relative.xz);
         if camera.caster.w > 0.0 {
-            let face = normalize(cross(s.right.xyz,s.up.xyz));
+            let face = unit(cross(unit(s.right.xyz,vec3f(1,0,0)),unit(s.up.xyz,vec3f(0,1,0))),vec3f(0,0,1));
             let geometric = face*select(-1.0,1.0,dot(face,L)>=0.0);
-            visibility = directional_visibility(cascades,comparison,camera.csm,receiver+camera.origin.xyz,geometric,camera.caster.xyz,
+            visibility = directional_visibility(cascades,comparison,camera.csm,receiver,geometric,camera.caster.xyz,
                 shadow_rotation(v.position.xy),dx,dy,16u);
             visibility *= textureLoad(contact,min(pixel,vec2i(textureDimensions(contact))-1)).r;
         }
@@ -195,7 +202,7 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
         lit += direct(n,camera.caster.xyz,base.rgb,s)*camera.caster_intensity.rgb*visibility*caster_cloud;
     }
     let shaded = mix(select(lit,base.rgb,base.a>0.0),vec3f(1.0),s.surface.z);
-    return vec4f(apply_fog_with(shaded,world,camera.fog,camera.eye,camera.forward.xyz),1.0);
+    return hdr(vec4f(apply_fog_with(shaded,v.relative,camera.fog,camera.eye,camera.forward.xyz),1.0));
 }
 @fragment fn fs_depth(v: Vertex, @builtin(front_facing) front: bool) {
     let s = sprites[v.index];
@@ -210,7 +217,7 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
     let uv = pixel_uv(v,s);
     _ = coverage(uv,s,front);
     let n = (camera.normal_view*vec4f(shading_normal(s,uv,front),0.0)).xyz;
-    return vec4f(normalize(n)*select(-1.0,1.0,n.z>=0.0),1.0);
+    return vec4f(unit(n,vec3f(0,0,1))*select(-1.0,1.0,n.z>=0.0),1.0);
 }
 @fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec2f {
     let s = sprites[v.index];

@@ -1,8 +1,8 @@
 use super::*;
 use nara_core::Mat4;
 use nara_render_core::gpu::{
-    GpuAllocationId, ImageMipDemand, PhysicalImageRevision, bind_group, sampler_binding,
-    texture_binding,
+    GpuAllocationId, GpuEpoch, ImageMipDemand, PhysicalImageRevision, ResidencyBindGroupCache,
+    bind_group, sampler_binding, texture_binding,
 };
 use std::ops::Range;
 
@@ -55,22 +55,97 @@ impl Buffers {
 pub(super) struct Draws {
     buffers: Option<Buffers>,
     pipeline: Option<wgpu::RenderPipeline>,
-    lighting: Option<pipeline::Lighting>,
-    use_lighting: bool,
+    lighting: Option<wgpu::BindGroup>,
     batches: Vec<(Range<u32>, wgpu::BindGroup)>,
+    silhouettes: Vec<(Range<u32>, wgpu::BindGroup)>,
+    last_used: u64,
     ready: bool,
 }
 type SpriteImageKey = ([wgpu::TextureView; 2], [PhysicalImageRevision; 2]);
-type SpriteImageEntry = (wgpu::BindGroup, [Option<GpuAllocationId>; 2], u64);
 
 #[derive(Default)]
 pub(super) struct Resources {
+    epoch: Option<GpuEpoch>,
+    storage_limit: Option<u64>,
     pipes: Option<Pipelines>,
     pub(super) slots: HashMap<(RenderViewId, Slot), Draws>,
-    images: HashMap<SpriteImageKey, SpriteImageEntry>,
+    images: ResidencyBindGroupCache<SpriteImageKey>,
     frame: u64,
-    instances: Vec<SpriteInstanceGpu>,
+    upload: Upload,
 }
+// A short grace period absorbs intermittent shadow demand without pinning disabled tiles.
+const CACHE_FRAMES: u64 = 4;
+
+pub(super) fn tracked(id: GpuAllocationId) -> Option<GpuAllocationId> {
+    (id != GpuAllocationId::UNTRACKED).then_some(id)
+}
+
+fn storage_limit(
+    flags: wgpu::DownlevelFlags,
+    limits: &wgpu::Limits,
+) -> Result<u64, WgpuRenderError> {
+    let required = wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE;
+    let max = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
+    if !flags.contains(required)
+        || limits.max_storage_buffers_per_shader_stage == 0
+        || limits.max_storage_textures_per_shader_stage == 0
+        || limits.max_uniform_buffers_per_shader_stage == 0
+        || max < size_of::<SpriteInstanceGpu>() as u64
+        || limits
+            .max_buffer_size
+            .min(limits.max_uniform_buffer_binding_size)
+            < size_of::<Uniform>() as u64
+    {
+        return Err(WgpuRenderError::DeviceRequirements(
+            "3D sprites require vertex and fragment storage reads and view uniforms".into(),
+        ));
+    }
+    Ok(max)
+}
+
+#[derive(Default)]
+struct Upload {
+    instances: Vec<SpriteInstanceGpu>,
+    runs: Vec<(Range<u32>, usize)>,
+}
+impl Upload {
+    // Complete admission before resolving any image or creating any GPU resource.
+    fn pack(
+        &mut self,
+        items: &[Item],
+        slot: Slot,
+        max: u64,
+        mut instance: impl FnMut(&Item) -> Option<SpriteInstanceGpu>,
+    ) -> Result<(), WgpuRenderError> {
+        self.instances.clear();
+        self.runs.clear();
+        let limit = (max / size_of::<SpriteInstanceGpu>() as u64).min(u32::MAX as u64);
+        let mut index = 0;
+        for batch in items.chunk_by(|a, b| a.key() == b.key()) {
+            let start = self.instances.len() as u32;
+            for item in batch {
+                if matches!(slot, Slot::Local(_)) && !item.sprite.cast_local_shadows {
+                    continue;
+                }
+                if let Some(packed) = instance(item) {
+                    if self.instances.len() as u64 >= limit {
+                        return Err(WgpuRenderError::Capacity("3D sprite instances"));
+                    }
+                    self.instances.push(packed);
+                }
+            }
+            let end = self.instances.len() as u32;
+            if start < end {
+                self.runs.push((start..end, index));
+            }
+            index += batch.len();
+        }
+        Ok(())
+    }
+}
+
 // Match the renderer's reflected-view convention. Shadow winding is independent.
 fn reflected(view: &RenderFeature3dView<'_>) -> bool {
     view.view
@@ -104,25 +179,12 @@ impl Resources {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
-        items: &[Item],
     ) -> Option<SilhouetteDraw> {
         let draws = self.slots.get(&(view.view.id, Slot::Camera))?;
-        let mut batches = Vec::new();
-        for (range, group) in &draws.batches {
-            let mut start = range.start;
-            for run in items[range.start as usize..range.end as usize]
-                .chunk_by(|a, b| a.silhouette_enabled() == b.silhouette_enabled())
-            {
-                let end = start + run.len() as u32;
-                if run[0].silhouette_enabled() {
-                    batches.push((start..end, group.clone()));
-                }
-                start = end;
-            }
-        }
-        if batches.is_empty() {
+        if !draws.ready || draws.silhouettes.is_empty() {
             return None;
         }
+        let batches = draws.silhouettes.clone();
         let pipeline = self.pipes.as_mut()?.pipeline(
             gpu.device(),
             gpu.pipeline_cache(),
@@ -138,23 +200,32 @@ impl Resources {
             batches,
         })
     }
-    pub fn retire(&mut self, id: RenderViewId) {
-        self.slots.retain(|(view, _), _| *view != id);
-    }
-    pub fn begin(&mut self, views: &HashMap<RenderViewId, Vec<Item>>) {
-        for ((id, _), draws) in &mut self.slots {
-            if !views.contains_key(id) {
-                continue;
-            }
-            draws.ready = false;
-            draws.use_lighting = false;
-            draws.batches.clear();
+    fn bind_epoch(&mut self, epoch: GpuEpoch) {
+        if self.epoch != Some(epoch) {
+            *self = Self {
+                epoch: Some(epoch),
+                ..Self::default()
+            };
         }
+    }
+    pub fn retire(&mut self, ids: &HashSet<RenderViewId>) {
+        self.slots.retain(|(view, _), _| !ids.contains(view));
+    }
+    pub fn begin(&mut self) {
         self.frame = self.frame.saturating_add(1);
         let frame = self.frame;
-        self.images.retain(|_, (_, ids, used)| {
-            frame.saturating_sub(*used) <= 4 && ids.iter().flatten().all(|id| id.is_live())
+        self.slots.retain(|(_, slot), draws| {
+            let idle = frame.saturating_sub(draws.last_used) > CACHE_FRAMES;
+            draws.ready = false;
+            draws.batches.clear();
+            draws.silhouettes.clear();
+            draws.lighting = None;
+            *slot == Slot::Camera || !idle
         });
+        self.images.begin_frame();
+        if let Some(pipes) = &mut self.pipes {
+            pipes.lighting_groups.begin_frame();
+        }
     }
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, id: RenderViewId, slot: Slot) {
         let Some(draws) = self.slots.get(&(id, slot)) else {
@@ -163,15 +234,13 @@ impl Resources {
         let (Some(pipeline), Some(buffers)) = (&draws.pipeline, &draws.buffers) else {
             return;
         };
-        if draws.batches.is_empty() {
+        if !draws.ready || draws.batches.is_empty() {
             return;
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &buffers.group, &[]);
-        if draws.use_lighting
-            && let Some(lighting) = &draws.lighting
-        {
-            pass.set_bind_group(2, &lighting.group, &[]);
+        if let Some(lighting) = &draws.lighting {
+            pass.set_bind_group(2, lighting, &[]);
         }
         for (range, group) in &draws.batches {
             pass.set_bind_group(1, group, &[]);
@@ -190,8 +259,42 @@ impl Resources {
         shadow: Option<Mat4>,
         board: Option<&ViewBlackboard<'_, '_>>,
     ) -> Result<(), WgpuRenderError> {
-        let pipes = self.pipes.get_or_insert_with(|| Pipelines::new(gpu));
+        self.bind_epoch(gpu.epoch);
         let draws = self.slots.entry((view.view.id, slot)).or_default();
+        let reuse = std::mem::take(&mut draws.ready);
+        // Only publish the batches once every fallible step has succeeded.
+        let mut batches = std::mem::take(&mut draws.batches);
+        let mut silhouettes = std::mem::take(&mut draws.silhouettes);
+        let max = match self.storage_limit {
+            Some(max) => max,
+            None => {
+                let max = storage_limit(
+                    gpu.adapter.get_downlevel_capabilities().flags,
+                    &gpu.device().limits(),
+                )?;
+                self.storage_limit = Some(max);
+                max
+            }
+        };
+        if !reuse {
+            batches.clear();
+            silhouettes.clear();
+            // Inverse projection column Z is the homogeneous light origin (w=0 for a sun).
+            let light = shadow.map(|m| {
+                let p = m.inverse().z_axis;
+                if p.w == 0. { p } else { p / p.w }
+            });
+            let origin = view.raster_origin();
+            self.upload.pack(items, slot, max, |item| {
+                let previous = history.previous(
+                    item.quad.entity,
+                    view.temporal.prev_origin,
+                    view.temporal.reset_geometry || shadow.is_some(),
+                );
+                item.instance(origin, previous, light)
+            })?;
+        }
+        let pipes = self.pipes.get_or_insert_with(|| Pipelines::new(gpu));
         let samples = if shadow.is_some() {
             1
         } else {
@@ -205,122 +308,190 @@ impl Resources {
             samples,
             shadow.is_none() && reflected(view),
         ));
-        draws.use_lighting = board.is_some();
-        if let Some(board) = board {
-            pipes.lighting(gpu, view, board, &mut draws.lighting)?;
-        }
+        draws.lighting = board.map(|b| pipes.lighting(gpu, view, b)).transpose()?;
         let uniform = Uniform::new(
             view,
             shadow,
             board.and_then(|b| b.get::<ProjectedLightMask>().copied()),
         );
         // All camera passes use the same geometry. Color adds the final lighting data.
-        if draws.ready {
+        if reuse {
             if kind == Pass::Color
                 && let Some(buffers) = &draws.buffers
             {
                 gpu.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
             }
-            gpu.record_draw_calls(draws.batches.len());
-            return Ok(());
-        }
-        // Inverse projection column Z gives the homogeneous light origin (w=0 for a sun).
-        let light = shadow.map(|m| {
-            let p = m.inverse().z_axis;
-            if p.w == 0. { p } else { p / p.w }
-        });
-        let origin = view.raster_origin();
-        self.instances.clear();
-        for batch in items.chunk_by(|a, b| a.key() == b.key()) {
-            let start = self.instances.len() as u32;
-            for item in batch {
-                if matches!(slot, Slot::Local(_)) && !item.sprite.cast_local_shadows {
-                    continue;
-                }
-                let previous = history.previous(
-                    item.quad.entity,
-                    view.temporal.prev_origin,
-                    view.temporal.reset_geometry,
-                );
-                if let Some(instance) = item.instance(origin, previous, light) {
-                    self.instances.push(instance);
-                }
-            }
-            let end = self.instances.len() as u32;
-            if start == end {
-                continue;
-            }
-            let mut sampled = |image: &Option<Arc<ImageAsset>>| -> Result<
-                (
-                    wgpu::TextureView,
-                    Option<GpuAllocationId>,
-                    PhysicalImageRevision,
-                ),
-                WgpuRenderError,
-            > {
-                match image {
-                    Some(i) => {
-                        // Sprite3d quads sample linear/pixel-art sprites; pin single-mip and small
-                        // sprites, and emit screen-space mip demand for multi-mip streamable sheets.
-                        if i.mip_level_count() <= 1
-                            || i.extent().width.max(i.extent().height) <= 128
-                        {
-                            gpu.submit_mip_demand(ImageMipDemand::pinned(i.content_hash()));
-                        } else {
-                            gpu.submit_mip_demand(ImageMipDemand::new(i.content_hash(), 0, 64));
+        } else {
+            for (range, index) in &self.upload.runs {
+                let item = &items[*index];
+                let group = image_group(&mut self.images, gpu, pipes, item)?;
+                if slot == Slot::Camera {
+                    let mut start = range.start;
+                    for run in self.upload.instances[range.start as usize..range.end as usize]
+                        .chunk_by(|a, b| a.silhouette_enabled() == b.silhouette_enabled())
+                    {
+                        let end = start + run.len() as u32;
+                        if run[0].silhouette_enabled() {
+                            silhouettes.push((start..end, group.clone()));
                         }
-                        let (view, alloc, rev) = gpu.sampled_image_with_residency(i)?;
-                        Ok((view, Some(alloc), rev))
+                        start = end;
                     }
-                    None => Ok((gpu.white_image()?, None, PhysicalImageRevision::ZERO)),
                 }
-            };
-            let (albedo_view, albedo_id, albedo_rev) = sampled(&batch[0].quad.image)?;
-            let (normal_view, normal_id, normal_rev) = sampled(&batch[0].normal)?;
-            let key = ([albedo_view, normal_view], [albedo_rev, normal_rev]);
-            let ids = [albedo_id, normal_id];
-            let frame = self.frame;
-            let (group, _, used) = self.images.entry(key).or_insert_with_key(|(pair, _)| {
-                (
-                    bind_group(
-                        gpu.device(),
-                        "sprite images",
-                        &pipes.layouts[1],
-                        &[
-                            texture_binding(0, &pair[0]),
-                            texture_binding(1, &pair[1]),
-                            sampler_binding(2, &pipes.linear),
-                        ],
-                    ),
-                    ids,
-                    frame,
-                )
-            });
-            *used = frame;
-            draws.batches.push((start..end, group.clone()));
+                batches.push((range.clone(), group));
+            }
+            if !self.upload.instances.is_empty() {
+                let bytes = bytemuck::cast_slice(&self.upload.instances);
+                let size = bytes.len() as u64;
+                if draws
+                    .buffers
+                    .as_ref()
+                    .is_some_and(|b| b.storage.size() < size)
+                {
+                    draws.buffers = None;
+                }
+                let buffers = draws.buffers.get_or_insert_with(|| {
+                    Buffers::new(gpu, pipes, size.next_power_of_two().min(max))
+                });
+                gpu.write_buffer(&buffers.storage, 0, bytes);
+                gpu.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
+            }
         }
-        if !self.instances.is_empty() {
-            let bytes = bytemuck::cast_slice(&self.instances);
-            let size = bytes.len() as u64;
-            let max = gpu.device().limits().max_storage_buffer_binding_size;
-            if size > max {
-                return Err(WgpuRenderError::Capacity("3D sprite instances"));
-            }
-            if draws
-                .buffers
-                .as_ref()
-                .is_some_and(|b| b.storage.size() < size)
-            {
-                draws.buffers = None;
-            }
-            let buffers = draws
-                .buffers
-                .get_or_insert_with(|| Buffers::new(gpu, pipes, size.next_power_of_two().min(max)));
-            gpu.write_buffer(&buffers.storage, 0, bytes);
-            gpu.write_buffer(&buffers.uniform, 0, bytemuck::bytes_of(&uniform));
+        draws.batches = batches;
+        draws.silhouettes = silhouettes;
+        if !draws.batches.is_empty() {
+            draws.last_used = self.frame;
         }
         draws.ready = true;
         gpu.record_draw_calls(draws.batches.len());
         Ok(())
+    }
+}
+
+fn image_group(
+    images: &mut ResidencyBindGroupCache<SpriteImageKey>,
+    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    pipes: &Pipelines,
+    item: &Item,
+) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    let mut sampled = |image: &Option<Arc<ImageAsset>>| -> Result<
+        (
+            wgpu::TextureView,
+            Option<GpuAllocationId>,
+            PhysicalImageRevision,
+        ),
+        WgpuRenderError,
+    > {
+        match image {
+            Some(i) => {
+                // Pin small or single-mip sprites. Larger sheets request mip zero
+                // at fixed priority and may temporarily sample a coarser resident mip.
+                if i.mip_level_count() <= 1 || i.extent().width.max(i.extent().height) <= 128 {
+                    gpu.submit_mip_demand(ImageMipDemand::pinned(i.content_hash()));
+                } else {
+                    gpu.submit_mip_demand(ImageMipDemand::new(i.content_hash(), 0, 64));
+                }
+                let (view, alloc, rev) = gpu.sampled_image_with_residency(i)?;
+                Ok((view, tracked(alloc), rev))
+            }
+            None => Ok((gpu.white_image()?, None, PhysicalImageRevision::ZERO)),
+        }
+    };
+    let (albedo_view, albedo_id, albedo_rev) = sampled(&item.quad.image)?;
+    let (normal_view, normal_id, normal_rev) = sampled(&item.normal)?;
+    let key = (
+        [albedo_view.clone(), normal_view.clone()],
+        [albedo_rev, normal_rev],
+    );
+    Ok(images.optional(key, [albedo_id, normal_id], || {
+        bind_group(
+            gpu.device(),
+            "sprite images",
+            &pipes.layouts[1],
+            &[
+                texture_binding(0, &albedo_view),
+                texture_binding(1, &normal_view),
+                sampler_binding(2, &pipes.linear),
+            ],
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Sprite3dShadowPolicy;
+    use nara_render_core::gpu::{DeviceLifecycle, GpuAllocation};
+
+    #[test]
+    fn epoch_changes_drop_all_slots_and_idle_shadows_expire_independently() {
+        let mut resources = Resources::default();
+        let id = RenderViewId::try_acquire().unwrap();
+        let epoch = DeviceLifecycle::default().begin_request().unwrap();
+        resources.bind_epoch(epoch);
+        for slot in [Slot::Camera, Slot::Local(1), Slot::Cascade(2)] {
+            resources.slots.entry((id, slot)).or_default();
+        }
+        resources.bind_epoch(epoch);
+        for _ in 0..CACHE_FRAMES {
+            resources.begin();
+        }
+        assert_eq!(resources.slots.len(), 3);
+        resources.begin();
+        assert_eq!(resources.slots.len(), 1);
+        assert!(resources.slots.contains_key(&(id, Slot::Camera)));
+        resources.bind_epoch(DeviceLifecycle::default().begin_request().unwrap());
+        assert!(resources.slots.is_empty());
+    }
+
+    #[test]
+    fn untracked_bindings_survive_while_retired_allocations_are_pruned() {
+        let mut cache = ResidencyBindGroupCache::<u32, u32>::default();
+        let allocation = GpuAllocation::default();
+        let ids = [
+            tracked(GpuAllocationId::UNTRACKED),
+            tracked(allocation.id()),
+        ];
+        assert_eq!(cache.optional(1, ids, || 10), 10);
+        cache.begin_frame();
+        assert_eq!(cache.optional(1, ids, || 20), 10);
+        drop(allocation);
+        cache.begin_frame();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn storage_admission_counts_only_drawable_local_casters() {
+        let flags = wgpu::DownlevelFlags::all();
+        let mut limits = wgpu::Limits::default();
+        for missing in [
+            wgpu::DownlevelFlags::VERTEX_STORAGE,
+            wgpu::DownlevelFlags::FRAGMENT_STORAGE,
+        ] {
+            assert!(storage_limit(flags - missing, &limits).is_err());
+        }
+        assert!(storage_limit(flags, &limits).is_ok());
+        limits.max_storage_buffers_per_shader_stage = 0;
+        assert!(storage_limit(flags, &limits).is_err());
+        let size = size_of::<SpriteInstanceGpu>() as u64;
+        limits.max_storage_buffers_per_shader_stage = 1;
+        limits.max_storage_buffer_binding_size = size - 1;
+        assert!(storage_limit(flags, &limits).is_err());
+        limits.max_storage_buffer_binding_size = size;
+        let max = storage_limit(flags, &limits).unwrap();
+        let local = crate::tests::sprite().with_cast_local_shadows(true);
+        let items = super::super::tests::extracted_items([
+            local.clone().with_cast_local_shadows(false),
+            local.clone().with_shadow_policy(Sprite3dShadowPolicy::None),
+            local,
+        ]);
+        let pack = |i: &Item| i.instance(Vec3::ZERO, None, Some(Vec3::Z.extend(1.)));
+        let mut upload = Upload::default();
+        assert!(matches!(
+            upload.pack(&items, Slot::Cascade(0), max, pack),
+            Err(WgpuRenderError::Capacity(_))
+        ));
+        upload.pack(&items, Slot::Local(0), max, pack).unwrap();
+        assert_eq!(upload.instances.len(), 1);
+        assert_eq!(upload.runs, [(0..1, 0)]);
     }
 }

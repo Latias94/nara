@@ -63,14 +63,39 @@ pub fn parametric_grid(
     let index = |x: u32, y: u32| (y * (w + 1) + x) as usize;
     let mut poles = [false; 2];
     if periodic && !looped {
-        // A distant, wide ring must not turn a small opening into a pole.
+        // Compare local geometry in f64. A single ULP at a translated
+        // coordinate can cover an entire resolvable ring.
+        let span = |samples: &[Vec3]| {
+            let first = samples[0];
+            let (lo, hi) = samples
+                .iter()
+                .fold((first, first), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+            hi.as_dvec3().distance(lo.as_dvec3())
+        };
+        let ring_span = |y| span(&points[index(0, y)..index(w, y)]);
         poles = [0, h].map(|y| {
-            (1..w).all(|x| {
-                points[index(x, y)]
-                    .as_dvec3()
-                    .distance(points[index(0, y)].as_dvec3())
-                    < 1e-12
-            })
+            let diameter = ring_span(y);
+            if diameter == 0. {
+                return true;
+            }
+            if diameter >= 1. {
+                return false;
+            }
+            let next = if y == 0 { 1 } else { h - 1 };
+            let point = |x, y| points[index(x, y)].as_dvec3();
+            let step = point(0, y).distance(point(0, next));
+            // sin(f32::PI) overshoots zero, reversing the tiny end ring.
+            // A narrow open frustum still runs in the same direction. Allow
+            // only double-precision residue there (e.g. sin(f64::PI)).
+            let chord = |row| point(w / 2, row) - point(0, row);
+            let eps = if chord(y).dot(chord(next)) < 0. {
+                f64::from(f32::EPSILON)
+            } else {
+                f64::EPSILON
+            };
+            // A finer meridian divides the local step, not the angle error.
+            diameter <= 4. * eps * f64::from(h) * step.min(ring_span(next))
+                && diameter <= 4. * eps * span(&points)
         });
         for (pole, y) in [(poles[0], 0), (poles[1], h)] {
             if pole {
@@ -102,9 +127,11 @@ pub fn parametric_grid(
             let p = at(0, y);
             let k = if y == 0 { 1 } else { h - 1 };
             let sum = (0..w)
-                .map(|x| (at(x + 1, k) - p).cross(at(x, k) - p))
-                .sum::<Vec3>();
-            let normal = unit(if y == 0 { sum } else { -sum })?;
+                .map(|x| crate::triangle::area_normal([p, at(x + 1, k), at(x, k)]))
+                .sum::<glam::DVec3>();
+            let normal = (if y == 0 { sum } else { -sum })
+                .normalize_or_zero()
+                .as_vec3();
             for x in 0..w {
                 mesh.push_vertex(p, normal, uv((x as f32 + 0.5) / w as f32, v), None)?;
             }
@@ -115,9 +142,14 @@ pub fn parametric_grid(
             let (bottom, top) = side(y, h, looped);
             for x in 0..=w {
                 let (left, right) = side(x, w, periodic);
-                let du = at(right, y) - at(left, y);
-                let dv = at(x, top) - at(x, bottom);
-                mesh.push_vertex(at(x, y), du.cross(dv), uv(x as f32 / w as f32, v), None)?;
+                let du = at(right, y).as_dvec3() - at(left, y).as_dvec3();
+                let dv = at(x, top).as_dvec3() - at(x, bottom).as_dvec3();
+                mesh.push_vertex(
+                    at(x, y),
+                    du.cross(dv).normalize_or_zero().as_vec3(),
+                    uv(x as f32 / w as f32, v),
+                    None,
+                )?;
             }
         }
         if y > 0 {
@@ -207,10 +239,11 @@ pub fn cylinder_between(
         (n + 1) * if capped { 4 } else { 2 },
         n * if capped { 12 } else { 6 },
     )?;
-    let z = unit(end - start)?;
+    let delta = end.as_dvec3() - start.as_dvec3();
+    let z = unit(delta.normalize_or_zero().as_vec3())?;
     let x = z.any_orthonormal_vector();
     let y = z.cross(x);
-    let slope = (radius_start - radius_end) / start.distance(end);
+    let slope = (f64::from(radius_start) - f64::from(radius_end)) / delta.length();
     let mut mesh = MeshBuilder3d::new();
     for (row, (origin, radius)) in [(start, radius_start), (end, radius_end)]
         .into_iter()
@@ -222,7 +255,7 @@ pub fn cylinder_between(
             let r = x * c + y * s;
             mesh.push_vertex(
                 origin + radius * r,
-                r + z * slope,
+                (r.as_dvec3() + z.as_dvec3() * slope).normalize().as_vec3(),
                 Vec2::new(i as f32 / segments as f32, row as f32),
                 None,
             )?;

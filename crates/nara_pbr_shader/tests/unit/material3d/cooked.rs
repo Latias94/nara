@@ -287,3 +287,27 @@ fn restores_view_and_motion_bindings_for_vertex_displacement() {
         shader.compiled().gpu_source(true)
     );
 }
+
+#[test]
+fn padding_signed_zero_has_one_pipeline_and_wire_identity() {
+    let compile = |vertex_bounds_padding| {
+        Shader3dAsset::from_compiled(
+            compile_material_3d(
+                LIGHTING,
+                None,
+                Material3dOptions {
+                    vertex_bounds_padding,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+    };
+    let positive = compile(0.0);
+    let negative = compile(-0.0);
+    assert_eq!(positive.compiled().digest(), negative.compiled().digest());
+    assert_eq!(
+        positive.encode_cooked().unwrap(),
+        negative.encode_cooked().unwrap()
+    );
+}

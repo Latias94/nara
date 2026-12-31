@@ -44,8 +44,8 @@ impl<V> StaticRayHit<V> {
     /// Orders hits by distance with collider ID as the tie-breaker.
     #[must_use]
     pub fn compare(a: &Self, b: &Self) -> std::cmp::Ordering {
-        a.distance
-            .total_cmp(&b.distance)
+        (a.distance + 0.0)
+            .total_cmp(&(b.distance + 0.0))
             .then_with(|| a.id.cmp(&b.id))
     }
 }
@@ -89,4 +89,21 @@ pub struct StaticShapeContacts<V> {
     pub contacts: Vec<StaticShapeContact<V>>,
     /// Candidate collider IDs for which the solver could not determine a valid contact result.
     pub unsupported_ids: Vec<StaticColliderId>,
+}
+
+#[test]
+fn ray_distances_tie_at_signed_zero_and_reject_nan() {
+    let hit = StaticRayHit {
+        id: 1,
+        distance: 0.,
+        point: (),
+        normal: (),
+    };
+    let other = StaticRayHit {
+        distance: -0.,
+        ..hit
+    };
+    assert!(StaticRayHit::compare(&hit, &other).is_eq());
+    assert!(StaticRayHit::compare(&hit, &StaticRayHit { id: 2, ..other }).is_lt());
+    assert!(!valid_query_distance(f32::NAN));
 }
