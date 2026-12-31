@@ -180,6 +180,13 @@ impl Campaign {
         Ok(Some(pending))
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn retry_save(&mut self) {
+        // A quota rejection is terminal for the request. The best times remain live.
+        self.checkpoint_pending = true;
+        self.checkpoint();
+    }
+
     pub fn clear(&mut self, elapsed: Duration) {
         let best = match self.sector {
             Sector::One => &mut self.progress.sector_one_best_ms,

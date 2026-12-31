@@ -1,4 +1,5 @@
 use nara::input::ConfirmConvention;
+use nara::render_data::RenderQualityTier;
 use nara::ui::{UiValue, data::DataStore};
 
 use crate::desktop::settings::{BindDevice, BindingSlot, Prompts, Settings};
@@ -11,6 +12,7 @@ pub(in crate::desktop) enum SettingControl {
     Sfx,
     Muted,
     WindowMode,
+    Quality,
     Bloom,
     Shake,
     Rumble,
@@ -21,11 +23,12 @@ pub(in crate::desktop) enum SettingControl {
 }
 
 impl SettingControl {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Master,
         Self::Sfx,
         Self::Muted,
         Self::WindowMode,
+        Self::Quality,
         Self::Bloom,
         Self::Shake,
         Self::Rumble,
@@ -45,6 +48,7 @@ impl SettingControl {
             Self::Sfx => "settings.sfx",
             Self::Muted => "settings.muted",
             Self::WindowMode => "settings.window_mode",
+            Self::Quality => "settings.quality",
             Self::Bloom => "settings.bloom",
             Self::Shake => "settings.shake",
             Self::Rumble => "settings.rumble",
@@ -69,6 +73,7 @@ impl SettingControl {
             Self::Sfx => UiValue::F64(settings.sfx.into()),
             Self::Muted => UiValue::Bool(settings.muted),
             Self::WindowMode => UiValue::I64(i64::from(settings.borderless)),
+            Self::Quality => UiValue::I64(settings.quality as i64),
             Self::Bloom => UiValue::Bool(settings.bloom),
             Self::Shake => UiValue::Bool(settings.shake),
             Self::Rumble => UiValue::Bool(settings.rumble),
@@ -91,6 +96,9 @@ impl SettingControl {
             (Self::Sfx, value) => settings.sfx = volume_gain(value)?,
             (Self::Muted, UiValue::Bool(value)) => settings.muted = *value,
             (Self::WindowMode, UiValue::I64(value @ (0 | 1))) => settings.borderless = *value == 1,
+            (Self::Quality, UiValue::I64(index)) => {
+                settings.quality = *RenderQualityTier::ALL.get(usize::try_from(*index).ok()?)?
+            }
             (Self::Bloom, UiValue::Bool(value)) => settings.bloom = *value,
             (Self::Shake, UiValue::Bool(value)) => settings.shake = *value,
             (Self::Rumble, UiValue::Bool(value)) => settings.rumble = *value,

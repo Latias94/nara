@@ -25,6 +25,7 @@ use crate::{
 
 fn pilot_settings() -> Settings {
     let mut settings = Settings {
+        quality: RenderQualityTier::Medium,
         master: 0.375,
         sfx: 0.625,
         shake: false,
@@ -102,6 +103,10 @@ fn old_slots_resume_in_the_renamed_sector() -> Result<(), Box<dyn Error>> {
     let mut resumed = campaign_app(project.path(), campaign)?;
     install(resumed.world_mut()?, Some(store())).unwrap();
     assert_eq!(resumed.world().resource::<Settings>(), &expected);
+    assert_eq!(
+        *resumed.world().resource::<RenderQualityTier>(),
+        expected.quality
+    );
     verify_bindings(&resumed, Sector::Two)?;
     for (bytes, path) in slots {
         assert_eq!(fs::read(path)?, bytes);

@@ -446,6 +446,18 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         self.write_wait.timed_out(budget)
     }
 
+    /// True when a permission or database-version decision prevents quota recovery.
+    /// Transient probe errors leave the slot eligible for another access attempt.
+    pub fn access_denied(&self) -> bool {
+        matches!(
+            self.open_error,
+            Some(SaveError::PermissionDenied | SaveError::UnsupportedDatabaseVersion)
+        ) || self.idle.as_ref().is_some_and(|session| {
+            session.unsupported_database_version
+                || matches!(session.read_only_reason, Some(SaveError::PermissionDenied))
+        })
+    }
+
     pub fn status(&self) -> &SaveSlotStatus {
         &self.view.status
     }

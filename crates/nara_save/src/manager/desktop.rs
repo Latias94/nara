@@ -169,6 +169,15 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         self.start_work(false);
     }
 
+    /// Acknowledge a background quota rejection handled by the caller. This only
+    /// retires the deferred flush error. A rejected request still fails close until
+    /// replaced, and unrelated failures remain reportable.
+    pub fn acknowledge_quota_rejection(&mut self) -> bool {
+        self.unreported_rejection
+            .take_if(|error| matches!(error, SaveError::QuotaExceeded { .. }))
+            .is_some()
+    }
+
     /// Explicitly blocks until any active background task and queued checkpoint settle.
     /// Intended for graceful shutdown hooks, offline CLI tools, and deterministic tests.
     pub fn flush_blocking(&mut self) -> Result<(), SaveError> {
