@@ -133,15 +133,21 @@ impl Field2d {
         self.generate(|i| f(self.values[i], other.values[i]))
     }
 
-    /// Linear extrapolation outside the input range.
+    /// Linearly map lo to start and hi to end, clamping outside the input range.
     pub fn remap(&self, lo: f32, hi: f32, start: f32, end: f32) -> Result<Self, Error> {
         if lo == hi || ![lo, hi, start, end].into_iter().all(f32::is_finite) {
             return Err(Error::InvalidParameter("remap range"));
         }
-        let [lo, hi, start, end] = [lo, hi, start, end].map(f64::from);
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
         self.map(|x| {
             let t = (f64::from(x) - lo) / (hi - lo);
-            (start + t * (end - start)).clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+            if t <= 0. {
+                start
+            } else if t >= 1. {
+                end
+            } else {
+                (f64::from(start) * (1. - t) + f64::from(end) * t) as f32
+            }
         })
     }
 
@@ -156,9 +162,10 @@ impl Field2d {
         if lo == hi || !lo.is_finite() || !hi.is_finite() {
             return Err(Error::InvalidParameter("smoothstep range"));
         }
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
         self.map(|x| {
-            let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
-            t * t * (3. - 2. * t)
+            let t = ((f64::from(x) - lo) / (hi - lo)).clamp(0., 1.);
+            (t * t * (3. - 2. * t)) as f32
         })
     }
 
@@ -315,10 +322,10 @@ impl Field2d {
                     i as i32 / self.width() as i32,
                 );
                 let diff = |k: i32| {
-                    self.get(x + dx + k * dy, y + dy + k * dx, wrap)
-                        - self.get(x - dx + k * dy, y - dy + k * dx, wrap)
+                    f64::from(self.get(x + dx + k * dy, y + dy + k * dx, wrap))
+                        - f64::from(self.get(x - dx + k * dy, y - dy + k * dx, wrap))
                 };
-                (diff(-1) + 2. * diff(0) + diff(1)) / 8.
+                ((diff(-1) + 2. * diff(0) + diff(1)) / 8.) as f32
             })
         };
         Ok((component(1, 0)?, component(0, 1)?))
@@ -381,4 +388,49 @@ fn leaving_large_sample_restores_small_window() {
     let result = f.box_blur(1, WrapMode::Clamp).unwrap();
     assert_eq!(&result.values()[2..], &[1., 1.]);
     assert_eq!(f.box_blur(1, WrapMode::Repeat).unwrap().values()[2], 1.);
+}
+
+#[test]
+fn smoothstep_spans_the_full_finite_range() {
+    let mut field = Field2d::new(3, 1, 0.).unwrap();
+    field
+        .values_mut()
+        .copy_from_slice(&[f32::MIN, 0., f32::MAX]);
+    assert_eq!(
+        field.smoothstep(f32::MIN, f32::MAX).unwrap().values(),
+        [0., 0.5, 1.]
+    );
+    assert_eq!(
+        field.smoothstep(f32::MAX, f32::MIN).unwrap().values(),
+        [1., 0.5, 0.]
+    );
+}
+
+#[test]
+fn remap_preserves_endpoints_and_clamps_in_both_directions() {
+    let mut field = Field2d::new(5, 1, 0.).unwrap();
+    field.values_mut().copy_from_slice(&[-2., -1., 0., 1., 2.]);
+    let m = f32::MAX;
+    assert_eq!(
+        field.remap(-1., 1., m, 1.).unwrap().values(),
+        [m, m, m / 2., 1., 1.]
+    );
+    assert_eq!(
+        field.remap(1., -1., -m, 1.).unwrap().values(),
+        [1., 1., -m / 2., -m, -m]
+    );
+}
+
+#[test]
+fn sobel_scales_extreme_differences_before_narrowing() {
+    for (w, h, expected) in [(3, 1, (f32::MAX, 0.)), (1, 3, (0., f32::MAX))] {
+        let mut field = Field2d::new(w, h, 0.).unwrap();
+        field
+            .values_mut()
+            .copy_from_slice(&[f32::MIN, 0., f32::MAX]);
+        for wrap in [WrapMode::Clamp, WrapMode::Repeat] {
+            let (dx, dy) = field.sobel_gradient(wrap).unwrap();
+            assert_eq!((dx.values()[1], dy.values()[1]), expected);
+        }
+    }
 }

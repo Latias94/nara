@@ -19,6 +19,9 @@ pub(crate) fn image(
     bytes.try_reserve_exact(len)?;
     for i in 0..domain.pixel_count() {
         let c = pixel(i);
+        if !c.to_array().into_iter().all(f32::is_finite) {
+            return Err(Error::InvalidParameter("non-finite pixel channel"));
+        }
         bytes.extend(if space == ImageColorSpace::Srgb {
             c.to_srgb_u8()
         } else {
@@ -76,12 +79,8 @@ pub struct PackedOrm<'a> {
 impl PackedOrm<'_> {
     pub fn pack(&self) -> Result<ImageAsset, Error> {
         let domain = self.roughness.domain(WrapMode::Clamp);
-        for field in [Some(self.roughness), self.ao, self.metallic]
-            .into_iter()
-            .flatten()
-        {
+        for field in [self.ao, self.metallic].into_iter().flatten() {
             domain.check_size(field.domain(WrapMode::Clamp))?;
-            field.validate_finite()?;
         }
         image(domain, ImageColorSpace::Linear, |i| {
             Color::rgb(
@@ -168,14 +167,6 @@ pub fn pack_specular_roughness_2d(
     specular_rgb
         .domain
         .check_size(roughness.domain(WrapMode::Clamp))?;
-    roughness.validate_finite()?;
-    if specular_rgb
-        .pixels()
-        .iter()
-        .any(|c| ![c.r, c.g, c.b].into_iter().all(f32::is_finite))
-    {
-        return Err(Error::InvalidParameter("non-finite specular channel"));
-    }
     image(specular_rgb.domain, ImageColorSpace::Linear, |i| Color {
         a: roughness.values()[i],
         ..specular_rgb.pixels()[i]
@@ -199,5 +190,70 @@ pub fn pack_light_surface_2d(
         normal_scale,
         specular,
         roughness,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invalid(result: Result<ImageAsset, Error>) {
+        assert!(matches!(result, Err(Error::InvalidParameter(_))));
+    }
+
+    #[test]
+    fn finite_exports_preserve_every_byte_and_straight_alpha() {
+        let mut field = Field2d::new(256, 1, 0.).unwrap();
+        let mut canvas = Canvas2d::new(256, 1).unwrap();
+        for i in 0..=u8::MAX {
+            field.values_mut()[usize::from(i)] = f32::from(i) / 255.;
+            canvas.pixels_mut()[usize::from(i)] = Color::from_srgb_u8(i, 255 - i, 127, i);
+        }
+        let gray = field.to_grayscale_image(ImageColorSpace::Linear).unwrap();
+        let alpha = field.to_height_alpha_image().unwrap();
+        let rgba = canvas.into_image_asset(ImageColorSpace::Srgb).unwrap();
+        for i in 0..=u8::MAX {
+            let offset = usize::from(i) * 4;
+            assert_eq!(gray.pixels()[offset..offset + 4], [i, i, i, 255]);
+            assert_eq!(alpha.pixels()[offset..offset + 4], [255, 255, 255, i]);
+            assert_eq!(rgba.pixels()[offset..offset + 4], [i, 255 - i, 127, i]);
+        }
+    }
+
+    #[test]
+    fn scalar_exports_reject_non_finite_samples() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut field = Field2d::new(2, 1, 0.).unwrap();
+            field.values_mut()[1] = value;
+            assert_invalid(field.to_height_alpha_image());
+            for space in [ImageColorSpace::Linear, ImageColorSpace::Srgb] {
+                assert_invalid(field.to_grayscale_image(space));
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_exports_validate_every_output_channel() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for channel in 0..4 {
+                for space in [ImageColorSpace::Linear, ImageColorSpace::Srgb] {
+                    let mut canvas = Canvas2d::new(2, 1).unwrap();
+                    let mut rgba = [0.; 4];
+                    rgba[channel] = value;
+                    let [r, g, b, a] = rgba;
+                    canvas.pixels_mut()[1] = Color::rgba(r, g, b, a);
+                    assert_invalid(canvas.into_image_asset(space));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn specular_replaces_alpha_before_validation() {
+        let mut canvas = Canvas2d::new(1, 1).unwrap();
+        canvas.fill_color(Color::rgba(-1., 0.5, 2., f32::NAN));
+        let roughness = Field2d::new(1, 1, 0.25).unwrap();
+        let image = pack_specular_roughness_2d(&canvas, &roughness).unwrap();
+        assert_eq!(image.pixels(), [0, 128, 255, 64]);
     }
 }

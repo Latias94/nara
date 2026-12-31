@@ -98,9 +98,7 @@ impl Canvas2d {
     }
 
     pub fn fill_gradient_linear(&mut self, start: Vec2, end: Vec2, a: Color, b: Color) {
-        let axis = end - start;
-        let len = axis.length_squared().max(f32::MIN_POSITIVE);
-        self.gradient(a, b, |p| (p - start).dot(axis) / len);
+        self.gradient(a, b, |p| sdf::project_segment(p, start, end).t);
     }
 
     pub fn fill_gradient_radial(&mut self, origin: Vec2, radius: f32, a: Color, b: Color) {
@@ -213,7 +211,8 @@ fn covered(color: Color, d: f32) -> Color {
 }
 
 fn capsule_pixels(a: Vec2, b: Vec2, width: f32, w: u32, h: u32, mut pixel: impl FnMut(u32, u32)) {
-    let vertical = (b.y - a.y).abs() > (b.x - a.x).abs();
+    let delta = b.as_dvec2() - a.as_dvec2();
+    let vertical = delta.y.abs() > delta.x.abs();
     let axes = |p: Vec2| if vertical { Vec2::new(p.y, p.x) } else { p };
     let (a, b) = (axes(a), axes(b));
     let (major, minor) = if vertical { (h, w) } else { (w, h) };
@@ -222,8 +221,12 @@ fn capsule_pixels(a: Vec2, b: Vec2, width: f32, w: u32, h: u32, mut pixel: impl 
     let hi = a.max(b) + Vec2::splat(radius);
     // A capsule lies in the expanded strip of its supporting line. Clamping the
     // projected coordinate to the segment also bounds both round caps.
-    let delta = b.as_dvec2() - a.as_dvec2();
-    let slope = if delta.x == 0. { 0. } else { delta.y / delta.x };
+    let (dx, dy) = if vertical {
+        (delta.y, delta.x)
+    } else {
+        (delta.x, delta.y)
+    };
+    let slope = if dx == 0. { 0. } else { dy / dx };
     let pad = (f64::from(radius) + 0.5) * slope.hypot(1.)
         + f64::from(a.abs().max(b.abs()).max_element()) * 8. * f64::from(f32::EPSILON);
     for i in lo.x.floor() as u32..major.min(hi.x.ceil() as u32) {
@@ -260,4 +263,25 @@ fn scanlines_match_capsule_and_scale_with_length() {
         visits += 1
     });
     assert!(visits > 4096 && visits <= 4096 * 5);
+}
+
+#[test]
+fn extreme_lines_and_gradients_share_pixel_center_projection() {
+    let center = Vec2::splat(0.5);
+    for axis in [Vec2::X, Vec2::Y] {
+        for size in [1e20, f32::MAX] {
+            let (a, b) = (center - axis * size, center + axis * size);
+            let mut canvas = Canvas2d::new(1, 1).unwrap();
+            canvas.fill_gradient_linear(a, b, Color::BLACK, Color::WHITE);
+            assert_eq!(canvas.pixels(), [Color::rgb(0.5, 0.5, 0.5)]);
+            canvas.fill_color(Color::TRANSPARENT);
+            canvas.draw_line_aa(a, b, 1., Color::WHITE);
+            assert_eq!(canvas.pixels(), [Color::WHITE]);
+        }
+    }
+    let mut canvas = Canvas2d::new(1, 1).unwrap();
+    canvas.fill_gradient_linear(Vec2::ZERO, Vec2::ZERO, Color::RED, Color::BLUE);
+    assert_eq!(canvas.pixels(), [Color::RED]);
+    canvas.fill_gradient_linear(Vec2::ZERO, Vec2::X * 1e-20, Color::RED, Color::BLUE);
+    assert_eq!(canvas.pixels(), [Color::BLUE]);
 }
