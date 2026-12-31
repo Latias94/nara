@@ -178,7 +178,7 @@ impl TerrainGpu {
             self.bindings.retain(|key, binding| {
                 self.frame - binding.last_used
                     <= crate::GpuRetentionPolicy::TERRAIN.evict_idle_submissions
-                    && key.textures.ids.iter().all(|id| id.is_live())
+                    && key.textures.ids.iter().flatten().all(|id| id.is_live())
                     && key.coverage_id.is_none_or(GpuAllocationId::is_live)
             });
         }

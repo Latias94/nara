@@ -842,6 +842,18 @@ impl FoliageTrailShared {
             .image_registration()
             .is_some_and(|image| !image.is_live());
         let submission = self.submission;
+        if dropped_image {
+            for key in &self.ring_keys {
+                if let Some(ring) = gpu.rings.get_mut(key)
+                    && ring
+                        .recording(submission)
+                        .is_some_and(|s| s.target == target)
+                {
+                    ring.usage.finish(None);
+                    ring.staged = None;
+                }
+            }
+        }
         gpu.rings.retain(|key, ring| {
             let same_target = ring.committed.target == target
                 || ring

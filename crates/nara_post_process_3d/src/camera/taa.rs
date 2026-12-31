@@ -1,15 +1,21 @@
 use super::*;
 
 /// Reprojects viewport-local HDR history before tone mapping. The labels are depth and velocity.
-pub type TaaPass = CameraPostAdapter<TaaSettings, 2>;
+pub struct TaaPass(CameraPostAdapter<TaaSettings, 2>);
+delegate_camera_post_pass!(TaaPass);
 impl TaaPass {
     #[must_use]
     pub const fn new(labels: [&'static str; 3]) -> Self {
-        Self::build([labels[0], labels[1]], Some(labels[2]), Kernel::Taa, ())
+        Self(CameraPostAdapter::build(
+            [labels[0], labels[1]],
+            Some(labels[2]),
+            Kernel::Taa,
+            (),
+        ))
     }
 }
 const TAA_HISTORY: &str = "nara.taa.color";
-impl CameraEffect<TaaSettings> for TaaPass {
+impl CameraEffect<TaaSettings> for CameraPostAdapter<TaaSettings, 2> {
     type Settings = TaaSettings;
     const KIND: Kernel = Kernel::Taa;
     const LABEL: &'static str = "3d.taa";
@@ -119,7 +125,9 @@ impl CameraEffect<TaaSettings> for TaaPass {
             ],
         );
         context.mark_history_written(id, TAA_HISTORY);
-        context.mark_scene_color_dejittered();
+        if valid && (blend > 0.0 || sharpen > 0.0) {
+            context.mark_scene_color_dejittered();
+        }
         Ok(())
     }
 }

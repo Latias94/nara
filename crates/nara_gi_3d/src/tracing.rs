@@ -32,6 +32,7 @@ impl<T> Status<T> {
 
 pub(super) struct TracePipeline {
     portable: wgpu::ComputePipeline,
+    portable_workgroup: [u32; 3],
     #[cfg(not(target_family = "wasm"))]
     hardware: Option<Hardware>,
 }
@@ -56,14 +57,16 @@ pub(super) struct RayQuery<'a> {
 
 pub(super) struct Selected<'a> {
     pub pipeline: &'a wgpu::ComputePipeline,
+    pub workgroup: [u32; 3],
     pub scene: Option<wgpu::BindGroup>,
     pub backend: Result<(u32, u32), &'static str>,
 }
 
 impl TracePipeline {
-    pub(super) fn new(portable: wgpu::ComputePipeline) -> Self {
+    pub(super) fn new(portable: wgpu::ComputePipeline, portable_workgroup: [u32; 3]) -> Self {
         Self {
             portable,
+            portable_workgroup,
             #[cfg(not(target_family = "wasm"))]
             hardware: None,
         }
@@ -92,6 +95,7 @@ impl TracePipeline {
     ) -> Selected<'_> {
         let fallback = |reason| Selected {
             pipeline: &self.portable,
+            workgroup: self.portable_workgroup,
             scene: None,
             backend: Err(reason),
         };
@@ -167,6 +171,7 @@ impl TracePipeline {
             hw.table = Some(scene.meta_buffer.clone());
             Selected {
                 pipeline: &hw.pipeline,
+                workgroup: spec.workgroup,
                 scene: Some(group),
                 backend: Ok((scene.instance_count, scene.blas_count)),
             }

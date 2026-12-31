@@ -209,6 +209,14 @@ impl NativeKernel {
         }
     }
 
+    pub(super) fn begin_planning(&mut self) {
+        if let Some(device) = &mut self.device
+            && let Some(ssr) = &mut device.ssr
+        {
+            ssr.begin_planning();
+        }
+    }
+
     pub(super) fn begin_frame(&mut self) {
         self.uniforms.reset();
         if let Some(device) = &mut self.device {

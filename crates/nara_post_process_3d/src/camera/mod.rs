@@ -53,7 +53,7 @@ fn supports_effect(
 
 /// All camera effects share one preparation and recording lifecycle. Only resources needed
 /// during recording belong in the per-invocation snapshot.
-pub struct CameraPostAdapter<S, const N: usize, State = ()> {
+struct CameraPostAdapter<S, const N: usize, State = ()> {
     labels: [&'static str; N],
     optional: Option<&'static str>,
     prepared: PreparedViews<S>,
@@ -192,6 +192,7 @@ where
     }
     fn begin_planning(&mut self) {
         self.prepared.clear();
+        self.kernel.begin_planning();
     }
     fn begin_frame(&mut self) {
         self.prepared.clear();
@@ -235,6 +236,76 @@ where
         self.reset();
     }
 }
+
+macro_rules! delegate_camera_post_pass {
+    ($ty:ty) => {
+        impl PostProcessPass for $ty {
+            #[cfg(not(target_family = "wasm"))]
+            fn pipelined_transfer(
+                &self,
+            ) -> Option<nara_render_core::gpu::post_process::PostProcessPassTransfer> {
+                Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
+            }
+            fn overwrites_viewport(&self) -> bool {
+                self.0.overwrites_viewport()
+            }
+            fn required_view_transients(&self) -> &[&'static str] {
+                self.0.required_view_transients()
+            }
+            fn optional_view_transient(&self) -> Option<&'static str> {
+                self.0.optional_view_transient()
+            }
+            fn view_demands(&self) -> &'static [&'static str] {
+                self.0.view_demands()
+            }
+            fn history_textures(&self, view: &nara_render_core::ExtractedView) -> History {
+                self.0.history_textures(view)
+            }
+            fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+                self.0.view_scope(world, frame)
+            }
+            fn plan_view_with_gpu(
+                &self,
+                world: &World,
+                frame: &RenderFramePacket,
+                output: PooledTextureDescriptor,
+                gpu: &GpuContext,
+                invocation: PostProcessInvocation<'_>,
+            ) -> Result<Option<Plan>, WgpuRenderError> {
+                self.0
+                    .plan_view_with_gpu(world, frame, output, gpu, invocation)
+            }
+            fn begin_planning(&mut self) {
+                self.0.begin_planning();
+            }
+            fn begin_frame(&mut self) {
+                self.0.begin_frame();
+            }
+            fn prepare_view(
+                &mut self,
+                world: &World,
+                frame: &RenderFramePacket,
+                invocation: PostProcessInvocation<'_>,
+            ) {
+                self.0.prepare_view(world, frame, invocation);
+            }
+            fn record(
+                &mut self,
+                context: &mut RenderPassContext<'_>,
+                graph: GraphPass<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                self.0.record(context, graph)
+            }
+            fn abort_frame(&mut self) {
+                self.0.abort_frame();
+            }
+            fn clear_caches(&mut self) {
+                self.0.clear_caches();
+            }
+        }
+    };
+}
+use delegate_camera_post_pass;
 
 fn lock<T: Default>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| {

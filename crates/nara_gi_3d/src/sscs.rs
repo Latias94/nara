@@ -241,13 +241,16 @@ impl RenderFeature3d for ContactShadows {
         let selected = self
             .pipeline
             .get_or_insert_with(|| {
-                TracePipeline::new(super::compute_pipeline(
-                    context.device(),
-                    context.pipeline_cache(),
-                    LABEL,
-                    crate::shader::SSCS(),
-                    &ENTRIES,
-                ))
+                TracePipeline::new(
+                    super::compute_pipeline(
+                        context.device(),
+                        context.pipeline_cache(),
+                        LABEL,
+                        crate::shader::SSCS(),
+                        &ENTRIES,
+                    ),
+                    workgroup,
+                )
             })
             .select(
                 context,
@@ -342,7 +345,7 @@ impl RenderFeature3d for ContactShadows {
         }
         let [x, y, z] = crate::shader::dispatch::dispatch_workgroups_2d(
             [extent.width, extent.height],
-            workgroup,
+            selected.workgroup,
         );
         pass.dispatch_workgroups(x, y, z);
         Ok(())

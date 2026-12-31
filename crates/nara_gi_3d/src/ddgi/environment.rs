@@ -8,7 +8,7 @@ use nara_render_3d::{
 };
 use nara_render_data::RenderLayers;
 
-use crate::{AmbientCubeGrid3d, GiOriginExemption};
+use crate::AmbientCubeGrid3d;
 
 // A bounded coverage test for the material pass's static diffuse sources. No SH data
 // or lighting energy is copied into the screen pass.
@@ -113,12 +113,11 @@ impl Environment {
             }
         }
         if let Some(mut query) = world.try_query::<(Entity, &AmbientCubeGrid3d)>() {
-            let origin_policy = world.get_resource::<GiOriginExemption>();
             for (entity, grid) in query.iter(world) {
                 if grid.enabled && visible(entity) && grid.is_valid() {
                     let center = ((grid.min.as_dvec3() + grid.max.as_dvec3()) * 0.5).to_array();
                     let inverse = Mat3::from_diagonal(Vec3::splat(2.) / (grid.max - grid.min));
-                    let absolute = !origin_policy.is_some_and(|policy| (policy.0)(world, entity));
+                    let absolute = !nara_render_3d::is_origin_exempt(world, entity);
                     result.boxes.push((center, inverse, absolute));
                 }
             }
@@ -190,9 +189,8 @@ fn grid_midpoint_is_rebased_before_narrowing_and_honors_camera_exclusions() {
 #[test]
 fn exempt_grids_inherit_the_scene_origin_policy() {
     use nara_ecs::bevy_ecs::hierarchy::ChildOf;
-    use nara_scene::spatial::{OriginExempt, is_origin_exempt};
+    use nara_scene::spatial::OriginExempt;
     let mut world = World::new();
-    world.insert_resource(GiOriginExemption(is_origin_exempt));
     let camera = world.spawn_empty().id();
     let parent = world.spawn_empty().id();
     let grid = world

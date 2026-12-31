@@ -435,11 +435,15 @@ impl EmitterGpu {
             let previous = (Arc::ptr_eq(&state.identity, &emitter.identity)
                 && state.pending_reset.is_none())
             .then(|| {
-                state
-                    .previous_indirect
-                    .clone()
-                    .unwrap_or_else(|| state.storage.indirect.clone())
-            });
+                state.previous_indirect.clone().or_else(|| {
+                    state
+                        .clock
+                        .committed
+                        .is_some()
+                        .then(|| state.storage.indirect.clone())
+                })
+            })
+            .flatten();
             let new = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity), budget)?;
             let old = std::mem::replace(state, new);
             state.previous = Some((target, Box::new(old)));
@@ -520,8 +524,16 @@ impl EventQueue {
 }
 impl GpuParticles {
     pub(super) fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
+        if target.is_none() && !submitted {
+            self.draws.clear();
+            self.dispatches.clear();
+            self.masks.clear();
+        }
         let matches = |candidate| target.is_none_or(|target| candidate == target);
         if let Some(gpu) = &mut self.gpu {
+            if !submitted {
+                gpu.scratch.remaining_base = None;
+            }
             gpu.events
                 .retain(|_, queue| queue.settle(target, submitted));
             for (entity, view, stamp, _) in

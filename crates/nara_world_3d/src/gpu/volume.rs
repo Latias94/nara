@@ -91,7 +91,7 @@ pub(crate) fn rebase_previous_raster_clip(
     )
 }
 
-fn usable_projection(clip: Mat4) -> bool {
+pub(crate) fn usable_projection(clip: Mat4) -> bool {
     let scale = (clip.row(3) - clip.row(2)).truncate().length();
     clip.is_finite() && scale.is_finite() && scale > 1e-6
 }
@@ -126,12 +126,33 @@ impl CameraDepthRange {
     }
 }
 impl VolumeView {
+    pub(crate) fn usable_projection(clip: Mat4) -> bool {
+        usable_projection(clip)
+    }
+
     pub(crate) fn axis(view: &RenderFeature3dView<'_>) -> Vec3 {
         view.view
             .mapping_3d()
             .and_then(|m| m.world_to_view_normal_matrix())
             .map_or(view.forward, |basis| -basis.transpose().z_axis)
             .normalize_or_zero()
+    }
+
+    /// View-space `-Z` optical axis for the previous frame, matching [`Self::axis`] even on
+    /// off-axis, lens-shifted, or oblique perspective projections.
+    pub(crate) fn previous_axis(view: &RenderFeature3dView<'_>) -> Vec3 {
+        let fallback = view.temporal.prev_forward.normalize_or_zero();
+        let perspective_axis = view.prev_raster_relative_world_to_clip.row(3).truncate();
+        if perspective_axis.is_finite() && perspective_axis.length_squared() > 1e-10 {
+            let axis = perspective_axis.normalize();
+            if fallback != Vec3::ZERO && axis.dot(fallback) < 0.0 {
+                -axis
+            } else {
+                axis
+            }
+        } else {
+            fallback
+        }
     }
 
     pub(crate) fn origin(view: &RenderFeature3dView<'_>) -> Vec3 {
@@ -153,7 +174,7 @@ impl VolumeView {
             origin,
             temporal.prev_origin,
         );
-        let previous = temporal.prev_forward.normalize_or_zero();
+        let previous = Self::previous_axis(view);
         let delta = origin.as_dvec3() - temporal.prev_origin.as_dvec3();
         let valid = usable_projection(relative_to_prev_clip) && previous != Vec3::ZERO;
         Self {

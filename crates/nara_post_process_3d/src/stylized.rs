@@ -122,6 +122,10 @@ macro_rules! stylized_pass {
                 }
             }
 
+            fn begin_planning(&mut self) {
+                self.settings.clear();
+            }
+
             fn begin_frame(&mut self) {
                 self.settings.clear();
                 self.effect.begin_frame();

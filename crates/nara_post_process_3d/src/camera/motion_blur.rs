@@ -1,11 +1,17 @@
 use super::*;
 
 /// Gathers shutter-weighted motion before tone mapping. The labels are depth and velocity.
-pub type MotionBlurPass = CameraPostAdapter<MotionBlurSettings, 2>;
+pub struct MotionBlurPass(CameraPostAdapter<MotionBlurSettings, 2>);
+delegate_camera_post_pass!(MotionBlurPass);
 impl MotionBlurPass {
     #[must_use]
     pub const fn new(labels: [&'static str; 2]) -> Self {
-        Self::build(labels, None, Kernel::MotionBlur, ())
+        Self(CameraPostAdapter::build(
+            labels,
+            None,
+            Kernel::MotionBlur,
+            (),
+        ))
     }
 }
 
@@ -25,7 +31,7 @@ impl TileLayout {
         }
     }
 }
-impl CameraEffect<MotionBlurSettings> for MotionBlurPass {
+impl CameraEffect<MotionBlurSettings> for CameraPostAdapter<MotionBlurSettings, 2> {
     type Settings = MotionBlurSettings;
     const KIND: Kernel = Kernel::MotionBlur;
     const LABEL: &'static str = "3d.motion_blur";

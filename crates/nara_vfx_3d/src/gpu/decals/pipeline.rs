@@ -31,6 +31,11 @@ impl GpuDecals {
         frame: u64,
     ) -> Result<Option<(DecalPipeline, bool)>, WgpuRenderError> {
         let (format, count) = key;
+        if !matches!(count, 1 | 4) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "unsupported decal MSAA sample count",
+            ));
+        }
         common::admit_samples(count, ctx.per_sample_shading)?;
         if self.gpu.as_ref().is_some_and(|g| g.stale(ctx.device, None)) {
             self.clear_caches();

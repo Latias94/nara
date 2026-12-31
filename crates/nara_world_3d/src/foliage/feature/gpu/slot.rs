@@ -96,7 +96,15 @@ impl Slot {
         let resident = (self.blades.bytes() / BLADE_SIZE) as u32;
         self.last_used.touch();
         if let Some(replacement) = self.lower_demand.request(resident, capacity, POLICY) {
-            let blades = blade_buffer(gpu, replacement, budget)?;
+            let blades = match blade_buffer(gpu, replacement, budget) {
+                Ok(blades) => blades,
+                Err(WgpuRenderError::ByteBudget { .. }) if replacement < resident => {
+                    // Shrinking is optional: retain the live buffer instead of livelocking under tight budgets.
+                    self.lower_demand = Default::default();
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
             let render = bind_buffers(
                 gpu.device(),
                 "nara_foliage3d_draw",

@@ -458,13 +458,16 @@ impl RenderFeature3d for DiffuseProbes {
             Err(error) => return Err(error),
         };
         let updates = pipelines.probes.get_or_insert_with(|| {
-            TracePipeline::new(super::compute_pipeline(
-                gpu.device(),
-                gpu.pipeline_cache(),
-                UPDATE,
-                shader::DDGI_UPDATE(),
-                &UPDATE_ENTRIES,
-            ))
+            TracePipeline::new(
+                super::compute_pipeline(
+                    gpu.device(),
+                    gpu.pipeline_cache(),
+                    UPDATE,
+                    shader::DDGI_UPDATE(),
+                    &UPDATE_ENTRIES,
+                ),
+                shader::DDGI_UPDATE_MAIN_WORKGROUP_SIZE,
+            )
         });
         if resources.probes.is_none() {
             resources.probes = Some(resources::ProbeUpdateGpu::new(gpu)?);

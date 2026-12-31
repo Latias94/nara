@@ -4,14 +4,20 @@ use nara_render_core::{RenderPresentationStamp, RenderTarget};
 use std::sync::{Arc, Mutex};
 
 /// Gathers near- and far-field HDR bokeh before tone mapping. The label is resolved depth.
-pub type DepthOfFieldPass = CameraPostAdapter<DepthOfFieldSettings, 1, DofWarning>;
+pub struct DepthOfFieldPass(CameraPostAdapter<DepthOfFieldSettings, 1, DofWarning>);
+delegate_camera_post_pass!(DepthOfFieldPass);
 impl DepthOfFieldPass {
     #[must_use]
     pub fn new(labels: [&'static str; 1]) -> Self {
-        Self::build(labels, None, Kernel::DepthOfField, DofWarning::default())
+        Self(CameraPostAdapter::build(
+            labels,
+            None,
+            Kernel::DepthOfField,
+            DofWarning::default(),
+        ))
     }
     pub(crate) fn diagnostics(&self) -> DofWarning {
-        self.state.clone()
+        self.0.state.clone()
     }
 }
 const DOF_DEMAND: &str = "nara.3d.dof.resolved_depth";
@@ -21,7 +27,7 @@ fn dof_active(settings: &DepthOfFieldSettings) -> bool {
 }
 
 #[derive(Default, Clone)]
-pub struct DofWarning(Arc<Mutex<DepthRequests>>);
+pub(crate) struct DofWarning(Arc<Mutex<DepthRequests>>);
 #[derive(Default)]
 struct DepthRequests {
     warned: bool,
@@ -49,7 +55,10 @@ impl RenderFeature3d for DofWarning {
         for frame in frames {
             for view in frame.views() {
                 if view.mapping_3d().is_some()
-                    && DepthOfFieldPass::resolve(world, frame, view).is_some_and(dof_active)
+                    && <CameraPostAdapter<DepthOfFieldSettings, 1, DofWarning> as CameraEffect<
+                        DepthOfFieldSettings,
+                    >>::resolve(world, frame, view)
+                    .is_some_and(dof_active)
                 {
                     state.pending.insert((
                         frame.logical_target(),
@@ -157,7 +166,7 @@ pub(super) fn tilt_parameters(
     ([angle, center, half_width, feather], scales, weight)
 }
 
-impl CameraEffect<DepthOfFieldSettings> for DepthOfFieldPass {
+impl CameraEffect<DepthOfFieldSettings> for CameraPostAdapter<DepthOfFieldSettings, 1, DofWarning> {
     type Settings = DepthOfFieldSettings;
     const KIND: Kernel = Kernel::DepthOfField;
     const LABEL: &'static str = "3d.depth_of_field";

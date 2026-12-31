@@ -247,7 +247,7 @@ impl CachedArray {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct TerrainArrays {
     pub(super) views: [wgpu::TextureView; 3],
-    pub(super) ids: [GpuAllocationId; 3],
+    pub(super) ids: [Option<GpuAllocationId>; 3],
 }
 impl TerrainTextureCache {
     pub(super) fn layout() -> [wgpu::BindGroupLayoutEntry; 4] {
@@ -326,7 +326,7 @@ impl TerrainTextureCache {
     ) -> Result<(TerrainArrays, [u32; MAX_LAYERS]), WgpuRenderError> {
         let mut views = TerrainArrays {
             views: std::array::from_fn(|_| self.fallback.clone()),
-            ids: [GpuAllocationId::UNTRACKED; 3],
+            ids: [None; 3],
         };
         let mut masks = [0; MAX_LAYERS];
         let Some((textures, material_layers, px_per_local_unit)) = textures else {
@@ -371,7 +371,8 @@ impl TerrainTextureCache {
             // Pending arrays keep their sampling bits clear so the shader uses neutral values.
             if let Some(view) = cached.view(gpu)? {
                 views.views[slot] = view;
-                views.ids[slot] = cached.resident.as_ref().unwrap().1;
+                let id = cached.resident.as_ref().unwrap().1;
+                views.ids[slot] = (id != GpuAllocationId::UNTRACKED).then_some(id);
                 for (mask, layer) in masks.iter_mut().zip(array.key.layers) {
                     *mask |= u32::from(layer.is_some()) << slot;
                 }

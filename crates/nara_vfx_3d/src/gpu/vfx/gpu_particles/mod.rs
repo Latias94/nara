@@ -339,7 +339,7 @@ impl RenderFeature3d for GpuParticles {
     ) -> nara_render_3d::PsoPrewarmOutcome {
         use nara_render_3d::{EffectPsoPassKind as Pass, PsoPrewarmOutcome as Result};
         if recipe.owner != OWNER
-            || common::admit_samples(recipe.view.sample_count, ctx.per_sample_shading).is_err()
+            || (recipe.pass != Pass::Compute && !matches!(recipe.view.sample_count, 1 | 4))
         {
             return Result::Unsupported;
         }
@@ -666,10 +666,11 @@ impl RenderFeature3d for GpuParticles {
         if self.admission.is_empty() {
             return Ok(());
         }
-        common::admit_samples(
-            view.sample_count,
-            common::per_sample_shading(context.adapter),
-        )?;
+        if !matches!(view.sample_count, 1 | 4) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "unsupported GPU particle MSAA sample count",
+            ));
+        }
         check_storage_size(interactions::FieldsGpu::BUFFER_BYTES, &limits)?;
         if size_of::<Params>() as u64
             > limits

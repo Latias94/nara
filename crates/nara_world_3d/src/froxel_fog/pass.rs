@@ -362,6 +362,13 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             ));
         };
         let device = gpu.device();
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|state| state.device != *device)
+        {
+            self.gpu = None;
+        }
         for variant in [INJECT, LIGHT, INTEGRATE, COMPOSITE] {
             if self
                 .gpu
@@ -405,7 +412,9 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         }
         let key = (view.temporal.target, view.view.id);
         let [width, height, slices] = fog.settings.grid_dimensions.0;
-        let budget = self.budget.get(gpu.gpu_context().epoch(), self.limit);
+        let epoch = gpu.gpu_context().epoch();
+        views.bind_epoch(epoch);
+        let budget = self.budget.get(epoch, self.limit);
         let resources = views.try_prepare(
             key,
             gpu.frame_packet().presentation_stamp(),
@@ -660,11 +669,15 @@ impl FogParameters {
         }
         let depth_axis = VolumeView::axis(view);
         let previous_clip = view.prev_raster_relative_world_to_clip;
-        let prev_axis = view.temporal.prev_forward.normalize_or_zero();
+        let prev_axis = VolumeView::previous_axis(view);
         // Temporal cameras already share the current local basis after a world rebase.
         let origin_delta = origin.as_dvec3() - view.temporal.prev_origin.as_dvec3();
         let relative_to_prev_clip =
             rebase_previous_raster_clip(previous_clip, origin, view.temporal.prev_origin);
+        let previous = previous.filter(|_| {
+            VolumeView::usable_projection(relative_to_prev_clip)
+                && prev_axis != nara_core::Vec3::ZERO
+        });
         let viewport = view.viewport;
         let mut cloud_bounds = projection.map_or([0.0; 4], |cloud| cloud.uniform());
         cloud_bounds[0] -= origin.x;

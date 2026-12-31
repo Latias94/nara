@@ -92,11 +92,11 @@ impl Hardware {
             crate::builtin::SSR_RT(),
             &[Some(inputs), Some(&layout)],
         );
-        // TLAS slots expose no residency token. Only share a scene within this recording.
+        // Keep the active TLAS slot warm across steady frames while expiring it once idle.
         Self {
             pipeline,
             layout,
-            scenes: ResidencyBindGroupCache::new(1, 0),
+            scenes: ResidencyBindGroupCache::new(1, 1),
         }
     }
 
@@ -145,12 +145,15 @@ impl SsrKernel {
         }
     }
 
-    pub(super) fn begin_frame(&mut self) {
-        self.bindings.begin_frame();
+    pub(super) fn begin_planning(&mut self) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(hardware) = &mut self.hardware {
             hardware.scenes.begin_frame();
         }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.bindings.begin_frame();
     }
 
     pub(super) fn abort_frame(&mut self) {
@@ -166,7 +169,8 @@ impl SsrKernel {
         &mut self,
         context: &mut RenderPassContext<'_>,
         scene: Option<&RtSceneSnapshot>,
-    ) -> (&wgpu::ComputePipeline, Option<wgpu::BindGroup>) {
+    ) -> (&wgpu::ComputePipeline, [u32; 3], Option<wgpu::BindGroup>) {
+        let portable = crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE;
         let Some(scene) = scene.filter(|scene| {
             scene.epoch == context.epoch
                 && scene.instance_count > 0
@@ -175,25 +179,26 @@ impl SsrKernel {
             if let Some(hardware) = &mut self.hardware {
                 hardware.scenes.clear();
             }
-            return (&self.pipeline, None);
+            return (&self.pipeline, portable, None);
         };
+        let rt_workgroup = crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE;
         if self.hardware.is_none()
             && PipelineTarget::admit_compute(
                 context.gpu_context(),
                 "nara_ssr_rt",
                 &[&ssr_layout_entries(), &scene_layout_entries()],
-                crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE,
+                rt_workgroup,
                 16,
             )
             .is_err()
         {
-            return (&self.pipeline, None);
+            return (&self.pipeline, portable, None);
         }
         let hardware = self
             .hardware
             .get_or_insert_with(|| Hardware::new(context, &self.layout));
         let group = hardware.group(context, scene);
-        (&hardware.pipeline, Some(group))
+        (&hardware.pipeline, rt_workgroup, Some(group))
     }
 }
 
@@ -220,13 +225,17 @@ impl CameraDraw<'_> {
             &textures,
         );
         #[cfg(not(target_family = "wasm"))]
-        let (pipeline, scene_group) = ssr.select(context, scene);
+        let (pipeline, workgroup, scene_group) = ssr.select(context, scene);
         #[cfg(target_family = "wasm")]
-        let (pipeline, scene_group) = {
+        let (pipeline, workgroup, scene_group) = {
             let _ = scene;
-            (&ssr.pipeline, None::<wgpu::BindGroup>)
+            (
+                &ssr.pipeline,
+                crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE,
+                None::<wgpu::BindGroup>,
+            )
         };
-        let [x, y, _] = crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE;
+        let [x, y, _] = workgroup;
         context.insert_debug_marker("3d.ssr.trace");
         let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("nara_ssr"),

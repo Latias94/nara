@@ -57,18 +57,18 @@ fn dof_graph_candidate_reports_missing_linear_color_or_resolved_depth_once() {
     use super::{DepthOfFieldPass, PostProcessPass};
     let mut pass = DepthOfFieldPass::new([nara_render_3d::Render3dShared::DEPTH_LABEL]);
     assert!(pass.view_demands().contains(&"nara.3d.dof.resolved_depth"));
-    assert!(pass.state.inputs_available(true, true));
-    assert_eq!(pass.state.warnings(), 0);
-    assert!(!pass.state.inputs_available(true, false));
-    assert!(!pass.state.inputs_available(false, true));
-    assert!(!pass.state.inputs_available(false, false));
-    assert!(!pass.state.warn());
+    assert!(pass.diagnostics().inputs_available(true, true));
+    assert_eq!(pass.diagnostics().warnings(), 0);
+    assert!(!pass.diagnostics().inputs_available(true, false));
+    assert!(!pass.diagnostics().inputs_available(false, true));
+    assert!(!pass.diagnostics().inputs_available(false, false));
+    assert!(!pass.diagnostics().warn());
     assert_eq!(pass.diagnostics().warnings(), 1);
     let other = DepthOfFieldPass::new(["depth"]);
-    assert!(other.state.warn());
+    assert!(other.diagnostics().warn());
     pass.clear_caches();
-    assert!(pass.state.warn());
-    assert!(!pass.state.warn());
+    assert!(pass.diagnostics().warn());
+    assert!(!pass.diagnostics().warn());
 }
 
 #[test]

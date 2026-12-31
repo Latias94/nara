@@ -233,8 +233,7 @@ impl RenderFeature3d for TerrainProbe {
         let uniform: TerrainUniform =
             bytemuck::pod_read_unaligned(&observed.terrain.bytes[..size_of::<TerrainUniform>()]);
         let origin = cascade.camera.raster_origin();
-        let mut relative = Mat4::from_cols_array_2d(&uniform.world_from_local);
-        relative.w_axis -= origin.extend(0.0);
+        let relative = Mat4::from_cols_array_2d(&uniform.world_from_local);
         let expected = cascade.clip_from_origin(origin) * relative;
         assert_eq!(uniform.clip_from_local, expected.to_cols_array_2d());
 

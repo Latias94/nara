@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 // feature on its owning 3D pipeline to settle the exact submission, including
 // mixed batches where only a subset of outputs reach the queue.
 #[derive(Default, Clone)]
-pub struct SsrCommits(Arc<Mutex<Vec<Pending>>>);
+pub(crate) struct SsrCommits(Arc<Mutex<Vec<Pending>>>);
 struct Pending {
     target: RenderTarget,
     stamp: RenderPresentationStamp,
@@ -77,15 +77,16 @@ fn steps_and_mask(steps: u32, bits: u64) -> f32 {
 }
 
 /// Replaces environment specular with traced reflections on visible surfaces.
-pub type SsrPass = CameraPostAdapter<SsrInputs, 4, Option<SsrCommits>>;
+pub struct SsrPass(CameraPostAdapter<SsrInputs, 4, Option<SsrCommits>>);
+delegate_camera_post_pass!(SsrPass);
 impl SsrPass {
     pub(crate) fn with_commits(mut self, commits: SsrCommits) -> Self {
-        self.state = Some(commits);
+        self.0.state = Some(commits);
         self
     }
     #[must_use]
     pub const fn new(labels: [&'static str; 4]) -> Self {
-        Self::build(labels, None, Kernel::Ssr, None)
+        Self(CameraPostAdapter::build(labels, None, Kernel::Ssr, None))
     }
 }
 
@@ -208,12 +209,12 @@ fn ssr_storage(extent: Extent2d) -> PooledTextureDescriptor {
 }
 
 const SSR_HISTORY: &str = "nara.ssr.virtual_image";
-pub struct SsrInputs {
+struct SsrInputs {
     settings: SsrSettings,
     scene: Option<ActiveRtScene>,
     status: Option<SsrRuntimeStatus>,
 }
-impl CameraEffect<SsrInputs> for SsrPass {
+impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommits>> {
     type Settings = SsrSettings;
     const KIND: Kernel = Kernel::Ssr;
     const LABEL: &'static str = "3d.ssr";
@@ -430,7 +431,7 @@ fn ssr_backend_publishes_only_for_the_submitted_packet() {
     let mut pass =
         SsrPass::new(["depth", "surface", "material", "environment"]).with_commits(commits.clone());
     for abort in [true, false] {
-        pass.prepared.push(
+        pass.0.prepared.push(
             &first,
             PostProcessInvocation {
                 view: None,

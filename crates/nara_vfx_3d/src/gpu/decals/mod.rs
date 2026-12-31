@@ -434,6 +434,7 @@ impl GpuDecals {
         } = targets;
         let backend = context.adapter.get_info().backend;
         let epoch = context.gpu_context().epoch();
+        self.pages.bind_epoch(epoch);
         if self
             .gpu
             .as_ref()

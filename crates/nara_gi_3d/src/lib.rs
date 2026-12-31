@@ -17,18 +17,12 @@ pub mod prelude {
     pub use super::{
         AmbientCubeGrid3d, DdgiCascade3d, DdgiRuntimeStatus, DdgiTracingBackend, DdgiVolume3d,
         Gi3dPlugin, GiDebugViewMode, GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d,
-        GiEmissiveProxyShape3d, GiOriginExemption, SscsRuntimeStatus, SscsSettings,
-        SscsTracingBackend, SsilSettings, install_gi_3d,
+        GiEmissiveProxyShape3d, SscsRuntimeStatus, SscsSettings, SscsTracingBackend, SsilSettings,
+        install_gi_3d,
     };
 }
 
 const ID: PluginId = PluginId::new("nara.gi.3d");
-
-/// Scene origin policy for ambient grids. Worlds using floating origins can insert
-/// `GiOriginExemption(nara_scene::spatial::is_origin_exempt)` to include inherited
-/// exemptions. Without a policy all authored grid bounds are absolute.
-#[derive(Clone, Copy, nara_ecs::Resource)]
-pub struct GiOriginExemption(pub fn(&nara_ecs::World, nara_ecs::Entity) -> bool);
 
 /// Optional camera component. Diagnostics replace the screen-indirect RGB contribution
 /// before material shading, preserving the visibility channel.

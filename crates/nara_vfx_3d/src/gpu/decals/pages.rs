@@ -38,6 +38,7 @@ pub(super) fn decal_pixels(
 
 pub(super) struct DecalPageCache {
     pub(super) entries: Vec<Page>,
+    epoch: Option<nara_render_core::gpu::GpuEpoch>,
     budget: GpuByteBudget,
     neutral: Option<wgpu::TextureView>,
 }
@@ -45,12 +46,22 @@ impl Default for DecalPageCache {
     fn default() -> Self {
         Self {
             entries: vec![],
+            epoch: None,
             budget: GpuByteBudget::new(0),
             neutral: None,
         }
     }
 }
 impl DecalPageCache {
+    pub(super) fn bind_epoch(&mut self, epoch: nara_render_core::gpu::GpuEpoch) {
+        if self.epoch != Some(epoch) {
+            let limit = self.budget.limit();
+            self.entries.clear();
+            self.neutral = None;
+            self.budget = GpuByteBudget::new(limit);
+            self.epoch = Some(epoch);
+        }
+    }
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.neutral = None;
