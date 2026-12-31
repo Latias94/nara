@@ -8,6 +8,7 @@ use nara::{
         HapticsMixer, InputSeatId,
     },
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
+    render_data::RenderQualityTier,
     save::prelude::*,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };
@@ -33,7 +34,7 @@ pub use controls::{BindDevice, BindingSlot, ControlAction};
 pub(super) use controls::{PromptDevices, Prompts, menu_context};
 pub(super) use snapshot::SettingsSnapshot;
 
-const SAVE_SLOT: &str = "settings";
+pub(super) const SAVE_SLOT: &str = "settings";
 pub(super) const CALLSIGN_MAX_CHARS: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Resource)]
@@ -42,6 +43,7 @@ pub(super) struct Settings {
     pub(super) sfx: f32,
     pub(super) muted: bool,
     pub(super) borderless: bool,
+    pub(super) quality: RenderQualityTier,
     pub(super) bloom: bool,
     pub(super) shake: bool,
     pub(super) rumble: bool,
@@ -59,6 +61,7 @@ impl Default for Settings {
             sfx: 1.0,
             muted: false,
             borderless: false,
+            quality: RenderQualityTier::default(),
             bloom: true,
             shake: true,
             rumble: true,
@@ -154,6 +157,7 @@ fn merge_settings_edits(
         sfx,
         muted,
         borderless,
+        quality,
         bloom,
         shake,
         rumble,
@@ -247,6 +251,9 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
         }
     }
 
+    if world.get_resource::<RenderQualityTier>() != Some(&settings.quality) {
+        world.insert_resource(settings.quality);
+    }
     #[cfg(feature = "desktop")]
     apply_camera_settings(world, &settings);
     if let Some(mut haptics) = world.get_resource_mut::<HapticsMixer>() {
@@ -297,6 +304,15 @@ fn apply_camera_settings(world: &mut World, settings: &Settings) {
 }
 
 pub(super) fn save(world: &mut World) -> SystemResult {
+    submit(world, false)
+}
+
+#[cfg(feature = "desktop")]
+pub(super) fn retry_save(world: &mut World) -> SystemResult {
+    submit(world, true)
+}
+
+fn submit(world: &mut World, retry: bool) -> SystemResult {
     let slot = world.get_resource::<ManagedSaveSlot<SettingsSnapshot>>();
     #[cfg(not(target_arch = "wasm32"))]
     if slot.is_none() {
@@ -305,7 +321,8 @@ pub(super) fn save(world: &mut World) -> SystemResult {
     let storage = world.resource::<SettingsStorage>();
     let mut edited = world.resource::<Settings>().clone();
     edited.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
-    if storage.submitted.as_ref().unwrap_or(&storage.saved) == &edited
+    if !retry
+        && storage.submitted.as_ref().unwrap_or(&storage.saved) == &edited
         && slot.is_none_or(|slot| {
             !matches!(
                 slot.status(),
@@ -348,7 +365,10 @@ fn settle_save(world: &mut World) -> bool {
     ) {
         return false;
     }
-    let ready = matches!(slot.status(), SaveSlotStatus::Ready);
+    // A successful Web access probe can publish a baseline before the edit is committed.
+    let ready = matches!(slot.status(), SaveSlotStatus::Ready)
+        && !slot.has_pending_write()
+        && !matches!(slot.request_state(), SaveRequestState::Rejected(_));
     let Some(snapshot) = slot.shared_snapshot() else {
         return false;
     };

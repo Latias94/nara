@@ -1,11 +1,94 @@
 use std::error::Error;
 
 use nara::{
-    asset::{Assets, load_asset_sync},
+    asset::{
+        Assets, Handle, add_asset,
+        bmfont::parse_bmfont,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+        load_asset_sync,
+    },
     ecs::World,
-    prelude::Resource,
+    prelude::{Color, Resource},
+    render_core::gpu::RenderMemoryBudget,
+    render_data::{FontAtlas2d, GlyphResidencyCache, Text2d, Text2dAnchor},
     ui::{FontFace, Ui, UiDocument},
 };
+
+#[derive(Resource)]
+pub(super) struct GateSign(Handle<FontAtlas2d>);
+
+impl GateSign {
+    pub(super) fn label(&self) -> Text2d {
+        Text2d {
+            font: Some(self.0),
+            font_size: 7.,
+            anchor: Text2dAnchor::Center,
+            color: Color::rgb(0.45, 0.97, 0.91),
+            layer: 4,
+            ..Text2d::new("EXIT")
+        }
+    }
+}
+
+// Each page holds two 5x7 glyphs, high bit first. The descriptor uses the alpha plane.
+const SIGN_PAGES: [[u16; 7]; 2] = [
+    [
+        0b11111_10001,
+        0b10000_10001,
+        0b10000_01010,
+        0b11110_00100,
+        0b10000_01010,
+        0b10000_10001,
+        0b11111_10001,
+    ],
+    [
+        0b11111_11111,
+        0b00100_00100,
+        0b00100_00100,
+        0b00100_00100,
+        0b00100_00100,
+        0b00100_00100,
+        0b11111_00100,
+    ],
+];
+
+fn glyph_budget(budget: RenderMemoryBudget) -> u64 {
+    // Reserve at most 1/32 of sampled images for dynamic glyphs, capped at 32 MiB.
+    (budget.resolved_sampled_image_budget_bytes() / 32).min(32 << 20)
+}
+
+pub(super) fn install_world_text(world: &mut World) -> Result<(), Box<dyn Error>> {
+    let budget = world
+        .get_resource::<RenderMemoryBudget>()
+        .copied()
+        .unwrap_or_default();
+    world.insert_resource(GlyphResidencyCache::new(glyph_budget(budget)));
+    let metrics = parse_bmfont(include_bytes!("gate.fnt"))?;
+    let mut pages = Vec::new();
+    for rows in SIGN_PAGES {
+        let pixels = rows
+            .into_iter()
+            .flat_map(|row| {
+                (0..10).rev().flat_map(move |bit| {
+                    let alpha = if row & (1 << bit) == 0 { 0 } else { 255 };
+                    [255, 255, 255, alpha]
+                })
+            })
+            .collect();
+        let image = ImageAsset::new(
+            ImageExtent::new(10, 7),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            pixels,
+        )?;
+        pages.push(add_asset(world, image)?);
+    }
+    let mut atlas = FontAtlas2d::from_bmfont(&metrics, &pages, SamplerDescriptor::NEAREST_CLAMP)?;
+    atlas.dynamic = true;
+    let handle = add_asset(world, atlas)?;
+    world.insert_resource(GateSign(handle));
+    Ok(())
+}
 
 const NOTO_SANS_SC: &str = "01a22230-3d82-7536-8a37-4e8ec96f2a2a";
 const NOTO_SANS_JP: &str = "01a22230-3d82-77bd-8de0-f8c9eb11fe67";
@@ -52,6 +135,9 @@ pub(super) fn register_hud(world: &mut World) {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod delivery;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::{fs, path::Path, sync::Arc};
 
@@ -95,35 +181,39 @@ mod tests {
 
         for (sample, expected_font) in [("夜间中继", &sc), ("ひらがなカタカナ", &jp), ("𠮷", &jp)]
         {
-            // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
-            let mut document = UiDocument::from_fretb_with_bindings(
-                include_bytes!("fonts.fretb"),
-                "Test",
-                FretHostBindings {
-                    externs: vec!["sample".into()],
-                    ..Default::default()
-                },
-            )
+            assert_callsign_glyphs(&cooked, sample, expected_font);
+        }
+    }
+
+    pub(super) fn assert_callsign_glyphs(cooked: &[FontFace], sample: &str, expected_font: &[u8]) {
+        // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
+        let mut document = UiDocument::from_fretb_with_bindings(
+            include_bytes!("fonts.fretb"),
+            "Test",
+            FretHostBindings {
+                externs: vec!["sample".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let data = document.data_mut();
+        let path = data.path("sample");
+        assert!(data.set(path, UiValue::Str(sample.into())));
+        for face in cooked {
+            document.register_font_face(face);
+        }
+        document
+            .prepare(ViewportMetrics::new([360.0, 120.0]), 1.0, 0.0)
             .unwrap();
-            let data = document.data_mut();
-            let path = data.path("sample");
-            assert!(data.set(path, UiValue::Str(sample.into())));
-            for face in &cooked {
-                document.register_font_face(face);
-            }
-            document
-                .prepare(ViewportMetrics::new([360.0, 120.0]), 1.0, 0.0)
-                .unwrap();
-            let glyphs = document.draw_list().glyphs();
-            assert_eq!(glyphs.len(), sample.chars().count());
-            for glyph in glyphs {
-                assert_ne!(glyph.key.glyph_id, 0, "{sample}");
-                assert_eq!(
-                    document.font(glyph.key.font_id).unwrap().data,
-                    expected_font.as_slice(),
-                    "{sample}"
-                );
-            }
+        let glyphs = document.draw_list().glyphs();
+        assert_eq!(glyphs.len(), sample.chars().count());
+        for glyph in glyphs {
+            assert_ne!(glyph.key.glyph_id, 0, "{sample}");
+            assert_eq!(
+                document.font(glyph.key.font_id).unwrap().data,
+                expected_font,
+                "{sample}"
+            );
         }
     }
 

@@ -27,7 +27,6 @@ const DEFAULT_CONTROLS: &str =
 struct Readout {
     sector: Sector,
     entering_sector: bool,
-    #[cfg(not(target_arch = "wasm32"))]
     save_notice: Option<&'static str>,
     status: RoundStatus,
     cells: usize,
@@ -88,7 +87,11 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> SystemResult {
 }
 
 pub(super) fn update(
-    (round, campaign): (Res<Round>, Res<Campaign>),
+    (round, campaign, warnings): (
+        Res<Round>,
+        Res<Campaign>,
+        Option<Res<super::storage::SaveWarnings>>,
+    ),
     (active, settings): (Option<Res<GameplayActive>>, Option<Res<Settings>>),
     maps: Res<ActionMaps>,
     device: Res<ActiveInputDevice>,
@@ -151,8 +154,18 @@ pub(super) fn update(
     let readout = Readout {
         sector: campaign.sector,
         entering_sector: campaign.pending.is_some(),
-        #[cfg(not(target_arch = "wasm32"))]
-        save_notice: campaign.save_notice(),
+        save_notice: if warnings.is_some_and(|warnings| warnings.can_retry()) {
+            Some("Storage full. Pause to retry saving.")
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                campaign.save_notice()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
+        },
         status: round.status(),
         cells: round.collected(),
         shields: round.shields(),
@@ -170,13 +183,10 @@ pub(super) fn update(
         (Sector::Two, false) => "Sector 2 - Collect all three amber cells.",
         (Sector::Two, true) => "Sector 2 - Gate powered. Fly to the exit.",
     };
-    #[cfg(not(target_arch = "wasm32"))]
     let objective = match readout.save_notice {
         Some(notice) => format!("{objective}  {notice}").into(),
         None => objective.into(),
     };
-    #[cfg(target_arch = "wasm32")]
-    let objective = objective.into();
     let (result, reason) = match readout.status {
         RoundStatus::Running => ("", ""),
         RoundStatus::Escaped if readout.entering_sector => {

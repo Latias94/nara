@@ -1,5 +1,5 @@
 use super::{
-    Settings,
+    RenderQualityTier, Settings,
     controls::{BUTTONS, BindingSlot, Bindings, CONTROL_COUNT, KEYS, menu_control},
     merge_settings_edits, unit_gain,
 };
@@ -24,8 +24,26 @@ pub(in crate::desktop) struct SettingsSnapshotV1 {
 }
 
 #[cfg(test)]
+fn v1_bindings(settings: &Settings) -> ([KeyCode; CONTROL_COUNT], [GamepadButton; CONTROL_COUNT]) {
+    let mut keys = KEYS;
+    let mut buttons = BUTTONS;
+    for slot in BindingSlot::all() {
+        let i = slot.action as usize;
+        match settings.binding(slot) {
+            InputBinding::Key(key) => keys[i] = key,
+            InputBinding::GamepadButton(code) => {
+                buttons[i] = GamepadButton::from_code(code).unwrap()
+            }
+            _ => unreachable!("pilot bindings are keys or buttons"),
+        }
+    }
+    (keys, buttons)
+}
+
+#[cfg(test)]
 impl From<&Settings> for SettingsSnapshotV1 {
     fn from(settings: &Settings) -> Self {
+        let (keys, buttons) = v1_bindings(settings);
         Self {
             master: settings.master,
             sfx: settings.sfx,
@@ -35,35 +53,10 @@ impl From<&Settings> for SettingsSnapshotV1 {
             shake: settings.shake,
             rumble: settings.rumble,
             callsign: settings.callsign.clone(),
-            keyboard: legacy_keyboard(settings).map(KeyCode::wire_name).join(" "),
-            gamepad: PackedU16(legacy_gamepad(settings).map(GamepadButton::code).to_vec()),
+            keyboard: keys.map(KeyCode::wire_name).join(" "),
+            gamepad: PackedU16(buttons.map(GamepadButton::code).to_vec()),
         }
     }
-}
-
-#[cfg(test)]
-fn legacy_keyboard(settings: &Settings) -> [KeyCode; CONTROL_COUNT] {
-    super::ControlAction::ALL.map(|action| {
-        match settings.binding(BindingSlot {
-            action,
-            device: super::BindDevice::Keyboard,
-        }) {
-            InputBinding::Key(k) => k,
-            _ => unreachable!(),
-        }
-    })
-}
-#[cfg(test)]
-fn legacy_gamepad(settings: &Settings) -> [GamepadButton; CONTROL_COUNT] {
-    super::ControlAction::ALL.map(|action| {
-        match settings.binding(BindingSlot {
-            action,
-            device: super::BindDevice::Gamepad,
-        }) {
-            InputBinding::GamepadButton(c) => GamepadButton::from_code(c).unwrap(),
-            _ => unreachable!(),
-        }
-    })
 }
 
 impl SettingsSnapshotV1 {
@@ -208,7 +201,10 @@ pub(in crate::desktop) struct SettingsSnapshot {
     callsign: String,
     rumble_intensity: f32,
     reduce_motion: bool,
-    confirm_convention: u8,
+    // V2 stored only east-confirm in bit 0. Keep its wire ID and byte width so existing
+    // snapshots retain their schema hash. Bits 1..=2 select quality, with zero meaning High.
+    #[schema(id = "confirm_convention")]
+    preferences: u8,
     input_override_records: Vec<OverrideRecord>,
     #[schema(skip)]
     baseline: Option<Settings>,
@@ -228,7 +224,13 @@ impl From<&Settings> for SettingsSnapshot {
             callsign: s.callsign.clone(),
             rumble_intensity: s.rumble_intensity,
             reduce_motion: s.reduce_motion,
-            confirm_convention: u8::from(s.confirm_convention == ConfirmConvention::EastConfirm),
+            preferences: u8::from(s.confirm_convention == ConfirmConvention::EastConfirm)
+                | match s.quality {
+                    RenderQualityTier::High => 0,
+                    RenderQualityTier::Low => 2,
+                    RenderQualityTier::Medium => 4,
+                    RenderQualityTier::Ultra => 6,
+                },
             input_override_records: BindingSlot::all()
                 .filter_map(|slot| OverrideRecord::new(slot, s.binding(slot)))
                 .collect(),
@@ -277,7 +279,13 @@ impl SettingsSnapshot {
             rumble: self.rumble,
             rumble_intensity: unit_gain(self.rumble_intensity, 1.),
             reduce_motion: self.reduce_motion,
-            confirm_convention: if self.confirm_convention == 1 {
+            quality: match self.preferences & 6 {
+                2 => RenderQualityTier::Low,
+                4 => RenderQualityTier::Medium,
+                6 => RenderQualityTier::Ultra,
+                _ => RenderQualityTier::High,
+            },
+            confirm_convention: if self.preferences & 1 != 0 {
                 ConfirmConvention::EastConfirm
             } else {
                 ConfirmConvention::SouthConfirm
@@ -318,6 +326,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn original_v2_east_confirm_loads_with_high_quality() {
+        // Encoded with the original V2 schema before quality was introduced.
+        const V2: &[u8] = &[
+            78, 83, 65, 86, 1, 0, 2, 0, 0, 0, 0, 0, 27, 0, 0, 0, 50, 162, 160, 19, 115, 93, 109,
+            245, 149, 57, 111, 123, 248, 149, 34, 182, 154, 230, 227, 229, 208, 86, 200, 138, 155,
+            113, 66, 13, 237, 74, 129, 70, 134, 197, 234, 82, 32, 96, 11, 4, 4, 242, 110, 71, 83,
+            63, 129, 56, 0, 0, 0, 63, 0, 0, 128, 63, 0, 0, 1, 1, 0, 6, 78, 79, 86, 65, 45, 56, 0,
+            0, 0, 63, 1, 1, 0,
+        ];
+        let settings = nara::save::prelude::decode_typed_snapshot::<SettingsSnapshot>(V2)
+            .unwrap()
+            .into_settings();
+        assert_eq!(settings.quality, RenderQualityTier::High);
+        assert_eq!(settings.confirm_convention, ConfirmConvention::EastConfirm);
+        assert_eq!(settings.callsign, "NOVA-8");
+    }
+
+    #[test]
     fn invalid_saved_device_bindings_fall_back_independently() {
         let mut snapshot = SettingsSnapshotV1::from(&Settings::default());
         snapshot.master = 0.42;
@@ -325,8 +351,9 @@ mod tests {
         snapshot.keyboard = "KeyJ KeyJ KeyA KeyD KeyR Escape".into();
         snapshot.gamepad.0[0] = GamepadButton::North.code();
         let loaded = snapshot.into_settings();
-        assert_eq!(legacy_keyboard(&loaded), KEYS);
-        assert_eq!(legacy_gamepad(&loaded)[0], GamepadButton::North);
+        let (keys, buttons) = v1_bindings(&loaded);
+        assert_eq!(keys, KEYS);
+        assert_eq!(buttons[0], GamepadButton::North);
         assert_eq!(loaded.master, 0.42);
         assert_eq!(loaded.callsign, "飞".repeat(CALLSIGN_MAX_CHARS));
 
@@ -334,8 +361,9 @@ mod tests {
         snapshot.keyboard = "KeyJ KeyS KeyA KeyD KeyR Escape".into();
         snapshot.gamepad.0[0] = GamepadButton::East.code();
         let loaded = snapshot.into_settings();
-        assert_eq!(legacy_keyboard(&loaded)[0], KeyCode::KeyJ);
-        assert_eq!(legacy_gamepad(&loaded), BUTTONS);
+        let (keys, buttons) = v1_bindings(&loaded);
+        assert_eq!(keys[0], KeyCode::KeyJ);
+        assert_eq!(buttons, BUTTONS);
     }
 
     #[test]
@@ -347,11 +375,12 @@ mod tests {
         snapshot.gamepad.0[4] = GamepadButton::North.code();
 
         let loaded = snapshot.into_settings();
-        assert_eq!(legacy_keyboard(&loaded)[0], KeyCode::Enter);
-        assert_eq!(legacy_keyboard(&loaded)[1], KeyCode::KeyJ);
-        assert_eq!(legacy_keyboard(&loaded)[5], KeyCode::Escape);
-        assert_eq!(legacy_gamepad(&loaded)[0], GamepadButton::DPadUp);
-        assert_eq!(legacy_gamepad(&loaded)[4], GamepadButton::North);
-        assert_eq!(legacy_gamepad(&loaded)[5], GamepadButton::Start);
+        let (keys, buttons) = v1_bindings(&loaded);
+        assert_eq!(keys[0], KeyCode::Enter);
+        assert_eq!(keys[1], KeyCode::KeyJ);
+        assert_eq!(keys[5], KeyCode::Escape);
+        assert_eq!(buttons[0], GamepadButton::DPadUp);
+        assert_eq!(buttons[4], GamepadButton::North);
+        assert_eq!(buttons[5], GamepadButton::Start);
     }
 }

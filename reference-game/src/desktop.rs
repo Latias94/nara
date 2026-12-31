@@ -48,6 +48,7 @@ mod reload;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod save_startup;
 mod settings;
+mod storage;
 #[cfg(target_arch = "wasm32")]
 #[path = "web.rs"]
 pub(crate) mod web;
@@ -364,6 +365,9 @@ fn configure_presentation(
         .resource_mut::<AudioMixer>()
         .add_bus(AudioBusId::new(MENU_BUS))?;
     register_scene_roles(app)?;
+    #[cfg(target_arch = "wasm32")]
+    app.insert_resource(nara::render_core::gpu::RenderMemoryBudget::wasm_standard())?;
+    fonts::install_world_text(app.world_mut()?)?;
     settings::install(
         app.world_mut()?,
         #[cfg(not(target_arch = "wasm32"))]
@@ -624,7 +628,9 @@ fn poll_saves(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
     if world.resource_mut::<Campaign>().poll_save(delta) {
         menu::sync_title_progress(world);
     }
-    settings::poll_save(world)
+    settings::poll_save(world)?;
+    storage::refresh(world);
+    Ok(())
 }
 
 fn read_controls(

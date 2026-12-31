@@ -59,6 +59,13 @@ pub(super) fn dispatch(
                 "master-thumb" | "sfx-thumb" | "intensity-thumb" => {
                     Adjustment::Volume(controls.part_owner(node)?.control)
                 }
+                "quality" => {
+                    let path = data.find_path("settings.quality")?;
+                    let UiValue::I64(index) = data.get(path)? else {
+                        return None;
+                    };
+                    Adjustment::Quality(*index)
+                }
                 "sector-picker" | "window-mode" => Adjustment::Picker,
                 _ => return None,
             },
@@ -230,6 +237,7 @@ fn settle_immediate_writes(
 enum Adjustment {
     Volume(ControlId),
     Picker,
+    Quality(i64),
 }
 
 impl Adjustment {
@@ -242,6 +250,13 @@ impl Adjustment {
     ) -> Option<(NodeId, ControlEvent)> {
         let forward = direction == NavDirection::Right;
         match self {
+            Self::Quality(index) => {
+                let next = index + if forward { 1 } else { -1 };
+                Some((
+                    tree.find_by_key(node, &format!("quality-{next}"))?,
+                    ControlEvent::Activate,
+                ))
+            }
             Self::Picker => {
                 let key = if forward {
                     "picker-next"

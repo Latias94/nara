@@ -76,8 +76,7 @@ pub(super) struct MenuFlow {
     pub(super) capture: Option<BindingSlot>,
     note: String,
     volume_previews: [Option<(TransactionId, f32)>; 2],
-    #[cfg(target_arch = "wasm32")]
-    settings_save_note: Option<String>,
+    save_warnings: super::storage::SaveWarnings,
     sync_view: bool,
     clock: FlightClock,
     resume_layer: Option<InputContextToken>,
@@ -113,8 +112,7 @@ impl MenuFlow {
             capture: None,
             note: String::new(),
             volume_previews: [None; 2],
-            #[cfg(target_arch = "wasm32")]
-            settings_save_note: None,
+            save_warnings: Default::default(),
             sync_view: false,
             clock: FlightClock::default(),
             resume_layer: None,
@@ -221,7 +219,7 @@ impl MenuFlow {
         self.screen = screen;
         self.view = next;
         self.note = note;
-        self.sync_view = matches!(screen, Screen::Settings(_));
+        self.sync_view = self.view.is_some();
         self.clock.set_playing(world, screen == Screen::Playing)?;
         Ok(())
     }
@@ -381,6 +379,9 @@ impl MenuFlow {
             return Ok(());
         }
         play_menu_sound(world, true);
+        if action == "retry-save" {
+            return super::storage::retry(world);
+        }
         if action == "quit" {
             world.resource_mut::<AppExitRequests>().request_exit();
             return Ok(());
@@ -460,13 +461,11 @@ impl MenuFlow {
     }
 
     fn refresh_view(&mut self, world: &mut World) -> SystemResult {
-        #[cfg(target_arch = "wasm32")]
+        if let Some(warnings) = world.get_resource::<super::storage::SaveWarnings>()
+            && *warnings != self.save_warnings
         {
-            let status = super::web::settings_notice(world);
-            if status != self.settings_save_note.as_deref() {
-                self.settings_save_note = status.map(str::to_owned);
-                self.sync_view = true;
-            }
+            self.save_warnings.clone_from(warnings);
+            self.sync_view = true;
         }
         if matches!(self.screen, Screen::Settings(_))
             && let Some(prompts) = settings::Prompts::from_world(world)
@@ -494,8 +493,6 @@ impl MenuFlow {
         {
             let settings = world.resource::<Settings>().clone();
             let note = self.note.as_str();
-            #[cfg(target_arch = "wasm32")]
-            let note = self.settings_save_note.as_deref().unwrap_or(note);
             view.sync(world, &settings, note, self.capture)?;
         }
         Ok(())

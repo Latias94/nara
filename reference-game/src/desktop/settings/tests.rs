@@ -463,6 +463,7 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
 
     let mut remote = Settings {
         master: 0.75,
+        quality: RenderQualityTier::Ultra,
         sfx: 0.5,
         muted: true,
         ..saved.clone()
@@ -478,6 +479,7 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
         .unwrap();
     let edited = slot.snapshot().unwrap().clone().into_settings();
     assert_eq!(edited.master, 0.25);
+    assert_eq!(edited.quality, RenderQualityTier::Ultra);
     assert_eq!(edited.sfx, 0.5);
     assert!(edited.muted);
     assert_eq!(edited.binding(keyboard_slot), keyboard_binding);
@@ -522,6 +524,7 @@ fn migrates_original_nsav_with_south_and_swapped_movement() {
     assert!(matches!(slot.status(), SaveSlotStatus::Ready));
     let loaded = slot.snapshot().unwrap().clone().into_settings();
     assert_eq!(loaded.callsign, "NOVA-7");
+    assert_eq!(loaded.quality, RenderQualityTier::High);
     assert_eq!(loaded.master, 0.625);
     assert!(!loaded.rumble && !loaded.reduce_motion);
     assert_eq!(loaded.rumble_intensity, 1.);
@@ -637,4 +640,46 @@ fn applying_in_frame_intent_retires_old_restart_before_gameplay_reads_it() {
     )
     .unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
+}
+
+#[test]
+fn quality_round_trips_independently_of_confirm_and_merges_live_edits() {
+    for quality in RenderQualityTier::ALL {
+        for confirm_convention in [
+            ConfirmConvention::SouthConfirm,
+            ConfirmConvention::EastConfirm,
+        ] {
+            let settings = Settings {
+                quality,
+                confirm_convention,
+                ..Default::default()
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let store = SaveStore::in_dir(directory.path());
+            store
+                .save(SAVE_SLOT, &SettingsSnapshot::from(&settings))
+                .unwrap();
+            let mut world = World::new();
+            install(&mut world, Some(store)).unwrap();
+            assert_eq!(*world.resource::<Settings>(), settings);
+            assert_eq!(*world.resource::<RenderQualityTier>(), quality);
+        }
+    }
+    let baseline = Settings::default();
+    let edited = Settings {
+        quality: RenderQualityTier::Low,
+        ..baseline.clone()
+    };
+    let remote = Settings {
+        quality: RenderQualityTier::Medium,
+        muted: true,
+        ..baseline.clone()
+    };
+    let merged = SettingsSnapshot::merge(
+        &SettingsSnapshot::checkpoint(&edited, &baseline, None),
+        &SettingsSnapshot::from(&remote),
+    )
+    .into_settings();
+    assert!(merged.muted);
+    assert_eq!(merged.quality, edited.quality);
 }

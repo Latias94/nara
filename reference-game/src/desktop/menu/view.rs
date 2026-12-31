@@ -97,6 +97,9 @@ impl View {
             FretHostBindings {
                 externs: [
                     "menu.note",
+                    "menu.save_notice",
+                    "menu.retry_available",
+                    "settings.quality",
                     "menu.unlocked",
                     "menu.sector",
                     "menu.cleared",
@@ -152,6 +155,7 @@ impl View {
                     "reset-defaults",
                     "resume",
                     "retry",
+                    "retry-save",
                     "settings",
                     "title",
                 ]
@@ -177,6 +181,8 @@ impl View {
             );
         }
         set(data, "menu.note", UiValue::Str(note.into()));
+        set(data, "menu.save_notice", UiValue::Str("".into()));
+        set(data, "menu.retry_available", UiValue::Bool(false));
         match page {
             Page::Title => {
                 set(data, UNLOCKED_PATH, UiValue::Bool(unlocked));
@@ -283,12 +289,17 @@ impl View {
             Prompts::new(&fallback, &active, None, None)
         };
         let labels = settings::labels(&prompts);
+        let warnings = world.get_resource::<crate::desktop::storage::SaveWarnings>();
+        let message = warnings.map_or_else(String::new, |w| w.message());
+        let retry = warnings.is_some_and(|w| w.can_retry());
         let mut ui = world.non_send_mut::<Ui>();
         let Some(mut document) = ui.document_mut(self.id) else {
             return Ok(());
         };
         let data = document.data_mut();
         set(data, "menu.note", UiValue::Str(note.into()));
+        set(data, "menu.save_notice", UiValue::Str(message.into()));
+        set(data, "menu.retry_available", UiValue::Bool(retry));
         if self.page == Page::Settings {
             settings::sync(data, settings, capture, labels);
         }

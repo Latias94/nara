@@ -126,6 +126,16 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
                     },
                 ));
                 effects.gate = Some(entity);
+                if let Some(sign) = world.get_resource::<super::fonts::GateSign>() {
+                    // Keep the sign on the arena side of the gate, clear of the HUD.
+                    let offset = if pose.xy().y > 0. { -25. } else { 25. };
+                    world.spawn((
+                        owner,
+                        sign.label(),
+                        Transform::from_xy(pose.xy().x, pose.xy().y + offset),
+                        Visibility::Inherited,
+                    ));
+                }
                 if effects.powered {
                     if let Some(mut transform) = world.get_mut::<Transform>(entity) {
                         transform.scale = pose.scale * Vec3::new(POWERED_SCALE, POWERED_SCALE, 1.0);

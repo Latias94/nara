@@ -21,6 +21,7 @@ use nara::{
         InputWindowEvent, InputWindowId, MouseWheelUnit, TouchPhase,
     },
     prelude::*,
+    render_data::{GlyphRasterLane, GlyphResidencyCache, RenderQualityTier},
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     save::{SaveSlotKey, SaveStore},
     ui::{
@@ -73,6 +74,7 @@ enum Step {
     Title,
     AdjustSettings,
     WindowMode,
+    Quality,
     DisableBloom,
     Rebind,
     Capture,
@@ -172,6 +174,7 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
             InputSeatId::PRIMARY,
             nara::input::HapticCapability::Available,
         );
+    let glyph_cache = app.world().resource::<GlyphResidencyCache>().clone();
     let exit = app.run()?;
     let receipt = result
         .get()
@@ -181,6 +184,11 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
     if exit != AppExit::Success {
         return Err("the game flow did not request successful exit".into());
     }
+    let glyphs = glyph_cache.metrics();
+    require(
+        glyphs.lane(GlyphRasterLane::BitmapFont).upload_bytes > 0,
+        "gate sign never reached the glyph cache",
+    )?;
     let store = SaveStore::in_dir(save_dir);
     let key = SaveSlotKey::new(PROGRESS_SLOT)?;
     let saved = nara::tasks::block_on(store.load_async::<SaveSnapshot>(&key))?;
@@ -191,7 +199,7 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
     verify_reopened(reopened.world_mut()?, &receipt.settings)?;
     reopened.finish()?;
     println!(
-        "NIGHT_RELAY_R3 title=true settings=true bloom_disabled=true callsign={} ime_commit=true ime_cancel=true scroll=true rebind=true pause_resume=true retry=true sector_select=true automatic_advance=true settings_round_trip=true progress_round_trip=true rumble_pulses={} steady_zero_frames={} steady_buffer_writes={} title_world_instances={} playing_world_instances={} presented={}x{}",
+        "NIGHT_RELAY_R3 title=true settings=true bloom_disabled=true callsign={} ime_commit=true ime_cancel=true scroll=true rebind=true pause_resume=true retry=true sector_select=true automatic_advance=true settings_round_trip=true progress_round_trip=true rumble_pulses={} steady_zero_frames={} steady_buffer_writes={} title_world_instances={} playing_world_instances={} presented={}x{} quality=medium bitmap_font=true",
         receipt.settings.callsign,
         receipt.rumble_pulses,
         receipt.quiet_frames,
@@ -317,10 +325,21 @@ impl Verification {
                 verify_mixer(world, settings)?;
                 verify_arrival_bus(world, settings)?;
                 if press(world, ui, "picker-next", 0.5) {
+                    self.step = Step::Quality;
+                }
+            }
+            Step::Quality => {
+                if press(world, ui, "quality-1", 0.5) {
                     self.step = Step::DisableBloom;
+                } else {
+                    scroll(world, ui, -3.0);
                 }
             }
             Step::DisableBloom => {
+                require(
+                    *world.resource::<RenderQualityTier>() == RenderQualityTier::Medium,
+                    "quality picker did not update the live render tier",
+                )?;
                 require(
                     world.resource::<Settings>().borderless,
                     "window mode picker did not select borderless",
@@ -678,6 +697,8 @@ fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String>
     require(
         saved == expected
             && saved.callsign == CALLSIGN
+            && saved.quality == RenderQualityTier::Medium
+            && *world.resource::<RenderQualityTier>() == saved.quality
             && saved.borderless
             && saved.muted
             && !saved.bloom

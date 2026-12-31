@@ -2,6 +2,10 @@
 
 extern readonly menu_note: String = "menu.note"
 
+extern readonly save_notice: String = "menu.save_notice"
+extern readonly retry_available: Bool = "menu.retry_available"
+extern quality: Int = "settings.quality"
+
 extern readonly menu_unlocked: Bool = "menu.unlocked"
 
 extern menu_sector: Int = "menu.sector"
@@ -98,6 +102,8 @@ action rebind_up_keyboard() = "rebind-up-keyboard"
 action reset_defaults() = "reset-defaults"
 
 action resume() = "resume"
+
+action retry_save() = "retry-save"
 
 action retry() = "retry"
 
@@ -241,6 +247,16 @@ skin PrimarySkin {
 skin PickerSkin {
     align: .center
     distribute: .space_between
+}
+
+skin QualityOptionSkin {
+    w: 1fr
+    h: 100%
+    align: .center
+    distribute: .center
+    cursor: .pointer
+    radius: 4px
+    when .hover { bg: $Palette.hover }
 }
 
 skin PickerArrowSkin {
@@ -451,6 +467,20 @@ export component SettingSwitch(inout checked: Bool, caption: String, control_key
     }
 }
 
+export component SaveBanner() {
+    if (save_notice != "") {
+        col(skin: StackSkin) {
+            text(save_notice, skin: [TextSkin, WarningSkin], key: "save-notice")
+            if (retry_available == true) {
+                button(skin: [ControlSkin, PrimarySkin], key: "retry-save", label: "Retry Save") {
+                    on click => emit retry_save()
+                    text("Retry Save", anchor: .center, skin: TextSkin)
+                }
+            }
+        }
+    }
+}
+
 export component Title() {
     col(skin: [ScreenSkin, TitleScreenSkin], key: "menu-title") {
         row(skin: [PanelRowSkin, TitleRowSkin]) {
@@ -557,6 +587,7 @@ export component Title() {
                         text("Quit", anchor: .center, skin: TextSkin)
                     }
                 }
+                SaveBanner()
                 text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
             }
         }
@@ -598,6 +629,7 @@ export component Paused() {
                         text("Quit", anchor: .center, skin: TextSkin)
                     }
                 }
+                SaveBanner()
                 text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
             }
         }
@@ -614,6 +646,7 @@ export component Result() {
                     key: "menu-heading",
                     color: menu_cleared == true ? $Palette.accent : $Palette.warning,
                 )
+                SaveBanner()
                 text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
                 if (menu_cleared != true) {
                     button(
@@ -709,6 +742,58 @@ export component Settings() {
                                         ) @wire(headless::Listbox::Option) as part option {
                                             on click => emit menu_confirm()
                                             text(">", skin: [TextSkin, PickerArrowLabelSkin])
+                                        }
+                                    }
+                                }
+                            }
+                            row(skin: [RowSkin, SettingRowSkin]) {
+                                text("Render quality", skin: [TextSkin, SettingLabelSkin])
+                                listbox(
+                                    skin: [ControlSkin, StretchControlSkin],
+                                    key: "quality",
+                                    aria_label: "Render quality",
+                                    value <=> quality,
+                                ) {
+                                    row(skin: PickerSkin, w: 100%, h: 100%, pad: 2px) {
+                                        row(
+                                            skin: QualityOptionSkin,
+                                            key: "quality-0",
+                                            aria_label: "Low",
+                                            item_key: 0,
+                                            bg: quality == 0 ? $Palette.primary : $Palette.control,
+                                        ) @wire(headless::Listbox::Option) as part option {
+                                            on click => emit menu_confirm()
+                                            text("Low", skin: TextSkin, color: quality == 0 ? $Palette.accent : $Palette.ink)
+                                        }
+                                        row(
+                                            skin: QualityOptionSkin,
+                                            key: "quality-1",
+                                            aria_label: "Medium",
+                                            item_key: 1,
+                                            bg: quality == 1 ? $Palette.primary : $Palette.control,
+                                        ) @wire(headless::Listbox::Option) as part option {
+                                            on click => emit menu_confirm()
+                                            text("Medium", skin: TextSkin, color: quality == 1 ? $Palette.accent : $Palette.ink)
+                                        }
+                                        row(
+                                            skin: QualityOptionSkin,
+                                            key: "quality-2",
+                                            aria_label: "High",
+                                            item_key: 2,
+                                            bg: quality == 2 ? $Palette.primary : $Palette.control,
+                                        ) @wire(headless::Listbox::Option) as part option {
+                                            on click => emit menu_confirm()
+                                            text("High", skin: TextSkin, color: quality == 2 ? $Palette.accent : $Palette.ink)
+                                        }
+                                        row(
+                                            skin: QualityOptionSkin,
+                                            key: "quality-3",
+                                            aria_label: "Ultra",
+                                            item_key: 3,
+                                            bg: quality == 3 ? $Palette.primary : $Palette.control,
+                                        ) @wire(headless::Listbox::Option) as part option {
+                                            on click => emit menu_confirm()
+                                            text("Ultra", skin: TextSkin, color: quality == 3 ? $Palette.accent : $Palette.ink)
                                         }
                                     }
                                 }
@@ -877,6 +962,7 @@ export component Settings() {
                     }
                 }
                 text(preview, skin: [TextSkin, DescriptionSkin], key: "prompt-preview")
+                SaveBanner()
                 text(menu_note, skin: [TextSkin, WarningSkin, FixedNoteSkin], key: "menu-note")
             }
         }

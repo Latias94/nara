@@ -1,0 +1,9 @@
+info face="Night Relay Gate" size=7 unicode=1
+common lineHeight=8 base=7 scaleW=10 scaleH=7 pages=2 packed=0 alphaChnl=0 redChnl=4 greenChnl=4 blueChnl=4
+page id=0 file="ex.rgba"
+page id=1 file="it.rgba"
+chars count=4
+char id=69 x=0 y=0 width=5 height=7 xoffset=0 yoffset=0 xadvance=6 page=0 chnl=8
+char id=88 x=5 y=0 width=5 height=7 xoffset=0 yoffset=0 xadvance=6 page=0 chnl=8
+char id=73 x=0 y=0 width=5 height=7 xoffset=0 yoffset=0 xadvance=6 page=1 chnl=8
+char id=84 x=5 y=0 width=5 height=7 xoffset=0 yoffset=0 xadvance=6 page=1 chnl=8
