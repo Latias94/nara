@@ -459,19 +459,10 @@ pub mod prelude {
     pub use nara_sprite_anim::{SpriteAnimationPlugin, SpriteAnimator, SpriteFrameState};
     #[cfg(all(feature = "presentation-ui", feature = "audio"))]
     pub use nara_ui::UiSounds;
+    #[cfg(feature = "runtime-ui")]
+    pub use nara_ui::prelude::*;
     #[cfg(feature = "debug-hud")]
     pub use nara_ui::{DebugHudConfig, DebugHudModifiers, DebugHudShortcut, UiDebugHudPlugin};
-    #[cfg(feature = "runtime-ui")]
-    pub use nara_ui::{
-        FontFace, FretAction, FretHostBindings, Ui, UiActionEvent, UiDocument, UiDocumentAsset,
-        UiId, UiOverlay, UiOverlayError, UiOverlayStatus, UiPlugin, UiSafeAreaMode, UiSurfaceMode,
-        UiValue,
-        binding::{
-            UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase,
-            UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits,
-        },
-        mount_ui_asset,
-    };
     #[cfg(feature = "presentation-ui")]
     pub use nara_ui::{UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState};
     #[cfg(all(feature = "runtime-ui", feature = "scene-3d"))]
