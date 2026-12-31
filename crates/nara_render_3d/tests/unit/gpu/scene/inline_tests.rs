@@ -307,3 +307,90 @@ fn restricted_compute_downgrades_only_affected_effects() {
         assert!(settings.motion_vectors && settings.gtao.is_some());
     }
 }
+
+#[test]
+fn ssr_policy_aligns_with_post_hardware_msaa_and_budget() {
+    use crate::gpu::pipeline::PipelineSkip3d;
+    use nara_render_settings::{PlatformTier, RenderQualityTier, RuntimeRenderProfile};
+
+    let mut compact_high = RuntimeRenderProfile::for_tier(PlatformTier::MinimalTest).resolve();
+    compact_high.quality = RenderQualityTier::High;
+    assert!(compact_high.allows_ssr(false) && !compact_high.allows_ssr(true));
+
+    // CompactTbdr + 4x MSAA (hardware supported): SSR skipped with Budget.
+    let support_msaa = ViewSupport {
+        storage_compute: true,
+        msaa_scene: true,
+        scene_format: Some(wgpu::TextureFormat::Rgba16Float),
+        ..Default::default()
+    };
+    let mut skipped = Vec::new();
+    let mut settings = view_settings();
+    settings.samples = MsaaSamples::X4;
+    settings.ssr = true;
+    settings.resolve_device_settings(support_msaa, false, |name, reason| {
+        skipped.push((name, reason));
+    });
+    settings.apply_render_policy(compact_high, |name, reason| {
+        skipped.push((name, reason));
+    });
+    assert_eq!(settings.samples, MsaaSamples::X4);
+    assert!(!settings.ssr);
+    assert_eq!(skipped, vec![("reflectance", PipelineSkip3d::Budget)]);
+
+    // CompactTbdr + 4x MSAA downgraded by device to Off: SSR stays enabled on High.
+    let support_no_msaa = ViewSupport {
+        storage_compute: true,
+        msaa_scene: false,
+        scene_format: Some(wgpu::TextureFormat::Rgba16Float),
+        ..Default::default()
+    };
+    let mut skipped = Vec::new();
+    let mut settings = view_settings();
+    settings.samples = MsaaSamples::X4;
+    settings.ssr = true;
+    settings.resolve_device_settings(support_no_msaa, false, |name, reason| {
+        skipped.push((name, reason));
+    });
+    settings.apply_render_policy(compact_high, |name, reason| {
+        skipped.push((name, reason));
+    });
+    assert_eq!(settings.samples, MsaaSamples::Off);
+    assert!(settings.ssr);
+    assert_eq!(
+        skipped,
+        vec![(
+            "msaa",
+            PipelineSkip3d::Msaa(wgpu::TextureFormat::Rgba16Float)
+        )]
+    );
+
+    // Low quality skips SSR with Quality even at 1x.
+    let compact_low = RuntimeRenderProfile::for_tier(PlatformTier::MinimalTest).resolve();
+    let mut skipped = Vec::new();
+    let mut settings = view_settings();
+    settings.samples = MsaaSamples::Off;
+    settings.ssr = true;
+    settings.apply_render_policy(compact_low, |name, reason| {
+        skipped.push((name, reason));
+    });
+    assert!(!settings.ssr);
+    assert_eq!(skipped, vec![("reflectance", PipelineSkip3d::Quality)]);
+
+    // Desktop allows 4x MSAA + SSR together.
+    let desktop = RuntimeRenderProfile::for_tier(PlatformTier::Desktop).resolve();
+    assert!(desktop.allows_ssr(true));
+    let mut skipped = Vec::new();
+    let mut settings = view_settings();
+    settings.samples = MsaaSamples::X4;
+    settings.ssr = true;
+    settings.resolve_device_settings(support_msaa, false, |name, reason| {
+        skipped.push((name, reason));
+    });
+    settings.apply_render_policy(desktop, |name, reason| {
+        skipped.push((name, reason));
+    });
+    assert_eq!(settings.samples, MsaaSamples::X4);
+    assert!(settings.ssr);
+    assert!(skipped.is_empty());
+}

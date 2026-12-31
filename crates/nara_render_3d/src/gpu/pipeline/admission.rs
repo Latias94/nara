@@ -14,6 +14,7 @@ pub enum PipelineSkip3d {
     Storage(TextureFormat, wgpu::StorageTextureAccess),
     Indirect,
     Quality,
+    Budget,
 }
 
 impl PassPipeline {
