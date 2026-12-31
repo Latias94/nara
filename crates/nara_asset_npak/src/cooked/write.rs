@@ -61,9 +61,102 @@ pub fn encode_npak_with_paths(
     entries: &[NpakInput<'_>],
     paths: &[(&AssetSourcePath, AssetId)],
 ) -> Result<Vec<u8>, NpakError> {
-    let mut writer = Cursor::new(Vec::new());
+    encode_bounded(entries, paths, MAX_MEMORY_BYTES)
+}
+
+// Larger archives must stream to a file. This bounds the aggregate encoded size,
+// including the header, directory and paths even when inputs alias the same slice.
+const MAX_MEMORY_BYTES: usize = 512 * 1024 * 1024;
+
+fn encode_bounded(
+    entries: &[NpakInput<'_>],
+    paths: &[(&AssetSourcePath, AssetId)],
+    limit: usize,
+) -> Result<Vec<u8>, NpakError> {
+    let mut writer = MemoryWriter {
+        cursor: Cursor::new(Vec::new()),
+        limit,
+    };
     write_npak_with_paths(&mut writer, entries, paths)?;
-    Ok(writer.into_inner())
+    Ok(writer.cursor.into_inner())
+}
+
+struct MemoryWriter {
+    cursor: Cursor<Vec<u8>>,
+    limit: usize,
+}
+impl Seek for MemoryWriter {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.cursor.seek(pos)
+    }
+}
+impl Write for MemoryWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = usize::try_from(self.cursor.position())
+            .ok()
+            .and_then(|pos| pos.checked_add(buf.len()))
+            .filter(|&end| end <= self.limit)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    "in-memory NPAK budget exceeded",
+                )
+            })?;
+        let bytes = self.cursor.get_mut();
+        if end > bytes.capacity() {
+            let target = bytes.capacity().saturating_mul(2).max(end).min(self.limit);
+            bytes
+                .try_reserve_exact(target - bytes.len())
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        }
+        self.cursor.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn geometric_growth_stops_at_the_memory_limit() {
+    let mut writer = MemoryWriter {
+        cursor: Cursor::new(Vec::new()),
+        limit: 512,
+    };
+    for len in [200, 200, 1, 111] {
+        writer.write_all(&vec![1; len]).unwrap();
+        assert!(writer.cursor.get_ref().capacity() <= writer.limit);
+    }
+    assert_eq!(writer.cursor.get_ref().len(), 512);
+    assert_eq!(
+        writer.write(&[0]).unwrap_err().kind(),
+        std::io::ErrorKind::FileTooLarge
+    );
+    assert!(writer.cursor.get_ref().capacity() <= writer.limit);
+}
+
+#[test]
+fn shared_payloads_obey_the_aggregate_limit() {
+    let bytes = [3; 1024];
+    let inputs = [
+        "0193a100-1111-7000-8000-000000000001",
+        "0193a100-1111-7000-8000-000000000002",
+    ]
+    .map(|id| {
+        NpakInput::new(
+            id.parse().unwrap(),
+            NpakEntryKind::Raw,
+            &bytes,
+            NpakCompression::None,
+        )
+    });
+    let encoded = encode_npak(&inputs).unwrap();
+    assert_eq!(
+        encode_bounded(&inputs, &[], encoded.len()).unwrap(),
+        encoded
+    );
+    assert!(
+        matches!(encode_bounded(&inputs,&[],encoded.len()-1),Err(NpakError::Io(e)) if e.kind()==std::io::ErrorKind::FileTooLarge)
+    );
 }
 
 /// Streams a deterministic archive without source paths into an empty seekable writer.

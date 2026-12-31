@@ -1,10 +1,10 @@
 use super::{
-    Budget, Import2dError, ImportedLdtkProject, Invalid, LdtkLayer, LdtkLevel, LdtkLevelNeighbour,
-    MAX_CELLS, MAX_ELEMENTS, MAX_SOURCE_BYTES,
+    Import2dError, ImportedLdtkProject, Invalid, JsonBudget, LdtkLayer, LdtkLevel,
+    LdtkLevelNeighbour,
     ldtk::{Project, finish_project},
     resolve_image_path,
 };
-use serde::{Deserialize, de::DeserializeSeed};
+use serde::Deserialize;
 use std::collections::BTreeSet;
 
 // A project stub owns placement. Some exporters repeat it in the external file,
@@ -25,28 +25,6 @@ pub(super) struct LevelSource {
     layer_instances: Option<Vec<LdtkLayer>>,
 }
 
-struct ProjectBudget {
-    bytes: usize,
-    elements: usize,
-}
-impl ProjectBudget {
-    fn parse<'de, T: Deserialize<'de>>(&mut self, bytes: &'de [u8]) -> Result<T, Import2dError> {
-        self.bytes = self
-            .bytes
-            .checked_sub(bytes.len())
-            .ok_or(Import2dError::SourceTooLarge)?;
-        let mut parser = serde_json::Deserializer::from_slice(bytes);
-        Budget {
-            remaining: &mut self.elements,
-            limit: MAX_CELLS,
-            depth: 0,
-        }
-        .deserialize(&mut parser)?;
-        parser.end()?;
-        Ok(serde_json::from_slice(bytes)?)
-    }
-}
-
 /// Resolves project-relative level files once each, sharing one JSON budget.
 /// External levels must contain concrete layers, so redirects cannot recurse.
 pub fn import_ldtk_project_with_externals(
@@ -61,10 +39,7 @@ pub(super) fn parse_scoped(
     bytes: &[u8],
     resolve_external: &mut dyn FnMut(&str) -> Result<Vec<u8>, Import2dError>,
 ) -> Result<ImportedLdtkProject, Import2dError> {
-    let mut budget = ProjectBudget {
-        bytes: MAX_SOURCE_BYTES,
-        elements: MAX_ELEMENTS,
-    };
+    let mut budget = JsonBudget::map();
     let project: Project = budget.parse(bytes)?;
     let mut seen = BTreeSet::new();
     let mut levels = Vec::new();

@@ -1,5 +1,10 @@
 use std::{cmp::Reverse, sync::Arc};
 
+mod effects;
+mod text;
+use effects::{extract_particles, extract_trail};
+pub use text::{Text2dLayoutCache, Text2dLayoutStats};
+
 use crate::inclusive_query::InclusiveQuery;
 use crate::lighting::Unlit2d;
 use crate::material::ShaderMaterial2d;
@@ -19,7 +24,7 @@ use nara_ecs::{
 use nara_render_core::image::{ImageAsset, ImageExtent, PreparedImageSnapshot};
 use nara_render_data::{
     FontAtlas2d, LightSurface2d, LocalLightOptics2d, Pickable2d, PointLight2d, RenderLayers,
-    SpotLight2d, Text2d, TextLayout2d,
+    SpotLight2d, Text2d,
 };
 use nara_scene::spatial::{
     ChildOf, Children, GlobalRenderOrder2d, GlobalTransform, InheritedVisibility,
@@ -42,77 +47,6 @@ pub(crate) struct ExtractedSpriteScratch {
     pending: Vec<Entity>,
     tile_chunks: TileChunkCache,
     layouts: Text2dLayoutCache,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Text2dLayoutStats {
-    pub cache_hits: usize,
-    pub cache_misses: usize,
-}
-
-#[derive(Debug, Default)]
-pub struct Text2dLayoutCache {
-    entries: bevy_ecs::entity::EntityHashMap<CachedText>,
-}
-
-#[derive(Debug)]
-struct CachedText {
-    key: u64,
-    revisions: Vec<Option<nara_asset::AssetSlotRevision>>,
-    layout: TextLayout2d,
-}
-
-impl Text2dLayoutCache {
-    fn resolve(
-        &mut self,
-        entity: Entity,
-        text: &Text2d,
-        font: &FontAtlas2d,
-        assets: Option<&Assets<FontAtlas2d>>,
-        stats: &mut Text2dLayoutStats,
-    ) -> &TextLayout2d {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hash = DefaultHasher::new();
-        (
-            &text.text,
-            text.font,
-            font.image,
-            &text.fallback_fonts,
-            text.font_size.to_bits(),
-            text.align,
-            text.anchor,
-            text.line_spacing.to_bits(),
-            text.max_width.map(f32::to_bits),
-            text.direction,
-        )
-            .hash(&mut hash);
-        let key = hash.finish();
-        let revisions = text
-            .font
-            .into_iter()
-            .chain(text.fallback_fonts.iter().copied())
-            .map(|h| assets.map(|a| a.slot_revision(h)));
-        let cached = self.entries.entry(entity).or_insert_with(|| CachedText {
-            key: !key,
-            revisions: Vec::new(),
-            layout: TextLayout2d::default(),
-        });
-        if cached.key == key && cached.revisions.iter().copied().eq(revisions.clone()) {
-            stats.cache_hits += 1;
-        } else {
-            stats.cache_misses += 1;
-            let fallbacks: Vec<_> = text
-                .fallback_fonts
-                .iter()
-                .filter_map(|&h| assets?.get(h))
-                .collect();
-            cached.layout.layout_with_fallbacks(text, font, &fallbacks);
-            cached.key = key;
-            cached.revisions.clear();
-            cached.revisions.extend(revisions);
-        }
-        &cached.layout
-    }
 }
 
 #[derive(QueryData)]
@@ -251,10 +185,7 @@ pub(crate) fn request_textures(
     }
     let tilesets = world.get_resource::<Assets<TileSet>>();
     for map in tilemaps.iter(world) {
-        let tileset = map
-            .tileset
-            .and_then(|handle| tilesets?.get(handle))
-            .or_else(|| map.authored_tileset());
+        let tileset = map.published_tileset(tilesets, world.get_resource());
         tileset
             .and_then(|tileset| tileset.material().texture.as_ref())
             .into_iter()
@@ -295,6 +226,12 @@ pub(crate) struct SpriteAssets<'w> {
     images: Option<Res<'w, Assets<ImageAsset>>>,
 }
 
+impl SpriteAssets<'_> {
+    fn font(&self, handle: Handle<FontAtlas2d>) -> Option<&FontAtlas2d> {
+        crate::published_asset(self.fonts.as_deref()?, self.states.as_deref(), handle)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("2D draw entity {0:?} has no GlobalTransform")]
 struct MissingGlobalTransform(Entity);
@@ -323,6 +260,22 @@ pub(crate) fn extract_sprites(
     let capture_image = |handle| {
         PreparedImageSnapshot::capture(handle, assets.images.as_deref()?, assets.states.as_deref()?)
     };
+    let capture_map = |scratch: &mut super::types::SpriteSnapshot,
+                       slot: &nara_asset::AssetSlot<ImageAsset>| {
+        scratch
+            .pin_texture(
+                &TextureRef::Image(slot.clone()),
+                assets.server.as_deref(),
+                capture_image,
+            )
+            .map_or(super::NormalMapState::Pending, |texture| match texture {
+                PreparedTexture2d::Image(image) | PreparedTexture2d::Product(_, image) => {
+                    super::NormalMapState::Ready(image.resource().clone())
+                }
+                PreparedTexture2d::Inline(image) => super::NormalMapState::Ready(image),
+                PreparedTexture2d::RenderTarget(_) => super::NormalMapState::Absent,
+            })
+    };
     let scratch = &mut *scratch;
     scratch.sprites.clear();
     scratch.stats = SpriteRenderStats::default();
@@ -333,7 +286,7 @@ pub(crate) fn extract_sprites(
         publish(&mut extracted, &mut scratch.sprites);
         *stats = SpriteRenderStats::default();
         scratch.tile_chunks = TileChunkCache::default();
-        scratch.layouts.entries.clear();
+        scratch.layouts.clear();
         return Ok(());
     }
     // With only roots, entity index alone defines extraction order. Avoid building
@@ -432,21 +385,7 @@ pub(crate) fn extract_sprites(
         if receiver.is_some() || surface.is_some() || emissive.is_some() {
             let captured =
                 super::surface::CapturedSurface2d::capture(receiver, surface, emissive, |slot| {
-                    scratch
-                        .sprites
-                        .pin_texture(
-                            &TextureRef::Image(slot.clone()),
-                            assets.server.as_deref(),
-                            capture_image,
-                        )
-                        .map_or(super::NormalMapState::Pending, |texture| match texture {
-                            PreparedTexture2d::Image(image)
-                            | PreparedTexture2d::Product(_, image) => {
-                                super::NormalMapState::Ready(image.resource().clone())
-                            }
-                            PreparedTexture2d::Inline(image) => super::NormalMapState::Ready(image),
-                            PreparedTexture2d::RenderTarget(_) => super::NormalMapState::Absent,
-                        })
+                    capture_map(&mut scratch.sprites, slot)
                 });
             Arc::make_mut(&mut scratch.sprites.surfaces).insert(entity, captured);
         }
@@ -469,11 +408,9 @@ pub(crate) fn extract_sprites(
         }
         if let Some(text) = text {
             let font = match text.font {
-                Some(handle) => assets.fonts.as_ref().and_then(|fonts| {
-                    fonts
-                        .get(handle)
-                        .or_else(|| text.fallback_fonts.iter().find_map(|&h| fonts.get(h)))
-                }),
+                Some(handle) => assets
+                    .font(handle)
+                    .or_else(|| text.fallback_fonts.iter().find_map(|&h| assets.font(h))),
                 None => assets.bitmap.as_ref().map(|f| &f.0),
             };
             if let Some(font) = font {
@@ -481,7 +418,7 @@ pub(crate) fn extract_sprites(
                     entity,
                     text,
                     font,
-                    assets.fonts.as_deref(),
+                    &assets,
                     &mut scratch.stats.text_layout,
                 );
                 for glyph in &layout.glyphs {
@@ -550,22 +487,10 @@ pub(crate) fn extract_sprites(
                     .sprites
                     .pin_texture_extent(texture, assets.server.as_deref(), capture_image)
             });
-            if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
-                && let Some(extent) = extent
-                && sprite.size.is_finite()
-                && sprite.size.cmpne(Vec2::ZERO).all()
-                && extracted.texture_region.is_valid()
-            {
-                extract_slices(
-                    &mut scratch.sprites,
-                    extracted,
-                    sprite.visible_size(),
-                    extent,
-                    borders,
-                );
-            } else {
-                scratch.sprites.push(extracted);
-            }
+            visit_sprite_quads(sprite, extracted, extent, |mut quad| {
+                quad.source_order = scratch.sprites.len() as u64;
+                scratch.sprites.push(quad);
+            });
             scratch.stats.extracted_sprites = scratch.stats.extracted_sprites.saturating_add(1);
         }
 
@@ -573,7 +498,8 @@ pub(crate) fn extract_sprites(
         let Some(order) = style.painter(tilemap.layer.index, tilemap.sort_key, None) else {
             continue;
         };
-        let tileset = tilemap.resolved_tileset(assets.tilesets.as_deref());
+        let tileset =
+            tilemap.published_tileset(assets.tilesets.as_deref(), assets.states.as_deref());
         if tilemap.tileset.is_some() && tileset.is_none() {
             scratch.stats.missing_tilesets = scratch.stats.missing_tilesets.saturating_add(1);
             continue;
@@ -592,23 +518,7 @@ pub(crate) fn extract_sprites(
                 surface,
                 emissive,
                 tilemap_defaults,
-                |slot| {
-                    scratch
-                        .sprites
-                        .pin_texture(
-                            &TextureRef::Image(slot.clone()),
-                            assets.server.as_deref(),
-                            capture_image,
-                        )
-                        .map_or(super::NormalMapState::Pending, |texture| match texture {
-                            PreparedTexture2d::Image(image)
-                            | PreparedTexture2d::Product(_, image) => {
-                                super::NormalMapState::Ready(image.resource().clone())
-                            }
-                            PreparedTexture2d::Inline(image) => super::NormalMapState::Ready(image),
-                            PreparedTexture2d::RenderTarget(_) => super::NormalMapState::Absent,
-                        })
-                },
+                |slot| capture_map(&mut scratch.sprites, slot),
             );
             Arc::make_mut(&mut scratch.sprites.tilemap_surfaces).insert(entity, captured);
         }
@@ -658,7 +568,7 @@ pub(crate) fn extract_sprites(
         });
     }
 
-    scratch.layouts.entries.retain(|&entity, _| {
+    scratch.layouts.retain(|entity| {
         sources
             .get(entity)
             .is_ok_and(|source| source.text.is_some())
@@ -831,7 +741,7 @@ pub fn sprite_quads(
         sort_key: draw.sort_key,
         sort_y: draw.world_sort_y,
     };
-    let mut push = |q: ExtractedSprite| {
+    let push = |q: ExtractedSprite| {
         emit(
             q.world_center,
             q.world_x_axis,
@@ -840,124 +750,8 @@ pub fn sprite_quads(
             q.texture_region.size,
         )
     };
-    if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
-        && let Some(extent) = extent
-        && sprite.size.is_finite()
-        && sprite.size.cmpne(Vec2::ZERO).all()
-        && draw.texture_region.is_valid()
-    {
-        visit_slices(draw, sprite.visible_size(), extent, borders, push);
-    } else {
-        push(draw);
-    }
+    visit_sprite_quads(sprite, draw, extent, push);
     Some(order)
-}
-
-fn extract_particles(
-    scratch: &mut ExtractedSpriteScratch,
-    entity: Entity,
-    emitter: &ParticleEmitter2d,
-    state: &ParticleEmitterState2d,
-    global: &GlobalTransform,
-    style: SourceStyle,
-    capture_image: impl Fn(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
-) {
-    let Some(order) = style.painter(emitter.config.layer, emitter.config.sort_key, None) else {
-        return;
-    };
-    let sort_anchor = style.sort_offset(None).map(|offset| (entity, offset));
-    let mut instances = state.render_instances(emitter, global).peekable();
-    if let Some(handle) = instances.peek().and_then(|particle| particle.texture) {
-        scratch.sprites.pin_image(handle, capture_image);
-    }
-    scratch.stats.extracted_sprites = scratch
-        .stats
-        .extracted_sprites
-        .saturating_add(u32::try_from(instances.len()).unwrap_or(u32::MAX));
-    for particle in instances {
-        let region = particle
-            .texture_region
-            .map_or(TextureUvRect::FULL, TextureUvRect::from_texture_region);
-        scratch.sprites.push(ExtractedSprite {
-            entity,
-            layers: style.layers,
-            unlit: style.unlit,
-            source_order: scratch.sprites.len() as u64,
-            kind: ExtractedSpriteKind::Sprite,
-            material: SpriteMaterial {
-                texture: particle.texture.map(TextureRef::handle),
-                alpha_mode: particle.alpha_mode,
-                ..SpriteMaterial::from_color(particle.color)
-            },
-            normal_map: None,
-            material_extension: None,
-            texture_region: region,
-            world_center: particle.world_center,
-            world_x_axis: particle.world_x_axis,
-            world_y_axis: particle.world_y_axis,
-            color: particle.color,
-            layer: order.layer,
-            world_z: order.z,
-            sort_key: order.sort_key,
-            world_sort_y: order.sort_y,
-            center_from_entity: None,
-            parallax_anchor: particle.parallax_anchor(),
-            sort_y_from_entity: sort_anchor,
-            pickable: false,
-            trail: None,
-            normal: if style.has_normal_map {
-                super::surface::normal_basis(particle.world_x_axis, particle.world_y_axis, region)
-            } else {
-                SpriteInstance::DEFAULT_NORMAL
-            },
-            slice_uv: None,
-        });
-    }
-}
-
-fn extract_trail(
-    scratch: &mut ExtractedSpriteScratch,
-    entity: Entity,
-    trail: &Trail2d,
-    state: &Trail2dState,
-    ramps: Option<&Trail2dRamps>,
-    style: SourceStyle,
-) {
-    let Some(order) = style.painter(trail.layer, 0, None) else {
-        return;
-    };
-    for [start, end] in state.segments(trail, ramps) {
-        scratch.sprites.push(ExtractedSprite {
-            entity,
-            layers: style.layers,
-            unlit: style.unlit,
-            source_order: scratch.sprites.len() as u64,
-            kind: ExtractedSpriteKind::Trail,
-            material: SpriteMaterial {
-                alpha_mode: trail.alpha_mode,
-                ..SpriteMaterial::from_color(start.color)
-            },
-            normal_map: None,
-            material_extension: None,
-            texture_region: TextureUvRect::FULL,
-            world_center: start.center,
-            world_x_axis: Vec2::ZERO,
-            world_y_axis: Vec2::ZERO,
-            color: start.color,
-            layer: order.layer,
-            world_z: order.z,
-            sort_key: order.sort_key,
-            world_sort_y: order.sort_y,
-            center_from_entity: None,
-            parallax_anchor: None,
-            sort_y_from_entity: style.sort_offset(None).map(|offset| (entity, offset)),
-            pickable: false,
-            trail: Some([start, end]),
-            normal: SpriteInstance::DEFAULT_NORMAL,
-            slice_uv: None,
-        });
-        scratch.stats.extracted_sprites = scratch.stats.extracted_sprites.saturating_add(1);
-    }
 }
 
 #[must_use]
@@ -976,6 +770,10 @@ fn extract_sprite(
     let local_y_axis = Vec2::new(0.0, size.y * 0.5);
     let world_x_axis = affine.transform_vector2(local_x_axis);
     let world_y_axis = affine.transform_vector2(local_y_axis);
+    let world_center = center_offset + affine.translation;
+    if !world_center.is_finite() || !world_x_axis.is_finite() || !world_y_axis.is_finite() {
+        return None;
+    }
     let normal_map = sprite
         .inherited_normal_map(style.has_normal_map)
         .filter(|_| !style.unlit);
@@ -1001,7 +799,7 @@ fn extract_sprite(
         normal_map,
         material_extension: None,
         texture_region: region,
-        world_center: center_offset + affine.translation,
+        world_center,
         world_x_axis,
         world_y_axis,
         color: sprite.material.tint,
@@ -1021,18 +819,24 @@ fn extract_sprite(
     })
 }
 
-fn extract_slices(
-    extracted: &mut super::types::SpriteSnapshot,
-    sprite: ExtractedSprite,
-    size: Vec2,
-    extent: ImageExtent,
-    borders: NineSlice,
+fn visit_sprite_quads(
+    sprite: &Sprite,
+    draw: ExtractedSprite,
+    extent: Option<ImageExtent>,
+    mut push: impl FnMut(ExtractedSprite),
 ) {
-    visit_slices(sprite, size, extent, borders, |mut quad| {
-        quad.source_order = extracted.len() as u64;
-        extracted.push(quad);
-    });
+    if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
+        && let Some(extent) = extent
+        && sprite.size.is_finite()
+        && sprite.size.cmpne(Vec2::ZERO).all()
+        && draw.texture_region.is_valid()
+    {
+        visit_slices(draw, sprite.visible_size(), extent, borders, push);
+    } else {
+        push(draw);
+    }
 }
+
 fn visit_slices(
     sprite: ExtractedSprite,
     size: Vec2,

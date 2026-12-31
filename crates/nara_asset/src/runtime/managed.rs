@@ -1,5 +1,4 @@
 //! Typed subscriptions driven by the normal asset publication stage.
-use super::RequestMode;
 use crate::{
     Asset, AssetId, AssetLease, AssetLoadError, AssetProductRef, AssetServer, AssetStates, Handle,
     LoadState, is_runtime_asset_resident,
@@ -116,15 +115,21 @@ impl<T> AssetRequest<T> {
 
 type Advance = Box<dyn FnMut(&mut World) -> bool + Send + Sync>;
 
+struct Subscriber {
+    product: AssetProductRef,
+    pending: Box<dyn Fn() -> bool + Send + Sync>,
+    advance: Advance,
+}
+
 #[derive(Resource, Default)]
 pub struct AssetRequests {
     next: u64,
-    active: Vec<Advance>,
+    active: Vec<Subscriber>,
 }
 
 impl AssetRequests {
     pub(super) fn has_pending(&self) -> bool {
-        !self.active.is_empty()
+        self.active.iter().any(|subscriber| (subscriber.pending)())
     }
 
     pub fn request<T: Asset>(&mut self, id: AssetId) -> AssetRequest<T> {
@@ -136,37 +141,49 @@ impl AssetRequests {
         let id = AssetRequestId(self.next);
         let state = Arc::new(Mutex::new(State::new(pending(product))));
         let weak = Arc::downgrade(&state);
-        self.active.push(Box::new(move |world| {
-            let Some(shared) = weak.upgrade() else {
-                return false;
-            };
-            // Transport callbacks and destructors may inspect or cancel this same ticket.
-            let mut work = {
-                let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                let Pending(progress) = state.status else {
+        let live = weak.clone();
+        self.active.push(Subscriber {
+            product,
+            pending: Box::new(move || {
+                live.upgrade().is_some_and(|state| {
+                    matches!(
+                        state.lock().unwrap_or_else(PoisonError::into_inner).status,
+                        Pending(_)
+                    )
+                })
+            }),
+            advance: Box::new(move |world| {
+                let Some(shared) = weak.upgrade() else {
                     return false;
                 };
-                std::mem::replace(&mut *state, State::new(Pending(progress)))
-            };
-            if let Err(source) = work.poll(world, product)
-                && let Pending(progress) = work.status
-            {
-                work = State::new(Failed(AssetRequestError {
-                    id,
-                    product,
-                    blocking_product: source
-                        .blocking_product()
-                        .unwrap_or(progress.blocking_product),
-                    source,
-                }));
-            }
-            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(state.status, Cancelled) {
-                return false;
-            }
-            std::mem::swap(&mut *state, &mut work);
-            matches!(state.status, Pending(_))
-        }));
+                // Transport callbacks and destructors may inspect or cancel this same ticket.
+                let mut work = {
+                    let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    let Pending(progress) = state.status else {
+                        return false;
+                    };
+                    std::mem::replace(&mut *state, State::new(Pending(progress)))
+                };
+                if let Err(source) = work.poll(world, product)
+                    && let Pending(progress) = work.status
+                {
+                    work = State::new(Failed(AssetRequestError {
+                        id,
+                        product,
+                        blocking_product: source
+                            .blocking_product()
+                            .unwrap_or(progress.blocking_product),
+                        source,
+                    }));
+                }
+                let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(state.status, Cancelled) {
+                    return false;
+                }
+                std::mem::swap(&mut *state, &mut work);
+                matches!(state.status, Pending(_))
+            }),
+        });
         AssetRequest { id, state }
     }
 }
@@ -193,11 +210,25 @@ impl<T: Asset> State<T> {
             }
             Some(handle) if self.handle.is_some() => handle,
             _ => {
+                let joining = server
+                    .get_product_handle::<T>(product)
+                    .is_some_and(|handle| {
+                        !server.runtime.managed_only.contains_key(&handle.id())
+                            && world
+                                .resource::<AssetStates>()
+                                .state(handle.id())
+                                .is_some_and(|state| {
+                                    matches!(
+                                        state.load_state(),
+                                        LoadState::Loading | LoadState::NotResident { .. }
+                                    )
+                                })
+                    });
                 self._pin = Some(server.acquire_lease(product));
                 self.handle = Some(
                     world
                         .resource_mut::<AssetServer>()
-                        .enqueue_product(product, true, RequestMode::RetryInitial)
+                        .enqueue_managed(product, true, joining)
                         .map_err(AssetLoadError::from)?,
                 );
                 return Ok(());
@@ -209,7 +240,7 @@ impl<T: Asset> State<T> {
         }
         let states = world.resource::<AssetStates>();
         match states.state(handle.id()).map(|s| s.load_state()) {
-            Some(LoadState::Loaded | LoadState::Removed) => {
+            None | Some(LoadState::Loaded | LoadState::Removed) => {
                 return Err(AssetLoadError::NotFound { reference: product }.into());
             }
             Some(LoadState::Failed { message }) => {
@@ -225,16 +256,21 @@ impl<T: Asset> State<T> {
                 self.status = pending(cold);
                 #[cfg(feature = "cooked-portable")]
                 if self.prefetches.advance(world, cold)? {
+                    let joining = !world
+                        .resource::<AssetServer>()
+                        .runtime
+                        .managed_only
+                        .contains_key(&handle.id());
                     world
                         .resource_mut::<AssetServer>()
-                        .enqueue_validated_product::<T>(product, RequestMode::RetryInitial)
+                        .enqueue_managed::<T>(product, false, joining)
                         .map_err(AssetLoadError::from)?;
                     self.status = pending(product);
                 }
                 #[cfg(not(feature = "cooked-portable"))]
                 return Err(AssetLoadError::NotResident { reference: cold }.into());
             }
-            _ => {}
+            Some(LoadState::Loading) => {}
         }
         Ok(())
     }
@@ -243,7 +279,52 @@ impl<T: Asset> State<T> {
 pub(super) fn advance(world: &mut World) {
     if !world.resource::<AssetRequests>().active.is_empty() {
         world.resource_scope(|world, mut requests: nara_ecs::Mut<AssetRequests>| {
-            requests.active.retain_mut(|poll| poll(world));
+            requests
+                .active
+                .retain_mut(|subscriber| (subscriber.advance)(world));
         });
+    }
+    prune(world);
+}
+
+pub(super) fn prune(world: &mut World) {
+    let (Some(requests), Some(server), Some(states)) = (
+        world.get_resource::<AssetRequests>(),
+        world.get_resource::<AssetServer>(),
+        world.get_resource::<AssetStates>(),
+    ) else {
+        return;
+    };
+    let finished = server
+        .runtime
+        .managed_only
+        .iter()
+        .filter_map(|(&id, &product)| {
+            let live = requests
+                .active
+                .iter()
+                .any(|s| s.product == product && (s.pending)());
+            let state = states.state(id).map(|s| s.load_state());
+            if !live && (state.is_none() || matches!(state, Some(LoadState::NotResident { .. }))) {
+                return Some((id, !is_runtime_asset_resident(world, id)));
+            }
+            if server.runtime.requests.contains_key(&id)
+                || matches!(
+                    state,
+                    Some(LoadState::Loading | LoadState::NotResident { .. })
+                )
+            {
+                return None;
+            }
+            Some((id, false))
+        })
+        .collect::<Vec<_>>();
+    for (id, abandon) in finished {
+        let mut server = world.resource_mut::<AssetServer>();
+        server.runtime.managed_only.remove(&id);
+        server.runtime.requests.remove(&id);
+        if abandon {
+            world.resource_mut::<AssetStates>().abandon_unpublished(id);
+        }
     }
 }

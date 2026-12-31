@@ -6,6 +6,12 @@ pub use nara_manifest::{EditorPlayMode, ProjectManifest, ProjectPaths};
     feature = "workflow",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
+mod bounded_json;
+
+#[cfg(all(
+    feature = "workflow",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod dev_session;
 
 #[cfg(all(

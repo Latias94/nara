@@ -49,8 +49,8 @@ fn clip_bounds_keep_touching_affine_and_uncertain_quads() {
         ),
         (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, true),
         (Vec2::splat(5.0), Vec2::ZERO, Vec2::ZERO, false),
-        (Vec2::new(f32::NAN, 5.0), half_x, half_y, true),
-        (Vec2::new(f32::INFINITY, 5.0), half_x, half_y, true),
+        (Vec2::new(f32::NAN, 5.0), half_x, half_y, false),
+        (Vec2::new(f32::INFINITY, 5.0), half_x, half_y, false),
         (
             Vec2::new(f32::MAX, 5.0),
             Vec2::new(f32::MAX, 0.0),

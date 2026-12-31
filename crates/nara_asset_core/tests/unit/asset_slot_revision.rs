@@ -90,3 +90,20 @@ fn same_generation_identifies_only_the_resident_slot() {
     assert!(!first.same_generation(&assets.slot_revision(handle)));
     assert!(!assets.slot_revision(handle).was_modified());
 }
+
+#[test]
+fn vacant_revisions_advance_only_for_the_edited_handle() {
+    let mut assets = Assets::default();
+    let [handle, other] = [(); 2].map(|_| allocate_anonymous_handle::<u8>().unwrap());
+    let unchanged = assets.slot_revision(other);
+    let mut previous = assets.slot_revision(handle);
+    for value in 0..5 {
+        assets.insert(handle, value);
+        assert_eq!(assets.remove(handle), Some(value));
+        let current = assets.slot_revision(handle);
+        assert!(!current.is_resident());
+        assert_ne!(current, previous);
+        assert_eq!(assets.slot_revision(other), unchanged);
+        previous = current;
+    }
+}

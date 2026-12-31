@@ -478,6 +478,11 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
             .passes_mut()
             .on_presented(world, split)
             .unwrap();
+        {
+            let mut history = world.resource_mut::<nara_picking::OriginHistory>();
+            let lease = history.lease();
+            history.bind_presentation(split, &lease).unwrap();
+        }
         publish_presented_world_frame(world, split, Some(WorldInputMapping2d::identity()));
         for (packet, view, x, miss) in [
             (split, &split.views()[0], 3.5, 1.5),
@@ -558,6 +563,11 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
         .passes_mut()
         .on_presented(world, &split)
         .unwrap();
+    {
+        let mut history = world.resource_mut::<nara_picking::OriginHistory>();
+        let lease = history.lease();
+        history.bind_presentation(&split, &lease).unwrap();
+    }
     publish_presented_world_frame(world, &split, Some(WorldInputMapping2d::identity()));
     let points = [Vec2::new(3.5, 1.5), Vec2::new(5.5, 1.5)];
     app.world_mut()

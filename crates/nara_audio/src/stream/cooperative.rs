@@ -1,4 +1,6 @@
+use super::decode::Work;
 use kira::Frame;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -54,10 +56,11 @@ impl PacketWindow {
             if let Some(sample) = self.current.sample(index) {
                 return Ok(sample);
             }
+            let frames = self.decoder.decode_chunk()?;
             self.previous = std::mem::take(&mut self.current);
             self.current = Packet {
                 start: self.previous.start + self.previous.frames.len(),
-                frames: self.decoder.decode_chunk()?,
+                frames,
             };
         }
     }
@@ -68,6 +71,9 @@ impl PacketWindow {
             self.seeks += 1;
         }
         self.previous = Packet::default();
+        // A seek may yield after repositioning the reader. Never resume a
+        // sequential read against the previous window in that case.
+        self.current = Packet::default();
         self.current = Packet {
             start: self.decoder.seek_packet(index)?,
             frames: self.decoder.decode_chunk()?,
@@ -80,9 +86,11 @@ pub(super) struct DecodedWindow {
     packets: PacketWindow,
     range: ReadRange,
     seek_pending: bool,
+    last_request: Option<u64>,
 }
 
 impl DecodedWindow {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(decoder: StreamDecoder, range: ReadRange) -> Result<Self, AudioStreamError> {
         let mut packets = PacketWindow::new(decoder);
         packets.sample(range.start)?;
@@ -90,9 +98,31 @@ impl DecodedWindow {
             packets,
             range,
             seek_pending: false,
+            last_request: None,
         })
     }
 
+    pub(super) fn deferred(decoder: StreamDecoder, range: ReadRange) -> Self {
+        Self {
+            packets: PacketWindow::new(decoder),
+            range,
+            seek_pending: false,
+            last_request: None,
+        }
+    }
+    pub(super) fn begin_tick(&mut self, offset: u64) {
+        self.packets.decoder.begin_tick();
+        self.request(offset);
+    }
+    fn request(&mut self, offset: u64) {
+        if self.last_request.replace(offset) != Some(offset)
+            && let Some(index) = self.range.frame(offset)
+            && index.saturating_sub(self.packets.current.start)
+                > 2 * super::decode::MAX_PACKET_FRAMES
+        {
+            self.seek_pending = true;
+        }
+    }
     pub(super) fn reset(&mut self, range: ReadRange) {
         self.range = range;
         self.seek_pending = true;
@@ -124,24 +154,86 @@ pub(crate) struct PcmPump {
 
 #[derive(Default)]
 struct PumpState {
+    #[cfg(test)]
+    initial_work: std::sync::Mutex<Option<Work>>,
+    cancellations: std::sync::Mutex<Vec<std::sync::Weak<dyn CancelTask>>>,
     feeders: std::sync::Mutex<Vec<Feeder>>,
     // One baseline reference per output, independent of the number of pump
-    // handles. Each native decoder state holds another until it is reclaimed.
+    // handles. Native join handles hold their lease through join.
     workers: Arc<()>,
     closing: std::sync::atomic::AtomicBool,
 }
+type OpenResult<T> = Result<T, crate::AudioError>;
+type PendingTask<T> = std::sync::Mutex<Option<nara_app::tasks::Task<OpenResult<T>>>>;
+pub(super) trait CancelTask: Send + Sync {
+    fn cancel(&self);
+}
+impl<T: Send + 'static> CancelTask for PendingTask<T> {
+    fn cancel(&self) {
+        let task = self.lock().unwrap().take();
+        drop(task);
+    }
+}
+pub(super) struct OpenTask<T>(Arc<PendingTask<T>>);
+impl<T: Send + 'static> OpenTask<T> {
+    pub(super) fn is_finished(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|t| t.is_finished())
+    }
+    /// Runtime callers take only completed tasks. A close racing delivery wins by taking the handle.
+    pub(super) fn finish(self) -> OpenResult<T> {
+        let task = self
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(crate::AudioError::OutputChanged)?;
+        nara_app::tasks::block_on(task)
+    }
+}
 impl PcmPump {
+    #[cfg(test)]
+    pub(super) fn defer_start(&self) {
+        let work = Work::spent();
+        *self.state.initial_work.lock().unwrap() = Some(work);
+    }
+    pub(super) fn register_open<T: Send + 'static>(
+        &self,
+        task: nara_app::tasks::Task<OpenResult<T>>,
+    ) -> OpenTask<T> {
+        let handle = Arc::new(std::sync::Mutex::new(Some(task)));
+        self.register_cancel(handle.clone());
+        OpenTask(handle)
+    }
+    pub(super) fn register_cancel(&self, erased: Arc<dyn CancelTask>) {
+        let mut registrations = self.state.cancellations.lock().unwrap();
+        if self
+            .state
+            .closing
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            drop(registrations);
+            erased.cancel();
+        } else {
+            registrations.retain(|w| w.strong_count() > 0);
+            registrations.push(Arc::downgrade(&erased));
+        }
+    }
+
     pub(crate) fn same_output(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn worker_lease(&self) -> Arc<()> {
-        self.state.workers.clone()
     }
     pub(crate) fn begin_close(&self) {
         self.state
             .closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        let registrations = std::mem::take(&mut *self.state.cancellations.lock().unwrap());
+        for task in registrations.into_iter().filter_map(|w| w.upgrade()) {
+            task.cancel();
+        }
     }
     pub(crate) fn task_lease(&self) -> Result<Arc<()>, crate::AudioError> {
         let lease = self.state.workers.clone();
@@ -154,12 +246,16 @@ impl PcmPump {
         Arc::strong_count(&self.state.workers) > 1
     }
     pub(crate) fn reap(&self) {
-        self.service(false);
+        self.service(None);
     }
+    #[cfg(test)]
     pub(crate) fn fill(&self) {
-        self.service(true);
+        self.fill_with(&mut Work::default());
     }
-    fn service(&self, fill: bool) {
+    pub(crate) fn fill_with(&self, work: &mut Work) {
+        self.service(Some(work));
+    }
+    fn service(&self, mut work: Option<&mut Work>) {
         let mut batch = FeederBatch {
             registry: &self.state.feeders,
             feeders: match self.state.feeders.lock() {
@@ -167,16 +263,30 @@ impl PcmPump {
                 Err(_) => return,
             },
         };
+        let mut serviced = 0;
         batch.feeders.retain_mut(|feeder| {
             if feeder.pcm.is_abandoned() {
                 return false;
             }
-            if fill && catch_unwind(AssertUnwindSafe(|| feeder.fill())).is_err() {
-                feeder.errors.stage(AudioStreamError::DecoderPanicked);
-                return false;
+            if let Some(work) = work.as_deref_mut()
+                && !work.exhausted()
+            {
+                let decoder = &mut feeder.decoded.packets.decoder;
+                decoder.work = Some(std::mem::take(work));
+                let result = catch_unwind(AssertUnwindSafe(|| feeder.fill()));
+                *work = feeder.decoded.packets.decoder.work.take().unwrap();
+                if result.is_err() {
+                    feeder.errors.stage(AudioStreamError::DecoderPanicked);
+                    return false;
+                }
+                serviced += 1;
             }
             true
         });
+        // Resume at the first unserviced feeder next time.
+        if serviced > 0 && serviced < batch.feeders.len() {
+            batch.feeders.rotate_left(serviced);
+        }
     }
 }
 
@@ -197,6 +307,7 @@ impl Drop for FeederBatch<'_> {
     }
 }
 struct Feeder {
+    ready: Arc<AtomicBool>,
     _lease: Arc<()>,
     decoded: DecodedWindow,
     errors: DecodeErrors,
@@ -215,13 +326,28 @@ impl Feeder {
         if self.ended {
             return;
         }
+        self.decoded.request(self.cursor);
+        self.fill_slice();
+    }
+    fn fill_slice(&mut self) {
         for _ in 0..self.pcm.slots() {
+            if self
+                .decoded
+                .packets
+                .decoder
+                .work
+                .as_mut()
+                .is_some_and(Work::exhausted)
+            {
+                break;
+            }
             let sample = match self.decoded.frame(self.cursor) {
                 Ok(Some(frame)) => Some(frame),
                 Ok(None) => {
                     self.ended = true;
                     break;
                 }
+                Err(AudioStreamError::DecodeYield) => break,
                 Err(error) => {
                     self.errors.stage(error);
                     self.ended = true;
@@ -231,6 +357,9 @@ impl Feeder {
             self.pcm
                 .push(sample)
                 .expect("a single producer owns the reserved PCM slots");
+            if self.cursor == 0 && sample.is_some() {
+                self.ready.store(true, Ordering::Release);
+            }
             self.cursor += 1;
             if self.ended {
                 break;
@@ -239,6 +368,7 @@ impl Feeder {
     }
 }
 pub(super) struct CooperativeWindow {
+    ready: Arc<AtomicBool>,
     lease: std::sync::Weak<()>,
     requests: kira::command::CommandWriter<ReadRange>,
     pcm: rtrb::Consumer<Option<Frame>>,
@@ -277,18 +407,33 @@ impl SampleWindow for CooperativeWindow {
         let (tx, pcm) = rtrb::RingBuffer::new(CAPACITY);
         let (requests, rx) = kira::command::command_writer_and_reader();
         let lease = pump.reservation.clone().unwrap_or_default();
+        let ready = Arc::new(AtomicBool::new(false));
         let mut feeder = Feeder {
+            ready: ready.clone(),
             _lease: lease.clone(),
-            decoded: catch_unwind(AssertUnwindSafe(|| DecodedWindow::new(decoder, range)))
-                .map_err(|_| AudioStreamError::DecoderPanicked)??,
+            decoded: DecodedWindow::deferred(decoder, range),
             errors,
             requests: rx,
             pcm: tx,
             cursor: 0,
             ended: false,
         };
-        catch_unwind(AssertUnwindSafe(|| feeder.fill()))
-            .map_err(|_| AudioStreamError::DecoderPanicked)?;
+        // Validate the first sample and prime the queue against the same budget.
+        catch_unwind(AssertUnwindSafe(|| {
+            feeder.decoded.begin_tick(0);
+            #[cfg(test)]
+            if let Some(work) = pump.state.initial_work.lock().unwrap().take() {
+                feeder.decoded.packets.decoder.work = Some(work);
+            }
+            match feeder.decoded.frame(0) {
+                Ok(Some(_)) => feeder.fill_slice(),
+                Ok(None) => return Err(AudioStreamError::InvalidStart),
+                Err(AudioStreamError::DecodeYield) => (),
+                Err(error) => return Err(error),
+            }
+            Ok(())
+        }))
+        .map_err(|_| AudioStreamError::DecoderPanicked)??;
         pump.reap();
         pump.state
             .feeders
@@ -296,6 +441,7 @@ impl SampleWindow for CooperativeWindow {
             .map_err(|_| AudioStreamError::DecoderPanicked)?
             .push(feeder);
         Ok(Self {
+            ready,
             lease: Arc::downgrade(&lease),
             requests,
             pcm,
@@ -303,6 +449,9 @@ impl SampleWindow for CooperativeWindow {
             samples: Default::default(),
             next: 0,
         })
+    }
+    fn startup(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.ready.clone())
     }
     fn decoder_lease(&self) -> std::sync::Weak<()> {
         self.lease.clone()
@@ -341,7 +490,7 @@ impl SampleWindow for CooperativeWindow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use kira::{
@@ -505,10 +654,8 @@ mod tests {
         assert!(tail.handle.pop_error().is_none());
     }
 
-    #[test]
-    fn first_packet_error_leaves_the_previous_bgm_playing() {
+    pub(in crate::stream) fn bad_packet() -> AudioStream {
         let bytes = fixture();
-        let original = AudioStream::from_bytes(bytes.clone()).unwrap();
         let mut pages: Vec<_> = pages(&bytes).into_iter().map(<[u8]>::to_vec).collect();
         let setup = &mut pages[1];
         let body = 27 + usize::from(setup[26]);
@@ -534,7 +681,12 @@ mod tests {
         let second_packet = 27 + usize::from(first_audio[26]) + usize::from(first_audio[27]);
         first_audio[second_packet] = 0b110;
         update_crc(first_audio);
-        let corrupt = AudioStream::from_bytes(pages.concat()).unwrap();
+        AudioStream::from_bytes(pages.concat()).unwrap()
+    }
+    #[test]
+    fn first_packet_error_leaves_the_previous_bgm_playing() {
+        let original = AudioStream::from_bytes(fixture()).unwrap();
+        let corrupt = bad_packet();
         assert_eq!(corrupt.format(), original.format());
         assert_eq!(corrupt.sample_rate(), original.sample_rate());
         assert!(corrupt.duration() > Duration::from_secs(2));
@@ -572,6 +724,82 @@ mod tests {
         assert!(mixer.bgm_playback().unwrap().position() > original_position);
     }
 
+    #[test]
+    fn one_service_budget_covers_all_feeders_and_refill_blocks() {
+        let pump = PcmPump::default();
+        let stream = AudioStream::from_bytes(fixture()).unwrap();
+        let mut voices = Vec::new();
+        for _ in 0..8 {
+            pump.defer_start();
+            let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
+            voices.push(
+                StreamSoundData::new(
+                    decoder,
+                    AudioStreamSettings::default().resolve(stream.info).unwrap(),
+                )
+                .with_pump(pump.clone())
+                .into_stream()
+                .unwrap(),
+            );
+        }
+        let mut work = Work::default();
+        for _ in 0..12 * 8 {
+            pump.fill_with(&mut work);
+        }
+        assert_eq!(work.packets, super::super::decode::PACKET_BUDGET);
+        assert!(voices.iter_mut().any(|(_, h)| !h.ready().unwrap()));
+        for _ in 0..8 {
+            pump.fill();
+        }
+        assert!(voices.iter_mut().all(|(_, h)| h.ready().unwrap()));
+    }
+    #[test]
+    fn delayed_bad_bgm_preserves_previous_playback() {
+        let mut m = AudioMixer::mock().unwrap();
+        let original = AudioStream::from_bytes(fixture()).unwrap();
+        m.crossfade_bgm(&original, Default::default(), Duration::ZERO)
+            .unwrap();
+        m.advance_mock(Duration::from_millis(10));
+        let before = m.bgm_playback().unwrap().position();
+        m.pump.defer_start();
+        m.crossfade_bgm(&bad_packet(), Default::default(), Duration::ZERO)
+            .unwrap();
+        assert!(m.preparing_bgm.is_some());
+        m.advance_mock(Duration::from_millis(10));
+        m.sync_dsp().unwrap();
+        assert!(m.bgm_preparation_error().is_some());
+        assert!(m.bgm_playback().unwrap().position() > before);
+    }
+    #[test]
+    fn yielded_bgm_starts_once_unless_cancelled_before_publication() {
+        for cancel in [true, false] {
+            let mut mixer = AudioMixer::mock().unwrap();
+            let stream = AudioStream::from_bytes(fixture()).unwrap();
+            mixer
+                .crossfade_bgm(&stream, Default::default(), Duration::ZERO)
+                .unwrap();
+            let settings = AudioStreamSettings {
+                start_position: Duration::from_secs(1),
+                ..Default::default()
+            };
+            mixer.pump.defer_start();
+            mixer
+                .crossfade_bgm(&stream, settings, Duration::ZERO)
+                .unwrap();
+            assert_eq!(mixer.bgm_playback().unwrap().position(), Duration::ZERO);
+            if cancel {
+                mixer.cancel_bgm_preparation();
+            }
+            for _ in 0..2 {
+                mixer.advance_mock(Duration::from_millis(10));
+            }
+            let pos = mixer.bgm_playback().unwrap().position();
+            assert_eq!(pos > Duration::from_secs(1), !cancel);
+            assert!(pos > Duration::ZERO);
+            assert!(mixer.preparing_bgm.is_none());
+            assert!(mixer.bgm_preparation_error().is_none());
+        }
+    }
     #[test]
     fn short_loop_across_adjacent_packets_needs_no_steady_state_seeks() {
         let stream = AudioStream::from_bytes(fixture()).unwrap();

@@ -18,29 +18,21 @@ pub(super) fn placement(
     [min, max]: [[f32; 3]; 2],
     height: Option<f32>,
 ) -> Option<ProbePlacementPlan> {
-    // Mirror ModelPlacement3d::compute (FitHeight / Preserve + AlignMinYToZero).
-    let size: [f32; 3] = std::array::from_fn(|i| max[i] - min[i]);
-    if size.iter().any(|d| !d.is_finite() || *d < 0.) {
-        return None;
-    }
-    let uniform_scale = match height {
-        None => 1.,
-        Some(h) if h.is_finite() && h > 0. && size[1] > f32::EPSILON => h / size[1],
-        _ => return None,
+    use nara_render_data_3d::{
+        ModelBounds3d, ModelGroundPolicy, ModelPlacement3d, ModelScalePolicy,
     };
-    let lo = min.map(|v| v * uniform_scale);
-    let hi = max.map(|v| v * uniform_scale);
-    let pivot_offset = [-(lo[0] + hi[0]) * 0.5, -lo[1], -(lo[2] + hi[2]) * 0.5];
-    let fitted_min = std::array::from_fn(|i| lo[i] + pivot_offset[i]);
-    let fitted_max = std::array::from_fn(|i| hi[i] + pivot_offset[i]);
-    if fitted_min.iter().chain(&fitted_max).any(|v| !v.is_finite()) {
-        return None;
-    }
+    let bounds = nara_core::Aabb3d::new(min.into(), max.into())?;
+    let placement = ModelPlacement3d::compute(
+        ModelBounds3d::new(bounds),
+        height.map_or(ModelScalePolicy::Preserve, ModelScalePolicy::FitHeight),
+        ModelGroundPolicy::AlignMinYToZero,
+    )
+    .ok()?;
     Some(ProbePlacementPlan {
-        uniform_scale,
-        pivot_offset,
-        fitted_min,
-        fitted_max,
+        uniform_scale: placement.uniform_scale,
+        pivot_offset: placement.pivot_offset.to_array(),
+        fitted_min: placement.fitted_bounds.min().to_array(),
+        fitted_max: placement.fitted_bounds.max().to_array(),
     })
 }
 

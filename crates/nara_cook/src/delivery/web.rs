@@ -1,9 +1,7 @@
 use std::{
-    collections::BTreeSet,
-    ffi::{OsStr, OsString},
-    fs, io,
+    ffi::OsStr,
+    io,
     path::{Path, PathBuf},
-    process::ExitStatus,
 };
 
 use nara_asset::cooked::ASSET_BUILD_MANIFEST;
@@ -12,19 +10,29 @@ use nara_asset::source::SourceDirectory;
 use nara_manifest::ProjectDelivery;
 
 use crate::{
-    cargo::{
-        BuildDiagnostic, BuildEvent, BuildRequest, build_interruptible_in_profile,
-        cargo_executable, program_path, rustc_executable,
-    },
-    process::{ProjectTrust, capture_stdout, run_tool},
+    cargo::{BuildDiagnostic, BuildEvent, BuildRequest, build_interruptible_in_profile},
+    process::{ProjectTrust, run_tool},
 };
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, check_export_stop,
-    static_files::StaticFiles,
+    open_regular_child, static_files::StaticFiles,
 };
 
 mod wasm;
+
+mod publication;
+mod toolchain;
+
+#[cfg(test)]
+use crate::cargo::rustc_executable;
+pub(super) use publication::prepare_publication;
+#[cfg(test)]
+use std::{fs, process::ExitStatus};
+pub(super) use toolchain::preflight;
+use toolchain::{build_profile, capture_tool, wait_for_tool};
+#[cfg(test)]
+use toolchain::{resolved_bindgen_version, web_cargo_profile};
 
 // Bound generated glue and HTML independently from the much larger linked module.
 const MAX_JS_BYTES: usize = 16 * 1024 * 1024;
@@ -32,50 +40,9 @@ const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WASM_BYTES: usize = 512 * 1024 * 1024;
 
 fn read_text(path: &Path, limit: usize) -> io::Result<String> {
-    let bytes = nara_core::vfs::read_bounded(&mut nara_core::vfs::open_regular(path)?, limit)?;
+    let mut file = open_regular_child(path)?;
+    let bytes = nara_core::vfs::read_bounded(&mut file, limit)?;
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-const WASM_PROFILE: &str = "wasm-release";
-
-fn web_cargo_profile(manifest: &toml::Value) -> Option<&'static str> {
-    manifest
-        .get("profile")?
-        .get(WASM_PROFILE)
-        .map(|_| WASM_PROFILE)
-}
-
-fn build_profile(
-    workspace: &Path,
-    package: &str,
-    emit: &mut impl FnMut(BuildEvent),
-) -> Result<Option<&'static str>, DeliveryError> {
-    let manifest_path = workspace.join("Cargo.toml");
-    let manifest: toml::Value = toml::from_str(&read_text(
-        &manifest_path,
-        nara_manifest::MANIFEST_BYTE_LIMIT as usize,
-    )?)
-    .map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {error}", manifest_path.display()),
-        )
-    })?;
-    let profile = web_cargo_profile(&manifest);
-    if profile.is_none() {
-        emit(BuildEvent::Diagnostic {
-            package_id: package.to_owned(),
-            diagnostic: BuildDiagnostic {
-                level: "warning".into(),
-                message: "The Cargo workspace has no [profile.wasm-release]. Using the release profile for web export.".into(),
-                code: Some("wasm_release_profile_missing".into()),
-                rendered: None,
-                spans: Vec::new(),
-                children: Vec::new(),
-            },
-        });
-    }
-    Ok(profile)
 }
 
 pub(super) const TARGET: &str = "wasm32-unknown-unknown";
@@ -99,69 +66,14 @@ const RESERVED: &[&str] = &[
     "snippets",
 ];
 
-pub(super) fn prepare_publication(staging: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-
-    // Walk the final tree, including files created by bindgen and static staging.
-    // Parents precede their children, so reversing the list flushes the root last.
-    let mut dirs = vec![staging.to_owned()];
-    let mut files = Vec::new();
-    let mut index = 0;
-    while index < dirs.len() {
-        for entry in fs::read_dir(&dirs[index])? {
-            let path = entry?.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if nara_core::fs::is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected web bundle entry at {}", path.display()),
-                ));
-            }
-            if metadata.is_dir() {
-                dirs.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-        index += 1;
-    }
-    #[cfg(unix)]
-    {
-        for file in &files {
-            fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
-        }
-        for dir in dirs.iter().rev() {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    for file in files {
-        nara_core::vfs::sync_file_path(&file)?;
-    }
-    for dir in dirs.iter().rev() {
-        SourceDirectory::open_root(dir)?.sync_entries()?;
-    }
-    Ok(())
-}
-
-pub(super) fn preflight(
-    request: &BuildRequest<'_>,
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
-) -> Result<PathBuf, DeliveryError> {
-    check_target(request.project_dir, stop, emit)?;
-    let required = dependency_version(request, stop, emit)?;
-    find_bindgen(request.project_dir, required, stop, emit)
-}
-
 pub(super) fn stage(
     request: &BuildRequest<'_>,
     staging: &Path,
     bindgen: &Path,
     workspace: &Path,
     trust: ProjectTrust,
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
+    stop: &mut dyn FnMut() -> bool,
+    emit: &mut dyn FnMut(BuildEvent),
 ) -> Result<(wasm::StagedWasm, Vec<String>), DeliveryError> {
     let project = request.project_dir;
     let profile = build_profile(workspace, request.package, emit)?;
@@ -234,8 +146,7 @@ fn validate_startup(staging: &Path) -> Result<Vec<u8>, DeliveryError> {
     }
 
     let path = staging.join(GAME_WASM);
-    let bytes =
-        nara_core::vfs::read_bounded(&mut nara_core::vfs::open_regular(&path)?, MAX_WASM_BYTES)?;
+    let bytes = nara_core::vfs::read_bounded(&mut open_regular_child(&path)?, MAX_WASM_BYTES)?;
     validate_wasm(path, &bytes)?;
     Ok(bytes)
 }
@@ -268,7 +179,7 @@ pub(super) fn stage_page(
     staging: &Path,
     profile: &ProjectDelivery,
     title: &str,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), DeliveryError> {
     let boot_module = profile.web_boot_module.as_deref();
     if let Some(directory) = &profile.web_static_dir {
@@ -277,9 +188,18 @@ pub(super) fn stage_page(
         return Err(DeliveryError::WebBootRequiresStaticDir);
     }
     check_export_stop(stop)?;
-    fs::write(staging.join("index.html"), game_page(title, boot_module))?;
-    fs::write(staging.join("boot.js"), include_str!("web/boot.js"))?;
-    fs::write(staging.join("style.css"), include_str!("web/style.css"))?;
+    let root = SourceDirectory::open_root(staging)?;
+    let page = game_page(title, boot_module);
+    for (name, contents) in [
+        ("index.html", page.as_str()),
+        ("boot.js", include_str!("web/boot.js")),
+        ("style.css", include_str!("web/style.css")),
+    ] {
+        use std::io::Write as _;
+        let mut staged = root.stage_file(true)?;
+        staged.file().write_all(contents.as_bytes())?;
+        staged.publish(name, false)?;
+    }
     Ok(())
 }
 
@@ -288,7 +208,7 @@ fn stage_static_files(
     staging: &Path,
     directory: &str,
     boot_module: Option<&str>,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), DeliveryError> {
     let kind = StaticFiles::Web;
     let mut source = project.to_owned();
@@ -345,189 +265,6 @@ fn escape_html(value: &str) -> String {
         }
     }
     escaped
-}
-
-fn check_target(
-    project: &Path,
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
-) -> Result<(), DeliveryError> {
-    let rustc = rustc_executable().map_err(|source| DeliveryError::WebToolIo {
-        tool: "rustc",
-        source,
-    })?;
-    let output = capture_tool(
-        "rustc",
-        project,
-        &rustc,
-        &[
-            "--print=target-libdir".into(),
-            format!("--target={TARGET}").into(),
-        ],
-        stop,
-        emit,
-    )?;
-    let libdir = output
-        .strip_suffix(b"\r\n")
-        .or_else(|| output.strip_suffix(b"\n"))
-        .unwrap_or(&output);
-    #[cfg(unix)]
-    let libdir = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(libdir);
-    #[cfg(not(unix))]
-    let libdir = std::str::from_utf8(libdir).map_err(|error| DeliveryError::WebToolIo {
-        tool: "rustc",
-        source: io::Error::new(io::ErrorKind::InvalidData, error),
-    })?;
-    let has_std = fs::read_dir(libdir).is_ok_and(|mut entries| {
-        entries.any(|entry| {
-            entry.is_ok_and(|entry| {
-                let name = entry.file_name();
-                let name = name.as_encoded_bytes();
-                name.starts_with(b"libstd-") && name.ends_with(b".rlib")
-            })
-        })
-    });
-    if !has_std {
-        return Err(DeliveryError::MissingWebTarget);
-    }
-    Ok(())
-}
-
-fn dependency_version(
-    request: &BuildRequest<'_>,
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
-) -> Result<String, DeliveryError> {
-    let project = request.project_dir;
-    let manifest = request.canonical_manifest(project)?;
-    let cargo = cargo_executable().map_err(|source| DeliveryError::WebToolIo {
-        tool: "cargo tree",
-        source,
-    })?;
-    let mut arguments = [
-        "tree",
-        "--edges=normal,no-proc-macro",
-        "--prefix=none",
-        "--format={p}",
-        "--color=never",
-        "--manifest-path",
-    ]
-    .map(OsString::from)
-    .to_vec();
-    arguments.push(
-        nara_core::vfs::strip_verbatim_prefix(&manifest)
-            .as_os_str()
-            .to_owned(),
-    );
-    arguments.push(format!("--package={}", request.package).into());
-    arguments.push(format!("--target={TARGET}").into());
-    request.append_resolution_arguments(&mut arguments);
-    let output = capture_tool("cargo tree", project, &cargo, &arguments, stop, emit)?;
-    resolved_bindgen_version(&String::from_utf8_lossy(&output)).map(str::to_owned)
-}
-
-fn resolved_bindgen_version(output: &str) -> Result<&str, DeliveryError> {
-    let versions: BTreeSet<_> = output
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            if fields.next()? != "wasm-bindgen" {
-                return None;
-            }
-            fields.next()?.strip_prefix('v')
-        })
-        .collect();
-    if let Some(&version) = versions.first()
-        && versions.len() == 1
-    {
-        return Ok(version);
-    }
-    let found = if versions.is_empty() {
-        "none".to_owned()
-    } else {
-        versions.into_iter().collect::<Vec<_>>().join(", ")
-    };
-    Err(DeliveryError::WasmBindgenDependency { found })
-}
-
-fn find_bindgen(
-    project: &Path,
-    required: String,
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
-) -> Result<PathBuf, DeliveryError> {
-    let bindgen = match program_path(OsStr::new("wasm-bindgen")) {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(DeliveryError::MissingWasmBindgen { required });
-        }
-        Err(source) => {
-            return Err(DeliveryError::WebToolIo {
-                tool: "wasm-bindgen",
-                source,
-            });
-        }
-    };
-    let output = capture_tool(
-        "wasm-bindgen --version",
-        project,
-        &bindgen,
-        &["--version".into()],
-        stop,
-        emit,
-    )?;
-    let installed = String::from_utf8_lossy(&output);
-    let installed = installed.trim();
-    if installed.strip_prefix("wasm-bindgen ") != Some(required.as_str()) {
-        return Err(DeliveryError::WasmBindgenVersion {
-            required,
-            installed: installed.to_owned(),
-        });
-    }
-    Ok(bindgen)
-}
-
-fn capture_tool(
-    tool: &'static str,
-    project: &Path,
-    executable: &Path,
-    arguments: &[OsString],
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
-) -> Result<Vec<u8>, DeliveryError> {
-    wait_for_tool(tool, stop, |stop| {
-        capture_stdout(
-            project,
-            executable,
-            arguments,
-            8 * 1024 * 1024,
-            stop,
-            |line| {
-                emit(BuildEvent::Output(line));
-            },
-        )
-    })
-}
-
-fn wait_for_tool<T>(
-    tool: &'static str,
-    stop: &mut impl FnMut() -> bool,
-    wait: impl FnOnce(&mut dyn FnMut() -> bool) -> io::Result<(ExitStatus, T)>,
-) -> Result<T, DeliveryError> {
-    check_export_stop(stop)?;
-    let mut interrupted = false;
-    let result = wait(&mut || {
-        interrupted = interrupted || stop();
-        interrupted
-    });
-    if interrupted || stop() {
-        return Err(DeliveryError::ExportInterrupted);
-    }
-    let (status, output) = result.map_err(|source| DeliveryError::WebToolIo { tool, source })?;
-    if !status.success() {
-        return Err(DeliveryError::WebToolFailed { tool, status });
-    }
-    Ok(output)
 }
 
 #[cfg(test)]

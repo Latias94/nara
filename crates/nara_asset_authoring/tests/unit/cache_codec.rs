@@ -80,6 +80,15 @@ fn nic1_stem_resolutions_round_trip_and_require_a_fingerprinted_match() {
     assert_eq!(manifest::read(&mut input).unwrap(), manifest);
     assert_eq!(input.remaining(), 0);
 
+    manifest.catalogue = Some(blake3::hash(
+        b"registered paths including optional companions",
+    ));
+    bytes.clear();
+    manifest::write(&mut bytes, &manifest).unwrap();
+    let mut encoded = bytes.as_slice();
+    let mut input = PayloadReader::new(&mut encoded, bytes.len() as u64);
+    assert_eq!(manifest::read(&mut input).unwrap(), manifest);
+    assert_eq!(input.remaining(), 0);
     manifest.files.clear();
     bytes.clear();
     manifest::write(&mut bytes, &manifest).unwrap();
@@ -504,4 +513,121 @@ fn cancellation_during_l2_publication_is_not_a_best_effort_failure() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(cache.stats().l2_writes, 0);
     assert_eq!(cache.publish_failures(), 0);
+}
+
+#[test]
+fn optional_companion_skips_both_disk_tiers_and_invalidates_real_v1_entries() {
+    use crate::{
+        AssetMeta, AssetPathScope, AssetScanMode, ProjectAssetDatabase, source::ProjectAssetSource,
+    };
+    let project = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path())
+        .unwrap()
+        .with_shared_ddc(SharedDdcConfig::read_write(shared.path().to_owned()));
+    let local = ProjectWorkspaceLayout::new(project.path()).import_cache_dir();
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let meta = AssetMeta::generated(id, "test.optional").unwrap();
+    fs::write(assets.join("entry.bin"), b"source").unwrap();
+    fs::write(assets.join("entry.bin.meta"), meta.as_ron()).unwrap();
+    let mut registry = ImporterRegistry::new();
+    registry
+        .register_adapter("test.optional", "1", |_, ctx| {
+            let reader = ctx.dependency_io().unwrap();
+            let present = reader
+                .is_registered("normal.png")
+                .map_err(ImportError::adapter)?;
+            Ok(bundle(if present { b"present" } else { b"absent" }))
+        })
+        .unwrap();
+    let run = || {
+        let root = AssetSourcePath::new("assets").unwrap();
+        let database = ProjectAssetDatabase::scan(
+            project.path(),
+            std::slice::from_ref(&root),
+            AssetScanMode::ReadOnly,
+        )
+        .unwrap();
+        let directory = DirAssetSource::new(project.path()).unwrap();
+        let source = ProjectAssetSource::new(&directory, &database);
+        let ctx = ImportContext::new(&meta, "host")
+            .with_project_source(&source, AssetPathScope::under(root));
+        cache
+            .get_or_import_bundle_with_dependencies(&registry, b"source", &ctx)
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let (result, manifest, hit) = run();
+        assert!(!hit);
+        assert_eq!(result, bundle(b"absent"));
+        let manifest = manifest.unwrap();
+        assert!(manifest.missing.contains("assets/normal.png"));
+        assert!(!manifest.disk_cacheable());
+    }
+    for dir in [local.as_path(), shared.path()] {
+        assert!(!fs::read_dir(dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("bundle-")
+        }));
+    }
+    // Reproduce the prior contextual key and the eight-byte empty v1 manifest independently.
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"nara.import-cache.key.v1\0");
+    for field in [
+        b"nara.import-cache.codec.v1".as_slice(),
+        COOKED_PRODUCT_FORMAT_VERSION,
+        b"source",
+        meta.as_ron().as_bytes(),
+        b"1",
+        b"host",
+    ] {
+        hash_field(&mut hash, field);
+    }
+    let mut context = blake3::Hasher::new();
+    context
+        .update(b"nara.import-cache.context-key.v1\0")
+        .update(hash.finalize().as_bytes());
+    for field in [b"assets/entry.bin".as_slice(), b"assets", b"entry.bin"] {
+        hash_field(&mut context, field);
+    }
+    let legacy = ImportCacheKey(context.finalize());
+    let mut payload = vec![0; 8];
+    bundle::write(&mut payload, &bundle(b"absent")).unwrap();
+    let checksum = legacy.checksum().update(&payload).finalize();
+    let encoded = [b"NIC1".as_slice(), checksum.as_bytes(), &payload].concat();
+    for dir in [local.as_path(), shared.path()] {
+        fs::write(dir.join(legacy.filename()), &encoded).unwrap();
+    }
+    assert_eq!(cache.read_bundle(legacy).unwrap(), Some(bundle(b"absent")));
+    fs::write(assets.join("normal.png"), b"image").unwrap();
+    let normal = AssetMeta::generated(
+        "0193a100-1111-7000-8000-000000000002".parse().unwrap(),
+        "nara.raw",
+    )
+    .unwrap();
+    fs::write(assets.join("normal.png.meta"), normal.as_ron()).unwrap();
+    for expected_hit in [false, true] {
+        let (result, observed, hit) = run();
+        assert_eq!(result, bundle(b"present"));
+        assert!(observed.unwrap().files().contains_key("assets/normal.png"));
+        assert_eq!(hit, expected_hit);
+    }
+    let mut current = fs::read_dir(&local)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "bin")
+                && path != &local.join(legacy.filename())
+        });
+    let fresh = current.next().unwrap();
+    assert!(current.next().is_none());
+    assert!(shared.path().join(fresh.file_name().unwrap()).is_file());
+    fs::remove_file(fresh).unwrap();
+    assert!(run().2);
+    assert_eq!(cache.stats().l2_hits, 1);
 }

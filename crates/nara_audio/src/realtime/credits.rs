@@ -77,6 +77,10 @@ impl AudioRenderControl {
         }
     }
 
+    #[cfg(all(test, feature = "device", not(target_arch = "wasm32")))]
+    pub(super) fn notify_exit(&self, thread: std::thread::Thread) {
+        self.shared.exit_signal.set(thread).unwrap();
+    }
     pub fn epoch(&self) -> crate::AudioEpoch {
         self.shared.output_epoch()
     }

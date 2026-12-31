@@ -1,3 +1,4 @@
+use super::project_path;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -13,7 +14,8 @@ use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Tool, ToolControl, ToolOutput, build_event, log_output};
+use super::{ToolControl, ToolOutput, build_event, log_output};
+use crate::workflow::mcp::TOOL_TIMEOUT;
 use crate::workflow::{
     diagnostics::collect_build_diagnostics,
     shot::{self, ArchiveSelection, ShotOptions, capture_project},
@@ -66,7 +68,7 @@ pub(super) fn bake_lighting(
         samples: args.samples,
         bounces: args.bounces,
         atlas_size: args.atlas_size,
-        output_dir: args.output_dir.map(|path| project.join(path)),
+        output_dir: args.output_dir.map(|path| project_path(project, path)),
         mode,
         directional_lightmaps: args.directional_lightmaps,
         pin_baked: args.pin_baked,
@@ -197,11 +199,11 @@ impl ShotArgs {
         let timeout = match (self.timeout_secs, self.timeout_ms) {
             (Some(_), Some(_)) => return Err("specify one timeout".into()),
             (_, Some(ms)) => Duration::from_millis(ms),
-            (secs, None) => Duration::from_secs(secs.unwrap_or(120)),
+            (secs, None) => Duration::from_secs(secs.unwrap_or(TOOL_TIMEOUT.as_secs())),
         };
         let archive = match (self.archive, self.cook) {
             (Some(_), true) => return Err("archive and cook are mutually exclusive".to_owned()),
-            (Some(archive), false) => ArchiveSelection::Explicit(project.join(archive)),
+            (Some(archive), false) => ArchiveSelection::Explicit(project_path(project, archive)),
             (None, true) => ArchiveSelection::Cook(ProjectTrust::Trusted),
             (None, false) => ArchiveSelection::Existing,
         };
@@ -209,7 +211,7 @@ impl ShotArgs {
         settings.default_light = self.default_light;
         settings.require_gi = self.require_gi;
         settings.strict = self.strict;
-        settings.compare = self.compare.map(|path| project.join(path));
+        settings.compare = self.compare.map(|path| project_path(project, path));
         for (flag, value) in [
             ("--width", text(self.width)),
             ("--height", text(self.height)),
@@ -243,9 +245,9 @@ impl ShotArgs {
             .map_err(|error| error.to_string())?;
         Ok(ShotOptions {
             scene: self.scene,
-            out: project.join(self.out),
+            out: project_path(project, self.out),
             archive,
-            helper: self.helper.map(|path| project.join(path)),
+            helper: self.helper.map(|path| project_path(project, path)),
             settings,
             timeout,
         })
@@ -258,20 +260,16 @@ fn text(value: Option<impl ToString>) -> Option<String> {
 
 pub(super) fn shot(project: &Path, args: ShotArgs, control: &ToolControl<'_>) -> ToolOutput {
     match args.options(project) {
-        Ok(options) => {
-            let control = control.with_timeout(options.timeout);
+        Ok(options) => control.capture(options.timeout, |control| {
             let report = capture_project(
                 project,
                 &options,
                 || control.stop(),
-                |event| build_event(&control, event),
+                |event| build_event(control, event),
                 log_output,
             );
-            control.finish(
-                Tool::Capture,
-                ToolOutput::report(&report, &report.diagnostics),
-            )
-        }
+            ToolOutput::report(&report, &report.diagnostics)
+        }),
         Err(error) => ToolOutput::invalid(error),
     }
 }
@@ -281,27 +279,31 @@ pub(super) fn ui_preview(
     mut args: shot::UiPreviewShotOptions,
     control: &ToolControl<'_>,
 ) -> ToolOutput {
+    if args.timeout_ms.is_none() && args.timeout_secs.is_none() {
+        args.timeout_secs = Some(TOOL_TIMEOUT.as_secs());
+    }
     let timeout = match args.validate() {
         Ok(timeout) => timeout,
         Err(error) => return ToolOutput::invalid(error),
     };
-    args.out = project.join(args.out);
-    args.helper = args.helper.map(|path| project.join(path));
-    let control = control.with_timeout(timeout);
-    let report = shot::preview(Some(project), &args, true, || control.stop(), log_output);
-    let mut output = ToolOutput::report(&report, &report.diagnostics);
-    if let Some(entries) = output.value["diagnostics"].as_array_mut() {
-        for entry in entries {
-            entry["suggestion"] = entry["suggested_replacement"].clone();
+    args.out = project_path(project, args.out);
+    args.helper = args.helper.map(|path| project_path(project, path));
+    control.capture(timeout, |control| {
+        let report = shot::preview(Some(project), &args, true, || control.stop(), log_output);
+        let mut output = ToolOutput::report(&report, &report.diagnostics);
+        if let Some(entries) = output.value["diagnostics"].as_array_mut() {
+            for entry in entries {
+                entry["suggestion"] = entry["suggested_replacement"].clone();
+            }
         }
-    }
-    if let Some(evidence) = report.ui_preview {
-        let i = evidence.inspect;
-        output.value["ui_preview"]["inspect"] = json!({
-            "surfaces": i.surfaces, "total_nodes": i.total_nodes, "truncated": i.truncated,
-            "overlap_count": i.total_overlaps, "clipped_text_count": i.total_clipped_text,
-            "layout_blame_count": i.total_layout_blames,
-        });
-    }
-    control.finish(Tool::Capture, output)
+        if let Some(evidence) = report.ui_preview {
+            let i = evidence.inspect;
+            output.value["ui_preview"]["inspect"] = json!({
+                "surfaces": i.surfaces, "total_nodes": i.total_nodes, "truncated": i.truncated,
+                "overlap_count": i.total_overlaps, "clipped_text_count": i.total_clipped_text,
+                "layout_blame_count": i.total_layout_blames,
+            });
+        }
+        output
+    })
 }

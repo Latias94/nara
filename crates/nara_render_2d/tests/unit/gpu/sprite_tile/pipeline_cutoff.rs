@@ -1,3 +1,4 @@
+use super::super::geometry::{normal_vertex_layout, vertex_layout};
 use super::*;
 
 #[test]
@@ -162,7 +163,7 @@ fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
             projection: draw.projection,
             normal_mapped: draw.normal_mapped,
             flat_lit: draw.flat_lit,
-            stencil: false,
+            stencil: None,
             premultiplied_texture: false,
             lighting_tier: LightingTier::Unlit,
             sample_count: 1,
@@ -238,8 +239,21 @@ fn webgpu_core_dynamic_mesh2d_vertex_budget() {
         .collect::<Vec<_>>();
     assert_eq!(attributes, (0..10).collect::<Vec<_>>());
     for mut limits in [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()] {
-        validation::validate_dynamic(&limits).unwrap();
+        use nara_render_core::gpu::PipelineRequirementsExt;
+        let draw = DrawPipelineKey::new(
+            (wgpu::TextureFormat::Rgba8Unorm, false, false),
+            AlphaMode::Opaque,
+            Projection::Dynamic(nara_render_data::DynamicBlend2d::Normal),
+            true,
+        );
+        let req = draw.with_inputs(None, CutoffMode::Constant, |target, groups, vertices| {
+            target.requirements(groups).with_vertex_layouts(vertices)
+        });
+        let validate = |limits: &wgpu::Limits| {
+            req.check_against_device(limits, wgpu::DownlevelFlags::all(), wgpu::Features::empty())
+        };
+        validate(&limits).unwrap();
         limits.max_vertex_attributes = 9;
-        assert!(validation::validate_dynamic(&limits).is_err());
+        assert!(validate(&limits).is_err());
     }
 }

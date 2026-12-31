@@ -758,6 +758,15 @@ impl GpuContext {
         &self.binding.device
     }
 
+    /// Returns the effective format features for this device and backend.
+    pub fn format_features(&self, format: wgpu::TextureFormat) -> wgpu::TextureFormatFeatures {
+        super::texture_cache::device_format_features(
+            self.adapter(),
+            self.device().features(),
+            format,
+        )
+    }
+
     pub fn queue(&self) -> &wgpu::Queue {
         &self.binding.queue
     }

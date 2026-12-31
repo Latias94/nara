@@ -189,10 +189,16 @@ pub struct AudioBusMeter {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error(transparent)]
+    Music(#[from] crate::MusicError),
     #[error("audio output epoch is quarantined")]
     OutputQuarantined,
     #[error("audio output changed during preparation")]
     OutputChanged,
+    #[error("audio output generation capacity reached")]
+    OutputCapacity,
+    #[error("audio output reclaimer could not start")]
+    ReclaimerUnavailable,
     #[error("audio graph release timed out")]
     GraphReleaseTimeout,
     #[error("browser audio is waiting for a trusted gesture")]
@@ -281,6 +287,7 @@ impl OutputIdentity {
     }
 }
 struct OutputControl {
+    permit: close::OutputPermit,
     #[cfg(test)]
     change_epoch_after_prepare: AtomicBool,
     render: std::sync::Mutex<AudioRenderControl>,
@@ -288,8 +295,9 @@ struct OutputControl {
     epoch: Arc<AtomicU64>,
 }
 impl OutputControl {
-    fn new(control: AudioRenderControl) -> Self {
+    fn new(control: AudioRenderControl, permit: close::OutputPermit) -> Self {
         Self {
+            permit,
             #[cfg(test)]
             change_epoch_after_prepare: AtomicBool::new(false),
             fatal: control.fault_flag(),
@@ -369,6 +377,8 @@ pub struct AudioMixer {
     clock: Arc<ClockGate>,
     pub(super) random: AudioRandom,
     pub(super) bgm: Option<crate::StreamPlayback>,
+    pub(super) preparing_bgm: Option<std::sync::Mutex<crate::stream::PreparingBgm>>,
+    pub(super) bgm_error: Option<AudioError>,
     device_error: Option<String>,
     dsp_error: Option<String>,
     // Last so the backend requests shutdown before retirement starts.
@@ -412,12 +422,12 @@ impl AudioMixer {
         open: impl FnOnce(MainTrackBuilder, usize) -> Result<OutputBackend, String>,
     ) -> Result<Self, AudioError> {
         sends.validate()?;
-        let (builder, controls) = Self::main_track(sends, profile, epoch);
+        let (builder, controls) = Self::main_track(sends, profile, epoch)?;
         match open(builder, sends.capacity) {
             Ok(backend) => Self::with_backend(backend, controls),
             Err(error) => {
                 drop(ExitGuard::new(controls.control));
-                let (builder, controls) = Self::main_track(sends, profile, epoch);
+                let (builder, controls) = Self::main_track(sends, profile, epoch)?;
                 let mut mixer =
                     Self::with_backend(OutputBackend::mock(builder, sends.capacity), controls)?;
                 mixer.device_error = Some(error);
@@ -435,7 +445,7 @@ impl AudioMixer {
     pub fn mock_with_send_pool(sends: SendPoolConfig) -> Result<Self, AudioError> {
         sends.validate()?;
         let (builder, controls) =
-            Self::main_track(sends, MasteringProfile::Measurement, crate::FIRST_EPOCH);
+            Self::main_track(sends, MasteringProfile::Measurement, crate::FIRST_EPOCH)?;
         Self::with_backend(OutputBackend::mock(builder, sends.capacity), controls)
     }
 
@@ -443,7 +453,8 @@ impl AudioMixer {
         config: SendPoolConfig,
         profile: MasteringProfile,
         epoch: crate::AudioEpoch,
-    ) -> (MainTrackBuilder, MainControls) {
+    ) -> Result<(MainTrackBuilder, MainControls), AudioError> {
+        let permit = close::OutputPermit::reserve()?;
         let mut builder = MainTrackBuilder::new();
         let budget =
             DspBudget::new(limiter_memory_bytes() + SendPool::memory_bytes(config.capacity));
@@ -478,7 +489,7 @@ impl AudioMixer {
         spare.reverse();
         let active = routing.active.clone();
         let (control, limiter) = AudioRenderEffect::build(&mut builder, routing, profile, epoch);
-        (
+        Ok((
             builder,
             MainControls {
                 dry,
@@ -486,12 +497,12 @@ impl AudioMixer {
                 profile,
                 master,
                 limiter,
-                control: Arc::new(OutputControl::new(control)),
+                control: Arc::new(OutputControl::new(control, permit)),
                 sends,
                 active,
                 spare,
             },
-        )
+        ))
     }
     fn with_backend(
         mut backend: OutputBackend,
@@ -531,6 +542,8 @@ impl AudioMixer {
             cue_time: Duration::ZERO,
             random: AudioRandom::default(),
             bgm: None,
+            preparing_bgm: None,
+            bgm_error: None,
             device_error: None,
             dsp_error: None,
         };
@@ -596,8 +609,9 @@ impl AudioMixer {
         let _ = self.sync_dsp();
         let renderer = self.backend.mock_renderer();
         renderer.on_start_processing();
+        let mut work = crate::stream::DecodeBudget::default();
         for chunk in out.chunks_mut(crate::backend::BLOCK_FRAMES * 2) {
-            self.pump.fill();
+            self.pump.fill_with(&mut work);
             renderer.process(chunk, 2);
         }
         renderer.on_start_processing();
@@ -699,6 +713,9 @@ impl AudioMixer {
         Self::open_device(config, profile, epoch, open)
     }
 
+    pub(super) fn set_media_policy(&self, policy: nara_app::MediaPolicy) {
+        self.clock.media.store(policy as u8, Ordering::Relaxed);
+    }
     pub(super) fn pause_gameplay(&self, paused: bool) {
         self.clock.pause_gameplay(paused);
     }
@@ -805,6 +822,7 @@ impl AudioMixer {
                 send_routes,
             },
         );
+        self.refresh_routes();
         self.sends.publish_bus(index, parent_index);
         self.active.store(index + 1, Ordering::Release);
         Ok(())
@@ -932,7 +950,12 @@ impl AudioMixer {
         self.set_paused(false);
     }
 
-    /// Returns whether playback on this bus is paused by either mixer control.
+    pub(crate) fn media_paused(&self, id: &AudioBusId) -> bool {
+        self.bus(id)
+            .is_some_and(|bus| bus.voices.pause_gate.media_paused())
+    }
+
+    /// Returns whether playback is paused by mixer, bus or media policy.
     #[must_use]
     pub fn bus_paused(&self, id: &AudioBusId) -> Option<bool> {
         if *id == AudioBusId::MASTER {
@@ -985,12 +1008,19 @@ impl AudioMixer {
     fn refresh_routes(&self) {
         let solo = self.any_soloed();
         for (id, bus) in &self.buses {
+            let is_media = |id: &AudioBusId| *id == AudioBusId::BGM || *id == AudioBusId::VOICE;
+            let mut media = is_media(id) || is_media(&bus.parent);
             let mut next = self.bus(&bus.parent);
             let mut paused = false;
             while let Some(parent) = next {
+                media |= is_media(&parent.parent);
                 paused |= parent.voices.pause_gate.local_paused();
                 next = self.bus(&parent.parent);
             }
+            bus.voices
+                .pause_gate
+                .media_bus
+                .store(media, Ordering::Relaxed);
             bus.voices.pause_gate.set_inherited(paused);
             bus.voices
                 .audible
@@ -1177,6 +1207,14 @@ impl AudioBus {
         data: D,
         gain: f32,
     ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
+        self.play_reserved_stream(data, gain, None)
+    }
+    pub(super) fn play_reserved_stream<D: SoundData<Error = crate::AudioStreamError>>(
+        &mut self,
+        data: D,
+        gain: f32,
+        lease: Option<Arc<()>>,
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         self.voices.play_classified(
             || data,
             VoiceConfig {
@@ -1185,7 +1223,7 @@ impl AudioBus {
                 ..Default::default()
             },
             Arc::default(),
-            None,
+            lease,
             crate::AudioStreamError::rejection,
         )
     }
@@ -1609,7 +1647,8 @@ mod tests {
     fn asynchronous_worklet_rejection_exposes_fallback_and_keeps_voices() {
         let sends = SendPoolConfig::default();
         let (builder, controls) =
-            AudioMixer::main_track(sends, MasteringProfile::Measurement, crate::FIRST_EPOCH);
+            AudioMixer::main_track(sends, MasteringProfile::Measurement, crate::FIRST_EPOCH)
+                .unwrap();
         let failure = Arc::new(std::sync::OnceLock::new());
         let backend =
             OutputBackend::starting_web_audio(builder, sends.capacity, Arc::clone(&failure));
