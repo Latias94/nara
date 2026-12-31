@@ -8,8 +8,6 @@ use fret_core::{
     paint::PaintCache,
     text::{Blob, TextLayoutCache},
 };
-#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
-use fret_data::patch::MountedBlueprint;
 use fret_data::{
     DataStore,
     frame::SurfaceFrameInput,
@@ -51,10 +49,18 @@ enum DocumentMount {
         mount: Box<MountedBundle>,
     },
     #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
-    Source(Box<MountedBlueprint>),
+    Source(Box<MountedBundle>),
 }
 
 impl DocumentMount {
+    fn mounted_mut(&mut self) -> &mut MountedBundle {
+        match self {
+            Self::Bundle { mount, .. } => mount,
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
+            Self::Source(mount) => mount,
+        }
+    }
+
     fn root(&self) -> NodeId {
         match self {
             Self::Bundle { mount, .. } => mount.root(),
@@ -96,8 +102,8 @@ pub(crate) struct UiDocumentInner {
     layout_revision: u64,
     prepared_inputs: (u64, u64),
     resources: Arc<UiResources>,
-    font_containers: std::collections::HashSet<blake3::Hash>,
-    registered_fonts: Vec<(crate::FontFaceId, Blob<u8>)>,
+    installed_faces: std::collections::HashSet<crate::FontFaceId>,
+    registered_fonts: Vec<(crate::FontFaceId, u32, Blob<u8>)>,
     language: Option<UiLanguageProfile>,
     input_handler: Option<DocumentInputHandler>,
     #[cfg(feature = "debug-hud")]
@@ -118,10 +124,18 @@ impl UiDocumentInner {
 
 impl Drop for UiDocumentInner {
     fn drop(&mut self) {
-        if let Some(DocumentMount::Bundle { mount, .. }) = self.mount.take() {
-            let _ = self
-                .controls
-                .unmount_bundle(&mut self.tree, &mut self.data, *mount);
+        match self.mount.take() {
+            Some(DocumentMount::Bundle { mount, .. }) => {
+                let _ = self
+                    .controls
+                    .unmount_bundle(&mut self.tree, &mut self.data, *mount);
+            }
+            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
+            Some(DocumentMount::Source(mut mount)) => {
+                self.controls
+                    .unmount(&mut self.tree, &mut self.data, &mut mount);
+            }
+            None => {}
         }
     }
 }

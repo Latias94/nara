@@ -609,9 +609,9 @@ impl QueuedSpriteItems {
             }
             compare_queued_sprite_items(a, b)
         };
-        // `source_order` makes `compare` a strict total order, so unstable sort preserves
-        // exact ordering without allocating per-frame scratch memory on large scenes.
-        self.items.sort_unstable_by(compare);
+        // Preserve extraction order for exact ties, including repeated draws from one owner.
+        // Placement and surface maps are lookup-only. Tile chunks iterate in BTreeMap order.
+        self.items.sort_by(compare);
     }
 
     #[must_use]

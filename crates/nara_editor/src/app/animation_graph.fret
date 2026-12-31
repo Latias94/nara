@@ -15,7 +15,7 @@ component AnimationGraphPreview() {
     }
     studio::StudioScrollArea(w: .fill, h: 1fr, label: "Graph parameters") {
         fill viewport {
-            scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Graph parameters") {
+            scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Graph parameters") @wire(headless::ScrollArea::Viewport) {
                 GraphParameters()
             }
         }

@@ -48,6 +48,14 @@ pub(super) struct UnlitComposite {
 }
 
 impl UnlitComposite {
+    pub(super) fn admit(
+        gpu: &nara_render_core::gpu::GpuContext,
+        format: wgpu::TextureFormat,
+    ) -> Result<(), WgpuRenderError> {
+        crate::gpu::admission::blendable(gpu, format)?;
+        crate::gpu::admission::raster(&[format], None, 1).admit(gpu, COPY, &[&unlit_entries()])
+    }
+
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(COPY),
@@ -117,7 +125,7 @@ impl UnlitComposite {
     }
 }
 
-pub(super) struct Pipelines {
+pub(in crate::gpu) struct Pipelines {
     gi: Option<gi::Kernels>,
     gi_fallback: Option<wgpu::TextureView>,
     binning: Option<ComputeKernel>,
@@ -142,6 +150,21 @@ impl Pipelines {
             normal_groups: BindGroups::default(),
             tier,
         }
+    }
+
+    pub(in crate::gpu) fn admit_composite(
+        gpu: &nara_render_core::gpu::GpuContext,
+        format: wgpu::TextureFormat,
+        tier: LightingTier,
+        alpha: bool,
+    ) -> Result<(), WgpuRenderError> {
+        crate::gpu::admission::blendable(gpu, format)?;
+        let target = crate::gpu::admission::raster(std::slice::from_ref(&format), None, 1);
+        target.admit(gpu, LABEL, &[&composite_entries(tier)])?;
+        if alpha {
+            target.admit(gpu, LABEL, &[&composite_alpha_entries()])?;
+        }
+        Ok(())
     }
 
     pub(super) fn begin_frame(&mut self) {
@@ -752,94 +775,11 @@ fn surface_revision(
     }
 }
 
-const FRAGMENT: LayoutEntries = LayoutEntries(wgpu::ShaderStages::FRAGMENT);
-const COMPUTE: LayoutEntries = LayoutEntries(wgpu::ShaderStages::COMPUTE);
-const FLOAT: wgpu::BindingType = LayoutEntries::sampled(
-    wgpu::TextureSampleType::Float { filterable: false },
-    wgpu::TextureViewDimension::D2,
-    false,
-);
-// The untyped view buffers keep their minimum binding sizes shader-defined.
-const UNIFORM: wgpu::BindingType = LayoutEntries::uniform::<()>(false);
-const READ_STORAGE: wgpu::BindingType = LayoutEntries::storage::<()>(true, false);
-
-pub(in crate::gpu) fn normal_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = lighting_entries(tier);
-    if tier == LightingTier::Tiled {
-        entries.push(FRAGMENT.at(GI, GI_ARRAY));
-    }
-    entries.extend([
-        FRAGMENT.at(0, LayoutEntries::uniform::<LightingDraw2d>(true)),
-        texture_layout_entry(NORMAL),
-        texture_layout_entry(SPECULAR),
-        texture_layout_entry(MASK),
-    ]);
-    entries
-}
-
-fn composite_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = lighting_entries(tier);
-    entries.extend([FRAGMENT.at(0, FLOAT), FRAGMENT.at(2, FLOAT)]);
-    entries
-}
-
-fn unlit_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [FRAGMENT.at(0, FLOAT)]
-}
-
-fn composite_alpha_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [FRAGMENT.at(6, FLOAT)]
-}
-
-fn lighting_entries(tier: LightingTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = vec![FRAGMENT.at(1, UNIFORM), FRAGMENT.at(8, FLOAT)];
-    if tier == LightingTier::Raster {
-        let records = LayoutEntries::sampled(
-            wgpu::TextureSampleType::Uint,
-            wgpu::TextureViewDimension::D2,
-            false,
-        );
-        entries.extend([FRAGMENT.at(3, records), FRAGMENT.at(7, records)]);
-    } else {
-        entries.extend([
-            FRAGMENT.at(3, READ_STORAGE),
-            FRAGMENT.at(4, READ_STORAGE),
-            FRAGMENT.at(5, FLOAT),
-            FRAGMENT.at(7, READ_STORAGE),
-        ]);
-    }
-    entries
-}
-
-fn bin_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
-    [
-        COMPUTE.at(1, UNIFORM),
-        COMPUTE.at(3, READ_STORAGE),
-        COMPUTE.at(4, LayoutEntries::storage::<()>(false, false)),
-    ]
-}
-
-fn shadow_entries() -> (
-    [wgpu::BindGroupLayoutEntry; 3],
-    [wgpu::BindGroupLayoutEntry; 4],
-    [wgpu::BindGroupLayoutEntry; 3],
-) {
-    let output = |format| {
-        LayoutEntries::storage_texture(
-            wgpu::StorageTextureAccess::WriteOnly,
-            format,
-            wgpu::TextureViewDimension::D2,
-        )
-    };
-    let params = COMPUTE.at(1, UNIFORM);
-    let dest = COMPUTE.at(3, output(SEED_FORMAT));
-    let source = COMPUTE.at(4, FLOAT);
-    (
-        [COMPUTE.at(0, READ_STORAGE), params, dest],
-        [params, dest, source, COMPUTE.at(5, UNIFORM)],
-        [params, source, COMPUTE.at(6, output(DISTANCE_FORMAT))],
-    )
-}
+#[path = "layouts.rs"]
+mod layouts;
+pub(in crate::gpu) use layouts::normal_entries;
+use layouts::*;
+pub(super) use layouts::{raster_composite_supported, tiled_supported};
 
 #[test]
 fn surface_layout_tracks_only_sampled_map_revisions() {

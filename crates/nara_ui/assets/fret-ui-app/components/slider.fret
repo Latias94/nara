@@ -31,7 +31,7 @@ skin SliderThumbSkin(invalid: Bool = false) {
 }
 
 export component Slider<T>(
-    inout! value: T,
+    inout value: T,
     min: Number = 0.0,
     max: Number = 100.0,
     step: Number = 1.0,
@@ -41,7 +41,7 @@ export component Slider<T>(
     range: Bool = false,
     lower_label: String = "Minimum",
     upper_label: String = "Maximum",
-    collision: String = "none",
+    collision: Collision = .none,
     min_steps_between_values: Int = 0,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) wraps headless::Slider {
@@ -55,7 +55,7 @@ export component Slider<T>(
         min: min,
         max: max,
         step: step,
-        orientation: orientation,
+        orientation: orientation == "vertical" ? .vertical : .horizontal,
         collision: collision,
         min_steps_between_values: min_steps_between_values,
         a11y_label: label,
@@ -72,7 +72,7 @@ export component Slider<T>(
                 h: vertical ? 100% : 5px,
                 hit_slop: 8px,
                 anchor: .center,
-            ) as export part track: Skin<Paint> {
+            ) @wire(headless::Slider::Track) as export part track: Skin<Paint> {
                 frame(
                     key: "slider_track",
                     size: 100%,
@@ -89,7 +89,7 @@ export component Slider<T>(
                     bg: $AppTokens.accent.primary,
                     a11y: .decorative,
                     hit: .none,
-                ) as export part fill: Skin<Paint> {
+                ) @wire(headless::Slider::Fill) as export part fill: Skin<Paint> {
                     when (
                         $env.prefers_high_contrast || $AppTokens.border.strong == $AppTokens.text.primary
                     ) && !.disabled {
@@ -106,7 +106,7 @@ export component Slider<T>(
                     anchor: .center,
                     a11y_label: range ? lower_label : label,
                     aria_invalid: aria_invalid,
-                ) as export part thumb: Skin<Paint>
+                ) @wire(headless::Slider::Thumb) as export part thumb: Skin<Paint>
                 if range {
                     frame(
                         key: "slider_upper_thumb",
@@ -117,7 +117,7 @@ export component Slider<T>(
                         anchor: .center,
                         a11y_label: upper_label,
                         aria_invalid: aria_invalid,
-                    ) as export part thumb: Skin<Paint>
+                    ) @wire(headless::Slider::Thumb) as export part thumb: Skin<Paint>
                 }
             }
         }
@@ -125,7 +125,7 @@ export component Slider<T>(
 }
 
 export component RangeSlider(
-    inout! value: List<Number>,
+    inout value: List<Number>,
     min: Number = 0.0,
     max: Number = 100.0,
     step: Number = 1.0,
@@ -133,7 +133,7 @@ export component RangeSlider(
     aria_invalid: Bool = false,
     lower_label: String = "Minimum",
     upper_label: String = "Maximum",
-    collision: String = "none",
+    collision: Collision = .none,
     min_steps_between_values: Int = 0,
     label: String = "Range",
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,

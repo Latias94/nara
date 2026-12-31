@@ -118,7 +118,11 @@ impl Backend {
         inventory.into_iter()
     }
 
-    pub(super) fn next_event(&mut self) -> Option<BackendEvent> {
+    pub(super) fn collect(&mut self, pending: &mut super::dispatcher::Dispatcher, budget: usize) {
+        // Filtered native events consume raw work only, never a delivery slot.
+        pending.collect_from(budget.max(256), || self.next_event());
+    }
+    fn next_event(&mut self) -> Option<BackendEvent> {
         let mut session = self.session.borrow_mut();
         let rescan = self.callbacks.rescan.swap(false, Ordering::Relaxed);
         if rescan || (session.capacity_exceeded && session.devices.len() < session.max_devices) {

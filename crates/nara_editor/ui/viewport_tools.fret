@@ -1,10 +1,10 @@
 
 // ---- 1. Scene View & Workbench Shell Pane ----
 component ToolHint(item: studio::ToolItem) wraps headless::Tooltip {
-    col(w: .fit, h: .fit, delay: 450ms, warm_group: "nara-tools", trigger_wrapper: true, side: "bottom") {
-        row(w: .fit, h: .fit, hit: .passthrough) as part trigger { slot }
+    col(w: .fit, h: .fit, delay: 450ms, warm_group: "nara-tools", trigger_wrapper: true, side: .bottom) {
+        row(w: .fit, h: .fit, hit: .passthrough) @wire(headless::Tooltip::Trigger) as part trigger { slot }
         row(pad: 6dp, gap: 8dp, radius: $Studio.radius.xs, bg: $Studio.surface.overlay,
-            border: { width: 1px, color: $Studio.border.control }, hit: .none) as part content {
+            border: { width: 1px, color: $Studio.border.control }, hit: .none) @wire(headless::Tooltip::Content) as part content {
             text(item.label, color: $Studio.text.primary, selectable: false)
             if let shortcut = item.shortcut {
                 text(shortcut, color: $Studio.accent.text, selectable: false)
@@ -15,7 +15,7 @@ component ToolHint(item: studio::ToolItem) wraps headless::Tooltip {
 
 component ViewportTool(item: studio::ToolItem, active: Bool, ...root: Props<Layout, Paint, A11y>) wraps headless::Button {
     row(key: "viewport-tool", skin: ToolSkin(active: active), w: $Density.size.row_height, h: $Density.size.row_height, ...root, item_key: item.id, disabled: item.disabled,
-        a11y_label: item.label, a11y_keyshortcuts: item.shortcut) as part trigger {
+        a11y_label: item.label, a11y_keyshortcuts: item.shortcut) @wire(headless::Button::Trigger) as part trigger {
         on press => emit editor_toolbar_command(item.id)
         NamedIcon(name: item.id == 101u64 ? "nara.select" : (item.id == 102u64 ? "nara.move" :
             (item.id == 103u64 ? "nara.rotate" : (item.id == 104u64 ? "nara.scale" :
@@ -89,13 +89,17 @@ component ViewportToolbarControls() {
     }
 }
 
+component ViewportToolItem(item: studio::ToolItem) {
+    ToolHint(item: item) {
+        ViewportTool(item: item, active: item.id == editor_active_tool)
+    }
+}
+
 component ViewportToolbar() wraps headless::Toolbar {
     row(skin: BarSkin, pad_x: 6dp, gap: 2dp, orientation: .horizontal, a11y_label: "Viewport tools") {
         for item in editor_tools key item.id {
             if item.shortcut != null {
-                ToolHint(item: item) {
-                    ViewportTool(item: item, active: item.id == editor_active_tool) as part item
-                }
+                ViewportToolItem(item: item) @wire(headless::Toolbar::Item)
             }
         }
         scroll_view(w: 1fr, h: .fill, axis: .x, overscroll: .contain, focusable: false) {

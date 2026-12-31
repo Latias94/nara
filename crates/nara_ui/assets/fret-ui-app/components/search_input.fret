@@ -6,7 +6,7 @@ import { Icon, Icons } from "@fret_ui/icons"
 import { EditorInk, FieldSkin } from "./field.fret"
 
 export component SearchInput(
-    inout query: String = "",
+    inout query: String = state(""),
     label: String = "Search",
     placeholder: String = "Search…",
     match_count: Int? = null,

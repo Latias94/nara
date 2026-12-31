@@ -726,3 +726,34 @@ fn live_barriers_do_not_rewrite_loaded_replay_edges() {
     state.invalidate_mappings(&maps);
     assert_eq!(RecordedActions::from_state(&state), before);
 }
+
+#[test]
+fn overlay_cancels_live_recording_without_filtering_playback() {
+    use nara_app::{PauseOwnerId, PausePolicy, PauseReason, PauseReasonSet, SessionPauseMode};
+    let overlay = |app: &mut App| {
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<PausePolicy>().mode = SessionPauseMode::MultiplayerKeepSim;
+        world
+            .resource_mut::<PauseReasonSet>()
+            .acquire(PauseReason::PlatformOverlay, PauseOwnerId(1));
+    };
+    let mut app = fixture();
+    edit(&mut app).start_recording(digest);
+    send_space(&mut app, ButtonTransitionPhase::Pressed);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    overlay(&mut app);
+    for _ in 0..2 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+    let score = app.world().resource::<Score>().0;
+    let log = edit(&mut app).finish_recording().unwrap();
+    assert_eq!(log.ticks().len(), 3);
+    let mut playback = fixture();
+    overlay(&mut playback);
+    edit(&mut playback).start_playback(log, digest).unwrap();
+    for _ in 0..3 {
+        playback.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+    assert_eq!(playback.world().resource::<Score>().0, score);
+    assert_eq!(score, 11);
+}

@@ -454,7 +454,7 @@ import { Row } from "./panels/status.fret"
 export component Hud() {
     tree_view(key: "outline", row_height: 20, row_template: "Row", row_capacity: 4) {
         scroll_view(w: 80px, h: 60px, axis: .y) {
-            host_slot(key: "rows") as export part content
+            host_slot(key: "rows") @wire(headless::TreeView::Content) as export part content
         }
     }
 }"#,

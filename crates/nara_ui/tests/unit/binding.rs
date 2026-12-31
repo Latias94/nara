@@ -865,7 +865,7 @@ extern enabled: Bool
 
 export component Hud() {
     switch(enter_activates: true, value <=> enabled) {
-        frame(key: "trigger", w: 50px, h: 28px) as part trigger
+        frame(key: "trigger", w: 50px, h: 28px) @wire(headless::Switch::Trigger) as part trigger
     }
 }"#,
     );
@@ -1205,8 +1205,8 @@ extern gain: Number
 
 export component Hud() {
     slider(w: 240px, h: 30px, min: 0, max: 1, step: 0.05, value <=> gain) {
-        row(w: 240px, h: 30px) as part track {
-            frame(key: "thumb", w: 20px, h: 20px) as part thumb
+        row(w: 240px, h: 30px) @wire(headless::Slider::Track) as part track {
+            frame(key: "thumb", w: 20px, h: 20px) @wire(headless::Slider::Thumb) as part thumb
         }
     }
 }"#,

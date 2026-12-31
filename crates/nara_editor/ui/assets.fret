@@ -47,7 +47,7 @@ export component AssetsPane() {
                 studio::StudioScrollArea(label: "Asset folders", w: clamp(112dp, 18%, 160dp), bg: $Studio.surface.frame, border_end_width: 1px, border_end_color: $Studio.border.subtle, h: .fill) {
                     fill viewport {
                         scroll_view(key: "assets-folders", w: 100%, h: 100%, axis: .y, overscroll: .contain,
-                            focusable: false, a11y_label: "Asset folders") {
+                            focusable: false, a11y_label: "Asset folders") @wire(headless::ScrollArea::Viewport) {
                             FolderTree()
                         }
                     }
@@ -57,7 +57,7 @@ export component AssetsPane() {
                 row(skin: SubBarSkin, pad_x: 0dp, gap: 0dp) {
                     studio::StudioScrollArea(w: .fill, h: .fill, orientation: .Horizontal, label: "Asset actions") {
                         fill viewport {
-                            scroll_view(key: "assets-subbar", w: 100%, h: 100%, axis: .x, overscroll: .contain, focusable: false, a11y_label: "Asset actions") {
+                            scroll_view(key: "assets-subbar", w: 100%, h: 100%, axis: .x, overscroll: .contain, focusable: false, a11y_label: "Asset actions") @wire(headless::ScrollArea::Viewport) {
                                 row(w: clamp(100%, .fit, .unbounded), h: .fill, align_y: .center, pad_x: 8dp, gap: 2dp) {
                                     AssetFilters()
                                     frame(w: clamp(4dp, 1fr, .unbounded), hit: .none)
@@ -100,7 +100,7 @@ export component AssetsPane() {
                 studio::StudioScrollArea(label: "Assets", w: .fill, h: 1fr) {
                     fill viewport {
                         scroll_view(key: "assets-scroll", w: 100%, h: 100%, axis: .y, overscroll: .contain,
-                            focusable: false, a11y_label: "Assets") {
+                            focusable: false, a11y_label: "Assets") @wire(headless::ScrollArea::Viewport) {
                             if list_mode {
                                 AssetListPage()
                             } else {

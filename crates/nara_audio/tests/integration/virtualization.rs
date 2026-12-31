@@ -1162,3 +1162,63 @@ fn anonymous_equal_pcm_finishes_have_distinct_frozen_digests() {
     assert_eq!(peer(false), peer(false));
     assert_ne!(peer(false), peer(true));
 }
+
+#[test]
+fn media_pause_resumes_realtime_music_even_without_virtual_slots() {
+    use nara_app::{PauseOwnerId, PauseReason, PauseReasonSet};
+    for physical in [true, false] {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<AudioVoiceBudget>().max_physical_voices = usize::from(physical);
+        world
+            .resource_mut::<AudioMixer>()
+            .set_voice_limits(nara_audio::VoiceAdmissionLimits {
+                virtual_voices: usize::from(!physical),
+                ..Default::default()
+            })
+            .unwrap();
+        let clip = add_tone(world, 173);
+        let id = world
+            .spawn(
+                AudioPlayer::music(clip)
+                    .with_clock_mode(AudioClockMode::Realtime)
+                    .with_virtualization(VoiceVirtualization::Virtualize),
+            )
+            .id();
+        let phase = |app: &App| {
+            app.world()
+                .get::<AudioPlayback>(id)
+                .unwrap()
+                .position()
+                .unwrap()
+        };
+        for _ in 0..2 {
+            app.update_with_delta(STEP).unwrap();
+        }
+        let before = phase(&app);
+        let mut reasons = PauseReasonSet::default();
+        reasons.acquire(PauseReason::Background, PauseOwnerId(1));
+        app.world_mut().unwrap().insert_resource(reasons);
+        for _ in 0..3 {
+            app.update_with_delta(STEP).unwrap();
+            let p = app.world().get::<AudioPlayback>(id).unwrap();
+            assert!(p.is_paused() && !p.is_playing());
+            assert_eq!(phase(&app), before);
+            assert_eq!(
+                app.world()
+                    .resource::<AudioMixer>()
+                    .voice_totals()
+                    .voices
+                    .virtual_voices,
+                0
+            );
+        }
+        app.world_mut()
+            .unwrap()
+            .insert_resource(PauseReasonSet::default());
+        app.update_with_delta(STEP).unwrap();
+        assert!(phase(&app) > before);
+        assert!(app.world().get::<AudioPlayback>(id).unwrap().is_playing());
+    }
+}

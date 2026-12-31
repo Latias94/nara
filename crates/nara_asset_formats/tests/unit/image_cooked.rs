@@ -628,3 +628,41 @@ fn streamable_image_descriptor_separates_identical_tails_and_materializes_bit_id
         ));
     }
 }
+
+#[test]
+fn prefix_and_whole_blob_agree_on_the_entire_directory() {
+    let valid = ImageAsset::new(
+        ImageExtent::new(2, 2),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![42; 16],
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let check = |bytes: &[u8]| {
+        let prefix = &bytes[..bytes.len().min(HEADER_BYTES + MIP_ENTRY_BYTES)];
+        assert_eq!(
+            CookedImageLayout::inspect_prefix(prefix, bytes.len() as u64)
+                .map(|layout| layout.mip_level_count())
+                .map_err(|e| e.to_string()),
+            ImageAsset::inspect_cooked(bytes)
+                .map(|header| header.mip_level_count())
+                .map_err(|e| e.to_string())
+        );
+    };
+    assert!(ImageAsset::inspect_cooked(&valid).is_ok());
+    for len in 0..=valid.len() {
+        check(&valid[..len]);
+    }
+    for index in 0..HEADER_BYTES + MIP_ENTRY_BYTES {
+        for tag in [0, 1, 2, 15, 16, 255] {
+            let mut changed = valid.clone();
+            changed[index] = tag;
+            check(&changed);
+        }
+    }
+    let mut trailing = valid;
+    trailing.push(0);
+    check(&trailing);
+}

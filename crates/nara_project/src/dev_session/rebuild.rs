@@ -54,24 +54,27 @@ impl CandidateRebuildCoordinator {
         if cancel() {
             return Err(DevSessionError::Cancelled);
         }
-        let deadline = super::deadline_after(spec.startup_timeout)?;
-        let (root, generation, slot) = staging::stage(&spec.working_dir, 1, &spec.executable)?;
-        staging::prune(&root, generation);
+        let (root, generation, slot) =
+            staging::stage(&spec.working_dir, 1, &spec.executable, &cancel)?;
+        staging::prune(&root, generation, &cancel);
         spec.executable = slot.path.clone();
         let active = (|| -> Result<_, DevSessionError> {
             if cancel() {
                 return Err(DevSessionError::Cancelled);
             }
+            // Match candidate launches. Staging and verifying the executable can
+            // take the entire handshake budget before a runtime even exists.
+            let deadline = super::deadline_after(spec.startup_timeout)?;
             #[cfg(windows)]
             staging::check_image(&spec.executable)?;
             let mut pending = DevSession::spawn_process(spec.clone())?;
             pending.0.generation = Some(slot);
-            pending.acquire_until("nara-cli", deadline, cancel)
+            pending.acquire_until("nara-cli", deadline, &cancel)
         })();
         let active = match active {
             Ok(a) => a,
             Err(e) => {
-                staging::remove(&root, generation);
+                staging::remove(&root, generation, &cancel);
                 return Err(e);
             }
         };
@@ -98,13 +101,16 @@ impl CandidateRebuildCoordinator {
             mut active,
             generation,
             spec,
+            spool,
             ..
         } = self;
         let result = active.stop();
+        // On error exits cleanup itself can initiate the final stop handshake.
+        let _ = active.drain_events(&spool);
         drop(active);
         // The executable retains the canonical spelling established at reservation.
         if let Some(root) = spec.executable.parent().and_then(Path::parent) {
-            staging::remove(root, generation);
+            staging::remove(root, generation, &|| false);
         }
         result.map(drop)
     }
@@ -164,7 +170,7 @@ impl CandidateRebuildCoordinator {
             check(stop())?;
             let minimum = attempt.generation;
             let (dir, n, slot) = attempt.run(Stage::StageBinary, || {
-                staging::stage(&self.spec.working_dir, minimum, &source)
+                staging::stage(&self.spec.working_dir, minimum, &source, &stop)
             })?;
             attempt.generation = n;
             let path = slot.path.clone();
@@ -235,7 +241,7 @@ impl CandidateRebuildCoordinator {
                 .run(Stage::RetirePrevious, || {
                     let stopped = previous.stop();
                     drop(previous);
-                    staging::prune(&dir, previous_generation);
+                    staging::prune(&dir, previous_generation, &stop);
                     stopped
                 })
                 .map_err(|e| {
@@ -248,7 +254,7 @@ impl CandidateRebuildCoordinator {
             Err(e) => {
                 // A failed candidate's DevSession has dropped and joined its supervised tree.
                 if let Some(dir) = staged {
-                    staging::remove(&dir, attempt.generation)
+                    staging::remove(&dir, attempt.generation, &stop)
                 }
                 let still_running = matches!(self.active.poll_exit(), Ok(None));
                 let live = if still_running && !stop() {

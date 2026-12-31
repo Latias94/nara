@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::LazyLock};
 
-use fret_render::QUAD_SHADER_PRELUDE;
+use fret_render::{MaterialAdmissionPolicy, QUAD_SHADER_PRELUDE, admit_material_wgsl};
 use nara_asset::{
     AssetImporter, FRET_SHADER_EXTENSIONS, FRET_SHADER_IMPORTER, ImportContext, ImportError,
     ImportedBundle, NpakEntryKind, SHADER_LIB_EXTENSIONS, SuffixClassification,
@@ -26,7 +26,7 @@ impl AssetImporter for ShaderImporter {
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "nara.fret-shader.v1.{}.{}",
+                "nara.fret-shader.v2.{}.{}",
                 wesl_library_fingerprint(),
                 blake3::hash(QUAD_SHADER_PRELUDE.as_bytes()),
             )
@@ -95,7 +95,7 @@ impl AssetImporter for ShaderImporter {
                 .map_err(ImportError::adapter)?;
             wesl.validate_assembled(&module, &assembled, offset)
                 .map_err(ImportError::adapter)?;
-            validate_material_interface(&module).map_err(ImportError::adapter)?;
+            validate_material_interface(&module, wesl.wgsl()).map_err(ImportError::adapter)?;
             assembled
         } else {
             let assembled = assemble(text);
@@ -127,10 +127,13 @@ pub fn validate_fret_shader(wgsl: &str) -> Result<(), String> {
     check_size(wgsl)?;
     let module = parse_wgsl(wgsl)?;
     validate_wgsl(&module, wgsl)?;
-    validate_material_interface(&module)
+    let body = wgsl
+        .strip_prefix(QUAD_SHADER_PRELUDE)
+        .ok_or("Fret material requires the current quad shader prelude")?;
+    validate_material_interface(&module, body.trim_start_matches('\n'))
 }
 
-fn validate_material_interface(module: &naga::Module) -> Result<(), String> {
+fn validate_material_interface(module: &naga::Module, body: &str) -> Result<(), String> {
     for (name, stage) in [
         ("vs_main", naga::ShaderStage::Vertex),
         ("fs_main", naga::ShaderStage::Fragment),
@@ -158,5 +161,12 @@ fn validate_material_interface(module: &naga::Module) -> Result<(), String> {
     }) {
         return Err("Fret materials use the standard frame bindings in group 0".into());
     }
-    Ok(())
+    admit_material_wgsl(
+        body,
+        "vs_main",
+        "fs_main",
+        &MaterialAdmissionPolicy::portable().with_max_extra_bind_groups(0),
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
 }

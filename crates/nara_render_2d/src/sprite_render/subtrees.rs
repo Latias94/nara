@@ -171,6 +171,14 @@ pub(crate) struct SubtreeAssets<'w> {
 }
 
 impl SubtreeAssets<'_> {
+    pub(crate) fn published<'a, T: nara_asset::Asset>(
+        &self,
+        assets: &'a Assets<T>,
+        handle: nara_asset::Handle<T>,
+    ) -> Option<&'a T> {
+        crate::published_asset(assets, self.states.as_deref(), handle)
+    }
+
     pub(crate) fn texture(
         &self,
         texture: Option<&TextureRef>,

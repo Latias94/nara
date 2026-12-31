@@ -155,7 +155,7 @@ pub enum NavBakeError {
     },
     #[cfg(feature = "physics-3d")]
     #[error(
-        "navigation source {document} entity {entity} references retired component '{component}'. Migrate the source with 'nara migrate-spatial' and recook"
+        "navigation source {document} entity {entity} references retired component '{component}'. Update the source to use 'nara.Transform' and recook"
     )]
     RetiredSceneTransform {
         document: DocumentId,

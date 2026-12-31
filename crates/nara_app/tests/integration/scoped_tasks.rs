@@ -51,7 +51,7 @@ mod queue {
         let mut queue = ScopedTaskQueue::<usize>::new();
         let mut expected = Vec::new();
         for value in 0..6 {
-            let id = queue.spawn_compute(|_| ready(value));
+            let id = queue.spawn_compute(|_| ready(value)).unwrap();
             expected.push(CompletedTask {
                 id,
                 key: None,
@@ -72,18 +72,20 @@ mod queue {
     #[test]
     fn scoped_queue_invalidate_scope_cancels_and_discards_stale_results() {
         let mut queue = ScopedTaskQueue::<usize>::new();
-        queue.spawn_compute(|_| ready(1));
+        queue.spawn_compute(|_| ready(1)).unwrap();
         wait_for_ready(&mut queue, 1);
 
         let (started, token) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let (finished, observed) = mpsc::channel();
-        let old_id = queue.spawn_io(|cancel| async move {
-            started.send(cancel.clone()).unwrap();
-            gate.recv_timeout(TIMEOUT).unwrap();
-            finished.send(cancel.is_cancelled()).unwrap();
-            2
-        });
+        let old_id = queue
+            .spawn_io(|cancel| async move {
+                started.send(cancel.clone()).unwrap();
+                gate.recv_timeout(TIMEOUT).unwrap();
+                finished.send(cancel.is_cancelled()).unwrap();
+                2
+            })
+            .unwrap();
         let token = token.recv_timeout(TIMEOUT).unwrap();
         assert!(!token.is_cancelled());
         let generation = queue.generation();
@@ -94,7 +96,7 @@ mod queue {
         assert!(observed.recv_timeout(TIMEOUT).unwrap());
         assert!(queue.drain_ready(2).is_empty());
 
-        let id = queue.spawn_compute(|_| ready(3));
+        let id = queue.spawn_compute(|_| ready(3)).unwrap();
         assert_ne!(id, old_id);
         wait_for_ready(&mut queue, 1);
         assert_eq!(
@@ -112,11 +114,15 @@ mod queue {
     fn scoped_queue_keyed_spawn_replaces_superseded_work() {
         let mut queue = ScopedTaskQueue::<usize, &str>::new();
         let mut first = None;
-        let old_id = queue.spawn_keyed(TaskPoolKind::AsyncCompute, "chunk-0", |cancel| {
-            first = Some(cancel);
-            pending()
-        });
-        let id = queue.spawn_keyed(TaskPoolKind::Io, "chunk-0", |_| ready(42));
+        let old_id = queue
+            .spawn_keyed(TaskPoolKind::AsyncCompute, "chunk-0", |cancel| {
+                first = Some(cancel);
+                pending()
+            })
+            .unwrap();
+        let id = queue
+            .spawn_keyed(TaskPoolKind::Io, "chunk-0", |_| ready(42))
+            .unwrap();
         assert!(first.unwrap().is_cancelled());
         assert!(!queue.cancel(old_id));
         assert_eq!(queue.in_flight_count(), 1);
@@ -137,15 +143,19 @@ mod queue {
     fn scoped_queue_replaces_and_cancels_buffered_results() {
         let mut queue = ScopedTaskQueue::<usize, u32>::new();
         let mut first = None;
-        queue.spawn_keyed(TaskPoolKind::Io, 7, |cancel| {
-            first = Some(cancel);
-            ready(1)
-        });
+        queue
+            .spawn_keyed(TaskPoolKind::Io, 7, |cancel| {
+                first = Some(cancel);
+                ready(1)
+            })
+            .unwrap();
         wait_for_ready(&mut queue, 1);
-        queue.spawn_keyed(TaskPoolKind::AsyncCompute, 7, |_| ready(2));
+        queue
+            .spawn_keyed(TaskPoolKind::AsyncCompute, 7, |_| ready(2))
+            .unwrap();
         assert!(first.unwrap().is_cancelled());
         assert_eq!(queue.ready_count(), 0);
-        let other = queue.spawn_compute(|_| ready(3));
+        let other = queue.spawn_compute(|_| ready(3)).unwrap();
         wait_for_ready(&mut queue, 2);
         assert!(queue.cancel_key(&7));
         assert!(!queue.cancel_key(&7));
@@ -158,15 +168,17 @@ mod queue {
     #[test]
     fn scoped_queue_skips_cancelled_results_without_spending_the_budget() {
         let mut queue = ScopedTaskQueue::<usize>::new();
-        let pending_id = queue.spawn_io(|_| pending());
+        let pending_id = queue.spawn_io(|_| pending()).unwrap();
         let mut token = None;
-        queue.spawn_compute(|cancel| {
-            token = Some(cancel);
-            ready(1)
-        });
+        queue
+            .spawn_compute(|cancel| {
+                token = Some(cancel);
+                ready(1)
+            })
+            .unwrap();
         wait_for_ready(&mut queue, 1);
         token.unwrap().cancel();
-        let current = queue.spawn_compute(|_| ready(2));
+        let current = queue.spawn_compute(|_| ready(2)).unwrap();
         wait_until(|| {
             queue.poll_ready();
             queue.in_flight_count() == 1
@@ -182,10 +194,12 @@ mod queue {
     fn scoped_queue_drop_cancels_in_flight_tokens() {
         let mut queue = ScopedTaskQueue::<()>::new();
         let mut token = None;
-        queue.spawn_io(|cancel| {
-            token = Some(cancel);
-            pending()
-        });
+        queue
+            .spawn_io(|cancel| {
+                token = Some(cancel);
+                pending()
+            })
+            .unwrap();
         let token: CancellationToken = token.unwrap();
         assert!(!token.is_cancelled());
         drop(queue);
@@ -198,7 +212,9 @@ mod queue {
         struct Received(Vec<CompletedTask<usize, u32>>);
 
         let mut queue = ScopedTaskQueue::<usize, u32>::new();
-        let id = queue.spawn_keyed(TaskPoolKind::Io, 7, |_| ready(42));
+        let id = queue
+            .spawn_keyed(TaskPoolKind::Io, 7, |_| ready(42))
+            .unwrap();
         let mut app = App::new();
         app.insert_resource(queue).unwrap();
         app.init_resource::<Received>().unwrap();
@@ -232,7 +248,7 @@ mod queue {
     #[test]
     fn scoped_queue_accepts_send_only_results_as_a_resource() {
         let mut queue = ScopedTaskQueue::<Cell<usize>>::new();
-        queue.spawn_compute(|_| ready(Cell::new(42)));
+        queue.spawn_compute(|_| ready(Cell::new(42))).unwrap();
         wait_for_ready(&mut queue, 1);
         let mut app = App::new();
         app.insert_resource(queue).unwrap();
@@ -253,6 +269,6 @@ fn scoped_queue_accepts_browser_local_futures() {
 
     let mut queue = ScopedTaskQueue::<usize>::new();
     let local = Rc::new(42);
-    let id = queue.spawn_io(|_| async move { *local });
+    let id = queue.spawn_io(|_| async move { *local }).unwrap();
     assert!(queue.cancel(id));
 }

@@ -4,8 +4,8 @@ use fret_core::{
     NodeId, NodeKind, OccupantId,
     semantics::SemanticsNode,
     text::{
-        RichInlineCatalog, RichInlinePart, RichText, RichToken, RichTokenPaint, TextEffect,
-        TextStyle, VisibleCharsMode, next_reveal_grapheme, reveal_grapheme_count,
+        RevealLimit, RichInlineAlt, RichInlineCatalog, RichInlinePart, RichText, RichTokenPaint,
+        TextEffect, TextStyle, VisibleCharsMode, reveal_grapheme_count,
     },
 };
 
@@ -29,7 +29,7 @@ pub struct DialogueChoiceView {
 #[derive(Clone, Debug)]
 pub struct DialogueRichContent {
     pub(crate) rich: RichText,
-    pub(crate) semantic: String,
+    pub(crate) semantic: RichInlineAlt,
     pub(crate) paints: Vec<RichTokenPaint>,
 }
 impl DialogueRichContent {
@@ -50,29 +50,6 @@ impl DialogueRichContent {
     }
     pub fn accessible_text(&self) -> &str {
         &self.semantic
-    }
-    /// Logical steps map to Fret grapheme counts, including both slot joiners.
-    fn boundaries(&self) -> Vec<u32> {
-        let mut text = self.rich.text.as_str();
-        let slot = format!(
-            "{}{}{}",
-            RichToken::JOINER,
-            RichToken::PLACEHOLDER,
-            RichToken::JOINER
-        );
-        let mut ends = vec![0];
-        let mut count = 0;
-        while !text.is_empty() {
-            if let Some(rest) = text.strip_prefix(&slot) {
-                count += reveal_grapheme_count(&slot) as u32;
-                text = rest;
-            } else if let Some(cluster) = next_reveal_grapheme(text) {
-                count += 1;
-                text = &text[cluster.len()..];
-            }
-            ends.push(count);
-        }
-        ends
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -166,7 +143,7 @@ pub struct DialogueBinding {
     original: Option<TextStyle>,
     kind: NodeKind,
     semantics: Option<SemanticsNode>,
-    ends: Vec<u32>,
+    steps: usize,
     step: usize,
     motion: DialogueMotion,
     last_press: Option<u64>,
@@ -189,7 +166,7 @@ impl UiDocument {
             original: tree.text_style(node).cloned(),
             kind: tree.kind(node).cloned().ok_or(UiTextError::InvalidTarget)?,
             semantics: tree.authored_semantics(node).cloned(),
-            ends: line.body.boundaries(),
+            steps: reveal_grapheme_count(&line.body.rich.text),
             step: 0,
             motion: line.motion,
             last_press: None,
@@ -282,7 +259,7 @@ impl DialogueBinding {
         }
     }
     pub fn steps(&self) -> usize {
-        self.ends.len() - 1
+        self.steps
     }
     pub fn visible_steps(&self) -> usize {
         self.step
@@ -304,20 +281,13 @@ impl DialogueBinding {
             DialogueReveal::All => self.steps(),
             DialogueReveal::Steps(n) => n.min(self.steps()),
         };
-        let count = self.ends[self.step];
-        let total = self.ends[self.steps()];
         let mut style = doc
             .tree()
             .text_style(self.node)
             .cloned()
             .unwrap_or_default();
         style.visible_chars_mode = VisibleCharsMode::AfterShaping;
-        style.visible_chars = Some(count);
-        style.visible_ratio = Some(if total == 0 {
-            1.
-        } else {
-            count as f32 / total as f32
-        });
+        style.reveal = RevealLimit::Chars(self.step.try_into().unwrap_or(u32::MAX));
         style.text_effect = if doc.tree().reduced_motion() {
             None
         } else {

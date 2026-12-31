@@ -46,14 +46,7 @@ impl AssetMeta {
             return Err(AssetMetaError::TooLarge);
         }
         let document: MetaDocument = ron::from_str(&source)?;
-        if document.importer.is_empty()
-            || document
-                .importer
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control())
-        {
-            return Err(AssetMetaError::InvalidImporter);
-        }
+        Self::validate_importer(&document.importer)?;
         Ok(Self { document, source })
     }
 
@@ -67,11 +60,26 @@ impl AssetMeta {
         &self.document.importer
     }
 
+    pub(super) fn validate_importer(id: &str) -> Result<(), AssetMetaError> {
+        if id.is_empty() || id.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(AssetMetaError::InvalidImporter);
+        }
+        if id.len() > MAX_META_BYTES {
+            return Err(AssetMetaError::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn canonical(document: MetaDocument) -> Result<Self, AssetMetaError> {
+        Self::from_ron(document.to_ron()?)
+    }
+
     /// Produces a canonical sidecar with a new importer, retaining the ID and settings.
     pub fn with_importer(&self, importer: &str) -> Result<Self, AssetMetaError> {
+        Self::validate_importer(importer)?;
         let mut document = self.document.clone();
         document.importer = importer.to_owned();
-        Self::from_ron(document.to_ron().map_err(AssetMetaError::Serialize)?)
+        Self::canonical(document)
     }
 
     /// Returns the exact sidecar text, including comments and whitespace.
@@ -107,14 +115,13 @@ impl AssetMeta {
     }
 
     /// Serializes a new sidecar using the importer's default settings.
-    pub fn generated(id: AssetId, importer: &str) -> Result<Self, ron::Error> {
-        let document = MetaDocument {
+    pub fn generated(id: AssetId, importer: &str) -> Result<Self, AssetMetaError> {
+        Self::validate_importer(importer)?;
+        Self::canonical(MetaDocument {
             id,
             importer: importer.to_owned(),
             settings: RawValue::from_rust(&())?,
-        };
-        let source = document.to_ron()?;
-        Ok(Self { document, source })
+        })
     }
 }
 
@@ -155,8 +162,47 @@ impl Error for AssetMetaError {
     }
 }
 
+impl From<ron::Error> for AssetMetaError {
+    fn from(error: ron::Error) -> Self {
+        Self::Serialize(error)
+    }
+}
+
 impl From<SpannedError> for AssetMetaError {
     fn from(error: SpannedError) -> Self {
         Self::Ron(Box::new(error))
     }
+}
+
+#[test]
+fn generated_sidecar_round_trips_at_the_serialized_limit() {
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let base = AssetMeta::generated(id, "a").unwrap();
+    let exact = "a".repeat(MAX_META_BYTES + 1 - base.as_ron().len());
+    let meta = AssetMeta::generated(id, &exact).unwrap();
+    assert_eq!(meta.as_ron().len(), MAX_META_BYTES);
+    assert_eq!(AssetMeta::from_ron(meta.as_ron()).unwrap(), meta);
+    for bad in [
+        "",
+        "a b",
+        "a\u{1}",
+        &format!("{exact}a"),
+        &"z".repeat(MAX_META_BYTES + 1),
+    ] {
+        for result in [AssetMeta::generated(id, bad), base.with_importer(bad)] {
+            if bad.len() > exact.len() {
+                assert!(matches!(result, Err(AssetMetaError::TooLarge)));
+            } else {
+                assert!(matches!(result, Err(AssetMetaError::InvalidImporter)));
+            }
+        }
+    }
+}
+
+#[test]
+fn serialization_failures_preserve_the_ron_error() {
+    let error = ron::Error::Message("serialization failed".into());
+    assert!(
+        matches!(AssetMetaError::from(error), AssetMetaError::Serialize(ron::Error::Message(message)) if message == "serialization failed")
+    );
 }

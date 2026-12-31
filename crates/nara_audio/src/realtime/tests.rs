@@ -271,7 +271,7 @@ fn full_callback_burst_mastering_nonfinite_recovery_and_format_change() {
 fn native_cpal_main_track_callback_has_no_heap_traffic() {
     use crate::test_allocations::COUNTS;
     use std::time::{Duration, Instant};
-    struct Probe(Option<Arc<AtomicUsize>>);
+    struct Probe(Option<Arc<AtomicUsize>>, thread::Thread);
     impl Probe {
         fn boundary(&self) {
             if let Some(errors) = &self.0 {
@@ -280,6 +280,7 @@ fn native_cpal_main_track_callback_has_no_heap_traffic() {
                     counts.allocations + counts.deallocations + counts.reallocations,
                     Ordering::Relaxed,
                 );
+                self.1.unpark();
             } else {
                 COUNTS.set(Some(CallbackCounts::default()));
             }
@@ -295,27 +296,29 @@ fn native_cpal_main_track_callback_has_no_heap_traffic() {
     }
     let errors = Arc::new(AtomicUsize::new(0));
     let mut main = MainTrackBuilder::new();
-    main.add_built_effect(Box::new(Probe(None)));
+    main.add_built_effect(Box::new(Probe(None, thread::current())));
     let mut control =
         AudioRenderEffect::install_with_profile(&mut main, crate::MasteringProfile::ProductionSafe)
             .unwrap();
-    main.add_built_effect(Box::new(Probe(Some(errors.clone()))));
+    main.add_built_effect(Box::new(Probe(Some(errors.clone()), thread::current())));
     control.emergency_silence(true);
     for index in 0..128 {
         control
             .replace_pcm(index, vec![Frame::from_mono(0.25); 512].into())
             .unwrap();
     }
+    control.notify_exit(thread::current());
     let backend = OutputBackend::device(main, 0).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while control.meter().rendered_frame < 1024 {
         assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
+        thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     drop(backend);
+    let deadline = Instant::now() + Duration::from_secs(5);
     while !control.try_finish_shutdown() {
         assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(1));
+        thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     assert_eq!(errors.load(Ordering::Acquire), 0);
     assert!(control.meter().gain_reduction_db > 0.);

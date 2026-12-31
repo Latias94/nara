@@ -99,6 +99,7 @@ pub struct RuntimeTimeContinuation {
     max_debt_steps: u32,
     catch_up_policy: FixedCatchUpPolicy,
     pending: Duration,
+    unfinished: u32,
     scaled_remainder: ScaledTimeRemainder,
 }
 
@@ -134,6 +135,7 @@ impl RuntimeTimeContinuation {
             max_debt_steps: fixed.max_debt_steps.get(),
             catch_up_policy: fixed.catch_up_policy,
             pending,
+            unfinished: 0,
             scaled_remainder,
         })
     }
@@ -148,7 +150,14 @@ impl RuntimeTimeContinuation {
         settings: &RuntimeTimeSettings,
         fixed: &FixedTime,
     ) -> Result<Self, RuntimeTimeContinuationRejection> {
-        Self::new(settings, fixed, fixed.pending, fixed.scaled_remainder)
+        let mut snapshot = Self::new(
+            settings,
+            fixed,
+            fixed.pending - fixed.timestep * fixed.unfinished,
+            fixed.scaled_remainder,
+        )?;
+        snapshot.unfinished = fixed.unfinished;
+        Ok(snapshot)
     }
 
     #[must_use]
@@ -197,6 +206,10 @@ impl RuntimeTimeContinuation {
     }
 
     #[must_use]
+    pub const fn unfinished_steps(self) -> u32 {
+        self.unfinished
+    }
+    #[must_use]
     pub fn debt(self) -> Duration {
         self.pending - self.remainder()
     }
@@ -240,7 +253,8 @@ impl RuntimeTimeContinuation {
             return Err(RuntimeTimeContinuationRejection::MissingTimeResources);
         }
         let mut updated = *fixed;
-        updated.pending = self.pending;
+        updated.pending = self.pending + self.timestep * self.unfinished;
+        updated.unfinished = self.unfinished;
         updated.scaled_remainder = self.scaled_remainder;
         let mut render = *world.resource::<RenderTime>();
         render.update_from_fixed(&updated);
@@ -259,6 +273,7 @@ impl PartialEq for RuntimeTimeContinuation {
             && self.max_steps_per_frame == other.max_steps_per_frame
             && self.max_debt_steps == other.max_debt_steps
             && self.catch_up_policy == other.catch_up_policy
+            && self.unfinished == other.unfinished
             && self.pending == other.pending
             && self.scaled_remainder == other.scaled_remainder
     }

@@ -17,6 +17,21 @@ use crate::tilemap::{
     TileTerrain, TileTerrainId,
 };
 
+fn publish_tileset(world: &mut World, handle: Handle<TileSetAsset>, value: TileSetAsset) {
+    world.resource_scope(|world, mut assets: nara_ecs::Mut<Assets<TileSetAsset>>| {
+        world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+            assets
+                .commit_loaded(
+                    handle,
+                    value,
+                    &mut states,
+                    &mut world.resource_mut::<nara_asset::AssetEvents>(),
+                )
+                .unwrap();
+        });
+    });
+}
+
 fn two_tile_app(tileset_id: AssetId, tileset: &TileSetAsset) -> (App, Handle<TileSetAsset>) {
     let image_id = tileset.image;
     let image = ImageAsset::new(
@@ -241,10 +256,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
 
     let mut reloaded = tileset.clone();
     reloaded.rules[0].candidates[0].tile = TileIndex(1);
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(handle, reloaded.clone());
+    publish_tileset(app.world_mut().unwrap(), handle, reloaded.clone());
     app.update_with_delta(Duration::ZERO).unwrap();
     let map = app.world().get::<Tilemap>(entity).unwrap();
     assert_eq!(map.terrain_at(painted), Some(terrain));
@@ -271,10 +283,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     invalid.terrains.clear();
     invalid.rules.clear();
     invalid.sampler = SamplerDescriptor::LINEAR_CLAMP;
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(handle, invalid);
+    publish_tileset(app.world_mut().unwrap(), handle, invalid);
     app.update_with_delta(Duration::ZERO).unwrap();
     let map = app.world().get::<Tilemap>(entity).unwrap();
     assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(1));
@@ -284,10 +293,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
         tileset.sampler
     );
 
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(handle, tileset);
+    publish_tileset(app.world_mut().unwrap(), handle, tileset);
     app.update_with_delta(Duration::ZERO).unwrap();
     let map = app.world().get::<Tilemap>(entity).unwrap();
     assert_eq!(map.get_cell(painted).unwrap().tile, TileIndex(0));
@@ -377,10 +383,10 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
     assert_eq!(map.tile_size, Vec2::ONE);
     assert!(map.get_cell(TileCoord::new(0, 0)).is_some());
     let tracked = world.get::<HydratedTilemap>(late_insert).unwrap();
-    assert!(tracked.generated.is_none() && tracked.applied.is_some() && !tracked.grid_changed);
+    assert!(tracked.generated.is_none() && tracked.published.is_some() && !tracked.grid_changed);
     for entity in [provided, generated, replaced, deferred] {
         let tracked = world.get::<HydratedTilemap>(entity).unwrap();
-        assert!(tracked.applied.is_some());
+        assert!(tracked.published.is_some());
         let map = world.get::<Tilemap>(entity).unwrap();
         assert_eq!(
             map.get_cell(TileCoord::new(0, 0)),
@@ -661,10 +667,7 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
     // candidate fails to become resident -> MUST retain the last complete published visual tileset + leases!
     let mut broken = tileset_v1.clone();
     broken.maps.normal_map = Some(missing_map_id);
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(ts1_handle, broken);
+    publish_tileset(app.world_mut().unwrap(), ts1_handle, broken);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(5));
         app.update_with_delta(Duration::ZERO).unwrap();
@@ -683,10 +686,7 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
     );
 
     // Same-UUID revision update on normal_v1_h (after restoring tileset_v1): propagates cleanly!
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(ts1_handle, tileset_v1.clone());
+    publish_tileset(app.world_mut().unwrap(), ts1_handle, tileset_v1.clone());
     app.update_with_delta(Duration::ZERO).unwrap();
     let prev_normal_rev = app
         .world()
@@ -701,6 +701,15 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
         .revision;
     {
         let world = app.world_mut().unwrap();
+        // A raw replacement at the same handle is invisible until a typed commit.
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .insert(normal_v1_h, solid_image([0; 4]));
+        assert!(!is_image_resident(
+            normal_v1_h,
+            world.resource(),
+            world.resource()
+        ));
         let updated_normal = solid_image([200, 128, 220, 255]);
         world.resource_scope(|world, mut images: nara_ecs::Mut<Assets<ImageAsset>>| {
             world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
@@ -885,10 +894,7 @@ fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_c
     let mut invalid = tileset.clone();
     invalid.terrains.clear();
     invalid.rules.clear();
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(handle, invalid);
+    publish_tileset(app.world_mut().unwrap(), handle, invalid);
     app.update_with_delta(Duration::ZERO).unwrap();
 
     let invalid_rev = app
@@ -948,10 +954,7 @@ fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_c
         .layer = 3;
     let mut fixed = tileset;
     fixed.rules[0].candidates[0].tile = TileIndex(1);
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(handle, fixed);
+    publish_tileset(app.world_mut().unwrap(), handle, fixed);
     app.update_with_delta(Duration::ZERO).unwrap();
 
     let world = app.world();
@@ -1055,10 +1058,7 @@ fn dual_grid_hydration_covers_empty_edges_without_adopting_cached_atlas_collisio
     updated.rules[0].candidates[0].tile = TileIndex(0);
     updated.terrains[0].collision.one_way = true;
     updated.tiles[1].solid = false;
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<Assets<TileSetAsset>>()
-        .insert(handle, updated);
+    publish_tileset(app.world_mut().unwrap(), handle, updated);
     app.update_with_delta(Duration::ZERO).unwrap();
     let map = app.world().get::<Tilemap>(entity).unwrap();
     assert_eq!(map.mutation_log(), &log);

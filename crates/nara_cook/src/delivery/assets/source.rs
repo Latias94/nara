@@ -1,3 +1,4 @@
+use crate::delivery::product_validation::{Inspection, spec};
 use std::io;
 
 use nara_asset::cook::hash;
@@ -27,14 +28,11 @@ impl Cooker {
         source: Source<'_>,
     ) -> Result<Option<(NpakEntryKind, usize)>, DeliveryError> {
         let importer = source.meta.importer();
-        if !matches!(
-            importer,
-            nara_asset::IMAGE_IMPORTER
-                | nara_asset::HDR_IMAGE_IMPORTER
-                | nara_asset::AUDIO_IMPORTER
-                | nara_asset::FONT_IMPORTER
-                | RAW_IMPORTER
-        ) {
+        let Some(kind) = nara_asset::authoring_importer_primary_kind(importer) else {
+            return Ok(None);
+        };
+        let inspection = spec(kind).inspection;
+        if !matches!(inspection, Inspection::CopyLeaf | Inspection::EncodedLeaf) {
             return Ok(None);
         }
         if importer == RAW_IMPORTER && requires_cooked_importer(source.record.path()) {
@@ -57,15 +55,14 @@ impl Cooker {
         }
         let len = self.inspect_source_size(source, adapter)?;
         // Only byte-preserving adapters have a known cooked length before import.
-        Ok(Some(match importer {
-            RAW_IMPORTER => (NpakEntryKind::Raw, len),
-            nara_asset::FONT_IMPORTER => (NpakEntryKind::Font, len),
-            nara_asset::IMAGE_IMPORTER | nara_asset::HDR_IMAGE_IMPORTER => {
-                (NpakEntryKind::Image, 0)
-            }
-            nara_asset::AUDIO_IMPORTER => (NpakEntryKind::Audio, 0),
-            _ => unreachable!(),
-        }))
+        Ok(Some((
+            kind,
+            if inspection == Inspection::CopyLeaf {
+                len
+            } else {
+                0
+            },
+        )))
     }
 
     /// Metadata-only inspections must never spawn external importer subprocesses even when
@@ -211,20 +208,8 @@ impl Cooker {
         } else {
             import(options)?
         };
-        if importer == nara_asset::GAMEPLAY_IMPORTER
-            && bundle.primary().kind != NpakEntryKind::Gameplay
-        {
-            return Err(asset.error(format!(
-                "built-in nara.gameplay importer must emit Gameplay, found {:?}",
-                bundle.primary().kind
-            )));
-        }
-        if importer == nara_asset::AI_IMPORTER && bundle.primary().kind != NpakEntryKind::AiBundle {
-            return Err(asset.error(format!(
-                "built-in nara.ai importer must emit AiBundle, found {:?}",
-                bundle.primary().kind
-            )));
-        }
+        crate::delivery::product_validation::check_primary(importer, bundle.primary().kind)
+            .map_err(|message| asset.error(message))?;
         if crate::delivery::raw_primary_forbidden(asset.record.path(), bundle.primary().kind) {
             return Err(
                 asset.error("authoring files require a cooked importer, found Raw primary product")

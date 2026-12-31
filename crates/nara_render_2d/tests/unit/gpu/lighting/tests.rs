@@ -370,16 +370,30 @@ fn lighting_pipeline_preflight_checks_workgroup_axes_and_dynamic_uniforms() {
         [1, 1, resources::TILE_WORDS]
     );
     let supported = wgpu::Limits::default();
-    assert!(LightingTier::supports_forward(&supported));
-    assert!(resources::supports_workgroups(&supported));
-    assert!(!LightingTier::supports_forward(&wgpu::Limits {
-        max_dynamic_uniform_buffers_per_pipeline_layout: 1,
-        ..supported.clone()
-    }));
-    assert!(!LightingTier::supports_forward(&wgpu::Limits {
-        max_uniform_buffer_binding_size: 64,
-        ..supported.clone()
-    }));
+    let select = |limits: &wgpu::Limits| {
+        LightingTier::select(
+            limits,
+            &nara_render_core::gpu::device_capability_limits(
+                limits,
+                wgpu::DownlevelFlags::all(),
+                wgpu::Features::empty(),
+            ),
+            |f| f.guaranteed_format_features(wgpu::Features::empty()),
+        )
+    };
+    assert_eq!(select(&supported), LightingTier::Tiled);
+    for constrained in [
+        wgpu::Limits {
+            max_dynamic_uniform_buffers_per_pipeline_layout: 1,
+            ..supported.clone()
+        },
+        wgpu::Limits {
+            max_uniform_buffer_binding_size: 64,
+            ..supported.clone()
+        },
+    ] {
+        assert_eq!(select(&constrained), LightingTier::Unlit);
+    }
     for constrained in [
         wgpu::Limits {
             max_compute_workgroup_size_x: 7,
@@ -398,7 +412,7 @@ fn lighting_pipeline_preflight_checks_workgroup_axes_and_dynamic_uniforms() {
             ..supported.clone()
         },
     ] {
-        assert!(!resources::supports_workgroups(&constrained));
+        assert_eq!(select(&constrained), LightingTier::Raster);
     }
 }
 
@@ -601,7 +615,11 @@ fn check_standalone_lighting(downlevel: bool) {
         if downlevel {
             assert!(!gpu.capabilities().compute_shaders);
             assert!(!gpu.capabilities().storage_buffers);
-            assert_eq!(LightingTier::for_gpu(&gpu), LightingTier::Raster);
+            assert_eq!(LightingTier::for_gpu(&gpu), LightingTier::Unlit);
+            assert_eq!(
+                LightingTier::for_composite(&gpu, &view, &snapshots[0]),
+                LightingTier::Raster
+            );
         }
         assert_eq!(pixels, [[0, 64, 0, 255], [0, 191, 0, 255]]);
         if frame == 1 {
@@ -868,3 +886,76 @@ fn standalone_lighting_retires_cookie_only_state_across_epochs() {
 #[cfg(not(target_family = "wasm"))]
 #[path = "../../../integration/gi_2d.rs"]
 mod standalone_lighting_gi_2d;
+
+#[test]
+fn standalone_raster_composite_does_not_require_mesh_storage() {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    let caps = nara_render_core::gpu::device_capability_limits(
+        &limits,
+        wgpu::DownlevelFlags::empty(),
+        wgpu::Features::empty(),
+    );
+    let formats = |f: wgpu::TextureFormat| f.guaranteed_format_features(wgpu::Features::empty());
+    assert_eq!(
+        LightingTier::select(&limits, &caps, formats),
+        LightingTier::Unlit
+    );
+    assert!(LightingTier::raster_records_supported(&limits, formats));
+    assert!(pipelines::raster_composite_supported(&caps));
+    let restricted = wgpu::Limits {
+        max_uniform_buffer_binding_size: resources::LIGHTING_UNIFORM_BYTES - 1,
+        ..limits
+    };
+    assert!(!LightingTier::raster_records_supported(
+        &restricted,
+        formats
+    ));
+}
+
+#[test]
+fn adr_022_lighting_matrix_and_missing_jfa_access() {
+    use LightingTier::*;
+    use wgpu::{DownlevelFlags as F, Features, TextureFormat as T};
+    let formats = |f: T| f.guaranteed_format_features(Features::empty());
+    for (name, limits) in crate::gpu::binding_budget::adapters() {
+        let caps =
+            nara_render_core::gpu::device_capability_limits(&limits, F::all(), Features::empty());
+        let expected = if limits.max_storage_buffers_per_shader_stage >= 3 {
+            Tiled
+        } else {
+            Raster
+        };
+        assert_eq!(
+            LightingTier::select(&limits, &caps, formats),
+            expected,
+            "{name}"
+        );
+        for flag in [F::COMPUTE_SHADERS, F::FRAGMENT_STORAGE] {
+            let caps = nara_render_core::gpu::device_capability_limits(
+                &limits,
+                F::all() - flag,
+                Features::empty(),
+            );
+            assert_eq!(
+                LightingTier::select(&limits, &caps, formats),
+                Raster,
+                "{name}"
+            );
+        }
+        for format in [T::R32Float, T::Rgba32Float] {
+            assert_eq!(
+                LightingTier::select(&limits, &caps, |f| {
+                    let mut features = formats(f);
+                    if f == format {
+                        features
+                            .flags
+                            .remove(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY);
+                    }
+                    features
+                }),
+                Raster,
+                "{name}"
+            );
+        }
+    }
+}

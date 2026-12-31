@@ -4,6 +4,8 @@ pub use crate::hash;
 
 #[cfg(all(feature = "cook", any(unix, windows)))]
 mod cache;
+#[cfg(all(test, feature = "runtime", feature = "cook", any(unix, windows)))]
+pub(crate) use cache::advance_lock_clock;
 #[cfg(all(feature = "runtime", feature = "cook", any(unix, windows)))]
 mod idle_gc;
 #[cfg(all(feature = "runtime", feature = "cook", any(unix, windows)))]

@@ -51,11 +51,10 @@ one hierarchy, including transparent relay entities and reflected geometry.
   Replication can use compact application Schema DTOs. Replica retirement
   stages detachment and world-pose promotion before linked ECS despawn.
   An unrepresentable promotion fails before committing the packet.
-- Source migration rewrites old component IDs, overrides and property
-  tracks. NSCN and NPRF reject retired spatial columns at validation.
-  Migration compares expanded poses, including required components.
-  Graph migration preflights legacy additive scale curves before rewriting
-  their clips. Cook regenerates products against the new Schema set.
+- NSCN and NPRF reject retired spatial columns at validation. Cook rejects
+  property animation and timeline tracks targeting any field of a retired
+  spatial or camera component. Author sources against the current schemas
+  and recook before delivery.
 - Packed bridge batch v1 and live v1 have a ten-float TRS operation and a two-float XY
   operation. The XY operation requires each axis grant and updates only
   those field versions. Authoring spatial snapshot v1 carries world
@@ -68,10 +67,8 @@ one hierarchy, including transparent relay entities and reflected geometry.
   spatial basis. The camera stores its effective layer mask and submitted input snapshots
   retain it. Replacing the component or changing pipeline retires its view identity.
 - Source hydration preserves runtime bindings and independently edited fields. A conflicting
-  pipeline transition leaves the last valid lens and configuration intact. Migrate spatial
-  sources first, expand prefab layers, fold the old camera columns and compare effective rows
-  before publishing the source set. Both cooked containers reject retired camera IDs before
-  applying the unknown-component policy.
+  pipeline transition leaves the last valid lens and configuration intact. Both cooked
+  containers reject retired camera IDs before applying the unknown-component policy.
 - Pixel canvases share a double-precision physical fit with half-open input bounds. Sampling
   is independent of scale. Cameras sharing the window canvas must agree on both policies
   and the virtual resolution. Image targets use their own extent.
@@ -82,9 +79,6 @@ one hierarchy, including transparent relay entities and reflected geometry.
   submission. Image-only hosts report its outcome through RenderFramePacket::finish_submission.
   A submission stamp alone cannot confirm success. Read overrides from the packet while
   recording commands and from the committed table when inspecting the last submission.
-- Migration resolves legacy camera tracks against every original expanded target. Unresolved
-  or incompatible shared bindings block the batch. Spatial migration keeps opaque camera
-  records intact until the camera pass can fold them into the new schema.
 - Compute volume weights from the unshaken observer. Compose each channel from its live base
   in stable priority order. Keep the two largest LUT contributions, including identity, and
   record truncation. Metadata for tilt shift has no rendering effect in this wave.

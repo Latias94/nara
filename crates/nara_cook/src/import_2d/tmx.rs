@@ -18,7 +18,23 @@ struct Limits {
     attributes: usize,
     cells: usize,
     points: usize,
+    // A long TSX directory can be replicated in every file property.
+    resolved_path_bytes: usize,
 }
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            bytes: MAX_SOURCE_BYTES,
+            elements: MAX_ELEMENTS,
+            attributes: MAX_ELEMENTS,
+            cells: MAX_ELEMENTS,
+            points: MAX_CELLS,
+            resolved_path_bytes: MAX_SOURCE_BYTES,
+        }
+    }
+}
+
 fn charge(remaining: &mut usize, n: usize) -> Parsed<()> {
     *remaining = remaining
         .checked_sub(n)
@@ -484,7 +500,7 @@ impl<'a, 'b> Xml<'a, 'b> {
     }
 }
 
-fn bounded_read(reader: &mut impl Read, length: usize) -> Parsed<Vec<u8>> {
+fn bounded_read(reader: &mut dyn Read, length: usize) -> Parsed<Vec<u8>> {
     let mut out = Vec::new();
     reader
         .take(length as u64 + 1)
@@ -495,14 +511,7 @@ fn bounded_read(reader: &mut impl Read, length: usize) -> Parsed<Vec<u8>> {
 fn decode(bytes: Vec<u8>, codec: Option<&str>, length: usize) -> Parsed<Vec<u8>> {
     let data = match codec {
         None => bytes,
-        Some("zlib") => {
-            let mut reader = flate2::read::ZlibDecoder::new(bytes.as_slice());
-            let out = bounded_read(&mut reader, length)?;
-            if reader.total_in() != bytes.len() as u64 {
-                return Err(Invalid("trailing Tiled zlib data"));
-            }
-            out
-        }
+        Some("zlib") => super::zlib::decode_exact(&bytes, length, "invalid Tiled zlib payload")?,
         Some("gzip") => {
             let mut reader = flate2::bufread::GzDecoder::new(bytes.as_slice());
             let out = bounded_read(&mut reader, length)?;
@@ -538,10 +547,6 @@ fn decode(bytes: Vec<u8>, codec: Option<&str>, length: usize) -> Parsed<Vec<u8>>
 }
 
 fn relative(entry: &str, path: &str) -> Parsed<String> {
-    // A long TSX directory can otherwise be replicated into every file property.
-    if path.len() > 4096 || path.is_empty() || path.ends_with('/') {
-        return Err(Invalid("invalid TSX path"));
-    }
     resolve_image_path(entry, path)
         .map(|p| p.to_string())
         .map_err(|_| Invalid("invalid TSX path"))
@@ -551,19 +556,25 @@ fn external(bytes: &[u8], path: &str, firstgid: u32, limits: &mut Limits) -> Par
     let root = xml.root("tileset")?;
     let mut set = xml.tileset(root, firstgid)?;
     xml.end()?;
+    let mut resolve = |value: &mut String| -> Parsed<()> {
+        let resolved = relative(path, value)?;
+        charge(&mut limits.resolved_path_bytes, resolved.len())?;
+        *value = resolved;
+        Ok(())
+    };
     if let Some(image) = &mut set.image {
-        *image = relative(path, image)?;
+        resolve(image)?;
     }
     for (name, value) in &mut set.properties {
         match value {
-            TiledPropertyValue::File(v) => *v = relative(path, v)?,
+            TiledPropertyValue::File(v) => resolve(v)?,
             TiledPropertyValue::String(v)
                 if matches!(
                     name.as_str(),
                     "normal_map" | "specular_roughness_map" | "mask_map"
                 ) =>
             {
-                *v = relative(path, v)?
+                resolve(v)?
             }
             _ => (),
         }
@@ -585,13 +596,7 @@ pub(super) fn parse_scoped(
     bytes: &[u8],
     resolve_external: &mut dyn FnMut(&str) -> Result<Vec<u8>, Import2dError>,
 ) -> Result<ImportedTiledMap, Import2dError> {
-    let mut limits = Limits {
-        bytes: MAX_SOURCE_BYTES,
-        elements: MAX_ELEMENTS,
-        attributes: MAX_ELEMENTS,
-        cells: MAX_ELEMENTS,
-        points: MAX_CELLS,
-    };
+    let mut limits = Limits::default();
     let mut xml = Xml::new(bytes, &mut limits)?;
     let s = xml.root("map")?;
     let mut map = Map {
@@ -626,6 +631,7 @@ pub(super) fn parse_scoped(
                     // Return paths relative to the map, just like embedded definitions.
                     let prefix = "../".repeat(entry.matches('/').count());
                     if let Some(image) = &mut set.image {
+                        charge(&mut xml.limits.resolved_path_bytes, prefix.len())?;
                         image.insert_str(0, &prefix);
                     }
                     for (key, value) in &mut set.properties {
@@ -635,6 +641,7 @@ pub(super) fn parse_scoped(
                         ) && let TiledPropertyValue::File(v) | TiledPropertyValue::String(v) =
                             value
                         {
+                            charge(&mut xml.limits.resolved_path_bytes, prefix.len())?;
                             v.insert_str(0, &prefix);
                         }
                     }
@@ -654,4 +661,24 @@ pub(super) fn parse_scoped(
     }
     xml.end()?;
     finish_map(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsx_path_expansion_charges_every_repeated_directory() {
+        let data = br#"<tileset tilewidth="1" tileheight="1" columns="1" tilecount="1">
+            <image source="a.png"/><properties>
+            <property name="normal_map" type="file" value="b.png"/>
+            </properties></tileset>"#;
+        let mut limits = Limits {
+            resolved_path_bytes: 2 * "art/a.png".len(),
+            ..Limits::default()
+        };
+        external(data, "art/base.tsx", 1, &mut limits).unwrap();
+        assert_eq!(limits.resolved_path_bytes, 0);
+        assert!(external(data, "art/other.tsx", 2, &mut limits).is_err());
+    }
 }

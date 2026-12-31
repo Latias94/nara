@@ -2,6 +2,33 @@
 
 pub use nara_asset_formats::authoring::importer::*;
 
+/// Importer-owned context shared by the preview and persistent cache keys.
+#[cfg(any(feature = "cook", feature = "runtime"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportIdentity {
+    pub version: String,
+    pub uses_source_path: bool,
+    pub settings: Option<u64>,
+    pub settings_inputs: Option<project_dependencies::DependencyManifest>,
+}
+
+#[cfg(any(feature = "cook", feature = "runtime"))]
+impl ImportIdentity {
+    pub fn resolve(
+        importer: &dyn AssetImporter,
+        context: &ImportContext<'_>,
+    ) -> Result<Self, ImportError> {
+        let (settings, settings_inputs) =
+            context.observe_dependencies(|ctx| importer.cache_settings_fingerprint(ctx));
+        Ok(Self {
+            version: importer.version().to_owned(),
+            uses_source_path: importer.uses_source_path(),
+            settings: settings?,
+            settings_inputs,
+        })
+    }
+}
+
 #[cfg(any(feature = "cook", feature = "runtime"))]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AdmissionError {

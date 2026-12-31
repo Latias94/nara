@@ -29,6 +29,7 @@ pub struct Track {
 pub struct Packet {
     pub track: u32,
     pub keyframe: bool,
+    pub invisible: bool,
     pub pts_us: i64,
     pub duration_us: Option<u64>,
     /// Signed Matroska DiscardPadding on the affected edge of a block.
@@ -236,6 +237,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 return Ok(Some(Packet {
                     track: b.track,
                     keyframe: l.key,
+                    invisible: b.invisible,
                     pts_us,
                     duration_us: l.duration_us,
                     lace_index: (l.index - 1) as u16,

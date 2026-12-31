@@ -20,6 +20,7 @@ impl SpriteStencil {
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
         textures: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
     ) -> Self {
         let label = Some("nara.2d.sprite_mask");
         let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -39,38 +40,37 @@ impl SpriteStencil {
             bind_group_layouts: &[Some(textures), Some(&layout)],
             immediate_size: 0,
         });
-        let mut stencil = stencil_state(true);
+        let mut stencil = stencil_state(format, true);
         stencil.stencil.front.pass_op = wgpu::StencilOperation::Replace;
         stencil.stencil.back = stencil.stencil.front;
         let mode = CutoffMode::for_backend(device.adapter_info().backend);
         let cutoff = mode.layout(Projection::Clip);
-        let pipelines =
-            [geometry::vertex_layout(), geometry::normal_vertex_layout()].map(|buffer| {
-                GpuContext::create_render_pipeline(
-                    device,
-                    &wgpu::RenderPipelineDescriptor {
-                        label,
-                        layout: Some(&pipeline_layout),
-                        vertex: wgpu::VertexState {
-                            module: &vertex,
-                            entry_point: Some("vs_main"),
-                            compilation_options: Default::default(),
-                            buffers: &[Some(buffer), Some(cutoff.clone())],
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &fragment,
-                            entry_point: Some("fs_main"),
-                            compilation_options: Default::default(),
-                            targets: &[],
-                        }),
-                        depth_stencil: Some(stencil.clone()),
-                        primitive: Default::default(),
-                        multisample: Default::default(),
-                        multiview_mask: None,
-                        cache,
+        let pipelines = vertex_layouts().map(|buffer| {
+            GpuContext::create_render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label,
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &vertex,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(buffer), Some(cutoff.clone())],
                     },
-                )
-            });
+                    fragment: Some(wgpu::FragmentState {
+                        module: &fragment,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    }),
+                    depth_stencil: Some(stencil.clone()),
+                    primitive: Default::default(),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache,
+                },
+            )
+        });
         Self {
             pipelines,
             layout,
@@ -149,4 +149,8 @@ impl SpriteStencil {
 pub(super) fn threshold_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
     use nara_render_core::gpu::LayoutEntries;
     LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([LayoutEntries::uniform::<f32>(false)])
+}
+
+pub(super) fn vertex_layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
+    [geometry::vertex_layout(), geometry::normal_vertex_layout()]
 }

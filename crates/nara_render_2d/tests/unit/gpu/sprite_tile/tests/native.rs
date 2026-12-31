@@ -206,11 +206,14 @@ fn native_sprite_tile_pass_draws_ordered_views_and_reuses_static_gpu_resources()
     .unwrap();
     let mut world = nara_ecs::World::new();
     world.insert_resource(ClearColor(Color::rgba(0.0, 1.0, 0.0, 0.5)));
-    let (pixels, clear_only) = harness.draw(&TestFrame::capture(&world, overlay));
+    let overlay_frame = TestFrame::capture(&world, overlay);
+    let (pixels, _) = harness.draw(&overlay_frame);
+    // Window UNORM surfaces go through the sRGB presentation transfer pass (linear 0.5 -> sRGB 188).
     for pixel in pixels.into_iter().flatten() {
-        assert_pixel(pixel, [0, 128, 0, 128]);
+        assert_pixel(pixel, [0, 188, 0, 128]);
     }
-    assert_eq!(clear_only, WgpuNativeWorkStats::default());
+    let (_, warm_clear_only) = harness.draw(&overlay_frame);
+    assert_eq!(warm_clear_only, WgpuNativeWorkStats::default());
     runtime.finish().unwrap();
 }
 

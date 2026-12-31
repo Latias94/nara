@@ -188,3 +188,25 @@ fn hooks_defer_requests_and_manual_computed_requests_are_ignored() {
         &Running(false)
     );
 }
+
+#[test]
+fn mixed_cadences_are_rejected_before_installing_a_driver() {
+    let mut app = App::new();
+    app.insert_state(Mode::InGame)
+        .unwrap()
+        .insert_fixed_state(Pause::Playing)
+        .unwrap();
+    assert!(app.add_computed_state::<Running>().is_err());
+    tick(&mut app);
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    request(&mut app, Mode::Training);
+    request(&mut app, Pause::Paused);
+    tick(&mut app);
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    assert_eq!(app.world().resource::<State<Mode>>().get(), &Mode::Training);
+    assert_eq!(
+        app.world().resource::<State<Pause>>().get(),
+        &Pause::Playing
+    );
+    assert!(!app.world().contains_resource::<State<Running>>());
+}

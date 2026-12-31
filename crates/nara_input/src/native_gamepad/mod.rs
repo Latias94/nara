@@ -27,9 +27,12 @@ mod apple;
 #[cfg(any(windows, target_os = "linux"))]
 mod controls;
 mod devices;
+mod dispatcher;
 #[cfg(any(windows, target_os = "linux"))]
 mod gilrs;
 mod rumble;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod sampling;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 #[cfg(target_arch = "wasm32")]
@@ -156,6 +159,7 @@ impl GamepadPlugin {
         };
         let native = NativeGamepads(Rc::new(RefCell::new(Native {
             backend: None,
+            pending: Default::default(),
             owner,
             next_id: 1,
             config: self,
@@ -227,6 +231,7 @@ impl Plugin for GamepadPlugin {
 
 struct Native {
     backend: Option<Backend>,
+    pending: dispatcher::Dispatcher,
     owner: Arc<()>,
     next_id: u64,
     config: GamepadPlugin,
@@ -272,7 +277,12 @@ fn initialize_native(
     match open(*config) {
         Ok(opened) => {
             for info in opened.connected().take(config.max_devices + 1) {
-                connect(&mut devices, config, next_id, info).map_err(fault)?;
+                if let Some(index) = connect(&mut devices, config, next_id, info).map_err(fault)? {
+                    let device = &mut devices.devices[index];
+                    #[cfg(any(windows, target_os = "linux"))]
+                    device.active.extend(opened.snapshot(device.native));
+                    debug_assert!(device.emitted_route.is_none());
+                }
             }
             *backend = Some(opened);
             devices.state = InventoryState::Active;
@@ -327,7 +337,9 @@ fn connect(
         layout: info.layout,
         route: config.default_route,
         emitted_route: None,
+        pending_stop: Default::default(),
         native: info.id,
+        active: Vec::new(),
         supports_rumble: info.supports_rumble,
         hardware_deadzones: info.hardware_deadzones,
     });
@@ -370,21 +382,15 @@ fn update_route(
     }
     if let Some(route) = device.emitted_route {
         mixer.disconnect(device.id(), device.id());
-        if !mixer.suppressed() {
+        // A logical route change must not retire the physical actuator.
+        device.pending_stop.request();
+        if device.pending_stop.take_live(mixer.suppressed()) {
             backend.stop_rumble(device);
         }
-        #[cfg(target_arch = "wasm32")]
-        backend.retire(device);
         send(output, route, device.id(), GamepadInputKind::Disconnected);
     }
     if let Some(route) = device.route {
-        #[cfg(target_arch = "wasm32")]
-        backend.reset_samples(device.native);
-        #[cfg(any(windows, target_os = "linux"))]
-        let snapshot = backend.snapshot(device.native);
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let snapshot = [];
-        announce_route(output, route, device.id(), snapshot);
+        announce_route(output, route, device.id(), device.active.iter().copied());
     }
     device.emitted_route = device.route;
 }
@@ -397,6 +403,7 @@ fn poll_native(
 ) -> Result<(), BevyError> {
     let Native {
         backend,
+        pending,
         owner,
         next_id,
         config,
@@ -413,16 +420,9 @@ fn poll_native(
     for device in &mut devices.devices {
         update_route(&mut output, device, backend, &mut mixer);
     }
+    backend.collect(pending, config.max_events_per_frame);
     for _ in 0..config.max_events_per_frame {
-        #[cfg(target_arch = "wasm32")]
-        let event = backend.next_event(|id| {
-            devices
-                .devices
-                .iter()
-                .any(|device| device.native == id && device.emitted_route.is_some())
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        let event = backend.next_event();
+        let event = pending.next();
         match event {
             Some(BackendEvent::Connected(info)) => {
                 if let Some(index) = connect(&mut devices, config, next_id, info).map_err(fault)? {
@@ -477,10 +477,15 @@ fn poll_native(
                 }
             }
             Some(BackendEvent::Input(id, kind)) => {
-                if let Some(device) = devices.devices.iter().find(|device| device.native == id)
-                    && let Some(route) = device.emitted_route
+                if let Some(device) = devices
+                    .devices
+                    .iter_mut()
+                    .find(|device| device.native == id)
                 {
-                    send(&mut output, route, device.id(), kind);
+                    device.observe(kind);
+                    if let Some(route) = device.emitted_route {
+                        send(&mut output, route, device.id(), kind);
+                    }
                 }
             }
             #[cfg(any(windows, target_os = "linux"))]
@@ -492,9 +497,9 @@ fn poll_native(
     backend.finish_poll();
     for device in &devices.devices {
         let id = device.id();
+        #[cfg(target_arch = "wasm32")]
+        let capability = backend.capability(device, !mixer.suppressed());
         if let Some(route) = device.emitted_route {
-            #[cfg(target_arch = "wasm32")]
-            let capability = backend.capability(device);
             #[cfg(not(target_arch = "wasm32"))]
             let capability = if device.supports_rumble() {
                 crate::HapticCapability::Available

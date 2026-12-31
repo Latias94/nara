@@ -15,6 +15,21 @@ use super::{
 const MAGIC: &[u8; 4] = b"NBL1";
 const FILES: usize = 3;
 
+pub(super) struct BundleSlot<'a, 'dir, 'spec> {
+    pending: &'a mut PendingJournal<'dir, 'spec>,
+    stage: StagedSourceFile<'dir>,
+    index: usize,
+    name: &'a str,
+}
+impl BundleSlot<'_, '_, '_> {
+    pub(super) fn publish(&mut self, name: &str, replace: bool) -> io::Result<()> {
+        if self.name != name {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.pending.publish(self.index, &mut self.stage, replace)
+    }
+}
+
 pub(super) struct Bundle<'a> {
     directory: &'a SourceDirectory,
     paths: [PathBuf; FILES],
@@ -82,7 +97,7 @@ impl<'a> Bundle<'a> {
         &self,
         bytes: [&[u8]; FILES],
         existing: bool,
-        mut publish: impl FnMut(&mut StagedSourceFile<'_>, &str, bool) -> io::Result<()>,
+        mut publish: impl FnMut(&mut BundleSlot<'_, '_, '_>, &str, bool) -> io::Result<()>,
     ) -> Result<(), BakeError> {
         let entries = self.entries();
         let spec = JournalSpec {
@@ -93,16 +108,23 @@ impl<'a> Bundle<'a> {
             record_next_digests: false,
         };
         let journal = JournaledDirCommit::new(self.directory, spec);
-        let pending = self.begin_with_journal(&journal, existing)?;
+        let mut pending = self.begin_with_journal(&journal, existing)?;
         let mut published = 0;
         let result = self
             .paths
             .iter()
             .zip(bytes)
-            .zip(pending.previous())
-            .try_for_each(|((path, bytes), old)| {
-                let mut file = stage(self.directory, path, bytes)?;
-                publish(&mut file, filename(path)?, old.is_some())
+            .enumerate()
+            .try_for_each(|(index, (path, bytes))| {
+                let replace = pending.previous()[index].is_some();
+                let name = filename(path)?;
+                let mut slot = BundleSlot {
+                    pending: &mut pending,
+                    index,
+                    name,
+                    stage: stage(self.directory, path, bytes)?,
+                };
+                publish(&mut slot, name, replace)
                     .map_err(io_at(path, "publish the baked output"))?;
                 published += 1;
                 Ok(())
@@ -304,16 +326,19 @@ mod tests {
                 record_next_digests: false,
             };
             let journal = JournaledDirCommit::new(&directory, spec);
-            let pending = bundle.begin_with_journal(&journal, false).unwrap();
+            let mut pending = bundle.begin_with_journal(&journal, false).unwrap();
             assert!(
                 fs::read(parent.join(&bundle.pending))
                     .unwrap()
                     .starts_with(b"NBL1")
             );
-            for path in &bundle.paths[..published] {
-                stage(&directory, path, b"partial first bake")
-                    .unwrap()
-                    .publish(filename(path).unwrap(), false)
+            for (i, path) in bundle.paths[..published].iter().enumerate() {
+                pending
+                    .publish(
+                        i,
+                        &mut stage(&directory, path, b"partial first bake").unwrap(),
+                        false,
+                    )
                     .unwrap();
             }
             bundle.sync().unwrap();

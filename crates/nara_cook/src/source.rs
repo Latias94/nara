@@ -4,21 +4,18 @@ use nara_asset::cook::hash;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Display, io, path::Path};
 
 use nara_asset::{
-    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanReport, AssetSourcePath,
-    BAKED_SCENE_IMPORTER, PREFAB_IMPORTER, ProjectAssetDatabase, SCENE_IMPORTER,
+    AssetMeta, AssetPathScope, AssetRecord, AssetScanReport, AssetSourcePath, BAKED_SCENE_IMPORTER,
     source::ProjectAssetSource,
 };
 #[cfg(feature = "baozi-importer")]
-use nara_asset::{AssetScanError, ImportContext, ImportDependencyIo, MODEL_IMPORTER};
-use nara_core::{
-    AssetId,
-    vfs::{DirAssetSource, to_slash_path},
+use nara_asset::{
+    AssetScanError, ImportContext, ImportDependencyIo, MODEL_IMPORTER, ProjectAssetDatabase,
 };
+use nara_core::{AssetId, vfs::DirAssetSource};
 #[cfg(feature = "baozi-importer")]
 use nara_import_baozi::{BaoziImportSettings, ModelImportReport, ModelImportWarning};
 use nara_manifest::{DeliveryAsset, ProjectManifest};
-use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
-use nara_scene::{MAX_SOURCE_DOCUMENT_BYTES, authoring::SceneDocument};
+use nara_reflect::ComponentSchemaCatalog;
 use thiserror::Error;
 
 use crate::{
@@ -30,7 +27,36 @@ use crate::{
     schema::{SCHEMA_CACHE_PATH, builtin_scene_catalog, read_schema_cache, scene_schema_refs},
 };
 
+mod documents;
+mod scene;
+
+mod scene_code {
+    pub(super) const BAKED_PROVENANCE: &str = "nara.scene.baked_provenance";
+    pub(super) const EXPANSION_SCHEMA: &str = "nara.scene.expansion_schema";
+    pub(super) const INVALID_UTF8: &str = "nara.scene.invalid_utf8";
+    pub(super) const MISSING_PREFAB: &str = "nara.scene.missing_prefab";
+    pub(super) const READ: &str = "nara.scene.read";
+    pub(super) const STALE_SOURCE: &str = "nara.scene.stale_source";
+    pub(super) const WRONG_IMPORTER: &str = "nara.scene.wrong_importer";
+    pub(super) const WRONG_PREFAB_IMPORTER: &str = "nara.scene.wrong_prefab_importer";
+}
+
 pub use crate::heightfield::import_heightfield;
+pub use documents::{
+    load_prefab, load_prefab_with_digest, read_scene_document, read_scene_document_with_digest,
+};
+pub(crate) use scene::baked_scene_settings;
+pub use scene::{
+    SceneProvenance, SceneSelection, baked_scene_id, baked_scene_provenance,
+    resolve_scene_selection,
+};
+
+#[derive(serde::Deserialize)]
+pub(crate) struct BakedSceneSettings {
+    pub(crate) authored_scene: AssetId,
+    #[serde(default)]
+    pub(crate) freshness: bool,
+}
 
 #[derive(Clone, Debug, Error)]
 #[error("{}", .diagnostics[0].message)]
@@ -125,17 +151,20 @@ impl DeliveryDependencyReport {
         scenes: &[DeliveryScene],
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        let retired: std::collections::BTreeSet<_> = scenes
+            .iter()
+            .filter(|scene| {
+                scene.freshness == SceneFreshness::Pinned && scene.source_digest.is_none()
+            })
+            .map(|scene| scene.authored_scene_path.as_str())
+            .collect();
         diagnostics.retain(|diagnostic| {
             diagnostic.code != "nara.assets.orphan_sidecar"
-                || !scenes.iter().any(|scene| {
-                    scene.freshness == SceneFreshness::Pinned
-                        && scene.source_digest.is_none()
-                        && diagnostic
-                            .path
-                            .as_deref()
-                            .and_then(|path| path.strip_suffix(".meta"))
-                            == Some(scene.authored_scene_path.as_str())
-                })
+                || diagnostic
+                    .path
+                    .as_deref()
+                    .and_then(|path| path.strip_suffix(".meta"))
+                    .is_none_or(|path| !retired.contains(path))
         });
     }
 }
@@ -201,55 +230,6 @@ impl Inspection {
         AuthoringSession::from_manifest(project_dir, manifest.clone())
             .map_err(|error| Diagnostic::from(&error))?
             .inspect()
-    }
-
-    /// Pins scene and prefab contents to the inventory's byte counts for a Verify run.
-    pub fn pin_scene_documents(&mut self) {
-        self.pin_scene_documents_interruptible(&mut || false)
-            .expect("no cancellation signal");
-    }
-
-    pub fn pin_scene_documents_interruptible(
-        &mut self,
-        stop: &mut dyn FnMut() -> bool,
-    ) -> Result<(), Cancelled> {
-        self.document_hashes = self
-            .scan
-            .database
-            .records()
-            .filter_map(IndexedAsset::new)
-            .filter(|asset| matches!(asset.meta().importer(), SCENE_IMPORTER | PREFAB_IMPORTER))
-            .map(|asset| {
-                let hash = self
-                    .read_counted_document(asset)
-                    .map(|bytes| hash::hash_bytes(&bytes));
-                if stop() {
-                    return Err(Cancelled);
-                }
-                Ok((asset.id(), hash))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(())
-    }
-
-    fn read_counted_document(&self, asset: IndexedAsset<'_>) -> Result<Vec<u8>, InspectError> {
-        let bytes = read_document_bytes(self, asset)?;
-        if self.scan.byte_size(asset.record().path()) != Some(bytes.len() as u64) {
-            return Err(stale_document(asset));
-        }
-        Ok(bytes)
-    }
-
-    fn document_bytes(&self, asset: IndexedAsset<'_>) -> Result<Vec<u8>, InspectError> {
-        let Some(expected) = self.document_hashes.get(&asset.id()) else {
-            return read_document_bytes(self, asset);
-        };
-        let expected = expected.as_ref().map_err(Clone::clone)?;
-        let bytes = self.read_counted_document(asset)?;
-        if hash::hash_bytes(&bytes) != *expected {
-            return Err(stale_document(asset));
-        }
-        Ok(bytes)
     }
 
     pub fn record_for_id(&self, id: AssetId) -> Option<&AssetRecord> {
@@ -350,23 +330,6 @@ impl Inspection {
             }
         };
         Err(InspectError::from(missing).with_context(context))
-    }
-
-    /// Selects the runtime product without opening the editable source document.
-    pub fn select_scene_product(
-        &self,
-        asset: IndexedAsset<'_>,
-    ) -> Result<AssetProductRef, InspectError> {
-        Ok(scene_selection(asset)?.delivery_product)
-    }
-
-    /// Resolves both products of a scene selection from the same indexed snapshot.
-    pub fn select_scene(&self, asset: IndexedAsset<'_>) -> Result<SceneSelection, InspectError> {
-        resolve_scene_selection(&self.scan.database, asset)
-    }
-
-    pub fn resolve_scene(&self, target: &str) -> Result<SceneSelection, InspectError> {
-        self.select_scene(self.resolve_scoped(target)?)
     }
 
     /// Reports delivery provenance without requiring the authored source of a pinned bake.
@@ -519,14 +482,6 @@ impl Inspection {
     }
 
     pub fn path_diagnostics(&self, path: &AssetSourcePath) -> Vec<Diagnostic> {
-        fn relevant(entry: &str, source: &str, sidecar: &str) -> bool {
-            entry == sidecar
-                || source == entry
-                || source
-                    .strip_prefix(entry)
-                    .is_some_and(|tail| tail.starts_with('/'))
-        }
-
         let sidecar = path.meta_path();
         self.diagnostics()
             .into_iter()
@@ -535,11 +490,11 @@ impl Inspection {
                     .into_iter()
                     .flatten()
                     .any(|entry| {
-                        let relative = Path::new(entry)
-                            .strip_prefix(self.directory.root())
-                            .map(to_slash_path)
-                            .unwrap_or_else(|_| to_slash_path(entry));
-                        relevant(&relative, path.as_str(), &sidecar)
+                        let entry = Path::new(entry);
+                        let relative = entry.strip_prefix(self.directory.root()).unwrap_or(entry);
+                        !relative.as_os_str().is_empty()
+                            && (relative == Path::new(&sidecar)
+                                || Path::new(path.as_str()).starts_with(relative))
                     })
             })
             .collect()
@@ -598,112 +553,6 @@ impl<'a> IndexedAsset<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SceneProvenance {
-    Authored,
-    Baked,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SceneSelection {
-    pub delivery_product: AssetProductRef,
-    pub authored_asset: AssetId,
-    pub provenance: SceneProvenance,
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct BakedSceneSettings {
-    pub(crate) authored_scene: AssetId,
-    #[serde(default)]
-    pub(crate) freshness: bool,
-}
-
-pub fn baked_scene_id(authored: AssetId) -> Option<AssetId> {
-    let reference = AssetProductRef::named(authored, "nara.bake-lighting.scene")?;
-    AssetId::try_from_uuid(reference.product().as_subproduct()?).ok()
-}
-
-/// Reads the baked scene sidecar and verifies the derived identity of its published scene.
-pub fn baked_scene_provenance(meta: &AssetMeta, baked: AssetId) -> Result<AssetId, String> {
-    Ok(baked_scene_settings(meta, baked)?.authored_scene)
-}
-
-pub(crate) fn baked_scene_settings(
-    meta: &AssetMeta,
-    baked: AssetId,
-) -> Result<BakedSceneSettings, String> {
-    if meta.importer() != BAKED_SCENE_IMPORTER || meta.id() != baked {
-        return Err(format!("asset UUID {baked} belongs to a different source"));
-    }
-    let settings = meta
-        .settings::<BakedSceneSettings>()
-        .map_err(|error| error.to_string())?;
-    let authored = settings.authored_scene;
-    if baked_scene_id(authored) != Some(baked) {
-        return Err(format!(
-            "invalid authored scene identity {authored} for baked scene {baked}"
-        ));
-    }
-    Ok(settings)
-}
-
-pub fn resolve_scene_selection(
-    database: &ProjectAssetDatabase,
-    asset: IndexedAsset<'_>,
-) -> Result<SceneSelection, InspectError> {
-    let selected = scene_selection(asset)?;
-    if selected.provenance == SceneProvenance::Baked
-        && database
-            .record_for_stable_id(selected.authored_asset)
-            .and_then(AssetRecord::meta)
-            .is_none_or(|meta| meta.importer() != SCENE_IMPORTER)
-    {
-        return Err(asset
-            .locate(Diagnostic::error(
-                "nara.scene.baked_provenance",
-                "scene",
-                format!(
-                    "baked scene refers to missing or invalid authored scene {}",
-                    selected.authored_asset
-                ),
-            ))
-            .into());
-    }
-    Ok(selected)
-}
-
-fn scene_selection(asset: IndexedAsset<'_>) -> Result<SceneSelection, InspectError> {
-    let delivery_product = AssetProductRef::primary(asset.id());
-    let (authored_asset, provenance) = match asset.meta().importer() {
-        SCENE_IMPORTER => (asset.id(), SceneProvenance::Authored),
-        BAKED_SCENE_IMPORTER => {
-            let invalid = |message| {
-                asset.locate(Diagnostic::error(
-                    "nara.scene.baked_provenance",
-                    "scene",
-                    message,
-                ))
-            };
-            let authored = baked_scene_provenance(asset.meta(), asset.id()).map_err(invalid)?;
-            (authored, SceneProvenance::Baked)
-        }
-        importer => {
-            return Err(asset
-                .locate(Diagnostic::error(
-                    "nara.scene.wrong_importer",
-                    "scene",
-                    format!("expected an authored or baked scene, found importer {importer:?}"),
-                ))
-                .into());
-        }
-    };
-    Ok(SceneSelection {
-        delivery_product,
-        authored_asset,
-        provenance,
-    })
-}
-
 pub fn cached_schema(
     project_dir: &Path,
     diagnostics: &mut Vec<Diagnostic>,
@@ -743,146 +592,7 @@ pub fn inspection_catalog_with_cache(
 }
 
 pub fn schema_expansion_error(error: impl Display) -> InspectError {
-    Diagnostic::error("nara.scene.expansion_schema", "schema", error.to_string()).into()
-}
-
-pub fn read_scene_document(
-    index: &Inspection,
-    asset: IndexedAsset<'_>,
-    catalog: &ComponentSchemaCatalog,
-) -> Result<SceneDocument, InspectError> {
-    check_scene_importer(asset)?;
-    read_document(index, asset, catalog.components())
-}
-
-pub fn read_scene_document_with_digest(
-    index: &Inspection,
-    asset: IndexedAsset<'_>,
-    catalog: &ComponentSchemaCatalog,
-) -> Result<(SceneDocument, hash::Hash), InspectError> {
-    check_scene_importer(asset)?;
-    read_document_with_digest(index, asset, catalog.components())
-}
-
-fn check_scene_importer(asset: IndexedAsset<'_>) -> Result<(), InspectError> {
-    if !matches!(asset.meta.importer(), SCENE_IMPORTER | PREFAB_IMPORTER) {
-        return Err(asset
-            .locate(Diagnostic::error(
-                "nara.scene.wrong_importer",
-                "scene",
-                format!(
-                    "expected a scene or prefab, found importer {:?}",
-                    asset.meta.importer()
-                ),
-            ))
-            .into());
-    }
-    Ok(())
-}
-
-fn read_document(
-    index: &Inspection,
-    asset: IndexedAsset<'_>,
-    schemas: &[ComponentSchema],
-) -> Result<SceneDocument, InspectError> {
-    let bytes = index.document_bytes(asset)?;
-    parse_document(asset, schemas, &bytes)
-}
-
-fn read_document_with_digest(
-    index: &Inspection,
-    asset: IndexedAsset<'_>,
-    schemas: &[ComponentSchema],
-) -> Result<(SceneDocument, hash::Hash), InspectError> {
-    let bytes = index.document_bytes(asset)?;
-    let document = parse_document(asset, schemas, &bytes)?;
-    Ok((document, hash::hash_bytes(&bytes)))
-}
-
-fn parse_document(
-    asset: IndexedAsset<'_>,
-    schemas: &[ComponentSchema],
-    bytes: &[u8],
-) -> Result<SceneDocument, InspectError> {
-    let text = std::str::from_utf8(bytes).map_err(|error| {
-        asset.locate(Diagnostic::error(
-            "nara.scene.invalid_utf8",
-            "scene",
-            error.to_string(),
-        ))
-    })?;
-    SceneDocument::parse_with(text, schemas)
-        .map_err(|error| asset.locate(Diagnostic::from(&error)).into())
-}
-
-fn read_document_bytes(
-    index: &Inspection,
-    asset: IndexedAsset<'_>,
-) -> Result<Vec<u8>, InspectError> {
-    asset
-        .read(&index.source(), MAX_SOURCE_DOCUMENT_BYTES as u64)
-        .map_err(|error| {
-            asset
-                .locate(Diagnostic::error(
-                    "nara.scene.read",
-                    "scene",
-                    error.to_string(),
-                ))
-                .into()
-        })
-}
-
-fn stale_document(asset: IndexedAsset<'_>) -> InspectError {
-    asset.locate(Diagnostic::error(
-        "nara.scene.stale_source", "scene",
-        "Scene or prefab changed during verification. Rerun Verify to measure the current file.",
-    )).into()
-}
-
-pub fn load_prefab(
-    index: &Inspection,
-    id: AssetId,
-    schema: &[ComponentSchema],
-) -> Result<SceneDocument, InspectError> {
-    read_document(index, prefab_asset(index, id)?, schema)
-}
-
-pub fn load_prefab_with_digest<'a>(
-    index: &'a Inspection,
-    id: AssetId,
-    schema: &[ComponentSchema],
-) -> Result<(IndexedAsset<'a>, SceneDocument, hash::Hash), InspectError> {
-    let asset = prefab_asset(index, id)?;
-    let (document, digest) = read_document_with_digest(index, asset, schema)?;
-    Ok((asset, document, digest))
-}
-
-fn prefab_asset(index: &Inspection, id: AssetId) -> Result<IndexedAsset<'_>, InspectError> {
-    let Some(asset) = index
-        .record_for_id(id)
-        .and_then(|record| index.indexed_asset(record))
-    else {
-        let mut diagnostic = Diagnostic::error(
-            "nara.scene.missing_prefab",
-            "scene",
-            format!("prefab {id} is not in the asset inventory"),
-        );
-        diagnostic.asset_id = Some(id);
-        return Err(diagnostic.into());
-    };
-    if asset.meta.importer() != PREFAB_IMPORTER {
-        return Err(asset
-            .locate(Diagnostic::error(
-                "nara.scene.wrong_prefab_importer",
-                "scene",
-                format!(
-                    "expected a prefab, found importer {:?}",
-                    asset.meta.importer()
-                ),
-            ))
-            .into());
-    }
-    Ok(asset)
+    Diagnostic::error(scene_code::EXPANSION_SCHEMA, "schema", error.to_string()).into()
 }
 
 #[cfg(feature = "baozi-importer")]

@@ -154,20 +154,31 @@ impl Drop for MusicSound {
 impl MusicSound {
     fn apply(&mut self, mut cue: Transition) {
         if let (Some(exact), Some(live)) = (cue.exact, &self.live) {
-            if live.armed.load(Ordering::Acquire) != cue.order {
-                return;
-            }
             let receiver = self.readers.as_mut().unwrap().streams.as_mut().unwrap();
-            if exact.stream {
+            let next = if exact.stream {
                 let Some(next) = receiver.take_matching(|s| s.order == cue.order) else {
                     return;
                 };
-                if let Some(old) = self.stream.replace(next) {
-                    receiver.retire(old);
+                Some(next)
+            } else {
+                None
+            };
+            // The CAS is the sole commit point against both cancel and replacement.
+            // A failed claim returns ownership over the reserved reverse-ring slot.
+            if !live.claim(cue.order) {
+                if let Some(rejected) = next {
+                    receiver.retire(rejected);
                 }
-            } else if receiver.can_retire()
-                && let Some(old) = self.stream.take()
+                return;
+            }
+            #[cfg(test)]
+            if let Some(barrier) = live.after_claim.get()
+                && cue.order == 1
             {
+                barrier.wait();
+                barrier.wait();
+            }
+            if let Some(old) = std::mem::replace(&mut self.stream, next) {
                 receiver.retire(old);
             }
             cue.start = self.clock.elapsed_seconds;
@@ -188,10 +199,7 @@ impl MusicSound {
             self.state = cue.state as u32;
             live.entered.store(self.frame, Ordering::Release);
             live.state.store(self.state, Ordering::Release);
-            live.applied.store(cue.order, Ordering::Release);
-            if live.armed.load(Ordering::Acquire) == cue.order {
-                live.pending.store(u32::MAX, Ordering::Release);
-            }
+            live.committed(cue.order);
             if let Some(id) = exact.stinger
                 && self.stingers.as_mut().unwrap().trigger(id)
             {
@@ -246,6 +254,9 @@ impl Sound for MusicSound {
     fn on_start_processing(&mut self) {
         if let Some(receiver) = &mut self.readers.as_mut().unwrap().streams {
             receiver.discard_stale();
+            if receiver.can_retire() && self.stream.as_ref().is_some_and(|s| s.failed()) {
+                receiver.retire(self.stream.take().unwrap());
+            }
         }
         if let Some(cues) = self.readers.as_mut().unwrap().cues.read() {
             if let Some(mut cue) = cues.immediate
@@ -309,16 +320,17 @@ impl Sound for MusicSound {
         self.activate_due();
         let mut rest = out;
         while !rest.is_empty() {
-            let count = self
-                .pending
-                .and_then(|cue| cue.exact)
-                .map_or(rest.len(), |cue| {
-                    cue.frame.saturating_sub(self.frame).min(rest.len() as u64) as usize
-                });
+            let count = match self.pending {
+                None => rest.len(),
+                Some(Transition {
+                    exact: Some(cue), ..
+                }) => cue.frame.saturating_sub(self.frame).min(rest.len() as u64) as usize,
+                // Plain deck cues follow the compensated seconds clock.
+                Some(_) => 1,
+            };
             let (span, tail) = rest.split_at_mut(count);
             rest = tail;
-            let live = self.live.clone();
-            let segments = |state| live.as_ref().and_then(|l| l.def.segment(state));
+            let segments = |state| self.live.as_ref().and_then(|l| l.def.segment(state));
             let current_segment = segments(self.state);
             let outgoing = self
                 .outgoing
@@ -352,9 +364,6 @@ impl Sound for MusicSound {
                 }
                 self.frame = self.frame.saturating_add(1);
                 self.clock.advance_seconds(dt);
-                if self.live.is_none() {
-                    self.activate_due();
-                }
             }
             self.activate_due();
         }

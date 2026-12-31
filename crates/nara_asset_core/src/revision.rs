@@ -32,6 +32,14 @@ impl RevisionIdentity {
         self.store == other.store && self.generation == other.generation
     }
 
+    pub(crate) fn vacant(store: NonZeroU64, deletion: NonZeroU64) -> Self {
+        Self {
+            store,
+            generation: None,
+            revision: deletion.get(),
+        }
+    }
+
     pub fn capture(store: NonZeroU64, entry: Option<&RevisionCounter>) -> Self {
         let (generation, revision) =
             entry.map_or((None, 0), |entry| (Some(entry.generation), entry.revision));
