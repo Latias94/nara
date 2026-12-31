@@ -252,11 +252,8 @@ impl AudioMixer {
         realtime.native_connected = device.native_connected;
         realtime.reopens = device.reopens;
         realtime.reopen_failures = device.reopen_failures;
-        if device.native_connected.is_some() {
-            realtime.underruns = Some(device.underrun_count);
-        }
-        if device.context_state.is_some() {
-            realtime.underruns = Some(device.underrun_count);
+        realtime.underruns = device.measured_underruns();
+        if device.context_state.is_some() && device.underruns_measured {
             realtime.underrun_frames = Some(device.underrun_frames);
             realtime.buffered_frames = Some(device.buffered_frames as u32);
             realtime.target_buffer_frames = Some(device.target_buffer_frames as u32);

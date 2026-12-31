@@ -731,6 +731,18 @@ fn worklet_reports_track_fill_latency_starvation_and_reject_retired_epochs() {
     credits.observe_report(&life, epoch, report);
     let playing = credits.snapshot(base, ContextState::Running, true, 0.005);
     assert!(playing.worklet_active);
+    assert_eq!(initial.measured_underruns(), None);
+    assert_eq!(playing.measured_underruns(), Some(0));
+    for state in [
+        ContextState::Closed,
+        ContextState::Interrupted,
+        ContextState::Suspended,
+    ] {
+        assert_eq!(
+            credits.snapshot(base, state, true, 0.).measured_underruns(),
+            None
+        );
+    }
     assert_eq!(playing.buffered_frames, 480);
     assert!((playing.estimated_output_latency_ms.unwrap() - 15.0).abs() < 1e-6);
     assert!(credits.acknowledge(0));
@@ -761,6 +773,7 @@ fn worklet_reports_track_fill_latency_starvation_and_reject_retired_epochs() {
     credits.begin_epoch();
     credits.observe_report(&life, epoch, empty);
     let fresh = credits.snapshot(base, ContextState::Running, true, 0.0);
+    assert_eq!(fresh.measured_underruns(), None);
     assert_eq!((fresh.underrun_count, fresh.underrun_frames), (0, 0));
     assert_eq!(credits.consumed_frames(), 1024);
 }

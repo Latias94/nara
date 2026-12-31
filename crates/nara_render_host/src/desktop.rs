@@ -626,6 +626,14 @@ fn finish_drawable<T>(
 #[derive(Default)]
 pub struct DesktopPresentationDriver {
     feedback: feedback::Feedback,
+    #[cfg(any(
+        feature = "render-diagnostics",
+        all(
+            feature = "dev-runtime",
+            any(windows, target_os = "linux", target_os = "macos")
+        )
+    ))]
+    worker_pressure: Option<nara_render_core::gpu::RenderMemoryPressure>,
     #[cfg(not(target_family = "wasm"))]
     worker: Option<crate::pipelined::PipelinedRenderWorker<SurfaceReplies>>,
     #[cfg(not(target_family = "wasm"))]
@@ -790,6 +798,56 @@ impl DesktopPresentationDriver {
             .map(crate::pipelined::PipelinedRenderWorker::worker_thread_id)
     }
 
+    fn sync_health(&self, world: &mut World, active: bool) {
+        if world.get_resource::<crate::GpuRecoveryStats>() != Some(&self.transition.history.stats) {
+            world.insert_resource(self.transition.history.stats);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let worker_in_flight = self.pending.is_some();
+        #[cfg(target_family = "wasm")]
+        let worker_in_flight = false;
+        let installed = world
+            .get_resource::<Lifecycle>()
+            .and_then(|m| m.snapshot(None).gpu_epoch)
+            .is_some_and(|epoch| self.transition.history.is_live(epoch.get()));
+        let live = active
+            && installed
+            && (worker_in_flight
+                || (self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| !r.context().is_lost())
+                    && world
+                        .get_resource::<DesktopPresentation>()
+                        .is_some_and(|p| p.latest.is_some())));
+        if live {
+            self.feedback.publish(world, worker_in_flight);
+        } else {
+            world.remove_resource::<DesktopGpuHealth>();
+        }
+        #[cfg(any(
+            feature = "render-diagnostics",
+            all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            )
+        ))]
+        {
+            let effective = if !live {
+                None
+            } else if worker_in_flight {
+                self.worker_pressure
+            } else {
+                self.renderer.as_ref().map(|renderer| {
+                    nara_render_core::gpu::RenderMemoryPressure(
+                        renderer.effective_memory_pressure(),
+                    )
+                })
+            };
+            crate::recovery::publish_health(world, effective);
+        }
+    }
+
     /// Drain presentation before inspecting a pick, capturing, or changing surface ownership.
     #[cfg(not(target_family = "wasm"))]
     pub fn flush_and_sync(
@@ -803,7 +861,9 @@ impl DesktopPresentationDriver {
         let Some(reply) = worker.flush_and_sync().map_err(desktop_error)? else {
             return Ok(());
         };
-        self.finish_reply(world, handles, reply, true)
+        let result = self.finish_reply(world, handles, reply, true);
+        self.sync_health(world, result.is_ok());
+        result
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -824,7 +884,6 @@ impl DesktopPresentationDriver {
         if let Ok(output) = &reply.output {
             self.feedback.submitted(&output.report.ticket);
         }
-        self.feedback.publish(world, false);
         if let Ok(output) = &mut reply.output
             && let Err(error) = self
                 .renderer
@@ -1037,11 +1096,6 @@ impl DesktopPresentationDriver {
         } else if let Some(renderer) = &self.renderer {
             renderer.publish_telemetry(world);
         }
-        #[cfg(not(target_family = "wasm"))]
-        let worker_in_flight = self.pending.is_some();
-        #[cfg(target_family = "wasm")]
-        let worker_in_flight = false;
-        self.feedback.publish(world, worker_in_flight);
         // An overdue but temporarily ineligible target must not hide a sibling timer.
         let next_wake = self.retry_deadlines().filter(|at| *at > now).min();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1519,6 +1573,18 @@ impl DesktopPresentationDriver {
                 );
             };
             let renderer = self.renderer.take().expect("installed renderer");
+            #[cfg(any(
+                feature = "render-diagnostics",
+                all(
+                    feature = "dev-runtime",
+                    any(windows, target_os = "linux", target_os = "macos")
+                )
+            ))]
+            {
+                self.worker_pressure = Some(nara_render_core::gpu::RenderMemoryPressure(
+                    renderer.effective_memory_pressure(),
+                ));
+            }
             let render_targets: HashMap<_, _> = state
                 .frame
                 .packets()
@@ -2243,6 +2309,7 @@ impl DesktopPresentationDriver {
         if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
             diagnostics.revoke_target(RenderTarget::Window(window));
         }
+        self.sync_health(world, true);
     }
 
     fn detach_display(&mut self, world: &mut World, handles: &BackendWindowHandles) {
@@ -2271,6 +2338,7 @@ impl DesktopPresentationDriver {
         if let Some(renderer) = &mut self.renderer {
             renderer.on_surface_detached(world);
         }
+        self.sync_health(world, false);
     }
 
     fn sync_surfaces(
@@ -2362,6 +2430,7 @@ impl DesktopPresentationDriver {
         handles: &BackendWindowHandles,
     ) -> Result<(), AppRunError> {
         self.publication.revoke();
+        self.sync_health(world, false);
         let Some(context) = self
             .renderer
             .as_ref()
@@ -2373,20 +2442,17 @@ impl DesktopPresentationDriver {
         if self.first_frame.starting() {
             self.first_frame = FirstFrame::Awaiting;
         }
-        let machine = world.resource::<Lifecycle>();
-        machine
-            .record(Event::DeviceLost {
-                epoch: epoch.nonzero(),
-            })
-            .map_err(desktop_error)?;
+        let lost = world.resource::<Lifecycle>().record(Event::DeviceLost {
+            epoch: epoch.nonzero(),
+        });
         self.feedback = Default::default();
         feedback::Resolution::retire(world);
-        self.feedback.publish(world, false);
         self.device.lose(epoch);
         self.transition
             .history
             .lose(epoch.nonzero().get(), Instant::now());
-        world.insert_resource(self.transition.history.stats);
+        self.sync_health(world, false);
+        lost.map_err(desktop_error)?;
 
         record_wgpu_error(world, &WgpuRenderError::DeviceLost);
         let windows: Vec<_> = self.surfaces.keys().copied().collect();
@@ -2439,6 +2505,7 @@ impl DesktopPresentationDriver {
             .graphics_retired(self.surfaces.keys().copied())
             .map_err(desktop_error)?;
         self.last_frame = None;
+        self.sync_health(world, false);
         Ok(())
     }
 }
@@ -2498,111 +2565,120 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             .with_driver_scope(|scope| {
                 let live = matches!(scope.state(), RuntimeState::Running | RuntimeState::Paused);
                 scope.with_world_mut(|world| {
-                    #[cfg(not(target_family = "wasm"))]
-                    if let Err(error) = self.flush_and_sync(world, handles) {
-                        if self
-                            .renderer
-                            .as_ref()
-                            .is_some_and(|r| r.context().is_lost())
-                        {
-                            self.recover_device(world, handles)?;
-                        } else {
-                            return Err(error);
-                        }
-                    }
-                    let resumed = self.resume_serial != resume;
-                    if let Some(renderer) = &mut self.renderer {
-                        crate::sync_host_pressure(
-                            renderer,
-                            world,
-                            !active,
-                            &mut self.resume_serial,
-                            resume,
-                        );
-                    }
-                    if !active || resumed {
-                        self.transition.history.interrupt();
-                        self.feedback.suspend();
-                        if let Some(mut state) = world.get_resource_mut::<feedback::Resolution>() {
-                            state.reset_timing();
-                        }
-                    }
-                    let before = self.transition.history.stats;
-                    self.transition.history.tick(
-                        now,
-                        active
-                            && self
+                    let result = (|| {
+                        #[cfg(not(target_family = "wasm"))]
+                        if let Err(error) = self.flush_and_sync(world, handles) {
+                            if self
                                 .renderer
                                 .as_ref()
-                                .is_some_and(|r| !r.context().is_lost()),
-                    );
-                    if before != self.transition.history.stats {
-                        world.insert_resource(self.transition.history.stats);
-                        if before.breaker != self.transition.history.stats.breaker
-                            && let Some(r) = &self.renderer
+                                .is_some_and(|r| r.context().is_lost())
+                            {
+                                self.recover_device(world, handles)?;
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                        let resumed = self.resume_serial != resume;
+                        if let Some(renderer) = &mut self.renderer {
+                            crate::sync_host_pressure(
+                                renderer,
+                                world,
+                                !active,
+                                &mut self.resume_serial,
+                                resume,
+                            );
+                        }
+                        if !active || resumed {
+                            self.transition.history.interrupt();
+                            self.feedback.suspend();
+                            if let Some(mut state) =
+                                world.get_resource_mut::<feedback::Resolution>()
+                            {
+                                state.reset_timing();
+                            }
+                        }
+                        let before = self.transition.history.stats;
+                        self.transition.history.tick(
+                            now,
+                            active
+                                && self
+                                    .renderer
+                                    .as_ref()
+                                    .is_some_and(|r| !r.context().is_lost()),
+                        );
+                        if before != self.transition.history.stats {
+                            world.insert_resource(self.transition.history.stats);
+                            if before.breaker != self.transition.history.stats.breaker
+                                && let Some(r) = &self.renderer
+                            {
+                                crate::install_render_config(world, r.context());
+                            }
+                        }
+                        let machine = world.get_resource_or_init::<Lifecycle>();
+                        machine.advance_clock(now);
+                        if live
+                            && active
+                            && machine.application() == nara_window::ApplicationPhase::Starting
                         {
-                            crate::install_render_config(world, r.context());
+                            machine
+                                .record(Event::ApplicationResumed)
+                                .map_err(desktop_error)?;
                         }
-                    }
-                    let machine = world.get_resource_or_init::<Lifecycle>();
-                    machine.advance_clock(now);
-                    if live
-                        && active
-                        && machine.application() == nara_window::ApplicationPhase::Starting
-                    {
-                        machine
-                            .record(Event::ApplicationResumed)
-                            .map_err(desktop_error)?;
-                    }
-                    if let Some(renderer) = &self.renderer
-                        && machine.gpu().phase == Phase::Invalidated
-                    {
-                        machine
-                            .record(Event::DeviceAvailable {
-                                epoch: renderer.context().epoch().nonzero(),
+                        if let Some(renderer) = &self.renderer
+                            && machine.gpu().phase == Phase::Invalidated
+                        {
+                            machine
+                                .record(Event::DeviceAvailable {
+                                    epoch: renderer.context().epoch().nonzero(),
+                                })
+                                .map_err(desktop_error)?;
+                        }
+                        let mut progress = if live && active {
+                            self.maintain_frame(world, handles, generation, now)
+                        } else {
+                            self.sync_surfaces(world, handles)
+                                .map(|_| WinitPresentationProgress::default())
+                        };
+                        if live
+                            && self.renderer.as_ref().is_some_and(|renderer| {
+                                renderer.context().is_lost()
+                                    || world.resource::<Lifecycle>().gpu().phase
+                                        == Phase::WaitingForRetirement
                             })
-                            .map_err(desktop_error)?;
-                    }
-                    let mut progress = if live && active {
-                        self.maintain_frame(world, handles, generation, now)
-                    } else {
-                        self.sync_surfaces(world, handles)
-                            .map(|_| WinitPresentationProgress::default())
-                    };
-                    if live
-                        && self.renderer.as_ref().is_some_and(|renderer| {
-                            renderer.context().is_lost()
-                                || world.resource::<Lifecycle>().gpu().phase
-                                    == Phase::WaitingForRetirement
-                        })
-                    {
-                        progress = self
-                            .recover_device(world, handles)
-                            .map(|()| Default::default());
-                    }
-                    // Both synchronous startup and asynchronous web completions can
-                    // exhaust the final ticket without leaving another wake deadline.
-                    if live && active && progress.is_ok() {
-                        let primary = world
-                            .get_resource::<nara_window::PrimaryWindowId>()
-                            .map_or(WindowId::PRIMARY, |p| p.0);
-                        if let Err(error) = check_recovery(world.resource::<Lifecycle>(), primary) {
-                            progress = Err(error);
+                        {
+                            progress = self
+                                .recover_device(world, handles)
+                                .map(|()| Default::default());
                         }
-                    }
-                    if let Ok(progress) = &mut progress
-                        && live
-                        && active
-                    {
-                        let machine = world.resource::<Lifecycle>();
-                        progress.include_recovery(machine, machine.clock_origin().unwrap_or(now));
-                    }
-                    if !live || !active || progress.is_err() {
-                        self.detach_display(world, handles);
-                    } else if let Some(renderer) = &mut self.renderer {
-                        renderer.passes_mut().sync_window_input(world);
-                    }
-                    progress
+                        // Both synchronous startup and asynchronous web completions can
+                        // exhaust the final ticket without leaving another wake deadline.
+                        if live && active && progress.is_ok() {
+                            let primary = world
+                                .get_resource::<nara_window::PrimaryWindowId>()
+                                .map_or(WindowId::PRIMARY, |p| p.0);
+                            if let Err(error) =
+                                check_recovery(world.resource::<Lifecycle>(), primary)
+                            {
+                                progress = Err(error);
+                            }
+                        }
+                        if let Ok(progress) = &mut progress
+                            && live
+                            && active
+                        {
+                            let machine = world.resource::<Lifecycle>();
+                            progress
+                                .include_recovery(machine, machine.clock_origin().unwrap_or(now));
+                        }
+                        if !live || !active || progress.is_err() {
+                            self.detach_display(world, handles);
+                        } else if let Some(renderer) = &mut self.renderer {
+                            renderer.passes_mut().sync_window_input(world);
+                        }
+                        progress
+                    })();
+                    self.sync_health(world, live && active && result.is_ok());
+                    result
                 })
             })
             .map_err(|error| {
@@ -2716,6 +2792,16 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         let worker = self.shutdown_worker(runtime, handles);
         #[cfg(target_family = "wasm")]
         let worker = Ok(());
+        if runtime.state() != RuntimeState::Stopped {
+            let withdrawn = runtime
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| self.detach_display(world, handles))
+                })
+                .map_err(desktop_error)?;
+            if let Some(fault) = withdrawn.post_operation_fault {
+                return Err(AppRunError::managed_runtime_fault(&fault));
+            }
+        }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let mut completion = match self.retirement_pending() {
             Ok(true) => return worker.map(|()| false),
@@ -2738,18 +2824,6 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             #[cfg(not(target_family = "wasm"))]
             self.transition.flush();
             renderer.context().retire().map_err(desktop_error)?;
-        }
-        if runtime.state() != RuntimeState::Stopped {
-            let withdrawn = runtime
-                .with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| self.detach_display(world, handles))
-                })
-                .map_err(desktop_error)
-                .and_then(|outcome| match outcome.post_operation_fault {
-                    Some(fault) => Err(AppRunError::managed_runtime_fault(&fault)),
-                    None => Ok(()),
-                });
-            completion = completion.and(withdrawn);
         }
         for slot in std::mem::take(&mut self.surfaces).into_values() {
             if let Some(surface) = slot.surface {

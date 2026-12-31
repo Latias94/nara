@@ -19,22 +19,10 @@ impl OffscreenRunner {
     pub fn gpu_recovery(&self) -> crate::GpuRecoveryStats {
         self.transition.history.stats
     }
-    /// Run only at submission boundaries, after the previous frame has been
-    /// committed or discarded. No device is replaced under a pending frame.
-    pub(super) fn recover_window(&mut self) -> Result<(), OffscreenRunnerError> {
-        self.recover_window_at(std::time::Instant::now, |requirements, passes| {
-            Self::request_gpu_for_passes(None, Some(requirements), passes)
-        })
-    }
-    fn recover_window_at(
+    pub(super) fn maintain_recovery(
         &mut self,
-        mut clock: impl FnMut() -> std::time::Instant,
-        request: impl FnOnce(
-            super::GpuDeviceRequirements,
-            &super::RenderPassRegistry,
-        ) -> Result<super::GpuContext, WgpuRenderError>,
+        now: std::time::Instant,
     ) -> Result<(), OffscreenRunnerError> {
-        let now = clock();
         let machine = self.runtime.world().get_resource::<Lifecycle>();
         if let Some(machine) = machine {
             machine.advance_clock(now);
@@ -58,6 +46,16 @@ impl OffscreenRunner {
                 return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
             }
         }
+        #[cfg(any(
+            feature = "render-diagnostics",
+            all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            )
+        ))]
+        if before != self.gpu_recovery() {
+            self.sync_health()?;
+        }
         if self
             .runtime
             .world()
@@ -66,6 +64,26 @@ impl OffscreenRunner {
         {
             self.record_device_loss(now)?;
         }
+        Ok(())
+    }
+
+    /// Run only at submission boundaries, after the previous frame has been
+    /// committed or discarded. No device is replaced under a pending frame.
+    pub(super) fn recover_window(&mut self) -> Result<(), OffscreenRunnerError> {
+        self.recover_window_at(std::time::Instant::now, |requirements, passes| {
+            Self::request_gpu_for_passes(None, Some(requirements), passes)
+        })
+    }
+    fn recover_window_at(
+        &mut self,
+        mut clock: impl FnMut() -> std::time::Instant,
+        request: impl FnOnce(
+            super::GpuDeviceRequirements,
+            &super::RenderPassRegistry,
+        ) -> Result<super::GpuContext, WgpuRenderError>,
+    ) -> Result<(), OffscreenRunnerError> {
+        let now = clock();
+        self.maintain_recovery(now)?;
         let Some(window) = self
             .window
             .as_ref()
@@ -183,6 +201,17 @@ impl OffscreenRunner {
                 return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
             }
             self.sync_pressure();
+            #[cfg(any(
+                feature = "render-diagnostics",
+                all(
+                    feature = "dev-runtime",
+                    any(windows, target_os = "linux", target_os = "macos")
+                )
+            ))]
+            {
+                self.pressure_epoch = Some(epoch.get());
+                self.sync_health()?;
+            }
         }
         let machine = self.runtime.world().resource::<Lifecycle>();
         if let Some(ticket) =
@@ -609,8 +638,35 @@ fn image_only_records_loss_without_window_or_lifecycle() {
     );
     let mut runner = OffscreenRunner::new(gpu, app, None, Default::default()).unwrap();
     assert!(runner.window.is_none());
+    runner
+        .runtime
+        .drive(std::time::Duration::from_millis(16))
+        .unwrap();
+    let (index, frame) = runner.capture_frame().unwrap();
+    let (frame, output) = runner.submit_captured(index, frame).unwrap();
     let notify = loss.0.get().unwrap().upgrade().unwrap();
     notify();
+    assert!(
+        runner
+            .complete(
+                frame,
+                output,
+                std::time::Duration::ZERO,
+                Err(WgpuRenderError::DeviceLost)
+            )
+            .is_err()
+    );
+    #[cfg(feature = "render-diagnostics")]
+    {
+        let h = runner
+            .runtime
+            .world()
+            .resource::<nara_render_core::gpu::RenderDiagnostics>()
+            .health()
+            .unwrap();
+        assert_eq!(h.device_losses.value(), Some(&1));
+        assert_eq!(h.gpu_pressure, Default::default());
+    }
     runner.refresh_window().unwrap();
     runner.refresh_window().unwrap();
     assert_eq!(runner.gpu_recovery().device_losses, 1);
@@ -674,6 +730,17 @@ fn g13_offscreen_retires_three_epochs_and_stops_requesting() {
                 )
                 .unwrap();
             assert_ne!(runner.renderer.context().epoch().nonzero(), epoch);
+            #[cfg(feature = "render-diagnostics")]
+            {
+                let h = runner
+                    .runtime
+                    .world()
+                    .resource::<nara_render_core::gpu::RenderDiagnostics>()
+                    .health()
+                    .unwrap();
+                assert_eq!(h.device_recoveries.value(), Some(&loss));
+                assert!(h.gpu_pressure.value().is_some());
+            }
         }
     }
 }
