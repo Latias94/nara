@@ -4,6 +4,56 @@ use nara_core::{Vec3, Vec4};
 
 use super::{GeometryGenError, MeshBuilder3d, gather, validate_triangles};
 
+// Compressed rows of distinct incident materials. Use the prefix sums as
+// insertion cursors, then compact each sorted row into the same allocation.
+struct IncidentGroups {
+    offsets: Vec<usize>,
+    groups: Vec<u32>,
+}
+
+impl IncidentGroups {
+    fn new(mesh: &MeshBuilder3d) -> crate::Result<Self> {
+        let mut offsets = Vec::new();
+        offsets.try_reserve_exact(mesh.vertices.len() + 1)?;
+        offsets.resize(mesh.vertices.len() + 1, 0usize);
+        for &id in &mesh.indices {
+            offsets[id as usize] += 1;
+        }
+        let mut total = 0;
+        for count in &mut offsets {
+            total += *count;
+            *count = total;
+        }
+        let mut groups = Vec::new();
+        groups.try_reserve_exact(total)?;
+        groups.resize(total, 0);
+        for (corner, &id) in mesh.indices.iter().enumerate() {
+            let cursor = &mut offsets[id as usize];
+            *cursor -= 1;
+            groups[*cursor] = mesh.face_groups[corner / 3];
+        }
+        let mut written = 0;
+        for i in 0..mesh.vertices.len() {
+            let range = offsets[i]..offsets[i + 1];
+            groups[range.clone()].sort_unstable();
+            offsets[i] = written;
+            for k in range {
+                if written == offsets[i] || groups[written - 1] != groups[k] {
+                    groups[written] = groups[k];
+                    written += 1;
+                }
+            }
+        }
+        offsets[mesh.vertices.len()] = written;
+        groups.truncate(written);
+        Ok(Self { offsets, groups })
+    }
+
+    fn row(&self, i: usize) -> &[u32] {
+        &self.groups[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
 impl MeshBuilder3d {
     /// Welds nearby vertices only when all other streams and incident material groups agree.
     /// The lowest eligible source index wins. A weld that collapses a triangle is rejected
@@ -22,22 +72,8 @@ impl MeshBuilder3d {
             ));
         }
         let tolerance = f64::from(tolerance);
-        let mut groups = vec![Vec::new(); self.vertices.len()];
-        for (face, &group) in self
-            .indices
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(&self.face_groups)
-        {
-            for &vertex in face {
-                groups[vertex as usize].push(group);
-            }
-        }
-        for group in &mut groups {
-            group.sort_unstable();
-            group.dedup();
-        }
+        let groups = IncidentGroups::new(self)?;
+        let mut seen_signatures = std::collections::HashSet::new();
         let mut bins = HashMap::<(u64, [i64; 3]), Vec<usize>>::new();
         let mut remap = Vec::with_capacity(self.vertices.len());
         let mut vertices = Vec::new();
@@ -50,47 +86,50 @@ impl MeshBuilder3d {
                 ));
             }
             let [cell_x, cell_y, cell_z] = grid.to_array().map(|value| value as i64);
-            let signature = self.attribute_signature(index, &groups[index]);
+            let signature = self.attribute_signature(index, groups.row(index));
             let mut best = None;
-            for neighbor_x in cell_x - 1..=cell_x + 1 {
-                for neighbor_y in cell_y - 1..=cell_y + 1 {
-                    for neighbor_z in cell_z - 1..=cell_z + 1 {
-                        for &candidate in bins
-                            .get(&(signature, [neighbor_x, neighbor_y, neighbor_z]))
-                            .into_iter()
-                            .flatten()
-                        {
-                            comparisons = comparisons
-                                .checked_sub(1)
-                                .ok_or(GeometryGenError::Capacity("weld comparisons"))?;
-                            let source = representatives[candidate] as usize;
-                            let other = self.vertices[source];
-                            if best.is_none_or(|best| candidate < best)
-                                && groups[index] == groups[source]
-                                && self
-                                    .aux
-                                    .as_ref()
-                                    .is_none_or(|rows| rows[index] == rows[source])
-                                && self
-                                    .uv1
-                                    .as_ref()
-                                    .is_none_or(|rows| rows[index] == rows[source])
-                                && self
-                                    .tangents
-                                    .as_ref()
-                                    .is_none_or(|rows| rows[index] == rows[source])
-                                && vertex
-                                    == (super::Vertex3d {
-                                        position: vertex.position,
-                                        ..other
-                                    })
-                                && vertex
-                                    .position
-                                    .as_dvec3()
-                                    .distance_squared(other.position.as_dvec3())
-                                    <= tolerance * tolerance
+            // A new signature cannot have a candidate in any of the 27 bins.
+            if !seen_signatures.insert(signature) {
+                for neighbor_x in cell_x - 1..=cell_x + 1 {
+                    for neighbor_y in cell_y - 1..=cell_y + 1 {
+                        for neighbor_z in cell_z - 1..=cell_z + 1 {
+                            for &candidate in bins
+                                .get(&(signature, [neighbor_x, neighbor_y, neighbor_z]))
+                                .into_iter()
+                                .flatten()
                             {
-                                best = Some(candidate);
+                                comparisons = comparisons
+                                    .checked_sub(1)
+                                    .ok_or(GeometryGenError::Capacity("weld comparisons"))?;
+                                let source = representatives[candidate] as usize;
+                                let other = self.vertices[source];
+                                if best.is_none_or(|best| candidate < best)
+                                    && groups.row(index) == groups.row(source)
+                                    && self
+                                        .aux
+                                        .as_ref()
+                                        .is_none_or(|rows| rows[index] == rows[source])
+                                    && self
+                                        .uv1
+                                        .as_ref()
+                                        .is_none_or(|rows| rows[index] == rows[source])
+                                    && self
+                                        .tangents
+                                        .as_ref()
+                                        .is_none_or(|rows| rows[index] == rows[source])
+                                    && vertex
+                                        == (super::Vertex3d {
+                                            position: vertex.position,
+                                            ..other
+                                        })
+                                    && vertex
+                                        .position
+                                        .as_dvec3()
+                                        .distance_squared(other.position.as_dvec3())
+                                        <= tolerance * tolerance
+                                {
+                                    best = Some(candidate);
+                                }
                             }
                         }
                     }
@@ -179,6 +218,7 @@ impl MeshBuilder3d {
             ));
         }
         self.validate_faces()?;
+        let aux = self.normalized_aux()?;
         let spatial = TriangleIndex::new(
             self.indices
                 .as_chunks::<3>()
@@ -186,14 +226,13 @@ impl MeshBuilder3d {
                 .iter()
                 .map(|face| face.map(|i| self.vertices[i as usize].position))
                 .collect(),
-        );
+        )?;
         let radius = f64::from(radius);
         let mut values = Vec::new();
         values.try_reserve_exact(self.vertices.len())?;
         for (i, vertex) in self.vertices.iter().enumerate() {
             let point = vertex.position;
-            let normal = self
-                .aux
+            let normal = aux
                 .as_ref()
                 .and_then(|rows| rows[i])
                 .map_or(vertex.normal, |aux| Vec3::from_array(aux.geo_normal))
@@ -228,6 +267,7 @@ impl MeshBuilder3d {
             )?;
             values.push((1. - occlusion) as f32);
         }
+        self.aux = aux;
         for (v, ao) in self.vertices.iter_mut().zip(values) {
             v.color.get_or_insert(Vec4::ONE).w = ao;
         }
@@ -238,7 +278,7 @@ impl MeshBuilder3d {
 pub(super) struct TriangleIndex {
     triangles: Vec<[Vec3; 3]>,
     order: Vec<usize>,
-    root: Node,
+    nodes: Vec<Node>,
 }
 
 #[test]
@@ -264,7 +304,7 @@ fn ao_charges_nodes_even_when_every_leaf_is_culled() {
         mesh.push_triangle(indices[0], indices[1], indices[2])
             .unwrap();
     }
-    let spatial = TriangleIndex::new(triangles);
+    let spatial = TriangleIndex::new(triangles).unwrap();
     let mut nodes = 0;
     spatial
         .visit(
@@ -291,41 +331,57 @@ struct Node {
     lower: Vec3,
     upper: Vec3,
     range: Range<usize>,
-    children: Option<Box<[Node; 2]>>,
+    children: Option<[usize; 2]>,
 }
 
 impl TriangleIndex {
-    pub(super) fn new(triangles: Vec<[Vec3; 3]>) -> Self {
-        let bounds = triangles
-            .iter()
-            .map(|points| {
-                let [first, second, third] = *points;
-                [first.min(second).min(third), first.max(second).max(third)]
-            })
-            .collect::<Vec<_>>();
-        let mut order = (0..triangles.len()).collect::<Vec<_>>();
-        let root = Node::build(&bounds, &mut order, 0);
-        Self {
-            triangles,
-            order,
-            root,
-        }
+    // Median splits give at least four faces per non-root leaf.
+    pub(super) fn storage_bytes(count: usize) -> usize {
+        count * (size_of::<[Vec3; 3]>() + size_of::<[Vec3; 2]>() + size_of::<usize>())
+            + count.div_ceil(2) * size_of::<Node>()
     }
 
-    pub(super) fn closest(&self, point: Vec3) -> (usize, [f64; 3]) {
+    pub(super) fn new(triangles: Vec<[Vec3; 3]>) -> crate::Result<Self> {
+        let mut bounds = Vec::new();
+        let mut order = Vec::new();
+        let mut nodes = Vec::new();
+        bounds.try_reserve_exact(triangles.len())?;
+        order.try_reserve_exact(triangles.len())?;
+        nodes.try_reserve_exact(triangles.len().div_ceil(2))?;
+        bounds.extend(
+            triangles
+                .iter()
+                .map(|&[a, b, c]| [a.min(b).min(c), a.max(b).max(c)]),
+        );
+        order.extend(0..triangles.len());
+        Node::build(&bounds, &mut order, 0, &mut nodes);
+        Ok(Self {
+            triangles,
+            order,
+            nodes,
+        })
+    }
+
+    pub(super) fn closest(
+        &self,
+        point: Vec3,
+        visits: &mut usize,
+    ) -> crate::Result<(usize, [f64; 3])> {
         let mut best = (usize::MAX, [1.0, 0.0, 0.0]);
         let mut limit = f64::INFINITY;
         self.visit(point, None, &mut limit, &mut |face, limit| {
+            *visits = visits
+                .checked_sub(1)
+                .ok_or(GeometryGenError::Capacity("normal proxy visits"))?;
             let Some(face) = face else { return Ok(()) };
             let (weights, distance_sq) = closest_triangle(point, self.triangles[face]);
             if distance_sq < *limit || (distance_sq == *limit && face < best.0) {
                 *limit = distance_sq;
                 best = (face, weights);
             }
-            Ok::<_, std::convert::Infallible>(())
-        })
-        .unwrap();
-        best
+            Ok::<_, GeometryGenError>(())
+        })?;
+        Ok(best)
     }
 
     fn visit<E>(
@@ -335,19 +391,25 @@ impl TriangleIndex {
         limit: &mut f64,
         visit: &mut impl FnMut(Option<usize>, &mut f64) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.root.visit(
+        let root = self.nodes.last().unwrap();
+        root.visit(
             point,
             normal,
-            &self.order,
+            self,
             limit,
-            self.root.distance_squared(point),
+            root.distance_squared(point),
             visit,
         )
     }
 }
 
 impl Node {
-    fn build(bounds: &[[Vec3; 2]], order: &mut [usize], start: usize) -> Self {
+    fn build(
+        bounds: &[[Vec3; 2]],
+        order: &mut [usize],
+        start: usize,
+        nodes: &mut Vec<Node>,
+    ) -> usize {
         let (lower, upper) = order.iter().fold(
             (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
             |(lower, upper), index| (lower.min(bounds[*index][0]), upper.max(bounds[*index][1])),
@@ -372,17 +434,18 @@ impl Node {
                     .then(left.cmp(right))
             });
             let (left, right) = order.split_at_mut(middle);
-            Box::new([
-                Self::build(bounds, left, start),
-                Self::build(bounds, right, start + middle),
-            ])
+            [
+                Self::build(bounds, left, start, nodes),
+                Self::build(bounds, right, start + middle, nodes),
+            ]
         });
-        Self {
+        nodes.push(Self {
             lower,
             upper,
             range,
             children,
-        }
+        });
+        nodes.len() - 1
     }
 
     fn distance_squared(&self, point: Vec3) -> f64 {
@@ -395,7 +458,7 @@ impl Node {
         &self,
         point: Vec3,
         normal: Option<glam::DVec3>,
-        order: &[usize],
+        spatial: &TriangleIndex,
         limit: &mut f64,
         distance: f64,
         visit: &mut impl FnMut(Option<usize>, &mut f64) -> Result<(), E>,
@@ -414,16 +477,17 @@ impl Node {
                 return Ok(());
             }
         }
-        if let Some(children) = &self.children {
+        if let Some(ids) = self.children {
+            let children = ids.map(|i| &spatial.nodes[i]);
             let distances = children
                 .each_ref()
                 .map(|child| child.distance_squared(point));
             let near = usize::from(distances[1] < distances[0]);
             for index in [near, 1 - near] {
-                children[index].visit(point, normal, order, limit, distances[index], visit)?;
+                children[index].visit(point, normal, spatial, limit, distances[index], visit)?;
             }
         } else {
-            for &index in &order[self.range.clone()] {
+            for &index in &spatial.order[self.range.clone()] {
                 visit(Some(index), limit)?;
             }
         }
@@ -432,15 +496,12 @@ impl Node {
 }
 
 fn closest_triangle(point: Vec3, triangle: [Vec3; 3]) -> ([f64; 3], f64) {
-    let point = point.as_dvec3();
-    let vertices = triangle.map(|position| position.as_dvec3() - point);
-    let ab = vertices[1] - vertices[0];
-    let ac = vertices[2] - vertices[0];
-    let normal = ab.cross(ac);
+    let normal = crate::triangle::area_normal(triangle);
     let area_sq = normal.length_squared();
-    let weight_b = (-vertices[0]).cross(ac).dot(normal) / area_sq;
-    let weight_c = ab.cross(-vertices[0]).dot(normal) / area_sq;
-    let weight_a = 1.0 - weight_b - weight_c;
+    let [a, b, c] = triangle;
+    let [weight_a, weight_b, weight_c] = [[point, b, c], [a, point, c], [a, b, point]]
+        .map(|t| crate::triangle::area_normal(t).dot(normal) / area_sq);
+    let vertices = triangle.map(|position| position.as_dvec3() - point.as_dvec3());
     if weight_a >= 0.0 && weight_b >= 0.0 && weight_c >= 0.0 {
         return (
             [weight_a, weight_b, weight_c],
@@ -449,7 +510,7 @@ fn closest_triangle(point: Vec3, triangle: [Vec3; 3]) -> ([f64; 3], f64) {
     }
     let mut best = ([1.0, 0.0, 0.0], f64::INFINITY);
     for (start, end) in [(0, 1), (1, 2), (2, 0)] {
-        let edge = vertices[end] - vertices[start];
+        let edge = triangle[end].as_dvec3() - triangle[start].as_dvec3();
         let length = edge.length_squared();
         let fraction = if length == 0.0 {
             0.0

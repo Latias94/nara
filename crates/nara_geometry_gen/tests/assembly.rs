@@ -648,3 +648,41 @@ fn repeated_small_submesh_appends_keep_prepopulated_slot_streams() {
         before.attributes().tangents.as_ref().unwrap()
     );
 }
+
+#[test]
+fn compact_before_transform_and_roll_back_late_overflow() {
+    let outlier = Vec3::X * (f32::MAX * 0.5);
+    let asset = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y, outlier],
+        vec![0, 1, 2],
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    let mut base = MeshAssembly3d::new();
+    let slot = base.add_slot(AssemblySlotDesc::new("shared")).unwrap();
+    let scale = Affine3A::from_scale(Vec3::splat(4.));
+    base.add_mesh(slot, &asset, scale).unwrap();
+    let before = base.build_parts().unwrap();
+    assert_eq!(
+        before.parts[0].mesh.positions(),
+        &[Vec3::ZERO, Vec3::X * 4., Vec3::Y * 4.]
+    );
+    let mut other = base.clone();
+    let extra = other.add_slot(AssemblySlotDesc::new("overflow")).unwrap();
+    other
+        .add_socket(AssemblySocket3d::new("new", Affine3A::IDENTITY))
+        .unwrap();
+    let large = MeshAsset::new(
+        vec![Vec3::ZERO, outlier, Vec3::Y],
+        vec![0, 1, 2],
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    other.add_mesh(extra, &large, Affine3A::IDENTITY).unwrap();
+    for transform in [scale, Affine3A::from_scale(Vec3::ZERO)] {
+        assert!(base.merge(&other, transform).is_err());
+        assert_eq!(base.build_parts().unwrap(), before);
+        assert_eq!(base.slot_id("overflow"), None);
+        assert!(base.sockets().is_empty());
+    }
+}

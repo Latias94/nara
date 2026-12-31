@@ -215,3 +215,51 @@ fn uneven_uv_density_uses_normalized_per_face_tangent_weighting() {
         "expected {expected:?}, got {t0:?}"
     );
 }
+
+#[test]
+fn uv_chart_sign_is_independent_of_transferred_normals_and_signed_zero() {
+    for (uv, expected) in [(Vec2::Y, 1.), (Vec2::NEG_Y, -1.), (Vec2::new(1., -0.), 1.)] {
+        let mut m = MeshBuilder3d::new();
+        for (position, t) in [(Vec3::ZERO, Vec2::ZERO), (Vec3::X, Vec2::X), (Vec3::Y, uv)] {
+            m.push_vertex(position, Vec3::NEG_Z, t, None).unwrap();
+        }
+        m.push_triangle(0, 1, 2).unwrap();
+        m.recompute_tangents().unwrap();
+        let built = m.build().unwrap();
+        assert!(
+            built
+                .attributes()
+                .tangents
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|t| t.w == expected && t.truncate().is_normalized())
+        );
+    }
+}
+
+#[test]
+fn weld_chooses_first_eligible_source_across_cells_and_charges_both() {
+    let mut m = MeshBuilder3d::new();
+    for x in [1.5, 0., 0.75] {
+        m.push_vertex(Vec3::X * x, Vec3::Z, Vec2::ZERO, None)
+            .unwrap();
+    }
+    for i in 0..3 {
+        let y = i as f32 + 2.;
+        let a = m
+            .push_vertex(Vec3::Y * y, Vec3::Z, Vec2::X * y, None)
+            .unwrap();
+        let b = m
+            .push_vertex(Vec3::ONE * y, Vec3::Z, Vec2::Y * y, None)
+            .unwrap();
+        m.push_triangle(i, a, b).unwrap();
+    }
+    let before = m.clone();
+    assert!(m.weld_with_budget(1., 2).is_err());
+    assert_eq!(m.vertices(), before.vertices());
+    assert_eq!(m.indices(), before.indices());
+    assert_eq!(m.weld_with_budget(1., 3).unwrap(), 1);
+    assert_eq!(m.indices()[6], 0);
+    assert_eq!(m.vertices()[0].position, Vec3::X * 1.5);
+}
