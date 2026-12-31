@@ -18,13 +18,14 @@ pub use area::{
 };
 pub use body::{RigidBodyMode, parented_collider_rotation_2d};
 pub use character::{
-    CharacterPosture, CharacterPush, PoseSource, PostureAdjustment, PostureSnapshot,
+    CharacterPosture, CharacterPush, PendingCharacterPush, PoseSource, PostureAdjustment,
+    PostureSnapshot, encode_pending_pushes,
 };
 pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
 pub use contacts::{
-    ContactForceEvent, ContactLifecycle, ContactManifold, ContactPoint, HitRank,
-    canonical_entity_pair, drain_contact_transitions, merge_contacts, nearest_hit,
-    normalize_forces,
+    ActiveShapePairs, ContactForceEvent, ContactLifecycle, ContactManifold, ContactPoint, HitRank,
+    canonical_entity_pair, drain_contact_transitions, encode_active_contacts,
+    encode_contact_transitions, merge_contacts, nearest_hit, normalize_forces,
 };
 pub use interpolation::{collect_writeback_candidates, commit_pose, interpolation_weight};
 pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};
@@ -61,6 +62,41 @@ pub fn baryx_equivalent_damping(damping: f32, dt: f32, substeps: u32) -> f32 {
     } else {
         damping
     }
+}
+
+/// Canonical `f32` bit pattern for deterministic checkpoint sorting (`-0.0 -> +0.0`, NaNs unified).
+#[inline]
+#[must_use]
+pub fn canon_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else if value.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Converts spring stiffness and damping into `(hertz, damping_ratio)` for soft constraints.
+#[inline]
+#[must_use]
+pub fn spring_softness(
+    inv_mass_a: f32,
+    inv_mass_b: f32,
+    stiffness: f32,
+    damping: f32,
+    min_eff_mass: f32,
+) -> (f32, f32) {
+    let inv_sum = inv_mass_a + inv_mass_b;
+    let eff_mass = if inv_sum > 0.0 {
+        (1.0 / inv_sum).max(min_eff_mass)
+    } else {
+        1.0
+    };
+    let omega = (stiffness / eff_mass).sqrt();
+    let hertz = (omega / std::f32::consts::TAU).clamp(0.01, 120.0);
+    let damping_ratio = (damping / (2.0 * (stiffness * eff_mass).sqrt())).clamp(0.0, 10.0);
+    (hertz, damping_ratio)
 }
 
 /// Selects which physics solver backs a Nara physics world or static collision scene.
