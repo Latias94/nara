@@ -113,8 +113,8 @@ mod tests {
             r#"@fret(1)
 export component Hud() {
     col {
-        text(missing_first)
-        text(missing_second)
+        missing_first()
+        missing_second()
     }
 }"#,
         )
