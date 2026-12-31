@@ -471,3 +471,20 @@ fn fixed_vectors_canonicalize_signed_zero_on_both_axes() {
         assert_bits(restored.held()[0].3);
     }
 }
+
+#[test]
+fn discard_only_tick_round_trips_through_loaded_input() {
+    let mut log = sample_log();
+    let tick = &mut log.ticks[0];
+    tick.actions = RecordedActions::default()
+        .with_buffer_discards([InputSeatId::new(7)])
+        .unwrap();
+    let mut input = crate::ActionState::default();
+    tick.load_input(&mut input);
+    assert_eq!(RecordedActions::from_state(&input), tick.actions);
+    RecordedActions::default().load_input(&mut input);
+    assert_eq!(
+        RecordedActions::from_state(&input),
+        RecordedActions::default()
+    );
+}

@@ -744,3 +744,338 @@ fn retired_unbound_seat_fences_only_pre_close_pulses() {
     assert_eq!(captured.edges().len(), 1);
     assert_eq!(captured.edges()[0].action.as_str(), "fresh");
 }
+
+#[test]
+fn retired_local_modal_spares_other_unbound_seats() {
+    let mut maps = ActionMaps::default();
+    let mut state = ActionState::default();
+    let other = InputSeatId::new(17);
+    for seat in [B, other] {
+        assert!(state.pulse(VirtualActionPulse::new(
+            seat,
+            ActionId::new("jump").unwrap()
+        )));
+    }
+    let token = maps.push_context(modal(other)).unwrap();
+    assert!(maps.pop_context(token));
+    let captured = state.capture_fixed_input(&maps, STEP, 1).unwrap();
+    assert_eq!(captured.edges().len(), 1);
+    assert_eq!(captured.edges()[0].seat, B);
+    assert!(!captured.buffer_discards().contains(&B));
+}
+
+#[test]
+fn global_modal_fences_unbound_seats_without_stack_entries() {
+    let mut maps = ActionMaps::default();
+    let mut state = ActionState::default();
+    let pulse = |seat| VirtualActionPulse::new(seat, ActionId::new("jump").unwrap());
+    assert!(state.pulse(pulse(B)));
+    let token = maps
+        .push_context(InputContextLayer::new(
+            ActionContext::navigation(),
+            30,
+            ModalPolicy::BlockLower,
+        ))
+        .unwrap();
+    assert!(state.pulse(pulse(InputSeatId::new(17))));
+    assert!(maps.pop_context(token));
+    assert!(state.pulse(pulse(InputSeatId::new(18))));
+    let captured = state.capture_fixed_input(&maps, STEP, 1).unwrap();
+    assert_eq!(captured.edges().len(), 1);
+    assert_eq!(captured.edges()[0].seat, InputSeatId::new(18));
+}
+
+#[test]
+fn secondary_axis_must_recenter_after_rebind() {
+    use nara_core::Vec2;
+    for calibrated in [false, true] {
+        let mut app = app();
+        let mut builder = ActionMapBuilder::gameplay();
+        builder
+            .bind_key("jump", KeyCode::Space)
+            .unwrap()
+            .bind_axis_2d(
+                "move",
+                Axis2dBinding::Gamepad {
+                    x: GamepadAxis::LeftStickX,
+                    y: GamepadAxis::LeftStickY,
+                    dead_zone: RadialDeadZone::NONE,
+                },
+            )
+            .unwrap();
+        maps(&mut app)
+            .set_primary(builder.build().unwrap())
+            .unwrap();
+        let profile = |app: &mut App, sensitivity| {
+            let mut profile = DeviceCalibrationProfile::default();
+            profile.left_stick.sensitivity = sensitivity;
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<DeviceCalibrations>()
+                .set(DeviceCalibrationKey::DefaultGamepad, profile)
+                .unwrap();
+        };
+        if calibrated {
+            profile(&mut app, 1.0);
+        }
+        let axis = |axis, value| InputEdgeKind::Gamepad {
+            gamepad: 1,
+            kind: GamepadInputKind::Axis {
+                axis,
+                value: AxisValue::new(value).unwrap(),
+            },
+        };
+        let movement = |app: &mut App| {
+            app.step_fixed(STEP).unwrap();
+            app.world().resource::<FixedActionState>().axis_2d("move")
+        };
+        send(&mut app, A, axis(GamepadAxis::LeftStickX, 0.0));
+        send(&mut app, A, axis(GamepadAxis::LeftStickY, 0.8));
+        assert_eq!(movement(&mut app), Vec2::new(0.0, 0.8));
+        let old = maps(&mut app).primary().unwrap().bindings()[0].clone();
+        maps(&mut app)
+            .primary_mut()
+            .unwrap()
+            .rebind(
+                0,
+                &old,
+                InputBinding::Key(KeyCode::KeyJ),
+                RebindPolicy::Replace,
+            )
+            .unwrap();
+        send(&mut app, A, axis(GamepadAxis::LeftStickY, 0.7));
+        assert_eq!(movement(&mut app), Vec2::ZERO);
+        if calibrated {
+            profile(&mut app, 0.5);
+            assert_eq!(movement(&mut app), Vec2::ZERO);
+        }
+        send(&mut app, A, axis(GamepadAxis::LeftStickX, 0.4));
+        assert_eq!(movement(&mut app).y, 0.0);
+        send(&mut app, A, axis(GamepadAxis::LeftStickY, 0.0));
+        send(&mut app, A, axis(GamepadAxis::LeftStickY, 0.7));
+        assert!(movement(&mut app).y > 0.0);
+    }
+}
+
+fn navigation_pair() -> (ActionMapBuilder, InputActionKey) {
+    let mut builder = ActionMapBuilder::default();
+    let context = ActionContext::navigation();
+    builder.declare_context(context.clone(), true).unwrap();
+    for (name, key) in [
+        ("ui.confirm", KeyCode::Enter),
+        ("ui.cancel", KeyCode::Escape),
+    ] {
+        builder
+            .bind_with_id(
+                BindingId::new(name).unwrap(),
+                ActionBinding::key(ActionId::new(name).unwrap(), key).with_context(context.clone()),
+            )
+            .unwrap();
+    }
+    (
+        builder,
+        InputActionKey {
+            seat: A,
+            context,
+            action: ActionId::new("ui.cancel").unwrap(),
+        },
+    )
+}
+
+#[test]
+fn single_navigation_reset_rejects_a_collision_after_swap_atomically() {
+    let (builder, cancel) = navigation_pair();
+    let defaults = builder.clone().compile().unwrap();
+    let mut model = InputSettingsModel::new(A, builder.compile().unwrap());
+    model.conflict_policy = RebindConflictPolicy::Swap;
+    model.begin_rebind(&cancel, RebindSlot::Primary).unwrap();
+    assert_eq!(
+        model.feed_input(InputBinding::Key(KeyCode::Enter)),
+        RebindResult::Applied
+    );
+    let swapped = model.overrides().unwrap();
+    assert!(model.reset_action(&cancel).is_err());
+    assert_eq!(model.overrides().unwrap(), swapped);
+    InputSettingsModel::from_overrides(&defaults, swapped).unwrap();
+}
+
+#[test]
+fn sole_navigation_cancel_cannot_use_a_filtered_modifier() {
+    let (builder, cancel) = navigation_pair();
+    let defaults = builder.clone().compile().unwrap();
+    let mut model = InputSettingsModel::new(A, builder.compile().unwrap());
+    let input = InputBinding::Key(KeyCode::ControlLeft);
+    model.begin_rebind(&cancel, RebindSlot::Primary).unwrap();
+    assert_eq!(model.feed_input(input), RebindResult::Rejected);
+    let mut map = navigation_pair().0.build().unwrap();
+    let slot = defaults
+        .binding_slot(&BindingId::new("ui.cancel").unwrap())
+        .unwrap();
+    assert!(
+        map.rebind(
+            slot,
+            &defaults.bindings()[slot],
+            input,
+            RebindPolicy::Replace
+        )
+        .is_err()
+    );
+    assert_eq!(map.bindings(), defaults.bindings());
+    let mut saved = model.overrides().unwrap();
+    saved
+        .bindings
+        .insert(
+            BindingId::new("ui.cancel").unwrap(),
+            BindingOverride::Input(input),
+        )
+        .unwrap();
+    assert!(InputSettingsModel::from_overrides(&defaults, saved).is_err());
+}
+
+#[test]
+fn radial_response_preserves_tiny_values_and_clamps_large_inputs() {
+    use nara_core::Vec2;
+    let tiny = f32::from_bits(1);
+    for value in [tiny, -tiny, 1e-30, 1.0, -1.0] {
+        let input = Vec2::new(value, 0.0);
+        assert_eq!(
+            RadialDeadZone::NONE.apply(input).x.to_bits(),
+            value.to_bits()
+        );
+    }
+    let zone = RadialDeadZone {
+        outer: 1e-30,
+        ..RadialDeadZone::NONE
+    };
+    assert_eq!(zone.apply(Vec2::new(1e-30, 0.0)), Vec2::X);
+    assert_eq!(RadialDeadZone::NONE.apply(Vec2::new(1e20, 0.0)), Vec2::X);
+    for shape in [
+        DeadZoneShape::Radial,
+        DeadZoneShape::Axial,
+        DeadZoneShape::ScaledRadial,
+        DeadZoneShape::CrossAxial {
+            axial_threshold: 0.2,
+        },
+    ] {
+        let stick = StickCalibration {
+            shape,
+            ..Default::default()
+        };
+        assert_eq!(
+            stick.apply(Vec2::new(tiny, 0.0)).x.to_bits(),
+            tiny.to_bits()
+        );
+        let narrow = StickCalibration {
+            outer_deadzone: 1e-30,
+            ..stick
+        };
+        assert_eq!(narrow.apply(Vec2::new(1e-30, 0.0)), Vec2::X);
+    }
+}
+
+#[test]
+fn hidden_native_chord_allows_scalar_fallback_but_visible_zero_wins() {
+    use nara_core::Vec2;
+    let mut app = app();
+    let mut builder = ActionMapBuilder::gameplay();
+    builder
+        .bind_key_axis("move.x", KeyCode::KeyD, AxisDirection::Positive)
+        .unwrap();
+    for (key, direction) in [
+        (KeyCode::ArrowLeft, AxisDirection::Negative),
+        (KeyCode::ArrowRight, AxisDirection::Positive),
+    ] {
+        builder
+            .bind(
+                ActionBinding {
+                    action: ActionId::new("move").unwrap(),
+                    context: ActionContext::gameplay(),
+                    input: InputBinding::Key(key),
+                    transform: ActionTransform::Axis2dButton {
+                        axis: MouseAxis::X,
+                        direction,
+                    },
+                }
+                .with_chord(&[InputBinding::Key(KeyCode::ShiftLeft)]),
+            )
+            .unwrap();
+    }
+    maps(&mut app)
+        .set_primary(builder.build().unwrap())
+        .unwrap();
+    for k in [KeyCode::KeyD, KeyCode::ArrowLeft, KeyCode::ArrowRight] {
+        send(&mut app, A, key(k, Pressed));
+    }
+    for expected in [Vec2::X, Vec2::ZERO] {
+        if expected == Vec2::ZERO {
+            send(&mut app, A, key(KeyCode::ShiftLeft, Pressed));
+        }
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(
+            app.world().resource::<FixedActionState>().axis_2d("move"),
+            expected
+        );
+        assert_eq!(
+            app.world().resource::<ActionState>().axis_2d("move"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn merging_seats_stops_at_the_stream_or_row_budget() {
+    let empty = |id| (InputSeatId::new(id), RecordedActions::default());
+    assert!(RecordedActions::merge_seats((0..100).map(empty)).is_ok());
+    let seats = (0..).map(|id| {
+        assert!(id <= MAX_FIXED_EDGES as u32);
+        empty(id)
+    });
+    assert_eq!(
+        RecordedActions::merge_seats(seats),
+        Err(RecordedActionsError::InvalidSnapshot)
+    );
+    let discards = (0..).map(|id| {
+        assert!(id <= MAX_SEAT_ACTION_MAPS as u32);
+        let seat = InputSeatId::new(id);
+        (
+            seat,
+            RecordedActions::default()
+                .with_buffer_discards([seat])
+                .unwrap(),
+        )
+    });
+    assert_eq!(
+        RecordedActions::merge_seats(discards),
+        Err(RecordedActionsError::InvalidSnapshot)
+    );
+}
+
+#[test]
+fn global_close_does_not_fence_an_already_unblocked_seat() {
+    let mut maps = ActionMaps::default();
+    let mut state = ActionState::default();
+    let global = maps
+        .push_context(InputContextLayer::new(
+            ActionContext::navigation(),
+            30,
+            ModalPolicy::BlockLower,
+        ))
+        .unwrap();
+    let local = maps
+        .push_context(
+            InputContextLayer::new(ActionContext::navigation(), 10, ModalPolicy::PassThrough)
+                .for_seat(B),
+        )
+        .unwrap();
+    assert!(state.pulse(VirtualActionPulse::new(B, ActionId::new("jump").unwrap())));
+    assert!(maps.pop_context(global));
+    assert!(maps.pop_context(local));
+    assert_eq!(
+        state
+            .capture_fixed_input(&maps, STEP, 1)
+            .unwrap()
+            .edges()
+            .len(),
+        1
+    );
+}

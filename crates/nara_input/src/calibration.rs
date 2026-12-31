@@ -101,46 +101,36 @@ impl StickCalibration {
 
     fn apply_validated(self, raw: Vec2) -> Vec2 {
         let centered = center_stick(raw, self.center_bias);
-        let response = |magnitude| {
-            (remap(
-                magnitude,
-                self.inner_deadzone,
-                self.outer_deadzone,
-                self.curve,
-            ) * self.sensitivity)
-                .min(1.0)
+        let zone = crate::RadialDeadZone {
+            inner: self.inner_deadzone,
+            outer: self.outer_deadzone,
+            curve: self.curve,
         };
-        let value = if self.shape == DeadZoneShape::Axial {
-            Vec2::new(
-                response(centered.x.abs()).copysign(centered.x),
-                response(centered.y.abs()).copysign(centered.y),
-            )
-        } else {
-            let radius = centered.length();
-            if radius <= self.inner_deadzone {
-                return Vec2::ZERO;
+        let value = match self.shape {
+            DeadZoneShape::Axial => Vec2::from_array(centered.to_array().map(|axis| {
+                (zone.response(f64::from(axis.abs()), self.sensitivity) as f32).copysign(axis)
+            })),
+            DeadZoneShape::Radial => {
+                zone.apply_shaped(centered, self.sensitivity, std::convert::identity)
             }
-            let direction = match self.shape {
-                DeadZoneShape::Radial | DeadZoneShape::Axial => centered,
-                DeadZoneShape::ScaledRadial => {
-                    // Fade off-axis components smoothly within a quarter of the dominant axis.
-                    let ratio =
-                        (centered.abs() * (4.0 / centered.abs().max_element())).min(Vec2::ONE);
-                    centered * ratio * ratio * (Vec2::splat(3.0) - 2.0 * ratio)
-                }
-                DeadZoneShape::CrossAxial { axial_threshold } => {
-                    let abs = centered.abs();
-                    Vec2::new(
-                        (abs.x - axial_threshold * abs.y)
+            DeadZoneShape::ScaledRadial => zone.apply_shaped(centered, self.sensitivity, |axes| {
+                // Fade minor components smoothly within a quarter of the dominant axis.
+                let dominant = axes[0].abs().max(axes[1].abs());
+                axes.map(|axis| {
+                    let ratio = (4.0 * axis.abs() / dominant).min(1.0);
+                    axis * ratio * ratio * (3.0 - 2.0 * ratio)
+                })
+            }),
+            DeadZoneShape::CrossAxial { axial_threshold } => {
+                zone.apply_shaped(centered, self.sensitivity, |[x, y]| {
+                    let suppress = |axis: f64, other: f64| {
+                        (axis.abs() - f64::from(axial_threshold) * other.abs())
                             .max(0.0)
-                            .copysign(centered.x),
-                        (abs.y - axial_threshold * abs.x)
-                            .max(0.0)
-                            .copysign(centered.y),
-                    )
-                }
-            };
-            direction.normalize_or_zero() * response(radius)
+                            .copysign(axis)
+                    };
+                    [suppress(x, y), suppress(y, x)]
+                })
+            }
         };
         Vec2::new(
             inverted(value.x, self.invert_x),

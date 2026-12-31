@@ -190,7 +190,6 @@ impl ActionMaps {
             )?;
         }
         let next = definition.compile_overrides(&edits, definition.limits())?;
-        validate_navigation(&next)?;
         let mut nav = ActionMap::default();
         nav.replace_bindings(next.into_bindings());
         if let Some(m) = self.get_mut(seat).filter(|m| {
@@ -205,11 +204,31 @@ impl ActionMaps {
         Ok(())
     }
 }
+// These shortcuts belong to the host, even on the modifier's own press.
+const RESERVED_MODIFIERS: [KeyCode; 6] = [
+    KeyCode::ControlLeft,
+    KeyCode::ControlRight,
+    KeyCode::MetaLeft,
+    KeyCode::MetaRight,
+    KeyCode::AltLeft,
+    KeyCode::AltRight,
+];
+
 pub(crate) fn is_executable_navigation_binding(b: &ActionBinding) -> bool {
-    !b.trigger().is_timed()
-        && !b.trigger().modifiers().contains(&b.input)
-        && (b.action.as_str() == "ui.nav_vector"
-            || (b.input.is_button() && NavigationAction::from_action(b.action.as_str()).is_some()))
+    let reserved =
+        |input| matches!(input, InputBinding::Key(key) if RESERVED_MODIFIERS.contains(&key));
+    let modifiers = b.trigger().modifiers();
+    if b.trigger().is_timed()
+        || modifiers.contains(&b.input)
+        || (matches!(b.input, InputBinding::Key(_))
+            && (reserved(b.input) || modifiers.iter().copied().any(reserved)))
+    {
+        return false;
+    }
+    if b.action.as_str() == "ui.nav_vector" {
+        return b.value_kind() == ActionValueKind::Axis2d;
+    }
+    b.input.is_button() && NavigationAction::from_action(b.action.as_str()).is_some()
 }
 pub(crate) fn validate_navigation(d: &ActionMapDefinition) -> Result<(), ActionMapError> {
     if d.context_index(&ActionContext::navigation()).is_none() {
@@ -221,10 +240,15 @@ pub(crate) fn validate_navigation(d: &ActionMapDefinition) -> Result<(), ActionM
                 && b.context.as_str() == NAVIGATION_CONTEXT
                 && b.action.as_str() == name
                 && is_executable_navigation_binding(b)
-                && !d.affected_by_input(b.input).any(|j| {
+                && !d.indices_for_input(b.input).any(|j| {
+                    let other = &d.bindings()[j];
+                    let modifiers = b.trigger().modifiers();
+                    let required = other.trigger().modifiers();
                     i != j
-                        && d.bindings()[j].context == b.context
-                        && d.bindings()[j].trigger() == b.trigger()
+                        && other.context == b.context
+                        && is_executable_navigation_binding(other)
+                        && modifiers.len() == required.len()
+                        && modifiers.iter().all(|key| required.contains(key))
                 })
         }) {
             return Err(ActionMapError::InvalidOverrides(format!(
@@ -277,16 +301,9 @@ impl NavigationState {
         let keyboard = matches!(control.binding, InputBinding::Key(_));
         if keyboard
             && (edge.keyboard_context == Some(KeyboardContext::AltGraph)
-                || [
-                    KeyCode::ControlLeft,
-                    KeyCode::ControlRight,
-                    KeyCode::MetaLeft,
-                    KeyCode::MetaRight,
-                    KeyCode::AltLeft,
-                    KeyCode::AltRight,
-                ]
-                .into_iter()
-                .any(|key| held(InputBinding::Key(key))))
+                || RESERVED_MODIFIERS
+                    .into_iter()
+                    .any(|key| held(InputBinding::Key(key))))
         {
             return None;
         }
@@ -295,8 +312,7 @@ impl NavigationState {
             .filter_map(|candidate| {
                 let b = candidate.binding;
                 let modifiers = b.trigger().modifiers();
-                if !is_executable_navigation_binding(b)
-                    || modifiers.contains(&control.binding)
+                if modifiers.contains(&control.binding)
                     || !modifiers.iter().all(|&key| {
                         held(key)
                             || (key == InputBinding::Key(KeyCode::ShiftLeft)

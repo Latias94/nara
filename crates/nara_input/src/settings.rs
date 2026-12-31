@@ -253,7 +253,6 @@ impl InputSettingsModel {
         saved: InputSettingsOverrides,
     ) -> Result<Self, ActionMapError> {
         let definition = defaults.compile_overrides(&saved.bindings, defaults.limits())?;
-        crate::navigation::validate_navigation(&definition)?;
         let mut model = Self::new(saved.seat, definition);
         let profile = saved
             .calibration
@@ -611,7 +610,7 @@ impl InputSettingsModel {
             return RebindResult::Rejected;
         }
         match definition.rebind(index, &definition.bindings()[index], input, policy) {
-            Ok(updated) if crate::navigation::validate_navigation(&updated).is_ok() => {
+            Ok(updated) => {
                 self.bindings = updated.into_bindings();
                 RebindResult::Applied
             }

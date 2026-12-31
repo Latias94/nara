@@ -45,12 +45,42 @@ impl RadialDeadZone {
     /// produce neutral input. A curve of 1 is linear, and larger values soften initial motion.
     #[must_use]
     pub fn apply(self, value: Vec2) -> Vec2 {
-        let magnitude = value.length();
-        if !magnitude.is_finite() || !self.is_valid() || magnitude <= self.inner {
+        if !value.is_finite() || !self.is_valid() {
             return Vec2::ZERO;
         }
-        let remapped = ((magnitude - self.inner) / (self.outer - self.inner)).min(1.0);
-        (value / magnitude) * remapped.powf(self.curve)
+        self.apply_shaped(value, 1.0, std::convert::identity)
+    }
+
+    pub(crate) fn response(self, radius: f64, sensitivity: f32) -> f64 {
+        let inner = f64::from(self.inner);
+        let t = ((radius - inner) / (f64::from(self.outer) - inner)).clamp(0.0, 1.0);
+        (t.powf(f64::from(self.curve)) * f64::from(sensitivity)).min(1.0)
+    }
+
+    // Keep both the original radius and the shaped direction in double precision.
+    // Even the smallest and largest finite f32 components can be squared safely here.
+    pub(crate) fn apply_shaped(
+        self,
+        value: Vec2,
+        sensitivity: f32,
+        shape: impl FnOnce([f64; 2]) -> [f64; 2],
+    ) -> Vec2 {
+        let [x, y] = value.to_array().map(f64::from);
+        let radius = x.hypot(y);
+        if radius <= f64::from(self.inner) {
+            return Vec2::ZERO;
+        }
+        let [dx, dy] = shape([x, y]);
+        let unchanged = [dx, dy] == [x, y];
+        if unchanged && self == Self::NONE && sensitivity == 1.0 && radius <= 1.0 {
+            return value;
+        }
+        let length = if unchanged { radius } else { dx.hypot(dy) };
+        if length == 0.0 {
+            return Vec2::ZERO;
+        }
+        let scale = self.response(radius, sensitivity) / length;
+        Vec2::new((dx * scale) as f32, (dy * scale) as f32)
     }
 }
 

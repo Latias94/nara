@@ -55,6 +55,7 @@ pub struct ActionState {
     generations: BTreeMap<InputSeatId, crate::BindingRevision>,
     last_barrier: u64,
     restored: bool,
+    pub(crate) buffer_discards: Vec<InputSeatId>,
     suppressed: BTreeSet<(InputSeatId, Control)>,
 }
 
@@ -298,12 +299,14 @@ impl ActionState {
                 })
                 .collect(),
             edges: self.edges.frame.clone(),
+            buffer_discards: self.buffer_discards.clone(),
             ..RecordedActions::default()
         }
     }
 
     pub(crate) fn load_recorded(&mut self, actions: &RecordedActions) {
         self.restored = true;
+        self.buffer_discards.clone_from(&actions.buffer_discards);
         self.held.clear();
         self.held
             .extend(actions.held.iter().map(|(seat, action, context, value)| {
@@ -348,6 +351,7 @@ impl ActionState {
 
     pub(crate) fn track_fixed_input(&mut self, live: bool) {
         self.restored = false;
+        self.buffer_discards.clear();
         if live {
             self.edges.pending.get_or_insert_default();
         } else {
@@ -790,6 +794,8 @@ struct Contribution {
     input: ActionValue,
     value: ActionValue,
     vector: Vec2,
+    // The old slot can already be replaced when the mapping is invalidated.
+    secondary_axis: Option<InputBinding>,
     timing: TriggerTiming,
     progress: f32,
     last_frame: u64,
@@ -803,6 +809,7 @@ impl Contribution {
             input: neutral,
             value: neutral,
             vector: Vec2::ZERO,
+            secondary_axis: None,
             timing: TriggerTiming::default(),
             progress: 0.0,
             last_frame: 0,

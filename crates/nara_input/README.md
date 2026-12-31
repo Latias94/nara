@@ -5,16 +5,17 @@ writes `InputEdge` messages automatically. A headless host can write the same me
 `World::write_message` before updating or stepping the app.
 
 Install `ActionMaps::new(ActionMap::from_bindings(bindings)?)` as a resource for a single-seat game.
-Read `ActionState::button`, `axis`, or `axis_2d` in `FixedUpdate`. Declare native vectors with
+Read `FixedActionState::button`, `axis`, or `axis_2d` in `FixedUpdate`. Declare native vectors with
 `ActionMapBuilder::wasd`, `arrow_keys`, or `bind_axis_2d` with an `Axis2dBinding` for a stick,
 mouse motion, or custom directions. Use `bind_key` for buttons and `build` to create the live map
 from the declared contexts and bindings. Vector values use radial clamping. `axis_2d` also reads
 `<action>.x` and `<action>.y` when there is no native value. Apply a radial response to those scalar
 pairs with `axis_2d_with_deadzone`.
-On a frame with several fixed ticks, held values are the same in every tick. Read ordered
-actions or `just_pressed` and `just_released` once per frame after `InputSet::ResolveActions` in
-`PreUpdate`, or in `FrameIntentSet::Collect` to include exact steps. Use `ActionState::for_seat` for
-other seats and `pressed_in`, `axis_in`, or `axis_2d_in` to select a context.
+When several fixed ticks run in one frame, each sees held values. Only the first consumes
+accumulated edges, relative motion, and tap pulses. For display-frame input, read `ActionState`
+after `InputSet::ResolveActions` in `PreUpdate`, or in `FrameIntentSet::Collect` to include exact
+steps. Use `ActionState::for_seat` for other seats and `pressed_in`, `axis_in`, or
+`axis_2d_in` to select a context.
 
 Use `ActionBinding::mouse_motion_axis` and `mouse_wheel_axis` for frame-local normalized scalars.
 Motion uses relative device input when available and cursor movement otherwise. Wheel bindings sum
