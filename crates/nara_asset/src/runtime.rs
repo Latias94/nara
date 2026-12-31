@@ -319,7 +319,11 @@ impl<T: Asset> PreparedAsset<T> {
         {
             record_project_import_observations(world, handle.id(), self.project, false);
         }
-        if let Some((request, bytes)) = origin {
+        if let Some((request, bytes)) = origin
+            && !world
+                .resource::<AssetServer>()
+                .is_typed_residency_externally_governed::<T>()
+        {
             crate::residency::record(world, handle.id(), slot, request.source_generation, bytes);
         }
         drop(previous);
@@ -421,6 +425,7 @@ pub(crate) struct RuntimeLoading {
     requests: BTreeMap<AssetHandleId, Request>,
     managed_only: BTreeMap<AssetHandleId, AssetProductRef>,
     touched: std::collections::BTreeSet<AssetHandleId>,
+    external_residency: std::collections::BTreeSet<TypeId>,
     rejected_links: std::collections::HashMap<(TypeId, AssetProductRef, NpakEntryKind), AssetError>,
 }
 
@@ -746,6 +751,17 @@ impl AssetServer {
     pub fn residency_policy(&self) -> crate::AssetResidencyPolicy {
         self.runtime.baseline
     }
+
+    /// Transfers CPU typed residency governance for `T` to a dedicated domain governor
+    /// (for example `WorldPartitionPlugin` governing `SceneAsset`), preventing dual eviction.
+    pub fn claim_typed_residency<T: Asset>(&mut self) {
+        self.runtime.external_residency.insert(TypeId::of::<T>());
+    }
+
+    #[must_use]
+    pub fn is_typed_residency_externally_governed<T: Asset>(&self) -> bool {
+        self.runtime.external_residency.contains(&TypeId::of::<T>())
+    }
 }
 
 fn sweep(world: &mut World) {
@@ -776,6 +792,10 @@ pub(crate) fn evict_tracked(
 ) -> Option<bool> {
     world.flush();
     let server = world.get_resource::<AssetServer>()?;
+    let asset_type = server.claimed_type(id)?;
+    if server.runtime.external_residency.contains(&asset_type) {
+        return None;
+    }
     let loader = loader_for_handle(world, id)?.clone();
     let state = world.get_resource::<AssetStates>()?.state(id)?;
     if server.runtime_source_generation() != generation

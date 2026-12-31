@@ -1265,3 +1265,33 @@ fn typed_residency_includes_embedded_payload_bytes() {
     app.update().unwrap();
     assert!(!app.world().resource::<Assets<Text>>().contains(handle));
 }
+
+#[test]
+fn claimed_typed_residency_defers_eviction_to_domain_governor() {
+    use nara_asset::MemoryLedgerResource;
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+    let first = MAIN.parse().unwrap();
+    let second = "0193a100-1111-7000-8000-000000000004".parse().unwrap();
+    let mut source = files(b"hello");
+    source.insert(&asset_id_path(second), b"world").unwrap();
+    let (mut app, _) = app(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        source,
+    ));
+    let before = load_asset_sync::<Text>(app.world_mut().unwrap(), first).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .claim_typed_residency::<Text>();
+    let after = load_asset_sync::<Text>(app.world_mut().unwrap(), second).unwrap();
+    let ledger = MemoryLedger::new(MemoryCeilingProfile::MinimalTest);
+    let _critical = ledger.record_unbounded(MemoryDomain::CpuAudioPcm, 64 << 20);
+    app.insert_resource(MemoryLedgerResource::new(ledger))
+        .unwrap();
+    for _ in 0..4 {
+        app.update().unwrap();
+    }
+    let assets = app.world().resource::<Assets<Text>>();
+    assert!(assets.contains(before));
+    assert!(assets.contains(after));
+}

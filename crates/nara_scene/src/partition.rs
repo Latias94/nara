@@ -62,6 +62,9 @@ impl Plugin for WorldPartitionPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.world_mut()?
+            .resource_mut::<AssetServer>()
+            .claim_typed_residency::<SceneAsset>();
         app.init_resource::<WorldPartitionGrid>()?
             .init_resource::<WorldPartitionState>()?
             .add_systems(
