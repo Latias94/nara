@@ -261,6 +261,8 @@ impl PartitionedGridNav2d {
         Ok(())
     }
     /// Choose the clearance convention of the supplied terrain explicitly.
+    /// Whole chunks own walls on their walkable side, so adjacent chunk queries
+    /// can be concatenated. Partial queries include either side of a shared edge.
     /// Mixed or manually edited chunks do not imply a common erosion distance.
     pub fn extract_wall_segments_into(
         &self,
@@ -281,11 +283,16 @@ impl PartitionedGridNav2d {
         scratch: &mut GridScratch,
         out: &mut Vec<h::GridWallSegment>,
     ) -> Result<(), GridError> {
+        let aligned = |a: i32, b: i32, side: u32| {
+            a.rem_euclid(side as i32) == 0 && b.rem_euclid(side as i32) == side as i32 - 1
+        };
+        let whole_chunks =
+            aligned(min.x, max.x, self.chunk_width) && aligned(min.y, max.y, self.chunk_height);
         queries::walls(
             &self.unified,
             self.projection(),
-            min,
-            max,
+            (min, max),
+            whole_chunks,
             clearance,
             scratch,
             out,

@@ -1,3 +1,4 @@
+mod authored;
 mod query;
 use super::tilemap::{self, Cursor, Dilation, SyncScope, TilePatch};
 use super::{GridCell, GridNav2d, GridNavError, GridPathOptions, PADDING, TOPOLOGY, queries};
@@ -36,6 +37,8 @@ pub struct PartitionedGridPath2d {
 /// Configuration or chunk-mounting errors for [`PartitionedGridNav2d`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PartitionedGridNavError {
+    #[error("the authored tile rectangle has invalid or unrepresentable logical bounds")]
+    InvalidTileRect,
     #[error("cannot restore during a staged scene publication")]
     StagedPublishPending,
     #[error("chunk dimensions must be positive and fit within {max_cells} cells")]
@@ -205,13 +208,13 @@ impl PartitionedGridNav2d {
         coord: NavChunkCoord2d,
         f: impl FnOnce(&mut GridNav2d) -> R,
     ) -> Option<R> {
-        let chunk = Arc::make_mut(&mut self.chunks).get_mut(&coord)?;
+        let chunk = self.chunks.get(&coord)?;
         let mut edited = chunk.grid.clone();
         let result = f(&mut edited);
         if !edited.layout.matches(chunk.grid.layout) {
             return None;
         }
-        chunk.grid = edited;
+        Arc::make_mut(&mut self.chunks).get_mut(&coord)?.grid = edited;
         self.sync_chunk(coord);
         Some(result)
     }
@@ -377,6 +380,9 @@ impl PartitionedGridNav2d {
 
     /// Unmounts `coord`, immediately rendering its region unresident and non-walkable.
     pub fn unmount_chunk(&mut self, coord: NavChunkCoord2d) -> Option<GridNav2d> {
+        if !self.chunks.contains_key(&coord) {
+            return None;
+        }
         let removed = Arc::make_mut(&mut self.chunks).remove(&coord)?;
         self.sync_chunk(coord);
         Some(removed.grid)
@@ -686,6 +692,9 @@ impl PartitionedGridNav2d {
         let Some((coord, local)) = self.split_global_cell(cell) else {
             return false;
         };
+        if !self.chunks.contains_key(&coord) {
+            return false;
+        }
         let direct = self.direct();
         let Some(chunk) = Arc::make_mut(&mut self.chunks).get_mut(&coord) else {
             return false;
@@ -835,6 +844,18 @@ fn partition_obeys_expansion_budget() {
 mod tests {
     use super::*;
     use nara_asset::tilemap::TileDefinition;
+
+    #[test]
+    fn misses_keep_snapshot_directory_shared() {
+        let mut nav = PartitionedGridNav2d::new(2, 2, 1., Vec2::ZERO).unwrap();
+        nav.mount_open_chunk(Default::default()).unwrap();
+        let snapshot = nav.capture_snapshot();
+        let absent = NavChunkCoord2d::new(-1, 0);
+        assert!(nav.edit_chunk(absent, |_| ()).is_none());
+        assert!(nav.unmount_chunk(absent).is_none());
+        assert!(!nav.set_blocked(GlobalGridCell::new(-1, 0), true));
+        assert!(Arc::ptr_eq(&nav.chunks, &snapshot.chunks));
+    }
 
     fn obstacle(x: i32, y: i32) -> TilemapMutationLog {
         let log = TilemapMutationLog::new(Vec2::ONE);

@@ -183,7 +183,9 @@ impl GridNav2d {
         )
     }
 
-    /// Bounds are logical coordinates. Hex grids use axial (q, r) cells.
+    /// The domain is non-negative logical coordinates `[0, width) × [0, height)`.
+    /// Hex grids use axial (q, r) cells. For signed authored tile rectangles use
+    /// [PartitionedGridNav2d::from_tile_projection].
     pub fn with_projection(
         width: u32,
         height: u32,
@@ -191,24 +193,6 @@ impl GridNav2d {
         projection: GridProjection,
     ) -> Result<Self, GridNavError> {
         Self::projected(width, height, topology, projection, Self::MAX_CELLS)
-    }
-
-    /// Convert authored storage indices with [TileGridProjectionExt::storage_to_logical].
-    pub fn from_tile_projection(
-        width: u32,
-        height: u32,
-        tile_size: Vec2,
-        origin: Vec2,
-        tiles: nara_asset::TileGridProjection2d,
-        diagonal: bool,
-    ) -> Result<Self, GridNavError> {
-        let projection = tiles
-            .hodox_projection(
-                tile_size,
-                hodox_grid::verim::DVec2::new(origin.x.into(), origin.y.into()),
-            )
-            .ok_or(GridNavError::InvalidGeometry)?;
-        Self::with_projection(width, height, tiles.topology(diagonal), projection)
     }
 
     fn projected(

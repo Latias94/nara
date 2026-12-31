@@ -373,7 +373,7 @@ fn drive<B: Bridge>(world: &mut World) {
 fn chunk_product(
     grid: &GridNav2d,
     coord: hodox::identity::TileCoord,
-    origin: glam::Vec2,
+    origin: hodox::verim::DVec2,
 ) -> Result<hodox_cook::TileBakeResult2d, String> {
     use hodox::identity::{AgentProfile, WallClearanceConvention};
     use hodox_cook::{TileGridSpec, TilemapMeshMode};
@@ -386,7 +386,7 @@ fn chunk_product(
     let w = f64::from(grid.width());
     let h = f64::from(grid.height());
     if w * cell_size.x == h * cell_size.y {
-        let spec = TileGridSpec::new(origin.as_dvec2().to_array(), w * cell_size.x);
+        let spec = TileGridSpec::new(origin.to_array(), w * cell_size.x);
         return grid
             .compile_nav_tile(u32::MAX, coord, spec, mode, profile, clearance)
             .map_err(|e| e.to_string());
@@ -416,7 +416,7 @@ fn chunk_product(
 fn owned_tile(
     product: &hodox_cook::TileBakeResult2d,
     grid: &GridNav2d,
-    origin: glam::Vec2,
+    origin: hodox::verim::DVec2,
     owner: hodox::TileOwner,
 ) -> Result<Option<hodox::TilePackage2d>, String> {
     let Some(tile) = &product.tile else {
@@ -435,8 +435,8 @@ fn owned_tile(
                 hodox::verim::DVec2::new(x, y)
             } else {
                 hodox::verim::DVec2::new(
-                    f64::from(origin.x) + (x / h) * cell_size.x,
-                    f64::from(origin.y) + (y / w) * cell_size.y,
+                    origin.x + (x / h) * cell_size.x,
+                    origin.y + (y / w) * cell_size.y,
                 )
             }
         })
@@ -668,8 +668,11 @@ impl Bridge for PartitionNav2dBridgeState {
                 nav.validate_mount(coord, &grid)
                     .map_err(|e| e.to_string())?;
                 let id = hodox::identity::TileCoord(coord.x, coord.y);
-                let product = chunk_product(&grid, id, nav.world_origin())?;
-                let package = owned_tile(&product, &grid, nav.world_origin(), owner)?;
+                let hodox_grid::GridProjection::Orthogonal { origin, .. } = nav.projection() else {
+                    return Err("partition tiles require orthogonal cells".into());
+                };
+                let product = chunk_product(&grid, id, origin)?;
+                let package = owned_tile(&product, &grid, origin, owner)?;
                 Ok(Some((coord, grid, product, package)))
             },
         )?;

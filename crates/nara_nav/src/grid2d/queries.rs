@@ -60,8 +60,8 @@ pub(super) fn buffered<T>(
 pub(super) fn walls(
     grid: &ChunkedGrid,
     projection: GridProjection,
-    min: Cell,
-    max: Cell,
+    (min, max): (Cell, Cell),
+    owned_only: bool,
     clearance: h::GridWallClearance,
     scratch: &mut GridScratch,
     out: &mut Vec<GridWallSegment>,
@@ -94,14 +94,58 @@ pub(super) fn walls(
         scratch,
         out,
     )?;
-    out.retain_mut(|wall| clip(wall, lo, hi));
+    let inside =
+        |cell: Cell| (min.x..=max.x).contains(&cell.x) && (min.y..=max.y).contains(&cell.y);
+    let low = DVec2::new(min.x.into(), min.y.into());
+    let high = DVec2::new(f64::from(max.x) + 1., f64::from(max.y) + 1.);
+    out.retain_mut(|wall| {
+        // Hex edges are never merged. Include shared edges whole, even when
+        // only the solid side touches the query.
+        let ends = [wall.start, wall.end];
+        let logical = match projection {
+            GridProjection::Orthogonal {
+                origin,
+                cell_size: s,
+            } => ends.map(|v| {
+                let p = v - origin;
+                DVec2::new(p.x / s.x, p.y / s.y)
+            }),
+            GridProjection::IsoDiamond {
+                origin,
+                tile_size: s,
+            } => ends.map(|v| {
+                let p = v - origin;
+                let (x, y) = (p.x / s.x, p.y / s.y);
+                DVec2::new(y + x, y - x)
+            }),
+            GridProjection::HexPointy { .. } | GridProjection::HexFlat { .. } => {
+                let d = wall.end - wall.start;
+                let mid = wall.start + d * 0.5;
+                let offset = DVec2::new(-d.y, d.x) * 0.1;
+                return projection.world_to_cell(mid + offset).is_some_and(inside)
+                    || (!owned_only && projection.world_to_cell(mid - offset).is_some_and(inside));
+            }
+        };
+        // All square endpoints originate at integral logical vertices.
+        let [a, b] = logical.map(|p| DVec2::new(p.x.round(), p.y.round()));
+        if owned_only {
+            let d = b - a;
+            if (a.x == low.x && d.y > 0.)
+                || (a.x == high.x && d.y < 0.)
+                || (a.y == low.y && d.x < 0.)
+                || (a.y == high.y && d.x > 0.)
+            {
+                return false;
+            }
+        }
+        clip(wall, a, b, low, high)
+    });
     Ok(())
 }
 
-// Liang-Barsky clipping retains the original walkable-left orientation.
-fn clip(wall: &mut GridWallSegment, lo: DVec2, hi: DVec2) -> bool {
-    let a = wall.start;
-    let d = wall.end - a;
+// Clip in logical space, applying the same parameters to the directed world edge.
+fn clip(wall: &mut GridWallSegment, a: DVec2, b: DVec2, lo: DVec2, hi: DVec2) -> bool {
+    let d = b - a;
     let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
     for (p, q) in [
         (-d.x, a.x - lo.x),
@@ -120,6 +164,8 @@ fn clip(wall: &mut GridWallSegment, lo: DVec2, hi: DVec2) -> bool {
     if enter >= exit {
         return false;
     }
+    let a = wall.start;
+    let d = wall.end - a;
     if enter > 0. {
         wall.start = a + d * enter;
     }
@@ -273,8 +319,8 @@ impl GridNav2d {
         walls(
             &self.grid,
             self.projection(),
-            min.graph(),
-            max.graph(),
+            (min.graph(), max.graph()),
+            false,
             clearance,
             scratch,
             out,
@@ -295,12 +341,7 @@ impl GridNav2d {
         rule: &dyn GridRule,
         scratch: &mut GridScratch,
     ) -> Result<FlowField2d, GridError> {
-        let mut out = FlowField2d {
-            layout: self.layout,
-            area_mask: 0,
-            field: GridFlowField::with_capacity(scratch.capacity()),
-            seeds: Vec::with_capacity(goals.len()),
-        };
+        let mut out = FlowField2d::with_capacity(self, goals.len());
         self.build_flow_field_with_rule_into(goals, rule, scratch, &mut out)?;
         Ok(out)
     }
@@ -347,6 +388,19 @@ pub struct FlowField2d {
     seeds: Vec<Cell>,
 }
 impl FlowField2d {
+    /// Reserve one entry per cell and room for up to max_goals simultaneous seeds.
+    pub fn with_capacity(grid: &GridNav2d, max_goals: usize) -> Self {
+        Self {
+            layout: grid.layout,
+            area_mask: 0,
+            field: GridFlowField::with_capacity(grid.width() as usize * grid.height() as usize),
+            seeds: Vec::with_capacity(max_goals),
+        }
+    }
+    pub(crate) fn matches_grid(&self, grid: &GridNav2d) -> bool {
+        self.layout.matches(grid.layout)
+    }
+
     pub fn as_hodox_flow_field(&self) -> &GridFlowField {
         &self.field
     }
@@ -367,14 +421,17 @@ impl FlowField2d {
             .map_or(Vec2::ZERO, |c| self.sample_direction(c))
     }
     pub fn sample_blended_world_direction(&self, grid: &GridNav2d, world_pos: Vec2) -> Vec2 {
-        let dir = h::sample_flow_direction(
+        let dir = self.sample_blended(grid, DVec2::new(world_pos.x.into(), world_pos.y.into()));
+        Vec2::new(dir.x, dir.y)
+    }
+    pub(crate) fn sample_blended(&self, grid: &GridNav2d, world: DVec2) -> h::verim::Vec2 {
+        h::sample_flow_direction(
             &self.field,
             &grid.grid,
             grid.projection(),
-            DVec2::new(world_pos.x.into(), world_pos.y.into()),
+            world,
             self.area_mask,
-        );
-        Vec2::new(dir.x, dir.y)
+        )
     }
     pub fn integration_cost(&self, cell: GridCell) -> Option<u32> {
         if !self.layout.contains(cell) {
@@ -393,10 +450,12 @@ fn parametric_clip_preserves_slopes_and_rejects_corner_only_contacts() {
         end: DVec2::new(3., 2.),
         clearance: h::GridWallClearance::SolidBoundary,
     };
-    assert!(clip(&mut edge, DVec2::ZERO, DVec2::splat(1.)));
+    let (a, b) = (edge.start, edge.end);
+    assert!(clip(&mut edge, a, b, DVec2::ZERO, DVec2::splat(1.)));
     assert_eq!(edge.start, DVec2::new(0., 0.5));
     assert_eq!(edge.end, DVec2::new(1., 1.));
     edge.start = DVec2::new(-1., 1.);
     edge.end = DVec2::new(1., -1.);
-    assert!(!clip(&mut edge, DVec2::ZERO, DVec2::splat(1.)));
+    let (a, b) = (edge.start, edge.end);
+    assert!(!clip(&mut edge, a, b, DVec2::ZERO, DVec2::splat(1.)));
 }

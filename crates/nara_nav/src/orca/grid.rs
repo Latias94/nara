@@ -20,45 +20,63 @@ pub fn grid_wall_to_avoid(wall: GridWallSegment, origin: DVec2) -> Result<WallSe
     ))
 }
 
-/// Reusable ORCA work buffers for a crowd in the grid's world frame. Rebuild
-/// the scene when walls or passive bodies move. Each step uses one frozen peer
-/// snapshot and does not allocate within the prepared agent capacity.
+struct Motion {
+    cost: Option<u64>,
+    speed: f64,
+    preferred: Vec2,
+    priority: u8,
+}
+
+/// Reusable ORCA buffers. All agents in a step see the same frozen peer state.
 #[derive(Default)]
 pub struct GridCrowd2d {
+    origin: DVec2,
     scene: PreparedAvoidScene,
     walls: Vec<WallSegment>,
     peers: Vec<AvoidNeighbor>,
     outcomes: Vec<AvoidOutcome>,
-    preferred: Vec<Vec2>,
+    motion: Vec<Motion>,
+    indices: Vec<usize>,
     scratch: AvoidScratch,
+    max_agents: usize,
 }
 
 impl GridCrowd2d {
+    /// Walls are in world coordinates. Supply passive bodies and agents relative
+    /// to origin. Rebuild when the frame, walls or passive bodies change.
     pub fn prepare(
         &mut self,
         walls: &[GridWallSegment],
+        origin: DVec2,
         passive: &[PassiveObstacle],
         max_agents: usize,
     ) -> Result<(), AvoidError> {
+        if !origin.is_finite() {
+            return Err(AvoidError::InvalidInput);
+        }
         self.walls.clear();
         for &wall in walls {
-            self.walls.push(grid_wall_to_avoid(wall, DVec2::ZERO)?);
+            self.walls.push(grid_wall_to_avoid(wall, origin)?);
         }
         self.scene.rebuild(passive, &self.walls)?;
+        self.origin = origin;
+        self.max_agents = max_agents;
         self.scene
             .reserve_scratch(&mut self.scratch, max_agents.saturating_sub(1));
         self.peers.clear();
         self.peers.reserve(max_agents);
         self.outcomes.clear();
         self.outcomes.reserve(max_agents);
-        self.preferred.clear();
-        self.preferred.reserve(max_agents);
+        self.motion.clear();
+        self.motion.reserve(max_agents);
+        self.indices.clear();
+        self.indices.reserve(max_agents);
         Ok(())
     }
 
-    /// Update positions and velocities simultaneously. Flow replaces preferred
-    /// velocity and priority. Closer agents yield less. Infeasible agents stay
-    /// put instead of applying an unverified fallback. Errors leave inputs intact.
+    /// Integrate a simultaneous step without allocating. Goal occupants yield to
+    /// approaching agents. Infeasible solves apply the speed-limited recovery
+    /// velocity. Invalid inputs (including different layouts) leave agents intact.
     pub fn step(
         &mut self,
         grid: &GridNav2d,
@@ -66,52 +84,108 @@ impl GridCrowd2d {
         agents: &mut [AvoidAgentInput],
         dt: f32,
     ) -> Result<&[AvoidOutcome], AvoidError> {
-        if !dt.is_finite() || dt <= 0. {
+        if !dt.is_finite() || dt <= 0. || !flow.matches_grid(grid) {
             return Err(AvoidError::InvalidInput);
         }
-        let count = agents.len();
-        if count > self.peers.capacity()
-            || count > self.outcomes.capacity()
-            || count > self.preferred.capacity()
-        {
+        if agents.len() > self.max_agents {
             return Err(AvoidError::ScratchTooSmall);
         }
-        self.peers.clear();
         self.outcomes.clear();
-        self.preferred.clear();
-        for input in agents.iter() {
-            let p = input.agent.position;
-            let cost = grid
-                .world_to_cell(glam::Vec2::new(p.x, p.y))
-                .and_then(|c| flow.integration_cost(c));
-            let priority = cost.map_or(0, |c| (2550 / (10 + u64::from(c))) as u8);
-            self.peers.push(input.agent.priority(priority));
+        self.motion.clear();
+        self.indices.clear();
+        self.indices.extend(0..agents.len());
+        // Validate identity globally, including peers excluded by the broad phase.
+        self.indices.sort_unstable_by_key(|&i| agents[i].agent.id);
+        if self
+            .indices
+            .windows(2)
+            .any(|w| agents[w[0]].agent.id == agents[w[1]].agent.id)
+        {
+            return Err(AvoidError::InvalidInput);
         }
+        let mut min_cost = u64::MAX;
+        let mut max_speed = 0_f64;
+        let mut max_radius = 0_f64;
+        for input in agents.iter() {
+            let a = input.agent;
+            let world = self.origin + DVec2::from(a.position);
+            let cost = grid
+                .projection()
+                .world_to_cell(world)
+                .and_then(|c| flow.as_hodox_flow_field().integration_cost(c));
+            let active = cost.filter(|&c| c > 0 && input.speed_limit > 0.);
+            let preferred = if let Some(c) = active {
+                min_cost = min_cost.min(c);
+                flow.sample_blended(grid, world) * input.speed_limit
+            } else {
+                Vec2::ZERO
+            };
+            let speed = f64::from(a.max_speed).max(DVec2::from(a.velocity).length());
+            max_speed = max_speed.max(speed);
+            max_radius = max_radius.max(a.radius.into());
+            self.motion.push(Motion {
+                cost: active,
+                speed,
+                preferred,
+                priority: 0,
+            });
+        }
+        for motion in &mut self.motion {
+            if let Some(cost) = motion.cost {
+                motion.priority = 255 - ((cost - min_cost) / 10).min(254) as u8;
+            }
+        }
+        // Sort once along X, then test disc reach before Hodox sorts each
+        // neighborhood. The owner's horizon also bounds reciprocal horizons.
+        let x = |i: usize| f64::from(agents[i].agent.position.x);
+        self.indices
+            .sort_unstable_by(|&i, &j| x(i).total_cmp(&x(j)));
         for (i, &input) in agents.iter().enumerate() {
-            let p = input.agent.position;
-            let d = flow.sample_blended_world_direction(grid, glam::Vec2::new(p.x, p.y));
+            let a = input.agent;
+            let motion = &self.motion[i];
             let request = input
-                .priority(self.peers[i].priority)
-                .preferred_velocity(Vec2::new(d.x, d.y) * input.speed_limit);
-            self.peers.swap(i, count - 1);
-            let outcome = self.scene.solve_orca_agent(
+                .priority(motion.priority)
+                .preferred_velocity(motion.preferred);
+            let horizon = f64::from(a.horizon);
+            let reach = f64::from(a.radius) + horizon * motion.speed;
+            let window = reach + (max_radius + horizon * max_speed);
+            let start = self.indices.partition_point(|&j| x(j) - x(i) < -window);
+            self.peers.clear();
+            for &j in &self.indices[start..] {
+                if x(j) - x(i) > window {
+                    break;
+                }
+                if i == j {
+                    continue;
+                }
+                let b = agents[j].agent;
+                let limit = reach + (f64::from(b.radius) + horizon * self.motion[j].speed);
+                if (DVec2::from(a.position) - DVec2::from(b.position)).length_squared()
+                    <= limit * limit
+                {
+                    self.peers.push(b.priority(self.motion[j].priority));
+                }
+            }
+            self.outcomes.push(self.scene.solve_orca_agent(
                 &request,
-                &self.peers[..count - 1],
+                &self.peers,
                 dt,
                 &mut self.scratch,
-            )?;
-            self.peers.swap(i, count - 1);
-            self.preferred.push(request.preferred_velocity);
-            self.outcomes.push(outcome);
+            )?);
         }
         for (i, input) in agents.iter_mut().enumerate() {
-            let peer = self.peers[i];
-            let result = &self.outcomes[i];
-            input.preferred_velocity = self.preferred[i];
-            input.agent.priority = peer.priority;
-            input.agent.velocity = match *result {
+            input.preferred_velocity = self.motion[i].preferred;
+            input.agent.priority = self.motion[i].priority;
+            input.agent.velocity = match self.outcomes[i] {
                 AvoidOutcome::Feasible(v) => v,
-                AvoidOutcome::Infeasible { .. } => Vec2::ZERO,
+                AvoidOutcome::Infeasible { fallback, .. } => {
+                    let speed = DVec2::from(fallback).length();
+                    if speed > f64::from(input.speed_limit) {
+                        fallback * (f64::from(input.speed_limit) / speed) as f32
+                    } else {
+                        fallback
+                    }
+                }
             };
             input.agent.position += input.agent.velocity * dt;
         }

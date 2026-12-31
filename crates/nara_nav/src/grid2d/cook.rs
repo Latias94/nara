@@ -23,8 +23,8 @@ impl GridNav2d {
                 .filter(|d| d.is_passable(mask))
                 .map(|d| (d.area_mask, d.cost))
         };
-        // Reserve a single-bit area's own index first. Prefer its default cost
-        // if present, then assign additional classes in sorted order.
+        // Only canonical single-bit terrain at the default cost owns a low ID.
+        // Allocate variants in sorted order, spilling only after 32 extra classes.
         let mut classes = BTreeMap::new();
         for key in (0..width * height).filter_map(data) {
             classes.insert(key, None);
@@ -39,17 +39,13 @@ impl GridNav2d {
                 used |= u64::from(bits);
             }
         }
-        for (&(bits, _), id) in &mut classes {
-            if bits.is_power_of_two() && used & u64::from(bits) == 0 {
-                *id = NavAreaId::new(bits.trailing_zeros() as u8);
-                used |= u64::from(bits);
-            }
-        }
+        let mut extras = (32..AREA_COUNT)
+            .chain(0..32)
+            .filter(|&slot| used & (1u64 << slot) == 0);
         let mut costs = [1.; AREA_COUNT];
         for (&(_, cost), id) in &mut classes {
             let area = id.get_or_insert_with(|| {
-                let slot = used.trailing_ones();
-                used |= 1 << slot;
+                let slot = extras.next().expect("class count fits area table");
                 NavAreaId::new(slot as u8).unwrap()
             });
             costs[area.index()] = f64::from(cost) / 10.;
@@ -70,8 +66,8 @@ impl GridNav2d {
     }
 
     /// Compile admitted (area mask, entry cost) pairs into up to 64 distinct areas.
-    /// A cost of 10 is unit cost. Single-bit masks retain their bit index when
-    /// unambiguous. Additional IDs are local to the product. Hex and diamond
+    /// Single-bit masks at cost 10 retain their bit index. Additional IDs are
+    /// product-local, using 32..64 before vacant low IDs. Hex and diamond
     /// sources use Hodox's indexed per-cell slicer regardless of merge mode.
     pub fn compile_nav_mesh(
         &self,
