@@ -194,3 +194,135 @@ fn policy_round_trips_with_overrides() {
         EffectDegradationConfig::default()
     );
 }
+
+#[test]
+fn world_helper_refreshes_both_live_ceilings_on_a_saved_snapshot() {
+    let mut world = World::new();
+    let snapshot = desktop();
+    ResolvedRenderConfig::init_effects(&mut world);
+    world.insert_resource(RenderQualityTier::Low);
+    let low = snapshot.observe_effects(&mut world, Nominal, Some(10_000), false);
+    assert!(!low.allow_ssr && !low.allow_godrays && !low.allow_planar_reflections);
+    world.insert_resource(RenderQualityTier::Ultra);
+    let mut budget = snapshot.memory;
+    budget.allow_ssr_with_msaa = false;
+    world.insert_resource(budget);
+    assert!(
+        !snapshot
+            .observe_effects(&mut world, Nominal, None, true)
+            .allow_ssr
+    );
+    assert!(
+        snapshot
+            .observe_effects(&mut world, Nominal, None, false)
+            .allow_ssr
+    );
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn policy_rejects_typos_and_replaces_the_entire_ladder() {
+    let parse = serde_json::from_str::<EffectDegradationConfig>;
+    for invalid in [
+        r#"{"sustained_frames":1}"#,
+        r#"{"steps":[{},{},{},{"disable_blom":true}]}"#,
+        r#"{"steps":[{}]}"#,
+        r#"{"steps":[]}"#,
+    ] {
+        assert!(parse(invalid).is_err(), "{invalid}");
+    }
+    let partial = parse(r#"{"step_down_frames":1}"#).unwrap();
+    assert_eq!(partial.step_down_frames, 1);
+    assert_eq!(partial.steps, EffectDegradationConfig::default().steps);
+    let replacement = parse(r#"{"steps":[{},{},{},{"disable_bloom":true}]}"#).unwrap();
+    let result = replacement.resolve(4, &desktop(), true);
+    assert!(result.allow_ssr && result.allow_volumetrics && !result.allow_bloom);
+    assert_eq!(result.shadow_scale_multiplier, 1.0);
+}
+
+#[test]
+fn closed_loop_ssr_relapses_double_the_wait_and_stable_recovery_forgives_them() {
+    let mut profile = desktop();
+    profile.quality = RenderQualityTier::Ultra;
+    let mut drs = crate::DynamicResolutionController::default();
+    let mut policy = profile.quality.dynamic_resolution_defaults();
+    policy.enabled = true;
+    let config = EffectDegradationConfig::default();
+    let mut controller = EffectDegradationController::default();
+    let mut effects = config.resolve(0, &profile, true);
+    let mut healthy = 0;
+    let mut upgrades = 0u32;
+    for _ in 0..6000 {
+        let scale = drs.current_scale();
+        let cost = if effects.allow_ssr { 21.0 } else { 11.0 };
+        let scale = drs.record_gpu_frame_ms(&policy, cost * scale * scale);
+        let bps = (scale * 10_000.).round() as u16;
+        healthy = if !effects.allow_ssr && bps >= config.step_up_drs_bps {
+            healthy + 1
+        } else {
+            0
+        };
+        let next = controller.observe(&config, &profile, Nominal, Some(bps), true);
+        assert!(next.level <= 1);
+        if next.allow_ssr && !effects.allow_ssr {
+            assert_eq!(healthy, config.cooldown_frames << upgrades.min(3u32));
+            upgrades += 1;
+            if upgrades == 5 {
+                break;
+            }
+        }
+        effects = next;
+    }
+    assert_eq!(upgrades, 5);
+    assert_eq!(controller.retries, [3, 0, 0, 0]);
+    let mut changed = controller;
+    changed.observe(&config, &desktop(), Nominal, None, true);
+    assert_eq!(changed.retries, [0; 4]);
+    for _ in 0..config.cooldown_frames - 1 {
+        controller.observe(&config, &profile, Nominal, Some(10_000), true);
+    }
+    assert_eq!(controller.retries[0], 3);
+    controller.observe(&config, &profile, Nominal, Some(10_000), true);
+    assert_eq!(controller.retries, [0; 4]);
+}
+
+#[test]
+fn relapse_history_is_local_to_one_boundary_and_expires_without_penalizing_late_load() {
+    let config = EffectDegradationConfig {
+        step_down_frames: 1,
+        cooldown_frames: 3,
+        ..Default::default()
+    };
+    let mut controller = EffectDegradationController::default();
+    let sample = |controller: &mut EffectDegradationController, bps| {
+        controller
+            .observe(&config, &desktop(), Nominal, Some(bps), true)
+            .level
+    };
+    for (bps, level) in [
+        (8000, 1),
+        (8000, 2),
+        (10000, 2),
+        (10000, 2),
+        (10000, 1),
+        (8000, 2),
+    ] {
+        assert_eq!(sample(&mut controller, bps), level);
+    }
+    assert_eq!(controller.retries, [0, 1, 0, 0]);
+    let mut reset = controller;
+    reset.reset();
+    assert_eq!(reset.retries, [0; 4]);
+    for expected in [2, 2, 2, 2, 2, 1] {
+        assert_eq!(sample(&mut controller, 10000), expected);
+    }
+    for _ in 0..3 {
+        assert_eq!(sample(&mut controller, 9000), 1);
+    }
+    assert_eq!(sample(&mut controller, 8000), 2);
+    assert_eq!(controller.retries, [0, 1, 0, 0]);
+    for expected in [2, 2, 2, 2, 2, 1, 1, 1, 0] {
+        assert_eq!(sample(&mut controller, 10000), expected);
+    }
+    assert_eq!(controller.retries, [0; 4]);
+}

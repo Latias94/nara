@@ -4,8 +4,12 @@ use nara::{
     core::camera::rh::view::look_to_mat4,
     ecs::{bevy_ecs::schedule::common_conditions::on_message, schedule::IntoScheduleConfigs},
     prelude::*,
-    render_wgpu::post_process::{BloomMode, BloomSettings, HdrSettings},
-    render3d::{Fog3d, FogMode3d, GtaoSettings, SsrSettings},
+    render_core::ViewPipelineId,
+    render_wgpu::{
+        RenderPassRegistry,
+        post_process::{BloomMode, BloomSettings, HdrSettings},
+    },
+    render3d::{Fog3d, FogMode3d, Gpu3dPass, GtaoSettings, SsrSettings},
 };
 
 use crate::{
@@ -20,6 +24,8 @@ mod music;
 pub(crate) use music::MIX;
 mod outline;
 mod quality;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use quality::GateFog;
 mod vault;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +43,14 @@ pub(crate) const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z +
 const TERMINAL_SIZE: Vec2 = Vec2::new(1.52, 0.76);
 
 pub(crate) fn install(app: &mut App, target: RenderTarget, audio: bool) -> GameResult<()> {
+    // Skin the small pilot rig in the vertex shader. Compute pre-skinning
+    // creates two bind groups per primitive every frame for this six-part rig.
+    app.world_mut()?
+        .get_non_send_mut::<RenderPassRegistry>()
+        .ok_or("Relay Vault needs the 3D render pass registry")?
+        .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+        .ok_or("Relay Vault needs the stock 3D view pass")?
+        .set_pre_skin_enabled(false);
     let camera = install_camera(app, target)?;
     vault::install(app)?;
     hud::install(app, target)?;

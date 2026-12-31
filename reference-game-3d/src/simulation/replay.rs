@@ -396,6 +396,8 @@ fn display_quality_and_pressure_leave_every_fixed_digest_unchanged() -> GameResu
     let source = crate::test_support::cooked_room()?;
     let mut baseline = app(&source)?;
     let mut live = app(&source)?;
+    crate::presentation::install_camera(&mut baseline, RenderTarget::PrimaryWindow)?;
+    baseline.insert_resource(RenderQualityTier::Ultra)?;
     let camera = crate::presentation::install_camera(&mut live, RenderTarget::PrimaryWindow)?;
     live.insert_resource(RenderQualityTier::Ultra)?;
     for frame in 0..72 {
@@ -463,6 +465,102 @@ fn display_quality_and_pressure_leave_every_fixed_digest_unchanged() -> GameResu
             world.resource::<ShadowConfig3d>().cascade_resolution,
             (1024.0 * tier.shadow_resolution_scale() * scale) as u32
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn full_escape_replays_identically_across_display_policy_changes() -> GameResult<()> {
+    use super::{STEP, drive_escape};
+    use nara::{
+        core::MemoryPressureLevel,
+        prelude::{RenderQualityTier, RenderTarget},
+        render_host::desktop::DesktopGpuHealth,
+        render_wgpu::RenderMemoryPressure,
+    };
+    let source = crate::test_support::cooked_room()?;
+    let metadata = metadata(&source, "display-cadence".into())?;
+    let install = || -> GameResult<App> {
+        let mut game = app(&source)?;
+        crate::presentation::install_camera(&mut game, RenderTarget::PrimaryWindow)?;
+        game.insert_resource(RenderQualityTier::High)?;
+        Ok(game)
+    };
+    let record = |adaptive: bool| -> GameResult<_> {
+        let mut game = install()?;
+        game.world_mut()?
+            .resource_mut::<FixedInputReplay>()
+            .start_recording_with_metadata(observe, metadata.clone())?;
+        let mut frame = 0;
+        let mut pulse = None;
+        drive_escape(&mut game, |game, mut ticks| {
+            while ticks > 0 {
+                // Exercise retained input across a zero-step frame and batches of two ticks.
+                let count = match frame % 4 {
+                    0 => 0,
+                    1 => ticks.min(2),
+                    _ => 1,
+                };
+                if adaptive {
+                    let world = game.world_mut()?;
+                    *world.resource_mut::<RenderQualityTier>() =
+                        RenderQualityTier::ALL[(frame / 48) % 4];
+                    world.resource_mut::<DesktopGpuHealth>().drs_scale =
+                        Some(if frame < 96 { 0.75 } else { 1.0 });
+                    world.resource_mut::<RenderMemoryPressure>().0 = match frame {
+                        102..=110 => MemoryPressureLevel::Elevated,
+                        141..=155 => MemoryPressureLevel::Critical,
+                        _ => MemoryPressureLevel::Nominal,
+                    };
+                }
+                let status = game.update_with_delta(STEP * count as u32)?.status;
+                assert_eq!(status.fixed_steps as usize, count);
+                if let Some(shot) = game.world().resource::<Run>().pulse {
+                    pulse = Some(shot.entity);
+                }
+                ticks -= count;
+                frame += 1;
+            }
+            Ok(())
+        })?;
+        let pulse = pulse.ok_or("missing pulse")?;
+        assert!(game.world().get_entity(pulse).is_err());
+        let log = game
+            .world_mut()?
+            .resource_mut::<FixedInputReplay>()
+            .finish_recording()
+            .unwrap();
+        Ok((log, pulse))
+    };
+    let (baseline, original_pulse) = record(false)?;
+    let (adaptive, pulse) = record(true)?;
+    assert_eq!(original_pulse, pulse);
+    assert_eq!(baseline.ticks().len(), 348);
+    assert!(baseline.ticks().iter().any(|t| t.same_frame_continuation));
+    assert!(
+        baseline
+            .ticks()
+            .iter()
+            .any(|t| !t.preceding_empty_frames.is_empty())
+    );
+    for kind in ["pulse-fired", "relay-hit", "paused", "resumed", "escaped"] {
+        assert!(
+            baseline
+                .ticks()
+                .iter()
+                .flat_map(|t| &t.sample.as_ref().unwrap().events)
+                .any(|event| event.kind == kind),
+            "{kind}"
+        );
+    }
+    let (replayed, _) = play(install()?, &adaptive, &metadata)?;
+    for log in [adaptive, replayed] {
+        assert_eq!(log.ticks().len(), baseline.ticks().len());
+        for (expected, actual) in baseline.ticks().iter().zip(log.ticks()) {
+            // RecordedTick equality includes the complete action snapshot, events,
+            // physics samples, digest, tick clock and preceding display boundaries.
+            assert_eq!(actual, expected, "fixed tick {}", expected.tick);
+        }
     }
     Ok(())
 }

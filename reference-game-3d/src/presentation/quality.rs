@@ -14,7 +14,7 @@ use crate::GameResult;
 use MemoryPressureLevel::Nominal;
 
 #[derive(Resource)]
-pub(super) struct GateFog(pub Entity);
+pub(crate) struct GateFog(pub Entity);
 
 fn customize(contract: GpuShaderContract, config: &mut ResolvedRenderConfig) {
     // The vault keeps four coverage samples. Reserve the extra reflection
@@ -99,6 +99,15 @@ fn apply_fog(world: &mut World, camera: Entity, tier: RenderQualityTier, enabled
 }
 
 pub(super) fn install(app: &mut App, camera: Entity) -> GameResult<()> {
+    // Reserve resource entities before any fixed tick can spawn a pulse. The
+    // host owns the tier until the player explicitly selects another preset.
+    let world = app.world_mut()?;
+    ResolvedRenderConfig::init_effects(world);
+    world.init_resource::<ShadowConfig3d>();
+    world.init_resource::<FramePacingConfig>();
+    world.init_resource::<HostDynamicResolutionPolicy>();
+    world.init_resource::<DesktopGpuHealth>();
+    world.init_resource::<RenderMemoryPressure>();
     // The host resolves adapter defaults on startup and again after device loss.
     app.insert_resource(RenderConfigCustomizer(Arc::new(|facts, config| {
         customize(facts.contract, config);

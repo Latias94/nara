@@ -323,10 +323,10 @@ fn run_window(
     let exit = app.run()?;
     if verify {
         if exit != AppExit::Success {
-            return Err("Relay Vault closed or timed out before it presented its scene".into());
+            return Err("Relay Vault window verification failed or was interrupted".into());
         }
         println!(
-            "Relay Vault verified screen priority, terminal occlusion, terminal activation, and eight allocation-free presentations"
+            "Relay Vault verified screen priority, terminal occlusion, terminal activation, and consecutive presentations"
         );
     }
     Ok(())
