@@ -27,6 +27,11 @@ fn verify_exit_codes_and_badges_distinguish_failures_from_tool_errors() {
         report
     };
     let before = directory_contents(root);
+    verify(&["verify", "--suite", "static", "perf"], 2);
+    let positional = verify(&["verify", "static"], 0);
+    let named = verify(&["verify", "--suite", "static"], 0);
+    assert_eq!(named["badges"], positional["badges"]);
+    assert_eq!(named["suite"], positional["suite"]);
     let checked = verify(&["check", "--scene", SCENE], 0);
     let digest = cli(root)
         .args([

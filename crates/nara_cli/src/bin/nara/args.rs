@@ -323,9 +323,13 @@ enum CliCommand {
         command: UiCommand,
     },
     /// Run static, gameplay, performance or budget checks.
+    #[command(subcommand_negates_reqs = true)]
     Verify {
+        /// Run a suite with its default options. Use a subcommand for suite-specific flags.
+        #[arg(long, required = true, value_parser = verification::suite)]
+        suite: Option<VerifySuite>,
         #[command(subcommand)]
-        command: VerifyCommand,
+        command: Option<VerifyCommand>,
     },
     /// Compare logs or run a verification probe.
     Replay {
@@ -1116,7 +1120,7 @@ pub(super) fn parse_with(
             output: absolute(out),
             check,
         },
-        CliCommand::Verify { command: a } => verify_command(a, &p, g.trusted)?,
+        CliCommand::Verify { command, suite } => verify_command(command, suite, &p, g.trusted)?,
         CliCommand::Replay { command: a } => replay_command(a, &p, g.trusted)?,
         #[cfg(feature = "delivery")]
         CliCommand::Capture { command: a } => capture_command(a, g)?,

@@ -99,13 +99,23 @@ pub(super) struct PerfArgs {
     #[arg(long)]
     baseline_draw_calls: Option<u32>,
 }
+pub(super) fn suite(name: &str) -> Result<VerifySuite, String> {
+    serde_json::from_value(serde_json::Value::String(name.into())).map_err(|e| e.to_string())
+}
+
 pub(super) fn verify_command(
-    a: VerifyCommand,
+    command: Option<VerifyCommand>,
+    suite: Option<VerifySuite>,
     p: &Path,
     trusted: bool,
 ) -> Result<Command, ParseError> {
-    let (suite, game, perf, common) = match a {
-        VerifyCommand::Static { scene } => (
+    if command.is_some() && suite.is_some() {
+        return Err(ParseError::Usage(
+            "--suite conflicts with a verify subcommand".into(),
+        ));
+    }
+    let (suite, game, perf, common) = match command {
+        Some(VerifyCommand::Static { scene }) => (
             VerifySuite::Static,
             Game::default(),
             PerfArgs::default(),
@@ -117,12 +127,14 @@ pub(super) fn verify_command(
                 ..Default::default()
             },
         ),
-        VerifyCommand::Gameplay { game, common } => {
+        Some(VerifyCommand::Gameplay { game, common }) => {
             (VerifySuite::Gameplay, game, PerfArgs::default(), common)
         }
-        VerifyCommand::Perf { perf, common } => (VerifySuite::Perf, Game::default(), perf, common),
-        VerifyCommand::All { game, perf, common } => (VerifySuite::All, game, perf, common),
-        VerifyCommand::Budget(runtime) => (
+        Some(VerifyCommand::Perf { perf, common }) => {
+            (VerifySuite::Perf, Game::default(), perf, common)
+        }
+        Some(VerifyCommand::All { game, perf, common }) => (VerifySuite::All, game, perf, common),
+        Some(VerifyCommand::Budget(runtime)) => (
             VerifySuite::Budget,
             Game::default(),
             PerfArgs::default(),
@@ -131,6 +143,19 @@ pub(super) fn verify_command(
                 runtime,
             },
         ),
+        None => {
+            let suite =
+                suite.ok_or_else(|| ParseError::Usage("missing verification suite".into()))?;
+            (
+                suite,
+                Game::default(),
+                PerfArgs::default(),
+                Common {
+                    budget: suite == VerifySuite::Budget,
+                    ..Default::default()
+                },
+            )
+        }
     };
     let x = common.runtime;
     if suite == VerifySuite::Budget && x.budget_report.is_some() && x.helper.is_some() {
