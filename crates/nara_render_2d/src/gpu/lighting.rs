@@ -51,23 +51,16 @@ impl LightingTier {
         Self::select(&limits, &caps, |f| admission::formats(gpu, f))
     }
 
-    fn select(
+    pub(in crate::gpu) fn select(
         limits: &wgpu::Limits,
         caps: &nara_render_core::gpu::DeviceCapabilityLimits,
         formats: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
     ) -> Self {
         if limits
-            .max_uniform_buffer_binding_size
-            .min(limits.max_buffer_size)
-            < u64::from(crate::material::__STOCK_VIEW_UNIFORM_BYTES)
-        {
-            return Self::Unlit;
-        }
-        if limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size)
             >= resources::LIGHT_BYTES
-            && pipelines::forward_supported(Self::Tiled, caps)
+            && super::sprite_tile::forward_supported(Self::Tiled, limits, caps)
             && pipelines::tiled_supported(caps, &formats)
         {
             Self::Tiled
@@ -83,7 +76,18 @@ impl LightingTier {
         caps: &nara_render_core::gpu::DeviceCapabilityLimits,
         formats: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
     ) -> bool {
-        pipelines::forward_supported(Self::Raster, caps)
+        super::sprite_tile::forward_supported(Self::Raster, limits, caps)
+            && Self::raster_records_supported(limits, formats)
+    }
+
+    fn raster_records_supported(
+        limits: &wgpu::Limits,
+        formats: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
+    ) -> bool {
+        limits
+            .max_uniform_buffer_binding_size
+            .min(limits.max_buffer_size)
+            >= resources::LIGHTING_UNIFORM_BYTES
             && limits.max_texture_dimension_2d >= resources::GEOMETRY_RECORD_WIDTH
             && formats(wgpu::TextureFormat::Rgba32Uint)
                 .allowed_usages
@@ -101,6 +105,28 @@ impl LightingTier {
                 admission::formats(gpu, f)
             })
         })
+    }
+
+    // Standalone compositing draws a fullscreen triangle and needs no mesh vertex storage.
+    fn for_composite(
+        gpu: &nara_render_core::gpu::GpuContext,
+        view: &ExtractedView,
+        lighting: &LightingSnapshot2d,
+    ) -> Self {
+        let tier = Self::for_view(gpu, view, lighting);
+        if tier != Self::Unlit {
+            return tier;
+        }
+        let limits = gpu.device().limits();
+        if cookies::atlas_format(gpu).is_some()
+            && Self::raster_records_supported(&limits, |f| gpu.format_features(f))
+            && resources::raster_view_fits(&limits, lighting.selected_occluders(true))
+            && pipelines::raster_composite_supported(&admission::limits(gpu))
+        {
+            Self::Raster
+        } else {
+            Self::Unlit
+        }
     }
 
     fn with_view_limits(
@@ -294,7 +320,7 @@ impl LightPass2d {
         lighting: &LightingSnapshot2d,
     ) -> Result<(), WgpuRenderError> {
         self.ensure_epoch(context.epoch);
-        let tier = LightingTier::for_view(context.gpu_context(), view, lighting);
+        let tier = LightingTier::for_composite(context.gpu_context(), view, lighting);
         validate_layers(context.target, view, &layers, tier)?;
         if tier == LightingTier::Unlit {
             pipelines::UnlitComposite::admit(context.gpu_context(), context.target.format)?;
@@ -309,7 +335,7 @@ impl LightPass2d {
             tier,
             layers.separate_alpha,
         )?;
-        let prepared = self.prepare_view(context, view, lighting, layers.shadow.take())?;
+        let prepared = self.prepare_view(context, view, lighting, tier, layers.shadow.take())?;
         self.composite_prepared(context, view, &layers, &prepared)
     }
 
@@ -319,11 +345,11 @@ impl LightPass2d {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         lighting: &LightingSnapshot2d,
+        tier: LightingTier,
         shadow_views: Option<[GraphTexture<'_>; 2]>,
     ) -> Result<PreparedLighting, WgpuRenderError> {
         let rect = view.viewport;
         self.ensure_epoch(context.epoch);
-        let tier = LightingTier::for_view(context.gpu_context(), view, lighting);
         if tier == LightingTier::Unlit {
             return Err(WgpuRenderError::InvalidTarget(
                 "lighting was planned on an unsupported tier",

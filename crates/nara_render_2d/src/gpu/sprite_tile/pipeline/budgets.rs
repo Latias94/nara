@@ -26,7 +26,7 @@ fn webgpu_core_sprite_tile_mesh_skin_back_buffer_and_particle_layouts() {
         LightingTier::Raster,
         LightingTier::Unlit,
     ] {
-        for projection in projections() {
+        for projection in FORWARD_PROJECTIONS {
             let mut draw = draw(projection);
             draw.lighting_tier = tier;
             draw.with_inputs(None, CutoffMode::Constant, |_, groups, _| {
@@ -134,19 +134,98 @@ fn webgpu_core_mesh_material_alpha_and_device_limits() {
     }
 }
 
-fn projections() -> [Projection; 8] {
-    use Projection::*;
-    [
-        Clip,
-        Trail,
-        TileUniform,
-        TileImmediate,
-        Mesh,
-        SkinnedMesh,
-        MultiMesh,
-        Dynamic(nara_render_data::DynamicBlend2d::Normal),
-    ]
+#[test]
+fn selected_lighting_admits_every_stock_forward_draw() {
+    use nara_render_core::gpu::device_capability_limits;
+    use wgpu::{DownlevelFlags as F, Features, Limits};
+    let features = Features::empty();
+    let check = |limits: Limits, flags: F, expected| {
+        let caps = device_capability_limits(&limits, flags, features);
+        let tier = LightingTier::select(&limits, &caps, |f| f.guaranteed_format_features(features));
+        assert_eq!(tier, expected, "{limits:?} {flags:?}");
+        for projection in FORWARD_PROJECTIONS {
+            let mut key = draw(projection);
+            key.lighting_tier = tier;
+            let interface = key.validate_interface(None, &limits);
+            if limits.max_inter_stage_shader_variables < 8 {
+                assert!(
+                    matches!(interface, Err(WgpuRenderError::Capacity(_))),
+                    "{projection:?}"
+                );
+            }
+            if tier == LightingTier::Unlit {
+                continue;
+            }
+            interface.unwrap();
+            for normal in [false, true] {
+                key.normal_mapped = normal;
+                key.flat_lit = !normal;
+                for mode in [CutoffMode::Constant, CutoffMode::Gl] {
+                    key.with_inputs(None, mode, |target, groups, layouts| {
+                        let req = target.requirements(groups).with_vertex_layouts(layouts);
+                        assert_eq!(req.check(&caps), Ok(()), "{tier:?} {projection:?}");
+                    });
+                }
+            }
+        }
+    };
+    for (flags, tier) in [
+        (F::all(), LightingTier::Tiled),
+        (F::all() - F::COMPUTE_SHADERS, LightingTier::Raster),
+    ] {
+        for uniforms in 2..=3 {
+            for slots in 4..=8 {
+                for variables in 4..=8 {
+                    for sampled in 7..=16 {
+                        let limits = Limits {
+                            max_uniform_buffers_per_shader_stage: uniforms,
+                            max_bind_groups_plus_vertex_buffers: slots,
+                            max_inter_stage_shader_variables: variables,
+                            max_sampled_textures_per_shader_stage: sampled,
+                            ..Default::default()
+                        };
+                        let expected = if uniforms >= 3 && slots >= 8 && variables >= 8 {
+                            tier
+                        } else {
+                            LightingTier::Unlit
+                        };
+                        check(limits, flags, expected);
+                    }
+                }
+            }
+        }
+        for limits in [
+            Limits {
+                max_vertex_buffers: 3,
+                ..Default::default()
+            },
+            Limits {
+                max_vertex_attributes: 9,
+                ..Default::default()
+            },
+            Limits {
+                max_vertex_buffer_array_stride: 32,
+                ..Default::default()
+            },
+            Limits {
+                max_sampled_textures_per_shader_stage: 6,
+                ..Default::default()
+            },
+            Limits {
+                max_storage_buffers_per_shader_stage: 0,
+                ..Default::default()
+            },
+        ] {
+            check(limits, flags, LightingTier::Unlit);
+        }
+        check(
+            Limits::default(),
+            flags - F::VERTEX_STORAGE,
+            LightingTier::Unlit,
+        );
+    }
 }
+
 fn draw(projection: Projection) -> DrawPipelineKey {
     DrawPipelineKey::new(
         (wgpu::TextureFormat::Rgba8Unorm, false, false),
@@ -162,7 +241,7 @@ fn adr_022_raster_and_particle_matrix() {
     use wgpu::{DownlevelFlags as F, Features};
     let features = Features::empty();
     for (name, limits) in crate::gpu::binding_budget::adapters() {
-        for projection in projections() {
+        for projection in FORWARD_PROJECTIONS {
             let mut key = draw(projection);
             let req = |key: DrawPipelineKey| {
                 key.with_inputs(None, CutoffMode::Constant, |target, groups, layouts| {

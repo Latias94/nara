@@ -779,7 +779,7 @@ fn surface_revision(
 mod layouts;
 pub(in crate::gpu) use layouts::normal_entries;
 use layouts::*;
-pub(super) use layouts::{forward_supported, tiled_supported};
+pub(super) use layouts::{raster_composite_supported, tiled_supported};
 
 #[test]
 fn surface_layout_tracks_only_sampled_map_revisions() {

@@ -19,10 +19,6 @@ fn webgpu_core_gi_checks_every_level_and_peak_bytes() {
     let check = |limits: &wgpu::Limits| fits(limits, field, base, &gi);
     assert!(check(&core));
     let mut limits = core.clone();
-    limits.max_sampled_textures_per_shader_stage = 14;
-    assert!(!check(&limits));
-    limits.max_sampled_textures_per_shader_stage = 15;
-    assert!(check(&limits));
     limits.max_texture_array_layers = 255;
     assert!(!check(&limits));
     limits = core.clone();
@@ -33,6 +29,28 @@ fn webgpu_core_gi_checks_every_level_and_peak_bytes() {
     assert!(!check(&limits));
     gi.budget.bytes_per_view = area(field) * 64;
     assert!(!fits(&core, field, base, &gi));
+}
+
+#[test]
+fn stock_gi_fits_without_reserving_custom_material_textures() {
+    let formats = |f: TextureFormat| f.guaranteed_format_features(wgpu::Features::empty());
+    for sampled in 7..=14 {
+        let limits = wgpu::Limits {
+            max_sampled_textures_per_shader_stage: sampled,
+            ..Default::default()
+        };
+        let caps = nara_render_core::gpu::device_capability_limits(
+            &limits,
+            wgpu::DownlevelFlags::all(),
+            wgpu::Features::empty(),
+        );
+        assert_eq!(
+            LightingTier::select(&limits, &caps, formats),
+            LightingTier::Tiled
+        );
+        assert_eq!(admit(&caps, formats), Ok(()));
+        assert!(fits(&limits, [128, 128], [64, 64], &GiCapture::default()));
+    }
 }
 
 #[test]

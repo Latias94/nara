@@ -17,18 +17,15 @@ pub(super) fn limits(gpu: &GpuContext) -> DeviceCapabilityLimits {
 
 // Match WGPU's device-effective format table, including downlevel backends.
 pub(super) fn formats(gpu: &GpuContext, format: TextureFormat) -> wgpu::TextureFormatFeatures {
-    let features = gpu.device().features();
-    let adapter = gpu.adapter();
-    if features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-        || !adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
-    {
-        adapter.get_texture_format_features(format)
-    } else {
-        format.guaranteed_format_features(features)
+    gpu.format_features(format)
+}
+
+// VertexOutput and ParticleOutput both declare @location(7).
+pub(super) fn inter_stage(limits: &wgpu::Limits) -> Result<(), WgpuRenderError> {
+    if limits.max_inter_stage_shader_variables < 8 {
+        return Err(WgpuRenderError::Capacity("2D inter-stage variables"));
     }
+    Ok(())
 }
 
 pub(super) fn raster(
@@ -45,7 +42,11 @@ pub(super) fn raster(
 }
 
 pub(super) fn blendable(gpu: &GpuContext, format: TextureFormat) -> Result<(), WgpuRenderError> {
-    if !formats(gpu, format)
+    check_blendable(formats(gpu, format))
+}
+
+pub(super) fn check_blendable(caps: wgpu::TextureFormatFeatures) -> Result<(), WgpuRenderError> {
+    if !caps
         .flags
         .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
     {

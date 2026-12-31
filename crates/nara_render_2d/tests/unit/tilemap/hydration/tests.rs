@@ -383,10 +383,10 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
     assert_eq!(map.tile_size, Vec2::ONE);
     assert!(map.get_cell(TileCoord::new(0, 0)).is_some());
     let tracked = world.get::<HydratedTilemap>(late_insert).unwrap();
-    assert!(tracked.generated.is_none() && tracked.applied.is_some() && !tracked.grid_changed);
+    assert!(tracked.generated.is_none() && tracked.published.is_some() && !tracked.grid_changed);
     for entity in [provided, generated, replaced, deferred] {
         let tracked = world.get::<HydratedTilemap>(entity).unwrap();
-        assert!(tracked.applied.is_some());
+        assert!(tracked.published.is_some());
         let map = world.get::<Tilemap>(entity).unwrap();
         assert_eq!(
             map.get_cell(TileCoord::new(0, 0)),

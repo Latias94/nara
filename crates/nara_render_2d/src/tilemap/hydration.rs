@@ -208,7 +208,6 @@ impl ImageRequest {
 struct HydratedTilemap {
     published: Option<PublishedTileset>,
     candidate: Option<CandidateTileset>,
-    applied: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     rejected: Option<(Handle<TileSetAsset>, AssetSlotRevision)>,
     grid_changed: bool,
     orientation_revision: Option<Tick>,
@@ -559,7 +558,6 @@ fn apply_hydration(
         tracked.intent_revision = intent_revision;
         tracked.intent_cells = intent_cells;
         tracked.source_revision = Some(source_revision);
-        tracked.applied = Some((handle, revision));
         tracked.published = Some(PublishedTileset {
             tileset: handle,
             tileset_revision: revision,

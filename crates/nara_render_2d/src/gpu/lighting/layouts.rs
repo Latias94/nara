@@ -92,12 +92,9 @@ pub(super) fn shadow_entries() -> (
     )
 }
 
-// A forward multi-mesh binds both the dynamic view and the per-draw lighting uniform.
-pub(in crate::gpu::lighting) fn forward_supported(
-    tier: LightingTier,
-    caps: &DeviceCapabilityLimits,
-) -> bool {
-    crate::gpu::sprite_tile::forward_requirements(tier)
+pub(in crate::gpu::lighting) fn raster_composite_supported(caps: &DeviceCapabilityLimits) -> bool {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    PipelineRequirements::from_bind_group_layouts(&[&composite_entries(LightingTier::Raster)])
         .check(caps)
         .is_ok()
 }

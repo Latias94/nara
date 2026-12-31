@@ -125,6 +125,49 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
 }
 
 #[test]
+fn unlit_views_keep_configured_gi_reasons_and_report_unsupported_solvers_first() {
+    use crate::{
+        Gi2dFallbackReason as Reason, Gi2dSolver,
+        lighting::{LightingSources, LightingView2d},
+    };
+    let view = view(RenderTarget::PrimaryWindow, 0, 0, ViewLoadOp::Load);
+    let world = World::new();
+    let mut settings = LightingView2d::capture(&world, &view);
+    settings.gi.enabled = true;
+    let mut lighting = ViewLighting {
+        tier: LightingTier::Unlit,
+        ..Default::default()
+    };
+    for (solver, configured, without_snapshot) in [
+        (
+            Gi2dSolver::RadianceCascades,
+            Reason::FormatUnsupported,
+            Reason::NoCompute,
+        ),
+        (Gi2dSolver::Holographic, Reason::Disabled, Reason::Disabled),
+    ] {
+        settings.gi.solver = solver;
+        lighting.set_snapshot(None);
+        let outcome = lighting.gi_diagnostics(settings.gi, LightingTier::Unlit);
+        assert_eq!(outcome.status.solver, solver);
+        assert_eq!(outcome.status.fallback, Some(without_snapshot));
+        let mut snapshot = LightingSources::capture(&world)
+            .for_view_or_neutral(&view, settings)
+            .unwrap();
+        let mut outcome = snapshot.gi().outcome;
+        outcome.status.solver = solver;
+        outcome.status.fallback = Some(configured);
+        snapshot.set_gi_outcome(outcome);
+        lighting.set_snapshot(Some(snapshot));
+        assert!(lighting.snapshot.is_none());
+        assert_eq!(
+            lighting.gi_diagnostics(settings.gi, LightingTier::Tiled),
+            outcome
+        );
+    }
+}
+
+#[test]
 fn forward_msaa_and_raster_keep_default_receivers_batched() {
     use crate::lighting::LightingSources;
     use crate::sprite_render::surface::CapturedSurface2d;
@@ -293,6 +336,76 @@ fn recording_reuses_each_targets_planned_lighting() {
     pass.finish_frame_extraction(true);
 }
 
+fn cooked_color_material() -> Arc<PreparedMaterial2d> {
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let binding = Material2dAsset::from_cooked(&fixture::color(id, [1.0, 0.25, 0.5, 0.75]))
+        .unwrap()
+        .bind_cooked_shader(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sprite_hook.txt"
+        )))
+        .unwrap();
+    Arc::new(PreparedMaterial2d {
+        binding,
+        textures: Vec::new(),
+    })
+}
+
+#[test]
+fn stock_mesh_admission_rejections_are_deduplicated_across_frames() {
+    use crate::mesh2d::WebGpuFallbackPolicy;
+    use nara_render_core::gpu::{DeviceLifecycle, PipelineRequirementViolation};
+    let epoch = DeviceLifecycle::default().begin_request().unwrap();
+    let material = cooked_color_material();
+    let generation = material.binding.generation();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let alpha = generation.declaration().alpha_mode();
+    let draw = DrawPipelineKey::new((format, false, false), alpha, Projection::Mesh, false);
+    let key = pipeline::CustomPipelineKey::new(draw, generation);
+    for error in [
+        WgpuRenderError::PipelineRequirements {
+            label: "nara_material_2d",
+            violation: PipelineRequirementViolation::VertexBuffers {
+                required: 3,
+                available: 2,
+            },
+        },
+        WgpuRenderError::Device("unsupported attachment".into()),
+        WgpuRenderError::InvalidTarget("unsupported blending"),
+        WgpuRenderError::Capacity("2D draw uniform"),
+    ] {
+        let diagnostics = MaterialDrawDiagnostics2d::default();
+        let reject = |frame, policy| {
+            diagnostics.push(
+                key,
+                frame,
+                MaterialDrawDiagnostic2d {
+                    epoch,
+                    generation: generation.clone(),
+                    error: error.clone(),
+                    stage: MaterialDrawStage2d::Mesh {
+                        entity: nara_ecs::Entity::PLACEHOLDER,
+                        policy,
+                        reason: MeshMaterialFailure2d::PipelineRejected,
+                    },
+                    format,
+                    alpha,
+                    mixed: false,
+                },
+            );
+        };
+        for frame in 0..512 {
+            reject(frame, WebGpuFallbackPolicy::Stock);
+        }
+        assert_eq!(diagnostics.take().len(), 1);
+        reject(512, WebGpuFallbackPolicy::Stock);
+        assert!(diagnostics.take().is_empty());
+        reject(512, WebGpuFallbackPolicy::Require);
+        assert_eq!(diagnostics.take().len(), 1);
+        assert_eq!(diagnostics.dropped(), 0);
+    }
+}
+
 #[test]
 fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     let views = [
@@ -304,18 +417,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
         ),
         view(RenderTarget::PrimaryWindow, 1, 4, ViewLoadOp::Load),
     ];
-    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
-    let binding = Material2dAsset::from_cooked(&fixture::color(id, [1.0, 0.25, 0.5, 0.75]))
-        .unwrap()
-        .bind_cooked_shader(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/sprite_hook.txt"
-        )))
-        .unwrap();
-    let material = Arc::new(PreparedMaterial2d {
-        binding,
-        textures: Vec::new(),
-    });
+    let material = cooked_color_material();
     let quad = SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, Color::WHITE);
     let mut batches = [
         batch(

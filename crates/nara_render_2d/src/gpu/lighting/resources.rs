@@ -186,6 +186,7 @@ struct GpuLight {
     cookie_basis: [f32; 4],
 }
 
+pub(super) const LIGHTING_UNIFORM_BYTES: u64 = size_of::<LightingUniform>() as u64;
 pub(super) const LIGHT_BYTES: u64 = size_of::<GpuLight>() as u64;
 const _: () = assert!(LIGHT_BYTES == 8 * 16);
 

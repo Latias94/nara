@@ -349,6 +349,13 @@ fn particle_limits_reject_missing_capabilities_before_gpu_creation() {
     ] {
         assert!(check(true, partial, &limits).is_err());
     }
+    limits.max_inter_stage_shader_variables = 7;
+    assert!(matches!(
+        check(true, flags, &limits),
+        Err(nara_render_core::gpu::WgpuRenderError::Capacity(_))
+    ));
+    limits.max_inter_stage_shader_variables = 8;
+    check(true, flags, &limits).unwrap();
     limits.max_storage_buffers_per_shader_stage = 3;
     assert!(check(true, flags, &limits).is_err());
     limits.max_storage_buffers_per_shader_stage = 4;
