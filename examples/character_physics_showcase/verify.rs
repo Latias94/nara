@@ -49,7 +49,7 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
         STEP.as_nanos()
     );
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::offscreen())?;
+    app.add_plugins(DefaultPlugins::offscreen().with_baryx_3d())?;
     let mut builder = OffscreenRunner::builder(
         gpu,
         app,
@@ -249,6 +249,9 @@ impl Checks {
 
 #[derive(Default)]
 struct PoseProof {
+    first_lift: Option<f32>,
+    lift_travel: f32,
+    ankle_error: f32,
     first_target: Option<Vec3>,
     target_travel: f32,
     ik_error: f32,
@@ -269,6 +272,36 @@ struct PoseProof {
 
 impl PoseProof {
     fn sample(&mut self, world: &World, rig: characters::PoseLab, frame: u64) -> DemoResult {
+        use nara::animation::SpatialQuery;
+        let physics = world.resource::<PhysicsWorld3d>();
+        let all = physics.afterpose_query()?.ok_or("no Baryx scene")?;
+        let ground = physics
+            .afterpose_query_with_filter(PhysicsQueryFilter3d {
+                exclude: Some(rig.body),
+                ..Default::default()
+            })?
+            .ok_or("no filtered Baryx scene")?;
+        let mut heights = [0.; 2];
+        for (height, ankle) in heights.iter_mut().zip(rig.ankles) {
+            let target = world.get::<TwoBoneIk3d>(ankle).unwrap().target;
+            let origin = target.with_y(2.1);
+            let body = all
+                .cast_ray(origin, Vec3::NEG_Y, 2.1)
+                .ok_or("missing hip collider")?;
+            let step = ground
+                .cast_ray(origin, Vec3::NEG_Y, 2.1)
+                .ok_or("missing step")?;
+            *height = step.point.y;
+            let expected = step.point + Vec3::Y * characters::SOLE;
+            assert!(body.point.y > 1.9 && target.distance(expected) < 0.0001);
+            let error = position(world, ankle).distance(expected);
+            assert!(error.is_finite());
+            self.ankle_error = self.ankle_error.max(error);
+        }
+        assert!((heights[0] - 0.5).abs() < 0.001 && heights[1] - heights[0] > 0.2);
+        self.lift_travel = self
+            .lift_travel
+            .max((heights[1] - *self.first_lift.get_or_insert(heights[1])).abs());
         let joints = rig.arm.map(|joint| position(world, joint));
         if !joints.iter().all(|joint| joint.is_finite()) {
             return Err(format!("frame {frame}: non-finite FABRIK joint position").into());
@@ -386,6 +419,14 @@ impl PoseProof {
     }
 
     fn verify(&self, checks: &mut Checks) {
+        println!(
+            "Foot IK | lift excursion {:.5} m | max ankle error {:.6} m",
+            self.lift_travel, self.ankle_error
+        );
+        checks.require(
+            self.lift_travel > 0.075 && self.ankle_error < 0.001,
+            "both ankles follow the stepped terrain within 1 mm",
+        );
         let clearance = self.spring_clearance.unwrap_or(f32::NAN);
         let cloth = self.cloth_clearance.unwrap_or(f32::NAN);
         let free = self.free_clearance.unwrap_or(f32::NAN);
@@ -1326,4 +1367,18 @@ fn verify_views(captures: &[Capture], checks: &mut Checks) {
             );
         }
     }
+}
+
+#[test]
+fn planted_feet_track_a_moving_step() -> DemoResult {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen().with_baryx_3d())?;
+    let arena = setup(&mut app, RenderTarget::PrimaryWindow, true)?;
+    let mut proof = PoseProof::default();
+    for frame in 1..=8 {
+        app.update_with_delta(STEP)?;
+        proof.sample(app.world(), arena.pose, frame)?;
+    }
+    assert!(proof.lift_travel > 0.015 && proof.ankle_error < 0.001);
+    Ok(())
 }

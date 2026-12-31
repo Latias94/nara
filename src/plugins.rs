@@ -13,26 +13,12 @@ impl PluginGroup for MinimalPlugins {
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
         let plugins = plugins.add_default::<SpatialAssetSchedulePlugin>();
-        #[cfg(any(
-            feature = "runtime-2d",
-            feature = "camera-rig-3d",
-            feature = "picking-3d",
-            feature = "world-3d-sim",
-            feature = "gridmap-3d",
-            feature = "sprite-3d-sim",
-            feature = "render-3d",
-            feature = "runtime-ui"
-        ))]
-        let plugins = plugins.add_default::<nara_render_data::RenderDataPlugin>();
-        #[cfg(any(
-            feature = "camera-rig-3d",
-            feature = "picking-3d",
-            feature = "world-3d-sim",
-            feature = "gridmap-3d",
-            feature = "sprite-3d-sim",
-            feature = "render-3d"
-        ))]
-        let plugins = plugins.add_default::<nara_render_data_3d::RenderData3dPlugin>();
+        cfg_render_data! { [feature = "runtime-2d", feature = "runtime-ui"]
+            let plugins = plugins.add_default::<nara_render_data::RenderDataPlugin>();
+        }
+        cfg_render_data! { []
+            let plugins = plugins.add_default::<nara_render_data_3d::RenderData3dPlugin>();
+        }
         #[cfg(all(feature = "runtime-ui", feature = "scene-3d"))]
         let plugins = plugins
             .disable::<nara_ui::RenderData3dPlugin>()
@@ -184,6 +170,8 @@ pub struct DefaultPlugins {
     deterministic_rollback: bool,
     #[cfg(feature = "physics-2d")]
     physics_2d_ppm: Option<f32>,
+    #[cfg(feature = "physics-3d-baryx")]
+    baryx_3d: bool,
     gamepad: GamepadMode,
 }
 
@@ -222,6 +210,8 @@ impl DefaultPlugins {
             deterministic_rollback: false,
             #[cfg(feature = "physics-2d")]
             physics_2d_ppm: None,
+            #[cfg(feature = "physics-3d-baryx")]
+            baryx_3d: false,
             gamepad: GamepadMode::Disabled,
         }
     }
@@ -285,6 +275,14 @@ impl DefaultPlugins {
             window.resolution = nara_window::WindowResolution::new(width, height);
         }
         let _ = (width, height);
+        self
+    }
+
+    /// Select Baryx for the standard 3D physics plugin slot.
+    #[cfg(feature = "physics-3d-baryx")]
+    #[must_use]
+    pub const fn with_baryx_3d(mut self) -> Self {
+        self.baryx_3d = true;
         self
     }
 
@@ -456,8 +454,14 @@ impl PluginGroup for DefaultPlugins {
         };
         #[cfg(all(feature = "debug-draw", feature = "physics-2d"))]
         let plugins = if_render!(plugins, nara_physics2d::PhysicsDebugDraw2dPlugin);
-        #[cfg(feature = "physics-3d")]
+        #[cfg(all(feature = "physics-3d", not(feature = "physics-3d-baryx")))]
         let plugins = plugins.add_default::<nara_physics3d::Physics3dPlugin>();
+        #[cfg(feature = "physics-3d-baryx")]
+        let plugins = if self.baryx_3d {
+            plugins.add(nara_physics3d::Physics3dPlugin::baryx())
+        } else {
+            plugins.add_default::<nara_physics3d::Physics3dPlugin>()
+        };
         #[cfg(all(feature = "debug-draw", feature = "physics-3d"))]
         let plugins = if_render!(plugins, nara_physics3d::PhysicsDebugDraw3dPlugin);
         #[cfg(feature = "nav-2d")]

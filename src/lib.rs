@@ -22,6 +22,15 @@ pub use nara_geometry_gen as geometry_gen;
 #[cfg(feature = "texture-gen")]
 pub use nara_texture_gen as texture_gen;
 
+// All 3D render-data consumers also need the shared render-data contracts.
+macro_rules! cfg_render_data {
+    ([$($extra:meta),*] $($body:tt)+) => {
+        #[cfg(any(feature = "camera-rig-3d", feature = "picking-3d", feature = "world-3d-sim",
+            feature = "gridmap-3d", feature = "sprite-3d-sim", feature = "render-3d", $($extra),*))]
+        $($body)+
+    };
+}
+
 macro_rules! cfg_desktop_os {
     ([$($extra:meta),*] $($body:tt)+) => {
         #[cfg(any(windows, target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd", $($extra),*))]
@@ -102,6 +111,10 @@ pub use nara_render_2d::{
 pub use nara_sprite_3d as sprite_3d;
 #[cfg(feature = "sprite-anim")]
 pub use nara_sprite_anim as sprite_anim;
+#[cfg(feature = "video")]
+pub use nara_video as video;
+#[cfg(feature = "video-render")]
+pub use nara_video_render as video_render;
 #[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
 pub mod render3d;
 #[cfg(feature = "render-wgpu")]
@@ -155,27 +168,12 @@ pub mod render_wgpu {
     feature = "shader-authoring"
 ))]
 pub use nara_render_core::{NoUninit, Pod, Zeroable};
-#[cfg(any(
-    feature = "runtime-2d",
-    feature = "camera-rig-3d",
-    feature = "picking-3d",
-    feature = "world-3d-sim",
-    feature = "gridmap-3d",
-    feature = "sprite-3d-sim",
-    feature = "render-3d",
-    feature = "runtime-ui",
-    feature = "render-wgpu"
-))]
-pub use nara_render_data as render_data;
-#[cfg(any(
-    feature = "camera-rig-3d",
-    feature = "picking-3d",
-    feature = "world-3d-sim",
-    feature = "gridmap-3d",
-    feature = "sprite-3d-sim",
-    feature = "render-3d"
-))]
-pub use nara_render_data_3d as render_data_3d;
+cfg_render_data! { [feature = "runtime-2d", feature = "runtime-ui", feature = "render-wgpu"]
+    pub use nara_render_data as render_data;
+}
+cfg_render_data! { []
+    pub use nara_render_data_3d as render_data_3d;
+}
 /// Portable NSAV persistence. The browser `full-2d` and `full-3d` profiles include
 /// `install_web_save_backend` for a game-owned project ID and role, plus direct IndexedDB access.
 #[cfg(feature = "save")]
@@ -234,17 +232,8 @@ pub mod __macro_support {
 #[cfg(feature = "runtime-core")]
 mod plugins;
 
-#[cfg(all(
-    feature = "runtime-ui",
-    any(
-        feature = "runtime-2d",
-        feature = "render-3d",
-        feature = "camera-rig-3d"
-    )
-))]
-pub use plugins::AtmosphereUiSchedulePlugin;
 #[cfg(feature = "runtime-core")]
-pub use plugins::{DefaultPlugins, MinimalPlugins};
+pub use plugins::*;
 
 #[cfg(feature = "runtime-core")]
 pub mod prelude {
@@ -407,18 +396,12 @@ pub mod prelude {
     pub use nara_render_data::{
         RENDER_DATA_PLUGIN_ID, RenderDataPlugin, register_render_data_schemas,
     };
-    #[cfg(any(
-        feature = "camera-rig-3d",
-        feature = "picking-3d",
-        feature = "world-3d-sim",
-        feature = "gridmap-3d",
-        feature = "sprite-3d-sim",
-        feature = "render-3d"
-    ))]
-    pub use nara_render_data_3d::{
-        RENDER_DATA_3D_PLUGIN_ID, RenderData3dPlugin, builtin_render_data_3d_schemas, prelude::*,
-        register_render_data_3d_schemas,
-    };
+    cfg_render_data! { []
+        pub use nara_render_data_3d::{
+            RENDER_DATA_3D_PLUGIN_ID, RenderData3dPlugin, builtin_render_data_3d_schemas, prelude::*,
+            register_render_data_3d_schemas,
+        };
+    }
     #[cfg(all(feature = "render-wgpu", not(target_family = "wasm")))]
     pub use nara_render_host::OffscreenRunner;
     #[cfg(feature = "save")]

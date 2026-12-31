@@ -141,6 +141,7 @@ fn interactive() -> DemoResult {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins::new(format!("{TITLE}   |   {CONTROLS}"))
+            .with_baryx_3d()
             .with_window_size(1280, 720)
             .without_gamepad(),
     )?;
@@ -176,11 +177,14 @@ web_entry::web_entry!(interactive());
 fn install_systems(app: &mut App, verify: bool) -> Result<(), PluginError> {
     app.add_systems(
         FixedUpdate,
-        characters::animate_dummy.in_set(FixedUpdateSet::Prepare),
+        (characters::animate_dummy, characters::lift_step)
+            .chain()
+            .in_set(FixedUpdateSet::Prepare),
     )?;
     app.add_systems(
         FixedUpdate,
-        navigation::register_landing
+        (characters::plant_feet, navigation::register_landing)
+            .chain()
             .in_set(FixedUpdateSet::Finalize)
             .after(Physics3dSet::Step),
     )?;

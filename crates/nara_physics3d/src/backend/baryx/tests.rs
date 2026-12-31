@@ -61,6 +61,60 @@ fn afterpose_queries_the_live_backend() {
     );
 }
 
+#[cfg(feature = "baryx-afterpose")]
+#[test]
+fn afterpose_filters_self_other_bodies_sensors_and_layers() {
+    use nara_animation::SpatialQuery;
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    let mut plate = |y, layer| {
+        world
+            .spawn((
+                Transform::from_xyz(0., y, 0.),
+                Collider3d::Cuboid {
+                    half_extents: Vec3::new(1., 0.1, 1.),
+                },
+                CollisionGroups3d::new(layer, u32::MAX),
+            ))
+            .id()
+    };
+    let body = plate(4., 1);
+    let gear = plate(3., 1);
+    let trigger = plate(2., 1);
+    plate(1., 2);
+    plate(0., 1);
+    world.entity_mut(trigger).insert(crate::Sensor3d);
+    app.step_fixed(STEP).unwrap();
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let query = |filter| {
+        physics
+            .afterpose_query_with_filter(filter)
+            .unwrap()
+            .unwrap()
+    };
+    let mut filter = PhysicsQueryFilter3d::default();
+    let unfiltered = query(filter);
+    filter.exclude = Some(body);
+    filter.exclude_entities[3] = Some(gear);
+    let solid = query(filter);
+    filter.groups = Some(CollisionGroups3d::new(1, 1));
+    let ground = query(filter);
+    filter.include_sensors = true;
+    let sensors = query(filter);
+    filter.exclude_entities[0] = Some(trigger);
+    let without_trigger = query(filter);
+    for (probe, y) in [
+        (unfiltered, 4.1),
+        (solid, 1.1),
+        (ground, 0.1),
+        (sensors, 2.1),
+        (without_trigger, 0.1),
+    ] {
+        let hit = probe.cast_ray(Vec3::Y * 5., Vec3::NEG_Y, 6.).unwrap();
+        assert!((hit.point.y - y).abs() < 1e-5, "{hit:?}");
+    }
+}
+
 #[test]
 fn stat_v1_consumes_tapered_cylinder_empty_and_path_motor() {
     use baryx_3d::{

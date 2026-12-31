@@ -1,6 +1,79 @@
 use super::*;
 
+// Baryx borrows the extra body IDs for the entire query view. Intern distinct lists
+// until the next exclusive step so simultaneous readers never invalidate one another.
+// The common single-body filter needs no storage. Retain overflow pages across steps.
+#[cfg(feature = "baryx-afterpose")]
+#[derive(Default)]
+pub(super) struct ExclusionLists {
+    lists: [std::sync::OnceLock<([BodyId; 4], usize)>; 16],
+    next: std::sync::OnceLock<Box<Self>>,
+}
+
+#[cfg(feature = "baryx-afterpose")]
+impl ExclusionLists {
+    fn intern(&self, ids: &[BodyId]) -> &[BodyId] {
+        if ids.is_empty() {
+            return &[];
+        }
+        let mut page = self;
+        loop {
+            for slot in &page.lists {
+                let (saved, len) = slot.get_or_init(|| {
+                    let mut saved = [BodyId::default(); 4];
+                    saved[..ids.len()].copy_from_slice(ids);
+                    (saved, ids.len())
+                });
+                if &saved[..*len] == ids {
+                    return &saved[..*len];
+                }
+            }
+            page = page.next.get_or_init(Box::default);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        let mut page = self;
+        loop {
+            for slot in &mut page.lists {
+                if slot.take().is_none() {
+                    return;
+                }
+            }
+            let Some(next) = page.next.get_mut() else {
+                return;
+            };
+            page = next;
+        }
+    }
+}
+
 impl BaryxWorld3d {
+    #[cfg(feature = "baryx-afterpose")]
+    pub(crate) fn afterpose_query(
+        &self,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<afterpose_baryx::BaryxSpatialQuery<'_>, PhysicsError3d> {
+        let view = self
+            .storage
+            .world()
+            .query_view()
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
+        let mut ids = [BodyId::default(); 4];
+        let filter = self.query_filter(filter, &mut ids);
+        let excluded_bodies = self
+            .scratch
+            .afterpose_exclusions
+            .intern(filter.excluded_bodies);
+        Ok(afterpose_baryx::BaryxSpatialQuery::with_filter(
+            view,
+            QueryFilter3d {
+                excluded_bodies,
+                ..filter
+            },
+        ))
+    }
+
     // Zero-mask shapes are mounted, but Baryx excludes them from broad-phase results.
     fn visit_zero_mask_shapes(
         &self,

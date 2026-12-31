@@ -62,13 +62,18 @@ impl PhysicsWorld3d {
     pub fn afterpose_query(
         &self,
     ) -> Result<Option<impl nara_animation::SpatialQuery + '_>, PhysicsError3d> {
+        self.afterpose_query_with_filter(PhysicsQueryFilter3d::default())
+    }
+
+    /// Probe the committed Baryx scene with the same groups, sensor mode and body
+    /// exclusions as ordinary physics casts. Returns None for Rapier.
+    #[cfg(feature = "baryx-afterpose")]
+    pub fn afterpose_query_with_filter(
+        &self,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Option<impl nara_animation::SpatialQuery + '_>, PhysicsError3d> {
         match &self.inner {
-            WorldInner3d::Baryx(world) => world
-                .storage
-                .world()
-                .query_view()
-                .map(|view| Some(afterpose_baryx::BaryxSpatialQuery::new(view)))
-                .map_err(|_| PhysicsError3d::QueryUnavailable),
+            WorldInner3d::Baryx(world) => world.afterpose_query(filter).map(Some),
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(_) => Ok(None),
         }

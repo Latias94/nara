@@ -27,6 +27,7 @@ impl Session {
         );
         let config = OffscreenRunnerConfig {
             warmup_frames: FRAMES,
+            assert_zero_steady_allocations: bench,
             collect_timings: bench,
             diagnostics: bench,
             ..defaults
@@ -130,6 +131,7 @@ pub fn verify(dir: Option<&Path>) -> DemoResult {
         s.runner.runtime_mut().drive(STEP)?;
     }
     let mut previous = None;
+    let mut last_radar = None;
     for (name, solo) in [("quad", None), ("decals", Some(2)), ("reactor", Some(3))] {
         s.runner.runtime_mut().with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
@@ -170,6 +172,27 @@ pub fn verify(dir: Option<&Path>) -> DemoResult {
             return Err("gantry feed did not change".into());
         }
         previous = Some(feed);
+        let texture = &s
+            .runner
+            .runtime()
+            .world()
+            .non_send::<briefing::Briefing>()
+            .texture;
+        let radar = s.runner.readback_target(&frame, texture.image())?;
+        let checksum = radar.iter().fold(0_u64, |hash, &v| {
+            hash.rotate_left(7).wrapping_mul(31) ^ u64::from(v)
+        });
+        let bright = radar.chunks_exact(4).filter(|p| p[1] > 150).count();
+        println!(
+            "radar commits={} pixels={bright} checksum={checksum:016x}",
+            texture.stats().commits
+        );
+        if texture.stats().commits == 0
+            || !(500..radar.len() / 8).contains(&bright)
+            || last_radar.replace(checksum) == Some(checksum)
+        {
+            return Err("flat or frozen briefing monitor".into());
+        }
         let rgba = s.runner.readback_primary(&frame)?;
         for y in [0, 360] {
             for x in [0, 640] {
@@ -203,6 +226,15 @@ pub fn stress() -> DemoResult {
     let warm = s.runner.step_frames(FRAMES, STEP)?;
     s.check(&warm, 4)?;
     drop(warm);
+    let radar = |s: &Session| {
+        s.runner
+            .runtime()
+            .world()
+            .non_send::<briefing::Briefing>()
+            .texture
+            .stats()
+    };
+    let initial = radar(&s);
     let before = s.runner.residency_snapshot();
     let mut peak = before.map(|snap| snap.active_bytes).unwrap_or(0);
     let mut created_buffers = 0u64;
@@ -221,6 +253,11 @@ pub fn stress() -> DemoResult {
             peak = peak.max(snap.active_bytes);
         }
     }
+    let video = radar(&s);
+    println!("briefing={video:?}");
+    assert!(video.commits > initial.commits);
+    assert_eq!(video.created_buffer_calls, initial.created_buffer_calls);
+    assert_eq!(video.created_texture_calls, initial.created_texture_calls);
     let after = s.runner.residency_snapshot();
     let timing = s.runner.timing_summary();
     println!("benchmark=command_deck_3d size=1280x720 warmup={FRAMES} frames={FRAMES}");

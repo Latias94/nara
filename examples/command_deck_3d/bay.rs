@@ -208,7 +208,9 @@ pub fn build(world: &mut World, feed: RenderImagePacket) -> DemoResult {
     starfield(world)?;
     pods(world)?;
     core(world, &k)?;
-    monitor(world, &k, feed)?;
+    monitor(world, &k, 1., TextureRef::render_target(feed.image()))?;
+    let radar = briefing::install(world)?;
+    monitor(world, &k, -1., radar)?;
     lighting(world);
     Ok(())
 }
@@ -279,9 +281,9 @@ fn core(world: &mut World, k: &Kit) -> DemoResult {
     }
     Ok(())
 }
-fn monitor(world: &mut World, k: &Kit, feed: RenderImagePacket) -> DemoResult {
-    let p = Vec3::new(5.64, 5.08, -0.4);
-    let q = Quat::from_rotation_y(-0.22);
+fn monitor(world: &mut World, k: &Kit, side: f32, texture: TextureRef) -> DemoResult {
+    let p = Vec3::new(side * 5.64, 5.08, -0.4);
+    let q = Quat::from_rotation_y(side * -0.22);
     // The monitor belongs to the observation deck layer, including its housing.
     let mut casing = |offset: Vec3, size: Vec3, mat: &StandardMaterial| {
         world.spawn((
@@ -302,7 +304,7 @@ fn monitor(world: &mut World, k: &Kit, feed: RenderImagePacket) -> DemoResult {
     casing(Vec3::Y * 1.54, Vec3::new(5.22, 0.06, 0.09), &k.ice);
     for i in 0..5 {
         casing(
-            Vec3::new(1.38 + i as f32 * 0.24, -1.54, 0.),
+            Vec3::new(side * (1.38 + i as f32 * 0.24), -1.54, 0.),
             Vec3::new(0.16, 0.065, 0.08),
             &k.amber,
         );
@@ -310,8 +312,7 @@ fn monitor(world: &mut World, k: &Kit, feed: RenderImagePacket) -> DemoResult {
     world.spawn((
         Mesh3d::from_mesh(geometry::quad(Vec2::new(5.12, 2.88))?),
         DISPLAY,
-        StandardMaterial::unlit(Color::WHITE)
-            .base_color_texture(TextureRef::render_target(feed.image())),
+        StandardMaterial::unlit(Color::WHITE).base_color_texture(texture),
         Transform::from_translation(p).with_rotation(q),
     ));
     Ok(())
