@@ -12,7 +12,9 @@ struct Reader<'a> {
     data: &'a [u8],
     entities: BTreeMap<EntityKey, Entity>,
 }
+const VERSION: u32 = 1;
 trait Wire: Sized {
+    const MIN_WIRE_BYTES: usize;
     fn write(&self, w: &mut Writer) -> Result<()>;
     fn read(r: &mut Reader) -> Result<Self>;
 }
@@ -25,9 +27,9 @@ impl Reader<'_> {
     fn get<T: Wire>(&mut self) -> Result<T> {
         T::read(self)
     }
-    fn count(&mut self) -> Result<usize> {
+    fn count<T: Wire>(&mut self) -> Result<usize> {
         let n = u32::read(self)? as usize;
-        if n > self.data.len() {
+        if n > self.data.len() / T::MIN_WIRE_BYTES.max(1) {
             return Err(Invalid);
         }
         Ok(n)
@@ -36,7 +38,11 @@ impl Reader<'_> {
 macro_rules! number {
     ($t:ty) => {
         impl Wire for $t {
+            const MIN_WIRE_BYTES: usize = size_of::<Self>();
             fn write(&self, w: &mut Writer) -> Result<()> {
+                if !(*self as f64).is_finite() {
+                    return Err(Invalid);
+                }
                 w.data.extend(self.to_le_bytes());
                 Ok(())
             }
@@ -57,6 +63,7 @@ number!(u64);
 number!(f32);
 number!(f64);
 impl Wire for usize {
+    const MIN_WIRE_BYTES: usize = 4;
     fn write(&self, w: &mut Writer) -> Result<()> {
         w.put(u32::try_from(*self).map_err(|_| Invalid)?)
     }
@@ -65,6 +72,7 @@ impl Wire for usize {
     }
 }
 impl Wire for bool {
+    const MIN_WIRE_BYTES: usize = 4;
     fn write(&self, w: &mut Writer) -> Result<()> {
         w.put(u32::from(*self))
     }
@@ -77,6 +85,7 @@ impl Wire for bool {
     }
 }
 impl Wire for Entity {
+    const MIN_WIRE_BYTES: usize = 12;
     fn write(&self, w: &mut Writer) -> Result<()> {
         let k = w.keys.get(self).copied().ok_or(Invalid)?;
         w.put(k.network_id.get())?;
@@ -88,6 +97,7 @@ impl Wire for Entity {
     }
 }
 impl<T: Wire> Wire for Option<T> {
+    const MIN_WIRE_BYTES: usize = 4;
     fn write(&self, w: &mut Writer) -> Result<()> {
         w.put(self.is_some())?;
         if let Some(v) = self {
@@ -104,6 +114,7 @@ impl<T: Wire> Wire for Option<T> {
     }
 }
 impl<A: Wire, B: Wire> Wire for (A, B) {
+    const MIN_WIRE_BYTES: usize = A::MIN_WIRE_BYTES + B::MIN_WIRE_BYTES;
     fn write(&self, w: &mut Writer) -> Result<()> {
         self.0.write(w)?;
         self.1.write(w)
@@ -113,6 +124,7 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
     }
 }
 impl<T: Wire + Ord> Wire for BTreeSet<T> {
+    const MIN_WIRE_BYTES: usize = 4;
     fn write(&self, w: &mut Writer) -> Result<()> {
         w.put(self.len())?;
         for x in self {
@@ -122,7 +134,7 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
     }
     fn read(r: &mut Reader) -> Result<Self> {
         let mut out = Self::new();
-        for _ in 0..r.count()? {
+        for _ in 0..r.count::<T>()? {
             if !out.insert(r.get()?) {
                 return Err(Invalid);
             }
@@ -131,6 +143,7 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
     }
 }
 impl<T: Wire> Wire for Vec<T> {
+    const MIN_WIRE_BYTES: usize = 4;
     fn write(&self, w: &mut Writer) -> Result<()> {
         w.put(self.len())?;
         for x in self {
@@ -139,10 +152,11 @@ impl<T: Wire> Wire for Vec<T> {
         Ok(())
     }
     fn read(r: &mut Reader) -> Result<Self> {
-        (0..r.count()?).map(|_| r.get()).collect()
+        (0..r.count::<T>()?).map(|_| r.get()).collect()
     }
 }
 impl<T: Wire + Default + Copy, const N: usize> Wire for [T; N] {
+    const MIN_WIRE_BYTES: usize = T::MIN_WIRE_BYTES * N;
     fn write(&self, w: &mut Writer) -> Result<()> {
         for x in self {
             x.write(w)?;
@@ -160,6 +174,7 @@ impl<T: Wire + Default + Copy, const N: usize> Wire for [T; N] {
 macro_rules! vector {
     ($t:ty) => {
         impl Wire for $t {
+            const MIN_WIRE_BYTES: usize = size_of::<Self>();
             fn write(&self, w: &mut Writer) -> Result<()> {
                 w.put(self.to_array())
             }
@@ -170,9 +185,14 @@ macro_rules! vector {
     };
 }
 vector!(Vec3);
+// Infer the wire type from each field, independently of struct layout and padding.
+const fn field_min<R, T: Wire>(_: fn(&R) -> &T) -> usize {
+    T::MIN_WIRE_BYTES
+}
 macro_rules! record {
     ($t:ty,$($f:ident),+) => {
         impl Wire for $t {
+            const MIN_WIRE_BYTES: usize = 0 $(+ field_min(|x: &Self| &x.$f))+;
             fn write(&self,w:&mut Writer)->Result<()>{
                 $(self.$f.write(w)?;)+
                 Ok(())
@@ -185,6 +205,13 @@ record!(ShapeId, index, generation);
 record!(JointId, index, generation);
 record!(PhysicsPose3d, translation, rotation);
 record!(Velocity3d, linear, angular);
+record!(
+    BodyForces,
+    gravity_scale,
+    linear_damping,
+    angular_damping,
+    force
+);
 record!(
     CharacterPush,
     push_dynamic_bodies,
@@ -316,7 +343,7 @@ impl BaryxWorld3d {
             data: digest.to_vec(),
             keys: &self.network.keys,
         };
-        w.put(2u32)?;
+        w.put(VERSION)?;
         w.put(self.storage.host().ok_or(Invalid)?.driver().dt)?;
         self.network.area_exits.write(&mut w)?;
         self.state.gravity.write(&mut w)?;
@@ -331,7 +358,7 @@ impl BaryxWorld3d {
         w.put(keys.len())?;
         for (_, e) in keys {
             w.put(e)?;
-            w.put(self.network.epochs[&e])?;
+            w.put(*self.network.epochs.get(&e).ok_or(Invalid)?)?;
             let body = self
                 .state
                 .bodies
@@ -380,10 +407,11 @@ impl BaryxWorld3d {
                 self.state
                     .joints
                     .get(&e)
-                    .map(|j| (j.joint_id, j.endpoint_mass_versions)),
+                    .map(|j| (j.joint_id, (j.endpoint_mass_versions, j.revolute_angle))),
             )?;
             w.put(self.state.posture_residuals.get(&e).copied())?;
 
+            w.put(self.state.areas.effects.applied.get(&e).copied())?;
             w.put(self.state.velocity_kinematics.contains(&e))?;
         }
         self.state.pending_wakes.write(&mut w)?;
@@ -403,15 +431,8 @@ impl BaryxWorld3d {
             }
             w.put(support)?;
         }
-        let key = |e: Entity| self.network.keys[&e];
-        let mut contacts: Vec<_> = self
-            .state
-            .active_contacts
-            .values()
-            .map(|p| p.ordered_by(key))
-            .collect();
-        contacts.sort_by_key(|p| (key(p.a), key(p.b), p.is_sensor));
-        w.put(contacts)?;
+        w.put(self.canonical_contacts()?)?;
+        let key = |e: Entity| self.network.keys.get(&e).copied();
         // Native shape IDs are local to the snapshot. Pair entries use authored part indices.
         let mut parts = HashMap::new();
         for (&e, body) in &self.state.bodies {
@@ -438,10 +459,10 @@ impl BaryxWorld3d {
             }
             groups.push(((a, b), (sensor, indices)));
         }
-        groups.sort_by_key(|&((a, b), (sensor, _))| (key(a), key(b), sensor));
+        groups.sort_unstable_by_key(|&((a, b), (sensor, _))| (key(a), key(b), sensor));
         w.put(groups)?;
         let mut overlaps: Vec<_> = self.state.areas.overlaps.pairs().collect();
-        overlaps.sort_by_key(|&(a, b)| (key(a), key(b)));
+        overlaps.sort_unstable_by_key(|&(a, b)| (key(a), key(b)));
         w.put(overlaps)?;
         Ok(w.data)
     }
@@ -452,7 +473,7 @@ impl BaryxWorld3d {
             entities: self.ordered_keys().into_iter().collect(),
         };
         let h = self.storage.host().ok_or(Invalid)?;
-        if r.get::<u32>()? != 2 || r.get::<f32>()? != h.driver().dt {
+        if r.get::<u32>()? != VERSION || r.get::<f32>()? != h.driver().dt {
             return Err(Invalid);
         }
         self.network.area_exits = r.get()?;
@@ -468,20 +489,30 @@ impl BaryxWorld3d {
         self.state.pending_rebase_contacts = r.get()?;
         self.state.per_contact_friction = r.get()?;
         self.state.last_step_dt = r.get()?;
+        if !nonnegative_finite(self.state.last_step_dt) {
+            return Err(Invalid);
+        }
         self.state.initialized = r.get()?;
         self.state.writeback = r.get()?;
         self.state.visual_bodies.clear();
         self.state.retired_order.clear();
+        self.state.errors.clear();
+        self.state.joint_errors.clear();
+        self.state.areas.errors.clear();
+        self.state.areas.effects = Default::default();
         self.state.vehicle_supports.clear();
         self.state.written.clear();
+        self.state.awake_dynamic.clear();
+        self.state.persistent_loads.clear();
         self.state.velocity_kinematics.clear();
         self.state.kinematics.clear();
-        if r.count()? != r.entities.len() {
+        if r.count::<Entity>()? != r.entities.len() {
             return Err(Invalid);
         }
         self.state.body_entities.clear();
         self.state.shape_entities.clear();
         self.state.zero_mask_entities.clear();
+        self.state.compound_bounds.clear();
         self.state.posture_residuals.clear();
         for (key, e) in self.ordered_keys() {
             if r.get::<Entity>()? != e {
@@ -536,6 +567,20 @@ impl BaryxWorld3d {
                 b.cached_local_inertia.yz = r.get()?;
                 b.pending_kinematic_target = r.get()?;
                 b.vehicle_quiet_time = r.get()?;
+                if ![
+                    b.damping.0,
+                    b.damping.1,
+                    b.applied_damping.0,
+                    b.applied_damping.1,
+                    b.cached_mass,
+                    b.vehicle_quiet_time,
+                ]
+                .into_iter()
+                .all(nonnegative_finite)
+                    || (b.cached_mass > 0.0 && !b.cached_local_inertia.is_positive_definite_f64())
+                {
+                    return Err(Invalid);
+                }
                 b.pose.visual = None;
                 b.velocity_written = None;
                 b.transform_written = None;
@@ -572,6 +617,14 @@ impl BaryxWorld3d {
                     self.network.parked.insert(e, b);
                 } else {
                     self.state.body_entities.insert(b.body_id, e);
+                    if b.motion == RigidBodyMode::Dynamic
+                        && h.world().is_body_awake(b.body_id) == Some(true)
+                    {
+                        self.state.awake_dynamic.push(e);
+                    }
+                    if b.motion == RigidBodyMode::KinematicVelocity {
+                        self.state.velocity_kinematics.insert(e);
+                    }
                     if matches!(
                         b.motion,
                         RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
@@ -583,10 +636,12 @@ impl BaryxWorld3d {
             }
             match (
                 self.state.joints.get_mut(&e),
-                r.get::<Option<(JointId, (u64, u64))>>()?,
+                r.get::<Option<(JointId, ((u64, u64), f32))>>()?,
             ) {
                 (None, None) => {}
-                (Some(j), Some((id, versions))) if joints.insert((id.index, id.generation)) => {
+                (Some(j), Some((id, (versions, angle))))
+                    if joints.insert((id.index, id.generation)) =>
+                {
                     let endpoint = |e| {
                         h.body_id(*self.network.keys.get(&e).ok_or(Invalid)?)
                             .ok_or(Invalid)
@@ -598,6 +653,7 @@ impl BaryxWorld3d {
                     }
                     j.endpoint_bodies = bodies;
                     j.endpoint_mass_versions = versions;
+                    j.revolute_angle = angle;
                     j.joint_id = id;
                 }
                 _ => return Err(Invalid),
@@ -606,8 +662,19 @@ impl BaryxWorld3d {
                 self.state.posture_residuals.insert(e, value);
             }
 
-            if r.get()? {
-                self.state.velocity_kinematics.insert(e);
+            self.state.index_loads(e);
+            self.state.index_compound(e)?;
+            if let Some(effect) = r.get::<Option<BodyForces>>()? {
+                if !self.state.bodies.contains_key(&e)
+                    || !nonnegative_finite(effect.linear_damping)
+                    || !nonnegative_finite(effect.angular_damping)
+                {
+                    return Err(Invalid);
+                }
+                self.state.areas.effects.applied.insert(e, effect);
+            }
+            if r.get::<bool>()? != self.state.velocity_kinematics.contains(&e) {
+                return Err(Invalid);
             }
         }
         if !owners.is_empty()
@@ -616,13 +683,19 @@ impl BaryxWorld3d {
             return Err(Invalid);
         }
         self.state.pending_wakes = r.get()?;
-        if !self
-            .state
-            .pending_wakes
-            .iter()
-            .all(|e| self.state.bodies.contains_key(e))
-        {
-            return Err(Invalid);
+        let mut seen = EntityHashSet::default();
+        for list in [
+            &self.state.moving_bodies,
+            &self.state.writeback,
+            &self.state.pending_wakes,
+        ] {
+            seen.clear();
+            if !list
+                .iter()
+                .all(|e| self.state.bodies.contains_key(e) && seen.insert(*e))
+            {
+                return Err(Invalid);
+            }
         }
         let mut authored = BTreeMap::new();
         for (&e, &uuid) in &self.network.wheel_ids {
@@ -632,7 +705,7 @@ impl BaryxWorld3d {
                 return Err(Invalid);
             }
         }
-        for _ in 0..r.count()? {
+        for _ in 0..r.count::<(Entity, Support)>()? {
             let e = if r.get()? {
                 *authored.get(&r.get::<(u64, u64)>()?).ok_or(Invalid)?
             } else {
@@ -651,9 +724,9 @@ impl BaryxWorld3d {
                 .ok_or(Invalid)?;
         }
         self.state.active_shape_pairs.clear();
-        for _ in 0..r.count()? {
+        for _ in 0..r.count::<((Entity, Entity), (bool, usize))>()? {
             let (a, b): (Entity, Entity) = r.get()?;
-            if self.network.keys[&a] >= self.network.keys[&b] {
+            if self.network.require_key(a)? >= self.network.require_key(b)? {
                 return Err(Invalid);
             }
             let sensor = r.get()?;
@@ -667,7 +740,7 @@ impl BaryxWorld3d {
                 c.shapes.get(part).copied().ok_or(Invalid)
             };
             let mut pairs = BTreeSet::new();
-            for _ in 0..r.count()? {
+            for _ in 0..r.count::<(usize, usize)>()? {
                 let (i, j) = r.get()?;
                 if !pairs.insert(canonical_shape_pair(shape(a, i)?, shape(b, j)?)) {
                     return Err(Invalid);

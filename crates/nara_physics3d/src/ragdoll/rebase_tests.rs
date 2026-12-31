@@ -1,4 +1,4 @@
-use nara_ecs::Schedule;
+use nara_ecs::{Disabled, Schedule};
 
 use super::*;
 

@@ -1,7 +1,10 @@
+use super::{HierarchyPosition, PreviousPhysicsPose3d, composed_pose};
 use crate::{
     ContactEvent3d, ExternalForceAtPoint3d, ExternalImpulseAtPoint3d, ImpactEvent3d,
     VehicleWheelState3d, backend::WorldInner3d,
 };
+use nara_core::Vec3;
+use nara_ecs::MessageCursor;
 use nara_ecs::{Entity, EntityHashSet, Local, Messages, Query, Res, ResMut, SystemParam};
 use nara_scene::{SpatialRoots, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 
@@ -45,26 +48,184 @@ pub(crate) fn rebase_physics(
             &mut roots,
             &mut inputs,
             &mut locals.events,
-            &mut contacts,
-            &mut impacts,
         ),
         #[cfg(feature = "baryx")]
-        WorldInner3d::Baryx(world) => world.rebase_physics(
-            &event,
-            &rebased,
-            &mut roots,
-            &mut inputs,
-            &mut contacts,
-            &mut impacts,
-        ),
+        WorldInner3d::Baryx(world) => {
+            world
+                .rebase_physics(&event, &rebased, &mut roots, &mut inputs)
+                .map_err(nara_ecs::BevyError::error)?;
+        }
     }
-    #[cfg(feature = "reelback")]
-    if physics.is_networked_baryx() {
-        physics
-            .networked_step_result()
-            .map_err(nara_ecs::BevyError::error)?;
+    let delta = -event.delta;
+    let translate_point = |entity, point| rebased.translate_position(entity, point, delta);
+    let translate_contact = |first, second, point| {
+        let first = translate_point(first, point);
+        let second = translate_point(second, point);
+        if first == second {
+            first
+        } else {
+            first * 0.5 + second * 0.5
+        }
+    };
+    for contact in MessageCursor::default().read_mut(&mut contacts) {
+        contact.point = translate_contact(contact.a, contact.b, contact.point);
+    }
+    for impact in MessageCursor::default().read_mut(&mut impacts) {
+        impact.point = translate_contact(impact.a, impact.b, impact.point);
+    }
+    for (entity, mut wheel) in &mut inputs.wheels {
+        if let Some(mut contact) = wheel.contact {
+            let point = translate_point(contact.entity, contact.point);
+            if point != translate_point(entity, contact.point)
+                || translate_point(contact.entity, Vec3::ZERO)
+                    != translate_point(entity, Vec3::ZERO)
+            {
+                wheel.contact = None;
+                wheel.normal_load = 0.0;
+            } else if point != contact.point {
+                contact.point = point;
+                wheel.contact = Some(contact);
+            }
+        }
+    }
+    for (entity, mut force) in &mut inputs.forces {
+        let point = translate_point(entity, force.point);
+        if point != force.point {
+            force.point = point;
+        }
+    }
+    for (entity, mut impulse) in &mut inputs.impulses {
+        let point = translate_point(entity, impulse.point);
+        if point != impulse.point {
+            impulse.point = point;
+        }
     }
     Ok(())
+}
+
+pub(crate) struct OriginShift<'a> {
+    pub(crate) event: &'a WorldOriginRebaseEvent,
+    pub(crate) rebased: &'a WorldOriginRebasePoses3d,
+}
+impl<'a> OriginShift<'a> {
+    pub(crate) fn body(
+        &self,
+        entity: Entity,
+        roots: &mut SpatialRoots,
+        inputs: &mut RebaseInputs,
+        pose: &mut PreviousPhysicsPose3d,
+        residual: Option<&mut [f64; 3]>,
+        parent: Option<&mut HierarchyPosition>,
+    ) -> impl Fn(Vec3) -> Vec3 + use<'a> {
+        let event = self.event;
+        let rebased = self.rebased;
+        let delta = -event.delta;
+        let translate_point = move |entity, point| rebased.translate_position(entity, point, delta);
+        if roots.contains(entity) {
+            pose.translate(|p| translate_point(entity, p));
+            if let Some(residual) = residual {
+                let rounding = rebased.root_translation_rounding(entity, event.delta);
+                for (axis, error) in residual.iter_mut().zip(rounding.to_array()) {
+                    *axis -= f64::from(error);
+                }
+            }
+        }
+        let authored = parent.map(|position| {
+            let previous = position.rounded();
+            let recomposed = inputs
+                .ancestors
+                .get(entity)
+                .ok()
+                .and_then(|(local, parent, _)| {
+                    composed_pose(
+                        entity,
+                        local?,
+                        Some(parent?),
+                        &inputs.ancestors,
+                        &mut inputs.visited,
+                    )
+                    .ok()
+                    .map(|(_, committed)| committed)
+                });
+            let shift = if let Some(root) = position.translation_root
+                && let Some(committed) = recomposed
+                && committed.translation_root == Some(root)
+            {
+                position.root_has_exact_override = committed.root_has_exact_override;
+                if !roots.contains(root) {
+                    Vec3::ZERO.as_dvec3()
+                } else if committed.root_has_exact_override {
+                    delta.as_dvec3()
+                } else {
+                    delta.as_dvec3()
+                        + rebased
+                            .root_translation_rounding(root, event.delta)
+                            .as_dvec3()
+                }
+            } else {
+                let global_shift =
+                    translate_point(entity, previous).as_dvec3() - previous.as_dvec3();
+                if global_shift == Vec3::ZERO.as_dvec3() {
+                    global_shift
+                } else if let Some(committed) = recomposed {
+                    let exact_shift = [
+                        committed.translation[0] - position.translation[0],
+                        committed.translation[1] - position.translation[1],
+                        committed.translation[2] - position.translation[2],
+                    ];
+                    let margin = f64::from(previous.abs().max_element().max(1.0)) * 1.0e-5;
+                    if (exact_shift[0] - global_shift.x).abs() <= margin
+                        && (exact_shift[1] - global_shift.y).abs() <= margin
+                        && (exact_shift[2] - global_shift.z).abs() <= margin
+                    {
+                        Vec3::ZERO.as_dvec3()
+                            + Vec3::X.as_dvec3() * exact_shift[0]
+                            + Vec3::Y.as_dvec3() * exact_shift[1]
+                            + Vec3::Z.as_dvec3() * exact_shift[2]
+                    } else {
+                        global_shift
+                    }
+                } else {
+                    global_shift
+                }
+            };
+            for (axis, delta) in position.translation.iter_mut().zip(shift.to_array()) {
+                *axis += delta;
+            }
+            (previous.as_dvec3(), position.rounded().as_dvec3())
+        });
+        move |position: Vec3| {
+            authored.map_or_else(
+                || translate_point(entity, position),
+                |(previous, current)| (position.as_dvec3() - previous + current).as_vec3(),
+            )
+        }
+    }
+    pub(crate) fn contacts(
+        &self,
+        active: &mut nara_physics::ContactLifecycle<Vec3>,
+        pending: &mut [(nara_physics::ContactPair<Vec3>, bool)],
+    ) {
+        let event = self.event;
+        let rebased = self.rebased;
+        let delta = -event.delta;
+        let translate_point = |entity, point| rebased.translate_position(entity, point, delta);
+        let translate_contact = |first, second, point| {
+            let first = translate_point(first, point);
+            let second = translate_point(second, point);
+            if first == second {
+                first
+            } else {
+                first * 0.5 + second * 0.5
+            }
+        };
+        for pair in active.values_mut() {
+            pair.point = translate_contact(pair.a, pair.b, pair.point);
+        }
+        for (pair, _) in pending {
+            pair.point = translate_contact(pair.a, pair.b, pair.point);
+        }
+    }
 }
 
 #[test]

@@ -1,4 +1,3 @@
-#[cfg(feature = "rapier")]
 use std::{
     collections::HashSet,
     f32::consts::{PI, TAU},
@@ -6,7 +5,6 @@ use std::{
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::Color;
-#[cfg(feature = "rapier")]
 use nara_core::Vec3;
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource};
 use nara_render_frame::{
@@ -15,8 +13,8 @@ use nara_render_frame::{
 };
 #[cfg(feature = "rapier")]
 use rapier3d::{
-    math::{Pose, Vector},
-    parry::shape::{ConvexPolyhedron, HeightField, Shape, TriMesh, TypedShape},
+    math::Vector,
+    parry::shape::{ConvexPolyhedron, Shape, TypedShape},
     prelude::{Collider, RigidBody, RigidBodySet},
 };
 
@@ -24,9 +22,7 @@ use rapier3d::{
 use crate::scene_vector;
 use crate::{PhysicsWorld3d, backend::WorldInner3d};
 
-#[cfg(feature = "rapier")]
 const RING_SEGMENTS: usize = 24;
-#[cfg(feature = "rapier")]
 const CAP_SEGMENTS: usize = RING_SEGMENTS / 2;
 
 /// Colors and terrain budget for the committed 3D physics geometry.
@@ -96,7 +92,10 @@ fn draw_rapier_world_3d(
     draw: &mut DebugDraw3d,
 ) {
     let native = &physics.native;
-    for (_, joint) in native.impulse_joints.iter() {
+    for handle in physics.joints.ordered_handles() {
+        let Some(joint) = native.impulse_joints.get(handle) else {
+            continue;
+        };
         if draw.remaining_lines() == 0 {
             return;
         }
@@ -115,14 +114,20 @@ fn draw_rapier_world_3d(
     }
 
     let mut heightfield_remaining = config.heightfield_max_lines;
-    for (_, collider) in native.colliders.iter() {
+    let mut colliders: Vec<_> = native.colliders.iter().collect();
+    colliders.sort_unstable_by_key(|(handle, _)| {
+        physics
+            .collider_entity(*handle)
+            .map(|e| (physics.entity_order(e), e))
+    });
+    for (_, collider) in colliders {
         if draw.remaining_lines() == 0 {
             return;
         }
         if collider.is_enabled() {
             ShapeLines {
                 draw,
-                pose: *collider.position(),
+                pose: crate::PhysicsPose3d::from_native(collider.position()),
                 color: config.collider_color(collider, &native.bodies),
             }
             .shape(collider.shape(), &mut heightfield_remaining);
@@ -135,25 +140,23 @@ fn anchor(body: &RigidBody, local: Vector) -> Vec3 {
     scene_vector(body.position().translation + body.position().rotation * local)
 }
 
-#[cfg(feature = "rapier")]
-struct ShapeLines<'a> {
-    draw: &'a mut DebugDraw3d,
-    pose: Pose,
-    color: Color,
+pub(crate) struct ShapeLines<'a> {
+    pub(crate) draw: &'a mut DebugDraw3d,
+    pub(crate) pose: crate::PhysicsPose3d,
+    pub(crate) color: Color,
 }
 
-#[cfg(feature = "rapier")]
 impl ShapeLines<'_> {
-    fn world_point(&self, point: Vector) -> Vec3 {
-        scene_vector(self.pose.translation + self.pose.rotation * point)
+    fn world_point(&self, point: Vec3) -> Vec3 {
+        self.pose.translation + self.pose.rotation * point
     }
 
-    fn line(&mut self, a: Vector, b: Vector) {
+    pub(crate) fn line(&mut self, a: Vec3, b: Vec3) {
         self.draw
             .line(self.world_point(a), self.world_point(b), self.color);
     }
 
-    fn outline(&mut self, mut points: impl Iterator<Item = Vector>) {
+    fn outline(&mut self, mut points: impl Iterator<Item = Vec3>) {
         let Some(first) = points.next() else {
             return;
         };
@@ -168,79 +171,164 @@ impl ShapeLines<'_> {
         self.line(previous, first);
     }
 
-    fn ring(&mut self, center: Vector, x: Vector, y: Vector) {
+    fn ring(&mut self, center: Vec3, x: Vec3, y: Vec3) {
         self.outline((0..RING_SEGMENTS).map(|i| {
             let (sin, cos) = (TAU * i as f32 / RING_SEGMENTS as f32).sin_cos();
             center + x * cos + y * sin
         }));
     }
 
+    pub(crate) fn cuboid(&mut self, half_extents: Vec3) {
+        let corners = [
+            Vec3::NEG_ONE,
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            Vec3::ONE,
+            Vec3::new(-1.0, 1.0, 1.0),
+        ]
+        .map(|p| self.world_point(p * half_extents));
+        self.draw.box_outline(corners, self.color);
+    }
+
+    pub(crate) fn sphere(&mut self, center: Vec3, radius: f32) {
+        let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| a * radius);
+        for (a, b) in [(x, y), (x, z), (y, z)] {
+            self.ring(center, a, b);
+        }
+    }
+    pub(crate) fn capsule(&mut self, half_height: f32, radius: f32) {
+        for axis in [Vec3::X, Vec3::Z] {
+            let upper = (0..=CAP_SEGMENTS).map(|i| {
+                let (sin, cos) = (PI * i as f32 / CAP_SEGMENTS as f32).sin_cos();
+                axis * (cos * radius) + Vec3::Y * (half_height + sin * radius)
+            });
+            self.outline(upper.clone().chain(upper.map(|point| -point)));
+        }
+        let x = Vec3::X * radius;
+        let z = Vec3::Z * radius;
+        for height in [-half_height, half_height] {
+            self.ring(Vec3::Y * height, x, z);
+        }
+    }
+    pub(crate) fn cylinder(&mut self, half_height: f32, radius: f32) {
+        let top = Vec3::Y * half_height;
+        let bottom = -top;
+        let x = Vec3::X * radius;
+        let z = Vec3::Z * radius;
+        self.ring(top, x, z);
+        self.ring(bottom, x, z);
+        for side in [x, -x, z, -z] {
+            self.line(top + side, bottom + side);
+        }
+    }
+    pub(crate) fn trimesh(&mut self, triangles: &[[u32; 3]], vertex: impl Fn(usize) -> Vec3) {
+        let initial_samples = self.draw.remaining_lines().div_ceil(3);
+        if initial_samples == 0 {
+            return;
+        }
+        let stride = triangles.len().div_ceil(initial_samples).max(1);
+        let mut edges = HashSet::new();
+        // Spread the first pass across the mesh, then visit skipped triangles until the actual
+        // unique lines fill the queue. Shared edges do not consume additional line budget.
+        for &[a, b, c] in
+            (0..stride).flat_map(|offset| triangles.iter().skip(offset).step_by(stride))
+        {
+            for (a, b) in [(a, b), (b, c), (c, a)] {
+                if self.draw.remaining_lines() == 0 {
+                    return;
+                }
+                if edges.insert([a.min(b), a.max(b)]) {
+                    self.line(vertex(a as usize), vertex(b as usize));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn heightfield(
+        &mut self,
+        rows: usize,
+        columns: usize,
+        remaining: &mut usize,
+        point: impl Fn(usize, usize) -> Vec3,
+    ) {
+        let budget = (*remaining).min(self.draw.remaining_lines());
+        if budget == 0 {
+            return;
+        }
+
+        let horizontal_count = (rows + 1) * columns;
+        let vertical_count = (columns + 1) * rows;
+        let budget = budget.min(horizontal_count + vertical_count);
+        let horizontal_budget = budget
+            .div_ceil(2)
+            .min(horizontal_count)
+            .max(budget.saturating_sub(vertical_count));
+        let vertical_budget = budget - horizontal_budget;
+        // Sample edge indices, keeping both endpoints in the same cell. Start the vertical
+        // traversal at the opposite column so the first and last samples cover all four corners.
+        let horizontal = sampled_indices(horizontal_count, horizontal_budget).map(|index| {
+            let row = index / columns;
+            let column = index % columns;
+            (point(row, column), point(row, column + 1))
+        });
+        let vertical = sampled_indices(vertical_count, vertical_budget).map(|index| {
+            let row = index % rows;
+            let column = columns - index / rows;
+            (point(row, column), point(row + 1, column))
+        });
+        let before = self.draw.lines().len();
+        for (a, b) in horizontal.chain(vertical) {
+            self.line(a, b);
+        }
+        *remaining -= self.draw.lines().len() - before;
+    }
+}
+
+#[cfg(feature = "rapier")]
+impl ShapeLines<'_> {
     fn shape(&mut self, shape: &dyn Shape, heightfield_remaining: &mut usize) {
         match shape.as_typed_shape() {
-            TypedShape::Cuboid(shape) => {
-                let corners = [
-                    Vector::NEG_ONE,
-                    Vector::new(1.0, -1.0, -1.0),
-                    Vector::new(1.0, 1.0, -1.0),
-                    Vector::new(-1.0, 1.0, -1.0),
-                    Vector::new(-1.0, -1.0, 1.0),
-                    Vector::new(1.0, -1.0, 1.0),
-                    Vector::ONE,
-                    Vector::new(-1.0, 1.0, 1.0),
-                ]
-                .map(|point| self.world_point(point * shape.half_extents));
-                self.draw.box_outline(corners, self.color);
-            }
-            TypedShape::Ball(shape) => {
-                let [x, y, z] = [Vector::X, Vector::Y, Vector::Z].map(|axis| axis * shape.radius);
-                for (a, b) in [(x, y), (x, z), (y, z)] {
-                    self.ring(Vector::ZERO, a, b);
-                }
-            }
+            TypedShape::Cuboid(shape) => self.cuboid(scene_vector(shape.half_extents)),
+            TypedShape::Ball(shape) => self.sphere(Vec3::ZERO, shape.radius),
             TypedShape::Capsule(shape) => {
-                let mut capsule = ShapeLines {
+                let local = crate::PhysicsPose3d::from_native(&shape.canonical_transform());
+                ShapeLines {
                     draw: self.draw,
-                    pose: self.pose * shape.canonical_transform(),
+                    pose: compose(self.pose, local),
                     color: self.color,
-                };
-                let half_height = shape.half_height();
-                for axis in [Vector::X, Vector::Z] {
-                    let upper = (0..=CAP_SEGMENTS).map(|i| {
-                        let (sin, cos) = (PI * i as f32 / CAP_SEGMENTS as f32).sin_cos();
-                        axis * (cos * shape.radius) + Vector::Y * (half_height + sin * shape.radius)
-                    });
-                    capsule.outline(upper.clone().chain(upper.map(|point| -point)));
                 }
-                let x = Vector::X * shape.radius;
-                let z = Vector::Z * shape.radius;
-                for height in [-half_height, half_height] {
-                    capsule.ring(Vector::Y * height, x, z);
-                }
+                .capsule(shape.half_height(), shape.radius);
             }
-            TypedShape::Cylinder(shape) => {
-                let top = Vector::Y * shape.half_height;
-                let bottom = -top;
-                let x = Vector::X * shape.radius;
-                let z = Vector::Z * shape.radius;
-                self.ring(top, x, z);
-                self.ring(bottom, x, z);
-                for side in [x, -x, z, -z] {
-                    self.line(top + side, bottom + side);
-                }
-            }
+            TypedShape::Cylinder(shape) => self.cylinder(shape.half_height, shape.radius),
             TypedShape::Cone(shape) => {
-                let tip = Vector::Y * shape.half_height;
+                let tip = Vec3::Y * shape.half_height;
                 let base = -tip;
-                let x = Vector::X * shape.radius;
-                let z = Vector::Z * shape.radius;
+                let x = Vec3::X * shape.radius;
+                let z = Vec3::Z * shape.radius;
                 self.ring(base, x, z);
                 for side in [x, -x, z, -z] {
                     self.line(base + side, tip);
                 }
             }
             TypedShape::ConvexPolyhedron(shape) => self.convex_polyhedron(shape),
-            TypedShape::TriMesh(shape) => self.trimesh(shape),
-            TypedShape::HeightField(shape) => self.heightfield(shape, heightfield_remaining),
+            TypedShape::TriMesh(shape) => {
+                self.trimesh(shape.indices(), |i| scene_vector(shape.vertices()[i]))
+            }
+            TypedShape::HeightField(shape) => self.heightfield(
+                shape.nrows(),
+                shape.ncols(),
+                heightfield_remaining,
+                |row, col| {
+                    Vec3::new(
+                        shape.x_at(col),
+                        shape.heights()[(row, col)] * shape.scale().y,
+                        shape.z_at(row),
+                    )
+                },
+            ),
             TypedShape::Compound(shape) => {
                 for (local, part) in shape.shapes() {
                     if self.draw.remaining_lines() == 0 {
@@ -248,7 +336,7 @@ impl ShapeLines<'_> {
                     }
                     ShapeLines {
                         draw: self.draw,
-                        pose: self.pose * *local,
+                        pose: compose(self.pose, crate::PhysicsPose3d::from_native(local)),
                         color: self.color,
                     }
                     .shape(part.as_ref(), heightfield_remaining);
@@ -279,77 +367,21 @@ impl ShapeLines<'_> {
             .collect();
         for index in sampled_indices(perimeter.len(), budget) {
             let [a, b] = shape.edges()[perimeter[index] as usize].vertices;
-            self.line(shape.points()[a as usize], shape.points()[b as usize]);
+            self.line(
+                scene_vector(shape.points()[a as usize]),
+                scene_vector(shape.points()[b as usize]),
+            );
         }
-    }
-
-    fn trimesh(&mut self, shape: &TriMesh) {
-        let triangles = shape.indices();
-        let initial_samples = self.draw.remaining_lines().div_ceil(3);
-        if initial_samples == 0 {
-            return;
-        }
-        let stride = triangles.len().div_ceil(initial_samples).max(1);
-        let mut edges = HashSet::new();
-        // Spread the first pass across the mesh, then visit skipped triangles until the actual
-        // unique lines fill the queue. Shared edges do not consume additional line budget.
-        for &[a, b, c] in
-            (0..stride).flat_map(|offset| triangles.iter().skip(offset).step_by(stride))
-        {
-            for (a, b) in [(a, b), (b, c), (c, a)] {
-                if self.draw.remaining_lines() == 0 {
-                    return;
-                }
-                if edges.insert([a.min(b), a.max(b)]) {
-                    self.line(shape.vertices()[a as usize], shape.vertices()[b as usize]);
-                }
-            }
-        }
-    }
-
-    fn heightfield(&mut self, shape: &HeightField, remaining: &mut usize) {
-        let budget = (*remaining).min(self.draw.remaining_lines());
-        if budget == 0 {
-            return;
-        }
-        let (rows, columns) = (shape.nrows(), shape.ncols());
-        let horizontal_count = (rows + 1) * columns;
-        let vertical_count = (columns + 1) * rows;
-        let budget = budget.min(horizontal_count + vertical_count);
-        let horizontal_budget = budget
-            .div_ceil(2)
-            .min(horizontal_count)
-            .max(budget.saturating_sub(vertical_count));
-        let vertical_budget = budget - horizontal_budget;
-        let point = |row, column| {
-            Vector::new(
-                shape.x_at(column),
-                shape.heights()[(row, column)] * shape.scale().y,
-                shape.z_at(row),
-            )
-        };
-        // Sample edge indices, keeping both endpoints in the same cell. Start the vertical
-        // traversal at the opposite column so the first and last samples cover all four corners.
-        let horizontal = sampled_indices(horizontal_count, horizontal_budget).map(|index| {
-            let row = index / columns;
-            let column = index % columns;
-            (point(row, column), point(row, column + 1))
-        });
-        let vertical = sampled_indices(vertical_count, vertical_budget).map(|index| {
-            let row = index % rows;
-            let column = columns - index / rows;
-            (point(row, column), point(row + 1, column))
-        });
-        let before = self.draw.lines().len();
-        for (a, b) in horizontal.chain(vertical) {
-            self.line(a, b);
-        }
-        *remaining -= self.draw.lines().len() - before;
     }
 }
-
 #[cfg(feature = "rapier")]
-fn sampled_indices(total: usize, budget: usize) -> impl Iterator<Item = usize> {
+fn compose(a: crate::PhysicsPose3d, b: crate::PhysicsPose3d) -> crate::PhysicsPose3d {
+    crate::PhysicsPose3d::new(
+        a.translation + a.rotation * b.translation,
+        a.rotation * b.rotation,
+    )
+}
+pub(crate) fn sampled_indices(total: usize, budget: usize) -> impl Iterator<Item = usize> {
     let count = total.min(budget);
     let span = total.saturating_sub(1) as u128;
     let intervals = count.saturating_sub(1).max(1) as u128;

@@ -484,6 +484,7 @@ fn continuous_force_persists_until_removal_without_resync() {
     tick(&mut app);
     let second = app.world().get::<Velocity3d>(entity).unwrap().linear.x;
     assert!(second > first);
+    assert_eq!(physics(&app).bodies_written_back_last_tick(), 1);
     assert_eq!(physics(&app).bodies_synced_last_tick(), 0);
     app.world_mut()
         .unwrap()
@@ -634,4 +635,15 @@ fn ccd_tracks_body_type_with_the_marker_retained() {
         let handle = physics.body_handle(entity).unwrap();
         assert_eq!(physics.native.bodies[handle].is_ccd_enabled(), enabled);
     }
+}
+
+#[test]
+fn stationary_static_body_requires_no_followup_scan() {
+    let mut app = app();
+    app.world_mut().unwrap().spawn((RigidBody3d::Static, BALL));
+    tick(&mut app);
+    tick(&mut app);
+    tick(&mut app);
+    assert_eq!(physics(&app).body_rows_scanned_last_tick(), 0);
+    assert_eq!(physics(&app).bodies_written_back_last_tick(), 0);
 }

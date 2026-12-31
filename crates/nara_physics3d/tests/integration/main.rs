@@ -1,5 +1,6 @@
 #![cfg(any(feature = "rapier", feature = "baryx"))]
 
+mod backend_contracts;
 #[cfg(feature = "baryx")]
 mod baryx_parity;
 mod character;

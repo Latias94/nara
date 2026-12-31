@@ -24,20 +24,18 @@ use baryx_character::{
     CharacterContact, CharacterContactListener, CharacterSettings3d, CharacterVirtual3d,
     GroundState, UpdateSettings,
 };
-use nara_app::{FixedBytes, FixedTime, SpatialDiscontinuity};
-#[cfg(feature = "debug-draw")]
-use nara_core::Color;
+use nara_app::{FixedBytes, FixedTime};
+
 use nara_core::{Mat3, Quat, Vec3};
 use nara_ecs::{
-    Commands, DetectChanges, Entity, EntityHashMap, EntityHashSet, EntityWorldMut, MessageCursor,
-    Messages, Query, With, bevy_ecs::change_detection::Tick, bevy_ecs::error::warn,
+    DetectChanges, Entity, EntityHashMap, EntityHashSet, Query, With,
+    bevy_ecs::change_detection::Tick,
 };
 use nara_physics::{
-    AreaOverlaps, AreaProperty, ContactManifold, ContactPair, ContactPoint, FluidEffects,
-    GRAVITY_METERS_PER_SECOND_SQUARED, GROUND_DOT, GROUND_PREDICTION, HitRank,
-    PendingCharacterPush, PhysicsBodySample, PhysicsInterpolation, PhysicsInterpolationSettings,
-    RigidBodyMode, baryx_equivalent_damping, canonical_entity_pair, point_acceleration,
-    submerged_fraction,
+    AreaOverlaps, ContactManifold, ContactPair, ContactPoint, GRAVITY_METERS_PER_SECOND_SQUARED,
+    GROUND_DOT, GROUND_PREDICTION, HitRank, PendingCharacterPush, PhysicsBodySample,
+    PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode, baryx_equivalent_damping,
+    canonical_entity_pair,
 };
 use nara_scene::{
     EntityOrderKey, SpatialRoots, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
@@ -48,20 +46,20 @@ use nara_scene::{
 use crate::stateless::StaticAabb3d;
 use crate::{
     CharacterConfig3d, CharacterMovement3d, CharacterPush, Collider3d, ColliderGeometry3d,
-    ColliderMass3d, ColliderSpec, CollisionGroups3d, CompoundColliderGeometry3d, ContactEvent3d,
-    ContactForceEvent3d, ExternalImpulse3d, ExternalImpulseAtPoint3d, ImpactEvent3d, Joint3d,
-    JointKind3d, JointMotor3d, LockedAxes3d, MassProperties3d, PhysicsArea3d, PhysicsAreaEvent3d,
-    PhysicsError3d, PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d, PointProjection3d,
-    PreparedShape3d, RayHit3d, RigidBody3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d,
-    Velocity3d,
+    ColliderMass3d, ColliderSpec, CollisionGroups3d, CompoundColliderGeometry3d,
+    ContactForceEvent3d, ExternalImpulse3d, ImpactEvent3d, Joint3d, JointKind3d, JointMotor3d,
+    LockedAxes3d, MassProperties3d, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsError3d,
+    PhysicsMaterial, PhysicsPose3d, PhysicsQueryFilter3d, PointProjection3d, PreparedShape3d,
+    RayHit3d, RigidBody3d, ShapeHit3d, Sleeping3d, StepForce3d, Velocity3d,
     collider::collider_from_mesh_pose,
     dynamics::ConsumedImpulses,
     events::PhysicsMessages3d,
     joint::JointInputs,
     nonnegative_finite, normalize_rotation, positive_finite,
     simulation::{
-        AreaInputs, BodyFilter, BodyInput, BodyOutput, DirtyBodies, HierarchyPosition,
-        PreviousPhysicsPose3d, RebaseInputs, SpatialAncestors, composed_pose, registration_order,
+        AreaEffectResolver, AreaEffectTracker, AreaInputs, BodyFilter, BodyForces, BodyInput,
+        BodyOutput, DirtyBodies, HierarchyPosition, PreviousPhysicsPose3d, RebaseInputs,
+        SpatialAncestors, registration_order,
     },
     stateless::{
         CollisionError, StaticCollider3d, StaticColliderId, StaticQueryFilter, StaticRayHit,
@@ -160,6 +158,7 @@ pub(super) struct BaryxWorldState3d {
     body_entities: HashMap<BodyId, Entity>,
     shape_entities: HashMap<ShapeId, Entity>,
     zero_mask_entities: EntityHashSet,
+    compound_bounds: EntityHashMap<ColliderBounds>,
     retired_order: EntityHashMap<EntityOrderKey>,
     active_contacts: nara_physics::ContactLifecycle<Vec3>,
     active_shape_pairs: nara_physics::ActiveShapePairs<(ShapeId, ShapeId)>,
@@ -170,27 +169,42 @@ pub(super) struct BaryxWorldState3d {
     moving_bodies: Vec<Entity>,
     errors: EntityHashMap<PhysicsError3d>,
     joints: EntityHashMap<BaryxJointEntry>,
+    disabled_contact_joint_count: HashMap<(Entity, Entity), u32>,
     joint_errors: EntityHashMap<PhysicsError3d>,
     initialized: bool,
     reconcile_ecs: bool,
     velocity_kinematics: EntityHashSet,
+    awake_dynamic: Vec<Entity>,
+    persistent_loads: EntityHashSet,
     writeback: Vec<Entity>,
     written: Vec<Entity>,
     kinematics: EntityHashSet,
 }
+#[derive(Default)]
+struct OverlapScratch {
+    candidates: Vec<ShapeId>,
+    part_hits: Vec<ShapeId>,
+    visited: EntityHashSet,
+}
+
 /// Reusable step-local buffers. No references to native events survive a tick.
 #[derive(Default)]
 pub(super) struct BaryxStepScratch3d {
     #[cfg(feature = "baryx-afterpose")]
     afterpose_exclusions: queries::ExclusionLists,
     contacts: contacts::ContactScratch,
+    overlaps: OverlapScratch,
     step_area_forces: EntityHashMap<Vec3>,
+    islands: vehicle::IslandScratch,
     vehicle_wrenched_this_step: EntityHashSet,
     vehicle_woken_this_step: EntityHashSet,
     kin_contacts: contacts::OverlapMap,
     pre_step_awake: HashSet<BodyId>,
     pre_kinematic_poses: Vec<(Entity, PhysicsPose3d, Vec3)>,
+    velocity_start: EntityHashMap<BodyPose3d>,
     ordered_dynamic: Vec<Entity>,
+    ordered_joints: Vec<(EntityOrderKey, Entity)>,
+    retired_joints: Vec<Entity>,
     consumed_inputs: Vec<(Entity, bool, ConsumedImpulses)>,
     area_events: Vec<PhysicsAreaEvent3d>,
     #[cfg(test)]
@@ -204,12 +218,14 @@ pub(super) struct BaryxStepScratch3d {
 pub(crate) struct BaryxWorld3d {
     pub(crate) storage: BaryxStorage,
     #[cfg(feature = "reelback")]
-    network: network::Bindings,
+    network: network::NetworkBindings,
     #[cfg(feature = "reelback")]
     failure: Option<PhysicsError3d>,
     edit_scratch: baryx_3d::World3dCoreCheckpoint,
     #[cfg(test)]
     fail_attach_at: Option<usize>,
+    #[cfg(all(test, feature = "reelback"))]
+    fail_refresh: bool,
     pub(super) state: BaryxWorldState3d,
     scratch: BaryxStepScratch3d,
 }
@@ -229,6 +245,8 @@ impl Default for BaryxWorld3d {
             edit_scratch: Default::default(),
             #[cfg(test)]
             fail_attach_at: None,
+            #[cfg(all(test, feature = "reelback"))]
+            fail_refresh: false,
             state: BaryxWorldState3d {
                 gravity,
                 ..Default::default()
@@ -247,7 +265,7 @@ impl BaryxWorld3d {
         self.storage
             .world()
             .state_digest(DigestMode::ExactInternal)
-            .map_err(|_| PhysicsError3d::InvalidPose)
+            .map_err(|_| PhysicsError3d::CheckpointFailed)
     }
 
     pub(crate) fn encode_binary_state(&self) -> Result<Vec<u8>, PhysicsError3d> {
@@ -255,7 +273,7 @@ impl BaryxWorld3d {
         self.storage
             .world()
             .encode_binary_state(&mut bytes)
-            .map_err(|_| PhysicsError3d::InvalidPose)?;
+            .map_err(|_| PhysicsError3d::CheckpointFailed)?;
         Ok(bytes)
     }
 
@@ -386,12 +404,12 @@ impl BaryxWorld3d {
         self.scratch.bodies_synced_last_tick
     }
 
-    #[cfg(all(test, feature = "rapier"))]
+    #[cfg(test)]
     pub(crate) fn bodies_written_back_last_tick(&self) -> usize {
         self.scratch.bodies_written_back_last_tick
     }
 
-    #[cfg(all(test, feature = "rapier"))]
+    #[cfg(test)]
     pub(crate) fn body_rows_scanned_last_tick(&self) -> usize {
         self.scratch.body_rows_scanned_last_tick
     }

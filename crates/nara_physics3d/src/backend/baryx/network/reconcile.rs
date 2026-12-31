@@ -101,15 +101,33 @@ impl PhysicsWorld3d {
             Teleported => return Err(PhysicsError3d::CheckpointFailed),
             ReconciledPreservingWarmStart { .. } => {}
         }
+        b.storage
+            .world_mut()
+            .sync_queries()
+            .map_err(PhysicsError3d::NetworkNative)?;
         let w = b.storage.world();
-        let tf = w.body_transform(id).expect("reconciled body");
-        let (lin, ang) = w.body_velocity(id).expect("reconciled body");
-        let entry = b.state.bodies.get_mut(&e).expect("validated identity");
-        let mut transform = ecs.get_mut::<Transform>(e).expect("validated transform");
+        let tf = w
+            .body_transform(id)
+            .ok_or(PhysicsError3d::NetworkIdentity)?;
+        let (lin, ang) = w.body_velocity(id).ok_or(PhysicsError3d::NetworkIdentity)?;
+        let entry = b
+            .state
+            .bodies
+            .get_mut(&e)
+            .ok_or(PhysicsError3d::NetworkIdentity)?;
+        let mut transform = ecs
+            .get_mut::<Transform>(e)
+            .ok_or(PhysicsError3d::NetworkIdentity)?;
         let pose = from_bx_pose3(tf);
         pose.write_transform(&mut transform);
         entry.transform_written = Some(transform.last_changed());
         entry.was_awake = w.is_body_awake(id) == Some(true);
+        if entry.motion == RigidBodyMode::Dynamic {
+            b.state.awake_dynamic.retain(|&other| other != e);
+            if entry.was_awake {
+                b.state.awake_dynamic.push(e);
+            }
+        }
         if let Some(mut v) = ecs.get_mut::<Velocity3d>(e) {
             v.linear = from_bx_vec3(lin);
             v.angular = from_bx_vec3(ang);
@@ -127,6 +145,8 @@ impl PhysicsWorld3d {
         entry.pose.visual = None;
         entry.pose.snap = false;
         entry.pose.character_target = None;
+        entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
+        entry.pending_kinematic_target = None;
         Ok(outcome)
     }
 }

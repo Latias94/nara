@@ -2,6 +2,7 @@ use super::*;
 pub(super) type OverlapMap =
     HashMap<(Entity, Entity), (ContactPair<Vec3>, Vec<(ShapeId, ShapeId)>)>;
 type Pair = (Entity, Entity);
+type PairGeometry = (Vec3, Vec3, f32, Vec<(ShapeId, ShapeId)>);
 #[derive(Default)]
 pub(super) struct ContactScratch {
     manifold_geom: Vec<ManifoldSample>,
@@ -15,17 +16,18 @@ struct ManifoldSample {
     parts: (u32, u32),
     normal: Vec3,
     best_point: Vec3,
+    deepest_point: Vec3,
     best_pen: f32,
     m_max_n: f32,
     m_total_n: f32,
     m_total_t: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PairTelemetry3d {
     best_point: Vec3,
     best_normal: Vec3,
-    best_pen: f32,
+    deepest: Option<(Vec3, Vec3, f32)>,
     /// Sum of full-step normal impulses across active manifolds.
     total_n: f32,
     /// Strongest single contact point normal impulse over the step.
@@ -36,8 +38,25 @@ struct PairTelemetry3d {
     hit_peak_n: f32,
     /// Sum of last-substep friction vector magnitudes across manifolds.
     total_t: f32,
-    /// Geometry for Begin/End fallback even if impulse is zero.
-    has_manifold: bool,
+}
+
+impl PairTelemetry3d {
+    fn accumulate(&mut self, sample: ManifoldSample) {
+        if self.deepest.is_none() || sample.m_max_n > self.max_n {
+            self.best_point = sample.best_point;
+            self.best_normal = sample.normal;
+            self.max_n = sample.m_max_n;
+        }
+        if self
+            .deepest
+            .is_none_or(|(_, _, depth)| sample.best_pen > depth)
+        {
+            self.deepest = Some((sample.deepest_point, sample.normal, sample.best_pen));
+        }
+        self.total_n += sample.m_total_n;
+        self.vec_n += sample.normal * sample.m_total_n;
+        self.total_t += sample.m_total_t;
+    }
 }
 
 impl BaryxWorld3d {
@@ -219,21 +238,37 @@ impl BaryxWorld3d {
         {
             return false;
         }
-        !self.state.joints.values().any(|j| {
-            !j.spec.contacts_enabled
-                && ((j.spec.first == a && j.spec.second == b)
-                    || (j.spec.first == b && j.spec.second == a))
-        })
+        !self
+            .state
+            .disabled_contact_joint_count
+            .contains_key(&canonical_entity_pair(a, b))
     }
 
-    pub(super) fn collect_kinematic_solid_contacts(&mut self, pairs: &mut OverlapMap) {
+    pub(super) fn collect_solid_contacts(
+        &mut self,
+        pairs: &mut OverlapMap,
+        exempt: Option<&EntityHashSet>,
+    ) {
         pairs.clear();
-        if self.state.kinematics.is_empty() {
+        if self.state.kinematics.is_empty() && exempt.is_none() {
             return;
         }
+        let mut query = std::mem::take(&mut self.scratch.overlaps);
         let non_dynamic_mask =
             (1u8 << (BodyType::Static as u8)) | (1u8 << (BodyType::Kinematic as u8));
-        for &entity in &self.state.kinematics {
+        for &entity in self
+            .state
+            .kinematics
+            .iter()
+            .chain(exempt.into_iter().flatten())
+        {
+            if !self
+                .state
+                .body_entities
+                .contains_key(&self.state.bodies[&entity].body_id)
+            {
+                continue;
+            }
             let entry = &self.state.bodies[&entity];
             let Some(col) = entry.collider.as_ref() else {
                 continue;
@@ -241,75 +276,117 @@ impl BaryxWorld3d {
             if col.sensor {
                 continue;
             }
-            let Some(bounds) = self.entity_world_aabb(entity) else {
+            let Some(current) = self.storage.world().body_transform(entry.body_id) else {
                 continue;
             };
-            let qf = QueryFilter3d {
-                body_types: non_dynamic_mask,
-                collision: to_bx_filter(col.groups),
-                sensor_mode: SensorMode::Exclude,
-                exclude_body: Some(entry.body_id),
-                ..QueryFilter3d::ALL
+            // Velocity-driven motion against fixed geometry follows the native
+            // sensor/solver boundary. Explicit targets and rebases use the new pose.
+            let previous = self
+                .scratch
+                .velocity_start
+                .get(&entity)
+                .copied()
+                .filter(|&p| exempt.is_none() && p != current);
+            let mask = if exempt.is_some() {
+                QueryFilter3d::ALL.body_types
+            } else if previous.is_some() {
+                1 << BodyType::Kinematic as u8
+            } else {
+                non_dynamic_mask
             };
-            let mut candidates = Vec::new();
-            checked_native!(
-                self,
-                self.storage.world().query_aabb(bounds, qf, &mut candidates)
-            );
-            let mut visited = EntityHashSet::default();
-            for sid in candidates {
-                let Some(&other) = self.state.shape_entities.get(&sid) else {
+            let samples = std::iter::once((current, mask))
+                .chain(previous.map(|p| (p, 1 << BodyType::Static as u8)));
+            for (sample, body_types) in samples {
+                let Some(bounds) = self.collider_bounds_at(col, sample) else {
                     continue;
                 };
-                if other == entity || !visited.insert(other) {
-                    continue;
-                }
-                let Some(other_entry) = self.state.bodies.get(&other) else {
-                    continue;
+                let qf = QueryFilter3d {
+                    body_types,
+                    collision: to_bx_filter(col.groups),
+                    sensor_mode: SensorMode::Exclude,
+                    exclude_body: Some(entry.body_id),
+                    ..QueryFilter3d::ALL
                 };
-                if other_entry.motion == RigidBodyMode::Dynamic || self.is_sensor_entity(other) {
-                    continue;
-                }
-                let (a, b) = if self.entity_order(entity) <= self.entity_order(other) {
-                    (entity, other)
-                } else {
-                    (other, entity)
-                };
-                if pairs.contains_key(&(a, b)) || !self.pair_groups_and_joints_allow(a, b) {
-                    continue;
-                }
-                if let Some((point, normal, penetration, shape_pairs)) =
-                    self.state.collide_entity_pair(self.storage.world(), a, b)
-                {
-                    pairs.insert(
-                        (a, b),
-                        (
-                            ContactPair {
-                                a,
-                                b,
-                                point,
-                                normal,
-                                penetration,
-                                is_sensor: false,
-                            },
-                            shape_pairs,
-                        ),
-                    );
+                query.candidates.clear();
+                checked_native!(
+                    self,
+                    self.storage
+                        .world()
+                        .query_aabb(bounds, qf, &mut query.candidates)
+                );
+                query.visited.clear();
+                for sid in query.candidates.drain(..) {
+                    let Some(&other) = self.state.shape_entities.get(&sid) else {
+                        continue;
+                    };
+                    if other == entity || !query.visited.insert(other) {
+                        continue;
+                    }
+                    let Some(other_entry) = self.state.bodies.get(&other) else {
+                        continue;
+                    };
+                    let cross =
+                        exempt.is_some_and(|set| set.contains(&entity) != set.contains(&other));
+                    let dynamic = entry.motion == RigidBodyMode::Dynamic
+                        || other_entry.motion == RigidBodyMode::Dynamic;
+                    if self.is_sensor_entity(other)
+                        || (dynamic && !cross)
+                        || (!dynamic && !self.state.kinematics.contains(&entity))
+                    {
+                        continue;
+                    }
+                    let (a, b) = if self.entity_order(entity) <= self.entity_order(other) {
+                        (entity, other)
+                    } else {
+                        (other, entity)
+                    };
+                    if pairs.contains_key(&(a, b)) || !self.pair_groups_and_joints_allow(a, b) {
+                        continue;
+                    }
+                    let world = self.storage.world();
+                    let Some(other_pose) = world.body_transform(other_entry.body_id) else {
+                        continue;
+                    };
+                    let poses = if entity == a {
+                        (sample, other_pose)
+                    } else {
+                        (other_pose, sample)
+                    };
+                    if let Some((point, normal, penetration, shape_pairs)) =
+                        self.state.collide_at(world, a, b, poses)
+                    {
+                        pairs.insert(
+                            (a, b),
+                            (
+                                ContactPair {
+                                    a,
+                                    b,
+                                    point,
+                                    normal,
+                                    penetration,
+                                    is_sensor: false,
+                                },
+                                shape_pairs,
+                            ),
+                        );
+                    }
                 }
             }
         }
+        self.scratch.overlaps = query;
     }
 
     #[allow(clippy::type_complexity)]
     pub(super) fn collect_sensor_overlaps(
         &mut self,
     ) -> HashMap<(Entity, Entity), (ContactPair<Vec3>, Vec<(ShapeId, ShapeId)>)> {
+        let mut query = std::mem::take(&mut self.scratch.overlaps);
         let mut pairs = HashMap::new();
         for (&entity, entry) in &self.state.bodies {
             let Some(col) = entry.collider.as_ref() else {
                 continue;
             };
-            if !col.sensor {
+            if !col.sensor || !self.state.body_entities.contains_key(&entry.body_id) {
                 continue;
             }
             let Some(bounds) = self.entity_world_aabb(entity) else {
@@ -321,17 +398,19 @@ impl BaryxWorld3d {
                 exclude_body: Some(entry.body_id),
                 ..QueryFilter3d::ALL
             };
-            let mut candidates = Vec::new();
+            query.candidates.clear();
             checked_native!(
                 self,
-                self.storage.world().query_aabb(bounds, qf, &mut candidates)
+                self.storage
+                    .world()
+                    .query_aabb(bounds, qf, &mut query.candidates)
             );
-            let mut visited = EntityHashSet::default();
-            for sid in candidates {
+            query.visited.clear();
+            for sid in query.candidates.drain(..) {
                 let Some(&other) = self.state.shape_entities.get(&sid) else {
                     continue;
                 };
-                if other == entity || !visited.insert(other) {
+                if other == entity || !query.visited.insert(other) {
                     continue;
                 }
                 let Some(other_entry) = self.state.bodies.get(&other) else {
@@ -371,6 +450,7 @@ impl BaryxWorld3d {
                 }
             }
         }
+        self.scratch.overlaps = query;
         pairs
     }
 
@@ -429,8 +509,9 @@ impl BaryxWorld3d {
             let normal = from_bx_vec3(m.normal) * sign;
             let mut m_total_n = 0.0f32;
             let mut m_max_n = 0.0f32;
-            let mut best_point = Vec3::ZERO;
+            let mut best_point = None;
             let mut best_pen = 0.0f32;
+            let mut deepest_point = Vec3::ZERO;
             for p in m.points() {
                 let pen = (-p.separation).max(0.0);
                 let imp = if a_active || b_active {
@@ -439,15 +520,18 @@ impl BaryxWorld3d {
                     0.0
                 };
                 m_total_n += imp;
+                if best_point.is_none() || pen > best_pen {
+                    best_pen = pen;
+                    deepest_point = from_bx_vec3(p.point);
+                }
                 if imp >= m_max_n {
                     m_max_n = imp;
-                    best_point = from_bx_vec3(p.point);
-                    best_pen = best_pen.max(pen);
+                    best_point = Some(from_bx_vec3(p.point));
                 }
             }
-            if !m.points().is_empty() && best_point == Vec3::ZERO {
-                best_point = from_bx_vec3(m.points()[0].point);
-            }
+            let Some(best_point) = best_point else {
+                return;
+            };
             let m_total_t = if a_active || b_active {
                 m.friction_impulse.length()
             } else {
@@ -463,6 +547,7 @@ impl BaryxWorld3d {
                 parts,
                 normal,
                 best_point,
+                deepest_point,
                 best_pen,
                 m_max_n,
                 m_total_n,
@@ -480,40 +565,14 @@ impl BaryxWorld3d {
                 m.m_total_n.to_bits(),
                 m.m_total_t.to_bits(),
                 m.best_pen.to_bits(),
+                m.deepest_point.to_array().map(nara_physics::canon_f32_bits),
             )
         });
-        for ManifoldSample {
-            pair: (a, b),
-            normal,
-            best_point,
-            best_pen,
-            m_max_n,
-            m_total_n,
-            m_total_t,
-            ..
-        } in scratch.manifold_geom.drain(..)
-        {
-            let entry = pair_telemetry.entry((a, b)).or_insert(PairTelemetry3d {
-                best_point,
-                best_normal: normal,
-                best_pen,
-                total_n: 0.0,
-                max_n: 0.0,
-                vec_n: Vec3::ZERO,
-                hit_peak_n: 0.0,
-                total_t: 0.0,
-                has_manifold: true,
-            });
-            if !entry.has_manifold || m_max_n > entry.max_n {
-                entry.best_point = best_point;
-                entry.best_normal = normal;
-                entry.best_pen = entry.best_pen.max(best_pen);
-                entry.max_n = m_max_n;
-                entry.has_manifold = true;
-            }
-            entry.total_n += m_total_n;
-            entry.vec_n += normal * m_total_n;
-            entry.total_t += m_total_t;
+        for sample in scratch.manifold_geom.drain(..) {
+            pair_telemetry
+                .entry(sample.pair)
+                .or_default()
+                .accumulate(sample);
         }
     }
 
@@ -583,19 +642,26 @@ impl BaryxWorld3d {
 }
 
 impl BaryxWorldState3d {
-    #[allow(clippy::type_complexity)]
     pub(super) fn collide_entity_pair(
         &self,
         world: &World3d,
         a: Entity,
         b: Entity,
-    ) -> Option<(Vec3, Vec3, f32, Vec<(ShapeId, ShapeId)>)> {
-        let entry_a = self.bodies.get(&a)?;
-        let entry_b = self.bodies.get(&b)?;
-        let col_a = entry_a.collider.as_ref()?;
-        let col_b = entry_b.collider.as_ref()?;
-        let pose_a = world.body_transform(entry_a.body_id)?;
-        let pose_b = world.body_transform(entry_b.body_id)?;
+    ) -> Option<PairGeometry> {
+        let pose_a = world.body_transform(self.bodies.get(&a)?.body_id)?;
+        let pose_b = world.body_transform(self.bodies.get(&b)?.body_id)?;
+        self.collide_at(world, a, b, (pose_a, pose_b))
+    }
+
+    fn collide_at(
+        &self,
+        world: &World3d,
+        a: Entity,
+        b: Entity,
+        (pose_a, pose_b): (BodyPose3d, BodyPose3d),
+    ) -> Option<PairGeometry> {
+        let col_a = self.bodies.get(&a)?.collider.as_ref()?;
+        let col_b = self.bodies.get(&b)?.collider.as_ref()?;
         let tf_body_a = Transform3 {
             p: pose_a.p,
             q: pose_a.q,
@@ -644,6 +710,40 @@ impl BaryxWorldState3d {
         best.map(|(pt, n, pen)| (pt, n, pen, overlapping_shapes))
     }
 
+    // A bounce can finish within a substep, leaving no final manifold. Query
+    // the actual struck parts in canonical endpoint order before using body centres.
+    fn separated_hit_geometry(
+        &self,
+        world: &World3d,
+        (a, b): Pair,
+        (sa, sb): (ShapeId, ShapeId),
+    ) -> (Vec3, Vec3, f32) {
+        let pose = |e| world.body_transform(self.bodies[&e].body_id);
+        let (pa, pb) = (pose(a), pose(b));
+        let shape_pose = |p: BodyPose3d, s: &ShapeDesc3d| {
+            compose_tf3(Transform3 { p: p.p, q: p.q }, s.local_transform)
+        };
+        if let (Some(pa), Some(pb), Some(da), Some(db)) = (pa, pb, world.shape(sa), world.shape(sb))
+            && let Some(w) = baryx_3d::geom::closest_points_3d(
+                &da.shape,
+                shape_pose(pa, da),
+                &db.shape,
+                shape_pose(pb, db),
+                SimdMode::Auto,
+            )
+            && let Some(normal) = from_bx_vec3(w.point_b - w.point_a).try_normalize()
+        {
+            return (from_bx_vec3(w.point_a * 0.5 + w.point_b * 0.5), normal, 0.0);
+        }
+        let a = pa.map_or(Vec3::ZERO, |p| from_bx_vec3(p.p));
+        let b = pb.map_or(Vec3::ZERO, |p| from_bx_vec3(p.p));
+        (
+            a * 0.5 + b * 0.5,
+            (b - a).try_normalize().unwrap_or(Vec3::Y),
+            0.0,
+        )
+    }
+
     fn process_native_contact_events(&mut self, world: &World3d, scratch: &mut ContactScratch) {
         let pair_telemetry = &mut scratch.telemetry;
         for ev in &world.events().contacts {
@@ -664,19 +764,18 @@ impl BaryxWorldState3d {
             let shape_pair = canonical_shape_pair(ev.shape_a, ev.shape_b);
             let (point, normal, penetration) = pair_telemetry
                 .get(&(a, b))
-                .map(|t| (t.best_point, t.best_normal, t.best_pen))
+                .and_then(|t| t.deepest)
                 .or_else(|| {
                     self.collide_entity_pair(world, a, b)
                         .map(|(p, n, pen, _)| (p, n, pen))
                 })
                 .unwrap_or_else(|| {
-                    let pa = world
-                        .body_transform(ev.body_a)
-                        .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
-                    let pb = world
-                        .body_transform(ev.body_b)
-                        .map_or(Vec3::ZERO, |t| from_bx_vec3(t.p));
-                    ((pa + pb) * 0.5, Vec3::ZERO, 0.0)
+                    let shapes = if ea == a {
+                        (ev.shape_a, ev.shape_b)
+                    } else {
+                        (ev.shape_b, ev.shape_a)
+                    };
+                    self.separated_hit_geometry(world, (a, b), shapes)
                 });
             match ev.kind {
                 ContactEventKind::Begin => {
@@ -712,13 +811,7 @@ impl BaryxWorldState3d {
                         let entry = pair_telemetry.entry((a, b)).or_insert(PairTelemetry3d {
                             best_point: point,
                             best_normal: normal,
-                            best_pen: penetration,
-                            total_n: 0.0,
-                            max_n: 0.0,
-                            vec_n: Vec3::ZERO,
-                            hit_peak_n: 0.0,
-                            total_t: 0.0,
-                            has_manifold: false,
+                            ..Default::default()
                         });
                         entry.hit_peak_n = entry.hit_peak_n.max(normal_impulse);
                     }
@@ -729,7 +822,7 @@ impl BaryxWorldState3d {
 
     fn reconcile_kinematic_solid_contacts(
         &mut self,
-        pre_step_kinematic_contacts: &OverlapMap,
+        kinematic_contacts: &OverlapMap,
         scratch: &mut ContactScratch,
     ) {
         if self.kinematics.is_empty() {
@@ -737,10 +830,10 @@ impl BaryxWorldState3d {
         }
         let ordered_kin = &mut scratch.ordered_kin;
         ordered_kin.clear();
-        ordered_kin.extend(pre_step_kinematic_contacts.keys().copied());
+        ordered_kin.extend(kinematic_contacts.keys().copied());
         ordered_kin.sort_unstable_by_key(|&(a, b)| (self.entity_order(a), self.entity_order(b)));
         for &key in ordered_kin.iter() {
-            let (pair, shape_pairs) = &pre_step_kinematic_contacts[&key];
+            let (pair, shape_pairs) = &kinematic_contacts[&key];
             self.active_shape_pairs.replace_pairs(
                 pair.a,
                 pair.b,
@@ -759,7 +852,7 @@ impl BaryxWorldState3d {
                         .get(e)
                         .is_none_or(|b| b.motion != RigidBodyMode::Dynamic)
                 })
-                && !pre_step_kinematic_contacts.contains_key(&(pair.a, pair.b))
+                && !kinematic_contacts.contains_key(&(pair.a, pair.b))
         }));
         ended_kinematic
             .sort_unstable_by_key(|pair| (self.entity_order(pair.a), self.entity_order(pair.b)));
@@ -835,4 +928,81 @@ impl BaryxWorldState3d {
             }
         }
     }
+}
+
+#[test]
+fn secondary_manifold_controls_depth_without_replacing_peak_impulse() {
+    let mut t = PairTelemetry3d::default();
+    for (normal, depth, impulse) in [(Vec3::X, 0.1, 5.), (Vec3::Y, 0.4, 1.)] {
+        t.accumulate(ManifoldSample {
+            pair: (Entity::PLACEHOLDER, Entity::PLACEHOLDER),
+            parts: (0, 0),
+            normal,
+            best_point: normal,
+            deepest_point: normal * 2.,
+            best_pen: depth,
+            m_max_n: impulse,
+            m_total_n: impulse,
+            m_total_t: 0.,
+        });
+    }
+    assert_eq!(t.deepest, Some((Vec3::Y * 2., Vec3::Y, 0.4)));
+    assert_eq!(
+        (t.best_point, t.best_normal, t.max_n, t.total_n),
+        (Vec3::X, Vec3::X, 5., 6.)
+    );
+}
+
+#[test]
+fn separated_native_hit_without_final_manifold_uses_struck_parts() {
+    use super::unit_tests::{STEP, baryx_app, baryx_mut};
+    use nara_scene::spatial::Transform;
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    let elastic = PhysicsMaterial::new(0., 1.);
+    let floor = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(5., 0.5, 5.)),
+            Transform::from_xyz(0., -0.5, 0.),
+            elastic,
+        ))
+        .id();
+    let ball = w
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(2., 0.51, 0.),
+            elastic,
+            Velocity3d {
+                linear: Vec3::NEG_Y * 60.,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let mut physics = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<crate::PhysicsWorld3d>();
+    let world = baryx_mut(&mut physics);
+    // Replay the actual substep events without any retained manifold samples.
+    let mut scratch = ContactScratch::default();
+    world
+        .state
+        .process_native_contact_events(world.storage.world(), &mut scratch);
+    let (&(a, _), hit) = scratch.telemetry.iter().next().unwrap();
+    assert!(hit.hit_peak_n > 0.);
+    assert!(
+        hit.best_normal
+            .dot(if a == floor { Vec3::Y } else { -Vec3::Y })
+            > 0.99
+    );
+    assert!((hit.best_point.x - 2.).abs() < 0.001);
+    assert!(
+        world
+            .state
+            .collide_entity_pair(world.storage.world(), floor, ball)
+            .is_none()
+    );
 }

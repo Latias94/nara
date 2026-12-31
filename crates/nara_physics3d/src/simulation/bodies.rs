@@ -208,7 +208,7 @@ impl RapierWorld3d {
             } else {
                 Some((
                     ColliderSpec::Compound((**spec).clone()),
-                    spec.inner.rapier.clone(),
+                    spec.inner.0.rapier.clone(),
                     Pose::IDENTITY,
                     None,
                 ))
