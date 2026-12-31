@@ -233,6 +233,47 @@ fn two_dimensional_camera_reports_an_unsupported_scene_texture() {
             .is_some()
     );
 
+    let invalid = world
+        .resource::<Assets<PostProcessShaderAsset>>()
+        .get(shader)
+        .unwrap()
+        .clone();
+    let valid = PostProcessShaderAsset::from_wgsl(
+        r"
+    @group(0) @binding(0) var source: texture_2d<f32>;
+    @group(0) @binding(1) var linear_sampler: sampler;
+    @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+        return textureLoad(source, vec2i(p.xy), 0) * vec4f(1.,0.,0.,1.);
+    }
+",
+    )
+    .unwrap();
+    for (candidate, rejected) in [(valid, false), (invalid, true)] {
+        world
+            .resource_mut::<Assets<PostProcessShaderAsset>>()
+            .insert(shader, candidate);
+        let result = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+            .unwrap();
+        let gpu = renderer.context();
+        assert_eq!(
+            read(
+                gpu.device(),
+                gpu.queue(),
+                result.0.native_texture().unwrap(),
+                extent
+            ),
+            vec![[255, 0, 0, 255]; 64]
+        );
+        renderer.publish_telemetry(&mut world);
+        assert_eq!(
+            world
+                .resource::<RenderShaderErrors>()
+                .custom_post_process_error(view, stage, shader)
+                .is_some(),
+            rejected
+        );
+    }
     world.get_mut::<CustomPostProcess>(camera).unwrap().enabled = false;
     renderer
         .render_to_image(&world, &RenderInput::capture(&world, packet))

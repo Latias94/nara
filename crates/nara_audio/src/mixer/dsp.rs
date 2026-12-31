@@ -29,6 +29,7 @@ impl AudioMixer {
     /// calls this during its mixer updates. Custom control loops can call it after device changes.
     /// While waiting for preparation, an incompatible compiled graph remains silent.
     pub fn sync_dsp(&mut self) -> Result<(), AudioError> {
+        self.service_bgm();
         self.reap_dsp();
         let revision = self.render_control()?.stamp(0).format_revision;
         let format = self.master.effects.budget().format();

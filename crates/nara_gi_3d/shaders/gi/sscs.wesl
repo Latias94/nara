@@ -11,6 +11,10 @@ struct ContactView {
 @group(0) @binding(1) var resolved_depth: texture_depth_2d;
 @group(0) @binding(2) var mask: texture_storage_2d<r32float, write>;
 
+fn distance_fade(fraction: f32) -> f32 {
+    return 1.0 - smoothstep(view.settings.z, 1.0, fraction);
+}
+
 fn visibility(pixel: vec2i) -> f32 {
     let depth = depth_at(view.camera, resolved_depth, pixel);
     if depth <= 0.0 || view.caster.x == 0u {
@@ -46,7 +50,7 @@ fn visibility(pixel: vec2i) -> f32 {
         if gap <= 0.0 || gap > thickness || dot(surface - receiver, normal) <= thickness * 0.08 {
             continue;
         }
-        let fade = 1.0 - smoothstep(view.settings.z, 1.0, t * t);
+        let fade = distance_fade(t * t);
         let edge = 1.0 - smoothstep(thickness * 0.5, thickness, gap);
         return 1.0 - fade * edge * view.settings.w;
     }
@@ -55,8 +59,8 @@ fn visibility(pixel: vec2i) -> f32 {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    if any(id.xy >= textureDimensions(mask)) {
-        return;
-    }
-    textureStore(mask, vec2i(id.xy), vec4f(visibility(vec2i(id.xy))));
+    let viewport = view.camera.viewport;
+    if any(id.xy >= viewport.zw) { return; }
+    let pixel = vec2i(viewport.xy + id.xy);
+    textureStore(mask, pixel, vec4f(visibility(pixel)));
 }

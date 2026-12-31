@@ -219,7 +219,13 @@ impl TerrainFeature3d {
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             if let Some(source) = &terrain.settings.material_splat {
-                splats = state.material_splat(gpu, surface.entity, terrain, source)?;
+                splats = state.material_splat(
+                    gpu,
+                    &self.heightfield_buffers,
+                    surface.entity,
+                    terrain,
+                    source,
+                )?;
             }
             let bindings = state.bind(
                 gpu.device(),
@@ -361,7 +367,13 @@ impl TerrainFeature3d {
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             if let Some(source) = &terrain.settings.material_splat {
-                splats = state.material_splat(gpu, surface.entity, terrain, source)?;
+                splats = state.material_splat(
+                    gpu,
+                    &self.heightfield_buffers,
+                    surface.entity,
+                    terrain,
+                    source,
+                )?;
             }
             let binding_key = TerrainBindingKey {
                 uniforms: uniforms.clone(),

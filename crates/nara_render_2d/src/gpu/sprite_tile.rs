@@ -63,6 +63,8 @@ mod view_msaa;
 mod view_pass;
 mod view_uniform;
 
+pub(super) use pipeline::forward_supported;
+
 pub(crate) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u32;
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -166,6 +168,11 @@ impl SpriteTilePass {
         registry.register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, Self::default())
     }
 
+    /// Device or capacity constraint that skipped GPU particles during the latest extraction.
+    pub fn gpu_particle_skip(&self) -> Option<WgpuRenderError> {
+        self.particle_device.prepared()?.skip.clone()
+    }
+
     /// Effective settings for a view recorded in the latest submission.
     pub fn view_raster_diagnostics(
         &self,
@@ -224,8 +231,9 @@ struct ViewLighting {
     has_receiver_surfaces: bool,
     has_advanced_lighting: bool,
     snapshot: Option<LightingSnapshot2d>,
+    gi_outcome: Option<crate::Gi2dViewDiagnostics>,
     canvas: bool,
-    stencil: bool,
+    stencil: Option<wgpu::TextureFormat>,
     tier: LightingTier,
     hdr: bool,
     msaa: ViewMsaa,
@@ -270,6 +278,9 @@ impl ViewLighting {
     }
 
     fn set_snapshot(&mut self, snapshot: Option<LightingSnapshot2d>) {
+        // Keep the solver's diagnosis even when the view drops its lighting resources.
+        self.gi_outcome = snapshot.as_ref().map(|snapshot| snapshot.gi().outcome);
+        let snapshot = snapshot.filter(|_| self.tier != LightingTier::Unlit);
         self.has_advanced_lighting = snapshot.as_ref().is_some_and(|snapshot| {
             if snapshot.requires_forward()
                 || !matches!(snapshot.raster().snap, LightingSnap2d::Continuous)

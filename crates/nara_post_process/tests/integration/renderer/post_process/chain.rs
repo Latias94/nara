@@ -86,7 +86,7 @@ fn frozen_identity_lut_blends_linear_ramp_within_two_lsb() {
         let mut builder = RenderFrameBuilder::new(source, generation, &views);
         builder.add_window(&window, false);
         let packet = builder.build().unwrap().packets()[0].clone();
-        let input = RenderInput::capture(&world, packet);
+        let input = linear_capture(&world, packet);
         let (pixels, report) = target.draw_with_world(&mut renderer, &world, &input);
         if index > 0 && identity {
             assert_no_native_creates(report.work);
@@ -205,7 +205,7 @@ fn pixel_canvas_checkerboard_respects_physical_fit_and_independent_sampling() {
         .unwrap()
         .unwrap();
         runtime.finish().unwrap();
-        let input = RenderInput::capture(&world, packet);
+        let input = linear_capture(&world, packet);
         let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
         let pixels = target.draw(&mut renderer, &input).0;
         if let Some(dir) = std::env::var_os("NARA_TEST_READBACK_DIR") {
@@ -300,7 +300,7 @@ fn pixel_canvas_checkerboard_respects_physical_fit_and_independent_sampling() {
             .unwrap();
             runtime.finish().unwrap();
             let mapping = packet.world_canvas().unwrap().mapping();
-            let input = RenderInput::capture(&world, packet);
+            let input = linear_capture(&world, packet);
             let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
             let (pixels, report) = target.draw_with_world(&mut renderer, &world, &input);
             assert!(
@@ -499,7 +499,7 @@ fn a_missing_or_unwritten_view_mask_has_no_gpu_cost() {
 
     let extent = Extent2d::new(8, 8).unwrap();
     let packet = window_packet(extent, None, Color::BLACK);
-    let input = RenderInput::capture(&World::new(), packet);
+    let input = linear_capture(&World::new(), packet);
     let mut renderer = gpu();
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     renderer
@@ -569,7 +569,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         Color::rgba(0.25, 0.5, 0.75, 0.5),
         camera,
     );
-    let input = RenderInput::capture(&world, packet.clone());
+    let input = linear_capture(&world, packet.clone());
     let target = ReadbackTarget::new(&renderer, physical, wgpu::TextureFormat::Rgba8Unorm);
     let mut data = vec![0u8; (raster.width * raster.height) as usize];
     for row in data
@@ -639,7 +639,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         alpha: 1.0,
     });
     let hidden = target
-        .draw(&mut renderer, &RenderInput::capture(&world, packet))
+        .draw(&mut renderer, &linear_capture(&world, packet))
         .0;
     assert_eq!(hidden[0], at(0, 0));
     assert_eq!(hidden[4 * physical.width as usize + 4], at(4, 4));
@@ -658,7 +658,7 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
     let right = ViewportRect::new(9, 0, 9, 7).unwrap();
     let mut world = World::new();
     let [left_camera, right_camera, reference_camera] = [(); 3].map(|()| world.spawn_empty().id());
-    let split = RenderInput::capture(
+    let split = linear_capture(
         &world,
         viewport_packet(
             extent,
@@ -669,7 +669,7 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
             ],
         ),
     );
-    let reference = RenderInput::capture(
+    let reference = linear_capture(
         &world,
         window_camera_packet(isolated, None, Color::WHITE, reference_camera),
     );
@@ -865,7 +865,7 @@ fn custom_passes_read_scene_radiance_before_and_display_linear_after_tone_mappin
     let mut world = World::new();
     let camera = world.spawn(HdrSettings::aces()).id();
     let input = |value| {
-        RenderInput::capture(
+        linear_capture(
             &world,
             window_camera_packet(extent, None, Color::rgba(value, value, value, 0.5), camera),
         )
@@ -1656,7 +1656,7 @@ fn cas_sharpens_midtones_only_when_requested() {
     let camera = world.spawn(SharpenSettings::default()).id();
     let packet = window_camera_packet(extent, None, Color::BLACK, camera);
     let draw = |renderer: &mut Renderer, world: &World| {
-        let input = RenderInput::capture(world, packet.clone());
+        let input = linear_capture(world, packet.clone());
         target.draw_with_world(renderer, world, &input)
     };
     let (default, _) = draw(&mut renderer, &world);

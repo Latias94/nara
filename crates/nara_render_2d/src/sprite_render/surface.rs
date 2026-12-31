@@ -534,9 +534,11 @@ pub(crate) fn gi_emitters(
             sprite.material.tint.a,
         );
     } else if let Some(mesh) = world.get::<Mesh2d>(entity) {
-        let asset = world
-            .get_resource::<nara_asset::Assets<Mesh2dAsset>>()?
-            .get(mesh.mesh)?;
+        let asset = crate::published_asset(
+            world.get_resource::<nara_asset::Assets<Mesh2dAsset>>()?,
+            world.get_resource(),
+            mesh.mesh,
+        )?;
         for indices in asset.indices().as_chunks::<3>().0 {
             let [a, b, c] = indices.map(|i| asset.vertices()[i as usize].position);
             add(a, b - a, c - a, [2., 0.], [0.; 4], mesh.tint.a);

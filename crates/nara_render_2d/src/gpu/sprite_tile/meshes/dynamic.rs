@@ -223,8 +223,7 @@ impl DynamicBatch {
         key.use_view_lighting(lighting);
         key.stencil = lighting.stencil;
         let pipelines = native.pipelines.stock(
-            ctx.device,
-            ctx.pipeline_cache(),
+            ctx.gpu_context(),
             &native.textures.layout,
             key,
             native.frame,

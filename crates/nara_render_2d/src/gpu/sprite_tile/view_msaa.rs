@@ -117,12 +117,16 @@ impl ViewMsaa {
 }
 
 pub(super) fn hdr_support(gpu: &GpuContext) -> (bool, bool) {
-    let hdr = gpu.adapter().get_texture_format_features(SOURCE_FORMAT);
-    let flags = hdr.flags;
-    let blendable = gpu.linear_scene_format() == Some(SOURCE_FORMAT);
-    let multisampled = blendable
-        && gpu.capabilities().msaa_4x
-        && flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE);
+    use crate::gpu::admission::{blendable, raster};
+    let hdr = |samples| {
+        raster(&[SOURCE_FORMAT], None, samples)
+            .admit(gpu, "nara.2d.hdr", &[])
+            .is_ok()
+    };
+    let blendable = gpu.linear_scene_format() == Some(SOURCE_FORMAT)
+        && hdr(1)
+        && blendable(gpu, SOURCE_FORMAT).is_ok();
+    let multisampled = blendable && gpu.supports_msaa_4x(&[SOURCE_FORMAT]) && hdr(MSAA_SAMPLES);
     (blendable, multisampled)
 }
 

@@ -154,8 +154,11 @@ fn sphere_hit(origin: vec3f, direction: vec3f) -> f32 {
 }
 
 fn trace(origin: vec3f, direction: vec3f) -> vec4f {
+    return closest_hit(origin, direction, trace_screen(origin, direction));
+}
+
+fn closest_hit(origin: vec3f, direction: vec3f, screen: vec4f) -> vec4f {
     let max_distance = view.lattice.blending.y;
-    let screen = trace_screen(origin, direction);
     var closest = screen.w;
     var radiance = screen.rgb;
     var proxy_hit = false;

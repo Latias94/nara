@@ -67,9 +67,9 @@ pub(crate) use pipeline::{
     PipelineKey, SurfacePipeline, compute_pipeline, shader_module, single_group_compute,
 };
 pub(crate) use resources::{
-    GpuInitialization, buffer_layout, copy_uniform, fallback_views, immutable_buffer,
-    repeat_linear_sampler, sampler_entry, sampler_layout, storage_image_layout, texture_entry,
-    texture_layout, uniform_buffer, uniform_entry,
+    GpuInitialization, buffer_layout, copy_uniform, fallback_descriptors, fallback_views,
+    immutable_buffer, repeat_linear_sampler, sampler_entry, sampler_layout, storage_image_layout,
+    texture_entry, texture_layout, uniform_buffer, uniform_entry,
 };
 #[cfg(test)]
 pub(crate) use volume::check_volume_layouts;

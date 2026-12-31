@@ -176,3 +176,44 @@ fn low_tier_fill_respects_visible_authored_lightmap_bindings() {
         .intensity = 0.;
     assert!(fill(&world) > 0.);
 }
+
+#[test]
+fn offset_dispatch_preserves_global_lighting_coordinates() {
+    for (x, y, width, height, groups) in [
+        (1920, 1080, 1920, 1080, [240, 135, 1]),
+        (3520, 1980, 320, 180, [40, 23, 1]),
+    ] {
+        let viewport = ViewportRect::new(x, y, width, height).unwrap();
+        let view = ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            Entity::PLACEHOLDER,
+            Default::default(),
+            RenderTarget::PrimaryWindow,
+            viewport,
+            CameraProjection::default()
+                .view_mapping(Mat4::IDENTITY, viewport)
+                .unwrap(),
+            0,
+            None,
+        );
+        assert_eq!(viewport_extent(&view), Extent2d::new(3840, 2160));
+        let local = crate::screen::dispatch_extent(&view).unwrap();
+        for workgroup in [
+            shader::DDGI_RESOLVE_MAIN_WORKGROUP_SIZE,
+            shader::SSCS_MAIN_WORKGROUP_SIZE,
+        ] {
+            assert_eq!(
+                shader::dispatch::dispatch_workgroups_2d([local.width, local.height], workgroup),
+                groups
+            );
+        }
+        assert_eq!([x + local.width - 1, y + local.height - 1], [3839, 2159]);
+    }
+    for source in [
+        include_str!("../../shaders/gi/ddgi_resolve.wesl"),
+        include_str!("../../shaders/gi/sscs.wesl"),
+        include_str!("../../shaders/gi/sscs_rt.wesl"),
+    ] {
+        assert!(source.contains("viewport.xy + id.xy") && source.contains("id.xy >= viewport.zw"));
+    }
+}

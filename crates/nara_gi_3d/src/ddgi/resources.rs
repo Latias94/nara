@@ -16,12 +16,16 @@ pub(super) type TextureBinding<'a> = (&'a wgpu::TextureView, Option<GpuAllocatio
 pub(super) struct ViewGpu {
     pub(super) camera: Entity,
     pub(super) stamp: RenderPresentationStamp,
+    uniforms: wgpu::Buffer,
+    resolve_groups: Groups,
+    pub(super) probes: Option<ProbeUpdateGpu>,
+}
+pub(super) struct ProbeUpdateGpu {
     influences: wgpu::Buffer,
     last_influences: Influences,
     uniforms: wgpu::Buffer,
     stride: u64,
     update_groups: [Groups; 2],
-    resolve_groups: Groups,
 }
 
 impl ViewGpu {
@@ -29,32 +33,79 @@ impl ViewGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         camera: Entity,
         stamp: RenderPresentationStamp,
-    ) -> Self {
-        let alignment = u64::from(gpu.device().limits().min_uniform_buffer_offset_alignment);
-        let stride =
-            (size_of::<Update>().max(size_of::<Resolve>()) as u64).div_ceil(alignment) * alignment;
-        let uniforms = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_ddgi_view_uniforms"),
-            size: stride * 3,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let influences = gpu.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_ddgi_dirty_regions_and_emissive_proxies"),
-            size: size_of::<Influences>() as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
+    ) -> Result<Self, nara_render_core::gpu::WgpuRenderError> {
+        let epoch = gpu.epoch;
+        let uniforms = gpu
+            .uploads()
+            .create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("nara_ddgi_view_uniforms"),
+                    size: size_of::<Resolve>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?
+            .get(epoch)?
+            .clone();
+        Ok(Self {
             camera,
             stamp,
+            uniforms,
+            resolve_groups: Groups::default(),
+            probes: None,
+        })
+    }
+    pub(super) fn prune_bindings(&mut self) {
+        self.resolve_groups.prune();
+        if let Some(probes) = &mut self.probes {
+            for groups in &mut probes.update_groups {
+                groups.prune();
+            }
+        }
+    }
+}
+impl ProbeUpdateGpu {
+    pub(super) fn new(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<Self, nara_render_core::gpu::WgpuRenderError> {
+        let epoch = gpu.epoch;
+        let stride = (size_of::<Update>() as u64).next_multiple_of(u64::from(
+            gpu.device().limits().min_uniform_buffer_offset_alignment,
+        ));
+        let uniforms = gpu
+            .uploads()
+            .create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some(UPDATE),
+                    size: stride * 2,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?
+            .get(epoch)?
+            .clone();
+        let influences = gpu
+            .uploads()
+            .create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("nara_ddgi_dirty_regions_and_emissive_proxies"),
+                    size: size_of::<Influences>() as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?
+            .get(epoch)?
+            .clone();
+        Ok(Self {
             influences,
             last_influences: Influences::zeroed(),
             uniforms,
             stride,
             update_groups: Default::default(),
-            resolve_groups: Groups::default(),
-        }
+        })
     }
 
     pub(super) fn write_influences(
@@ -67,16 +118,6 @@ impl ViewGpu {
         if bytes != bytemuck::bytes_of(&self.last_influences) {
             gpu.write_buffer(&self.influences, 0, bytes);
             self.last_influences = influences;
-        }
-    }
-
-    pub(super) fn prune_bindings(&mut self) {
-        for groups in self
-            .update_groups
-            .iter_mut()
-            .chain([&mut self.resolve_groups])
-        {
-            groups.prune();
         }
     }
 
@@ -124,7 +165,8 @@ impl ViewGpu {
             dispatch_compute(gpu.encoder(), Some(UPDATE), pipeline, &group, workgroups);
         }
     }
-
+}
+impl ViewGpu {
     pub(super) fn resolve(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -134,7 +176,7 @@ impl ViewGpu {
         textures: [TextureBinding<'_>; 7],
         workgroups: [u32; 3],
     ) {
-        let offset = self.stride * 2;
+        let offset = 0;
         gpu.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(uniform));
         let device = gpu.device();
         let group = self.resolve_groups.get(textures, || {

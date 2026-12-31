@@ -114,7 +114,7 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
     let [dim, bright] = [0.25, 2.0].map(|value| {
         let packet =
             window_camera_packet(extent, None, Color::rgba(value, value, value, 0.5), camera);
-        let input = RenderInput::capture(&world, packet);
+        let input = linear_capture(&world, packet);
         target.draw(&mut renderer, &input).0[neighbor]
     });
     assert!(dim[0] < bright[0] && bright[0] < 128);
@@ -149,7 +149,7 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
         } else {
             entity.remove::<BloomSettings>();
         }
-        RenderInput::capture(&world, packet.clone())
+        linear_capture(&world, packet.clone())
     });
     let probe = PassId("test.probe_bloom");
     renderer
@@ -263,7 +263,7 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
         Color::rgba(32_768.0, 8_192.0, 0.0, 0.5),
         camera,
     );
-    let input = RenderInput::capture(&world, packet);
+    let input = linear_capture(&world, packet);
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     let handle = allocate_anonymous_handle().unwrap();
     world.init_resource::<Assets<PostProcessShaderAsset>>();

@@ -128,7 +128,7 @@ fn check_graph(plan: MsaaPlan2d, prefill: bool, inline: bool, memoryless: bool) 
 
 #[test]
 fn stencil_is_stored_even_when_the_canvas_step_has_no_graph_reader() {
-    let desc = stencil_descriptor(Extent2d::new(8, 8).unwrap());
+    let desc = stencil_descriptor(Extent2d::new(8, 8).unwrap(), STENCIL_FORMAT);
     assert_eq!(desc.format, TextureFormat::Stencil8);
     assert_eq!(desc.usage, Usage::RENDER_ATTACHMENT);
     let key = GraphResourceKey::new("nara.2d", "2d.clip_stencil");

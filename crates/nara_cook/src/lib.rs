@@ -35,8 +35,6 @@ pub mod process;
 pub mod project;
 pub mod schema;
 pub mod source;
-#[cfg(feature = "delivery")]
-pub mod spatial_migration;
 pub mod sprite_atlas;
 #[cfg(feature = "delivery")]
 pub mod sprite_tools;

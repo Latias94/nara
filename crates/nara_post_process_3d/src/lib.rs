@@ -158,3 +158,24 @@ pub fn register_camera_post_process(
         .add_depth_effect_diagnostics(camera::DOF_DIAGNOSTICS);
     Ok(())
 }
+
+enum Coverage {
+    Full,
+    Viewport,
+}
+impl Coverage {
+    fn load(self) -> wgpu::LoadOp<wgpu::Color> {
+        match self {
+            Self::Full => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            Self::Viewport => wgpu::LoadOp::Load,
+        }
+    }
+}
+#[test]
+fn intermediate_targets_discard_and_viewports_preserve_neighbors() {
+    assert_eq!(
+        Coverage::Full.load(),
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    );
+    assert_eq!(Coverage::Viewport.load(), wgpu::LoadOp::Load);
+}

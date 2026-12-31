@@ -44,11 +44,50 @@ impl TrailSize {
         Ok(Self {
             count,
             samples,
-            bytes: bytes.unwrap(),
+            bytes: bytes.ok_or(WgpuRenderError::Capacity("trail points"))?,
             groups,
         })
     }
-
+    pub fn resident_bytes(self) -> Option<u64> {
+        self.bytes
+            .checked_mul(2)?
+            .checked_add(32 * u64::from(self.count))?
+            .checked_add(16)
+    }
+    // A previously degraded pool already counts against the budget. Never shrink
+    // it again merely because a second copy of that pool would exceed the peak.
+    pub fn admit(self, live: Option<Self>, available: u64) -> Option<Self> {
+        let retained = live.filter(|s| s.count <= self.count && s.samples <= self.samples);
+        if retained == Some(self) {
+            return retained;
+        }
+        let fitted = self.fit(available);
+        match (retained, fitted) {
+            (Some(old), Some(next)) if next.bytes > old.bytes => Some(next),
+            (Some(old), _) => Some(old),
+            (None, next) => next,
+        }
+    }
+    pub fn fit(self, available: u64) -> Option<Self> {
+        let mut size = self;
+        while size.resident_bytes()? > available {
+            if size.count > 1 {
+                size.count = size.count.div_ceil(2);
+                size.groups = dispatch::dispatch_workgroups_1d(
+                    size.count,
+                    GPU_PARTICLES_CS_TRAIL_RANK_WORKGROUP_SIZE,
+                )[0];
+            } else if size.samples > 2 {
+                size.samples = size.samples.div_ceil(2);
+            } else {
+                return None;
+            }
+            size.bytes = u64::from(size.count)
+                .checked_mul(u64::from(size.samples))?
+                .checked_mul(16)?;
+        }
+        Some(size)
+    }
     pub fn dispatches(self, blend: VfxBlendMode) -> impl Iterator<Item = (usize, u32)> {
         stages(blend)
             .iter()
@@ -57,20 +96,29 @@ impl TrailSize {
 }
 pub(super) struct TrailPool {
     pub size: TrailSize,
-    headers: wgpu::Buffer,
-    points: wgpu::Buffer,
-    segments: wgpu::Buffer,
-    pub indirect: wgpu::Buffer,
+    headers: PoolBuffer,
+    points: PoolBuffer,
+    segments: PoolBuffer,
+    pub indirect: PoolBuffer,
 }
 impl TrailPool {
-    pub fn new(ctx: &mut RenderFeature3dPrepare<'_, '_>, size: TrailSize) -> Self {
+    pub fn new(
+        ctx: &mut RenderFeature3dPrepare<'_, '_>,
+        size: TrailSize,
+        budget: &GpuByteBudget,
+    ) -> Result<Self, WgpuRenderError> {
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        Self {
+        Ok(Self {
             size,
-            headers: buffer(ctx, 32 * u64::from(size.count), usage),
-            points: buffer(ctx, size.bytes, usage),
-            segments: buffer(ctx, size.bytes, usage),
-            indirect: buffer(ctx, 16, usage | wgpu::BufferUsages::INDIRECT),
+            headers: PoolBuffer::new(ctx, 32 * u64::from(size.count), usage, budget)?,
+            points: PoolBuffer::new(ctx, size.bytes, usage, budget)?,
+            segments: PoolBuffer::new(ctx, size.bytes, usage, budget)?,
+            indirect: PoolBuffer::new(ctx, 16, usage | wgpu::BufferUsages::INDIRECT, budget)?,
+        })
+    }
+    pub fn retain(&self, ctx: &mut RenderFeature3dPrepare<'_, '_>) {
+        for b in [&self.headers, &self.points, &self.segments, &self.indirect] {
+            b.retain(ctx);
         }
     }
     pub fn clear(&self, encoder: &mut wgpu::CommandEncoder) {
