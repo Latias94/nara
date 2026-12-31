@@ -108,7 +108,7 @@ impl DeviceLossHistory {
             }
             if req
                 .required_features
-                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+                .intersects(wgpu::Features::EXPERIMENTAL_RAY_QUERY | wgpu::Features::SHADER_F16)
             {
                 return Err(self.incompatible());
             }
@@ -234,6 +234,7 @@ mod tests {
             contract: GpuShaderContract::Native,
             experimental_ray_query: true,
             optional_immediate_size: 32,
+            optional_features: wgpu::Features::SHADER_F16,
             required_features: wgpu::Features::IMMEDIATES,
             required_limits: wgpu::Limits {
                 max_immediate_size: 16,
@@ -261,6 +262,27 @@ mod tests {
             .unwrap();
         assert!(r.strict_contract);
         assert_eq!(r.contract, GpuShaderContract::PortableWebGpu);
+    }
+    #[test]
+    fn degraded_rejects_mandatory_f16_without_silently_downgrading() {
+        let req = GpuDeviceRequirements {
+            required_features: wgpu::Features::SHADER_F16,
+            ..Default::default()
+        };
+        let (mut healthy, _) = losses(&[0]);
+        assert_eq!(
+            healthy.requirements(req.clone()).unwrap().required_features,
+            req.required_features
+        );
+        let (mut degraded, _) = losses(&[0, 1]);
+        assert_eq!(
+            degraded.requirements(req).unwrap_err(),
+            GpuRecoveryFault::IncompatibleRequirements
+        );
+        assert_eq!(
+            degraded.stats.fault,
+            Some(GpuRecoveryFault::IncompatibleRequirements)
+        );
     }
     #[test]
     fn degraded_rejects_mandatory_ray_queries() {

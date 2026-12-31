@@ -5,6 +5,8 @@ use nara_app::{
 };
 use nara_ecs::{Res, ResMut, Resource};
 
+#[cfg(not(target_os = "ios"))]
+mod android;
 mod cadence;
 mod maintenance_wake;
 
@@ -327,7 +329,7 @@ fn reused_resumed_pump_services_a_prepoll_pause_in_wait_mode() {
         session.poll_with(|app, _, first_native_pump| {
             assert!(!first_native_pump);
             assert_eq!(
-                app.prepare_native_pump(true, first_native_pump, None),
+                app.prepare_native_pump(true, first_native_pump, None, true),
                 Some(Duration::ZERO)
             );
             app.service_boundary_transition(Instant::now());
@@ -346,7 +348,7 @@ fn reused_resumed_pump_services_a_prepoll_pause_in_wait_mode() {
             .app
             .as_mut()
             .unwrap()
-            .prepare_native_pump(true, false, None),
+            .prepare_native_pump(true, false, None, true),
         None
     );
     session.request_close();

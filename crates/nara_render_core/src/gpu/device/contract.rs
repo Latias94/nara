@@ -22,6 +22,7 @@ pub fn device_capability_limits(
         workgroup_storage_bytes: limits.max_compute_workgroup_storage_size,
         vertex_attributes: limits.max_vertex_attributes,
         vertex_stride: limits.max_vertex_buffer_array_stride,
+        shader_f16: features.contains(wgpu::Features::SHADER_F16),
         vertex_return: features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN),
         per_stage: StageRequirements {
             acceleration_structures: limits.max_acceleration_structures_per_shader_stage,
@@ -252,7 +253,23 @@ impl PipelineTarget<'_> {
         )
     }
 
-    fn validate(
+    /// Admit authored stages against the same layout and attachment checks as stock shaders.
+    pub fn admit_wgsl<'a>(
+        self,
+        device: impl Into<PipelineDevice<'a>>,
+        label: &'static str,
+        groups: &[&[wgpu::BindGroupLayoutEntry]],
+        source: &str,
+    ) -> Result<(), WgpuRenderError> {
+        self.validate(
+            device.into(),
+            label,
+            groups,
+            self.requirements(groups).with_wgsl(source),
+        )
+    }
+
+    pub(crate) fn validate(
         self,
         gpu: PipelineDevice<'_>,
         label: &'static str,
@@ -435,6 +452,8 @@ fn adaptive_limits(
         limits.max_buffer_size = profile.max_buffer_size;
         limits.max_storage_buffer_binding_size = profile.max_storage_buffer_binding_size;
         limits.max_non_sampler_bindings = profile.max_non_sampler_bindings;
+        limits.max_bind_groups = 8;
+        limits.max_bind_groups_plus_vertex_buffers = 24;
         limits.max_storage_buffers_per_shader_stage = 16;
         limits.max_storage_textures_per_shader_stage = 8;
         limits.max_sampled_textures_per_shader_stage = 32;

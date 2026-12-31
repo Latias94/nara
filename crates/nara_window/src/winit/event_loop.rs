@@ -85,6 +85,22 @@ impl WinitEventLoop {
         }
     }
 
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn frames_active(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.event_loop.android_frames_active();
+        #[cfg(not(target_os = "android"))]
+        true
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn activity_destroyed(&self) -> bool {
+        #[cfg(target_os = "android")]
+        return self.event_loop.android_destroyed();
+        #[cfg(not(target_os = "android"))]
+        false
+    }
+
     pub(super) fn bind(&mut self, app: &mut WinitApp) -> Result<(), AppRunError> {
         let next = self
             .next_wake_id
@@ -134,6 +150,9 @@ impl WinitEventLoop {
         let maintenance_wake = drain.maintenance_wake;
         if let PumpStatus::Exit(code) = status {
             self.resumed = false;
+            if code == 0 && self.activity_destroyed() {
+                return Ok(false);
+            }
             return Err(AppRunError::runner(format!(
                 "winit event pump exited during session handoff (code {code})"
             )));

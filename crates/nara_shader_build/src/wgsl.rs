@@ -258,26 +258,45 @@ pub fn validate(
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<ModuleInfo, String> {
-    let info = Validator::new(
-        ValidationFlags::all(),
-        Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-    )
-    .validate(module)
-    .map_err(|error| {
-        let location = error.location(source);
-        let message = if source.len() <= MAX_ANNOTATED_SOURCE_BYTES
-            && error.spans().len() <= MAX_DIAGNOSTIC_SPANS
-        {
-            error.emit_to_string(source)
-        } else {
-            compiler_summary(&error, location)
-        };
-        let mapped = error
-            .spans()
-            .take(MAX_DIAGNOSTIC_SPANS)
-            .find_map(|(span, _)| origin(span.to_range()?.start));
-        diagnostic_at(message, mapped)
-    })?;
+    validate_with_capabilities(module, source, origin, Capabilities::empty())
+}
+
+/// Complete authored modules may use real half precision. The WGSL frontend enforces
+/// the enable directive and device admission checks the feature before compilation.
+pub fn validate_authored(
+    module: &naga::Module,
+    source: &str,
+    origin: impl Fn(usize) -> Option<String>,
+) -> Result<ModuleInfo, String> {
+    validate_with_capabilities(module, source, origin, Capabilities::SHADER_FLOAT16)
+}
+
+/// Preserve bounded, source-mapped diagnostics and uniformity checks for every profile.
+pub fn validate_with_capabilities(
+    module: &naga::Module,
+    source: &str,
+    origin: impl Fn(usize) -> Option<String>,
+    additional: Capabilities,
+) -> Result<ModuleInfo, String> {
+    let capabilities =
+        Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32 | additional;
+    let info = Validator::new(ValidationFlags::all(), capabilities)
+        .validate(module)
+        .map_err(|error| {
+            let location = error.location(source);
+            let message = if source.len() <= MAX_ANNOTATED_SOURCE_BYTES
+                && error.spans().len() <= MAX_DIAGNOSTIC_SPANS
+            {
+                error.emit_to_string(source)
+            } else {
+                compiler_summary(&error, location)
+            };
+            let mapped = error
+                .spans()
+                .take(MAX_DIAGNOSTIC_SPANS)
+                .find_map(|(span, _)| origin(span.to_range()?.start));
+            diagnostic_at(message, mapped)
+        })?;
     uniformity::validate(module, &info).map_err(|error| {
         let span = error.span();
         let offset = span
@@ -339,3 +358,27 @@ pub fn bounded_diagnostic(mut diagnostic: String) -> String {
 #[cfg(test)]
 #[path = "../tests/unit/wgsl.rs"]
 mod tests;
+
+#[test]
+fn authored_half_preserves_validation_spans_and_origin() {
+    for (directive, ty) in [("// baseline", "f32"), ("enable f16;", "f16")] {
+        let source = format!(
+            "{directive}\n@compute @workgroup_size(1) fn main() {{\n    let v = {ty}(1);\n    let bad = v + 1u;\n}}"
+        );
+        let module = parse_wgsl(&source).unwrap();
+        let message = validate_authored(&module, &source, |offset| {
+            assert!(source.is_char_boundary(offset));
+            Some("effect.wesl:4".into())
+        })
+        .unwrap_err();
+        assert!(
+            message.contains("WESL source at effect.wesl:4"),
+            "{message}"
+        );
+        assert!(
+            message.contains("wgsl:4:") && message.contains("v + 1u"),
+            "{message}"
+        );
+        assert!(message.len() <= MAX_DIAGNOSTIC_BYTES);
+    }
+}

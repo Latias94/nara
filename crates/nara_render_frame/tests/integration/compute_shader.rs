@@ -2,10 +2,11 @@ use nara_render_frame::shader::*;
 
 const SIMPLE: &str = "@compute @workgroup_size(1) fn run() {}";
 
-// Construct an independent v1 fixture so shipping-only test builds exercise the decoder.
+// Construct an independent v3 fixture so shipping-only test builds exercise the decoder.
 fn product(names: &[&str]) -> Vec<u8> {
-    let mut bytes = b"NCSP\x01\x00".to_vec();
+    let mut bytes = b"NCSP\x03\x00".to_vec();
     bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&(SIMPLE.len() as u32).to_le_bytes());
     bytes.extend_from_slice(SIMPLE.as_bytes());
     for name in names {
@@ -45,7 +46,7 @@ fn portable_product_requires_complete_canonical_reflection() {
         assert!(ComputeShaderAsset::from_cooked(&bad).is_err());
     }
     let mut corrupt = bytes.clone();
-    corrupt[14] ^= 1;
+    corrupt[18] ^= 1;
     assert!(ComputeShaderAsset::from_cooked(&corrupt).is_err());
     let body = &bytes[..bytes.len() - blake3::OUT_LEN];
     // Recompute the digest so malformed fields must fail their own validation.
@@ -53,8 +54,8 @@ fn portable_product_requires_complete_canonical_reflection() {
         (0, 0),
         (4, 2),
         (9, 255),
-        (13, 255),
-        (14, 255),
+        (17, 255),
+        (18, 255),
         (body.len() - 20, 0),
         (body.len() - 4, 255),
     ] {
@@ -88,7 +89,15 @@ var<workgroup> scratch: array<u32, 5>;
 fn wgsl_round_trip_keeps_the_exact_source_and_per_entry_abi() {
     use ComputeShaderBindingKind::*;
     let bytes = ComputeShaderAsset::cook_wgsl(WGSL).unwrap();
-    assert!(bytes.starts_with(b"NCSP"));
+    assert!(bytes.starts_with(b"NCSP\x03\x00"));
+    let mut invalid = bytes[..bytes.len() - blake3::OUT_LEN].to_vec();
+    invalid[10..14].copy_from_slice(&1u32.to_le_bytes());
+    assert!(matches!(
+        ComputeShaderAsset::from_cooked(&sign(invalid)),
+        Err(ComputeShaderError::Cooked(
+            "inconsistent module binding range"
+        ))
+    ));
     let asset = ComputeShaderAsset::from_cooked(&bytes).unwrap();
     assert_eq!(asset.wgsl(), WGSL);
     assert_eq!(asset.entries().len(), 2);
@@ -297,6 +306,7 @@ fn texture_access_and_sampler_tags_round_trip() {
     ";
     let bytes = ComputeShaderAsset::cook_wgsl(source).unwrap();
     let asset = ComputeShaderAsset::from_cooked(&bytes).unwrap();
+    assert!(bytes.starts_with(b"NCSP\x03\x00"));
     let kinds: Vec<_> = asset
         .primary_entry()
         .bindings
@@ -333,9 +343,9 @@ fn texture_access_and_sampler_tags_round_trip() {
         asset.entries(),
         ComputeShaderAsset::from_wgsl(source).unwrap().entries()
     );
-    // The last handle ends in the slot, view and storage format.
+    // The last binding ends in its slot, kind, view and storage format.
     let body = &bytes[..bytes.len() - blake3::OUT_LEN];
-    for (offset, byte) in [(1, 255), (6, 3), (6, 0), (2, 255)] {
+    for (offset, byte) in [(1, 255), (7, 3), (7, 0), (3, 255), (2, 255)] {
         let mut damaged = body.to_vec();
         damaged[body.len() - offset] = byte;
         assert!(ComputeShaderAsset::from_cooked(&sign(damaged)).is_err());

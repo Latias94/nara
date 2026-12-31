@@ -343,6 +343,7 @@ struct WinitApp {
     presentation_next_wake: Option<Instant>,
     presentation_retired: bool,
     providers_released: bool,
+    destroy_on_release: bool,
     #[cfg(not(target_arch = "wasm32"))]
     boundary_serviced: bool,
     runtime_close_incomplete_observed: bool,
@@ -415,6 +416,7 @@ impl WinitApp {
             presentation_next_wake: None,
             presentation_retired: false,
             providers_released: false,
+            destroy_on_release: cfg!(any(target_os = "android", target_os = "ios")),
             #[cfg(not(target_arch = "wasm32"))]
             boundary_serviced: false,
             runtime_close_incomplete_observed: false,

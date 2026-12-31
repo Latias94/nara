@@ -336,8 +336,7 @@ impl WinitApp {
                 self.platform_windows.remove(&window_id);
                 // Mobile Winit windows have no per-window Destroyed event on Drop.
                 // At this point the surface and the final provider have both retired.
-                #[cfg(any(target_os = "android", target_os = "ios"))]
-                {
+                if self.destroy_on_release {
                     self.close_accessibility(window_id);
                     if let Err(error) = self.backend_windows.mark_native_destroyed(window_id) {
                         self.record_native_retirement_failure(AppRunError::runner(
@@ -359,9 +358,10 @@ impl WinitApp {
         self.platform_windows
             .retain(|window_id, _| self.owned_window_ids.contains(window_id));
         self.providers_released = released;
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        self.nara_windows_by_winit
-            .retain(|_, id| self.platform_windows.contains_key(id));
+        if self.destroy_on_release || cfg!(target_arch = "wasm32") {
+            self.nara_windows_by_winit
+                .retain(|_, id| self.platform_windows.contains_key(id));
+        }
     }
 
     fn poll_native_shutdown_transition(&mut self, now: Instant) -> EventLoopDirective {

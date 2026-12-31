@@ -21,6 +21,7 @@ pub struct PipelineRequirements {
     pub max_vertex_location: Option<u32>,
     pub vertex_stride: u64,
     pub requires_vertex_return: bool,
+    pub requires_shader_f16: bool,
     pub vertex: StageRequirements,
     pub fragment: StageRequirements,
     pub compute: StageRequirements,
@@ -46,6 +47,7 @@ pub struct DeviceCapabilityLimits {
     pub vertex_attributes: u32,
     pub vertex_stride: u32,
     pub vertex_return: bool,
+    pub shader_f16: bool,
     pub per_stage: StageRequirements,
     /// Some native backends also limit the sum of uniform and storage buffers.
     pub combined_buffers: Option<u32>,
@@ -117,6 +119,7 @@ pub enum PipelineRequirementViolation {
         available: u32,
     },
     VertexReturn,
+    ShaderF16,
     Stage(PipelineStage, StageLimitViolation),
     BindGroups {
         required: u32,
@@ -155,6 +158,126 @@ pub enum PipelineRequirementViolation {
     VertexStorage,
     FragmentStorage,
     Compute,
+}
+
+impl std::fmt::Display for PipelineRequirementViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ShaderF16 => f.write_str("shader requires SHADER_F16 on the device"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+fn wgsl_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Comments separate tokens, including inside comma-separated extension lists.
+fn wgsl_tokens(source: &str) -> impl Iterator<Item = &str> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut chars = source.char_indices().peekable();
+    std::iter::from_fn(move || {
+        while let Some((start, ch)) = chars.next() {
+            match ch {
+                ' ' | '\t' | '\u{200e}' | '\u{200f}' => continue,
+                c if wgsl_line_break(c) => continue,
+                '/' if chars.next_if(|&(_, c)| c == '/').is_some() => {
+                    chars.find(|&(_, c)| wgsl_line_break(c));
+                }
+                '/' if chars.next_if(|&(_, c)| c == '*').is_some() => {
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match chars.next()?.1 {
+                            '/' if chars.next_if(|&(_, c)| c == '*').is_some() => depth += 1,
+                            '*' if chars.next_if(|&(_, c)| c == '/').is_some() => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                '"' | '\'' => loop {
+                    match chars.next()?.1 {
+                        '\\' => {
+                            chars.next()?;
+                        }
+                        c if c == ch => break,
+                        _ => {}
+                    }
+                },
+                _ => {
+                    if ch == '_' || ch.is_alphanumeric() {
+                        while chars
+                            .next_if(|&(_, c)| c == '_' || c.is_alphanumeric())
+                            .is_some()
+                        {}
+                    }
+                    let end = chars.peek().map_or(source.len(), |&(i, _)| i);
+                    return Some(&source[start..end]);
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Buffer-only entry descriptors can lack module metadata. Accept literal groups
+/// directly and require compiler reflection for constant expressions.
+pub fn literal_bind_group_count(source: &str) -> Option<u32> {
+    let mut tokens = wgsl_tokens(source);
+    let mut count = 0;
+    while let Some(token) = tokens.next() {
+        if token != "@" || tokens.next()? != "group" {
+            continue;
+        }
+        if tokens.next()? != "(" {
+            return None;
+        }
+        let literal = tokens.next()?.trim_end_matches(['u', 'i']);
+        let group: u32 = match literal
+            .strip_prefix("0x")
+            .or_else(|| literal.strip_prefix("0X"))
+        {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => literal.parse().ok()?,
+        };
+        let end = tokens.next()?;
+        if end != ")" && (end != "," || tokens.next()? != ")") {
+            return None;
+        }
+        count = count.max(group.checked_add(1)?);
+    }
+    Some(count)
+}
+
+fn enables_f16(source: &str) -> bool {
+    let mut tokens = wgsl_tokens(source);
+    while let Some(directive) = tokens.next() {
+        match directive {
+            "enable" => {
+                let mut found = false;
+                loop {
+                    match tokens.next() {
+                        Some(";") => break,
+                        Some("f16") => found = true,
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+                if found {
+                    return true;
+                }
+            }
+            "requires" | "diagnostic" => {
+                tokens.by_ref().find(|&t| t == ";");
+            }
+            ";" => {}
+            _ => break,
+        }
+    }
+    false
 }
 
 impl StageRequirements {
@@ -207,6 +330,48 @@ impl StageRequirements {
 }
 
 impl PipelineRequirements {
+    /// Accumulate module-wide requirements across all stages of a pipeline.
+    #[must_use]
+    pub fn with_wgsl(mut self, source: &str) -> Self {
+        self.requires_shader_f16 |= enables_f16(source);
+        self
+    }
+
+    /// Include lowered types and expressions even when the directive is unavailable.
+    #[cfg(feature = "shader-reflect")]
+    #[must_use]
+    pub fn with_module(mut self, module: &naga::Module) -> Self {
+        use naga::{Expression, Literal, Scalar, ScalarKind, TypeInner};
+        let uses_half = |expressions: &naga::Arena<Expression>| {
+            expressions.iter().any(|(_, expr)| {
+                matches!(
+                    expr,
+                    Expression::Literal(Literal::F16(_))
+                        | Expression::As {
+                            kind: ScalarKind::Float,
+                            convert: Some(2),
+                            ..
+                        }
+                )
+            })
+        };
+        self.requires_shader_f16 |= module.types.iter().any(|(_, ty)| match ty.inner {
+            TypeInner::ValuePointer { scalar, .. } | TypeInner::Atomic(scalar) => {
+                scalar == Scalar::F16
+            }
+            _ => ty.inner.scalar() == Some(Scalar::F16),
+        }) || uses_half(&module.global_expressions)
+            || module
+                .functions
+                .iter()
+                .any(|(_, f)| uses_half(&f.expressions))
+            || module
+                .entry_points
+                .iter()
+                .any(|ep| uses_half(&ep.function.expressions));
+        self
+    }
+
     pub fn check(
         &self,
         limits: &DeviceCapabilityLimits,
@@ -232,6 +397,9 @@ impl PipelineRequirements {
             && !limits.compute
         {
             return Err(Compute);
+        }
+        if self.requires_shader_f16 && !limits.shader_f16 {
+            return Err(ShaderF16);
         }
         if self.requires_vertex_return && !limits.vertex_return {
             return Err(VertexReturn);
@@ -349,6 +517,144 @@ impl PipelineRequirements {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_only_enabled_half_precision_extensions() {
+        for source in [
+            "enable f16;",
+            "enable/* outer /* inner */ */f16;",
+            "diagnostic(off, derivative_uniformity); enable other, // line\nf16,;",
+            "enable other; enable f16, other;",
+            "// disabled\renable f16;",
+        ] {
+            let req = PipelineRequirements::default()
+                .with_wgsl(source)
+                .with_wgsl("fn main() {}");
+            assert_eq!(
+                req.check(&DeviceCapabilityLimits::default()),
+                Err(PipelineRequirementViolation::ShaderF16),
+                "{source}"
+            );
+        }
+        for source in [
+            "// enable f16;",
+            "/* /* */ enable f16; */",
+            r#""escaped \" enable f16;""#,
+            "enable /* f16 */ other;",
+            "enable f16_extra;",
+            "enable f/* token boundary */16;",
+            "enable other; const f16_value = 1.0;",
+            "enablef16;",
+        ] {
+            assert!(
+                !PipelineRequirements::default()
+                    .with_wgsl(source)
+                    .requires_shader_f16,
+                "{source}"
+            );
+        }
+        assert!(
+            PipelineRequirementViolation::ShaderF16
+                .to_string()
+                .contains("SHADER_F16")
+        );
+    }
+
+    #[cfg(feature = "shader-reflect")]
+    #[test]
+    fn lowered_module_types_require_f16_independently_of_source() {
+        for ty in ["f16", "vec3h", "mat2x2h", "array<vec2h, 4>", "f32"] {
+            let source = format!("enable f16; var<private> v: {ty};");
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            assert_eq!(
+                PipelineRequirements::default()
+                    .with_module(&module)
+                    .requires_shader_f16,
+                ty != "f32",
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_whitespace_separates_directives_but_direction_marks_do_not_end_comments() {
+        for space in [
+            '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{85}', '\u{200e}', '\u{200f}', '\u{2028}',
+            '\u{2029}',
+        ] {
+            let source = format!("{space}enable{space}f16; var<private> x: f16;");
+            assert!(enables_f16(&source), "{space:?}");
+            #[cfg(feature = "shader-reflect")]
+            naga::front::wgsl::parse_str(&source).unwrap();
+        }
+        for mark in ['\u{200e}', '\u{200f}'] {
+            assert!(!enables_f16(&format!("// hidden{mark}enable f16;")));
+        }
+    }
+
+    #[cfg(feature = "shader-reflect")]
+    #[test]
+    fn half_expressions_are_detected_without_source_or_named_types() {
+        for body in [
+            "fn convert_half(i:u32) -> f32 { let x = f32(f16(i)); return x; }",
+            "@compute @workgroup_size(1) fn run(@builtin(local_invocation_index) i:u32) { let x = f32(f16(i)); }",
+            "struct Inner { x: f16 } struct Outer { y: Inner } var<private> v: Outer;",
+            "fn init() { var a = 1.5h; }",
+            "const x = 1.0h;",
+        ] {
+            let module = naga::front::wgsl::parse_str(&format!("enable f16; {body}")).unwrap();
+            assert!(
+                PipelineRequirements::default()
+                    .with_module(&module)
+                    .requires_shader_f16,
+                "{body}"
+            );
+        }
+    }
+
+    #[cfg(feature = "shader-reflect")]
+    #[test]
+    fn half_pointer_atomic_and_global_literal_do_not_need_a_scalar_type_entry() {
+        use naga::{AddressSpace, Module, Scalar, Span, Type, TypeInner};
+        for inner in [
+            TypeInner::Atomic(Scalar::F16),
+            TypeInner::ValuePointer {
+                size: None,
+                scalar: Scalar::F16,
+                space: AddressSpace::Function,
+            },
+        ] {
+            let mut module = Module::default();
+            module
+                .types
+                .insert(Type { name: None, inner }, Span::UNDEFINED);
+            assert!(
+                PipelineRequirements::default()
+                    .with_module(&module)
+                    .requires_shader_f16
+            );
+        }
+        let parsed = naga::front::wgsl::parse_str("enable f16; const HALF = 1.0h;").unwrap();
+        let module = Module {
+            global_expressions: parsed.global_expressions,
+            ..Default::default()
+        };
+        assert!(
+            PipelineRequirements::default()
+                .with_module(&module)
+                .requires_shader_f16
+        );
+    }
+
+    #[test]
+    fn literal_groups_ignore_comments_and_require_metadata_for_expressions() {
+        assert_eq!(
+            literal_bind_group_count("/* @group(9) */ @group(0x7u) @binding(1)"),
+            Some(8)
+        );
+        assert_eq!(literal_bind_group_count("@group(BASE + 1)"), None);
+        assert_eq!(literal_bind_group_count("@group(4294967295u)"), None);
+    }
 
     #[test]
     fn independent_stages_share_limits_and_report_the_exact_violation() {

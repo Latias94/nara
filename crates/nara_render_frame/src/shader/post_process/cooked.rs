@@ -205,6 +205,32 @@ struct Params { scale: vec3f, alpha: f32 };
     }
 
     #[test]
+    fn cooked_half_preserves_device_admission_without_reflection() {
+        use crate::{DeviceCapabilityLimits, PipelineRequirementViolation, PipelineRequirements};
+        let source =
+            format!("enable f16;\n{WGSL}").replace("params.alpha);", "f32(f16(params.alpha)));");
+        let interface = PostProcessShaderAsset::from_cooked(&product()).unwrap();
+        let bytes = encode(
+            &source,
+            &ShaderInterface {
+                custom_vertex: false,
+                scene_inputs: interface.scene_inputs(),
+                parameters: interface.parameter_layout().cloned(),
+            },
+        )
+        .unwrap();
+        let asset = PostProcessShaderAsset::from_cooked(&bytes).unwrap();
+        let requirements = PipelineRequirements::default().with_wgsl(asset.wgsl());
+        let mut limits = DeviceCapabilityLimits::default();
+        assert_eq!(
+            requirements.check(&limits),
+            Err(PipelineRequirementViolation::ShaderF16)
+        );
+        limits.shader_f16 = true;
+        requirements.check(&limits).unwrap();
+    }
+
+    #[test]
     fn cooked_shader_preserves_source_uniform_layout_and_scene_inputs() {
         let bytes = product();
         let asset = PostProcessShaderAsset::from_cooked(&bytes).unwrap();

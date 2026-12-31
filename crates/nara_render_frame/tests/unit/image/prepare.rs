@@ -103,8 +103,9 @@ fn anonymous_image_added_to_the_store_uses_its_slot_revision() {
         )
         .unwrap()
     };
+    let mut server = AssetServer::default();
     let handle = images
-        .add(&mut AssetServer::default(), image(vec![255, 0, 0, 255]))
+        .add(&mut server, image(vec![255, 0, 0, 255]))
         .unwrap();
     let first = PreparedImageSnapshot::capture(handle, &images, &states).unwrap();
     assert_eq!(first.identity().asset_version(), AssetVersion::ZERO);

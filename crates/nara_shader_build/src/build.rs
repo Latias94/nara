@@ -622,7 +622,11 @@ pub const {name}: {types}::gpu::compute::TypedComputeEntry = {types}::gpu::compu
                 binding.group, binding.binding
             )?;
         }
-        writeln!(declaration, "    ],\n    }}, &[\n{resources}    ]\n);")?;
+        writeln!(
+            declaration,
+            "    ],\n    }}, &[\n{resources}    ], {}\n);",
+            reflected.module_bind_groups
+        )?;
         symbols.insert(name, origin, declaration)?;
     }
     Ok(())

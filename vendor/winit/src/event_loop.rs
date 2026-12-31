@@ -42,6 +42,9 @@ use crate::window::{CustomCursor, CustomCursorSource, Theme, Window, WindowAttri
 /// [`Window`]: crate::window::Window
 pub struct EventLoop<T: 'static> {
     pub(crate) event_loop: platform_impl::EventLoop<T>,
+    // Release only after the platform loop has been dropped.
+    #[cfg(android_platform)]
+    _registration: LoopRegistration<'static>,
     pub(crate) _marker: PhantomData<*mut ()>, // Not Send nor Sync
 }
 
@@ -67,6 +70,14 @@ pub struct EventLoopBuilder<T: 'static> {
 }
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
+
+#[path = "platform_impl/android/registration.rs"]
+mod registration;
+use registration::LoopRegistration;
+
+#[cfg(any(android_platform, all(test, not(web_platform))))]
+#[path = "platform_impl/android/lifecycle.rs"]
+pub(crate) mod android_lifecycle;
 
 impl EventLoopBuilder<()> {
     /// Start building a new event loop.
@@ -115,14 +126,15 @@ impl<T> EventLoopBuilder<T> {
     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
         let _span = tracing::debug_span!("winit::EventLoopBuilder::build").entered();
 
-        if EVENT_LOOP_CREATED.swap(true, Ordering::Relaxed) {
-            return Err(EventLoopError::RecreationAttempt);
-        }
-
-        // Certain platforms accept a mutable reference in their API.
-        #[allow(clippy::unnecessary_mut_passed)]
+        let attributes = &mut self.platform_specific;
+        let (event_loop, _registration) =
+            LoopRegistration::build(&EVENT_LOOP_CREATED, cfg!(android_platform), || {
+                platform_impl::EventLoop::new(attributes)
+            })?;
         Ok(EventLoop {
-            event_loop: platform_impl::EventLoop::new(&mut self.platform_specific)?,
+            event_loop,
+            #[cfg(android_platform)]
+            _registration,
             _marker: PhantomData,
         })
     }
@@ -206,6 +218,19 @@ impl EventLoop<()> {
     #[inline]
     pub fn builder() -> EventLoopBuilder<()> {
         Self::with_user_event()
+    }
+}
+
+#[cfg(android_platform)]
+impl<T> EventLoop<T> {
+    /// Whether the Activity is resumed and has a native window for frame scheduling.
+    pub fn android_frames_active(&self) -> bool {
+        self.event_loop.lifecycle.drives_frames()
+    }
+
+    /// True only after Android delivered Destroy, independent of application exit requests.
+    pub fn android_destroyed(&self) -> bool {
+        self.event_loop.lifecycle.destroyed()
     }
 }
 
