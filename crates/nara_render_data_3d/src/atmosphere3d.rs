@@ -498,7 +498,30 @@ impl nara_app::FixedCheckpoint for DayNightClock {
         out.f32(self.published_hours);
     }
     fn same_fixed_state(&self, saved: &Self) -> bool {
-        self == saved
+        (self.hours + 0.0).to_bits() == (saved.hours + 0.0).to_bits()
+            && (self.published_hours + 0.0).to_bits() == (saved.published_hours + 0.0).to_bits()
+    }
+    fn capture_related(
+        world: &nara_ecs::World,
+        owners: &[nara_ecs::Entity],
+    ) -> nara_app::FixedRestore {
+        let saved: Vec<(nara_ecs::Entity, f32)> = owners
+            .iter()
+            .filter_map(|&entity| {
+                let hours = world
+                    .get::<DayNightCycle3d>(entity)
+                    .map(|cycle| cycle.time_of_day_hours)
+                    .or_else(|| world.get::<Self>(entity).map(|clock| clock.published_hours))?;
+                Some((entity, hours))
+            })
+            .collect();
+        Box::new(move |world| {
+            for &(entity, hours) in &saved {
+                if let Some(mut cycle) = world.get_mut::<DayNightCycle3d>(entity) {
+                    cycle.time_of_day_hours = hours;
+                }
+            }
+        })
     }
 }
 
@@ -829,6 +852,52 @@ mod tests {
             hash, "d5480b9f6e6a7464471dfe57171889541cc5040083861481e9888d89c0e529da",
             "AtmosphericSky3d postcard_schema_hash must stay bit-exact across builds and targets"
         );
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn day_night_clock_checkpoint_restores_cycle_hours_atomically() {
+        use nara_app::App;
+
+        let mut app = App::new();
+        app.register_fixed_checkpoint::<DayNightClock>().unwrap();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                DayNightCycle3d {
+                    time_of_day_hours: 6.0,
+                    day_length_seconds: 24.0,
+                    ..Default::default()
+                },
+                DayNightClock::default(),
+            ))
+            .id();
+        let step = |world: &mut nara_ecs::World, dt: f64, added: bool| {
+            let cycle = *world.get::<DayNightCycle3d>(entity).unwrap();
+            let clock = *world.get::<DayNightClock>(entity).unwrap();
+            let (next, published) = clock.step(&cycle, dt, added);
+            *world.get_mut::<DayNightClock>(entity).unwrap() = next;
+            world
+                .get_mut::<DayNightCycle3d>(entity)
+                .unwrap()
+                .time_of_day_hours = published;
+            published
+        };
+        let t1 = step(app.world_mut().unwrap(), 1.0, true);
+        let checkpoint = app.capture_fixed_timeline().unwrap();
+        let t2 = step(app.world_mut().unwrap(), 3.0, false);
+        assert_ne!(t1, t2);
+        app.restore_fixed_timeline(&checkpoint).unwrap();
+        assert_eq!(
+            app.world()
+                .get::<DayNightCycle3d>(entity)
+                .unwrap()
+                .time_of_day_hours,
+            t1
+        );
+        let replayed = step(app.world_mut().unwrap(), 3.0, false);
+        assert_eq!(replayed, t2);
     }
 }
 

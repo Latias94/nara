@@ -222,22 +222,23 @@ fn cook_rejects_invalid_3d_lenses_and_missing_collider_meshes() {
             "nara.Collider3dSource",
         ),
     ] {
-        let scene = if expected == "nara.Camera" {
+        let scene = if matches!(expected, "nara.Camera" | "nara.Collider3dSource") {
             use nara_reflect::{ComponentTypeId, SchemaValue};
-            assert!(
-                SceneDocument::parse(&contents)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("near")
-            );
+            assert!(SceneDocument::parse(&contents).is_err());
             let mut scene = SceneDocument::parse(SCENE).unwrap();
-            scene.entities[1]
-                .components
-                .get_mut(&ComponentTypeId::new(expected))
+            let (path, invalid_value) = if expected == "nara.Camera" {
+                ("near", 61f32.encode().unwrap())
+            } else {
+                ("shape", "mesh_bounds".to_string().encode().unwrap())
+            };
+            scene
+                .entities
+                .iter_mut()
+                .find_map(|row| row.components.get_mut(&ComponentTypeId::new(expected)))
                 .unwrap()
                 .value_mut()
                 .unwrap()
-                .set_path(&"near".parse().unwrap(), 61f32.encode().unwrap())
+                .set_path(&path.parse().unwrap(), invalid_value)
                 .unwrap();
             scene
         } else {
@@ -250,7 +251,7 @@ fn cook_rejects_invalid_3d_lenses_and_missing_collider_meshes() {
         use nara_scene::authoring::{SceneDocumentError, prefab::PrefabError};
         match err {
             CookSceneError::Prefab(PrefabError::InvalidDocument(doc))
-                if expected == "nara.Camera" =>
+                if matches!(expected, "nara.Camera" | "nara.Collider3dSource") =>
             {
                 assert!(
                     matches!(doc.source,SceneDocumentError::InvalidComponentValue{component,..} if component.as_str()==expected)

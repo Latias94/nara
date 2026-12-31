@@ -462,6 +462,16 @@ impl SceneActivationGate {
         self.aborted.remove(&key);
     }
 
+    /// Releases retired/cancelled bookkeeping for a completed visit key when driving the gate
+    /// outside [`crate::runtime::SceneManager`].
+    pub fn clear_visit(&mut self, key: SceneActivationKey) {
+        if !self.pending_publish.contains_key(&key) && !self.pending_retire.contains_key(&key) {
+            self.cancelled_work.remove(&key);
+            self.retired.remove(&key);
+            self.aborted.remove(&key);
+        }
+    }
+
     // Manager-issued instance IDs never repeat. Once the request ends, keep only
     // participant receipts. Do not tear down a newer barrier installed by an observer.
     #[cfg(feature = "runtime")]

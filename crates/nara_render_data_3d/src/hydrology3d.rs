@@ -176,17 +176,6 @@ pub struct WaterPhase3d {
 }
 
 #[cfg(feature = "runtime")]
-impl nara_app::FixedCheckpoint for WaterPhase3d {
-    const KEY: &'static str = "nara.WaterPhase3d";
-    fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
-        self.encode_phase(out);
-    }
-    fn same_fixed_state(&self, saved: &Self) -> bool {
-        self == saved
-    }
-}
-
-#[cfg(feature = "runtime")]
 impl nara_app::FixedResourceCheckpoint for WaterPhase3d {
     const KEY: &'static str = "nara.WaterPhase3d";
     fn optional() -> bool {

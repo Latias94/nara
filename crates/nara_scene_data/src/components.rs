@@ -386,7 +386,6 @@ impl TilemapTerrainIntent {
 #[schema(
     crate = "nara_reflect",
     id = "nara.TilemapSource",
-    validate = Self::validate_schema,
     version = 1,
     alias = "Tilemap"
 )]
@@ -448,11 +447,6 @@ impl<'a> TileGridData<'a> {
 }
 
 impl TilemapSource {
-    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
-        self.validate()
-            .map_err(|error| ComponentCodecError::Message(error.to_string()))
-    }
-
     #[must_use]
     pub fn grid<'a>(&'a self, plane: Option<&'a TileOrientations>) -> TileGridData<'a> {
         let cells = self.cells.0.as_slice();
@@ -953,6 +947,11 @@ pub fn validate_builtin_component(
     id: &str,
     value: ComponentValueRef<'_>,
 ) -> Result<(), ComponentCodecError> {
+    if id == TilemapSource::COMPONENT_ID {
+        return TilemapSource::decode_component(value)?
+            .validate()
+            .map_err(|error| ComponentCodecError::Message(error.to_string()));
+    }
     macro_rules! validate {
         ($($component:ty => $kind:ident),* $(,)?) => {
             match id {

@@ -213,20 +213,6 @@ pub(super) fn expand_variant<E: Display>(
     mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
     mut on_dependency: impl FnMut(AssetId),
 ) -> Result<ExpandedScene, PrefabError> {
-    if source.variant.is_none() {
-        cache.begin_request();
-        return expand(
-            source,
-            schemas,
-            mode,
-            options,
-            cache,
-            #[cfg(feature = "cook")]
-            None,
-            load,
-            on_dependency,
-        );
-    }
     let cache = &mut cache.overlay(variant_asset, source, schemas)?;
     let mut initial_deps = BTreeSet::new();
     let mut wrapped_dep = |asset: AssetId| {

@@ -224,29 +224,34 @@ pub(super) fn retire_with_budget(
             if !complete {
                 manager.unfinished_retirements.insert(instance, job);
                 None
-            } else if job.notify_unloaded {
-                Some((job.entry.region, job.entry.generation, job.entry.scene_id))
             } else {
-                None
+                Some((
+                    job.entry.region,
+                    job.entry.generation,
+                    job.entry.scene_id,
+                    job.notify_unloaded,
+                ))
             }
         };
-        if let Some((region, generation, scene_id)) = finished_notify {
+        if let Some((region, generation, scene_id, notify_unloaded)) = finished_notify {
             if let Some(region) = region
                 && let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>()
             {
                 gate.finish_visit(SceneActivationKey::new(region, instance, generation), None);
             }
-            emit(world, SceneEvent::Unloaded { instance, scene_id });
-            if let Some(region) = region {
-                emit_lifecycle(
-                    world,
-                    SceneChunkLifecycleEvent {
-                        region,
-                        instance,
-                        generation,
-                        phase: SceneChunkLifecyclePhase::Unloaded,
-                    },
-                );
+            if notify_unloaded {
+                emit(world, SceneEvent::Unloaded { instance, scene_id });
+                if let Some(region) = region {
+                    emit_lifecycle(
+                        world,
+                        SceneChunkLifecycleEvent {
+                            region,
+                            instance,
+                            generation,
+                            phase: SceneChunkLifecyclePhase::Unloaded,
+                        },
+                    );
+                }
             }
         }
     }

@@ -153,7 +153,9 @@ impl CookieWarnings {
         if crate::lighting3d::is_cookie_image(image) {
             return Some(image);
         }
-        image.try_resident_base_pixels()?;
+        if crate::lighting3d::is_cookie_image_format(image) {
+            return None;
+        }
         if warned.is_none_or(|warnings| {
             warnings
                 .0
@@ -398,7 +400,7 @@ impl SceneLights {
             }
         }
         self.local
-            .sort_unstable_by_key(|light| light.entity.to_bits());
+            .sort_unstable_by_key(|light| (light.entity.to_bits(), light.data.kind));
         self.ambient
             .sort_unstable_by_key(|(entity, _, _)| entity.to_bits());
     }
@@ -611,5 +613,74 @@ mod hdr_cookie_guard_tests {
             Some("render3d.light_cookie.image_format")
         );
         assert!(warned[0].message.contains("Rgba16Float"));
+    }
+
+    #[test]
+    fn non_resident_normal_map_cookie_still_emits_format_warning() {
+        use nara_asset::image::{
+            ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+            StreamableImageDescriptor,
+        };
+        use std::sync::Arc;
+
+        struct NoopProvider;
+        impl ImageMipProvider for NoopProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                    "unexpected mip {level}"
+                ))))
+            }
+        }
+
+        let extent = ImageExtent::new(16, 16);
+        let mip_count = extent.mip_level_count();
+        let tail_base_mip = 2;
+        let mut tail = Vec::new();
+        for level in tail_base_mip..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            tail.resize(tail.len() + ext.pixel_count() as usize * 4, 128);
+        }
+        let normal_map = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                ImageFlags::NORMAL_MAP,
+                mip_count,
+                tail_base_mip,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Linear,
+                    ImageFlags::NORMAL_MAP,
+                    mip_count,
+                    [7; 32],
+                    b"normal-cookie",
+                ),
+                tail,
+                Arc::new(NoopProvider),
+            )
+            .unwrap(),
+        );
+        let mut world = World::new();
+        world.spawn((
+            DirectionalLight::default(),
+            LightCookie3d::from_image(normal_map),
+            GlobalTransform::IDENTITY,
+        ));
+        let diagnostics = Mutex::new(Vec::new());
+        let mut lights = SceneLights::default();
+        lights.capture(
+            &world,
+            ShadowConfig3d::default(),
+            |diag| diagnostics.lock().unwrap().push(diag.clone()),
+            |_, _| [0; 4],
+        );
+        let warned = diagnostics.into_inner().unwrap();
+        assert_eq!(warned.len(), 1);
+        assert_eq!(
+            warned[0].code.as_deref(),
+            Some("render3d.light_cookie.image_format")
+        );
     }
 }

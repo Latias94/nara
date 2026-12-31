@@ -430,10 +430,12 @@ fn encompass(left: ImageExtent, right: ImageExtent) -> ImageExtent {
     ImageExtent::new(left.width.max(right.width), left.height.max(right.height))
 }
 
+pub(crate) fn is_cookie_image_format(image: &ImageAsset) -> bool {
+    image.format() == ImageFormat::Rgba8 && !image.flags().contains(ImageFlags::NORMAL_MAP)
+}
+
 pub(crate) fn is_cookie_image(image: &ImageAsset) -> bool {
-    image.format() == ImageFormat::Rgba8
-        && !image.flags().contains(ImageFlags::NORMAL_MAP)
-        && image.try_resident_base_pixels().is_some()
+    is_cookie_image_format(image) && image.try_resident_base_pixels().is_some()
 }
 
 /// Converts rows from an RGBA8 cookie to linear RGBA16F. Cookie sampling uses RGB.

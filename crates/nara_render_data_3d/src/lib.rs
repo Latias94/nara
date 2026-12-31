@@ -407,9 +407,8 @@ impl nara_app::Plugin for RenderData3dPlugin {
     }
 
     fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
-        app.register_fixed_checkpoint::<DayNightClock>()?
-            .register_resource_checkpoint::<WaterPhase3d>()?
-            .register_resource_checkpoint::<WorldInteractorState3d>()?;
+        app.register_presentation_resource_checkpoint::<WaterPhase3d>()?
+            .register_presentation_resource_checkpoint::<WorldInteractorState3d>()?;
         register_render_data_3d_schemas(app).map_err(|error| nara_app::PluginError::SetupFailed {
             plugin: RENDER_DATA_3D_PLUGIN_ID,
             message: error.to_string(),

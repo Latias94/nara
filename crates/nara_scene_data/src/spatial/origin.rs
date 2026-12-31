@@ -6,7 +6,7 @@ use nara_app::{
 use nara_core::Vec3;
 use nara_ecs::{
     Allow, Component, Disabled, Entity, Has, IntoScheduleConfigs, Local, Message, Query,
-    QueryState, Res, ResMut, Resource, ScheduleLabel, SystemParam, SystemSet, With, World,
+    QueryState, Res, ResMut, Resource, ScheduleLabel, SystemParam, SystemSet, With, Without, World,
     bevy_ecs::entity::{EntityHashMap, EntityHashSet},
     query_including_disabled,
 };
@@ -397,6 +397,9 @@ fn capture_rebased_positions(
 
 impl FixedResourceCheckpoint for WorldOriginOffset3d {
     const KEY: &'static str = "nara.world-origin-3d.v1";
+    fn optional() -> bool {
+        true
+    }
     fn capture(&self, world: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
         let saved = *self;
         // Subtracting a large delta is lossy. Keep both original translation representations.
@@ -433,15 +436,38 @@ impl FixedResourceCheckpoint for WorldOriginOffset3d {
                     for id in current {
                         let prior = roots.get(&id);
                         if let Some(mut local) = world.get_mut::<Transform>(id) {
-                            local.translation = prior.map_or_else(
-                                || (local.translation.as_dvec3() + delta).as_vec3(),
-                                |v| v.0,
-                            );
+                            let expected_rebased =
+                                prior.map(|v| (v.0.as_dvec3() - delta).as_vec3());
+                            local.translation = match (prior, expected_rebased) {
+                                (Some(v), Some(expected)) if local.translation == expected => v.0,
+                                _ => (local.translation.as_dvec3() + delta).as_vec3(),
+                            };
                         }
                         if let Some(mut exact) = world.get_mut::<SpatialAffineOverride>(id) {
-                            exact.0.translation = prior
-                                .and_then(|v| v.1)
-                                .unwrap_or_else(|| exact.0.translation + delta);
+                            let expected_rebased = prior.and_then(|v| v.1).map(|orig| orig - delta);
+                            exact.0.translation = match (prior.and_then(|v| v.1), expected_rebased)
+                            {
+                                (Some(orig), Some(expected)) if exact.0.translation == expected => {
+                                    orig
+                                }
+                                _ => exact.0.translation + delta,
+                            };
+                        }
+                    }
+                    let mut global_only_query = query_including_disabled::<
+                        Entity,
+                        (With<GlobalTransform>, Without<Transform>),
+                    >(world);
+                    let global_only: Vec<_> = global_only_query
+                        .iter(world)
+                        .filter(|&id| SpatialRoots::contains_in(world, id))
+                        .collect();
+                    for id in global_only {
+                        if let Some(mut global) = world.get_mut::<GlobalTransform>(id) {
+                            let mut affine = global.affine();
+                            affine.translation =
+                                (global.translation().as_dvec3() + delta).as_vec3().into();
+                            *global = GlobalTransform::from_affine(affine);
                         }
                     }
                     world.insert_resource(saved);
@@ -473,6 +499,8 @@ fn rollback_across_rebase_restores_both_translation_representations() {
     use crate::spatial::{EnvironmentHistory3d, SpatialPlugin, WindPhase3d, WorldWind3d};
     let mut app = App::new();
     app.add_plugin(SpatialPlugin).unwrap();
+    app.register_resource_checkpoint::<WorldOriginOffset3d>()
+        .unwrap();
     let world = app.world_mut().unwrap();
     let local = Transform::from_xyz(16_777_216., 1.25, 0.);
     let exact = SpatialAffineOverride(glam::DAffine3::from_translation(glam::DVec3::new(

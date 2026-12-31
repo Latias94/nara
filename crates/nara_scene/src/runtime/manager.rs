@@ -248,6 +248,7 @@ struct PendingScene {
     preload_source: Option<RuntimeAssetSource>,
     preload: Option<PreloadStamp>,
     validate: Option<SceneValidator>,
+    validated: bool,
     options: SceneInstantiateOptions,
 }
 

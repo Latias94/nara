@@ -109,15 +109,17 @@ impl VolumetricClouds3d {
         Self::default().with_quality_tier(tier)
     }
 
-    /// Applies the stock tier budget. Apply explicit sampling overrides afterwards.
+    /// Scales sampling budgets by the quality tier without changing authored weather settings.
     #[must_use]
     pub fn with_quality_tier(mut self, tier: RenderQualityTier) -> Self {
-        let baseline = Self::default();
+        let defaults = Self::default();
         let scale = tier.cloud_step_scale();
-        self.ray_steps = ((baseline.ray_steps as f32 * scale).round() as u32).clamp(8, 64);
-        self.light_steps = ((baseline.light_steps as f32 * scale).round() as u32).clamp(2, 12);
-        self.resolution_scale =
-            (baseline.resolution_scale * tier.cloud_resolution_scale()).clamp(0.25, 1.0);
+        self.ray_steps =
+            ((f64::from(self.ray_steps) * f64::from(scale)).round() as u32).clamp(8, 64);
+        self.light_steps =
+            ((f64::from(self.light_steps) * f64::from(scale)).round() as u32).clamp(2, 12);
+        let resolution = finite(self.resolution_scale, defaults.resolution_scale);
+        self.resolution_scale = (resolution * tier.cloud_resolution_scale()).clamp(0.25, 1.0);
         self
     }
 
@@ -1160,13 +1162,14 @@ impl Water3d {
         Self::default().with_quality_tier(tier)
     }
 
-    /// Sets the water grid's linear resolution from the stock baseline. The reflection target belongs to the camera
-    /// and must be sized separately using the same reflection resolution scale.
+    /// Scales the water grid's linear resolution by the quality tier. The reflection target
+    /// belongs to the camera and must be sized separately using the same reflection resolution
+    /// scale.
     #[must_use]
     pub fn with_quality_tier(mut self, tier: RenderQualityTier) -> Self {
-        let scaled = (f64::from(Self::default().subdivisions)
-            * f64::from(tier.reflection_resolution_scale()))
-        .round() as u32;
+        let base = resolve_water_subdivisions(self.subdivisions, self.infinite_ocean);
+        let scaled =
+            (f64::from(base) * f64::from(tier.reflection_resolution_scale())).round() as u32;
         self.subdivisions = resolve_water_subdivisions(scaled, self.infinite_ocean);
         self
     }
@@ -1525,13 +1528,27 @@ mod tests {
     }
 
     #[test]
-    fn repeated_quality_tiers_are_idempotent() {
+    fn quality_tiers_scale_from_stock_and_custom_baselines_within_bounds() {
         for tier in RenderQualityTier::ALL {
             let water = Water3d::for_quality_tier(tier);
             let clouds = VolumetricClouds3d::for_quality_tier(tier);
-            assert_eq!(water.with_quality_tier(tier), water);
-            assert_eq!(clouds.with_quality_tier(tier), clouds);
+            assert_eq!(water, Water3d::default().with_quality_tier(tier));
+            assert_eq!(
+                clouds,
+                VolumetricClouds3d::default().with_quality_tier(tier)
+            );
+            assert!((8..=64).contains(&clouds.ray_steps));
+            assert!((2..=12).contains(&clouds.light_steps));
+            assert!((0.25..=1.0).contains(&clouds.resolution_scale));
         }
+        let custom_clouds = VolumetricClouds3d::default()
+            .with_ray_steps(40)
+            .with_quality_tier(RenderQualityTier::Low);
+        assert_eq!(custom_clouds.ray_steps, 20);
+        let custom_water = Water3d::default()
+            .with_subdivisions(64)
+            .with_quality_tier(RenderQualityTier::Low);
+        assert_eq!(custom_water.subdivisions, 32);
     }
 
     #[test]

@@ -351,13 +351,15 @@ fn encode_flattened(
                     expected: column.schema.version(),
                 });
             }
-            validate_builtin_component(id.as_str(), value.into()).map_err(|source| {
-                CookSceneError::Component {
-                    entity: entity.id,
-                    component: id.clone(),
-                    source,
-                }
-            })?;
+            if !column.schema.has_value_validator() {
+                validate_builtin_component(id.as_str(), value.into()).map_err(|source| {
+                    CookSceneError::Component {
+                        entity: entity.id,
+                        component: id.clone(),
+                        source,
+                    }
+                })?;
+            }
 
             let mut missing = None;
             let payload = column

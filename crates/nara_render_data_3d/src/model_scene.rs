@@ -798,7 +798,21 @@ fn publish(
         return Ok(());
     }
     let spawned = model.spawn(world, root)?;
-    for &(child, _) in &plan.sockets {
+    let mut socket_targets = Vec::with_capacity(plan.sockets.len());
+    for &(child, id) in &plan.sockets {
+        let Some(target) = spawned.instance.node(id) else {
+            for &node in spawned.instance.nodes() {
+                if node != root && world.get_entity(node).is_ok() {
+                    world.despawn(node);
+                }
+            }
+            return Err(ModelSceneError::ReimportConflict(
+                ReimportConflict::MissingSocket(id),
+            ));
+        };
+        socket_targets.push((child, target));
+    }
+    for &(child, _) in &socket_targets {
         world
             .entity_mut(child)
             .remove::<nara_scene::spatial::ChildOf>();
@@ -813,12 +827,10 @@ fn publish(
         root_properties,
         propagated,
     } = spawned;
-    for (child, id) in plan.sockets {
+    for (child, target) in socket_targets {
         world
             .entity_mut(child)
-            .insert(nara_scene::spatial::ChildOf(instance.node(id).ok_or(
-                ModelSceneError::ReimportConflict(ReimportConflict::MissingSocket(id)),
-            )?));
+            .insert(nara_scene::spatial::ChildOf(target));
     }
     let animation_root = instance.animation_root();
     let owned_pose_buffer = if let Some(layout) = scene_pose_layout

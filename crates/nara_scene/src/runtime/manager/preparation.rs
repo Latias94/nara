@@ -138,6 +138,17 @@ pub(in crate::runtime) fn update_scenes(world: &mut World) {
                 .values()
                 .any(|version| !version.current(world))
         {
+            if request.validated {
+                fail(
+                    world,
+                    instance,
+                    scene_id,
+                    &request,
+                    &SceneError::ActivationCancelled { scene_id },
+                );
+                continue;
+            }
+            reset_region_publish_gate(&mut request);
             request.versions.clear();
             request.prepare = None;
             request.prepared = None;
@@ -235,6 +246,14 @@ enum PrepareAdvance {
     KeepPending(SceneLoadState),
     Published,
     Cancelled,
+}
+
+fn reset_region_publish_gate(request: &mut PendingScene) {
+    // Active participant barriers preserve their current ACK across template/structure replans;
+    // only an ungated PrePublish needs clearing so re-prepare does not trip !is_publish_pending.
+    if request.publish_attempt.is_none() {
+        request.pre_publish_emitted = false;
+    }
 }
 
 fn cancel_unpublished_request(
@@ -381,6 +400,10 @@ fn advance_offworld_prepare(
     if request.region.is_some() && revision != request.planned_revision {
         let structure = RegionStructure::capture(world, request.region);
         if request.structure != structure {
+            if request.validated {
+                return Err(SceneError::ActivationCancelled { scene_id });
+            }
+            reset_region_publish_gate(request);
             request.versions.retain(|&id, _| id == scene_id);
             request.prepare = Some(begin_offworld_prepare(world, &asset, request)?);
             request.structure = structure;
@@ -444,6 +467,7 @@ fn advance_offworld_prepare(
                     dependencies,
                 )?;
                 if let Some(validate) = request.validate.take() {
+                    request.validated = true;
                     validate(&prepared)
                         .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
                 }
