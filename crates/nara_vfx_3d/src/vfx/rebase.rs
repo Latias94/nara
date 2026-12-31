@@ -117,7 +117,12 @@ mod gpu {
 
     pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<ParticleOrigins>()?
-            .add_systems(nara_app::CoreStage::PostUpdate, prune_removed)?
+            .add_systems(
+                nara_app::CoreStage::PostUpdate,
+                prune_removed
+                    .in_set(crate::vfx::VfxSimulationSet)
+                    .in_set(nara_scene::spatial::SpatialConsumerSet::Vfx),
+            )?
             .add_systems(
                 WorldOriginRebase,
                 (record_displacement, rebase_sdf).in_set(OriginRebaseHandlerSet::Vfx3d),
