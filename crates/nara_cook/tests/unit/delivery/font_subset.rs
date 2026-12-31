@@ -94,10 +94,11 @@ fn fallback_keeps_byte_clusters_marks_and_sparse_stack_indices() {
             .iter()
             .all(|g| g.face_index == 1 && g.cluster == 0)
     );
+    assert_eq!(cooked.runs[1].unrendered_clusters, [0]);
     let fallback = cooked.artifacts.values().last().unwrap();
     assert_eq!(fallback.telemetry.fallback_selections, 3);
     assert_eq!(
-        fallback.telemetry.missing_scalars,
+        *fallback.telemetry.missing_scalars,
         ['\u{10fffe}', '\u{10ffff}']
     );
     let sparse = cook_font_subsets(&faces, &[run("航")], Default::default()).unwrap();
@@ -237,12 +238,7 @@ fn parity_rejects_omitted_glyphs_and_each_changed_placement_field() {
         failed(&records, &complete.artifacts);
     }
     let mut candidates = complete.artifacts;
-    candidates
-        .values_mut()
-        .next()
-        .unwrap()
-        .subset_bytes
-        .truncate(16);
+    candidates.values_mut().next().unwrap().subset_bytes = Arc::from([0u8; 16]);
     assert!(matches!(
         verify_subset_shaping_parity(&faces, &runs, &complete.runs, &candidates),
         Err(FontSubsetError::InvalidSubsetOutput { face_index: 0 })
@@ -254,6 +250,7 @@ fn settings_digest_covers_every_policy_and_retention_is_applied() {
     let options: BTreeSet<_> = (0..8)
         .map(|bits| {
             FontSubsetSettings {
+                limits: Default::default(),
                 retain_glyph_ids: bits & 1 != 0,
                 drop_hints: bits & 2 != 0,
                 keep_layout_closure: bits & 4 != 0,
@@ -263,6 +260,7 @@ fn settings_digest_covers_every_policy_and_retention_is_applied() {
         .collect();
     assert_eq!(options.len(), 8);
     let settings = FontSubsetSettings {
+        limits: Default::default(),
         retain_glyph_ids: true,
         drop_hints: true,
         keep_layout_closure: false,
@@ -272,3 +270,6 @@ fn settings_digest_covers_every_policy_and_retention_is_applied() {
     assert_eq!(artifact.settings_digest, settings.settings_digest());
     assert!(artifact.glyph_remap.iter().all(|(a, b)| a == b));
 }
+
+#[path = "font_admission.rs"]
+mod admission;

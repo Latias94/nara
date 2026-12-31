@@ -62,6 +62,7 @@ fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]
 
 fn pack(products: impl IntoIterator<Item = (AssetProductRef, Payload)>) -> Pack {
     Pack {
+        policy: Default::default(),
         limits: Default::default(),
         products: products.into_iter().collect(),
         paths: BTreeMap::new(),

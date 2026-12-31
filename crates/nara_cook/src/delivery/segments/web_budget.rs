@@ -1,6 +1,12 @@
 //! Web residency, dependency closure, encoded input and decode budgets.
 
-use std::io::{self, Read, Seek};
+use crate::delivery::DeliveryPolicy;
+use nara_asset::cooked::{AssetSegmentDescriptor, NpakArchive, NpakError};
+use nara_asset_formats::font::FontContainer;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Read, Seek},
+};
 
 use nara_asset::{
     AssetProductRef, NpakEntryKind,
@@ -12,7 +18,7 @@ use nara_scene::cooked::boot::{BOOT_INDEX_PRODUCT, encode_boot_index};
 use super::{DeliveryError, Grouping, Pack, SegmentedDeliveryReport};
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum WebIntegrityError {
+pub enum WebIntegrityError {
     #[error("deferred font {0} is reachable from Web BOOT")]
     EagerFont(AssetProductRef),
     #[error("Web segment {0:?} does not match its immutable content address")]
@@ -21,12 +27,11 @@ pub(super) enum WebIntegrityError {
     Directory(AssetProductRef),
     #[error("product {0} is not a directly readable SFNT font")]
     Font(AssetProductRef),
-}
-
-impl From<WebIntegrityError> for DeliveryError {
-    fn from(error: WebIntegrityError) -> Self {
-        io::Error::new(io::ErrorKind::InvalidData, error).into()
-    }
+    #[error("isolated font {font} shares a segment or load closure with {other}")]
+    ShardMerged {
+        font: AssetProductRef,
+        other: AssetProductRef,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,25 +55,6 @@ pub struct WebSegmentBudgetError {
 }
 
 impl DeliveryError {
-    fn web_integrity(&self) -> Option<&WebIntegrityError> {
-        let Self::Io(error) = self else { return None };
-        error.get_ref()?.downcast_ref()
-    }
-
-    pub fn web_eager_font(&self) -> Option<AssetProductRef> {
-        let WebIntegrityError::EagerFont(key) = self.web_integrity()? else {
-            return None;
-        };
-        Some(*key)
-    }
-
-    pub fn web_corrupt_segment(&self) -> Option<SegmentId> {
-        let WebIntegrityError::Digest(id) = self.web_integrity()? else {
-            return None;
-        };
-        Some(*id)
-    }
-
     /// Returns the structured budget failure from a staged Web pack.
     pub fn web_segment_budget(&self) -> Option<&WebSegmentBudgetError> {
         let Self::Io(error) = self else { return None };
@@ -77,13 +63,9 @@ impl DeliveryError {
 }
 
 impl SegmentedDeliveryReport {
-    /// Requalify a published Web build without recooking it. The manifest does
-    /// not carry deferred edges, so callers supply the expected deferred fonts.
-    pub fn qualify_web(
-        &self,
-        profile: MemoryCeilingProfile,
-        deferred_fonts: &[AssetProductRef],
-    ) -> Result<(), DeliveryError> {
+    /// Requalify a published build using the resolved delivery policy. When
+    /// inspecting an external build, supply its expected policy on the report.
+    pub fn qualify_web(&self, profile: MemoryCeilingProfile) -> Result<(), DeliveryError> {
         let budget = match profile {
             MemoryCeilingProfile::WasmStandard => SegmentBudgetConfig::wasm_standard(),
             MemoryCeilingProfile::WasmConstrained => SegmentBudgetConfig::wasm_constrained(),
@@ -100,31 +82,17 @@ impl SegmentedDeliveryReport {
             .take(MAX_ASSET_BUILD_MANIFEST_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         let manifest = AssetBuildManifest::decode(&bytes)?;
-        for &key in deferred_fonts {
-            let product = manifest
-                .index()
-                .get(&key)
-                .filter(|p| p.kind == NpakEntryKind::Font)
-                .ok_or(WebIntegrityError::Directory(key))?;
-            // A validated NMAN has no outgoing dependencies from BOOT.
-            if product.segment == SegmentId::BOOT {
-                return Err(WebIntegrityError::EagerFont(key).into());
-            }
-        }
         let packs = super::SourceDirectory::open_root(&self.packs)?;
         let mut charges = Vec::new();
+        let mut font_segments = Vec::new();
         let mut links = Vec::new();
         for (position, descriptor) in std::iter::once(manifest.boot())
             .chain(manifest.segments())
             .enumerate()
         {
             let id = SegmentId(position as u32);
-            let mut file = packs.open_file(&format!("{}.npak", descriptor.digest.to_hex()))?;
-            if file.metadata()?.len() != descriptor.byte_len
-                || super::hash(&mut file)? != descriptor.digest
-            {
-                return Err(WebIntegrityError::Digest(id).into());
-            }
+            let mut file = verified_file(&packs, id, descriptor)?;
+            let mut fonts = Vec::new();
             let mut products = Vec::new();
             let mut mismatch = None;
             validate_web_input(
@@ -143,20 +111,65 @@ impl SegmentedDeliveryReport {
                     {
                         mismatch = Some(key);
                     }
+                    if entry.kind == NpakEntryKind::Font {
+                        fonts.push(key);
+                    }
                     products.push((
                         SegmentBudgetConfig::web_resident_product_bytes(entry.uncompressed_len),
                         key,
                     ));
                 },
-            )?;
+            )
+            .map_err(|error| match error {
+                DeliveryError::Archive(NpakError::DecompressZstd { reference, .. })
+                    if manifest
+                        .index()
+                        .get(&reference)
+                        .is_some_and(|p| p.kind == NpakEntryKind::Font) =>
+                {
+                    WebIntegrityError::Font(reference).into()
+                }
+                other => other,
+            })?;
+            if !fonts.is_empty() {
+                font_segments.push((id, descriptor, fonts));
+            }
             if let Some(key) = mismatch {
                 return Err(WebIntegrityError::Directory(key).into());
             }
             charges.push(products);
             links.push(descriptor.dependencies.clone());
         }
-        validate_residency(None, budget, charges, &links)
+        validate_residency(None, budget, charges, &links, &self.policy, |key| {
+            manifest.index().get(&key).map(|p| (p.segment, p.kind))
+        })?;
+        // Decode one font at a time only after all input, decode and residency
+        // budgets pass. Recheck the address on the actual handle used for reads.
+        for (id, descriptor, fonts) in font_segments {
+            let archive = NpakArchive::from_file(verified_file(&packs, id, descriptor)?)
+                .map_err(|_| WebIntegrityError::Directory(fonts[0]))?;
+            for key in fonts {
+                let bytes = archive
+                    .read_product_kind(key, NpakEntryKind::Font)
+                    .map_err(|_| WebIntegrityError::Font(key))?;
+                FontContainer::validate_bytes(&bytes).map_err(|_| WebIntegrityError::Font(key))?;
+            }
+        }
+        Ok(())
     }
+}
+
+fn verified_file(
+    packs: &super::SourceDirectory,
+    id: SegmentId,
+    descriptor: &AssetSegmentDescriptor,
+) -> Result<std::fs::File, DeliveryError> {
+    let mut file = packs.open_file(&format!("{}.npak", descriptor.digest.to_hex()))?;
+    if file.metadata()?.len() != descriptor.byte_len || super::hash(&mut file)? != descriptor.digest
+    {
+        return Err(WebIntegrityError::Digest(id).into());
+    }
+    Ok(file)
 }
 
 fn web_budget_error(
@@ -204,10 +217,7 @@ pub(super) fn validate_web_segments(
         for &key in members {
             let payload = &grouping.pack.products[&key];
             if payload.kind == NpakEntryKind::Font {
-                if id == SegmentId::BOOT && grouping.deferred.contains(&key) {
-                    return Err(WebIntegrityError::EagerFont(key).into());
-                }
-                nara_asset_formats::font::FontContainer::validate_bytes(&payload.bytes)
+                FontContainer::validate_bytes(&payload.bytes)
                     .map_err(|_| WebIntegrityError::Font(key))?;
             }
         }
@@ -230,7 +240,19 @@ pub(super) fn validate_web_segments(
         charges.push(products);
         links.push(grouping.links(id));
     }
-    validate_residency(Some(grouping.pack), budget, charges, &links)
+    validate_residency(
+        Some(grouping.pack),
+        budget,
+        charges,
+        &links,
+        &grouping.pack.policy,
+        |key| {
+            Some((
+                *grouping.index.get(&key)?,
+                grouping.pack.products.get(&key)?.kind,
+            ))
+        },
+    )
 }
 
 fn validate_residency(
@@ -238,7 +260,41 @@ fn validate_residency(
     budget: SegmentBudgetConfig,
     charges: Vec<Vec<(u64, AssetProductRef)>>,
     links: &[Vec<SegmentId>],
+    policy: &DeliveryPolicy,
+    lookup: impl Fn(AssetProductRef) -> Option<(SegmentId, NpakEntryKind)>,
 ) -> Result<(), DeliveryError> {
+    let closure = |id| {
+        SegmentBudgetConfig::dependency_closure(id, |key| {
+            links.get(key.0 as usize).map(Vec::as_slice)
+        })
+        .expect("validated segment links")
+    };
+    let mut shards = BTreeMap::new();
+    for (&font, companions) in &policy.isolated_fonts {
+        let (id, _) = lookup(font)
+            .filter(|(_, kind)| *kind == NpakEntryKind::Font)
+            .ok_or(WebIntegrityError::Directory(font))?;
+        if id == SegmentId::BOOT {
+            return Err(WebIntegrityError::EagerFont(font).into());
+        }
+        if let Some(other) = shards.insert(id, font) {
+            return Err(WebIntegrityError::ShardMerged { font, other }.into());
+        }
+        for &key in companions {
+            if lookup(key).ok_or(WebIntegrityError::Directory(key))?.0 != id {
+                return Err(WebIntegrityError::Directory(key).into());
+            }
+        }
+    }
+    for (&id, &font) in &shards {
+        for dependency in closure(id) {
+            if dependency != id
+                && let Some(&other) = shards.get(&dependency)
+            {
+                return Err(WebIntegrityError::ShardMerged { font, other }.into());
+            }
+        }
+    }
     let mut totals = Vec::with_capacity(charges.len());
     let limit = budget.resident_output_bytes as u64;
     for (position, products) in charges.iter().enumerate() {
@@ -258,19 +314,12 @@ fn validate_residency(
         }
         totals.push(bytes);
     }
-    if totals.iter().copied().fold(0u64, u64::saturating_add) <= limit {
-        return Ok(());
-    }
-    for position in 1..links.len() {
-        let id = SegmentId(position as u32);
-        let (bytes, closure) = SegmentBudgetConfig::web_resident_peak(
-            id,
-            |key| links.get(key.0 as usize).map(Vec::as_slice),
-            |key| totals[key.0 as usize],
-        )
-        .expect("grouping assigns every dependency to a segment");
+    let check = |id, members: BTreeSet<SegmentId>| {
+        let bytes = members
+            .iter()
+            .fold(0u64, |sum, id| sum.saturating_add(totals[id.0 as usize]));
         if bytes > limit {
-            let products = closure
+            let products = members
                 .iter()
                 .flat_map(|key| charges[key.0 as usize].iter().copied())
                 .collect();
@@ -282,6 +331,26 @@ fn validate_residency(
                 limit,
                 products,
             ));
+        }
+        Ok(())
+    };
+    for group in &policy.co_resident {
+        let mut union = BTreeSet::from([SegmentId::BOOT]);
+        let mut root = SegmentId::BOOT;
+        for &key in group {
+            root = lookup(key).ok_or(WebIntegrityError::Directory(key))?.0;
+            if !union.contains(&root) {
+                union.extend(closure(root));
+            }
+        }
+        check(root, union)?;
+    }
+    if totals.iter().copied().fold(0u64, u64::saturating_add) > limit {
+        for position in 1..links.len() {
+            let id = SegmentId(position as u32);
+            let mut members = closure(id);
+            members.insert(SegmentId::BOOT);
+            check(id, members)?;
         }
     }
     Ok(())

@@ -1,7 +1,7 @@
 //! Offline SFNT subsetting with mandatory shaping parity before publication.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use nara_asset_formats::font::{FontFace, FontFaceId, FontInstanceId};
 use skera::{Plan, SubsetFlags};
@@ -11,6 +11,8 @@ use crate::DeliveryImporters;
 
 #[path = "font_shaping.rs"]
 mod shaping;
+#[path = "font_validation.rs"]
+mod validation;
 pub use shaping::verify_subset_shaping_parity;
 
 pub const FONT_SUBSET_SETTINGS_VERSION: u32 = 1;
@@ -41,7 +43,52 @@ pub struct FontRunSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontSubsetLimits {
+    pub max_corpus_bytes: usize,
+    pub max_runs: usize,
+    pub max_instances: usize,
+    pub max_output_bytes: usize,
+    /// Offline audits may inspect incomplete runs. Published shards require zero.
+    pub max_unrendered_clusters: usize,
+}
+
+impl FontSubsetLimits {
+    fn check_corpus(self, runs: &[FontRunSpec]) -> Result<(), FontSubsetError> {
+        if runs.len() > self.max_runs {
+            return Err(FontSubsetError::LimitExceeded {
+                resource: "runs",
+                limit: self.max_runs,
+            });
+        }
+        let bytes = runs
+            .iter()
+            .fold(0usize, |sum, run| sum.saturating_add(run.text.len()));
+        if bytes > self.max_corpus_bytes {
+            return Err(FontSubsetError::LimitExceeded {
+                resource: "corpus bytes",
+                limit: self.max_corpus_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for FontSubsetLimits {
+    fn default() -> Self {
+        Self {
+            max_corpus_bytes: 16 << 20,
+            max_runs: 65536,
+            max_instances: 256,
+            max_output_bytes: 256 << 20,
+            max_unrendered_clusters: usize::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FontSubsetSettings {
+    /// Resource admission only. Does not change the bytes of an admitted subset.
+    pub limits: FontSubsetLimits,
     pub retain_glyph_ids: bool,
     pub drop_hints: bool,
     pub keep_layout_closure: bool,
@@ -50,6 +97,7 @@ pub struct FontSubsetSettings {
 impl Default for FontSubsetSettings {
     fn default() -> Self {
         Self {
+            limits: FontSubsetLimits::default(),
             retain_glyph_ids: false,
             drop_hints: false,
             keep_layout_closure: true,
@@ -101,12 +149,14 @@ pub struct ShapedGlyphPlacement {
 pub struct ShapedRunRecord {
     pub run_index: usize,
     pub glyphs: Vec<ShapedGlyphPlacement>,
+    /// UTF-8 starts of visible clusters missing glyphs or the requested presentation.
+    pub unrendered_clusters: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FontSubsetTelemetry {
     pub corpus_runs: usize,
-    pub missing_scalars: Vec<char>,
+    pub missing_scalars: Arc<[char]>,
     /// Number of segments selected from this non-primary face instance.
     pub fallback_selections: usize,
     pub unique_glyphs: usize,
@@ -119,7 +169,7 @@ pub struct FontSubsetTelemetry {
 pub struct FontSubsetArtifact {
     pub source_face_id: FontFaceId,
     pub instance_id: FontInstanceId,
-    pub subset_bytes: Vec<u8>,
+    pub subset_bytes: Arc<[u8]>,
     pub subset_digest: [u8; 32],
     pub glyph_remap: BTreeMap<u32, u32>,
     pub settings_digest: [u8; 32],
@@ -140,6 +190,24 @@ pub struct FontSubsetCook {
 pub enum FontSubsetError {
     #[error("font fallback stack is empty")]
     EmptyFaceStack,
+    #[error("unrendered visible cluster in run {run_index} at byte {cluster}")]
+    UnrenderedCluster { run_index: usize, cluster: u32 },
+    #[error("font cook {resource} exceeds {limit}")]
+    LimitExceeded {
+        resource: &'static str,
+        limit: usize,
+    },
+    #[error("incomplete shaping of run {run_index}, segment at byte {start}, face {face_index}")]
+    BufferFailure {
+        run_index: usize,
+        start: usize,
+        face_index: usize,
+    },
+    #[error("invalid source font at stack position {face_index}: {detail}")]
+    InvalidSource {
+        face_index: usize,
+        detail: &'static str,
+    },
     #[error("invalid font or shaping parameters for run {run_index}")]
     InvalidInstance { run_index: usize },
     #[error("invalid variation in run {run_index} for axis {tag:?}")]
@@ -170,7 +238,9 @@ pub fn shape_font_corpus(
     faces: &[FontFace],
     runs: &[FontRunSpec],
 ) -> Result<Vec<ShapedRunRecord>, FontSubsetError> {
-    shaping::shape(faces, runs, None)
+    let limits = FontSubsetLimits::default();
+    limits.check_corpus(runs)?;
+    shaping::shape(faces, runs, None, limits)
 }
 
 /// Collect exact original placements and return artifacts only after a second shaping pass.
@@ -179,17 +249,31 @@ pub fn cook_font_subsets(
     runs: &[FontRunSpec],
     settings: FontSubsetSettings,
 ) -> Result<FontSubsetCook, FontSubsetError> {
+    settings.limits.check_corpus(runs)?;
     let audit =
         DeliveryImporters::audit_font_scalars(faces, runs.iter().flat_map(|run| run.text.chars()));
+    let missing_scalars: Arc<[char]> = audit.missing.into();
+    let mut total_bytes = 0usize;
     let settings_digest = settings.settings_digest();
     let mut usage = BTreeMap::new();
-    let records = shaping::shape(faces, runs, Some(&mut usage))?;
+    let records = shaping::shape(faces, runs, Some(&mut usage), settings.limits)?;
+    let mut remaining = settings.limits.max_unrendered_clusters;
+    for record in &records {
+        if let Some(&cluster) = record.unrendered_clusters.get(remaining) {
+            return Err(FontSubsetError::UnrenderedCluster {
+                run_index: record.run_index,
+                cluster,
+            });
+        }
+        remaining -= record.unrendered_clusters.len();
+    }
     let mut artifacts = FontSubsets::new();
     for ((face_index, instance_id), mut used) in usage {
         let face = &faces[face_index];
         let failure = |detail| FontSubsetError::SubsetFailed { face_index, detail };
         let font = FontRef::from_index(&face.bytes, face.face_index())
             .map_err(|e| failure(e.to_string()))?;
+        validation::check_plan(&font, face_index, &used)?;
         used.features
             .extend_unsorted(skera::DEFAULT_LAYOUT_FEATURES.iter().copied());
         // Keep all script systems and variable tables. The instance is applied by
@@ -206,13 +290,20 @@ pub fn cook_font_subsets(
             &IntSet::all(),
         );
         let subset_bytes = skera::subset_font(&font, &plan).map_err(|e| failure(e.to_string()))?;
+        total_bytes = total_bytes.saturating_add(subset_bytes.len());
+        if total_bytes > settings.limits.max_output_bytes {
+            return Err(FontSubsetError::LimitExceeded {
+                resource: "output bytes",
+                limit: settings.limits.max_output_bytes,
+            });
+        }
         let glyph_remap = plan
             .old_to_new_glyph_mapping()
             .map(|(old, new)| (old.to_u32(), new.to_u32()))
             .collect();
         let telemetry = FontSubsetTelemetry {
             corpus_runs: runs.len(),
-            missing_scalars: audit.missing.clone(),
+            missing_scalars: missing_scalars.clone(),
             fallback_selections: if face_index == 0 { 0 } else { used.selections },
             unique_glyphs: used.glyphs.len() as usize,
             original_bytes: face.byte_len(),
@@ -225,7 +316,7 @@ pub fn cook_font_subsets(
                 source_face_id: face.id(),
                 instance_id,
                 subset_digest: *blake3::hash(&subset_bytes).as_bytes(),
-                subset_bytes,
+                subset_bytes: subset_bytes.into(),
                 glyph_remap,
                 settings_digest,
                 telemetry,

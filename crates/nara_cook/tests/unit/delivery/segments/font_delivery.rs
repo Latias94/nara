@@ -25,12 +25,13 @@ fn font_pack() -> (Pack, AssetProductRef, [AssetProductRef; 2]) {
         .map(|name| AssetProductRef::named(font.source_id(), name).unwrap());
     let mut eager = shard("Play");
     eager.deferred_dependencies = deferred.to_vec();
-    let project = pack([
+    let mut project = pack([
         (key(1), payload(NpakEntryKind::Raw, vec![font], b"start")),
         (font, eager),
         (deferred[0], shard("Étoile")),
         (deferred[1], shard("office")),
     ]);
+    project.policy.isolated_fonts = deferred.into_iter().map(|key| (key, vec![])).collect();
     (project, font, deferred)
 }
 
@@ -46,7 +47,7 @@ fn cold_font_delivery_uses_only_requested_digest_urls_under_both_profiles() {
         &mut || false,
     )
     .unwrap();
-    let report = packs.report(output.path());
+    let mut report = packs.report(output.path());
     let manifest = AssetBuildManifest::decode(&fs::read(&report.manifest).unwrap()).unwrap();
     let ids = deferred.map(|key| manifest.index()[&key].segment);
     assert_ne!(ids[0], ids[1]);
@@ -63,7 +64,7 @@ fn cold_font_delivery_uses_only_requested_digest_urls_under_both_profiles() {
             SegmentBudgetConfig::wasm_constrained(),
         ),
     ] {
-        report.qualify_web(profile, &deferred).unwrap();
+        report.qualify_web(profile).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let backend = SegmentedAssetBackend::new(
             manifest.clone(),
@@ -102,10 +103,14 @@ fn cold_font_delivery_uses_only_requested_digest_urls_under_both_profiles() {
         assert!(read(deferred[1]).charmap().map('f').is_some());
         assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT, ids[0], ids[1]]);
     }
+    report.policy.isolated_fonts.insert(font, vec![]);
     let leaked = report
-        .qualify_web(MemoryCeilingProfile::WasmStandard, &[font])
+        .qualify_web(MemoryCeilingProfile::WasmStandard)
         .unwrap_err();
-    assert_eq!(leaked.web_eager_font(), Some(font));
+    report.policy.isolated_fonts.remove(&font);
+    assert!(
+        matches!(leaked,DeliveryError::WebIntegrity(WebIntegrityError::EagerFont(k)) if k==font)
+    );
 
     let descriptor = manifest.descriptor(ids[0]).unwrap();
     let url = descriptor.relative_url();
@@ -115,9 +120,11 @@ fn cold_font_delivery_uses_only_requested_digest_urls_under_both_profiles() {
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(path, bytes).unwrap();
     let corrupt = report
-        .qualify_web(MemoryCeilingProfile::WasmConstrained, &deferred)
+        .qualify_web(MemoryCeilingProfile::WasmConstrained)
         .unwrap_err();
-    assert_eq!(corrupt.web_corrupt_segment(), Some(ids[0]));
+    assert!(
+        matches!(corrupt,DeliveryError::WebIntegrity(WebIntegrityError::Digest(id)) if id==ids[0])
+    );
     let backend = SegmentedAssetBackend::new(
         manifest,
         StaticGet {
@@ -157,7 +164,9 @@ fn web_rejects_deferred_font_reachable_through_an_eager_edge_before_publish() {
     )
     .err()
     .unwrap();
-    assert_eq!(error.web_eager_font(), Some(deferred[0]));
+    assert!(
+        matches!(error,DeliveryError::WebIntegrity(WebIntegrityError::EagerFont(k)) if k==deferred[0])
+    );
     assert!(!output.path().join(ASSET_BUILD_MANIFEST).exists());
     assert_eq!(
         fs::read_dir(output.path().join("packs")).unwrap().count(),
@@ -171,7 +180,7 @@ fn web_fonts_must_be_readable_without_a_woff_decoder() {
     let grouping = Grouping::boot(&project, &[], &[key(1).source_id()]);
     let error =
         validate_web_segments(&grouping, SegmentBudgetConfig::wasm_standard(), |_| 4).unwrap_err();
-    assert!(error.to_string().contains("SFNT"));
+    assert!(matches!(error,DeliveryError::WebIntegrity(WebIntegrityError::Font(k)) if k==key(1)));
 }
 
 #[test]
@@ -229,3 +238,7 @@ fn both_web_tiers_reject_font_residency_and_boot_plus_chapter_overflow() {
         assert!(failure.largest.contains(&deferred[1].to_string()));
     }
 }
+#[path = "font_integrity.rs"]
+mod integrity;
+#[path = "font_project.rs"]
+mod project;

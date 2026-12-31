@@ -6,11 +6,14 @@ use harfrust::{
     unicode,
 };
 use nara_asset_formats::font::{FontInstance, FontInstanceError};
-use skrifa::MetadataProvider;
+
 use std::{collections::btree_map::Entry, ops::Range, time::Instant};
 
+#[path = "font_clusters.rs"]
+mod clusters;
 #[path = "font_marks.rs"]
 mod marks;
+use clusters::RunShaper;
 
 struct RunFace {
     index: usize,
@@ -24,48 +27,6 @@ struct Segment {
     bytes: Range<usize>,
 }
 
-fn segments(text: &str, stack: &[RunFace], script: Option<Script>) -> Vec<Segment> {
-    let maps: Vec<_> = stack.iter().map(|face| face.font.charmap()).collect();
-    let mut result: Vec<Segment> = Vec::new();
-    let mut active = script;
-    for (offset, ch) in text.char_indices() {
-        // Marks and joining controls participate in the base's shaping operation,
-        // even when another face has a nominal mapping for the mark.
-        if !result.is_empty() && (marks::is_mark(ch) || matches!(ch, '\u{200c}' | '\u{200d}')) {
-            continue;
-        }
-        if script.is_none() {
-            match unicode::script(ch as u32) {
-                Script::COMMON | Script::INHERITED | Script::UNKNOWN => {}
-                strong => {
-                    if active.is_none() {
-                        for segment in &mut result {
-                            segment.script = Some(strong);
-                        }
-                    }
-                    active = Some(strong);
-                }
-            }
-        }
-        let slot = maps
-            .iter()
-            .position(|map| map.map_unicode(ch).is_some_and(|id| id.to_u32() != 0))
-            .unwrap_or(0);
-        if let Some(last) = result.last_mut() {
-            if (last.slot, last.script) == (slot, active) {
-                continue;
-            }
-            last.bytes.end = offset;
-        }
-        result.push(Segment {
-            slot,
-            script: active,
-            bytes: offset..text.len(),
-        });
-    }
-    result
-}
-
 fn load(face: &FontFace) -> Option<Font> {
     Font::new(Blob::Shared(face.shared_bytes()), face.face_index())
 }
@@ -73,44 +34,13 @@ fn load(face: &FontFace) -> Option<Font> {
 type InstanceFonts = BTreeMap<(usize, FontInstanceId), Font>;
 type CorpusUsage = BTreeMap<(usize, FontInstanceId), Usage>;
 
-fn candidate_font(
-    artifact: &FontSubsetArtifact,
-    instance: &FontInstance,
-    index: usize,
-    run_index: usize,
-) -> Result<Font, FontSubsetError> {
-    let face = instance.face();
-    let bad = || FontSubsetError::InvalidSubsetOutput { face_index: index };
-    if artifact.source_face_id != face.id() || artifact.instance_id != instance.id() {
-        return Err(bad());
-    }
-    // skera emits a standalone SFNT even for a collection input.
-    let subset = FontFace::from_bytes(artifact.subset_bytes.clone(), 0).map_err(|_| bad())?;
-    let font = load(&subset).ok_or_else(bad)?;
-    // A static fallback can legitimately lack the axes of a variable primary.
-    // Compare each candidate to its own source, including for default values.
-    if !instance.variation_coords().is_empty() {
-        let source = FontRef::from_index(&face.bytes, face.face_index()).map_err(|_| bad())?;
-        for &(tag, _) in instance.variation_coords() {
-            let tag = Tag::new(&tag);
-            if source.axes().get_by_tag(tag).is_some() && font.axes().get_by_tag(tag).is_none() {
-                return Err(FontSubsetError::ParityMismatch {
-                    run_index,
-                    glyph_index: 0,
-                    detail: format!("face {index} lost variation axis {tag:?}"),
-                });
-            }
-        }
-    }
-    Ok(font)
-}
-
 fn run_stack(
     faces: &[FontFace],
     run_index: usize,
     run: &FontRunSpec,
     candidates: Option<&FontSubsets>,
     fonts: &mut InstanceFonts,
+    max_instances: usize,
 ) -> Result<Vec<RunFace>, FontSubsetError> {
     let invalid = || FontSubsetError::InvalidInstance { run_index };
     let mut stack = Vec::new();
@@ -122,6 +52,7 @@ fn run_stack(
                 FontSubsetError::InvalidVariation { run_index, tag }
             })?;
         let key = (index, instance.id());
+        let at_limit = fonts.len() >= max_instances;
         let font = match fonts.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -129,8 +60,14 @@ fn run_stack(
                     let Some(artifact) = subsets.get(&key) else {
                         continue;
                     };
-                    candidate_font(artifact, &instance, index, run_index)?
+                    validation::candidate(artifact, &instance, index, run_index)?
                 } else {
+                    if at_limit {
+                        return Err(FontSubsetError::LimitExceeded {
+                            resource: "instances",
+                            limit: max_instances,
+                        });
+                    }
                     load(face).ok_or_else(invalid)?
                 };
                 let coords = instance
@@ -156,13 +93,11 @@ fn run_stack(
     if candidates.is_some() {
         return Ok(stack);
     }
-    for &(tag, value) in &run.variations {
-        if !stack.iter().any(|face| {
-            face.font
-                .axes()
-                .get_by_tag(Tag::new(&tag))
-                .is_some_and(|axis| (axis.min_value()..=axis.max_value()).contains(&value))
-        }) {
+    for &(tag, _) in &run.variations {
+        if !stack
+            .iter()
+            .any(|face| face.font.axes().get_by_tag(Tag::new(&tag)).is_some())
+        {
             return Err(FontSubsetError::InvalidVariation { run_index, tag });
         }
     }
@@ -175,63 +110,39 @@ fn shape_run(
     run: &FontRunSpec,
     mut usage: Option<&mut CorpusUsage>,
 ) -> Result<ShapedRunRecord, FontSubsetError> {
-    let invalid = || FontSubsetError::InvalidInstance { run_index };
-    let script = run
-        .script
-        .map(|tag| Script::from_iso15924_tag(Tag::new(&tag)).ok_or_else(invalid))
-        .transpose()?;
-    let language = run
-        .language
-        .as_ref()
-        .map(|s| Language::new(s).ok_or_else(invalid))
-        .transpose()?;
-    let features: Vec<_> = run
-        .features
-        .iter()
-        .map(|f| Feature::new(Tag::new(&f.tag), f.value, ..))
-        .collect();
-    let mut segments = segments(&run.text, stack, script);
-    let mut buffer = Buffer::new();
-    let direction = match run.direction {
-        FontRunDirection::Auto => {
-            buffer.set_script(segments.first().and_then(|s| s.script));
-            buffer.guess_segment_properties();
-            buffer.direction()
-        }
-        FontRunDirection::Ltr => Direction::LeftToRight,
-        FontRunDirection::Rtl => Direction::RightToLeft,
-    };
-    if direction == Direction::RightToLeft {
+    let mut shaper = RunShaper::new(run, run_index)?;
+    let (mut segments, mut missing) = shaper.segments(stack)?;
+    if shaper.direction == Direction::RightToLeft {
         segments.reverse();
     }
     let mut glyphs = Vec::new();
     for segment in segments {
         let start = Instant::now();
         let face = &stack[segment.slot];
-        let text = &run.text[segment.bytes.clone()];
-        buffer.clear();
-        buffer.set_script(segment.script);
-        buffer.set_direction(direction);
-        buffer.set_language(language.clone());
-        for (offset, ch) in text.char_indices() {
-            let cluster = u32::try_from(segment.bytes.start + offset).map_err(|_| invalid())?;
-            buffer.push(ch as u32, cluster);
+        for &(tag, value) in &run.variations {
+            if let Some(axis) = face.font.axes().get_by_tag(Tag::new(&tag))
+                && !(axis.min_value()..=axis.max_value()).contains(&value)
+            {
+                return Err(FontSubsetError::InvalidVariation { run_index, tag });
+            }
         }
-        buffer.set_pre_context(&run.text[..segment.bytes.start]);
-        buffer.set_post_context(&run.text[segment.bytes.end..]);
-        harfrust::shape(
-            &ShaperFont::new(&face.font),
-            &mut buffer,
-            ShapeOptions::new().features(&features),
-        )
-        .map_err(|_| invalid())?;
+        let text = &run.text[segment.bytes.clone()];
+        let buffer = shaper.shape(face, segment.bytes.clone(), segment.script)?;
+        for info in buffer.glyph_infos() {
+            if info.glyph_id == 0
+                && let Some(ch) = run.text[info.cluster as usize..].chars().next()
+                && DeliveryImporters::requires_glyph(ch)
+            {
+                missing.insert(info.cluster);
+            }
+        }
         if let Some(usage) = usage.as_deref_mut() {
             let used = usage.entry((face.index, face.instance)).or_default();
             used.latency += start.elapsed();
             used.selections += 1;
             used.scalars.extend_unsorted(text.chars().map(u32::from));
             used.features
-                .extend_unsorted(features.iter().map(|f| f.tag));
+                .extend_unsorted(run.features.iter().map(|f| Tag::new(&f.tag)));
             used.glyphs.extend_unsorted(
                 buffer
                     .glyph_infos()
@@ -255,22 +166,35 @@ fn shape_run(
                 }),
         );
     }
-    Ok(ShapedRunRecord { run_index, glyphs })
+    Ok(ShapedRunRecord {
+        run_index,
+        glyphs,
+        unrendered_clusters: missing.into_iter().collect(),
+    })
 }
 
 pub(super) fn shape(
     faces: &[FontFace],
     runs: &[FontRunSpec],
     mut usage: Option<&mut CorpusUsage>,
+    limits: FontSubsetLimits,
 ) -> Result<Vec<ShapedRunRecord>, FontSubsetError> {
     if faces.is_empty() {
         return Err(FontSubsetError::EmptyFaceStack);
     }
+
     let mut fonts = BTreeMap::new();
     runs.iter()
         .enumerate()
         .map(|(run_index, run)| {
-            let stack = run_stack(faces, run_index, run, None, &mut fonts)?;
+            let stack = run_stack(
+                faces,
+                run_index,
+                run,
+                None,
+                &mut fonts,
+                limits.max_instances,
+            )?;
             shape_run(&stack, run_index, run, usage.as_deref_mut())
         })
         .collect()
@@ -297,13 +221,23 @@ pub fn verify_subset_shaping_parity(
     // Bound the second pass to one record at a time and fail at the first difference.
     let mut fonts = BTreeMap::new();
     for (run_index, (before, run)) in original.iter().zip(runs).enumerate() {
-        let stack = run_stack(faces, run_index, run, Some(candidates), &mut fonts)?;
+        let stack = run_stack(
+            faces,
+            run_index,
+            run,
+            Some(candidates),
+            &mut fonts,
+            candidates.len(),
+        )?;
         let after = shape_run(&stack, run_index, run, None)?;
         let mismatch = |glyph_index, detail| FontSubsetError::ParityMismatch {
             run_index: after.run_index,
             glyph_index,
             detail,
         };
+        if before.unrendered_clusters != after.unrendered_clusters {
+            return Err(mismatch(0, "unrendered clusters changed".into()));
+        }
         if before.run_index != after.run_index {
             return Err(mismatch(0, "run index changed".into()));
         }

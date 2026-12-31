@@ -132,7 +132,7 @@ fn second_collection_face_cooks_to_standalone_sfnt_without_losing_source_identit
         artifact.instance_id,
         FontInstance::new(face, []).unwrap().id()
     );
-    let output = FontContainer::from_bytes(artifact.subset_bytes).unwrap();
+    let output = FontContainer::from_bytes(artifact.subset_bytes.to_vec()).unwrap();
     assert_eq!(output.face_count(), 1);
     assert!(output.face(0).unwrap().charmap().map('航').is_some());
 }
