@@ -151,15 +151,26 @@ impl NativeKernel {
         if end > limits.max_buffer_size {
             return Err(WgpuRenderError::Capacity("camera post uniform buffer"));
         }
-        if end > device.uniforms.size() {
-            device.uniforms =
-                uniform_buffer(context, end.next_power_of_two().min(limits.max_buffer_size));
+        let stamp = context.frame.presentation_stamp();
+        if device
+            .uniforms
+            .stage_capacity(&mut context.uploads(), stamp, end, None)?
+        {
+            // Scratch offsets belong to this recording only. Recorded groups retain earlier pages.
+            device.uniforms.finish_staged(stamp, true, None, |_| {});
             device.bindings.clear();
             if let Some(ssr) = &mut device.ssr {
                 ssr.clear_bindings();
             }
         }
-        context.write_buffer(&device.uniforms, offset, bytemuck::bytes_of(uniform));
+        context.uploads().write_buffer(
+            device
+                .uniforms
+                .buffer()
+                .ok_or(WgpuRenderError::Capacity("camera uniforms"))?,
+            offset,
+            bytemuck::bytes_of(uniform),
+        );
         self.used += 1;
         Ok(CameraDraw {
             device,
@@ -172,7 +183,7 @@ impl NativeKernel {
 struct DeviceKernel {
     epoch: GpuEpoch,
     stride: u64,
-    uniforms: wgpu::Buffer,
+    uniforms: nara_render_core::gpu::ResidentBuffer,
     sampler: wgpu::Sampler,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -239,7 +250,10 @@ impl DeviceKernel {
         let stride = (size_of::<CameraUniform>() as u64).next_multiple_of(u64::from(
             device.limits().min_uniform_buffer_offset_alignment,
         ));
-        let uniforms = uniform_buffer(context, stride);
+        let uniforms = nara_render_core::gpu::ResidentBuffer::new(
+            "nara_camera_post_uniforms",
+            wgpu::BufferUsages::UNIFORM,
+        )?;
         let entries = raster_entries(kind);
         let (entry, secondary) = kind.entries();
         let admit = |label, colors: &[wgpu::TextureFormat]| {
@@ -349,7 +363,7 @@ impl CameraDraw<'_> {
                         binding(
                             0,
                             wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &device.uniforms,
+                                buffer: device.uniforms.buffer().expect("uploaded camera uniform"),
                                 offset: 0,
                                 size: UNIFORM_SIZE,
                             }),
@@ -389,7 +403,7 @@ impl CameraDraw<'_> {
         &mut self,
         context: &mut RenderPassContext<'_>,
         secondary: bool,
-        (target, [x, y, width, height]): (&wgpu::TextureView, [u32; 4]),
+        (target, [x, y, width, height], coverage): (&wgpu::TextureView, [u32; 4], crate::Coverage),
         textures: [&wgpu::TextureView; N],
     ) {
         let group = self.bindings(context, textures);
@@ -399,12 +413,8 @@ impl CameraDraw<'_> {
         } else {
             &device.pipeline
         };
-        let mut pass = begin_color_pass(
-            context.encoder,
-            target,
-            "nara_camera_post",
-            wgpu::LoadOp::Load,
-        );
+        let mut pass =
+            begin_color_pass(context.encoder, target, "nara_camera_post", coverage.load());
         pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[self.dynamic_offset]);
@@ -412,13 +422,4 @@ impl CameraDraw<'_> {
         drop(pass);
         context.record_draw_calls(1);
     }
-}
-
-fn uniform_buffer(context: &mut RenderPassContext<'_>, size: u64) -> wgpu::Buffer {
-    context.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nara_camera_post_uniforms"),
-        size,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
 }

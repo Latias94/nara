@@ -21,6 +21,35 @@ struct HeightfieldBuffers {
     heights: SampleBuffers<f32>,
     splats: SampleBuffers<[u8; 4]>,
     default_splat: Option<wgpu::Buffer>,
+    indexed: HashMap<nara_ecs::Entity, Weak<IndexedSplat>>,
+}
+
+pub(crate) struct IndexedSplat {
+    pub(crate) source: Arc<nara_render_data_3d::TerrainMaterialSplat3d>,
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) residency: nara_render_core::gpu::GpuAllocation,
+}
+
+impl HeightfieldBuffers {
+    fn resolve_indexed(
+        &mut self,
+        entity: nara_ecs::Entity,
+        source: &Arc<nara_render_data_3d::TerrainMaterialSplat3d>,
+        create: impl FnOnce() -> Result<wgpu::Buffer, WgpuRenderError>,
+    ) -> Result<Arc<IndexedSplat>, WgpuRenderError> {
+        if let Some(record) = self.indexed.get(&entity).and_then(Weak::upgrade)
+            && (Arc::ptr_eq(&record.source, source) || record.source == *source)
+        {
+            return Ok(record);
+        }
+        let record = Arc::new(IndexedSplat {
+            source: source.clone(),
+            buffer: create()?,
+            residency: Default::default(),
+        });
+        self.indexed.insert(entity, Arc::downgrade(&record));
+        Ok(record)
+    }
 }
 
 type SampleBuffers<T> = HashMap<(usize, usize), (Weak<[T]>, wgpu::Buffer)>;
@@ -31,6 +60,45 @@ impl SharedHeightfieldBuffers {
         drop(retired);
     }
 
+    pub(crate) fn heights(
+        &self,
+        gpu: &mut nara_render_core::gpu::SubmissionPassContext<'_>,
+        source: &Arc<[f32]>,
+    ) -> Result<wgpu::Buffer, WgpuRenderError> {
+        let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let epoch = gpu.gpu_context().epoch();
+        if cache.epoch != Some(epoch) {
+            *cache = HeightfieldBuffers {
+                epoch: Some(epoch),
+                ..Default::default()
+            };
+        }
+        resident_samples(&mut cache.heights, source, || {
+            let bytes = bytemuck::cast_slice(source);
+            let size = bytes.len() as u64;
+            let limits = gpu.device().limits();
+            if size
+                > limits
+                    .max_storage_buffer_binding_size
+                    .min(limits.max_buffer_size)
+            {
+                return Err(WgpuRenderError::Capacity("terrain height export samples"));
+            }
+            let mut uploads = gpu.uploads();
+            let buffer = uploads.create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("nara_world3d_heights"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?;
+            let buffer = buffer.get(epoch)?;
+            uploads.write_buffer(buffer, 0, bytes);
+            Ok(buffer.clone())
+        })
+    }
     pub(crate) fn get(
         &self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -44,14 +112,23 @@ impl SharedHeightfieldBuffers {
                 ..HeightfieldBuffers::default()
             };
         }
-        let heights = resident_samples(
-            &mut buffers.heights,
-            asset.heights(),
-            gpu,
-            "nara_world3d_heights",
-        )?;
+        let heights = resident_samples(&mut buffers.heights, asset.heights(), || {
+            immutable_buffer(
+                gpu,
+                "nara_world3d_heights",
+                wgpu::BufferUsages::STORAGE,
+                bytemuck::cast_slice(asset.heights()),
+            )
+        })?;
         let splats = if let Some(source) = asset.splat_weights() {
-            resident_samples(&mut buffers.splats, source, gpu, "nara_world3d_splats")?
+            resident_samples(&mut buffers.splats, source, || {
+                immutable_buffer(
+                    gpu,
+                    "nara_world3d_splats",
+                    wgpu::BufferUsages::STORAGE,
+                    bytemuck::cast_slice(source),
+                )
+            })?
         } else if let Some(buffer) = &buffers.default_splat {
             buffer.clone()
         } else {
@@ -67,8 +144,33 @@ impl SharedHeightfieldBuffers {
         Ok((heights, splats))
     }
 
+    pub(crate) fn indexed(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        entity: nara_ecs::Entity,
+        source: &Arc<nara_render_data_3d::TerrainMaterialSplat3d>,
+    ) -> Result<Arc<IndexedSplat>, WgpuRenderError> {
+        let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.epoch != Some(gpu.epoch) {
+            *cache = HeightfieldBuffers {
+                epoch: Some(gpu.epoch),
+                ..Default::default()
+            };
+        }
+        cache.resolve_indexed(entity, source, || {
+            immutable_buffer(
+                gpu,
+                "nara_terrain3d_material_splats",
+                wgpu::BufferUsages::STORAGE,
+                bytemuck::cast_slice(&source.texels.0),
+            )
+        })
+    }
     pub(crate) fn prune(&self) {
         let mut buffers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        buffers
+            .indexed
+            .retain(|_, record| record.strong_count() > 0);
         buffers
             .heights
             .retain(|_, (source, _)| source.strong_count() > 0);
@@ -81,8 +183,7 @@ impl SharedHeightfieldBuffers {
 fn resident_samples<T: Pod>(
     cache: &mut SampleBuffers<T>,
     source: &Arc<[T]>,
-    gpu: &mut RenderFeature3dPrepare<'_, '_>,
-    label: &'static str,
+    create: impl FnOnce() -> Result<wgpu::Buffer, WgpuRenderError>,
 ) -> Result<wgpu::Buffer, WgpuRenderError> {
     let key = (Arc::as_ptr(source) as *const T as usize, source.len());
     let weak = Arc::downgrade(source);
@@ -91,12 +192,7 @@ fn resident_samples<T: Pod>(
     {
         return Ok(buffer.clone());
     }
-    let buffer = immutable_buffer(
-        gpu,
-        label,
-        wgpu::BufferUsages::STORAGE,
-        bytemuck::cast_slice(source),
-    )?;
+    let buffer = create()?;
     cache.insert(key, (weak, buffer.clone()));
     Ok(buffer)
 }

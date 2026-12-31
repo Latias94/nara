@@ -36,6 +36,7 @@ pub struct VfxBudgetDiagnostics(std::sync::Arc<std::sync::Mutex<BudgetRecords>>)
 #[derive(Default)]
 struct BudgetRecords {
     particle_interactions: ParticleInteractionStats,
+    degraded_particle_pools: usize,
     targets: HashMap<RenderTarget, crate::VfxBudgetStats>,
     views: HashMap<(RenderTarget, nara_render_core::RenderViewId), crate::VfxBudgetStats>,
 }
@@ -49,6 +50,10 @@ impl VfxBudgetDiagnostics {
     #[must_use]
     pub fn particle_interactions(&self) -> ParticleInteractionStats {
         self.records().particle_interactions
+    }
+    /// Number of particle pools reduced or skipped by residency admission this extraction.
+    pub fn degraded_particle_pools(&self) -> usize {
+        self.records().degraded_particle_pools
     }
     pub fn target(&self, target: RenderTarget) -> Option<crate::VfxBudgetStats> {
         self.records().targets.get(&target).copied()

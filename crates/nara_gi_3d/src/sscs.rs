@@ -179,9 +179,9 @@ impl RenderFeature3d for ContactShadows {
             "contact shadows require resolved depth",
         ))?;
         let (output, output_id) = board.write(Render3dShared::CONTACT_SHADOWS)?;
-        let extent = viewport_extent(view.view).ok_or(WgpuRenderError::InvalidTarget(
-            "invalid contact shadow viewport",
-        ))?;
+        let extent = crate::screen::dispatch_extent(view.view).ok_or(
+            WgpuRenderError::InvalidTarget("invalid contact shadow viewport"),
+        )?;
         let mut uniform_data = ContactView {
             camera: ScreenCamera::new(view),
             toward_light: caster.toward_light.extend(0.0).to_array(),
@@ -281,22 +281,32 @@ impl RenderFeature3d for ContactShadows {
         };
         let stamp = gpu.frame_packet().presentation_stamp();
         let key = (gpu.frame_packet().target().logical_id(), view.view.id);
-        let view_gpu = self.views.prepare(
+        let epoch = gpu.epoch;
+        let view_gpu = self.views.try_prepare(
             key,
             stamp,
             |_| true,
-            || SscsViewGpu {
-                recording_stamp: stamp,
-                published_stamp: None,
-                uniform: gpu.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(LABEL),
-                    size: size_of::<ContactView>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                groups: ResidencyBindGroupCache::new(8, 3),
+            || {
+                Ok::<_, WgpuRenderError>(SscsViewGpu {
+                    recording_stamp: stamp,
+                    published_stamp: None,
+                    uniform: gpu
+                        .uploads()
+                        .create_buffer(
+                            &wgpu::BufferDescriptor {
+                                label: Some(LABEL),
+                                size: size_of::<ContactView>() as u64,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            },
+                            None,
+                        )?
+                        .get(epoch)?
+                        .clone(),
+                    groups: ResidencyBindGroupCache::new(8, 3),
+                })
             },
-        );
+        )?;
         view_gpu.recording_stamp = stamp;
         gpu.write_buffer(&view_gpu.uniform, 0, bytemuck::bytes_of(&uniform_data));
         let group_key: SscsGroupKey = [

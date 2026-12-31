@@ -277,7 +277,7 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
                 ),
             ],
         );
-        let input = RenderInput::capture(&world, packet);
+        let input = linear_capture(&world, packet);
         let [left, right] = input.packet().views() else {
             panic!("expected two split-screen views");
         };

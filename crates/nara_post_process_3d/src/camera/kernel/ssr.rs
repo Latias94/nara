@@ -131,7 +131,7 @@ impl CameraDraw<'_> {
                         binding(
                             0,
                             Buffer(wgpu::BufferBinding {
-                                buffer: &device.uniforms,
+                                buffer: device.uniforms.buffer().expect("uploaded camera uniform"),
                                 offset: 0,
                                 size: UNIFORM_SIZE,
                             }),

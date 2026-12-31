@@ -328,7 +328,7 @@ pub(crate) fn verify_gpu(
                         .is_some_and(|settings| {
                             settings.sub_emitters.iter().any(|rule| {
                                 rule.trigger == nara::vfx3d::SubEmitterTrigger3d::OnCollision
-                                    && instance.emitters.get(rule.emitter as usize) == Some(&impact)
+                                    && instance.emitters().get(rule.emitter as usize) == Some(&impact)
                             })
                         })
             });
