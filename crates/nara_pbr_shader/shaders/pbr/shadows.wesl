@@ -8,10 +8,19 @@ import package::pbr::fragment::MaterialGradients;
 fn directional_shadow(
     world: vec3f, geometric: vec3f, light: vec3f, rotation: f32, settings: vec3f, g: MaterialGradients,
 ) -> f32 {
+    return directional_shadow_filtered(world, geometric, light, rotation, settings, g.dx, g.dy, 16u);
+}
+
+fn directional_shadow_single(world: vec3f, light: vec3f, settings: vec3f) -> f32 {
+    return directional_shadow_filtered(world, vec3f(0.0), light, 0.0, settings, vec3f(0.0), vec3f(0.0), 1u);
+}
+
+fn directional_shadow_filtered(world: vec3f, geometric: vec3f, light: vec3f, rotation: f32,
+    settings: vec3f, dx: vec3f, dy: vec3f, taps: u32) -> f32 {
     let csm = DirectionalCascades(view.shadow_matrices, view.shadow_splits, view.shadow_texel_sizes,
         view.shadow_inverse_depth_spans, view.shadow_depth_axis, vec4f(settings, 0.0));
     return directional_visibility(shadow_map, shadow_sampler, csm, world, geometric, light,
-        rotation, g.dx, g.dy, 16u);
+        rotation, dx, dy, taps);
 }
 
 // The axis and sign order matches the six consecutive projections in local_shadows.rs.
@@ -28,6 +37,17 @@ fn point_shadow_face(delta: vec3<f32>) -> u32 {
 
 fn local_shadow(
     light: Light, world: vec3f, geometric: vec3f, to_light: vec3f, rotation: f32, g: MaterialGradients,
+) -> f32 {
+    return local_visibility(light, world, geometric, to_light, rotation, g.dx, g.dy, false);
+}
+
+fn local_shadow_single(light: Light, world: vec3f) -> f32 {
+    return local_visibility(light, world, vec3f(0.0), vec3f(0.0), 0.0, vec3f(0.0), vec3f(0.0), true);
+}
+
+fn local_visibility(
+    light: Light, world: vec3f, geometric: vec3f, to_light: vec3f, rotation: f32,
+    dx: vec3f, dy: vec3f, single: bool,
 ) -> f32 {
     var index = light.shadow_base - 1u;
     if light.kind != SPOT {
@@ -67,11 +87,18 @@ fn local_shadow(
     let origin = vec2f(tile.atlas_rect.xy);
     let atlas_size = vec2f(textureDimensions(local_shadow_atlas));
     let sample_center = uv * size;
+    let depth_bias = settings.x * (ndc.z * 0.0001 + 0.0000001);
+    if single {
+        // A point in the medium has no receiver plane. Keep the bilinear footprint inside its tile.
+        let texel = clamp(sample_center, vec2f(0.55), size - vec2f(0.55));
+        return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler,
+            (origin + texel) / atlas_size, clamp(ndc.z + depth_bias, 0.0, 1.0));
+    }
     let clip_z = vec3f(world_to_clip[0].z, world_to_clip[1].z, world_to_clip[2].z);
     // Reverse-Z perspective depth is B/W - A, with A equal to the length of clip Z's spatial row.
     let depth_per_texel = (ndc.z + length(clip_z)) * (world_texel / clip.w);
-    let slope = receiver_plane_slope(world_to_clip, clip.w, ndc, size, g.dx, g.dy, min(4.0 * depth_per_texel, 0.25));
-    let bias = settings.x * (ndc.z * 0.0001 + 0.0000001) + comparison_footprint_bias(slope);
+    let slope = receiver_plane_slope(world_to_clip, clip.w, ndc, size, dx, dy, min(4.0 * depth_per_texel, 0.25));
+    let bias = depth_bias + comparison_footprint_bias(slope);
     var visibility = 0.0;
     for (var tap = 0u; tap < 9u; tap += 1u) {
         // Keep the entire bilinear footprint inside this tile, even at point-face seams.

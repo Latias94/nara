@@ -19,6 +19,16 @@ pub const MIN_GLYPH_ATLAS_BYTES: u64 = 4 * 4 * 4 * 4;
 
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass: Any {
+    /// Whether a view overlay needs a graph node and retained view depth.
+    fn is_active_for_view(
+        &self,
+        _world: &World,
+        _frame: &RenderFramePacket,
+        _view: &ExtractedView,
+    ) -> bool {
+        true
+    }
+
     /// A pass can temporarily require host execution even when it has a transfer function.
     fn supports_pipelined_execution(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]

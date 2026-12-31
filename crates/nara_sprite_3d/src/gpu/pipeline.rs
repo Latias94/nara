@@ -179,7 +179,7 @@ impl Pipelines {
             linear: sampler(None),
             compare: sampler(Some(wgpu::CompareFunction::GreaterEqual)),
             empty,
-            screen: ScreenLightingFallbacks::new(device, gpu.queue()),
+            screen: ScreenLightingFallbacks::for_pass(gpu),
         }
     }
     pub fn pipeline(

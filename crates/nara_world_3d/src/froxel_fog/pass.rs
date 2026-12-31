@@ -525,6 +525,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                         bound_buffer(0, &resources.uniform),
                         texture_entry(1, &depth.view),
                         texture_entry(2, &integrated.view),
+                        sampler_entry(3, &pipelines.linear),
                     ],
                 )
             },
@@ -972,7 +973,7 @@ fn fog_layout_entries() -> FogLayoutEntries {
     }
 }
 
-fn composite_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 3] {
+fn composite_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 4] {
     use wgpu::{
         BufferBindingType, TextureSampleType,
         TextureViewDimension::{D2, D3},
@@ -988,15 +989,8 @@ fn composite_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 3] {
             },
             ..texture_layout(1, FRAGMENT, TextureSampleType::Depth, D2)
         },
-        wgpu::BindGroupLayoutEntry {
-            visibility: FRAGMENT,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::ReadOnly,
-                format: FORMAT,
-                view_dimension: D3,
-            },
-            ..storage_image_layout(2)
-        },
+        texture_layout(2, FRAGMENT, FILTERABLE, D3),
+        sampler_layout(3, FRAGMENT, wgpu::SamplerBindingType::Filtering),
     ]
 }
 
@@ -1018,7 +1012,7 @@ fn webgpu_core_froxel_layouts() {
         matrix(
             crate::gpu::raster_target(0),
             &[&composite_entries(msaa)],
-            (0, 1),
+            (0, 0),
             "Restricted-1",
         );
     }

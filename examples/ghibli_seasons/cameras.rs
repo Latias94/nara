@@ -46,6 +46,7 @@ pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonContr
         .spawn((
             Camera {
                 target,
+                render_layers: RenderLayers::DEFAULT.union(crate::MEADOW_LAYER),
                 projection: shot.projection,
                 ..Camera::pbr_3d()
             },

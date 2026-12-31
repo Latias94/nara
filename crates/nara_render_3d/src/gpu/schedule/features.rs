@@ -62,6 +62,7 @@ pub(in crate::gpu) struct SharedPlan {
     reads: Vec<(ViewStepId, GraphResourceKey)>,
 
     pub(super) motion_inputs: bool,
+    pub(super) surface_writes: FeatureFlags,
     pub(in crate::gpu) metadata: crate::ViewMetadata,
     pub(in crate::gpu) order: Vec<(usize, usize)>,
     pub(in crate::gpu) stages: [StageNeeds; 4],
@@ -100,6 +101,10 @@ impl SharedPlan {
                 if !feature_active(feature.as_ref(), view, has_csm) {
                     continue;
                 }
+                plan.surface_writes |= declared.flags
+                    & (FeatureFlags::WRITE_SURFACE_NORMALS
+                        | FeatureFlags::WRITE_SURFACE_VELOCITY
+                        | FeatureFlags::WRITE_REACTIVE_MASK);
                 plan.screen_depth |= declared.flags.contains(FeatureFlags::SCREEN_DEPTH);
                 plan.opaque_history |= declared.flags.contains(FeatureFlags::OPAQUE_HISTORY);
                 let location = |hook| FeatureLocation {
@@ -431,7 +436,9 @@ fn validate_compute_only(
             | FeatureFlags::DEPTH_PREPASS
             | FeatureFlags::CAST_SHADOWS
             | FeatureFlags::CAST_LOCAL_SHADOWS
-            | FeatureFlags::WRITE_SURFACE_OUTPUTS
+            | FeatureFlags::WRITE_SURFACE_NORMALS
+            | FeatureFlags::WRITE_SURFACE_VELOCITY
+            | FeatureFlags::WRITE_REACTIVE_MASK
             | FeatureFlags::LATE_DRAW);
     let hook = descriptor
         .shared_reads

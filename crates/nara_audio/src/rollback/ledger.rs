@@ -61,6 +61,19 @@ pub struct AudioRollbackReconciler {
     pub(super) duplicates: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl AudioRollbackReconciler {
+    /// Stop all bound voices (including deferred starts) and forget this match.
+    /// A fresh counter isolates the next match from late render callbacks.
+    pub fn reset(&mut self, mixer: &mut crate::AudioMixer) {
+        for &key in self.receipts.keys() {
+            if let Some(voice) = self.voice(key) {
+                voice.stop();
+            }
+        }
+        *self = Self::default();
+        mixer.rollback = self.snapshot();
+        mixer.rollback_duplicates = self.duplicates.clone();
+    }
+
     pub fn physical_starts(&self, key: AudioCueKey) -> u32 {
         self.core.physical_starts(key.into())
     }

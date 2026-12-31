@@ -672,6 +672,8 @@ pub struct RenderMemoryBudget {
     pub frame_ring_max_slots: Option<usize>,
     /// PBR scalar atlas budget (`None` uses the platform tier default).
     pub scalar_atlas_budget_bytes: Option<u64>,
+    /// Idle completed reflection captures retained across frames.
+    pub reflection_capture_budget_bytes: u64,
     /// FFT ocean maps and working buffers.
     pub ocean_budget_bytes: Option<u64>,
     /// Foliage trail history shared across views.
@@ -728,6 +730,7 @@ impl RenderMemoryBudget {
             frame_ring_max_single_bytes: None,
             frame_ring_max_slots: None,
             scalar_atlas_budget_bytes: None,
+            reflection_capture_budget_bytes: 64 << 20,
             ocean_budget_bytes: Some(Self::DEFAULT_DESKTOP_OCEAN_BUDGET_BYTES),
             foliage_trail_budget_bytes: Some(Self::DEFAULT_DESKTOP_FOLIAGE_TRAIL_BUDGET_BYTES),
             vfx_gpu_budget_bytes: Some(Self::DEFAULT_DESKTOP_VFX_GPU_BUDGET_BYTES),
@@ -757,6 +760,7 @@ impl RenderMemoryBudget {
             frame_ring_max_single_bytes: Some(16 * MIB),
             frame_ring_max_slots: Some(64),
             scalar_atlas_budget_bytes: Some(16 * MIB),
+            reflection_capture_budget_bytes: 16 << 20,
             ocean_budget_bytes: Some(48 * MIB),
             foliage_trail_budget_bytes: Some(32 * MIB),
             vfx_gpu_budget_bytes: Some(96 * MIB),
@@ -786,6 +790,7 @@ impl RenderMemoryBudget {
             frame_ring_max_single_bytes: Some(8 * MIB),
             frame_ring_max_slots: Some(48),
             scalar_atlas_budget_bytes: Some(8 * MIB),
+            reflection_capture_budget_bytes: 8 << 20,
             ocean_budget_bytes: Some(16 * MIB),
             foliage_trail_budget_bytes: Some(8 * MIB),
             vfx_gpu_budget_bytes: Some(32 * MIB),

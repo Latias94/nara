@@ -40,16 +40,34 @@ pub(super) const SURFACES: [SurfaceOutput; 3] = [
     REACTIVE,
 ];
 
-pub(super) fn surface_feature(
-    feature: &dyn RenderFeature3d,
-    view: &ExtractedView,
-    has_csm: bool,
-) -> bool {
-    feature
-        .descriptor()
-        .flags
-        .contains(FeatureFlags::WRITE_SURFACE_OUTPUTS)
-        && raster_feature_active(feature, view, has_csm)
+impl FeatureSurfaceOutputs {
+    pub(super) fn flag(self) -> FeatureFlags {
+        match self {
+            Self::Normals => FeatureFlags::WRITE_SURFACE_NORMALS,
+            Self::Velocity => FeatureFlags::WRITE_SURFACE_VELOCITY,
+            Self::ReactiveMask => FeatureFlags::WRITE_REACTIVE_MASK,
+        }
+    }
+}
+
+fn surface_passes(
+    writes: FeatureFlags,
+    requested: [bool; 3],
+) -> impl Iterator<Item = (PassId, SurfaceOutput)> {
+    SURFACES
+        .into_iter()
+        .zip(requested)
+        .filter_map(move |(surface, needed)| {
+            let (output, label, _) = surface;
+            if !needed || !writes.contains(output.flag()) {
+                return None;
+            }
+            let id = match output {
+                FeatureSurfaceOutputs::Normals => PassId("3d.feature_normals"),
+                _ => PassId(label),
+            };
+            Some((id, surface))
+        })
 }
 
 use attachments::{
@@ -116,7 +134,6 @@ pub(super) fn plan(
         Some(view.viewport) == nara_render_core::ViewportRect::from_extent(extent),
     );
     let publish_csm = graph.has_shared_transient_consumer(Render3dShared::CSM_LABEL);
-    let resolution = shadows::resolution(scene.shadow_config, graph.device());
     let has_csm = batches.shadows.cascades.is_some();
     // Lightmap and decal requests are submission-wide. Their visibility inputs
     // are independent of the graph's fallback format and must only be counted once.
@@ -184,12 +201,16 @@ pub(super) fn plan(
     let shading_normals = publish_normal
         && batches.shading != crate::CameraShading3d::Wireframe
         && !batches.all_opaque().is_empty();
-    let reactive = graph.has_shared_transient_consumer(REACTIVE.1);
-    let features = feature_stages
-        .into_iter()
-        .flatten()
-        .any(|f| surface_feature(f.as_ref(), view, has_csm));
-    let surface_depth = publish_depth || publish_normal || reactive || features && motion;
+    let mut surface_passes = surface_passes(
+        shared_plan.surface_writes,
+        [
+            publish_normal,
+            motion,
+            graph.has_shared_transient_consumer(REACTIVE.1),
+        ],
+    )
+    .peekable();
+    let surface_depth = publish_depth || publish_normal || surface_passes.peek().is_some();
     let needs_final_depth = keep_depth || surface_depth;
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
     let indirect = batches.indirect_arguments != 0;
@@ -259,19 +280,6 @@ pub(super) fn plan(
     let steps = topology.steps;
     topology.color.surface_replay |= steps.shading_normals && !topology.mrt.normal;
     let after_ssr = topology.color.after_ssr;
-    let plan_surface =
-        |graph: &mut ViewGraph<'_>, depth, (output, label, format): SurfaceOutput| -> GpuResult {
-            let key = GraphResourceKey::new("nara.3d", label);
-            let descriptor = PooledTextureDescriptor::target(graph.extent(), format);
-            let preserve = output != FeatureSurfaceOutputs::ReactiveMask || preserves_outside;
-            let (target, prior) = plan_attachment(graph, label, key, descriptor, true, preserve)?;
-            if output == FeatureSurfaceOutputs::ReactiveMask && prior.is_some() {
-                renderer.plan_step(Auxiliary::Color(format, 1, Some(false)));
-            }
-            let reads: Vec<_> = std::iter::once(depth).chain(prior).collect();
-            graph.add_pass(PassId(label), ViewStepId::new(label), &reads, &[target]);
-            Ok(())
-        };
     let prior_scene = graph.scene_color();
     let replace_outline = (matches!(view.load, ViewLoadOp::ClearViewport(_))
         || preserves_outside && background.is_some_and(Background::is_opaque))
@@ -348,9 +356,6 @@ pub(super) fn plan(
             if publish_normal {
                 plan_normals(renderer, graph, depth, preserves_outside)?;
             }
-            if reactive {
-                plan_surface(graph, depth, REACTIVE)?;
-            }
             if keep_depth {
                 graph.set_view_depth(depth);
             }
@@ -367,12 +372,12 @@ pub(super) fn plan(
 
     let shared = shared_plan.declare(graph)?;
     let mut atlas = None;
-    if has_csm {
+    if let Some(cascades) = &batches.shadows.cascades {
         // Internal consumers sample the persistent array directly. Only export a
         // graph texture when a separate pipeline requests the shared CSM label.
         let (reads, mut writes) = shared_plan.bindings(CSM, &shared);
         if publish_csm {
-            let mut desc = shadows::descriptor(resolution);
+            let mut desc = shadows::descriptor(cascades.resolution);
             desc.usage |= wgpu::TextureUsages::COPY_DST;
             let key = texture::CSM;
             let label = Render3dShared::CSM_LABEL;
@@ -1149,14 +1154,16 @@ pub(super) fn plan(
             );
         }
     }
-    for (output, enabled) in SURFACES.into_iter().zip([
-        features && publish_normal,
-        features && steps.motion,
-        reactive,
-    ]) {
-        if enabled {
-            plan_surface(graph, final_depth, output)?;
+    for (id, (output, label, format)) in surface_passes {
+        let key = GraphResourceKey::new("nara.3d", label);
+        let descriptor = PooledTextureDescriptor::target(graph.extent(), format);
+        let preserve = output != FeatureSurfaceOutputs::ReactiveMask || preserves_outside;
+        let (target, prior) = plan_attachment(graph, label, key, descriptor, true, preserve)?;
+        if output == FeatureSurfaceOutputs::ReactiveMask && prior.is_some() {
+            renderer.plan_step(Auxiliary::Color(format, 1, Some(false)));
         }
+        let reads: Vec<_> = std::iter::once(final_depth).chain(prior).collect();
+        graph.add_pass(id, ViewStepId::new(label), &reads, &[target]);
     }
     if let Some(warm) = &mut materials.concrete {
         match background {

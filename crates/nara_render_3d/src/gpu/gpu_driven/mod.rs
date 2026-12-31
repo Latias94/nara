@@ -461,6 +461,12 @@ impl LodHistoryState {
 }
 
 #[derive(Default)]
+struct ShadowCullView {
+    csm: Option<ShadowCullBuffers>,
+    atlas: Option<ShadowCullBuffers>,
+}
+
+#[derive(Default)]
 struct CullView {
     published: Option<RenderPresentationStamp>,
     stats: Option<GpuDrivenStats>,
@@ -470,8 +476,6 @@ struct CullView {
     lod_history: LodHistoryState,
     pyramid: Option<DepthPyramid>,
     buffers: Option<CullBuffers>,
-    csm_shadow: Option<ShadowCullBuffers>,
-    atlas_shadow: Option<ShadowCullBuffers>,
     instance_count: u32,
     slot_stride: u32,
     argument_count: u32,
@@ -487,6 +491,9 @@ pub(super) struct GpuDriven {
     pub(super) shared_first_instance: bool,
     pub(super) config: GpuDrivenConfig,
     views: ViewResourceMap<ViewKey, CullView>,
+    // Shadow cull buffers do not depend on the main viewport extent, so keep them
+    // separate from Hi-Z CullView replacements triggered by viewport resizes.
+    shadow_views: ViewResourceMap<ViewKey, ShadowCullView>,
     pipelines: Option<(CullPipeline, HizPipelines)>,
     shadow_pipeline: Option<ShadowCullPipeline>,
     scratch: CullScratch,
@@ -613,9 +620,16 @@ impl GpuDriven {
         &mut self,
         frames: &[&RenderFramePacket],
         complete: bool,
-        retained_target: impl FnMut(RenderTarget) -> bool,
+        mut retained_target: impl FnMut(RenderTarget) -> bool,
     ) {
         self.views.begin_retaining(
+            ViewTarget::Output,
+            frames,
+            complete,
+            |_| true,
+            &mut retained_target,
+        );
+        self.shadow_views.begin_retaining(
             ViewTarget::Output,
             frames,
             complete,
@@ -626,10 +640,13 @@ impl GpuDriven {
 
     pub(super) fn finish_retirements(&mut self, submitted: bool) {
         self.views.finish_retirements(submitted);
+        self.shadow_views.finish_retirements(submitted);
     }
 
     pub(super) fn discard(&mut self, frame: &RenderFramePacket) {
         self.views.finish_target(ViewTarget::Output, frame, false);
+        self.shadow_views
+            .finish_target(ViewTarget::Output, frame, false);
         let stamp = frame.presentation_stamp();
         for view in frame.views() {
             if let Some(entry) = self.views.get_mut(&(frame.target().logical_id(), view.id)) {
@@ -672,11 +689,15 @@ impl GpuDriven {
                         || view.recorded.is_some_and(|(recorded, _)| recorded != stamp)
                 })
         });
+        self.shadow_views.retain(|&(resident, id), _| {
+            !retired(resident) || self.views.contains_key(&(resident, id))
+        });
         stamp.is_none() || self.views.len() != before
     }
 
     pub(super) fn clear_views(&mut self) {
         self.views.clear();
+        self.shadow_views.clear();
     }
 
     pub(super) fn reset_history(&mut self, target: RenderTarget, id: RenderViewId) {
@@ -699,6 +720,7 @@ impl GpuDriven {
 
     pub(super) fn abort_frame(&mut self) {
         self.views.abort();
+        self.shadow_views.abort();
         for view in self.views.values_mut() {
             view.recorded = None;
             view.history.pending = None;
@@ -774,6 +796,14 @@ impl GpuDriven {
         if self.views.finish_target(ViewTarget::Output, frame, true) {
             // Single-target renders commit a new view set without a complete extraction.
             self.views.retain(|&(resident, id), _| {
+                resident != target || frame.views().iter().any(|view| view.id == id)
+            });
+        }
+        if self
+            .shadow_views
+            .finish_target(ViewTarget::Output, frame, true)
+        {
+            self.shadow_views.retain(|&(resident, id), _| {
                 resident != target || frame.views().iter().any(|view| view.id == id)
             });
         }
@@ -1017,11 +1047,11 @@ impl GpuDriven {
         let stamp = context.frame.presentation_stamp();
         let view_key = (context.frame.target().logical_id(), id);
         let entry = self
-            .views
-            .prepare(view_key, stamp, |_| true, CullView::default);
+            .shadow_views
+            .prepare(view_key, stamp, |_| true, ShadowCullView::default);
         let slot = match target {
-            ShadowTarget::Csm => &mut entry.csm_shadow,
-            ShadowTarget::Atlas => &mut entry.atlas_shadow,
+            ShadowTarget::Csm => &mut entry.csm,
+            ShadowTarget::Atlas => &mut entry.atlas,
         };
         let buffers = ShadowCullBuffers::fit(slot, context, &self.shadow_scratch, layout)?;
         let command_count = self.shadow_scratch.templates.len() as u32;
@@ -1168,10 +1198,10 @@ impl GpuDriven {
         target: RenderTarget,
         id: RenderViewId,
     ) -> (bool, bool) {
-        self.views
+        self.shadow_views
             .get(&(target, id))
             .map_or((false, false), |entry| {
-                (entry.csm_shadow.is_some(), entry.atlas_shadow.is_some())
+                (entry.csm.is_some(), entry.atlas.is_some())
             })
     }
 }

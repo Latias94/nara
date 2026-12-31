@@ -15,6 +15,7 @@ use nara_render_core::gpu::{
         RtGeometryMeta, RtSceneError, RtSceneInstance, TlasBuilder,
     },
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, MorphWeights3d, Visibility};
 use wgpu::util::DeviceExt;
 
@@ -34,6 +35,7 @@ impl Gpu3dPass {
 
 #[derive(PartialEq)]
 struct Item {
+    mask: u8,
     key: MeshKey,
     transform: [[f32; 4]; 3],
     meta: RtGeometryMeta,
@@ -66,10 +68,19 @@ fn extract(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>) -> Vec<Ite
         &GlobalTransform,
         Option<&Visibility>,
         Option<&InheritedVisibility>,
+        Option<&RenderLayers>,
     ), (Without<SkinnedMesh>, Without<MorphWeights3d>)>();
     query
         .iter(world)
-        .filter_map(|(mesh, material, global, visibility, inherited)| {
+        .filter_map(|(mesh, material, global, visibility, inherited, layers)| {
+            let layers = layers.copied().unwrap_or_default();
+            if layers.is_empty() {
+                return None;
+            }
+            // Hardware RT instances expose an 8-bit visibility mask; preserve exact bits
+            // for layers 0..8 and keep high-only layers (8..64) visible to 0xff queries.
+            let low = (layers.bits() & 0xff) as u8;
+            let mask = if low == 0 { 0xff } else { low };
             if visibility == Some(&Visibility::Hidden) || inherited.is_some_and(|v| !v.get()) {
                 return None;
             }
@@ -91,6 +102,7 @@ fn extract(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>) -> Vec<Ite
                 return None;
             }
             Some(Item {
+                mask,
                 key: MeshKey(mesh),
                 transform: rows(global),
                 meta: material_meta(material),
@@ -238,7 +250,7 @@ impl RtSceneCollector {
                 blas_id,
                 transform: item.transform,
                 meta,
-                mask: 0xff,
+                mask: item.mask,
                 flags: 0,
             });
         }
@@ -687,6 +699,27 @@ mod tests {
             StandardMaterial::default(),
             GlobalTransform::IDENTITY,
         )
+    }
+
+    #[test]
+    fn rt_layers_preserve_low_bits_keep_high_layers_visible_and_exclude_none() {
+        let mut world = World::new();
+        world.spawn(cube());
+        for layers in [
+            RenderLayers::DEFAULT,
+            RenderLayers::layer(7),
+            RenderLayers::from_layers(&[0, 3, 8]),
+            RenderLayers::layer(8),
+            RenderLayers::NONE,
+        ] {
+            world.spawn((cube(), layers));
+        }
+        let mut masks: Vec<_> = extract(&mut world, &mut AssetSnapshots::default())
+            .into_iter()
+            .map(|i| i.mask)
+            .collect();
+        masks.sort_unstable();
+        assert_eq!(masks, [1, 1, 9, 128, 255]);
     }
 
     #[test]

@@ -1219,3 +1219,25 @@ fn cloned_rig_owns_policy_until_last_drop() {
     );
     assert!(!POLICIES.lock().unwrap().contains_key(&descriptor.key()));
 }
+
+#[test]
+fn reflection_camera_has_an_overridable_shadow_budget() {
+    use nara_render_3d::CameraShadows3d;
+    let mut world = World::new();
+    let rig =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    assert_eq!(
+        world.get::<CameraShadows3d>(rig.camera_entity),
+        Some(&CameraShadows3d::Reduced {
+            max_cascade_resolution: 512,
+            local_shadows: false
+        })
+    );
+    world
+        .entity_mut(rig.camera_entity)
+        .insert(CameraShadows3d::Inherit);
+    assert_eq!(
+        world.get::<CameraShadows3d>(rig.camera_entity),
+        Some(&CameraShadows3d::Inherit)
+    );
+}

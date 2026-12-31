@@ -325,7 +325,9 @@ fn compute_only_rejects_raster_flags_even_without_shadow_cascades() {
         FeatureFlags::DEPTH_PREPASS,
         FeatureFlags::CAST_SHADOWS,
         FeatureFlags::CAST_LOCAL_SHADOWS,
-        FeatureFlags::WRITE_SURFACE_OUTPUTS,
+        FeatureFlags::WRITE_SURFACE_NORMALS,
+        FeatureFlags::WRITE_SURFACE_VELOCITY,
+        FeatureFlags::WRITE_REACTIVE_MASK,
         FeatureFlags::SCENE_COLOR,
         FeatureFlags::OPAQUE_DEPTH,
         FeatureFlags::SCENE_LIGHTING,
@@ -396,4 +398,22 @@ fn transparent_hook_reads_and_stock_transparent_steps_resolve_consistently() {
     assert!(shared_plan.stock_reads(TRANSPARENT_Z_WRITE, crate::AtmosphereLut::TEXTURE));
     assert!(shared_plan.stock_reads(TRANSPARENT_PRE_OIT, crate::AtmosphereLut::TEXTURE));
     assert!(shared_plan.stock_reads(TRANSPARENT, crate::AtmosphereLut::TEXTURE));
+}
+
+#[test]
+fn reactive_only_skips_feature_normals_and_velocity() {
+    let plan = plan(&[FeatureDescriptor {
+        flags: FeatureFlags::WRITE_REACTIVE_MASK,
+        ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+    }])
+    .unwrap();
+    let passes: Vec<_> = super::super::surface_passes(plan.surface_writes, [true; 3])
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        passes,
+        [nara_render_core::graph::PassId(
+            crate::Render3dShared::REACTIVE_MASK_LABEL
+        )]
+    );
 }

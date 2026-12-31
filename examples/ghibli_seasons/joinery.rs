@@ -164,6 +164,13 @@ impl Model {
             let mut e = world.spawn(Mesh3d::from(Arc::new(builder.build()?)));
             if let Some(parent) = parent {
                 e.insert(ChildOf(parent));
+            } else if matches!(
+                k,
+                Cedar | Lime | Granite | Copper | Shoji | Oak | Iron | Race
+            ) {
+                // Race glints only affect color. Snow lifts tiles and eaves.
+                // Wind moves sheets and lanterns, while shoji panels stay rigid.
+                e.insert(ShadowMobility3d::Static);
             }
             let id = e.id();
             dress(world, id, k);

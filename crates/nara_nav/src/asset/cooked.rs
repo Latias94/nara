@@ -103,6 +103,22 @@ impl<const D: usize> Product<D> {
     }
 }
 
+pub(super) fn compile_tiled<const D: usize>(
+    vertices: Vec<[f64; D]>,
+    triangles: Vec<[u32; 3]>,
+    origin: nara_core::Vec2,
+    tile_size: f32,
+) -> Result<CookedBundle<D>, NavMeshError> {
+    if !origin.is_finite() || !tile_size.is_finite() || tile_size <= 0.0 {
+        return Err(NavMeshError::InvalidTileGrid);
+    }
+    let profile = default_profile();
+    let grid = TileGridSpec::new(origin.as_dvec2().to_array(), tile_size.into());
+    Ok(RawMesh::new(vertices, triangles, profile.profile)
+        .with_wall_clearance(profile.wall_clearance)
+        .compile(grid)?)
+}
+
 pub(super) fn default_profile() -> ProfileProduct {
     let p = AgentProfile::humanoid_default();
     // Programmatic XYZ surfaces historically admit every nonvertical slope.

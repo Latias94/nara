@@ -1,5 +1,6 @@
 //! Orbital Drydock Command Deck. Run with --help for capture and timing modes.
 mod bay;
+mod briefing;
 mod flight;
 mod markings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -261,7 +262,14 @@ fn views(
 fn install_systems(app: &mut App) -> Result<(), PluginError> {
     app.add_systems(
         Update,
-        (controls, views, flight::animate, bay::stream).chain(),
+        (
+            controls,
+            views,
+            flight::animate,
+            bay::stream,
+            briefing::play,
+        )
+            .chain(),
     )?;
     Ok(())
 }

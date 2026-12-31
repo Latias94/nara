@@ -578,13 +578,19 @@ fn build_runner(
         quality,
         false,
     )?;
-    let mut runner = builder.start()?;
-    // The 4K HDR graph exceeds the stock idle pool. Budget for its full-resolution
-    // scene attachments and the smaller planar target without reallocating between frames.
-    let raster_bytes = u64::from(extent.width) * u64::from(extent.height) * 128;
-    runner.renderer_mut().set_idle_texture_budget_bytes(
-        raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
-    );
+    let runner = builder.start_with(|renderer, world| -> DemoResult<()> {
+        // Only large HDR targets need extra retention. The renderer-local cap can only lower it.
+        let pixels = u64::from(extent.width) * u64::from(extent.height);
+        if pixels > 1920 * 1080 {
+            let mut budget = renderer.effective_memory_budget(world);
+            let raster_bytes = pixels.saturating_mul(128);
+            if raster_bytes > budget.idle_texture_budget_bytes {
+                budget.idle_texture_budget_bytes = raster_bytes;
+                world.insert_resource(budget);
+            }
+        }
+        Ok(())
+    })?;
     Ok((runner, target))
 }
 
@@ -597,9 +603,9 @@ fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset, cpu_device: bool)
             CameraShotKind::IntimateCloseup,
         ),
         Preset::new(
-            SeasonId::Autumn,
-            TimeOfDay::GoldenHour,
-            CameraShotKind::SeasonWitness,
+            SeasonId::Summer,
+            TimeOfDay::Noon,
+            CameraShotKind::HeroPanorama,
         ),
         Preset {
             raw: true,
@@ -609,6 +615,13 @@ fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset, cpu_device: bool)
                 CameraShotKind::HeroPanorama,
             )
         },
+        // Warm the transition shot last so every camera shot and peak summer blade tier
+        // stay resident inside the retention window through all seasonal captures.
+        Preset::new(
+            SeasonId::Autumn,
+            TimeOfDay::GoldenHour,
+            CameraShotKind::SeasonWitness,
+        ),
     ];
     let per_preset = if cpu_device { 1 } else { 2 };
     let warmup_frames = if cpu_device {

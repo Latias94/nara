@@ -47,6 +47,7 @@ fn aux_at(pixel: vec2i) -> vec4f {
 }
 
 fn reactive_at(pixel: vec2i) -> f32 {
+    if camera.extra.w == 0.0 { return 0.0; }
     return textureLoad(specular_environment_buffer, clamp_pixel(pixel), 0).r;
 }
 

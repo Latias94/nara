@@ -572,3 +572,99 @@ fn srgb_transfer_is_only_applied_to_unorm_windows() {
     }
     assert_eq!(presentation_intermediate(true, Rgba16Float), None);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
+    use crate::gpu::{RenderPass, RenderPassContext, RenderViewPass};
+    struct CameraPass(bool);
+    impl RenderViewPass for CameraPass {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &crate::ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            assert_eq!(graph.has_view_overlays(), self.0);
+            graph.clear(false);
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &crate::ExtractedView,
+            _: ViewStepId,
+            _: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            unreachable!()
+        }
+    }
+    struct Overlay(bool);
+    impl RenderPass for Overlay {
+        fn is_active_for_view(
+            &self,
+            _: &World,
+            _: &RenderFramePacket,
+            _: &crate::ExtractedView,
+        ) -> bool {
+            self.0
+        }
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            unreachable!()
+        }
+    }
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    let mut world = World::new();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = crate::RenderImage2d::allocate_handle().unwrap();
+    let viewport = crate::ViewportRect::from_extent(extent).unwrap();
+    let mut views = crate::ExtractedViews::default();
+    views.push(crate::ExtractedView::from_camera(
+        crate::RenderViewId::try_acquire().unwrap(),
+        world.spawn_empty().id(),
+        Default::default(),
+        crate::RenderTarget::Image(image),
+        viewport,
+        crate::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+        0,
+        Some(crate::Color::BLACK),
+    ));
+    let packet = crate::build_image_render_frame_packet(
+        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        crate::RenderImagePacket::new(image, extent)
+            .unwrap()
+            .with_post_process_mode(PostProcessMode::Disabled),
+    )
+    .unwrap()
+    .unwrap();
+    let frame = RenderInput::capture(&world, packet);
+    for active in [false, true] {
+        let mut passes = RenderPassRegistry::default();
+        passes
+            .register_view_pass(ViewPipelineId::RENDER_3D, CameraPass(active))
+            .unwrap();
+        let id = PassId("test.overlay");
+        passes
+            .register_view_overlay(crate::ViewDimension::ThreeD, id, Overlay(active))
+            .unwrap();
+        let requirements = FrameRequirements::inspect(&world, &frame, &gpu, &passes);
+        let plan = FrameDeclaration::new(
+            &world,
+            &frame,
+            &gpu,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &mut passes,
+            None,
+            requirements,
+        )
+        .unwrap()
+        .compile()
+        .unwrap();
+        assert_eq!(plan.pass_ids.contains(&id), active);
+        assert!(!plan.inspection.culled_passes.contains(&id));
+    }
+}

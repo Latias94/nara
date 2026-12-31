@@ -76,8 +76,8 @@ pub use auto_exposure::AutoExposure3d;
 #[cfg(feature = "runtime")]
 pub use camera::{
     ActiveCameraLenses, Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d,
-    CameraPipeline, CameraProjection, CameraShading3d, CameraShotOverrides, MsaaSamples,
-    Pbr3dCameraConfig, PbrViewPose, PbrViewPoses, PbrViewSet, ShotOverride,
+    CameraPipeline, CameraProjection, CameraShading3d, CameraShadows3d, CameraShotOverrides,
+    MsaaSamples, Pbr3dCameraConfig, PbrViewPose, PbrViewPoses, PbrViewSet, ShotOverride,
     install_pbr_view_extraction,
 };
 #[cfg(feature = "wgpu")]
@@ -219,7 +219,7 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use crate::{
         Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraOcclusionFade3d,
-        CameraPipeline, CameraProjection, CameraShading3d, CameraShotOverrides,
+        CameraPipeline, CameraProjection, CameraShading3d, CameraShadows3d, CameraShotOverrides,
         DepthOfFieldSettings, Material3dAsset, Material3dDescriptor, MotionBlurSettings,
         MsaaSamples, OcclusionFadeViewPolicy, OutlineSettings3d, Pbr3dCameraConfig, PbrViewSet,
         ShotOverride, Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot, SsrSettings,

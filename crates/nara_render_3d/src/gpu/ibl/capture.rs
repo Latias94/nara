@@ -17,7 +17,6 @@ use super::{
 };
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const CAPTURE_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Estimated GPU byte footprint of one prefiltered specular capture cubemap.
 pub(in crate::gpu) const FILTERED_CUBE_BYTES: u64 = {
@@ -162,10 +161,6 @@ impl CaptureTargets {
 }
 
 impl IblCache {
-    pub(crate) fn trim_captures(&mut self) {
-        self.trim_capture_cache(CAPTURE_CACHE_BUDGET_BYTES);
-    }
-
     /// Evicts idle completed probe captures down to `budget_bytes` (LRU order).
     pub(in crate::gpu) fn trim_capture_cache(&mut self, budget_bytes: u64) {
         let captures = &self.published.captures;

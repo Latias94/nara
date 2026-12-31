@@ -319,6 +319,70 @@ fn shadow_packet(world: &mut World, image: RenderImagePacket, eyes: &[f32]) -> R
     .unwrap()
 }
 #[test]
+fn shadow_maps_and_specialization_follow_each_camera() {
+    use crate::gpu::pipeline::PbrSpecialization as Spec;
+    use crate::{CameraShadows3d, DirectionalLight, PointLight, StandardMaterial};
+    let mut world = World::new();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(32, 32).unwrap(),
+    )
+    .unwrap();
+    let packet = shadow_packet(&mut world, image, &[3., 3., 3.]);
+    let views = packet.views();
+    world
+        .entity_mut(views[1].camera_entity)
+        .insert(CameraShadows3d::Disabled);
+    world
+        .entity_mut(views[2].camera_entity)
+        .insert(CameraShadows3d::Reduced {
+            max_cascade_resolution: 512,
+            local_shadows: false,
+        });
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 2048,
+        ..Default::default()
+    });
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+    ));
+    world.spawn((
+        PointLight {
+            shadows_enabled: true,
+            range: 20.,
+            ..Default::default()
+        },
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::Z)),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+        GlobalTransform::IDENTITY,
+        StandardMaterial::default(),
+    ));
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &packet, false);
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &packet, None, 0.0);
+    draws.plan_shadows(&scene, views, [&[]; 4], 1024, |_| true);
+    for (view, (side, local)) in
+        views
+            .iter()
+            .zip([(Some(1024), true), (None, false), (Some(512), false)])
+    {
+        let batch = draws.view(view.id).unwrap();
+        assert_eq!(batch.shadows.cascades.as_ref().map(|c| c.resolution), side);
+        assert_eq!(batch.shadows.local.is_some(), local);
+        let spec = scene.specialization(view.id, batch);
+        assert_eq!(spec.contains(Spec::DIRECTIONAL_SHADOW), side.is_some());
+        assert_eq!(spec.contains(Spec::LOCAL_SHADOWS), local);
+    }
+}
+
+#[test]
 fn local_atlas_sharing_compares_effective_caster_lods() {
     use crate::{
         MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, PointLight,

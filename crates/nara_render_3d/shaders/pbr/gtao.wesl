@@ -15,7 +15,7 @@ struct GtaoView {
     relative_to_prev: mat4x4f,
     prev_clip_to_relative: mat4x4f,
     ssil: vec4f,
-    origin: vec3f,
+    origin_delta: vec3f,
     bounce_limit: f32,
 }
 
@@ -150,19 +150,26 @@ fn fs_view_normal(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
     return vec4f(normal, select(1.0, 0.0, all(normal == vec3f(0.0))));
 }
 
+fn surface_tap(pixel: vec2i) -> vec4f {
+    let depth = depth_at(pixel);
+    if depth <= 0.0 {
+        return vec4f(0.0);
+    }
+    return vec4f(position_at(pixel, depth), depth);
+}
+
 fn horizon_sample(
-    pixel: vec2i,
+    tap: vec4f,
     center: vec3f,
     normal: vec3f,
     toward_camera: vec3f,
     radius: f32,
     open_horizon: f32,
 ) -> f32 {
-    let depth = depth_at(pixel);
-    if depth == 0.0 {
+    if tap.w == 0.0 {
         return open_horizon;
     }
-    let relative = (position_at(pixel, depth) - center) / radius;
+    let relative = (tap.xyz - center) / radius;
     let distance = length(relative);
     if !(distance > 0.0 && distance < 1.0) {
         return open_horizon;
@@ -191,9 +198,9 @@ fn history_pixel(relative: vec3f) -> vec2i {
     if depth <= 0.0 {
         return vec2i(-1);
     }
-    let expected = gtao_view.prev_clip_to_relative * vec4f(ndc, 1.0);
+    // Undoing the previous projection leaves only the camera origin shift.
     let raster = gtao_view.prev_clip_to_relative * vec4f(ndc.xy, depth, 1.0);
-    let point = expected.xyz / expected.w;
+    let point = relative + gtao_view.origin_delta;
     let separation = length(point - raster.xyz / raster.w);
     if !(separation <= min(0.08 * gtao_view.ssil.x, 0.006 + 0.008 * length(point))) {
         return vec2i(-1);
@@ -201,12 +208,11 @@ fn history_pixel(relative: vec3f) -> vec2i {
     return pixel;
 }
 
-fn bounce(pixel: vec2i, center: vec3f, normal: vec3f, toward_camera: vec3f) -> vec4f {
-    let depth = depth_at(pixel);
-    if depth <= 0.0 {
+fn bounce(tap: vec4f, center: vec3f, normal: vec3f, toward_camera: vec3f) -> vec4f {
+    if tap.w == 0.0 {
         return vec4f(0.0, 0.0, 0.0, -1.0);
     }
-    let position = position_at(pixel, depth);
+    let position = tap.xyz;
     let delta = position - center;
     let distance = length(delta);
     let radius = gtao_view.ssil.x;
@@ -297,10 +303,15 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
         var far_bounce = vec4f(0.0, 0.0, 0.0, open_horizons.y);
         for (var step = 0u; step < STEP_COUNT; step += 1u) {
             let fraction = (f32(step) + jitter) / f32(STEP_COUNT);
+            var near_tap: vec4f;
+            var far_tap: vec4f;
+            var tap = vec2i(0);
             if gtao_view.ssil.y > 0.0 {
-                let tap = vec2i(round(screen_direction * max(1.0, bounce_radius * fraction * fraction)));
-                let a = bounce(pixel - tap, center, normal, toward_camera);
-                let b = bounce(pixel + tap, center, normal, toward_camera);
+                tap = vec2i(round(screen_direction * max(1.0, bounce_radius * fraction * fraction)));
+                near_tap = surface_tap(pixel - tap);
+                far_tap = surface_tap(pixel + tap);
+                let a = bounce(near_tap, center, normal, toward_camera);
+                let b = bounce(far_tap, center, normal, toward_camera);
                 near_bounce = select(near_bounce, a, a.w > near_bounce.w);
                 far_bounce = select(far_bounce, b, b.w > far_bounce.w);
             }
@@ -309,11 +320,15 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
                 continue;
             }
             previous_offset = offset;
+            if any(tap != offset) {
+                near_tap = surface_tap(pixel - offset);
+                far_tap = surface_tap(pixel + offset);
+            }
             horizons.x = max(horizons.x, horizon_sample(
-                pixel - offset, center, normal, toward_camera, radius, open_horizons.x,
+                near_tap, center, normal, toward_camera, radius, open_horizons.x,
             ));
             horizons.y = max(horizons.y, horizon_sample(
-                pixel + offset, center, normal, toward_camera, radius, open_horizons.y,
+                far_tap, center, normal, toward_camera, radius, open_horizons.y,
             ));
         }
         indirect += near_bounce.rgb + far_bounce.rgb;

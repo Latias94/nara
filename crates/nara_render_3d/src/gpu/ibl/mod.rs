@@ -41,6 +41,10 @@ pub(super) struct IblRenderer {
 }
 
 impl IblRenderer {
+    pub(super) fn set_capture_budget(&mut self, bytes: u64) {
+        self.cache.capture_budget = Some(bytes);
+    }
+
     pub(super) fn begin_frame(&mut self) {
         self.cache.begin_frame();
     }

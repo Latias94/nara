@@ -459,7 +459,7 @@ impl RenderFeature3d for GpuParticles {
             flags: nara_render_3d::FeatureFlags::SHARED_SIMULATION
                 | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::LATE_DRAW
-                | nara_render_3d::FeatureFlags::WRITE_SURFACE_OUTPUTS,
+                | nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK,
             shared_reads: READS,
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterTransparent,

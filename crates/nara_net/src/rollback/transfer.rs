@@ -377,7 +377,7 @@ mod tests {
                 ai_nav_digest: [2; 32],
                 dictionary_digest: [3; 32],
                 quantization_version: 1,
-                physics_backend_tag: 0,
+                physics_backend_tag: HostManifest::PHYSICS_BACKEND_NONE,
                 physics_ppm_2d: 0.,
                 capacity_3d: Default::default(),
             },

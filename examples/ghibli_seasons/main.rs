@@ -54,6 +54,8 @@ use crate::{
 
 pub type DemoResult<T> = Result<T, Box<dyn Error>>;
 
+const MEADOW_LAYER: RenderLayers = RenderLayers::layer(3);
+
 #[cfg(not(target_arch = "wasm32"))]
 const HELP: &str = "The Mill of Four Winds (纸灯溪) | Stylized PBR x Ghibli 4-Season Showcase
 

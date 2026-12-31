@@ -761,15 +761,11 @@ impl RenderViewPass for Gpu3dPass {
         );
         self.scene.instances.begin_extraction();
         self.driven.pool.prune(self.frame.saturating_add(1));
-        let budget = world
-            .get_resource::<RenderMemoryBudget>()
-            .copied()
-            .unwrap_or_else(RenderMemoryBudget::for_target);
+        let budget = RenderMemoryBudget::effective(world);
         self.driven.set_pool_budget(budget.mesh_pool_max_bytes);
-        let scalar_budget = budget.resolved_scalar_atlas_budget_bytes();
-        self.scalar_budget_bytes = Some(scalar_budget);
+        self.memory_budget = Some(budget);
         if let Some(gpu) = &mut self.gpu {
-            gpu.images.set_scalar_budget_bytes(scalar_budget);
+            gpu.apply_memory_budget(budget);
         }
     }
 

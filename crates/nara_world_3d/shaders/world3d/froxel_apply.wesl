@@ -1,5 +1,4 @@
 import package::pbr::froxel_lut::{
-    nara_surface_froxel_bilerp,
     nara_surface_froxel_combine,
     nara_surface_froxel_coords,
     nara_surface_skip_froxel,
@@ -10,20 +9,17 @@ import package::world3d::froxel_grid::{FogParameters, HALF_FLOAT_MAX, ndc_from_u
 @group(0) @binding(0) var<uniform> fog: FogParameters;
 @group(0) @binding(1) var opaque_depth_msaa: texture_depth_multisampled_2d;
 @group(0) @binding(1) var opaque_depth: texture_depth_2d;
-@group(0) @binding(2) var integrated: texture_storage_3d<rgba16float, read>;
+@group(0) @binding(2) var integrated: texture_3d<f32>;
+@group(0) @binding(3) var linear_clamp: sampler;
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(fullscreen_position(index), 0.0, 1.0);
 }
 
-fn froxel_apply_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
-    return nara_surface_froxel_bilerp(
-        textureLoad(integrated, vec3i(low, slice)),
-        textureLoad(integrated, vec3i(high.x, low.y, slice)),
-        textureLoad(integrated, vec3i(low.x, high.y, slice)),
-        textureLoad(integrated, vec3i(high, slice)),
-        f,
-    );
+// Filter XY at slice centers. Optical depth and radiance have different Z weights.
+fn froxel_apply_boundary(uv: vec2f, slice: i32, slices: f32) -> vec4f {
+    let z = (f32(slice) + 0.5) / slices;
+    return textureSampleLevel(integrated, linear_clamp, vec3f(uv, z), 0.0);
 }
 
 fn froxel_apply_sample_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
@@ -31,13 +27,13 @@ fn froxel_apply_sample_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
         return vec4f(0.0, 0.0, 0.0, 1.0);
     }
     let coords = nara_surface_froxel_coords(textureDimensions(integrated), uv, depth, range);
-    let back = froxel_apply_boundary(coords.low, coords.high, coords.frac, coords.slice);
+    let back = froxel_apply_boundary(uv, coords.slice, coords.slices);
     if coords.distance >= range.y {
         return vec4f(back.rgb, exp(-back.a));
     }
     var front = vec4f(0.0);
     if coords.slice > 0 {
-        front = froxel_apply_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
+        front = froxel_apply_boundary(uv, coords.slice - 1, coords.slices);
     }
     return nara_surface_froxel_combine(front, back, coords, range);
 }

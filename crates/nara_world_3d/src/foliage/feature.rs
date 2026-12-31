@@ -716,7 +716,11 @@ impl FoliageFeature3d {
         }
         let shadow_proj =
             shadow.then_some((view.raster_relative_world_to_clip, view.raster_origin()));
+        // Deduplicate interactor selection per frame on CPU, while keying persistent GPU
+        // interactor buffers by dense per-view slot index so continuous margin/height
+        // animation (e.g. seasonal growth) never allocates new GPU buffers or bind groups.
         let mut selections = HashMap::new();
+        let mut selection_ranges = Vec::new();
         let mut offsets = Vec::with_capacity(self.pending.len());
         let uniform_len = std::mem::size_of_val(self.uniforms.as_slice());
         self.upload_bytes.clear();
@@ -731,7 +735,7 @@ impl FoliageFeature3d {
             let margin = uniform.interactor_margin();
             let field = &self.fields[index];
             let key = (*live, layers, margin.to_bits(), field.surface.entity);
-            let (count, _) = selections.entry(key).or_insert_with(|| {
+            let (slot_index, count) = *selections.entry(key).or_insert_with(|| {
                 let selection = self.footprints.select_mode(
                     view.view,
                     layers,
@@ -743,13 +747,12 @@ impl FoliageFeature3d {
                 let start = self.upload_bytes.len() as u64;
                 self.upload_bytes
                     .extend_from_slice(bytemuck::cast_slice(selection.rows()));
-                (
-                    selection.rows().len() as u32,
-                    start..self.upload_bytes.len() as u64,
-                )
+                let slot_index = selection_ranges.len();
+                selection_ranges.push(start..self.upload_bytes.len() as u64);
+                (slot_index, selection.rows().len() as u32)
             });
-            uniform.set_interactor_count(*count);
-            offsets.push(key);
+            uniform.set_interactor_count(count);
+            offsets.push(slot_index);
         }
         let uniforms = bytemuck::cast_slice(&self.uniforms);
         self.upload_bytes[..uniform_len].copy_from_slice(uniforms);
@@ -769,8 +772,8 @@ impl FoliageFeature3d {
             )?);
         }
         let state = self.gpu.as_mut().expect("initialized foliage");
-        for (&key, (_, range)) in &selections {
-            state.prepare_motion_buffers(gpu, (view.view.id, shadow, key), &upload, range.clone());
+        for (slot_index, range) in selection_ranges.into_iter().enumerate() {
+            state.prepare_motion_buffers(gpu, (view.view.id, shadow, slot_index), &upload, range);
         }
         for (ordinal, ((&index, uniform), (_, trail_binding))) in self
             .pending
@@ -825,6 +828,15 @@ impl FoliageFeature3d {
             .gpu
             .as_mut()
             .expect("prepared foliage has resident blades");
+        let plain = if color {
+            self.draws.len()
+        } else {
+            state.plain_count(self.draws.clone())
+        };
+        let count = if shadow { self.draws.len() } else { plain };
+        if count == 0 {
+            return Ok(());
+        }
         state.admit_draw(gpu.gpu_context(), view, color, shadow)?;
         let scene_lighting = if color {
             Some(
@@ -840,16 +852,15 @@ impl FoliageFeature3d {
             self.pipeline = Some(state.pipeline(gpu.device(), view, scene_lighting, shadow, false));
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
         } else {
-            let (any_plain, any_coverage) = state.slot_coverage_flags(self.draws.clone());
-            if any_plain {
+            if plain > 0 {
                 self.pipeline = Some(state.pipeline(gpu.device(), view, None, shadow, false));
             }
-            if any_coverage {
+            if shadow && plain < self.draws.len() {
                 self.coverage_pipeline =
                     Some(state.pipeline(gpu.device(), view, None, shadow, true));
             }
         }
-        gpu.record_draw_calls(self.draws.len());
+        gpu.record_draw_calls(count);
         Ok(())
     }
 
@@ -866,6 +877,7 @@ impl FoliageFeature3d {
         state.draw(
             pass,
             self.draws.clone(),
+            self.lighting.is_some(),
             self.pipeline.as_ref(),
             self.coverage_pipeline.as_ref(),
         );

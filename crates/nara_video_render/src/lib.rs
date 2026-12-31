@@ -641,8 +641,27 @@ impl State {
                 .cloned()
                 .map_or(ImageProduction::NotReady, ImageProduction::ReuseCommitted));
         }
-        // Publish a separate blank lease until a ring slot can accept the new input.
-        let slot = c.acquire_output(self.external)?;
+        // Reuse an idle pooled slot when available so stream resets/loops stay allocation-free.
+        let committed = c.committed.and_then(WgpuImageOutput::native_texture);
+        let pooled = self
+            .pool
+            .as_ref()
+            .filter(|pool| pool.epoch == c.epoch())
+            .and_then(|pool| {
+                ready_slots(pool.cursor, self.count, |i| {
+                    let output = &pool.slots[i].output;
+                    Arc::strong_count(output) == 1
+                        && output
+                            .texture()
+                            .is_none_or(|t| !committed.is_some_and(|p| std::ptr::eq(t, p)))
+                })
+                .next()
+                .map(|i| pool.slots[i].output.clone())
+            });
+        let slot = match pooled {
+            Some(slot) => slot,
+            None => c.acquire_output(self.external)?,
+        };
         let blank = c.writable_output(&slot)?;
         drop(begin_color_pass(
             c.encoder,

@@ -566,6 +566,21 @@ impl TextureCache {
             #[cfg(feature = "gpu-resource-stats")]
             {
                 _work.created_texture_calls += 1;
+                super::trace_gpu_alloc(
+                    "pooled_texture",
+                    allocation.label,
+                    format_args!(
+                        "size={}x{}x{} fmt={:?} usage={:?} mips={} samples={} frame={}",
+                        allocation.size.width,
+                        allocation.size.height,
+                        allocation.size.depth_or_array_layers,
+                        allocation.format,
+                        allocation.usage,
+                        allocation.mip_level_count,
+                        allocation.sample_count,
+                        frame
+                    ),
+                );
             }
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: descriptor.view_dimension,

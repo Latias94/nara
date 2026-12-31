@@ -169,7 +169,10 @@ pub fn spawn_terrain_and_river(
         ..Default::default()
     };
     tune(&mut water, climate);
-    let binding = reflection_rig.map(|rig| rig.bind_water(&mut water));
+    let binding = reflection_rig.map(|rig| {
+        rig.reflection_layer_exclude = crate::MEADOW_LAYER;
+        rig.bind_water(&mut water)
+    });
     // Keep the middle reach active in both CPU and GPU hydrology fields (`hydrology_only: true`)
     // while letting the planar-reflected millpond sheet render its calm water surface cleanly.
     let head = ribbon.points.partition_point(|p| p.position.z < -30.0);

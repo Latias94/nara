@@ -64,19 +64,46 @@ pub struct ScreenLightingFallbacks {
 }
 
 impl ScreenLightingFallbacks {
+    /// Standalone GPU probes have no frame encoder or per-frame counters.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let make = |label, format, usage, bytes: &[u8]| {
-            let texture = device.create_texture(&crate::gpu::bindings::texture(
-                label,
-                wgpu::Extent3d::default(),
-                format,
-                usage | wgpu::TextureUsages::COPY_DST,
-            ));
+        Self::create(|descriptor, bytes| {
+            let texture = device.create_texture(descriptor);
             queue.write_texture(
                 texture.as_image_copy(),
                 bytes,
                 Default::default(),
                 texture.size(),
+            );
+            texture
+        })
+    }
+
+    /// Charge both texture allocations and their initial contents to the recording pass.
+    pub fn for_pass(context: &mut nara_render_core::gpu::RenderPassContext<'_>) -> Self {
+        Self::create(|descriptor, bytes| {
+            let texture = context.create_texture(descriptor);
+            context.write_texture(
+                texture.as_image_copy(),
+                bytes,
+                Default::default(),
+                texture.size(),
+            );
+            texture
+        })
+    }
+
+    fn create(
+        mut upload: impl FnMut(&wgpu::TextureDescriptor<'_>, &[u8]) -> wgpu::Texture,
+    ) -> Self {
+        let mut make = |label, format, usage, bytes: &[u8]| {
+            let texture = upload(
+                &crate::gpu::bindings::texture(
+                    label,
+                    wgpu::Extent3d::default(),
+                    format,
+                    usage | wgpu::TextureUsages::COPY_DST,
+                ),
+                bytes,
             );
             texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(label),

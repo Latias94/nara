@@ -714,6 +714,11 @@ impl<'a> RenderPassContext<'a> {
         #[cfg(feature = "gpu-resource-stats")]
         {
             self.work.created_buffer_calls += 1;
+            super::super::trace_gpu_alloc(
+                "pass_buffer",
+                desc.label,
+                format_args!("size={} usage={:?}", desc.size, desc.usage),
+            );
         }
         self.device.create_buffer(desc)
     }
@@ -723,6 +728,19 @@ impl<'a> RenderPassContext<'a> {
         #[cfg(feature = "gpu-resource-stats")]
         {
             self.work.created_texture_calls += 1;
+            super::super::trace_gpu_alloc(
+                "pass_texture",
+                desc.label,
+                format_args!(
+                    "size={}x{}x{} fmt={:?} mips={} samples={}",
+                    desc.size.width,
+                    desc.size.height,
+                    desc.size.depth_or_array_layers,
+                    desc.format,
+                    desc.mip_level_count,
+                    desc.sample_count
+                ),
+            );
         }
         self.device.create_texture(desc)
     }
@@ -768,6 +786,14 @@ impl<'a> RenderPassContext<'a> {
         #[cfg(feature = "gpu-resource-stats")]
         {
             self.work.created_texture_calls += 1;
+            super::super::trace_gpu_alloc(
+                "sampled_texture",
+                Some(label),
+                format_args!(
+                    "size={}x{}x{} fmt={format:?}",
+                    size.width, size.height, size.depth_or_array_layers
+                ),
+            );
         }
         create_sampled_texture(self.device, label, size, format)
     }

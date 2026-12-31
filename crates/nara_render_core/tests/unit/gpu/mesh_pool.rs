@@ -31,15 +31,15 @@ fn a_full_page_spills_and_eviction_recovers_the_original_offsets() {
         indices: 24,
     };
     let mut pages = Vec::new();
-    let a = allocate_page(&mut pages, capacity, (5, 12), 2)
+    let a = allocate_page(&mut pages, capacity, (5, 12), 2, u64::MAX)
         .unwrap()
         .unwrap();
-    let b = allocate_page(&mut pages, capacity, (5, 12), 2)
+    let b = allocate_page(&mut pages, capacity, (5, 12), 2, u64::MAX)
         .unwrap()
         .unwrap();
     assert_eq!((a.page_id, b.page_id), (0, 1));
     assert!(
-        allocate_page(&mut pages, capacity, (5, 12), 2)
+        allocate_page(&mut pages, capacity, (5, 12), 2, u64::MAX)
             .unwrap()
             .is_none()
     );
@@ -53,7 +53,7 @@ fn a_full_page_spills_and_eviction_recovers_the_original_offsets() {
     let first = pages[0].as_mut().unwrap();
     first.free(a);
     assert_eq!(first.live, 0);
-    let reused = allocate_page(&mut pages, capacity, (5, 12), 2)
+    let reused = allocate_page(&mut pages, capacity, (5, 12), 2, u64::MAX)
         .unwrap()
         .unwrap();
     assert_eq!(reused, a);
@@ -144,11 +144,49 @@ fn reservations_identify_shared_pages_and_honor_small_desktop_budgets() {
     let desktop = PageCapacity::for_tier(&wgpu::Limits::default(), PlatformTier::Desktop);
     for bytes in [12 << 20, 1 << 20, DEFAULT_MAX_BYTES] {
         pool.set_budget(desktop, Some(bytes));
-        assert_eq!(pool.resident_page_id(&keys[0]), None);
+        assert_eq!(
+            pool.resident_page_id(&keys[0]).is_some(),
+            bytes == DEFAULT_MAX_BYTES
+        );
         assert!(pool.admit(&keys[0], desktop, 2).unwrap());
-        let pages = pool.page_limit.unwrap() as u64;
-        assert!(pages > 0 && pages * pool.capacity.unwrap().bytes() <= bytes);
+        let reserved: u64 = pool
+            .pages
+            .iter()
+            .flatten()
+            .map(|page| page.capacity.bytes())
+            .sum();
+        assert!(reserved > 0 && reserved <= bytes);
     }
     pool.set_budget(desktop, Some(0));
     assert!(!pool.admit(&keys[0], desktop, 3).unwrap());
+}
+
+#[test]
+fn desktop_slabs_grow_geometrically_and_respect_remaining_bytes() {
+    let cap = PageCapacity::for_tier(&wgpu::Limits::default(), PlatformTier::Desktop);
+    let mut pages = Vec::new();
+    let mut counts = (3, 3);
+    for (i, mib) in [6, 12, 24, 48, 10].into_iter().enumerate() {
+        let a = allocate_page(&mut pages, cap, counts, 8, 100 << 20)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.page_id, i);
+        let page = pages[i].as_mut().unwrap();
+        assert!(page.capacity.bytes().abs_diff(mib << 20) < 5 * VERTEX_STRIDE);
+        let remaining = page.capacity.indices - a.index_count;
+        page.allocate(i, 1, remaining).unwrap();
+        counts = (1, 3);
+    }
+    assert!(
+        allocate_page(&mut pages, cap, (100, 3), 8, 100 << 20)
+            .unwrap()
+            .is_none()
+    );
+    let large = PageCapacity {
+        vertices: cap.vertices,
+        indices: 3,
+    };
+    assert_eq!(cap.slab(0, large, 48 << 20), Some(cap));
+    assert_eq!(cap.slab(0, large, large.bytes()), Some(large));
+    assert_eq!(cap.slab(0, large, large.bytes() - 1), None);
 }

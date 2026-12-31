@@ -143,7 +143,6 @@ fn barge_carves_only_the_rotated_deck() -> DemoResult {
 
 #[test]
 fn surge_reprices_north_approach_without_rebuilding() -> DemoResult {
-    use nara::nav::hodox::identity::{IslandId, TileCoord};
     let mut nav = harbor::navigation()?;
     let before = nav.view();
     let bridge = |nav: &NavMesh2dQuery| {
@@ -163,11 +162,12 @@ fn surge_reprices_north_approach_without_rebuilding() -> DemoResult {
             before.admission_revision().0 + revision
         );
         assert_eq!(view.topology_revision(), before.topology_revision());
-        let tile = (IslandId(0), TileCoord(0, 0));
-        assert!(std::sync::Arc::ptr_eq(
-            before.selected_product(tile).unwrap(),
-            view.selected_product(tile).unwrap()
-        ));
+        for &tile in before.tiles().keys() {
+            assert!(std::sync::Arc::ptr_eq(
+                before.selected_product(tile).unwrap(),
+                view.selected_product(tile).unwrap()
+            ));
+        }
     }
     Ok(())
 }
@@ -176,6 +176,8 @@ fn surge_reprices_north_approach_without_rebuilding() -> DemoResult {
 fn entire_barge_sweep_publishes_exact_cuts() -> DemoResult {
     let mut nav = harbor::navigation()?;
     let obstacle = NavObstacle2d::rectangle(harbor::BARGE_SIZE * 0.5).with_carve(true);
+    let before = nav.view();
+    assert!(before.tiles().len() > 1);
     for frame in 0..harbor::HEADINGS.len() {
         let pose = harbor::barge_pose(frame);
         let axes = pose.affine().matrix3;
@@ -184,7 +186,16 @@ fn entire_barge_sweep_publishes_exact_cuts() -> DemoResult {
             &obstacle,
             nara::core::Affine2::from_cols(dir, axes.y_axis.truncate(), pose.xy()),
         )]);
-        assert_eq!(nav.view().dirty_tile_count(), 0, "frame {frame}");
+        let view = nav.view();
+        assert_eq!(view.dirty_tile_count(), 0, "frame {frame}");
+        for (&key, tile) in before.tiles().iter() {
+            let berth = key.1 == nara::nav::hodox::identity::TileCoord(2, 0);
+            assert_eq!(
+                std::sync::Arc::ptr_eq(tile, view.tiles().get(&key).unwrap()),
+                !berth,
+                "{key:?} at {frame}"
+            );
+        }
         assert!(!nav.contains_point(pose.xy() + dir * 40., nav.filter()));
         assert!(nav.contains_point(pose.xy() + dir.perp() * 16., nav.filter()));
     }

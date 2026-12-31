@@ -197,7 +197,9 @@ impl RenderFeature3d for Sprite3dFeature {
                 | FeatureFlags::CAST_LOCAL_SHADOWS
                 | FeatureFlags::SCENE_LIGHTING
                 | FeatureFlags::SHADOW_CASCADES
-                | FeatureFlags::WRITE_SURFACE_OUTPUTS,
+                | FeatureFlags::WRITE_SURFACE_NORMALS
+                | FeatureFlags::WRITE_SURFACE_VELOCITY
+                | FeatureFlags::WRITE_REACTIVE_MASK,
             shared_reads: &[FeatureTextureRead {
                 key: CLOUD,
                 hook: FeatureHook::Prepare,

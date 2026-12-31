@@ -174,7 +174,7 @@ fn plan(w: &mut World) -> SystemResult {
     }
     let mut cues = vec![];
     if impact {
-        cues.push(sound::Cue(tick, 0));
+        cues.push(sound::Cue::Impact);
     }
     if state.breach == tick {
         w.resource_mut::<StagedEffects>().emit(
@@ -182,7 +182,7 @@ fn plan(w: &mut World) -> SystemResult {
             "gate.breached",
             tick.to_le_bytes().to_vec(),
         )?;
-        cues.push(sound::Cue(tick, 1));
+        cues.push(sound::Cue::Horn);
     }
     if let Some(mut batch) = w.get_resource_mut::<sound::Batch>() {
         batch.0.push((tick, cues));

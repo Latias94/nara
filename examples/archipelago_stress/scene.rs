@@ -198,6 +198,7 @@ pub fn setup(
     let shadow_config = {
         let tier = RenderQualityTier::Medium;
         ShadowConfig3d {
+            static_cascade_cache: true,
             shadow_distance: 210.0 * tier.shadow_distance_scale(),
             cascade_resolution: ((2048.0 * tier.shadow_resolution_scale()).round() as u32)
                 .clamp(512, 4096),
@@ -207,6 +208,7 @@ pub fn setup(
     };
     #[cfg(not(target_arch = "wasm32"))]
     let shadow_config = ShadowConfig3d {
+        static_cascade_cache: true,
         shadow_distance: 210.0,
         cascade_resolution: 2048,
         softness: 1.35,
@@ -814,6 +816,14 @@ fn matte([r, g, b]: [f32; 3], roughness: f32) -> StandardMaterial {
     StandardMaterial::matte(Color::rgb(r, g, b), roughness)
 }
 
+// Only the tower and landing are fixed. Boat rigs and ranger limbs have moving parents.
+fn part_mobility(world: &World, parent: Entity) -> ShadowMobility3d {
+    world
+        .get::<ShadowMobility3d>(parent)
+        .copied()
+        .unwrap_or_default()
+}
+
 fn part(
     world: &mut World,
     parent: Entity,
@@ -826,6 +836,7 @@ fn part(
         .spawn((
             ChildOf(parent),
             Mesh3d::from_mesh(Arc::clone(mesh)),
+            part_mobility(world, parent),
             material.clone(),
             Transform {
                 scale: size,
@@ -848,6 +859,7 @@ fn rod(
     world.spawn((
         ChildOf(parent),
         Mesh3d::from_mesh(Arc::clone(mesh)),
+        part_mobility(world, parent),
         material.clone(),
         Transform {
             translation: (a + b) * 0.5,
@@ -949,6 +961,7 @@ fn spawn_lighthouse(
     let tower = world
         .spawn((
             Name::new("Crescent Point lighthouse"),
+            ShadowMobility3d::Static,
             Transform::from_xyz(LIGHTHOUSE.x, peak - 0.24, LIGHTHOUSE.y),
         ))
         .id();
@@ -1088,6 +1101,7 @@ fn spawn_coastal_details(world: &mut World, props: &Primitives) {
     let dock = world
         .spawn((
             Name::new("Cove landing"),
+            ShadowMobility3d::Static,
             Transform::from_xyz(PIER_X, 0.0, PIER_CENTER_Z),
         ))
         .id();
@@ -1237,6 +1251,7 @@ fn spawn_basalt(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<Ent
     Ok(world
         .spawn((
             Name::new("Instanced basalt talus and reef debris"),
+            ShadowMobility3d::Static,
             MultiMesh3d::new(mesh, MultiMesh3dInstances::new(instances)?),
             matte([0.095, 0.088, 0.079], 0.83),
         ))
@@ -1620,6 +1635,7 @@ fn spawn_boats(
         MooringLine(skiff),
         Mesh3d::from_mesh(Arc::clone(&props.post)),
         matte([0.58, 0.45, 0.26], 0.95),
+        ShadowMobility3d::Dynamic,
         Transform::IDENTITY,
     ));
     Ok((sailboat, skiff))

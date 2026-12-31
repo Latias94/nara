@@ -123,6 +123,7 @@ fn negative_joints_can_blend_into_positive_winding() {
 
 fn view_settings() -> ViewSettings {
     ViewSettings {
+        shadows: Default::default(),
         portals: false,
         samples: MsaaSamples::Off,
         shading: CameraShading3d::Lit,

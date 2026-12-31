@@ -204,7 +204,12 @@ impl DeviceData {
         let view = record.view;
         let cascades = record.data.cascades(view.id);
         let config = record.scene.shadow_config;
-        let side = shadows::resolution(config, context.device);
+        let side = record
+            .batches
+            .shadows
+            .cascades
+            .as_ref()
+            .map_or(0, |c| c.resolution);
         let (target, layout, cameras) = if graph.has_write(texture::ATLAS) {
             let (layout, cameras) = record
                 .data
@@ -616,6 +621,7 @@ impl DeviceData {
         driven.shadow_scratch.layers.clear();
         driven.shadow_scratch.bounds.clear();
         driven.shadow_scratch.slots_per_layer = 0;
+        driven.shadow_scratch.capacity_layers = 0;
 
         let mut prepared_layers = PreparedShadowLayers::default();
         let (csm, combined_dirty, static_dirty, dynamic_dirty, split_anchors) = match mode {
@@ -644,6 +650,7 @@ impl DeviceData {
         // Keep admission constant when a layer is reused. Only the dispatched
         // stream shrinks, so overflow cannot promote more instances on warm frames.
         let layers = (cameras.len() * if split_csm { 2 } else { 1 }).max(1) as u64;
+        driven.shadow_scratch.capacity_layers = u32::try_from(layers).unwrap_or(u32::MAX);
         let bytes = limits.map_or(0, |l| l.max_storage_bytes);
         let capacity = |stride: u64, cap: u32| (bytes / stride).min(u64::from(cap)) as u32;
         // The shader indexes the flattened argument buffer in u32 words.

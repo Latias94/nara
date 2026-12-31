@@ -377,7 +377,8 @@ impl Gpu3dPass {
             attachments.raster_depth_residency = depth.allocation_id;
             let cascades = active_cascades.is_some();
             let active = |f: &&mut Box<dyn crate::RenderFeature3d>| {
-                schedule::surface_feature(f.as_ref(), view, cascades)
+                f.descriptor().flags.contains(output.flag())
+                    && schedule::raster_feature_active(f.as_ref(), view, cascades)
             };
             let mut prepare = feature_prepare(context);
             for feature in self.features.iter_mut().flatten().filter(active) {
@@ -618,9 +619,9 @@ impl Gpu3dPass {
                     })?
                     .target;
                 return if step == schedule::GTAO {
-                    let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
-                        crate::ScreenLightingFallbacks::new(context.device, context.queue)
-                    });
+                    let fallback = gpu
+                        .screen_fallbacks
+                        .get_or_insert_with(|| crate::ScreenLightingFallbacks::for_pass(context));
                     let (admission, evaluation) = pipelines.evaluate(
                         context,
                         (view, jitter, temporal),
@@ -655,9 +656,9 @@ impl Gpu3dPass {
                 };
             }
             schedule::OPAQUE_HISTORY => {
-                let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
-                    crate::ScreenLightingFallbacks::new(context.device, context.queue)
-                });
+                let fallback = gpu
+                    .screen_fallbacks
+                    .get_or_insert_with(|| crate::ScreenLightingFallbacks::for_pass(context));
                 let pipelines = gpu.gtao.get_or_insert_with(|| {
                     GtaoPipelines::new(context.device, context.pipeline_cache())
                 });

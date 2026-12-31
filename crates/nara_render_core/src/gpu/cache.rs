@@ -951,6 +951,14 @@ fn create_image_texture_with_plan(
     #[cfg(feature = "gpu-resource-stats")]
     {
         _work.created_texture_calls += 1;
+        super::trace_gpu_alloc(
+            "image_cache_texture",
+            Some(label),
+            format_args!(
+                "size={}x{}x{} fmt={format:?} mips={mip_level_count}",
+                extent.width, extent.height, layer_count
+            ),
+        );
     }
     Ok(texture)
 }

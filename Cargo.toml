@@ -399,6 +399,7 @@ telemetry = ["runtime-core", "dep:nara_telemetry", "nara_app/telemetry"]
 profiling = ["telemetry", "nara_app/profiling"]
 dev-profiler = ["profiling", "gpu-timestamps", "nara_window/telemetry", "nara_telemetry/chrome"]
 video = ["dep:nara_video"]
+video-reference-codec = ["video", "nara_video/reference-codec", "nara_video_render?/reference-codec"]
 video-render = ["video", "render-wgpu", "dep:nara_video_render"]
 video-web = ["video-render", "dep:nara_video_web"]
 platform = ["dep:nara_platform"]
@@ -488,6 +489,8 @@ audio-authoring = ["audio", "nara_audio/authoring"]
 audio-device = ["audio", "nara_audio/device"]
 audio-pipewire = ["audio-device", "nara_audio/pipewire"]
 physics-2d = ["runtime-core", "dep:nara_physics2d", "nara_picking?/physics-2d", "nara_net?/physics-2d", "nara_dev_runtime?/physics-2d"]
+physics-3d-baryx = ["physics-3d", "nara_physics3d/baryx"]
+baryx-afterpose = ["physics-3d-baryx", "animation-3d", "nara_physics3d/baryx-afterpose"]
 physics-3d = ["nara_gridmap_3d_bridge?/physics", "scene-3d", "dep:nara_physics3d", "nara_camera_rig?/physics-3d", "nara_picking?/physics-3d", "nara_world_3d?/physics", "nara_net?/physics-3d", "nara_dev_runtime?/physics-3d"]
 nav-2d = ["runtime-core", "nara_nav/2d", "nara_net?/nav-2d"]
 nav-3d = ["nara_gridmap_3d_bridge?/nav", "scene-3d", "nara_nav/3d", "nara_net?/nav-3d"]
@@ -548,7 +551,7 @@ required-features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debu
 [[example]]
 name = "rollback_arena_2d"
 path = "examples/rollback_arena_2d/main.rs"
-required-features = ["desktop-winit", "render-2d", "physics-2d", "net-rollback", "net-simnet", "debug-hud"]
+required-features = ["desktop-winit", "render-2d", "net-baryx-2d", "net-simnet", "debug-hud"]
 
 [[example]]
 name = "lantern_citadel_3d"
@@ -566,7 +569,7 @@ required-features = ["desktop-winit", "render-3d"]
 [[example]]
 name = "command_deck_3d"
 path = "examples/command_deck_3d/main.rs"
-required-features = ["desktop-winit", "render-3d", "debug-hud", "shader-reflect"]
+required-features = ["desktop-winit", "render-3d", "debug-hud", "shader-reflect", "video-render", "video-reference-codec"]
 
 [[example]]
 name = "render_foundry"
@@ -611,7 +614,7 @@ required-features = ["desktop-winit", "world-3d", "physics-3d", "nav-3d", "ai-na
 [[example]]
 name = "character_physics_showcase"
 path = "examples/character_physics_showcase/main.rs"
-required-features = ["desktop-winit", "render-3d", "ragdoll", "nav-3d", "audio-occlusion-3d"]
+required-features = ["desktop-winit", "render-3d", "ragdoll", "nav-3d", "audio-occlusion-3d", "baryx-afterpose"]
 
 [[example]]
 name = "external_ui_smoke"

@@ -557,7 +557,7 @@ impl ReactiveReplay {
 impl nara_render_3d::RenderFeature3d for ReactiveReplay {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::WRITE_SURFACE_OUTPUTS,
+            flags: nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK,
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterTransparent,
             )

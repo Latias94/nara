@@ -346,6 +346,7 @@ pub(in crate::gpu) struct IblCache {
     zero_lut: Option<wgpu::Buffer>,
     pub(crate) baker: Option<Baker>,
     pub(crate) captured: Vec<(TargetStamp, CaptureKey)>,
+    pub(super) capture_budget: Option<u64>,
 }
 
 impl IblCache {
@@ -422,7 +423,10 @@ impl IblCache {
             self.staged.drain(..=index);
         }
         if self.staged.is_empty() {
-            self.trim_captures();
+            self.trim_capture_cache(self.capture_budget.unwrap_or_else(|| {
+                nara_render_core::gpu::RenderMemoryBudget::for_target()
+                    .reflection_capture_budget_bytes
+            }));
         }
     }
 

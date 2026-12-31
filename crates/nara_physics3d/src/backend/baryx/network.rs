@@ -174,6 +174,8 @@ impl BaryxWorld3d {
             .restore(&s.native)
             .map_err(|_| PhysicsError3d::CheckpointFailed)?;
         self.install(s.companion.clone());
+        #[cfg(feature = "baryx-afterpose")]
+        self.scratch.afterpose_exclusions.clear();
         self.state.reconcile_ecs = true;
         Ok(())
     }

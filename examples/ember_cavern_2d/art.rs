@@ -15,6 +15,7 @@ const CLEAR: Pixel = [0; 4];
 pub struct Surface {
     pub color: Image,
     pub normal: Image,
+    pub specular_roughness: Image,
 }
 
 pub struct Art {
@@ -29,6 +30,7 @@ pub struct Art {
     pub lava: Image,
     pub flame: Image,
     pub silk: Image,
+    pub white: Image,
     pub fern: Image,
 }
 
@@ -61,6 +63,7 @@ impl Art {
             explorer: surface(world, (88, 88), 0.95, explorer)?,
             lava: image(world, (320, 112), ImageColorSpace::Srgb, lava)?,
             flame: image(world, (48, 72), ImageColorSpace::Srgb, flame)?,
+            white: image(world, (1, 1), ImageColorSpace::Linear, |_, _| [255; 4])?,
             silk: image(world, (64, 16), ImageColorSpace::Linear, |x, y| {
                 let rib = ((y as f32 + 0.56 * (x as f32 * 0.24).sin()) * 0.60).sin();
                 let value = byte(121. + 83. * rib + 22. * grain(x as i32, y as i32));
@@ -127,7 +130,22 @@ fn surface(
             Vec3::new(dx * strength, dy * strength, 1.).normalize() * 127.5 + Vec3::splat(127.5);
         [byte(n.x), byte(n.y), byte(n.z), 255]
     })?;
-    Ok(Surface { color, normal })
+    // Raised mineral facets are smoother and more reflective than recessed mortar.
+    let specular_roughness = image(world, (width, height), ImageColorSpace::Linear, |x, y| {
+        let polish = (h(x, y) * 0.16 + 0.14 * grain(x as i32, y as i32)).clamp(0., 1.);
+        let tint = 86. + 158. * polish;
+        [
+            byte(tint * 0.80),
+            byte(tint * 0.93),
+            byte(tint),
+            byte(232. - 150. * polish),
+        ]
+    })?;
+    Ok(Surface {
+        color,
+        normal,
+        specular_roughness,
+    })
 }
 
 fn byte(x: f32) -> u8 {

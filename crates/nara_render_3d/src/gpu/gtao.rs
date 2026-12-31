@@ -137,6 +137,7 @@ impl GtaoPipelines {
             ao.map_or(0.0, |ao| ao.radius),
             ao.map_or(0.0, |ao| ao.intensity),
             jitter,
+            temporal.prev_origin,
         )
         .required("3D screen-space lighting requires a valid camera")?;
         uniform.half_resolution = u32::from(half);
@@ -150,9 +151,7 @@ impl GtaoPipelines {
         {
             let previous = Mat4::from_translation(jitter.previous_ndc.extend(0.0))
                 * temporal.prev_relative_world_to_clip;
-            let delta = (Vec3::from_array(uniform.origin).as_dvec3()
-                - temporal.prev_origin.as_dvec3())
-            .as_vec3();
+            let delta = Vec3::from_array(uniform.origin_delta);
             uniform.relative_to_prev =
                 (previous * Mat4::from_translation(delta)).to_cols_array_2d();
             uniform.prev_clip_to_relative = previous.inverse().to_cols_array_2d();
@@ -332,7 +331,7 @@ fn normal_uniform(
     view: &ExtractedView,
     jitter: ViewJitter3d,
 ) -> GpuResult<(wgpu::Buffer, GpuAllocationId)> {
-    let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter)
+    let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter, Vec3::ZERO)
         .required("3D normal reconstruction requires a valid camera")?;
     crate::gpu::bindings::uniform(context, NORMAL, &settings)
 }
@@ -358,7 +357,7 @@ struct GtaoView {
     relative_to_prev: [[f32; 4]; 4],
     prev_clip_to_relative: [[f32; 4]; 4],
     ssil: [f32; 4],
-    origin: [f32; 3],
+    origin_delta: [f32; 3],
     bounce_limit: f32,
 }
 
@@ -370,6 +369,7 @@ impl GtaoView {
         radius: f32,
         intensity: f32,
         jitter: ViewJitter3d,
+        prev_origin: Vec3,
     ) -> Option<Self> {
         let camera = Camera::new(view.mapping_3d()?)?;
         let (origin, orthographic_view) = if camera.eye.w == 0.0 {
@@ -401,7 +401,9 @@ impl GtaoView {
                 world_to_view_normal.y_axis.extend(0.0).to_array(),
                 world_to_view_normal.z_axis.extend(0.0).to_array(),
             ],
-            origin: origin.to_array(),
+            origin_delta: (origin.as_dvec3() - prev_origin.as_dvec3())
+                .as_vec3()
+                .to_array(),
             ..Self::zeroed()
         })
     }

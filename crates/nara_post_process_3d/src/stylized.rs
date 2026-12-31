@@ -14,17 +14,13 @@ use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d};
 
 use crate::multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
 
-const PAINTERLY_LABELS: &[&str] = &[
-    Render3dShared::DEPTH_LABEL,
-    Render3dShared::NORMAL_LABEL,
-    Render3dShared::REACTIVE_MASK_LABEL,
-];
+const PAINTERLY_LABELS: &[&str] = &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL];
 const INK_LABELS: &[&str] = &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL];
 const FLOAT: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: true };
 const COLOR: MultiPassInput = MultiPassInput::GraphRead(0, FLOAT);
 const DEPTH: MultiPassInput = MultiPassInput::GraphRead(1, wgpu::TextureSampleType::Depth);
 const NORMAL: MultiPassInput = MultiPassInput::GraphRead(2, FLOAT);
-const REACTIVE: MultiPassInput = MultiPassInput::GraphRead(3, FLOAT);
+const REACTIVE: MultiPassInput = MultiPassInput::OptionalColor(3);
 const HALF_TENSOR: MultiPassScratchSpec = MultiPassScratchSpec {
     half_resolution: true,
     format: wgpu::TextureFormat::Rgba16Float,
@@ -66,7 +62,7 @@ struct StylizedUniform {
 pub(super) const UNIFORM_SIZE: u64 = size_of::<StylizedUniform>() as u64;
 
 macro_rules! stylized_pass {
-    ($(#[$doc:meta])* $pass:ident, $settings:ident, $name:literal, $labels:expr, $scratch:expr, $stages:expr,
+    ($(#[$doc:meta])* $pass:ident, $settings:ident, $name:literal, $labels:expr, $optional:expr, $scratch:expr, $stages:expr,
         $active:expr, $parameters:expr) => {
         $(#[$doc])*
         pub struct $pass {
@@ -106,6 +102,8 @@ macro_rules! stylized_pass {
                 $labels
             }
 
+            fn optional_view_transient(&self) -> Option<&'static str> { $optional }
+
             fn plan_view_with_gpu(
                 &self,
                 _: &World,
@@ -136,7 +134,8 @@ macro_rules! stylized_pass {
                 let viewport = view.viewport;
                 let [dx, dy] = if context.scene_color_dejittered() { view.jitter_pixels.to_array() } else { [0.0; 2] };
                 let projection = view.projection;
-                let (parameters, extra, ink) = ($parameters)(settings);
+                let (parameters, mut extra, ink) = ($parameters)(settings);
+                extra[3] = u8::from(graph.has_read(3)).into();
                 let uniform = StylizedUniform {
                     viewport: [viewport.physical_x, viewport.physical_y, viewport.physical_width, viewport.physical_height].map(|pixel| pixel as f32),
                     projection_z: [projection.z_axis.z, projection.z_axis.w, projection.w_axis.z, projection.w_axis.w],
@@ -161,6 +160,7 @@ stylized_pass!(
     PainterlySettings3d,
     "nara_painterly",
     PAINTERLY_LABELS,
+    Some(Render3dShared::REACTIVE_MASK_LABEL),
     &[HALF_TENSOR; 2],
     PAINTERLY,
     |settings: &PainterlySettings3d| settings.strength > 0.0,
@@ -187,6 +187,7 @@ stylized_pass!(
     InkCreaseSettings3d,
     "nara_ink_crease",
     INK_LABELS,
+    None,
     &[],
     INK_CREASE,
     |settings: &InkCreaseSettings3d| settings.opacity * settings.ink_color.a > 0.0

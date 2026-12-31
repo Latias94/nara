@@ -42,7 +42,7 @@ fn reactive_at(pixel: vec2i) -> f32 {
 }
 
 fn jittered_reactivity(pixel: vec2i) -> f32 {
-    if settings.extra.y == 0.0 { return 0.0; }
+    if settings.extra.y == 0.0 || settings.extra.w == 0.0 { return 0.0; }
     if all(settings.jitter_and_fade.xy == vec2f(0.0)) { return reactive_at(pixel); }
     let index = vec2f(pixel) + settings.jitter_and_fade.xy;
     let lo = vec2i(floor(index));

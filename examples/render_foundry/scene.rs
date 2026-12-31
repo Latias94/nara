@@ -408,6 +408,10 @@ pub fn setup_foundry(
 
                 ..Camera::pbr_3d()
             },
+            CameraShadows3d::Reduced {
+                max_cascade_resolution: 512,
+                local_shadows: true,
+            },
             security_camera_transform(time),
             cool_env.clone(),
         ));

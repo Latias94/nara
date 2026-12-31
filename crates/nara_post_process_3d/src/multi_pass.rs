@@ -39,6 +39,8 @@ impl MultiPassScratchSpec {
 pub enum MultiPassInput {
     /// The post-process graph's read index and the texture's shader sample type.
     GraphRead(usize, TextureSampleType),
+    /// A filterable optional input. The shader must ignore the scene binding when absent.
+    OptionalColor(usize),
     /// A previously written intermediate. Scratch textures are filterable floats.
     Scratch(usize),
 }
@@ -72,7 +74,9 @@ impl MultiPassStage {
         entries.extend(self.inputs.iter().enumerate().map(|(index, input)| {
             let sample_type = match *input {
                 MultiPassInput::GraphRead(_, sample_type) => sample_type,
-                MultiPassInput::Scratch(_) => TextureSampleType::Float { filterable: true },
+                MultiPassInput::OptionalColor(_) | MultiPassInput::Scratch(_) => {
+                    TextureSampleType::Float { filterable: true }
+                }
             };
             wgpu::BindGroupLayoutEntry {
                 binding: 2 + index as u32,
@@ -278,6 +282,9 @@ impl MultiPassEffect {
                 .iter()
                 .map(|input| match *input {
                     MultiPassInput::GraphRead(index, _) => graph.read(index),
+                    MultiPassInput::OptionalColor(index) => {
+                        graph.read(if graph.has_read(index) { index } else { 0 })
+                    }
                     MultiPassInput::Scratch(slot) => graph.write(1 + slot),
                 })
                 .collect::<Result<Vec<_>, _>>()?;

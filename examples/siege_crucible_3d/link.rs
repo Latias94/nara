@@ -142,7 +142,7 @@ impl Match {
             ai_nav_digest: *blake3::hash(b"bridge.orca.regiments.v1").as_bytes(),
             dictionary_digest: [0; 32],
             quantization_version: 1,
-            physics_backend_tag: 3,
+            physics_backend_tag: HostManifest::PHYSICS_BACKEND_BARYX_3D,
             physics_ppm_2d: 0.,
             capacity_3d: Default::default(),
         };
@@ -194,14 +194,16 @@ impl Match {
             decay_frame: 4,
         })
     }
-    pub fn game(&self) -> &State {
+    pub fn receiver(&self) -> &World {
         self.b
             .simulation()
             .expect("active receiver")
             .runner()
             .app()
             .world()
-            .resource()
+    }
+    pub fn game(&self) -> &State {
+        self.receiver().resource()
     }
     pub fn reference(&self) -> &State {
         self.a
@@ -233,7 +235,7 @@ impl Match {
         }
         self.decay_frame = (self.decay_frame + 1).min(4);
     }
-    pub fn advance(&mut self, input: Orders) -> Result<(), NetError> {
+    pub fn advance(&mut self, input: Orders, output: sound::Output<'_>) -> Result<(), NetError> {
         let tick = next_nara_tick(self.reference().tick)?;
         let local = QuantizedInputFrame::default();
         let remote = actions(REMOTE, input.drive, input.fire, input.strike);
@@ -364,10 +366,10 @@ impl Match {
         self.sound
             .reconcile(
                 rows,
-                tick - u64::from(replayed_steps),
-                tick,
+                tick - u64::from(replayed_steps)..=tick,
                 generation,
                 self.confirmed,
+                output,
             )
             .map_err(|e| NetError::Transport(e.to_string()))?;
         Ok(())

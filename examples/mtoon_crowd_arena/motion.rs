@@ -1,5 +1,10 @@
 //! Shared DFS bind pose. Authored positions are in mesh space, in metres, facing +Z.
 use super::*;
+use nara::animation::graph::{
+    AnimCondition, AnimParam, AnimParameter, AnimationNode, AnimationState, Blend1DNode,
+    BlendTimeSync, ClipNode, StateMachineNode, StateTransition, TransitionBlendMode,
+    TransitionSource,
+};
 use nara::{
     animation::build_uncompressed_skeletal_clip,
     asset::{
@@ -7,6 +12,7 @@ use nara::{
         model::{SkeletonAsset, SkeletonJoint},
     },
 };
+use std::time::Duration;
 
 const BONES: [(&str, Option<usize>, [f32; 3]); 16] = [
     ("hip", None, [0., 1.04, 0.]),
@@ -87,8 +93,6 @@ pub struct Hero {
     #[cfg(not(target_arch = "wasm32"))]
     pub owner: Entity,
     pub joints: Vec<Entity>,
-    graphs: [Handle<AnimationGraph>; 3],
-    action: Action,
     landing: f32,
 }
 
@@ -132,18 +136,64 @@ pub fn build(world: &mut World, costume: StandardMaterial) -> DemoResult {
     )?;
     evaluator.register_clip(Arc::new(march.clone()))?;
     evaluator.register_clip(Arc::new(salute.clone()))?;
-    let mut graph = |asset| -> DemoResult<_> {
-        let node = nara::animation::graph::ClipNode::skeletal(add_asset(world, asset)?);
-        Ok(add_asset(
-            world,
-            AnimationGraph::new_skeletal(node.into(), [])?,
-        )?)
-    };
-    let graphs = [graph(march)?, graph(salute)?, graph(clip(Action::Vault)?)?];
+    let mut parade = Blend1DNode::new("pace")
+        .sample(0., ClipNode::skeletal(add_asset(world, march)?))
+        .sample(1., ClipNode::skeletal(add_asset(world, salute)?));
+    parade.time_sync = BlendTimeSync::Phase;
+    let vault = ClipNode::skeletal(add_asset(world, clip(Action::Vault)?)?);
+    let root = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        aliases: vec![],
+        states: vec![
+            AnimationState::new("parade", AnimationNode::Blend1D(parade)),
+            AnimationState::new("vault", vault.into()),
+        ],
+        transitions: vec![
+            StateTransition {
+                from: TransitionSource::State(0),
+                to: 1,
+                conditions: vec![AnimCondition::Trigger {
+                    parameter: "vault".into(),
+                }],
+                exit_time: None,
+                crossfade: Duration::from_millis(120),
+            },
+            StateTransition {
+                from: TransitionSource::State(1),
+                to: 0,
+                conditions: vec![AnimCondition::Bool {
+                    parameter: "vaulting".into(),
+                    value: false,
+                }],
+                exit_time: None,
+                crossfade: Duration::from_millis(160),
+            },
+        ],
+    });
+    let params = [
+        AnimParameter::new("pace", AnimParam::Float(0.)),
+        AnimParameter::new("vault", AnimParam::Trigger),
+        AnimParameter::new("vaulting", AnimParam::Bool(false)),
+    ];
+    let mut player = AnimationGraphPlayer::new(add_asset(
+        world,
+        AnimationGraph::new_skeletal(root, params)?,
+    )?);
+    player.set_transition_blend_mode(TransitionBlendMode::Inertialize {
+        halflife_secs: 0.12,
+    })?;
+    world.entity_mut(joints[8]).insert(LookAtIk3d {
+        forward_axis: Vec3::Z,
+        up_axis: Vec3::Y,
+        max_yaw_rad: 0.72,
+        max_pitch_rad: 0.36,
+        max_angular_speed_rad_per_sec: Some(3.2),
+        ..Default::default()
+    });
     world.entity_mut(owner).insert((
         skin,
         buffer,
-        AnimationGraphPlayer::new(graphs[0]),
+        player,
         MotionWarp3d::traversal(0., 0.75, Transform::IDENTITY, Vec3::ZERO, 0.),
         HitReaction3d::new([joints[7], joints[8]]),
     ));
@@ -161,8 +211,6 @@ pub fn build(world: &mut World, costume: StandardMaterial) -> DemoResult {
         #[cfg(not(target_arch = "wasm32"))]
         owner,
         joints,
-        graphs,
-        action: Action::March,
         landing: 0.,
     });
     world.insert_resource(Crowd {
@@ -187,29 +235,26 @@ pub fn choreograph(
     )>,
     mut feet: Query<(&mut TwoBoneIk3d, &Foot)>,
     mut silk: Single<&mut SpringBone3d>,
-) {
+    mut gaze: Single<&mut LookAtIk3d>,
+) -> SystemResult {
     let (player, warp, hit) = &mut *actor;
     if state.kick {
         hit.apply_impulse(hero.joints[7], v(-3., 1., -4.5));
         state.kick = false;
         state.recoil = 0.65;
     }
-    if state.leap && hero.action != Action::Vault {
+    gaze.target = state.view().translation;
+    if state.leap && state.warp == 0. && player.current_state() == Some("parade") {
+        player.trigger_param("vault")?;
         state.warp = 0.75;
         hero.landing = 0.59 - hero.landing;
     }
     state.leap = false;
-    let action = if state.warp > 0. {
-        Action::Vault
-    } else if state.time % 6. > 3.5 {
-        Action::Salute
-    } else {
-        Action::March
-    };
-    if hero.action != action {
-        player.play(hero.graphs[action as usize]);
-        hero.action = action;
-    }
+    // Ease into the salute and lower the arm before the six-second phrase repeats.
+    let beat = state.time % 6.;
+    let pace = ((beat - 3.2).min(6. - beat) / 0.6).clamp(0., 1.);
+    player.set_parameter("pace", AnimParam::Float(pace * pace * (3. - 2. * pace)))?;
+    player.set_parameter("vaulting", AnimParam::Bool(state.warp > 0.))?;
     // Traverse the same landing interval backwards on alternating vaults.
     let t = if hero.landing > 0. {
         1. - state.warp / 0.75
@@ -224,6 +269,7 @@ pub fn choreograph(
         ik.target.z = foot.0 + warp.target_position.z * progress;
     }
     silk.gravity.y = -3. + (state.time * 5.).sin() * 3.;
+    Ok(())
 }
 
 #[derive(Resource)]
@@ -315,5 +361,47 @@ pub fn parade(
         output.instance_palette_slots,
         Vec::new(),
     )?;
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn vault_returns_to_the_same_parade_graph() -> DemoResult {
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::offscreen())?;
+    let world = app.world_mut()?;
+    build(world, StandardMaterial::unlit(Color::WHITE))?;
+    let hero = world.resource::<Hero>();
+    let (owner, head) = (hero.owner, hero.joints[8]);
+    let mut director = Director::new(1, false, 1000);
+    director.time = 3.5;
+    let eye = director.view().translation;
+    app.insert_resource(director)?
+        .add_systems(Update, choreograph)?;
+    let tick = FixedTime::DEFAULT_TIMESTEP;
+    for _ in 0..3 {
+        app.update_with_delta(tick)?;
+    }
+    let player = app.world().get::<AnimationGraphPlayer>(owner).unwrap();
+    assert_eq!(player.current_state(), Some("parade"));
+    assert!(
+        matches!(player.parameter("pace"), Some(AnimParam::Float(p)) if (p - 0.5).abs() < 0.001)
+    );
+    let gaze = app.world().get::<LookAtIk3d>(head).unwrap();
+    assert_eq!((gaze.target, gaze.forward_axis), (eye, Vec3::Z));
+    app.world_mut()?.resource_mut::<Director>().leap = true;
+    for _ in 0..2 {
+        app.update_with_delta(tick)?;
+    }
+    let player = app.world().get::<AnimationGraphPlayer>(owner).unwrap();
+    assert_eq!(player.current_state(), Some("vault"));
+    assert!(player.is_inertializing());
+    app.world_mut()?.resource_mut::<Director>().warp = 0.;
+    for _ in 0..2 {
+        app.update_with_delta(tick)?;
+    }
+    let player = app.world().get::<AnimationGraphPlayer>(owner).unwrap();
+    assert_eq!(player.current_state(), Some("parade"));
+    assert!(player.is_inertializing());
     Ok(())
 }
