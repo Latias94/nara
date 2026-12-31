@@ -163,6 +163,8 @@ struct Trace {
     ack_len: usize,
     acks_sent: usize,
     prefixes: Vec<(CompletedTick, [u8; 32])>,
+    drop_next_bundle: bool,
+    authenticated_peer: Option<PeerId>,
     reverse: bool,
     latest_only: bool,
     #[cfg(all(feature = "udp", not(target_family = "wasm")))]
@@ -188,7 +190,14 @@ impl TransportDriver for Tap {
             incoming.reverse();
         }
         let mut delivered = false;
-        for event in incoming {
+        for mut event in incoming {
+            // SimNet does not authenticate endpoints. Model the transport's authenticated
+            // identity independently from the short-lived session id.
+            if let TransportEvent::Connected { peer_id, .. } = &mut event
+                && trace.authenticated_peer.is_some()
+            {
+                *peer_id = trace.authenticated_peer;
+            }
             if let TransportEvent::Message(m) = &event
                 && m.lane == Lane::UnreliableFast
             {
@@ -247,7 +256,11 @@ impl TransportDriver for Tap {
                 message.payload.len()
                     <= self.payload_limits(session).unwrap().max_unreliable_payload
             );
-            self.trace.borrow_mut().sent.push(message.payload.to_vec());
+            let mut trace = self.trace.borrow_mut();
+            trace.sent.push(message.payload.to_vec());
+            if std::mem::take(&mut trace.drop_next_bundle) {
+                return Ok(());
+            }
         }
         self.inner.try_send(session, message, now)
     }
@@ -381,6 +394,8 @@ impl Pair {
             b,
             now: Timestamp(0),
         };
+        pair.left.trace.borrow_mut().authenticated_peer = Some(PeerId(2));
+        pair.right.trace.borrow_mut().authenticated_peer = Some(PeerId(1));
         pair.pump(1);
         pair
     }
@@ -788,6 +803,90 @@ fn reliable_periodic_digest_reports_first_mismatching_sample() {
 }
 
 #[test]
+fn reconnect_after_pruning_requires_matching_history_and_resumes_both_players() {
+    let mut pair = Pair::clean();
+    for _ in 0..16 {
+        pair.step(held(LOCAL, "move"), held(REMOTE, "move"));
+    }
+    for peer in [&pair.left, &pair.right] {
+        assert_eq!(peer.ack(), Some(BeforeFrame(15)));
+        assert!(peer.host.session().local_input(BeforeFrame(0)).is_none());
+    }
+    // Advancing settles frame 15. Lose both frame-16 bundles just before disconnect.
+    pair.left.trace.borrow_mut().drop_next_bundle = true;
+    pair.right.trace.borrow_mut().drop_next_bundle = true;
+    pair.step(Input::default(), Input::default());
+    let first_missing = BeforeFrame(16);
+    let anchor = |p: &Peer, tick| CheckpointAnchor {
+        basis: p.host.session().basis(),
+        running_prefix: p.settled(tick).cumulative_prefix,
+    };
+    let left = anchor(&pair.left, 15);
+    let right = anchor(&pair.right, 15);
+    let stale = anchor(&pair.right, 0);
+    pair.a
+        .abort_disconnect(pair.left.session_id.unwrap(), DisconnectReason::TimedOut);
+    pair.now = pair.now.saturating_add_micros(1000);
+    for peer in [&mut pair.left, &mut pair.right] {
+        let poll = peer.host.poll(pair.now, PollBudget::default());
+        assert!(
+            poll.events
+                .iter()
+                .any(|e| matches!(e, ArenaRoomEvent::PeerDisconnected { .. }))
+        );
+        assert!(peer.host.advance(Input::default(), pair.now).is_err());
+    }
+    let (a, b) = pair
+        .net
+        .try_connect_pair(&pair.a, &pair.b, CLEAN, CLEAN)
+        .unwrap();
+    for (peer, id) in [(&mut pair.left, a), (&mut pair.right, b)] {
+        assert_ne!(peer.session_id.replace(id), Some(id));
+        let poll = peer.host.poll(pair.now, PollBudget::default());
+        assert!(poll.events.iter().any(
+            |e| matches!(e, ArenaRoomEvent::PeerConnected { session_id, .. } if *session_id == id)
+        ));
+    }
+    let host = &mut pair.left.host;
+    let mut incompatible = manifest();
+    incompatible.seed += 1;
+    assert!(matches!(
+        host.rebind_reconnecting_peer(a, 1, &incompatible, first_missing, right),
+        Err(NetError::ManifestMismatch(_))
+    ));
+    let gap = |result| {
+        assert!(
+            matches!(result, Err(NetError::Arena(e)) if matches!(*e, ArenaRoomError::NeedsResync(ResyncReason::InputGap)))
+        )
+    };
+    gap(host.bind_peer_player(a, 1, &manifest()));
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), BeforeFrame(1), stale));
+    let mut wrong = right;
+    wrong.basis.token ^= 1;
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), first_missing, wrong));
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), first_missing, stale));
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), BeforeFrame(17), right));
+    assert!(host.advance(Input::default(), pair.now).is_err());
+    host.rebind_reconnecting_peer(a, 1, &manifest(), first_missing, right)
+        .unwrap();
+    pair.right
+        .host
+        .rebind_reconnecting_peer(b, 0, &manifest(), first_missing, left)
+        .unwrap();
+    for _ in 17..=48 {
+        pair.step(Input::default(), Input::default());
+    }
+    pair.pump(3);
+    for peer in [&pair.left, &pair.right] {
+        peer.assert_verified(47);
+    }
+    assert_eq!(
+        pair.left.settled(47).cumulative_prefix,
+        pair.right.settled(47).cumulative_prefix
+    );
+}
+
+#[test]
 fn malformed_version_and_seat_partition_do_not_retire_inputs() {
     let mut pair = Pair::clean();
     let id = pair.left.session_id.unwrap();
@@ -812,7 +911,8 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
             .local_input(BeforeFrame(f as u64))
             .is_none())
     );
-    let input = held(LOCAL, "move");
+    let input = sized_input(650);
+    pair.left.trace.borrow_mut().drop_next_bundle = true;
     pair.left.advance(input.clone(), pair.now);
     // Feed the receiver a valid frame from its own player, then the remote
     // player's packet with an unknown input layout. Neither may create an ACK.
@@ -844,6 +944,16 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
         assert_eq!(session.pending_rollback_frame(), None);
     }
     assert_eq!(pair.left.trace.borrow().received.len(), 3);
+    assert!(pair.right.trace.borrow().received.is_empty());
+    let sent = pair.left.trace.borrow().sent.len();
+    // Two different inputs cannot both fit in one datagram. The oldest gap wins.
+    pair.left.advance(sized_input(750), pair.now);
+    let retransmit = pair.left.trace.borrow().sent[sent].clone();
+    assert_eq!(records(&retransmit), [(BeforeFrame(0), input)]);
+    assert_eq!(
+        &retransmit[MODE_A_INPUT_HEADER_BYTES..],
+        &pair.left.trace.borrow().sent[0][MODE_A_INPUT_HEADER_BYTES..]
+    );
     pair.right.advance(held(REMOTE, "move"), pair.now);
     pair.pump(2);
     assert_eq!(pair.left.inserted, [BeforeFrame(0)]);

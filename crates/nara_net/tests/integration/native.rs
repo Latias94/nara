@@ -205,6 +205,44 @@ async fn exchange(
 }
 #[cfg(feature = "ws")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wss_accepts_configuration_and_sends_tls_client_hello() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind(addr()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut client = NaraWsClient::connect(
+        format!("wss://{}/", listener.local_addr().unwrap()),
+        b"arena".to_vec(),
+        WebSocketConfig::wan_fallback(),
+        &Handle::current(),
+        Default::default(),
+    )
+    .expect("WSS configuration must be accepted with bundled trust roots");
+    let start = Instant::now();
+    let mut stream = loop {
+        pump(&mut client, time(start));
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
+            Err(e) => panic!("loopback accept failed: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut header = [0; 5];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(&header[..2], &[22, 3], "expected a TLS handshake record");
+    let mut record = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
+    stream.read_exact(&mut record).unwrap();
+    assert_eq!(record[0], 1, "expected ClientHello");
+    assert_eq!(
+        u32::from_be_bytes([0, record[1], record[2], record[3]]) as usize,
+        record.len() - 4
+    );
+}
+#[cfg(feature = "ws")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ws_authenticated_loopback_three_lanes() {
     exchange(ws(b"arena"), false, false).await;
 }

@@ -161,18 +161,34 @@ fn is_zero_mask_groups(groups: CollisionGroups2d) -> bool {
     groups.memberships.0 == 0 || groups.filters.0 == 0
 }
 
+// Owner, body transform, shape transform, geometry, platform policy.
+type OneWayShape = (
+    Entity,
+    Transform2,
+    Transform2,
+    Shape2d,
+    Option<OneWayCollider2d>,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContactSource {
+    Sensor,
+    Solver,
+    Kinematic,
+}
+
+fn contact_source(a: RigidBodyMode, b: RigidBodyMode, sensor: bool) -> Option<ContactSource> {
+    use RigidBodyMode::{Dynamic, Static};
+    match (a, b) {
+        (Static, Static) => None,
+        _ if sensor => Some(ContactSource::Sensor),
+        (Dynamic, _) | (_, Dynamic) => Some(ContactSource::Solver),
+        _ => Some(ContactSource::Kinematic),
+    }
+}
+
 struct BaryxOneWayHooks {
-    // (owner_entity, body_world_tf, shape_world_tf, shape_geom, one_way)
-    shapes: HashMap<
-        ShapeId,
-        (
-            Entity,
-            Transform2,
-            Transform2,
-            Shape2d,
-            Option<OneWayCollider2d>,
-        ),
-    >,
+    shapes: HashMap<ShapeId, OneWayShape>,
     body_vels: HashMap<BodyId, (Vec2, f32, Vec2)>,
     explicit_ignored: BTreeSet<(Entity, Entity)>,
     inv_ppm: f32,
@@ -198,9 +214,28 @@ impl BaryxOneWayHooks {
         else {
             return;
         };
-        if info_a.4.is_none() && info_b.4.is_none() {
-            return;
+        if Self::suppresses(
+            pair,
+            [info_a, info_b],
+            latch,
+            allow_latch,
+            self.inv_ppm,
+            &self.explicit_ignored,
+            |body, point| self.velocity_at(body, point),
+        ) {
+            out.enabled = false;
         }
+    }
+
+    fn suppresses(
+        pair: ContactContext2d,
+        [info_a, info_b]: [&OneWayShape; 2],
+        latch: &mut u64,
+        allow_latch: bool,
+        inv_ppm: f32,
+        ignored: &BTreeSet<(Entity, Entity)>,
+        velocity_at: impl Fn(BodyId, Vec2) -> Vec2,
+    ) -> bool {
         let mut suppress = false;
         for (plat_info, plat_body, mov_info, mov_body, sign) in [
             (info_a, pair.a.1, info_b, pair.b.1, 1.0_f32),
@@ -211,7 +246,7 @@ impl BaryxOneWayHooks {
             };
             let plat_ent = plat_info.0;
             let mov_ent = mov_info.0;
-            if self.explicit_ignored.contains(&(mov_ent, plat_ent)) || *latch == 2 {
+            if ignored.contains(&(mov_ent, plat_ent)) || *latch == 2 {
                 if allow_latch {
                     *latch = 2;
                 }
@@ -247,7 +282,7 @@ impl BaryxOneWayHooks {
                     .first()
                     .map_or(from_bx_vec2(mov_info.2.p), |p| from_bx_vec2(p.point));
                 let rel_speed =
-                    (self.velocity_at(mov_body, pt) - self.velocity_at(plat_body, pt)).dot(outward);
+                    (velocity_at(mov_body, pt) - velocity_at(plat_body, pt)).dot(outward);
                 if rel_speed > 1.0e-5 {
                     if allow_latch {
                         *latch = 0;
@@ -259,7 +294,7 @@ impl BaryxOneWayHooks {
 
             let mov_bounds = mov_info.3.compute_aabb(mov_info.2);
             let mov_center = from_bx_vec2((mov_bounds.min + mov_bounds.max) * 0.5);
-            let surf_tol = ow.surface_tolerance * self.inv_ppm;
+            let surf_tol = ow.surface_tolerance * inv_ppm;
             let mut front = false;
             let mut approaching = false;
             if faces {
@@ -267,8 +302,8 @@ impl BaryxOneWayHooks {
                     let plat_top = shape_support_point_2d(&plat_info.3, plat_info.2, outward);
                     if (mov_center - plat_top).dot(outward) >= -surf_tol {
                         front = true;
-                        let rel_speed = (self.velocity_at(mov_body, plat_top)
-                            - self.velocity_at(plat_body, plat_top))
+                        let rel_speed = (velocity_at(mov_body, plat_top)
+                            - velocity_at(plat_body, plat_top))
                         .dot(outward);
                         approaching = rel_speed <= 1.0e-5;
                     }
@@ -280,8 +315,8 @@ impl BaryxOneWayHooks {
                             || p.separation >= -surf_tol
                         {
                             front = true;
-                            let rel_speed = (self.velocity_at(mov_body, plat_pt)
-                                - self.velocity_at(plat_body, plat_pt))
+                            let rel_speed = (velocity_at(mov_body, plat_pt)
+                                - velocity_at(plat_body, plat_pt))
                             .dot(outward);
                             approaching |= rel_speed <= 1.0e-5;
                         }
@@ -301,9 +336,7 @@ impl BaryxOneWayHooks {
                 suppress = true;
             }
         }
-        if suppress {
-            out.enabled = false;
-        }
+        suppress
     }
 }
 
@@ -1628,12 +1661,16 @@ impl BaryxWorld2d {
             });
         };
         if self.kinematic_solid_pair(a, b) {
-            if self.active_shape_pairs.contains_key(&(a, b, false)) {
+            if let Some(active) = self.active_shape_pairs.get(&(a, b, false)) {
                 self.visit_pair_geometry(
                     a,
                     b,
                     self.storage.world().config().linear_slop,
-                    &mut collect,
+                    |sa, sb, manifold| {
+                        if active.contains(&canonical_shape_pair_2d(sa, sb)) {
+                            collect(sa, sb, manifold);
+                        }
+                    },
                 );
             }
         } else {
@@ -2994,7 +3031,7 @@ impl BaryxWorld2d {
             if self.failure.is_some() {
                 return;
             }
-            self.refresh_contacts(None);
+            self.refresh_contacts(None, &explicit_ignored);
             #[cfg(feature = "reelback")]
             if self.failure.is_some() {
                 return;
@@ -3708,13 +3745,18 @@ impl BaryxWorld2d {
         // Publish contact transitions and handle changes only after the native commit.
         if needs_recreate {
             self.retire_body_metadata(entity);
-        } else if (remount && old_sensor.is_some()) || (type_changed && old_sensor == Some(false)) {
-            // A solid pair can move between the native solver and kinematic overlap tracking.
+        } else if remount && old_sensor.is_some() {
             self.close_contacts_for(entity);
         } else if let Some(sensor) = old_sensor
-            && sensor != input.sensor
+            && (type_changed || sensor != input.sensor)
         {
-            self.close_contacts_for_category(entity, sensor);
+            let old_motion = self.bodies[&entity].motion;
+            self.close_contacts_matching(entity, |other, is_sensor| {
+                let other_motion = other.motion;
+                let new_sensor = input.sensor || other.collider.as_ref().is_some_and(|c| c.sensor);
+                contact_source(old_motion, other_motion, is_sensor)
+                    != contact_source(motion, other_motion, new_sensor)
+            });
         }
         if shape_changed {
             for passages in self.one_way_passages.values_mut() {
@@ -4555,21 +4597,29 @@ impl BaryxWorld2d {
     }
 
     fn close_contacts_for(&mut self, entity: Entity) {
-        self.close_contacts_matching(entity, None);
+        self.close_contacts_matching(entity, |_, _| true);
     }
 
-    fn close_contacts_for_category(&mut self, entity: Entity, is_sensor: bool) {
-        self.close_contacts_matching(entity, Some(is_sensor));
-    }
-
-    fn close_contacts_matching(&mut self, entity: Entity, category: Option<bool>) {
+    fn close_contacts_matching(
+        &mut self,
+        entity: Entity,
+        close: impl Fn(&BaryxBodyEntry, bool) -> bool,
+    ) {
         let mut pairs: Vec<ContactPair<Vec2>> = self
             .active_contacts
             .values()
             .copied()
             .filter(|pair| {
-                (pair.a == entity || pair.b == entity)
-                    && category.is_none_or(|is_sensor| pair.is_sensor == is_sensor)
+                let other = if pair.a == entity {
+                    pair.b
+                } else if pair.b == entity {
+                    pair.a
+                } else {
+                    return false;
+                };
+                self.bodies
+                    .get(&other)
+                    .is_none_or(|entry| close(entry, pair.is_sensor))
             })
             .collect();
         pairs.sort_unstable_by_key(|pair| {
@@ -4580,12 +4630,11 @@ impl BaryxWorld2d {
             )
         });
         for pair in pairs {
+            self.active_shape_pairs
+                .remove(&(pair.a, pair.b, pair.is_sensor));
             self.pending_rebase_contacts
                 .extend(self.active_contacts.transition(pair, false));
         }
-        self.active_shape_pairs.retain(|&(a, b, is_sensor), _| {
-            !((a == entity || b == entity) && category.is_none_or(|cat| is_sensor == cat))
-        });
     }
 
     fn park_body(&mut self, entity: Entity) {
@@ -5160,6 +5209,10 @@ impl BaryxWorld2d {
                     }
                 }
                 ContactEventKind::End => {
+                    // A pending solver End must not retire the newly probed kinematic pair.
+                    if self.kinematic_solid_pair(a, b) {
+                        continue;
+                    }
                     // Track End by recorded active solid shape-pair rather than current sensor flag
                     // so solid-to-sensor switches never lose their closing transition, and partial
                     // compound sub-shape separation never prematurely ends the entity contact.
@@ -5735,7 +5788,7 @@ impl BaryxWorld2d {
                 impulse.point = point;
             }
         }
-        self.refresh_contacts(Some(&adjusted));
+        self.refresh_contacts(Some(&adjusted), &BTreeSet::new());
     }
 
     fn body_native_aabb(&self, entry: &BaryxBodyEntry) -> Option<Aabb2> {
@@ -5765,10 +5818,6 @@ impl BaryxWorld2d {
         let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
             return false;
         };
-        // `baryx-2d` never tracks or emits sensor-sensor pairs.
-        if ca.sensor && cb.sensor {
-            return false;
-        }
         if (ca.groups.memberships.0 & cb.groups.filters.0) == 0
             || (cb.groups.memberships.0 & ca.groups.filters.0) == 0
         {
@@ -5806,9 +5855,21 @@ impl BaryxWorld2d {
         let (Some(a), Some(b)) = (self.bodies.get(&a), self.bodies.get(&b)) else {
             return false;
         };
-        a.motion != RigidBodyMode::Dynamic
-            && b.motion != RigidBodyMode::Dynamic
-            && (a.motion != RigidBodyMode::Static || b.motion != RigidBodyMode::Static)
+        contact_source(a.motion, b.motion, false) == Some(ContactSource::Kinematic)
+    }
+
+    fn one_way_shape(&self, entity: Entity, id: ShapeId) -> Option<OneWayShape> {
+        let entry = self.bodies.get(&entity)?;
+        let world = self.storage.world();
+        let tf = world.body_transform(entry.body_id)?;
+        let desc = world.shape(id)?;
+        Some((
+            entity,
+            tf,
+            compose_tf2(tf, desc.local_transform),
+            desc.shape,
+            entry.collider.as_ref()?.one_way,
+        ))
     }
 
     fn visit_pair_geometry(
@@ -5861,6 +5922,7 @@ impl BaryxWorld2d {
         a: Entity,
         b: Entity,
         is_sensor: bool,
+        ignored: &BTreeSet<(Entity, Entity)>,
     ) -> Option<(ContactPair<Vec2>, Vec<ShapePairKey2d>)> {
         let slop = if is_sensor {
             0.0
@@ -5870,7 +5932,41 @@ impl BaryxWorld2d {
         let ppm = self.pixels_per_meter;
         let mut shape_pairs = Vec::new();
         let mut best: Option<(Vec2, Vec2, f32)> = None;
+        let one_way = !is_sensor && (self.is_one_way_entity(a) || self.is_one_way_entity(b));
+        let active = self.active_shape_pairs.get(&(a, b, false));
         self.visit_pair_geometry(a, b, slop, |sa, sb, m| {
+            if one_way {
+                let (Some(first), Some(second)) =
+                    (self.one_way_shape(a, sa), self.one_way_shape(b, sb))
+                else {
+                    return;
+                };
+                let pair = ContactContext2d {
+                    a: (sa, self.bodies[&a].body_id),
+                    b: (sb, self.bodies[&b].body_id),
+                    normal: m.normal,
+                    continuous: false,
+                };
+                // The active shape pair is the supplement's supported latch. Its lifetime
+                // follows the contact through origin shifts and checkpoint restores.
+                let supported =
+                    active.is_some_and(|pairs| pairs.contains(&canonical_shape_pair_2d(sa, sb)));
+                let mut latch = if supported { 3 } else { 0 };
+                if BaryxOneWayHooks::suppresses(
+                    pair,
+                    [&first, &second],
+                    &mut latch,
+                    false,
+                    self.inv_ppm(),
+                    ignored,
+                    |body, point| {
+                        self.body_velocity_at_point_2d(body, point)
+                            .unwrap_or_default()
+                    },
+                ) {
+                    return;
+                }
+            }
             if let Some(deepest) = m
                 .points()
                 .iter()
@@ -5916,7 +6012,11 @@ impl BaryxWorld2d {
             .sort_by_key(|(pair, _)| (order(pair.a), order(pair.b), pair.is_sensor));
     }
 
-    fn refresh_contacts(&mut self, rebase: Option<&[Entity]>) {
+    fn refresh_contacts(
+        &mut self,
+        rebase: Option<&[Entity]>,
+        ignored: &BTreeSet<(Entity, Entity)>,
+    ) {
         let adjusted = rebase.unwrap_or_default();
         let adjusted_set: EntityHashSet = adjusted.iter().copied().collect();
         // Probe for overlaps involving adjusted/exempt bodies, sensors, or kinematics.
@@ -5957,7 +6057,7 @@ impl BaryxWorld2d {
             }
             let still_allowed = self.pair_groups_and_joints_allow(pair.a, pair.b);
             if let Some(contact) = still_allowed
-                .then(|| self.collide_entity_pair(pair.a, pair.b, pair.is_sensor))
+                .then(|| self.collide_entity_pair(pair.a, pair.b, pair.is_sensor, ignored))
                 .flatten()
             {
                 updated_active.push(contact);
@@ -6052,23 +6152,14 @@ impl BaryxWorld2d {
                 {
                     continue;
                 }
-                // Do not fabricate solid contacts against one-way platforms (their pass-through
-                // side depends on motion/approach direction tracked during stepping).
+                // Only the solver may establish a new dynamic one-way latch.
                 if !is_sensor
-                    && (self
-                        .bodies
-                        .get(&a)
-                        .and_then(|e| e.collider.as_ref())
-                        .is_some_and(|c| c.one_way.is_some())
-                        || self
-                            .bodies
-                            .get(&b)
-                            .and_then(|e| e.collider.as_ref())
-                            .is_some_and(|c| c.one_way.is_some()))
+                    && !self.kinematic_solid_pair(a, b)
+                    && (self.is_one_way_entity(a) || self.is_one_way_entity(b))
                 {
                     continue;
                 }
-                if let Some(contact) = self.collide_entity_pair(a, b, is_sensor) {
+                if let Some(contact) = self.collide_entity_pair(a, b, is_sensor, ignored) {
                     discovered.insert((a, b, is_sensor), contact);
                 }
             }
@@ -6882,10 +6973,6 @@ impl BaryxWorld2d {
         let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
             return false;
         };
-        // `baryx-2d` never tracks or emits sensor-sensor pairs.
-        if ca.sensor && cb.sensor {
-            return false;
-        }
         let Some(tf_a) = self.storage.world().body_transform(ea.body_id) else {
             return false;
         };

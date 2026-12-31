@@ -191,6 +191,154 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
 }
 
 #[test]
+fn delta_referencing_evicted_revision_triggers_full_repair_then_deltas() {
+    let net = SimNetwork::new(37);
+    let tx = net.create_endpoint();
+    let rx = net.create_endpoint();
+    let clean = LinkProfile {
+        one_way_latency_us: 0,
+        jitter_us: 0,
+        ..LinkProfile::lan()
+    };
+    let (_, remote) = net.try_connect_pair(&tx, &rx, clean, clean).unwrap();
+    let mut table = SchemaTable::new();
+    let component = table.register(health()).unwrap();
+    let entity = key(8, 1);
+    let mut server = ServerRoom::new(table.clone(), Default::default());
+    server.mount_driver(tx);
+    let mut client = ClientRoom::new(
+        reelback_core::SingleSessionClient::new(rx.clone(), remote),
+        table,
+        Default::default(),
+    );
+    let mut original = None;
+    let mut deltas = 0;
+    let mut missing = false;
+    let mut repaired = false;
+    for step in 0..100u64 {
+        let now = Timestamp::from_millis(step * 16);
+        let _ = server.poll(now, PollBudget::default(), &mut vec![]);
+        let baseline = server
+            .in_game_peers()
+            .next()
+            .and_then(|(sid, _)| server.peer_replication(sid))
+            .and_then(|p| p.baseline(entity, component));
+        if let Some(base) = baseline.filter(|b| b.acked_history.is_some()) {
+            if original.is_none() {
+                original = Some(base.acked_rev);
+                // Withhold state ACKs so the sender continues to reference the initial full.
+                assert!(net.set_link_profile(
+                    &rx,
+                    remote,
+                    LinkProfile {
+                        random_loss_ppm: 1_000_000,
+                        ..clean
+                    }
+                ));
+            }
+            if !missing {
+                assert_eq!(Some(base.acked_rev), original);
+            }
+        }
+        if missing && !repaired {
+            assert!(baseline.unwrap().acked_history.is_none());
+        }
+        // Keep the initial revision in Reelback's every-fourth-tick server archive.
+        // Non-stride updates turn over the client's 32-entry ring independently.
+        let tick = CompletedTick(step * 4 + u64::from(original.is_some()));
+        let value = if original.is_none() {
+            100
+        } else if missing && !repaired {
+            133
+        } else {
+            101 + deltas
+        };
+        server
+            .upsert_component(entity, component, tick, &[1, value], false)
+            .unwrap();
+        server
+            .broadcast_tick(
+                tick,
+                now,
+                |_, _, visible, candidates| {
+                    visible.push((entity, ViewMask::ALL));
+                    candidates.push(PriorityCandidate {
+                        entity,
+                        component,
+                        view: ViewMask::ALL,
+                        base_relevance: 1500,
+                        spawn_gen: 0,
+                    });
+                },
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+        let mut events = vec![];
+        let _ = client.poll(now, PollBudget::default(), &mut events);
+        for event in events {
+            match event {
+                ClientRoomEvent::Connected { .. } => client.signal_in_game().unwrap(),
+                ClientRoomEvent::BaselineMissingSent {
+                    entity: e,
+                    component: c,
+                } => {
+                    assert_eq!((e, c), (entity, component));
+                    assert!(!missing);
+                    assert_eq!(deltas, 32);
+                    assert_eq!(
+                        client.latest_component_words(entity, component),
+                        Some(&[1, 132][..])
+                    );
+                    missing = true;
+                }
+                ClientRoomEvent::ComponentUpdated {
+                    encoding,
+                    words,
+                    rev,
+                    ..
+                } => {
+                    assert_eq!(words, [1, value]);
+                    let Some(base_rev) = original else {
+                        assert_eq!(encoding, StateEncoding::Full);
+                        continue;
+                    };
+                    if !missing {
+                        assert_eq!(encoding, StateEncoding::Delta);
+                        deltas += 1;
+                        if deltas == 32 {
+                            assert!(
+                                client
+                                    .component_words_at_rev(entity, component, base_rev)
+                                    .is_none()
+                            );
+                            assert!(net.set_link_profile(&rx, remote, clean));
+                        }
+                    } else if !repaired {
+                        assert_eq!(encoding, StateEncoding::Full);
+                        assert_eq!(words, [1, 133]);
+                        assert_eq!(
+                            client.component_words_at_rev(entity, component, rev),
+                            Some(&[1, 133][..])
+                        );
+                        repaired = true;
+                        deltas += 1;
+                    } else {
+                        assert_eq!(encoding, StateEncoding::Delta);
+                        assert_eq!(words, [1, 134]);
+                        return;
+                    }
+                }
+                ClientRoomEvent::Disconnected { reason } => {
+                    panic!("unexpected disconnect {reason:?}")
+                }
+                _ => {}
+            }
+        }
+    }
+    panic!("recovery stalled: deltas={deltas}, missing={missing}, repaired={repaired}");
+}
+
+#[test]
 fn simnet_delivers_real_duplicates_reordering_loss_and_ordered_recovery() {
     let net = SimNetwork::new(0x9281);
     let mut a = net.create_endpoint();

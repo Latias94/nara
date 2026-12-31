@@ -244,8 +244,8 @@ export function verifyLive({ scenario, native, phases, workers, state, pixels, v
   assert.equal(pinRejection, "QUIC_TLS_CERTIFICATE_UNKNOWN");
   assert.deepEqual(transports, scenario === "dw5_wt" ? ["WT", "WT", "WT"] : ["WS", "WT", "WS"]);
   assert.equal(native.rejected.code, 401);
-  assert.equal(end.authError, "AuthRejected(401)");
-  if (scenario === "dw5_wt") assert.equal(end.pinError, "TransportFault(1)");
+  assert.equal(end.authError, 401);
+  if (scenario === "dw5_wt") assert.equal(end.pinError, 1);
   const active = verifyWorkers(workers, transports);
   assert.equal(end.retired, 2);
   assert.deepEqual([before.tick, before.audio.emissions, before.audio.physicalStarts], [1, 1, 1]);

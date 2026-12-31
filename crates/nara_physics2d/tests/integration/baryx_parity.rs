@@ -1248,6 +1248,241 @@ fn baryx_2d_compound_partial_subshape_exit_keeps_contact_and_sensor_active() {
 }
 
 #[test]
+fn baryx_2d_motion_edits_preserve_native_contacts_without_duplicate_edges() {
+    for (from, to) in [
+        (RigidBody2d::Static, RigidBody2d::KinematicPosition),
+        (
+            RigidBody2d::KinematicPosition,
+            RigidBody2d::KinematicVelocity,
+        ),
+        (RigidBody2d::Dynamic, RigidBody2d::KinematicPosition),
+    ] {
+        for sensor in [false, true] {
+            let mut app = baryx_app();
+            let world = app.world_mut().unwrap();
+            world
+                .resource_mut::<PhysicsWorld2d>()
+                .set_gravity(Vec2::ZERO)
+                .unwrap();
+            let a = world
+                .spawn((from, Collider2d::circle(0.5), Transform::IDENTITY))
+                .id();
+            let b = world
+                .spawn((
+                    RigidBody2d::Dynamic,
+                    Collider2d::circle(0.5),
+                    Transform::from_xy(0.999, 0.),
+                ))
+                .id();
+            if sensor {
+                world.entity_mut(b).insert(Sensor2d);
+            }
+            let mut collisions = MessageCursor::default();
+            let mut sensors = MessageCursor::default();
+            for step in 0..3 {
+                if step == 1 {
+                    app.world_mut().unwrap().entity_mut(a).insert(to);
+                }
+                app.step_fixed(STEP).unwrap();
+                let world = app.world();
+                let contacts = world.resource::<PhysicsWorld2d>().contacts_with(a);
+                assert_eq!(
+                    contacts.len(),
+                    1,
+                    "{from:?} -> {to:?}, sensor={sensor}, step={step}"
+                );
+                assert_eq!(contacts[0].is_sensor, sensor);
+                let solid: Vec<_> = collisions
+                    .read(world.resource::<Messages<CollisionEvent2d>>())
+                    .collect();
+                let overlaps: Vec<_> = sensors
+                    .read(world.resource::<Messages<SensorEvent2d>>())
+                    .collect();
+                assert_eq!(solid.len(), usize::from(step == 0 && !sensor));
+                assert_eq!(overlaps.len(), usize::from(step == 0 && sensor));
+                assert!(
+                    solid
+                        .iter()
+                        .all(|e| matches!(e, CollisionEvent2d::Started { .. })
+                            && e.matches_pair(a, b))
+                );
+                assert!(overlaps.iter().all(|e| matches!(e, SensorEvent2d::Entered { .. }) && e.matches_pair(a,b)));
+            }
+        }
+    }
+}
+
+#[test]
+fn baryx_2d_two_sensors_survive_uniform_rebase_and_cross_instance_restore() {
+    fn scene(x: f32) -> (App, Entity, Entity) {
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, Physics2dPlugin::baryx()))
+            .unwrap();
+        app.insert_resource(FixedTime::new(STEP).unwrap()).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let a = world
+            .spawn((
+                RigidBody2d::Static,
+                Sensor2d,
+                Collider2d::circle(1.),
+                Transform::from_xy(x, 0.),
+            ))
+            .id();
+        let b = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                Sensor2d,
+                Collider2d::circle(1.),
+                Transform::from_xy(x + 1., 0.),
+            ))
+            .id();
+        (app, a, b)
+    }
+    let (mut app, a, b) = scene(130.);
+    let check = |app: &App| {
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        for entity in [a, b] {
+            let contacts = physics.contacts_with(entity);
+            assert_eq!(contacts.len(), 1);
+            assert!(contacts[0].is_sensor);
+        }
+        assert!(physics.contact_manifolds(a, b).is_empty());
+    };
+    app.step_fixed(STEP).unwrap();
+    check(&app);
+    let mut cursor = MessageCursor::default();
+    let mut events = cursor.read(app.world().resource::<Messages<SensorEvent2d>>());
+    assert!(matches!(events.next(), Some(SensorEvent2d::Entered { .. })));
+    assert!(events.next().is_none());
+    let world = app.world_mut().unwrap();
+    let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+    settings.rebase_threshold = 64.;
+    settings.grid_snap = 1.;
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(128., 0., 0.)));
+    app.update_with_delta(STEP / 2).unwrap();
+    assert_eq!(
+        app.world().resource::<WorldOriginOffset3d>().last_delta.x,
+        128.
+    );
+    check(&app);
+    app.step_fixed(STEP).unwrap();
+    check(&app);
+    assert_eq!(
+        cursor
+            .read(app.world().resource::<Messages<SensorEvent2d>>())
+            .count(),
+        0
+    );
+    let cp = app
+        .world()
+        .resource::<PhysicsWorld2d>()
+        .capture_checkpoint();
+    let (mut restored, c, d) = scene(2.);
+    assert_eq!((a, b), (c, d));
+    restored
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld2d>()
+        .try_restore_checkpoint(&cp)
+        .unwrap();
+    check(&restored);
+    restored.step_fixed(STEP).unwrap();
+    check(&restored);
+    assert!(
+        restored
+            .world()
+            .resource::<Messages<SensorEvent2d>>()
+            .is_empty()
+    );
+}
+
+#[test]
+fn baryx_2d_kinematic_one_way_contacts_use_the_moving_support_face() {
+    for angle in [0., FRAC_PI_2] {
+        let rotation = Quat::from_rotation_z(angle);
+        let outward = (rotation * nara_core::Vec3::Y).truncate();
+        for (side, ignore) in [(1., false), (-1., false), (1., true)] {
+            let mut app = baryx_app();
+            let world = app.world_mut().unwrap();
+            let platform = world
+                .spawn((
+                    RigidBody2d::Static,
+                    Collider2d::Box {
+                        half_extents: Vec2::new(2., 0.2),
+                    },
+                    OneWayCollider2d::default(),
+                    Transform {
+                        rotation,
+                        ..Transform::IDENTITY
+                    },
+                ))
+                .id();
+            let pose = |distance: f32| {
+                let p = outward * (distance * side);
+                Transform::from_xy(p.x, p.y)
+            };
+            let actor = world
+                .spawn((
+                    RigidBody2d::KinematicPosition,
+                    Collider2d::circle(0.5),
+                    pose(0.8),
+                ))
+                .id();
+            if ignore {
+                world.entity_mut(actor).insert(OneWayPassThrough2d {
+                    remaining_seconds: 0.,
+                    ignored_platforms: vec![platform],
+                });
+            }
+            app.step_fixed(STEP).unwrap();
+            let mut cursor = MessageCursor::default();
+            let landing = side > 0. && !ignore;
+            let path = if landing {
+                [0.68, 0.68, 0.69, 0.8]
+            } else {
+                [0.68, 0.1, -0.68, -0.8]
+            };
+            for (step, distance) in path.into_iter().enumerate() {
+                app.world_mut()
+                    .unwrap()
+                    .entity_mut(actor)
+                    .insert(pose(distance));
+                app.step_fixed(STEP).unwrap();
+                let physics = app.world().resource::<PhysicsWorld2d>();
+                let active = landing && step < 2;
+                assert_eq!(
+                    physics.contacts_with(actor).len(),
+                    usize::from(active),
+                    "angle={angle} side={side} ignore={ignore} step={step}"
+                );
+                assert_eq!(
+                    !physics.contact_manifolds(actor, platform).is_empty(),
+                    active
+                );
+                let mut events = cursor.read(app.world().resource::<Messages<CollisionEvent2d>>());
+                if landing && step == 0 {
+                    assert!(matches!(
+                        events.next(),
+                        Some(CollisionEvent2d::Started { .. })
+                    ));
+                }
+                if landing && step == 2 {
+                    assert!(matches!(
+                        events.next(),
+                        Some(CollisionEvent2d::Stopped { .. })
+                    ));
+                }
+                assert!(events.next().is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn baryx_2d_kinematic_contact_closes_when_both_bodies_become_static() {
     let mut app = baryx_app();
     let world = app.world_mut().unwrap();

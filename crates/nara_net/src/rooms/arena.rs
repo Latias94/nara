@@ -369,12 +369,64 @@ mod prediction {
             player: usize,
             peer: &HostManifest,
         ) -> Result<(), NetError> {
+            self.bind(id, player, peer, None)
+        }
+
+        /// Resume a reserved slot on a new authenticated session. The peer supplies the
+        /// settled prefix immediately before its first missing input. A missing or stale
+        /// prefix requires checkpoint recovery. Reelback checks the prior peer identity.
+        pub fn rebind_reconnecting_peer(
+            &mut self,
+            id: SessionId,
+            player: usize,
+            peer: &HostManifest,
+            first_missing: BeforeFrame,
+            anchor: CheckpointAnchor,
+        ) -> Result<(), NetError> {
+            self.bind(id, player, peer, Some((first_missing, anchor)))
+        }
+
+        fn bind(
+            &mut self,
+            id: SessionId,
+            player: usize,
+            peer: &HostManifest,
+            progress: Option<(BeforeFrame, CheckpointAnchor)>,
+        ) -> Result<(), NetError> {
             self.manifest.verify_compatible(peer)?;
             let room = self.room.as_mut().expect("open until drop");
             if !room.driver_mut().connected.contains(&id) {
                 return Err(transport(SendError::NotConnected));
             }
-            room.bind_peer_player(id, player).map_err(transport)?;
+            let result = if let Some((first_missing, anchor)) = progress {
+                let session = room.session();
+                let prefix = first_missing
+                    .checked_sub(1)
+                    .and_then(|frame| session.settled_log().prefix_at(frame.after_step()));
+                if anchor.basis != session.basis()
+                    || first_missing <= session.input_window_origin()
+                    || first_missing > session.current_frame()
+                    || prefix != Some((anchor.basis.token, anchor.running_prefix))
+                {
+                    return Err(NetError::Arena(Box::new(ArenaRoomError::NeedsResync(
+                        ResyncReason::InputGap,
+                    ))));
+                }
+                let slot = PlayerSlot::try_from(player)
+                    .map_err(|_| NetError::Arena(Box::new(ArenaRoomError::InvalidBinding)))?;
+                room.rebind_reconnecting_peer(id, slot, Some(first_missing))
+            } else {
+                room.bind_peer_player(id, player)
+            };
+            result.map_err(|error| match error {
+                ArenaRoomError::NeedsResync(reason) => {
+                    NetError::Arena(Box::new(ArenaRoomError::NeedsResync(reason)))
+                }
+                ArenaRoomError::InvalidBinding => {
+                    NetError::Arena(Box::new(ArenaRoomError::InvalidBinding))
+                }
+                other => transport(other),
+            })?;
             room.driver_mut().bound.insert(id);
             Ok(())
         }

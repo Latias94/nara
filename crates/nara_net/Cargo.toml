@@ -63,7 +63,7 @@ thiserror.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reelback-udp = { workspace = true, optional = true, features = ["std"] }
-reelback-ws = { workspace = true, optional = true }
+reelback-ws = { workspace = true, optional = true, features = ["webpki-roots"] }
 reelback-webtransport-native = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 

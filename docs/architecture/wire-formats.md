@@ -133,7 +133,8 @@ Session protocols require matching peers and carry no save migration guarantee.
 
 DW-5 native and portable core covers authenticated native UDP, simulated links and portable
 records. Browser transports and 8–64 player interoperability have separate exit criteria.
-The native endpoints use Reelback UDP with a pinned server public key, a pre-shared key and application authentication.
+Nara pins `reelback 0.2.0` and `verim 0.4.3`. Native `reelback-ws` uses rustls with `webpki-roots` for WSS.
+Native endpoints use Reelback UDP with a pinned server public key, a pre-shared key and application authentication.
 One poller routes fast input and state, reliable ordered control and reliable bulk transfers.
 Peer state belongs to a generational session. Reconnection requires fresh admission and baselines.
 
@@ -150,8 +151,11 @@ Never try a second decoder after a version failure. Peers must agree on the enti
 | Physics | u32 backend tag, f32 pixels per metre (zero when absent), four u64 capacities for bodies, shapes, pairs and pages |
 
 Mode A verifies the peer manifest before binding a player to an arena session. Mode B first
-sends Reelback's `0x47` plus the 32-byte schema fingerprint and waits for `0x48`
-(`InGameConfirmed`). The client then exchanges manifests over ordered application messages
+sends `0x47` plus the 32-byte readiness fingerprint over the protocol version, schemas and
+registered layouts. The ordered `InGameConfirmed` reply is exactly four u8 fields in order,
+`[0x48, ROOM_PROTOCOL_VERSION (1), target_buffer_ticks, max_future_ticks (1..=255)]`.
+The application `HostManifest` separately carries `SchemaTable::fingerprint()`.
+The client then exchanges manifests over ordered application messages
 (`0x58`). The server admits a session after verification and successful reply enqueue.
 Mode C can bind the BLAKE3 manifest digest to the application ticket via `ManifestAuth`.
 Relay updates carry authority epoch, state sequence and teleport epoch. The self-contained
@@ -176,7 +180,13 @@ available path budget after room framing. Retry the same sample on backpressure.
 
 ### Authoritative replication
 
-Reelback 0.2 state batches use a 14-byte header with tag `0x54`, a u8 record count,
+With `PiggybackOnState`, a fast-lane datagram may start with a 36-byte input ACK prefix
+including tag `0x55`, followed immediately at offset 36 by the entire `0x54` batch. The prefix
+contains the tag, a u8 contiguous-tick presence flag, u64 contiguous tick (zero if absent),
+u64 bitmap, i16 clock error, u64 simulation tick and u64 feedback sequence, little-endian.
+Reliable fallback keeps the ACK separate from the latest-state batch.
+
+Reelback 0.2.0 state batches use a 14-byte header with tag `0x54`, a u8 record count,
 u32 batch ID and u64 completed tick. A record identifies an entity by session slot or by
 its full network ID, incarnation and spawn generation. Variable-length integers encode the
 schema and apply group, current revision, optional baseline distance and payload length.

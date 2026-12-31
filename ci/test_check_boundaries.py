@@ -1016,7 +1016,7 @@ class NetworkBoundaryTests(unittest.TestCase):
         features = args[args.index("--features") + 1]
         dependencies = self.core | {"nara_net"}
         if features == "ws":
-            return dependencies | (set() if wasm else {"reelback-ws", "reelback-driver-tokio", "tokio", "tokio-tungstenite"})
+            return dependencies | (set() if wasm else {"reelback-ws", "reelback-driver-tokio", "tokio", "tokio-tungstenite", "rustls", "webpki-roots"})
         if features == "webtransport":
             return dependencies | (set() if wasm else {"reelback-webtransport-native", "reelback-driver-tokio", "tokio", "wtransport", "quinn"})
         if features != "rooms":
@@ -1029,6 +1029,8 @@ class NetworkBoundaryTests(unittest.TestCase):
         return dependencies
 
     def facade_graph(self, *args):
+        if args[1] == "nara_net":
+            return {"reelback-ws": {"webpki-roots"}}
         selection = args[args.index("--features") + 1]
         return dict.fromkeys(("nara", "nara_core", "nara_reflect", "nara_ecs", "nara_app",
                               "nara_input", "nara_physics2d", "nara_physics3d",
@@ -1055,7 +1057,8 @@ class NetworkBoundaryTests(unittest.TestCase):
                 expected.add((("--no-default-features", "--features", "ws", *target), "normal,build"))
                 expected.add((("--no-default-features", "--features", "webtransport", *target), "normal,build"))
         self.assertEqual(net_calls, expected)
-        self.assertEqual({call.args[4:] for call in features.call_args_list}, {
+        features.assert_any_call("-p", "nara_net", "--no-default-features", "--features", "ws")
+        self.assertEqual({call.args[4:] for call in features.call_args_list if call.args[1] == "nara"}, {
             (selection, *target) for selection in self.facade_features for target in self.targets
         })
         self.assertEqual({call.args[2:] for call in graph.call_args_list
@@ -1126,6 +1129,15 @@ class NetworkBoundaryTests(unittest.TestCase):
                 for name in (*native, "tokio", "tokio-tungstenite", "wtransport", "quinn", "quinn-proto",
                              "quinn-udp", "tungstenite", "str0m"):
                     self.assert_mutation_rejected(options, name)
+
+    def test_native_ws_requires_driver_roots_and_tls_packages(self):
+        args = ("-p", "nara_net", "--no-default-features", "--features", "ws")
+        for package in ("rustls", "webpki-roots"):
+            self.assert_mutation_rejected(args, package, remove=True)
+        with (patch.object(check_boundaries, "packages", side_effect=self.graph),
+              patch.object(check_boundaries, "resolved_features", return_value={"reelback-ws": set()}),
+              self.assertRaisesRegex(SystemExit, "reelback-ws/webpki-roots")):
+            check_boundaries.check_network_boundaries()
 
     def test_facade_rejects_missing_or_excess_net_features_and_web_sys(self):
         for selection, problem in (

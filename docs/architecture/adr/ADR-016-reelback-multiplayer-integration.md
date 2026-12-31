@@ -20,11 +20,11 @@ leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`
   rollback session and replication modules outright. `nara_net` (`#![forbid(unsafe_code)]`, GPU-,
   window-, Fret-, editor-, `web-sys`-, and production-`nara_ai`-free) builds directly on crates.io
   `reelback`, `reelback-core`, `reelback-relay`, `reelback-trace`, and native-only `reelback-udp`
-  (`=0.1.0`, `default-features = false`).
+  (`=0.2.0`, `default-features = false`). Native `nara_net/ws` enables `reelback-ws/webpki-roots` for rustls WSS.
 - `postcard` and `nara_reflect/postcard` are narrowed strictly to `nara_net/rollback` so bare
   `nara_net` and `rooms` remain lightweight. Stock profiles (`default`, `headless`, `2d`, `3d`,
   `full-2d`, `full-3d`) and both reference games exclude `nara_net` and `reelback*`.
-- All three lockfiles preserve unique crates.io `wgpu = "=30.0.2"`, `verim = "0.4.1"`,
+- All three lockfiles preserve unique crates.io `wgpu = "=30.0.2"`, `verim = "0.4.3"`,
   `wasm-bindgen = "0.2.131"`, and `web-sys = "0.3.108"`, verified by `ci/check_boundaries.py` and
   `cargo deny --workspace --locked check` (with scoped `CDLA-Permissive-2.0` admission for
   `webpki-roots` used by `reelback-ws`).
@@ -55,7 +55,8 @@ leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`
 ### Three-Mode Topologies, Presentation Isolation, Headless MCP Telemetry & Vertical Slice
 
 - **Mode A (`ArenaHost`)**: Single-poller demux over `ArenaRoom` + `RollbackBackend` + `HostManifest`
-  handshake + `SettlementCoordinator` + RAII `into_session().close(&mut sim)`.
+  handshake + authenticated reconnect with a matching checksum basis and settled prefix at the
+  first missing frame (otherwise checkpoint resync) + `SettlementCoordinator` + RAII `into_session().close(&mut sim)`.
 - **Mode B (`AuthorityServerHost`/`AuthorityClientHost`)**: `ServerRoom`/`ClientRoom` + bounded
   `AuthorityCutV1` (1–64 shards, 32-cut cap resync escalation) + `AuthoritativeSession`
   + `execute_authoritative_reconcile` (`EffectReconcile::Custom`) +
@@ -75,6 +76,12 @@ leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`
   4×5 naturally settled Baryx 3D sleeping stacks (`0` wakes on `SkipNoOp`), `576/576` exactly-once AI
   settled effects, real `reelback-udp` loopback, 30/60/144 Hz vs headless parity, and exact 1-tick
   localization at Nara tick 137 (`CompletedTick(136)`).
+
+Mode B sends `0x47` and a 32-byte readiness fingerprint binding protocol version, schema and layouts.
+The four-byte reply is `[0x48, version, target_buffer_ticks, max_future_ticks]`. The later
+`HostManifest` carries the schema table fingerprint separately. Under `PiggybackOnState` a
+36-byte input ACK prefix starting with `0x55` can precede the full `0x54` batch.
+See [wire formats](../wire-formats.md) for field sizes and fallback behavior.
 
 ## Browser Transport & Remaining Deferred Scope (Wave 120 Update)
 

@@ -283,6 +283,7 @@ mod chaos {
                     ) {
                         report.rollback_count += 1
                     }
+                    session.prune_confirmed_effects();
                     let local = (session.current_frame().get() - start.get()) as usize;
                     if local == self.ticks && first == self.ticks {
                         break;
@@ -307,6 +308,7 @@ mod chaos {
                         session
                             .execute_advance(&mut sim, predictor, &mut NoopTelemetrySink)
                             .map_err(fail)?;
+                        session.prune_confirmed_effects();
                     }
                 }
                 let mut samples = vec![];
@@ -340,10 +342,12 @@ mod tests {
         value: u64,
         fault: bool,
         corrupt_restore: bool,
+        payload: std::rc::Rc<Vec<u8>>,
+        peak: std::rc::Rc<std::cell::Cell<usize>>,
     }
     impl RollbackBackend for Counter {
         type Snapshot = (u64, u64);
-        type Effect = ();
+        type Effect = std::rc::Rc<Vec<u8>>;
         type Error = NetError;
         type Input = u32;
         fn tick(&self) -> Result<BeforeFrame, NetError> {
@@ -364,9 +368,20 @@ mod tests {
             &mut self,
             f: BeforeFrame,
             i: &[u32],
-            _: &mut StepContext<'_, ()>,
+            ctx: &mut StepContext<'_, Self::Effect>,
         ) -> Result<(), NetError> {
             assert_eq!(f.get(), self.tick);
+            ctx.emit(
+                EntityKey::try_from_raw(1, 1).unwrap(),
+                0,
+                self.payload.clone(),
+            );
+            // A replay temporarily stages a replacement journal alongside the old one.
+            // Measure retained payloads after reconciliation, at each live step.
+            if ctx.pass() == SimulationPass::Live {
+                let live = std::rc::Rc::strong_count(&self.payload) - 1;
+                self.peak.set(self.peak.get().max(live));
+            }
             if self.corrupt_restore {
                 self.value = 0;
             }
@@ -404,6 +419,24 @@ mod tests {
                 .planned_restores,
             23
         );
+    }
+    #[test]
+    #[cfg(feature = "simnet")]
+    fn chaos_retains_only_prediction_window_effects() {
+        let peak = std::rc::Rc::new(std::cell::Cell::new(0));
+        let inputs = rows();
+        let report = SyncTest::new(52, inputs.len())
+            .run_chaos(
+                || Counter {
+                    peak: peak.clone(),
+                    payload: std::rc::Rc::new(vec![42; 1024]),
+                    ..Default::default()
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert!(report.rollback_count > 0);
+        assert!((2..=12).contains(&peak.get()), "peak {}", peak.get());
     }
     #[test]
     fn clean_360_ticks() {

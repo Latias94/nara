@@ -10,8 +10,8 @@ use nara::{
 use nara_net::{
     drivers::BulkSnapshot,
     reelback_core::{
-        AdvanceOutcome, ArenaRoomEvent, BeforeFrame, CheckpointAnchor, CompletedTick,
-        DisconnectReason, ReconnectPolicy, SessionId, Timestamp,
+        AdvanceOutcome, ArenaRoomEvent, AuthRejectReason, BeforeFrame, CheckpointAnchor,
+        CompletedTick, DisconnectReason, ReconnectPolicy, SessionId, Timestamp, TransportFaultKind,
     },
     rollback::RollbackFrameBudget,
     rooms::ArenaRosterPolicy,
@@ -61,7 +61,7 @@ struct Config {
     pin: [u8; 32],
     token: [u8; 32],
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 enum Stage {
     Pin,
     Auth,
@@ -84,8 +84,8 @@ struct Client {
     page: BrowserVisibility,
     attempt: Option<BrowserVisibilityHandle>,
     id: Option<SessionId>,
-    pin_error: Option<String>,
-    auth_error: Option<String>,
+    pin_error: Option<u16>,
+    auth_error: Option<u16>,
     retired: u32,
     remote: [bool; END as usize],
     correction: bool,
@@ -217,12 +217,18 @@ impl Client {
             match event {
                 ArenaRoomEvent::PeerDisconnected { reason, .. } => {
                     let next = match (self.stage, reason) {
-                        (Stage::Pin, DisconnectReason::TransportFault(1)) => {
-                            self.pin_error = Some(format!("{reason:?}"));
+                        (
+                            Stage::Pin,
+                            DisconnectReason::TransportFault(TransportFaultKind::ConnectFailed),
+                        ) => {
+                            self.pin_error = Some(reason.wire_code());
                             Stage::Auth
                         }
-                        (Stage::Auth, DisconnectReason::AuthRejected(401)) => {
-                            self.auth_error = Some(format!("{reason:?}"));
+                        (
+                            Stage::Auth,
+                            DisconnectReason::AuthRejected(AuthRejectReason::Custom(401)),
+                        ) => {
+                            self.auth_error = Some(reason.wire_code());
                             Stage::Dial
                         }
                         _ => panic!("unexpected disconnect {:?} {reason:?}", self.stage),
@@ -232,7 +238,7 @@ impl Client {
                     (self.room, self.page) = self.config.dial(next);
                     return;
                 }
-                ArenaRoomEvent::PeerConnected { session_id } => {
+                ArenaRoomEvent::PeerConnected { session_id, .. } => {
                     assert_eq!(self.stage, Stage::Dial);
                     assert_eq!(self.retired, 2);
                     self.room
@@ -335,7 +341,7 @@ impl Client {
             }) = &self.complete
         {
             assert_eq!(*tick, END - 1);
-            assert_eq!(s.frontier().committed, Some(CompletedTick(*tick)));
+            assert_eq!(s.frontier().committed(), Some(CompletedTick(*tick)));
             assert_eq!(s.settled_log().running_prefix(), *prefix);
             let local = digest(&self.room);
             assert_eq!(&local, expected);
@@ -419,7 +425,7 @@ fn step(
             if prior == 1 {
                 assert!(client.replay > 0 && client.correction);
                 assert_eq!(
-                    client.room.session().frontier().committed,
+                    client.room.session().frontier().committed(),
                     Some(CompletedTick(0))
                 );
                 ledger.settle_confirmed(1, &mut mixer, &clips).unwrap();
@@ -437,8 +443,8 @@ impl Client {
         let stats = ledger.snapshot();
         let s = self.room.session();
         let proof = json!({
-            "stage": format!("{:?}", self.stage), "tick": race.tick, "meters": race.meters,
-            "committed": s.frontier().committed.map(|v| v.get()),
+            "stage": self.stage, "tick": race.tick, "meters": race.meters,
+            "committed": s.frontier().committed().map(|v| v.get()),
             "pinError": self.pin_error, "authError": self.auth_error, "retired": self.retired,
             "mispredicted": self.correction, "replaySteps": self.replay,
             "maxSteps": self.max_steps, "maxReplay": self.max_replay,

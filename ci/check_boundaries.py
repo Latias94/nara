@@ -379,8 +379,12 @@ def check_network_boundaries():
             check_dependencies(
                 "nara_net", re.compile(ws_bans),
                 "--no-default-features", "--features", "ws", *target,
-                required=(*NET_CORE, *(() if wasm else ("reelback-ws", "reelback-driver-tokio", "tokio", "tokio-tungstenite"))),
+                required=(*NET_CORE, *(() if wasm else ("reelback-ws", "reelback-driver-tokio", "tokio", "tokio-tungstenite", "rustls", "webpki-roots"))),
             )
+            if not wasm:
+                features = resolved_features("-p", "nara_net", "--no-default-features", "--features", "ws", *target)
+                if "webpki-roots" not in features.get("reelback-ws", ()):
+                    raise SystemExit("native nara_net/ws requires reelback-ws/webpki-roots")
             wt_bans = NET_HOST_PACKAGES + (
                 f"|{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
                 if wasm
@@ -2675,7 +2679,7 @@ GAMEPLAY_BANS = re.compile(
 )
 # Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (811, "c5778984d44b5cb267c08c54b13fb4a71ddd312ae597ca1f6e1497f1fac23f82"),
+    "Cargo.lock": (814, "f3f10c20d2f0c4aee2a55ac6824bc3fb92f25a6d8811e3ee135cd20b5ad84c68"),
     # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
     "reference-game/Cargo.lock": (533, "70c8779ac313d995910adce5d245fad9d70e5fe10086486501af8b6dd8321c5b"),
     "reference-game-3d/Cargo.lock": (552, "58ba289986af1ff8b098e07b384d06c1624429e47ad52fdc54200ece0bb76e91"),

@@ -101,7 +101,7 @@ fn serve<D: TransportDriver>(driver: FramedEndpoint<D>) {
         let poll = host.poll(now, Default::default());
         for event in poll.events {
             match event {
-                ArenaRoomEvent::PeerConnected { session_id } => {
+                ArenaRoomEvent::PeerConnected { session_id, .. } => {
                     assert!(peer.replace(session_id).is_none());
                     host.bind_peer_player(session_id, 1, &manifest()).unwrap();
                 }
@@ -167,7 +167,7 @@ fn serve<D: TransportDriver>(driver: FramedEndpoint<D>) {
         if frame + 1 == END {
             assert!(received.iter().all(|v| *v));
             assert_eq!(
-                host.session().frontier().committed,
+                host.session().frontier().committed(),
                 Some(CompletedTick(END - 1))
             );
             let digest = digest(&host);
