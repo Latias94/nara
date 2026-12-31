@@ -743,7 +743,7 @@ fn check_offscreen_runner(gpu: GpuContext) {
                 );
                 trace.record_gpu_span(span);
             }
-            let json = trace.to_chrome_trace_json();
+            let json = trace.to_chrome_trace_json().unwrap();
             assert!(json.contains(r#""name":"offscreen CPU","cat":"cpu","ph":"X""#));
             assert!(
                 json.contains(

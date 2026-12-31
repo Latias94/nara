@@ -110,7 +110,7 @@ mod tests {
         }
         assert_eq!(recorder.dropped_events(), 900_000);
         assert_eq!(lock(&recorder.0.events).events.len(), 100_000);
-        let json = recorder.try_to_chrome_trace_json().unwrap();
+        let json = recorder.to_chrome_trace_json().unwrap();
         assert!(json.contains(r#""ts":900000"#));
         assert!(!json.contains(r#""ts":899999"#));
     }
@@ -159,7 +159,7 @@ mod tests {
             recorder.record_counter("large", "test", 1, &[("text", TraceValue::Text(&text))]);
             recorder
         };
-        let json = trace(usize::MAX).to_chrome_trace_json();
+        let json = trace(usize::MAX).to_chrome_trace_json().unwrap();
         for limit in [0, 128, json.len() - 1] {
             let recorder = trace(limit);
             assert_eq!(
@@ -167,7 +167,7 @@ mod tests {
                 ErrorKind::FileTooLarge
             );
             assert_eq!(
-                recorder.try_to_chrome_trace_json().unwrap_err().kind(),
+                recorder.to_chrome_trace_json().unwrap_err().kind(),
                 ErrorKind::FileTooLarge
             );
             unchanged();

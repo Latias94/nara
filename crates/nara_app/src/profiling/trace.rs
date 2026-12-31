@@ -152,19 +152,14 @@ impl ChromeTraceRecorder {
         lock(&self.0.events).dropped
     }
 
-    /// Returns an empty string on export failure. Use the fallible variant to report the cause.
-    pub fn to_chrome_trace_json(&self) -> String {
-        self.try_to_chrome_trace_json().unwrap_or_default()
-    }
-
     fn export(&self, write: impl FnOnce(&EventRing, usize) -> io::Result<()>) -> io::Result<()> {
         // Copy only Arc handles. Even opening the staging file happens after unlock.
         let snapshot = lock(&self.0.events).clone();
         write(&snapshot, self.0.max_export_bytes)
     }
 
-    /// Returns FileTooLarge if the serialized trace would exceed the export budget.
-    pub fn try_to_chrome_trace_json(&self) -> io::Result<String> {
+    /// Returns `ErrorKind::FileTooLarge` if the serialized trace would exceed the export budget.
+    pub fn to_chrome_trace_json(&self) -> io::Result<String> {
         let mut output = Vec::new();
         self.export(|snapshot, limit| snapshot.write_json(&mut output, limit))?;
         Ok(String::from_utf8(output).expect("trace is UTF-8"))
@@ -266,7 +261,7 @@ fn export_releases_ring_before_writing_and_flushing() {
     recorder
         .export(|snapshot, limit| snapshot.write_json(Writer(recorder.clone(), false), limit))
         .unwrap();
-    assert!(recorder.to_chrome_trace_json().contains("during"));
+    assert!(recorder.to_chrome_trace_json().unwrap().contains("during"));
 }
 
 struct TraceEvent<'a> {
