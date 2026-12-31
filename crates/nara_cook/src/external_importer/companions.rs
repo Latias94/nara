@@ -1,7 +1,9 @@
 //! Snapshot and verify project companion reads across the process boundary.
 use super::*;
 use nara_asset::{AssetMeta, ImportDependencyIo, MAX_META_BYTES};
-use nara_core::fs::{FileIdentity, is_link};
+use nara_core::fs::FileIdentity;
+use std::io::Read;
+
 const MAX_PRE_SNAPSHOT_FILES: usize = 256;
 const MAX_PRE_SNAPSHOT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PRE_SNAPSHOT_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
@@ -17,11 +19,13 @@ pub(super) fn record(
     // Honest companion caching (ADR-005): validate every declared companion is confined to the
     // project asset root without links, hash it into the dependency manifest, and refuse to
     // cache runs where any companion or sidecar was modified after tool execution began.
+    if dependencies.is_empty() {
+        return Ok(());
+    }
+    let dep_io = ctx.dependency_io().ok_or(ImportError::NoProjectSource)?;
+    let root = SafeDir::open_for_lookup(project_root.as_path())?;
     let mut companion_bytes = MAX_BUNDLE;
     let mut seen_companions = BTreeSet::new();
-    let project_safe_root = (!dependencies.is_empty())
-        .then(|| SafeDir::open_for_lookup(project_root.as_path()))
-        .transpose()?;
     for dependency in dependencies {
         let dep_str = dependency
             .to_str()
@@ -37,25 +41,23 @@ pub(super) fn record(
                 "companion path must be a relative portable path inside the project asset root",
             ));
         }
-        if !seen_companions.insert(dep_str.to_owned()) {
+        let project_rel = resolve_companion_project_path(&dep_io, dep_str)
+            .ok_or_else(|| invalid("companion path escapes project asset root"))?;
+        if !seen_companions.insert(project_rel.clone()) {
             continue;
         }
         let id = ctx.resolve_relative_path(dep_str)?;
         let (bytes, observed_meta) = ctx.read_dependency_source_with_meta(id, companion_bytes)?;
-        companion_bytes = companion_bytes.saturating_sub(bytes.len());
-        if let (Some(safe_root), Some(dep_io)) = (&project_safe_root, ctx.dependency_io()) {
-            let project_rel = resolve_companion_project_path(&dep_io, dep_str)
-                .ok_or_else(|| invalid("companion path escapes project asset root"))?;
-            verify_companion_stability(
-                safe_root,
-                &project_rel,
-                &bytes,
-                &observed_meta,
-                pre_snapshot.get(project_rel.as_str()),
-                exec_started,
-                &dep_io,
-            )?;
-        }
+        companion_bytes -= bytes.len();
+        verify_companion_stability(
+            &root,
+            &project_rel,
+            &bytes,
+            &observed_meta,
+            pre_snapshot.get(&project_rel),
+            exec_started,
+            &dep_io,
+        )?;
     }
 
     Ok(())
@@ -86,88 +88,82 @@ fn resolve_companion_project_path(dep_io: &ImportDependencyIo, relative: &str) -
     })
 }
 
-fn open_safe_project_file(root: &SafeDir, rel: &str) -> io::Result<fs::File> {
-    let path = VfsPath::new(rel)?;
-    let (parents, name) = path
-        .as_str()
-        .rsplit_once('/')
-        .unwrap_or(("", path.as_str()));
-    let mut dir = None;
-    for part in parents.split_terminator('/') {
-        dir = Some(dir.as_ref().unwrap_or(root).open_dir(part)?);
-    }
-    dir.as_ref().unwrap_or(root).open_file(name)
+#[derive(PartialEq, Eq)]
+struct FileSnapshot {
+    identity: FileIdentity,
+    modified: SystemTime,
+    content: hash::Hash,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct PreSpawnCompanionSnapshot {
-    identity: FileIdentity,
-    len: u64,
-    mtime: Option<SystemTime>,
-    content_hash: Option<hash::Hash>,
-    sidecar_identity: FileIdentity,
-    sidecar_mtime: Option<SystemTime>,
-    sidecar_hash: hash::Hash,
+    source: FileSnapshot,
+    sidecar: FileSnapshot,
+}
+
+fn fingerprint(file: fs::File, limit: u64, remaining: &mut u64) -> io::Result<FileSnapshot> {
+    let meta = file.metadata()?;
+    let len = meta.len();
+    if len > limit || len > *remaining {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    // Charge attempted reads too. A short read must never refund a speculative scan.
+    *remaining -= len;
+    let identity = FileIdentity::of(&file)?;
+    let modified = meta.modified()?;
+    let mut hash = hash::Hasher::new();
+    if io::copy(&mut file.take(len + 1), &mut hash)? != len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "companion length changed during read",
+        ));
+    }
+    Ok(FileSnapshot {
+        identity,
+        modified,
+        content: hash.finalize(),
+    })
+}
+
+fn snapshot(
+    root: &SafeDir,
+    relative: &str,
+    source_limit: u64,
+    remaining: &mut u64,
+) -> io::Result<PreSpawnCompanionSnapshot> {
+    let path = VfsPath::new(relative)?;
+    let (parent, name) = relative_parent(root, &path)?;
+    // Both regular files must come from the same open directory, even across a rename.
+    let parent = parent.as_ref().unwrap_or(root);
+    let source = parent.open_file(name)?;
+    let sidecar = parent.open_file(&format!("{name}.meta"))?;
+    Ok(PreSpawnCompanionSnapshot {
+        source: fingerprint(source, source_limit, remaining)?,
+        sidecar: fingerprint(sidecar, MAX_META_BYTES as u64, remaining)?,
+    })
 }
 
 pub(super) fn capture_pre_spawn_companions(
     project_root: &CanonicalPath,
     dep_io: &ImportDependencyIo,
 ) -> BTreeMap<String, PreSpawnCompanionSnapshot> {
-    let Ok(safe_root) = SafeDir::open_for_lookup(project_root.as_path()) else {
-        return BTreeMap::new();
-    };
+    // The tool has not declared its inputs yet. Missing evidence disables caching only
+    // if the tool later declares that path. Unrelated files never block an import.
     let mut snapshots = BTreeMap::new();
-    let mut remaining_bytes = MAX_PRE_SNAPSHOT_TOTAL_BYTES;
+    let Ok(root) = SafeDir::open_for_lookup(project_root.as_path()) else {
+        return snapshots;
+    };
+    let mut remaining = MAX_PRE_SNAPSHOT_TOTAL_BYTES;
+    // The catalogue iterates in deterministic project-relative path order.
     for path in dep_io.catalog_paths().take(MAX_PRE_SNAPSHOT_FILES) {
-        let rel = path.as_str();
-        let Ok(mut file) = open_safe_project_file(&safe_root, rel) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        if !meta.is_file() || is_link(&meta) {
-            continue;
+        if let Ok(pair) = snapshot(
+            &root,
+            path.as_str(),
+            MAX_PRE_SNAPSHOT_FILE_BYTES,
+            &mut remaining,
+        ) {
+            snapshots.insert(path.as_str().to_owned(), pair);
         }
-        let Ok(identity) = FileIdentity::of(&file) else {
-            continue;
-        };
-        let Ok(mut sidecar) = open_safe_project_file(&safe_root, &format!("{rel}.meta")) else {
-            continue;
-        };
-        let Ok(sidecar_meta) = sidecar.metadata() else {
-            continue;
-        };
-        if !sidecar_meta.is_file() || is_link(&sidecar_meta) {
-            continue;
-        }
-        let Ok(sidecar_identity) = FileIdentity::of(&sidecar) else {
-            continue;
-        };
-        let Ok(sidecar_bytes) = read_bounded(&mut sidecar, MAX_META_BYTES) else {
-            continue;
-        };
-        let len = meta.len();
-        let content_hash = if len <= MAX_PRE_SNAPSHOT_FILE_BYTES && len <= remaining_bytes {
-            read_bounded(&mut file, len as usize).ok().map(|bytes| {
-                remaining_bytes = remaining_bytes.saturating_sub(bytes.len() as u64);
-                hash::hash_bytes(&bytes)
-            })
-        } else {
-            None
-        };
-        snapshots.insert(
-            rel.to_owned(),
-            PreSpawnCompanionSnapshot {
-                identity,
-                len,
-                mtime: meta.modified().ok(),
-                content_hash,
-                sidecar_identity,
-                sidecar_mtime: sidecar_meta.modified().ok(),
-                sidecar_hash: hash::hash_bytes(&sidecar_bytes),
-            },
-        );
     }
     snapshots
 }
@@ -181,64 +177,87 @@ fn verify_companion_stability(
     exec_started: SystemTime,
     dep_io: &ImportDependencyIo,
 ) -> Result<(), ExternalToolError> {
-    let mut file = open_safe_project_file(root, project_rel)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || is_link(&meta) {
-        return Err(ExternalToolError::Invalid(
-            "companion dependency must be a regular file".into(),
-        ));
-    }
-    if meta.len() != observed_bytes.len() as u64 {
+    // Stream the second read rather than duplicating a potentially 256 MiB buffer.
+    let limit = observed_bytes.len() as u64;
+    let mut remaining = limit + MAX_META_BYTES as u64;
+    let current = snapshot(root, project_rel, limit, &mut remaining)?;
+    if current.source.content != hash::hash_bytes(observed_bytes) {
         return Err(ExternalToolError::Invalid(
             "companion dependency changed during import".into(),
         ));
     }
-    let mut sidecar = open_safe_project_file(root, &format!("{project_rel}.meta"))?;
-    let sidecar_meta = sidecar.metadata()?;
-    if !sidecar_meta.is_file() || is_link(&sidecar_meta) {
-        return Err(ExternalToolError::Invalid(
-            "companion sidecar must be a regular file".into(),
-        ));
-    }
-    let rechecked = read_bounded(&mut file, observed_bytes.len())?;
-    let observed_hash = hash::hash_bytes(observed_bytes);
-    if hash::hash_bytes(&rechecked) != observed_hash {
-        return Err(ExternalToolError::Invalid(
-            "companion dependency changed during import".into(),
-        ));
-    }
-    let sidecar_bytes = read_bounded(&mut sidecar, MAX_META_BYTES)?;
-    let observed_meta_hash = hash::hash_bytes(observed_meta.as_ron().as_bytes());
-    if hash::hash_bytes(&sidecar_bytes) != observed_meta_hash {
+    if current.sidecar.content != hash::hash_bytes(observed_meta.as_ron().as_bytes()) {
         return Err(ExternalToolError::Invalid(
             "companion sidecar changed during import".into(),
         ));
     }
-    // Fail closed if the filesystem cannot report mtime, and treat `mtime >= exec_started`
-    // (inclusive) as potentially concurrent with tool execution under coarse mtime ticks.
-    let companion_mtime = meta.modified().ok();
-    let sidecar_mtime = sidecar_meta.modified().ok();
-    let companion_modified = companion_mtime.is_none_or(|mtime| mtime >= exec_started);
-    let sidecar_modified = sidecar_mtime.is_none_or(|mtime| mtime >= exec_started);
-    let pre_snapshot_changed = match pre_snapshot {
-        Some(pre) => {
-            let file_id = FileIdentity::of(&file).ok();
-            let sidecar_id = FileIdentity::of(&sidecar).ok();
-            file_id != Some(pre.identity)
-                || meta.len() != pre.len
-                || companion_mtime != pre.mtime
-                || pre.content_hash.is_some_and(|prev| prev != observed_hash)
-                || sidecar_id != Some(pre.sidecar_identity)
-                || sidecar_mtime != pre.sidecar_mtime
-                || observed_meta_hash != pre.sidecar_hash
-        }
-        None => false,
-    };
-    if companion_modified || sidecar_modified || pre_snapshot_changed {
-        // The companion or its sidecar changed (or cannot be proven unchanged) during tool
-        // execution, so the helper may have observed different bytes than the host hashed
-        // afterward. Refuse NIC1 cache publication for this run (ADR-005).
+    // A missing preflight hash (including a budget miss) cannot be replaced by an old
+    // timestamp. Equal timestamps are also ambiguous on coarse-grained filesystems.
+    if pre_snapshot != Some(&current)
+        || current.source.modified >= exec_started
+        || current.sidecar.modified >= exec_started
+    {
         dep_io.invalidate_observations();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_asset::{AssetPathScope, AssetSourcePath};
+
+    #[test]
+    fn only_complete_pre_spawn_evidence_allows_cache_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = AssetMeta::from_ron(
+            r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000002",importer:"nara.raw",settings:())"#,
+        ).unwrap();
+        fs::write(dir.path().join("words.bin"), b"alpha").unwrap();
+        fs::write(dir.path().join("words.bin.meta"), meta.as_ron()).unwrap();
+        let root = SafeDir::open_for_lookup(dir.path()).unwrap();
+        let io = ImportDependencyIo::new(
+            Default::default(),
+            AssetPathScope::ROOT,
+            &AssetSourcePath::new("entry.txt").unwrap(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let mut budget = 5;
+        assert!(snapshot(&root, "words.bin", 5, &mut budget).is_err());
+        assert_eq!(budget, 0);
+        let mut budget = 5 + meta.as_ron().len() as u64;
+        let pre = snapshot(&root, "words.bin", 5, &mut budget).unwrap();
+        assert_eq!(budget, 0);
+        let started = pre.source.modified.max(pre.sidecar.modified) + Duration::from_secs(1);
+        for evidence in [Some(&pre), None] {
+            let (result, manifest) = io.observe_dependencies(|source| {
+                verify_companion_stability(
+                    &root,
+                    "words.bin",
+                    b"alpha",
+                    &meta,
+                    evidence,
+                    started,
+                    &source,
+                )
+            });
+            result.unwrap();
+            assert_eq!(manifest.is_some(), evidence.is_some());
+        }
+        fs::write(dir.path().join("words.bin"), b"bravo").unwrap();
+        let (result, manifest) = io.observe_dependencies(|source| {
+            verify_companion_stability(
+                &root,
+                "words.bin",
+                b"bravo",
+                &meta,
+                Some(&pre),
+                started,
+                &source,
+            )
+        });
+        result.unwrap();
+        assert!(manifest.is_none());
+    }
 }

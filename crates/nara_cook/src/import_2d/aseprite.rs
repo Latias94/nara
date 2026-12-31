@@ -1,4 +1,4 @@
-use super::{Import2dError, Invalid, dimensions, parse_bounded};
+use super::{Import2dError, Invalid, JsonBudget, dimensions};
 use nara_core::Vec2;
 use nara_sprite_anim::{
     Clip, ClipError, Frame, FrameLayout, MAX_FRAMES_PER_CLIP, PlaybackMode, SpriteAnimationSet,
@@ -146,11 +146,11 @@ pub fn import_aseprite_json(bytes: &[u8]) -> Result<ImportedAsepriteSheet, Impor
 pub(super) fn parse_sheet(
     bytes: &[u8],
 ) -> Result<(ImportedAsepriteSheet, Option<String>), Import2dError> {
-    let Sheet { frames: raw, meta } = parse_bounded(
-        bytes,
-        nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES,
-        super::MAX_ELEMENTS * 4,
-    )?;
+    let Sheet { frames: raw, meta } = JsonBudget {
+        bytes: nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES,
+        elements: super::MAX_ELEMENTS * 4,
+    }
+    .parse(bytes)?;
     let Size { w, h } = meta.size;
     dimensions(w, h)?;
     let sheet_size = [w, h];

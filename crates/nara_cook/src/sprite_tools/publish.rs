@@ -176,6 +176,7 @@ fn publish_with(
             .push((name, Some(bytes.as_slice())));
     }
     for (root, mut group) in groups {
+        nara_core::vfs::reject_link_components(root)?;
         if expected.is_none() {
             fs::create_dir_all(root)?;
         }
@@ -509,5 +510,16 @@ mod tests {
         }
         assert!(publish(&[(path.join("a.json"), vec![])], false, None, None).is_err());
         assert_eq!(snapshot(path), before);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn sprite_output_rejects_linked_ancestors_before_creating_directories() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = project.path().join("linked");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let file = link.join("new/page.png");
+        assert!(publish(&[(file, vec![1])], false, None, None).is_err());
+        assert!(!outside.path().join("new").try_exists().unwrap());
     }
 }

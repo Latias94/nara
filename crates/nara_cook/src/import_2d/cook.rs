@@ -329,20 +329,19 @@ fn map_bundle(
         let image = resolve(image)?;
         let maps = paths.resolve_maps(&resolve)?;
         let (set, uid) = match source {
-            Source::Tiled(map) => (
-                map.tilesets[index].to_tileset_asset_with_maps(image, maps),
-                None,
-            ),
-            Source::Ldtk(project) => (
-                project.tilesets[index].to_tileset_asset_with_maps(image, maps),
-                Some(project.tilesets[index].uid),
-            ),
+            Source::Tiled(map) => {
+                let def = &map.tilesets[index];
+                def.grid.charge_definitions(&mut remaining)?;
+                (def.to_tileset_asset_with_maps(image, maps), None)
+            }
+            Source::Ldtk(project) => {
+                let def = &project.tilesets[index];
+                def.grid.charge_definitions(&mut remaining)?;
+                (def.to_tileset_asset_with_maps(image, maps), Some(def.uid))
+            }
             Source::Aseprite(..) => unreachable!(),
         };
         let set = set.map_err(ImportError::adapter)?;
-        remaining = remaining
-            .checked_sub(set.tiles.len())
-            .ok_or_else(|| ImportError::adapter("map exceeds tile definition budget"))?;
         let (key, name) = super::tileset_key(id, index, uid);
         if let Some(name) = name {
             names.insert(key, name);
