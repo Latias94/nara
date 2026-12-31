@@ -5,12 +5,7 @@ pub(super) const FACTORS: [f32; 4] = [0.35, 0.60, 0.80, 1.0];
 /// Sample the outside layer of a face. The two triangles incident on a
 /// corner in the opposing mask share that corner's bit pair. Offsetting
 /// along a tangent swaps the corresponding high/low bit in the sample.
-pub(super) fn level(
-    s: &ResolvedChunkSnapshot,
-    outside: [i32; 3],
-    face: CubeFace,
-    unit: Vec3,
-) -> u8 {
+pub(super) fn level(s: SnapshotView<'_>, outside: [i32; 3], face: CubeFace, unit: Vec3) -> u8 {
     let [u, v] = match face {
         CubeFace::PosX | CubeFace::NegX => [2, 1],
         CubeFace::PosY | CubeFace::NegY => [0, 2],
@@ -46,7 +41,7 @@ pub(super) fn level(
 
 /// Average the four corners at the foot of the anchor, sampling the
 /// surrounding cells at anchor height rather than the support below it.
-pub(super) fn ambient(s: &ResolvedChunkSnapshot, p: GridCellCoord) -> f32 {
+pub(super) fn ambient(s: SnapshotView<'_>, p: GridCellCoord) -> f32 {
     [Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::X + Vec3::Z]
         .into_iter()
         .map(|v| FACTORS[level(s, p.local(), CubeFace::PosY, v) as usize])

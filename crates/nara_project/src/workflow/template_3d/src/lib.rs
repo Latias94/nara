@@ -16,23 +16,13 @@ pub fn register_game_components(app: &mut App) -> Result<(), nara::scene::SceneE
     Ok(())
 }
 
-#[cfg(any(feature = "schema", all(feature = "source", any(unix, windows))))]
+#[cfg(all(feature = "source", any(unix, windows)))]
 pub fn game_component_schemas()
 -> Result<nara::reflect::ComponentSchemaCatalog, Box<dyn std::error::Error>> {
-    use nara::reflect::{ComponentSchemaCatalog, component_registry};
     let mut app = App::new();
     app.add_plugins(nara::MinimalPlugins)?;
-    // Cook supplies its own built-ins. Export only components added by the game.
-    let builtins = component_registry(app.world())
-        .ok_or("component registry unavailable")?
-        .clone();
     register_game_components(&mut app)?;
-    let registry = component_registry(app.world()).ok_or("component registry unavailable")?;
-    Ok(ComponentSchemaCatalog::from_components(
-        registry
-            .components()
-            .iter()
-            .filter(|s| builtins.get(s.id().as_str()).is_none())
-            .cloned(),
-    )?)
+    Ok(nara::reflect::component_registry(app.world())
+        .ok_or("component registry unavailable")?
+        .clone())
 }

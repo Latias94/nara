@@ -24,18 +24,6 @@ pub struct ResolvedChunkSnapshot {
     cells: Box<[ResolvedCell]>,
 }
 impl ResolvedChunkSnapshot {
-    // Mask the halo too so hidden neighbors neither cull faces nor contribute AO.
-    pub(crate) fn retain_floor_slice(&mut self, base: P, slice: ActiveFloorSlice) {
-        let side = CHUNK_SIZE as usize + 2;
-        for plane in self.cells.chunks_exact_mut(side * side) {
-            for (row, cells) in plane.chunks_exact_mut(side).enumerate() {
-                let y = f64::from(base.y) + row as f64 - 1.;
-                if !slice.contains_base(y, self.cell_size.y) {
-                    cells.fill(ResolvedCell::Air);
-                }
-            }
-        }
-    }
     pub fn palette(&self) -> &GridCellPalette {
         &self.palette
     }
@@ -54,6 +42,74 @@ impl ResolvedChunkSnapshot {
             let p = self.token.chunk.cell(i)?;
             Some((p, self.cell(p.local())?))
         })
+    }
+}
+
+/// Zero-copy slice-masked view over a [`ResolvedChunkSnapshot`], filtering interior
+/// and halo cells through [`FloorLayerSlice::admits_cell`] without cloning the snapshot
+/// or palette.
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotView<'a> {
+    pub(crate) snapshot: &'a ResolvedChunkSnapshot,
+    pub(crate) base_y: i32,
+    pub(crate) slice: Option<FloorLayerSlice>,
+}
+
+impl<'a> SnapshotView<'a> {
+    pub(crate) const fn full(snapshot: &'a ResolvedChunkSnapshot, base_y: i32) -> Self {
+        Self {
+            snapshot,
+            base_y,
+            slice: None,
+        }
+    }
+
+    pub(crate) const fn sliced(
+        snapshot: &'a ResolvedChunkSnapshot,
+        base_y: i32,
+        slice: FloorLayerSlice,
+    ) -> Self {
+        Self {
+            snapshot,
+            base_y,
+            slice: Some(slice),
+        }
+    }
+
+    pub(crate) fn cell(&self, local: [i32; 3]) -> Option<ResolvedCell> {
+        let cell = self.snapshot.cell(local)?;
+        let Some(slice) = self.slice else {
+            return Some(cell);
+        };
+        let ResolvedCell::Occupied { anchor, .. } = cell else {
+            return Some(cell);
+        };
+        let Some(entry) = self.snapshot.palette().get(anchor.value.palette_id) else {
+            return Some(cell);
+        };
+        let Some(world_y) = self.base_y.checked_add(local[1]) else {
+            return Some(ResolvedCell::Air);
+        };
+        if slice.admits_cell(world_y, anchor, entry) {
+            Some(cell)
+        } else {
+            Some(ResolvedCell::Air)
+        }
+    }
+
+    pub(crate) fn interior(&self) -> impl Iterator<Item = (P, ResolvedCell)> + '_ {
+        (0..CHUNK_VOLUME).map_while(|i| {
+            let p = self.snapshot.token.chunk.cell(i)?;
+            Some((p, self.cell(p.local())?))
+        })
+    }
+}
+
+impl std::ops::Deref for SnapshotView<'_> {
+    type Target = ResolvedChunkSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.snapshot
     }
 }
 impl GridMap3d {

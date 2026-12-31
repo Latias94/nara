@@ -91,6 +91,11 @@ pub mod nav {
 pub mod gridmap_3d {
     pub use nara_gridmap_3d::*;
     pub use nara_gridmap_3d_bridge::{self as bridge, prelude::*};
+
+    pub mod prelude {
+        pub use nara_gridmap_3d::prelude::*;
+        pub use nara_gridmap_3d_bridge::prelude::*;
+    }
 }
 #[cfg(feature = "gameplay")]
 pub use nara_gameplay as gameplay;

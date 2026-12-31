@@ -3,10 +3,13 @@ use std::{
     io::{self, Write},
 };
 
-use game_components::game_component_schemas;
+use game_components::register_game_components;
+use nara::{MinimalPlugins, prelude::App, reflect::schema_json};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let catalog = game_component_schemas()?;
-    writeln!(io::stdout().lock(), "{}", catalog.to_json_string()?)?;
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)?;
+    register_game_components(&mut app)?;
+    writeln!(io::stdout().lock(), "{}", schema_json(&app)?)?;
     Ok(())
 }

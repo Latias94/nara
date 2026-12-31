@@ -418,7 +418,8 @@ pub(super) fn exercise_trusted_delivery() {
     );
 }
 
-#[cfg(unix)]
+// macOS APFS/HFS+ reject non-UTF-8 filenames with EILSEQ at the VFS layer.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn delivery_rejects_non_unicode_canonical_roots_before_publication() {
     let tmp = tempfile::tempdir().unwrap();

@@ -8,8 +8,8 @@ use std::{
 
 use nara_core::{ProjectWorkspaceLayout, fs::SafeDir};
 use nara_reflect::{
-    ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentCodecError,
-    ComponentRegistryError, ComponentSchema, ComponentSchemaCatalog,
+    ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentCodecError, ComponentSchema,
+    ComponentSchemaCatalog,
 };
 use thiserror::Error;
 
@@ -110,8 +110,10 @@ pub fn scene_schema_refs(
                                 == internal
                         }));
                 if !compatible {
-                    let error = ComponentRegistryError::DuplicateComponentId(schema.id().clone());
-                    return Err(ComponentCodecError::Message(error.to_string()));
+                    return Err(ComponentCodecError::Message(format!(
+                        "built-in component '{}' schema exported by project does not match cook built-in schema",
+                        schema.id()
+                    )));
                 }
             }
             Err(_) => schemas.push(schema),
@@ -467,7 +469,12 @@ mod tests {
         .unwrap();
         let error = scene_schemas(&conflict).unwrap_err();
         assert!(error.to_string().contains("nara.RenderLayers"));
-        assert!(error.to_string().contains("already registered"));
+        assert!(
+            error
+                .to_string()
+                .contains("does not match cook built-in schema"),
+            "unexpected error: {error}"
+        );
 
         // Exporting an engine built-in whose native type_schema() omits authoring_initial_value
         // must remain compatible with the enriched built-in catalog.

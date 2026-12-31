@@ -99,16 +99,34 @@ pub(super) struct PerfArgs {
     #[arg(long)]
     baseline_draw_calls: Option<u32>,
 }
-pub(super) fn suite(name: &str) -> Result<VerifySuite, String> {
-    serde_json::from_value(serde_json::Value::String(name.into())).map_err(|e| e.to_string())
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(super) enum VerifySuiteArg {
+    Static,
+    Gameplay,
+    Perf,
+    All,
+    Budget,
+}
+
+impl From<VerifySuiteArg> for VerifySuite {
+    fn from(value: VerifySuiteArg) -> Self {
+        match value {
+            VerifySuiteArg::Static => Self::Static,
+            VerifySuiteArg::Gameplay => Self::Gameplay,
+            VerifySuiteArg::Perf => Self::Perf,
+            VerifySuiteArg::All => Self::All,
+            VerifySuiteArg::Budget => Self::Budget,
+        }
+    }
 }
 
 pub(super) fn verify_command(
     command: Option<VerifyCommand>,
-    suite: Option<VerifySuite>,
+    suite: Option<VerifySuiteArg>,
     p: &Path,
     trusted: bool,
 ) -> Result<Command, ParseError> {
+    let suite = suite.map(VerifySuite::from);
     if command.is_some() && suite.is_some() {
         return Err(ParseError::Usage(
             "--suite conflicts with a verify subcommand".into(),

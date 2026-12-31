@@ -14,28 +14,33 @@ pub const TACTICAL_SUBSTEPS_PER_CELL: i64 = 8;
 
 impl GridTopology {
     /// Horizontal cell center at the absolute walking height, including partial steps.
-    pub fn span_local_center(self, span: TacticalSpanId, cell_size: Vec3) -> Vec3 {
+    /// Returns `None` if `cell_size` is invalid or the projected point is non-finite.
+    pub fn span_local_center(self, span: TacticalSpanId, cell_size: Vec3) -> Option<Vec3> {
         let p = GridCellCoord::new(span.column.a, 0, span.column.b);
-        let Some([x, _, z]) = self.local_origin(p, cell_size) else {
-            return Vec3::NAN;
-        };
+        let [x, _, z] = self.local_origin(p, cell_size)?;
         let offset = if self.is_hex() { 0. } else { 0.5 };
-        Vec3::new(
+        let center = Vec3::new(
             (x + offset * f64::from(cell_size.x)) as f32,
             (span.floor_substeps as f64 / TACTICAL_SUBSTEPS_PER_CELL as f64
                 * f64::from(cell_size.y)) as f32,
             (z + offset * f64::from(cell_size.z)) as f32,
-        )
+        );
+        center.is_finite().then_some(center)
     }
 }
 
 impl GridMap3d {
-    pub fn span_local_center(&self, span: TacticalSpanId) -> Vec3 {
+    pub fn span_local_center(&self, span: TacticalSpanId) -> Option<Vec3> {
         self.topology.span_local_center(span, self.cell_size)
     }
 
-    pub fn span_world_center(&self, world_from_map: Affine3A, span: TacticalSpanId) -> Vec3 {
-        world_from_map.transform_point3(self.span_local_center(span))
+    pub fn span_world_center(
+        &self,
+        world_from_map: Affine3A,
+        span: TacticalSpanId,
+    ) -> Option<Vec3> {
+        let world = world_from_map.transform_point3(self.span_local_center(span)?);
+        world.is_finite().then_some(world)
     }
 
     /// Identifies a publication even when the final occupied column was evicted and
@@ -444,6 +449,82 @@ impl TacticalGridGraph {
         };
         (cover, peek)
     }
+
+    /// Returns the standing span from which a clear eye-level ray reaches `to`,
+    /// preferring `from` directly and falling back to eligible corner-peek side
+    /// spans around cover direction `peek`.
+    pub fn line_of_sight_origin(
+        &self,
+        from: TacticalSpanId,
+        to: TacticalSpanId,
+        eye: u32,
+        peek: Option<u8>,
+    ) -> Option<TacticalSpanId> {
+        if self.span(from).is_none() || self.span(to).is_none() {
+            return None;
+        }
+        if self.has_direct_line_of_sight(from, to, eye) {
+            return Some(from);
+        }
+        if let Some(d) = peek {
+            let (_, mask) = self.directional_cover(from, d);
+            for (bit, left) in [(1, true), (2, false)] {
+                if mask & bit != 0
+                    && let Some(side) = self.side(from, d.into(), left)
+                    && self.has_direct_line_of_sight(side, to, eye)
+                {
+                    return Some(side);
+                }
+            }
+        }
+        None
+    }
+
+    fn has_direct_line_of_sight(&self, from: TacticalSpanId, to: TacticalSpanId, eye: u32) -> bool {
+        let da = i64::from(to.column.a) - i64::from(from.column.a);
+        let db = i64::from(to.column.b) - i64::from(from.column.b);
+        let hex = self.topology != GridTopology::Cube;
+        let y = from.floor_substeps + i64::from(eye);
+        let dy = to.floor_substeps - from.floor_substeps;
+        let min = ColumnCoord {
+            a: from.column.a.min(to.column.a),
+            b: from.column.b.min(to.column.b),
+        };
+        let max = ColumnCoord {
+            a: from.column.a.max(to.column.a),
+            b: from.column.b.max(to.column.b),
+        };
+        // Intersect the entire segment, including thin decks and steep shots through a
+        // single column. Sparse lookup bounds work by occupied columns even across huge gaps.
+        for (key, col) in self.columns.range(min..=max) {
+            if !(min.b..=max.b).contains(&key.b) {
+                continue;
+            }
+            let a = i64::from(key.a) - i64::from(from.column.a);
+            let b = i64::from(key.b) - i64::from(from.column.b);
+            let mut ray = RayInterval {
+                lo: (0, 1),
+                hi: (1, 1),
+            };
+            // Doubled axial projections on the three face normals of a unit hexagon.
+            let hit = if hex {
+                ray.clip(2 * da + db, 2 * a + b - 1, 2 * a + b + 1)
+                    && ray.clip(da + 2 * db, a + 2 * b - 1, a + 2 * b + 1)
+                    && ray.clip(da - db, a - b - 1, a - b + 1)
+            } else {
+                ray.clip(2 * da, 2 * a - 1, 2 * a + 1) && ray.clip(2 * db, 2 * b - 1, 2 * b + 1)
+            };
+            if hit
+                && col.volumes.iter().any(|v| {
+                    let mut segment = ray;
+                    v.blocks_los && segment.clip(dy, v.bottom - y, v.top - y)
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub trait TacticalGraphView {
@@ -491,63 +572,7 @@ impl TacticalGraphView for TacticalGridGraph {
         eye: u32,
         peek: Option<u8>,
     ) -> bool {
-        if self.span(from).is_none() || self.span(to).is_none() {
-            return false;
-        }
-        if let Some(d) = peek {
-            let (_, mask) = self.directional_cover(from, d);
-            for (bit, left) in [(1, true), (2, false)] {
-                if mask & bit != 0
-                    && let Some(side) = self.side(from, d.into(), left)
-                    && self.line_of_sight(side, to, eye, None)
-                {
-                    return true;
-                }
-            }
-        }
-        let da = i64::from(to.column.a) - i64::from(from.column.a);
-        let db = i64::from(to.column.b) - i64::from(from.column.b);
-        let hex = self.topology != GridTopology::Cube;
-        let y = from.floor_substeps + i64::from(eye);
-        let dy = to.floor_substeps - from.floor_substeps;
-        let min = ColumnCoord {
-            a: from.column.a.min(to.column.a),
-            b: from.column.b.min(to.column.b),
-        };
-        let max = ColumnCoord {
-            a: from.column.a.max(to.column.a),
-            b: from.column.b.max(to.column.b),
-        };
-        // Intersect the entire segment, including thin decks and steep shots through a
-        // single column. Sparse lookup bounds work by occupied columns even across huge gaps.
-        for (key, col) in self.columns.range(min..=max) {
-            if !(min.b..=max.b).contains(&key.b) {
-                continue;
-            }
-            let a = i64::from(key.a) - i64::from(from.column.a);
-            let b = i64::from(key.b) - i64::from(from.column.b);
-            let mut ray = RayInterval {
-                lo: (0, 1),
-                hi: (1, 1),
-            };
-            // Doubled axial projections on the three face normals of a unit hexagon.
-            let hit = if hex {
-                ray.clip(2 * da + db, 2 * a + b - 1, 2 * a + b + 1)
-                    && ray.clip(da + 2 * db, a + 2 * b - 1, a + 2 * b + 1)
-                    && ray.clip(da - db, a - b - 1, a - b + 1)
-            } else {
-                ray.clip(2 * da, 2 * a - 1, 2 * a + 1) && ray.clip(2 * db, 2 * b - 1, 2 * b + 1)
-            };
-            if hit
-                && col.volumes.iter().any(|v| {
-                    let mut segment = ray;
-                    v.blocks_los && segment.clip(dy, v.bottom - y, v.top - y)
-                })
-            {
-                return false;
-            }
-        }
-        true
+        self.line_of_sight_origin(from, to, eye, peek).is_some()
     }
 }
 

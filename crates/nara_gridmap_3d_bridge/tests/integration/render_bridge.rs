@@ -506,29 +506,83 @@ fn changed_halo_token_requeues_even_when_dirty_bits_are_clean() {
 fn changing_only_the_floor_slice_republishes_terrain_and_kits() {
     let mut app = app();
     let mut grid = map();
+    // Place terrain + kit on floor 0, terrain + kit on floor 1, and a second chunk at x=16.
     put(&mut grid, 0, 1, false);
     put(&mut grid, 2, 3, false);
+    GridMap3dPatch::new()
+        .place_piece(
+            &grid,
+            P::new(0, 1, 0),
+            GridCellValue::new(id(1)),
+            OverlapPolicy::Reject,
+        )
+        .unwrap()
+        .place_piece(
+            &grid,
+            P::new(3, 1, 0),
+            GridCellValue::new(id(3)),
+            OverlapPolicy::Reject,
+        )
+        .unwrap()
+        .place_piece(
+            &grid,
+            P::new(16, 1, 0),
+            GridCellValue::new(id(1)),
+            OverlapPolicy::Reject,
+        )
+        .unwrap()
+        .apply(&mut grid)
+        .unwrap();
     let owner = app
         .world_mut()
         .unwrap()
-        .spawn((grid, GridMapRenderConfig::default()))
+        .spawn((
+            grid,
+            GridMapRenderConfig {
+                max_chunks_per_frame: 1,
+                ..Default::default()
+            },
+        ))
         .id();
-    for (slice, expected) in [
-        (None, 2),
-        (
-            Some(ActiveFloorSlice {
-                min_y: 0.5,
-                max_y: 1.,
-            }),
-            0,
-        ),
-        (None, 2),
+    let resolve_kit_anchors = |w: &mut World| -> Vec<P> {
+        let mut anchors = Vec::new();
+        for (entity, multi, pick) in w.query::<(Entity, &MultiMesh3d, &GridKitPickMap)>().iter(w) {
+            let count = multi.instances.as_slice().len() as u32;
+            for ordinal in 0..count {
+                anchors.push(
+                    pick.resolve(entity, pick.instances_revision, ordinal)
+                        .expect("published kit ordinal must resolve"),
+                );
+            }
+            assert!(
+                pick.resolve(entity, pick.instances_revision, count)
+                    .is_none()
+            );
+        }
+        anchors.sort();
+        anchors
+    };
+
+    // Budgeted 1 chunk/frame: 2 frames publish both chunk (0,0,0) and chunk (1,0,0).
+    for (slice, expected_proxies, expected_kit_anchors) in [
+        (None, 3, vec![P::new(2, 0, 0), P::new(3, 1, 0)]),
+        (Some(FloorLayerSlice::single(0)), 2, vec![P::new(2, 0, 0)]),
+        (Some(FloorLayerSlice::single(1)), 3, vec![P::new(3, 1, 0)]),
+        (Some(FloorLayerSlice::single(5)), 0, vec![]),
+        (None, 3, vec![P::new(2, 0, 0), P::new(3, 1, 0)]),
     ] {
         app.world_mut()
             .unwrap()
             .get_mut::<GridMapRenderConfig>(owner)
             .unwrap()
             .floor_slice = slice;
-        assert_eq!(proxies(frame(&mut app)).len(), expected);
+        frame(&mut app);
+        let w = frame(&mut app);
+        assert_eq!(proxies(w).len(), expected_proxies, "slice = {slice:?}");
+        assert_eq!(
+            resolve_kit_anchors(w),
+            expected_kit_anchors,
+            "slice = {slice:?}"
+        );
     }
 }

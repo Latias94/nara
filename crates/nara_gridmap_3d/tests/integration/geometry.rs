@@ -474,7 +474,12 @@ fn fractional_span_centers_and_scaled_world_picking() {
         map.insert_palette_entry(GridPaletteEntry::new(pid(1), "stone", Solid))
             .unwrap();
         let expected = Vec3::new(x, -0.75, z);
-        assert!(map.span_local_center(span).abs_diff_eq(expected, 1e-5));
+        assert!(
+            map.span_local_center(span)
+                .unwrap()
+                .abs_diff_eq(expected, 1e-5)
+        );
+        assert!(t.span_local_center(span, Vec3::ZERO).is_none());
         let rotation = Quat::from_rotation_x(0.7);
         let pose = Affine3A::from_scale_rotation_translation(
             Vec3::new(0.5, 2., 3.),
@@ -483,17 +488,19 @@ fn fractional_span_centers_and_scaled_world_picking() {
         );
         assert!(
             map.span_world_center(pose, span)
+                .unwrap()
                 .abs_diff_eq(pose.transform_point3(expected), 1e-5)
+        );
+        assert!(
+            map.span_world_center(Affine3A::from_translation(Vec3::NAN), span)
+                .is_none()
         );
         let p = P::new(-2, 0, 1);
         let upper = P::new(-2, 1, 1);
         put(&mut map, &[p, upper], 1);
         let up = rotation * Vec3::Y;
         let ray = Ray3d::new(pose.transform_point3(Vec3::new(x, 5., z)), -up).unwrap();
-        let slice = Some(ActiveFloorSlice {
-            min_y: 0.,
-            max_y: 0.,
-        });
+        let slice = Some(FloorLayerSlice::single(0));
         assert_eq!(
             map.raycast_world_ray(pose, ray, 8., None).unwrap().coord,
             upper
@@ -508,6 +515,10 @@ fn fractional_span_centers_and_scaled_world_picking() {
             map.raycast_world_ray(Affine3A::ZERO, ray, 8., None)
                 .is_none()
         );
+        assert!(
+            map.raycast_world_ray(Affine3A::from_scale(Vec3::splat(f32::MAX)), ray, 8., None)
+                .is_none()
+        );
     }
 }
 
@@ -519,7 +530,9 @@ fn cutaway_matches_an_open_top_even_across_the_chunk_halo() {
         GridTopology::HexFlatPrism,
     ] {
         for y in [0, 15] {
-            let mut map = GridMap3d::new(Vec3::splat(0.5), t, GridCellPalette::new()).unwrap();
+            // Non-power-of-2 metric heights like 2.4m and 2.8m have zero float boundary cliff.
+            let mut map =
+                GridMap3d::new(Vec3::new(1.2, 2.4, 1.2), t, GridCellPalette::new()).unwrap();
             map.insert_palette_entry(GridPaletteEntry::new(pid(1), "stone", Solid))
                 .unwrap();
             put(&mut map, &[P::new(0, y, 0)], 1);
@@ -530,10 +543,7 @@ fn cutaway_matches_an_open_top_even_across_the_chunk_halo() {
             let cut = bake_chunk_with_options(
                 &s,
                 BakeOptions {
-                    floor_slice: Some(ActiveFloorSlice {
-                        min_y: 0.,
-                        max_y: f64::from(y) * 0.5,
-                    }),
+                    floor_slice: Some(FloorLayerSlice::new(0, y)),
                     ..Default::default()
                 },
             )
@@ -545,4 +555,157 @@ fn cutaway_matches_an_open_top_even_across_the_chunk_halo() {
             assert_eq!(cut.walkable_surface, full.walkable_surface);
         }
     }
+}
+
+#[test]
+fn multistory_kit_visibility_stays_consistent_across_render_culling_and_picking() {
+    use nara_core::{Affine3A, source::AssetProductRef};
+    for t in [GridTopology::Cube, GridTopology::HexPointyPrism] {
+        let mut palette = GridCellPalette::new();
+        palette
+            .insert(GridPaletteEntry::new(pid(1), "stone", Solid))
+            .unwrap();
+        let mut tall = GridPaletteEntry::new(pid(2), "pillar", Solid);
+        tall.footprint = [1, 2, 1];
+        tall.visual = VisualRepr::KitMesh {
+            mesh: AssetProductRef::from_bytes([9; 32]).unwrap(),
+            pivot_offset: Vec3::ZERO,
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: false,
+        };
+        palette.insert(tall).unwrap();
+        let mut map = GridMap3d::new(Vec3::new(1.0, 2.8, 1.0), t, palette).unwrap();
+        GridMap3dPatch::new()
+            .place_piece(
+                &map,
+                P::new(0, 0, 0),
+                GridCellValue::new(pid(2)),
+                OverlapPolicy::Reject,
+            )
+            .unwrap()
+            .apply(&mut map)
+            .unwrap();
+        let snap = map.snapshot(C::default()).unwrap();
+        let [cx, _, cz] = t
+            .local_origin(P::new(0, 0, 0), Vec3::new(1.0, 2.8, 1.0))
+            .unwrap();
+        let x = if t.is_hex() {
+            cx as f32
+        } else {
+            cx as f32 + 0.5
+        };
+        let z = if t.is_hex() {
+            cz as f32
+        } else {
+            cz as f32 + 0.5
+        };
+        // Ray targeting the upper follower cell at y = 1 (world y in [2.8, 5.6]).
+        let upper_ray = Ray3d::new(Vec3::new(x, 8.0, z), Vec3::NEG_Y).unwrap();
+
+        // Slice only y = 1: anchor is at y = 0, so the kit is NOT rendered and must NOT pick.
+        let slice_y1 = FloorLayerSlice::single(1);
+        let baked_y1 = bake_chunk_with_options(
+            &snap,
+            BakeOptions {
+                floor_slice: Some(slice_y1),
+                simulation: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(baked_y1.kit_instances.is_empty());
+        assert!(
+            map.raycast_world_ray(Affine3A::IDENTITY, upper_ray, 10.0, Some(slice_y1))
+                .is_none()
+        );
+
+        // Slice only y = 0: anchor is at y = 0, so the full kit IS rendered and its upper cell picks.
+        let slice_y0 = FloorLayerSlice::single(0);
+        let baked_y0 = bake_chunk_with_options(
+            &snap,
+            BakeOptions {
+                floor_slice: Some(slice_y0),
+                simulation: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(baked_y0.kit_instances.len(), 1);
+        let hit = map
+            .raycast_world_ray(Affine3A::IDENTITY, upper_ray, 10.0, Some(slice_y0))
+            .unwrap();
+        assert_eq!(hit.coord, P::new(0, 1, 0));
+        assert_eq!(hit.anchor.coord, P::new(0, 0, 0));
+    }
+}
+
+#[test]
+fn world_ray_preserves_normal_under_extreme_anisotropic_scale_and_skips_disjoint_chunks() {
+    use nara_core::Affine3A;
+    let mut palette = GridCellPalette::new();
+    palette
+        .insert(GridPaletteEntry::new(pid(1), "stone", Solid))
+        .unwrap();
+    let mut map = GridMap3d::new(Vec3::ONE, GridTopology::Cube, palette).unwrap();
+    put(&mut map, &[P::new(0, 0, 0), P::new(0, 32, 0)], 1);
+
+    let pose = Affine3A::from_scale(Vec3::new(1e-23, 1e23, 1.0));
+    let ray = Ray3d::new(Vec3::new(0.5e-23, 2.0e23, 0.5), Vec3::NEG_Y).unwrap();
+    let hit = map
+        .raycast_world_ray(pose, ray, f32::MAX / 4.0, Some(FloorLayerSlice::single(0)))
+        .unwrap();
+    assert_eq!(hit.coord, P::new(0, 0, 0));
+    assert!(
+        hit.normal.abs_diff_eq(Vec3::Y, 1e-5),
+        "normal = {:?}",
+        hit.normal
+    );
+}
+
+#[test]
+fn tactical_line_of_sight_origin_distinguishes_direct_and_corner_peek() {
+    let mut palette = GridCellPalette::new();
+    palette
+        .insert(GridPaletteEntry::new(pid(1), "floor", Solid))
+        .unwrap();
+    let mut wall = GridPaletteEntry::new(pid(2), "wall", Solid);
+    wall.nav_cover = GridCoverClass::Full;
+    wall.blocks_los = true;
+    wall.walkable_nav = false;
+    palette.insert(wall).unwrap();
+    let mut map = GridMap3d::new(Vec3::ONE, GridTopology::Cube, palette).unwrap();
+    put(
+        &mut map,
+        &[
+            P::new(0, 0, 0),
+            P::new(0, 0, -1),
+            P::new(1, 0, 0),
+            P::new(2, 0, 0),
+            P::new(3, 0, 0),
+        ],
+        1,
+    );
+    put(&mut map, &[P::new(1, 1, 0), P::new(1, 2, 0)], 2);
+    let graph = TacticalGridGraph::build_from_map(&map, &TacticalRules::default());
+    let shooter = TacticalSpanId {
+        column: ColumnCoord { a: 0, b: 0 },
+        floor_substeps: 8,
+    };
+    let target = TacticalSpanId {
+        column: ColumnCoord { a: 3, b: 0 },
+        floor_substeps: 8,
+    };
+    // Direct LOS blocked by wall at (1, 1..=2, 0), but peeking around direction 0 (+X)
+    // steps out to (0, -1) and returns that exact firing origin.
+    assert_eq!(graph.line_of_sight_origin(shooter, target, 6, None), None);
+    let peek_origin = graph
+        .line_of_sight_origin(shooter, target, 6, Some(0))
+        .unwrap();
+    assert_eq!(peek_origin.column, ColumnCoord { a: 0, b: -1 });
+    assert!(graph.line_of_sight(shooter, target, 6, Some(0)));
+    // Direct shot from the open side span returns the shooter's own span.
+    assert_eq!(
+        graph.line_of_sight_origin(peek_origin, target, 6, Some(0)),
+        Some(peek_origin)
+    );
 }

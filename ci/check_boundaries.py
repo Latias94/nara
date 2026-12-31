@@ -2443,7 +2443,20 @@ def rust_test_lines(sources):
 def check_gpu_debug_annotations(root=Path(".")):
     gpu = root / "crates/nara_render_core/src/gpu"
     group_owners = {gpu / "debug.rs", gpu / "timing.rs"}
-    candidates = re.compile(r"create_command_encoder|CommandEncoderDescriptor|debug_group|\blabel\s*:")
+    pass_owners = {gpu / "descriptor.rs"}
+    pass_helpers = {
+        "begin_color_pass",
+        "begin_raster_pass",
+        "begin_depth_pass",
+        "begin_depth_pass_with_load",
+        "begin_depth_pass_with_writes",
+        "dispatch_compute",
+        "dispatch_compute_indirect",
+    }
+    candidates = re.compile(
+        r"create_command_encoder|CommandEncoderDescriptor|debug_group|\blabel\s*:|"
+        r"begin_(?:render|compute|color|raster|depth)_pass|dispatch_compute"
+    )
     gpu_descriptor = re.compile(
         r"(?:BindGroup(?:Layout)?|Buffer(?:Init)?|CommandEncoder|Compute(?:Pass|Pipeline)|Device|"
         r"Pipeline(?:Layout|Cache)|QuerySet|Render(?:Bundle(?:Encoder)?|Pass|Pipeline)|Sampler|"
@@ -2477,6 +2490,32 @@ def check_gpu_debug_annotations(root=Path(".")):
                 elif (word in ("push_debug_group", "pop_debug_group") and path not in group_owners
                       and words[index - 1] == "." and words[index + 1:index + 2] == ["("]):
                     reason = "raw debug group outside RAII helpers"
+                elif (word in ("begin_render_pass", "begin_compute_pass") and path not in pass_owners
+                      and words[index + 1:index + 2] == ["("]
+                      and (words[index - 3:index] == [".", "encoder", "."]
+                           or words[index - 5:index] == [".", "encoder", "(", ")", "."])):
+                    reason = "raw .encoder pass outside PassEncoder"
+                elif (word in pass_helpers and path not in pass_owners
+                      and (index == 0 or words[index - 1] != ".")
+                      and words[index + 1:index + 2] == ["("]):
+                    depth = 0
+                    arg_end = index + 2
+                    while arg_end < len(words):
+                        tok = words[arg_end]
+                        if tok in ("(", "[", "{"):
+                            depth += 1
+                        elif tok in (")", "]", "}"):
+                            if depth == 0:
+                                break
+                            depth -= 1
+                        elif tok == "," and depth == 0:
+                            break
+                        arg_end += 1
+                    first_arg = words[index + 2:arg_end]
+                    if first_arg[-2:] == [".", "encoder"] or first_arg[-4:] == [".", "encoder", "(", ")"]:
+                        reason = "raw .encoder passed to pass helper instead of PassEncoder"
+                    else:
+                        continue
                 elif (word == "label" and words[index + 1:index + 3] == [":", "None"]
                       and owners and owners[-1]):
                     reason = "unlabeled GPU descriptor"
@@ -2769,7 +2808,7 @@ def check_gameplay_sources(root=Path(".")):
             digest.update(path.relative_to(root).as_posix().encode() + b"\0")
             digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     # Freeze the root facade including the GridMap3d adapters and gameplay exports.
-    if digest.hexdigest() != "6fabaef7734bd9fe05489996b986ae3c49e1bee6175904f355653f615e44c227":
+    if digest.hexdigest() != "be01a633c021cdcdc1949acfbaf70e4fa7d233b02f1ab19c9d458d35426dcbb3":
         raise SystemExit("G6 frozen root src changed")
 
 

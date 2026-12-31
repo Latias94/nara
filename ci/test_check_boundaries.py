@@ -411,6 +411,10 @@ class GpuDebugAnnotationTests(unittest.TestCase):
             ("encoder. /* gap */ pop_debug_group();", "raw debug group"),
             ("wgpu::BufferDescriptor { label:\n None, ..other };", "unlabeled"),
             ("RenderPassDescriptor { label: None, ..other };", "unlabeled"),
+            ("ctx.encoder.begin_render_pass(&desc);", "raw .encoder pass"),
+            ("gpu.encoder().begin_compute_pass(&desc);", "raw .encoder pass"),
+            ("begin_color_pass(ctx.encoder, view, \"a\", load);", "raw .encoder passed"),
+            ("dispatch_compute(gpu.encoder(), Some(\"a\"), p, g, wg);", "raw .encoder passed"),
         ]:
             with self.subTest(code=code):
                 (self.src / "lib.rs").write_text(code, encoding="utf-8")
@@ -421,18 +425,24 @@ class GpuDebugAnnotationTests(unittest.TestCase):
         (self.src / "lib.rs").write_text('''
             fn record() {
                 encoder_group(encoder, "3d.pass", |_| {});
+                ctx.begin_render_pass(&desc);
+                gpu.begin_compute_pass(&desc);
+                begin_color_pass(ctx, view, "a", load);
+                dispatch_compute(gpu, Some("a"), p, g, wg);
                 Options { label: None };
                 MenuDescriptor { label: None };
                 // pass.push_debug_group("ignored");
+                // ctx.encoder.begin_render_pass(&desc);
                 /* wgpu::BufferDescriptor { label: None } */
                 let text = "CommandEncoderDescriptor::default()";
             }
-            #[cfg(test)] mod tests { fn test() { pass.pop_debug_group(); } }
+            #[cfg(test)] mod tests { fn test() { pass.pop_debug_group(); ctx.encoder.begin_render_pass(&desc); } }
             #[cfg(all(test, feature = "wgpu"))] mod native_tests;
         ''', encoding="utf-8")
         (self.src / "native_tests.rs").write_text("CommandEncoderDescriptor::default();", encoding="utf-8")
         for name in ("debug.rs", "timing.rs"):
             (self.src / "gpu" / name).write_text("pass.pop_debug_group();", encoding="utf-8")
+        (self.src / "gpu" / "descriptor.rs").write_text("self.encoder.begin_render_pass(&desc);", encoding="utf-8")
         check_boundaries.check_gpu_debug_annotations(self.root)
 
 

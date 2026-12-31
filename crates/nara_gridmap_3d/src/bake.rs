@@ -189,10 +189,10 @@ pub fn bake_all_chunks(map: &GridMap3d) -> Result<Vec<GridChunkBakeOutput>, Grid
         .map(|c| bake_chunk(&map.snapshot(c)?))
         .collect()
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BakeOptions {
-    /// Show whole cells by map-local base height. Simulation always uses the complete map.
-    pub floor_slice: Option<ActiveFloorSlice>,
+    /// Show whole cells by discrete Y layer. Simulation always uses the complete map.
+    pub floor_slice: Option<FloorLayerSlice>,
     /// Include collision, navigation source and welded walkable surfaces.
     pub simulation: bool,
     pub vertex_ao: bool,
@@ -220,7 +220,11 @@ impl BakeOptions {
     }
 }
 
-fn check_budget(s: &ResolvedChunkSnapshot, options: &BakeOptions) -> Result<(), GridMap3dError> {
+fn check_budget(
+    s: SnapshotView<'_>,
+    options: &BakeOptions,
+    emit_render: bool,
+) -> Result<(), GridMap3dError> {
     // Bound uncullable envelopes. Allow for Vec growth, both grouped and flattened
     // indices, and a distinct B-tree entry (key, index and node slack) per weld.
     const WELD: usize = 4 * size_of::<([u32; 3], u32)>();
@@ -240,7 +244,7 @@ fn check_budget(s: &ResolvedChunkSnapshot, options: &BakeOptions) -> Result<(), 
         };
         let e = s.palette().get(anchor.value.palette_id).unwrap();
         let block = e.visual.block();
-        if block.is_none() && anchor.coord == p {
+        if emit_render && block.is_none() && anchor.coord == p {
             remaining = remaining
                 .checked_sub(2 * size_of::<GridKitInstance>())
                 .ok_or_else(exceeded)?;
@@ -260,7 +264,11 @@ fn check_budget(s: &ResolvedChunkSnapshot, options: &BakeOptions) -> Result<(), 
             _ if hex => (8, 1),
             _ => (6, 1),
         };
-        let mut bytes = if block.is_some() { draw } else { 0 };
+        let mut bytes = if emit_render && block.is_some() {
+            draw
+        } else {
+            0
+        };
         if options.simulation {
             let source = if hex { welded } else { surface };
             if e.solid_collider {
@@ -281,11 +289,7 @@ fn check_budget(s: &ResolvedChunkSnapshot, options: &BakeOptions) -> Result<(), 
     }
     Ok(())
 }
-fn facing_mask(
-    s: &ResolvedChunkSnapshot,
-    q: [i32; 3],
-    world: CubeFace,
-) -> (FaceOcclusionMask, bool) {
+fn facing_mask(s: SnapshotView<'_>, q: [i32; 3], world: CubeFace) -> (FaceOcclusionMask, bool) {
     let Some(ResolvedCell::Occupied { anchor, local }) = s.cell(q) else {
         return (FaceOcclusionMask::EMPTY, false);
     };
@@ -367,39 +371,53 @@ pub fn bake_chunk_with_options(
         return Err(GridMap3dError::InvalidGeometry(base));
     }
     if let Some(slice) = options.floor_slice {
-        let mut visible = s.clone();
-        visible.retain_floor_slice(base, slice);
         let mut draw = bake_prepared(
-            &visible,
+            SnapshotView::sliced(s, base.y, slice),
             &BakeOptions {
                 simulation: false,
                 ..options.clone()
             },
+            true,
             base,
             absolute,
             origin,
         )?;
         if options.simulation {
-            let full = bake_prepared(s, options, base, absolute, origin)?;
+            let full = bake_prepared(
+                SnapshotView::full(s, base.y),
+                options,
+                false,
+                base,
+                absolute,
+                origin,
+            )?;
             draw.collision = full.collision;
             draw.nav_source = full.nav_source;
             draw.walkable_surface = full.walkable_surface;
         }
         return Ok(draw);
     }
-    bake_prepared(s, options, base, absolute, origin)
+    bake_prepared(
+        SnapshotView::full(s, base.y),
+        options,
+        true,
+        base,
+        absolute,
+        origin,
+    )
 }
 
 fn bake_prepared(
-    s: &ResolvedChunkSnapshot,
+    s: SnapshotView<'_>,
     options: &BakeOptions,
+    emit_render: bool,
     base: GridCellCoord,
     absolute: [f64; 3],
     origin: Vec3,
 ) -> Result<GridChunkBakeOutput, GridMap3dError> {
-    check_budget(s, options)?;
+    check_budget(s, options, emit_render)?;
     if s.topology.is_hex() {
-        return crate::hex::bake_prepared(s, options, base, absolute, origin);
+        return crate::hex::bake_prepared(s, options, emit_render, base, absolute, origin);
     }
     let simulation = options.simulation;
     let mut render = RenderStreams::default();
@@ -413,7 +431,8 @@ fn bake_prepared(
         };
         let e = s.palette().get(anchor.value.palette_id).unwrap();
         let Some((shape, slots, scale)) = e.visual.block() else {
-            if p == anchor.coord
+            if emit_render
+                && p == anchor.coord
                 && let VisualRepr::KitMesh {
                     mesh,
                     pivot_offset,
@@ -425,7 +444,7 @@ fn bake_prepared(
                     anchor: p,
                     palette_id: e.id,
                     mesh,
-                    local_transform: kit_transform(s, anchor, pivot_offset)?,
+                    local_transform: kit_transform(s.snapshot, anchor, pivot_offset)?,
                     reflected: anchor.value.orientation.is_reflected(),
                     visual_bounds_overshoot,
                     ambient_ao: ao::ambient(s, p),
@@ -455,11 +474,12 @@ fn bake_prepared(
             } else {
                 (false, false)
             };
-            if hidden && (!simulation || blocked) {
+            let draw_face = emit_render && !hidden;
+            if !draw_face && (!simulation || blocked) {
                 continue;
             }
             let slot_id = slots.for_face(f);
-            let sample_ao = !hidden && options.ao_for(slot_id);
+            let sample_ao = draw_face && options.ao_for(slot_id);
             let mut levels = [3; 4];
             let mut points = [Vec3::ZERO; 4];
             let poly = &mut points[..polygon.vertices.len()];
@@ -495,7 +515,7 @@ fn bake_prepared(
                     walk.push(poly)
                 }
             }
-            if hidden {
+            if !draw_face {
                 continue;
             }
             let mut slot = s.palette().binding(slot_id);

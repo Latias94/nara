@@ -38,7 +38,7 @@ pub(super) fn path_base(path: &str, id: &str) -> Option<&'static str> {
 fn mapping(path: &str) -> Option<&'static str> {
     Some(match path {
         "find" | "explain" => "nara_find",
-        "check" | "verify static" | "verify gameplay" | "verify perf" | "verify all"
+        "check" | "verify" | "verify static" | "verify gameplay" | "verify perf" | "verify all"
         | "verify budget" | "replay compare" => "nara_verify",
         "inspect project"
         | "inspect scene"
@@ -122,6 +122,7 @@ fn schema(cmd: &clap::Command, path: &str, include_globals: bool) -> Value {
     });
     match path {
         "mcp serve" => result["trust_when"] = json!("--editor-ipc"),
+        "verify" => result["trust_when"] = json!("with --suite gameplay, all, or budget"),
         "verify budget" => result["trust_when"] = json!("without --budget-report"),
         "verify perf" => result["trust_when"] = json!("running a capture or budget helper"),
         _ => (),

@@ -1,11 +1,82 @@
 use crate::{GridCellCoord as P, GridMap3dError as E, *};
 use nara_core::{Affine3A, Ray3d, Vec3};
-/// Closed interval in map-local world units.
+/// Closed interval in map-local world units for continuous ray-Y clipping in
+/// [`raycast_grid`] and [`raycast_hex_grid`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveFloorSlice {
     pub min_y: f64,
     pub max_y: f64,
 }
+
+/// Inclusive discrete Y-layer cutaway range in grid cell coordinates.
+///
+/// Serves as the single source of truth across visual baking ([`BakeOptions::floor_slice`]),
+/// render hydration, and world-ray picking ([`GridMap3d::raycast_world_ray`]).
+/// Simulation streams (collision, navigation) always use the complete uncut map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FloorLayerSlice {
+    pub min_y: i32,
+    pub max_y: i32,
+}
+
+impl FloorLayerSlice {
+    pub const fn new(min_y: i32, max_y: i32) -> Self {
+        Self { min_y, max_y }
+    }
+
+    pub const fn single(y: i32) -> Self {
+        Self { min_y: y, max_y: y }
+    }
+
+    pub const fn up_to(max_y: i32) -> Self {
+        Self {
+            min_y: i32::MIN,
+            max_y,
+        }
+    }
+
+    pub const fn contains(self, y: i32) -> bool {
+        self.min_y <= self.max_y && y >= self.min_y && y <= self.max_y
+    }
+
+    /// Shared visibility rule across visual baking (mesh, culling, AO, kits) and picking:
+    /// `KitMesh` pieces render as indivisible instances anchored at `anchor.coord`, so every
+    /// occupied cell of a multi-story kit shares its anchor's visibility. Procedural blocks
+    /// generate per-cell geometry and filter by `cell_y`.
+    pub(crate) fn admits_cell(
+        self,
+        cell_y: i32,
+        anchor: ResolvedAnchor,
+        entry: &GridPaletteEntry,
+    ) -> bool {
+        if entry.visual.block().is_none() {
+            self.contains(anchor.coord.y)
+        } else {
+            self.contains(cell_y)
+        }
+    }
+
+    pub(crate) fn intersects_chunk(self, chunk_base_y: i32, max_kit_height: u8) -> bool {
+        if self.min_y > self.max_y {
+            return false;
+        }
+        let chunk_max_y = chunk_base_y.saturating_add((CHUNK_SIZE - 1) as i32);
+        let overhang = i32::from(max_kit_height.saturating_sub(1));
+        let min_possible_anchor = chunk_base_y.saturating_sub(overhang);
+        self.min_y <= chunk_max_y && self.max_y >= min_possible_anchor
+    }
+}
+
+pub(crate) fn max_kit_height(map: &GridMap3d) -> u8 {
+    map.palette()
+        .iter()
+        .filter(|e| e.visual.block().is_none())
+        .map(|e| e.footprint[1])
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridRayHit {
     pub coord: P,
@@ -13,35 +84,30 @@ pub struct GridRayHit {
     pub distance: f64,
     pub normal: Vec3,
 }
-impl ActiveFloorSlice {
-    pub(crate) fn contains_base(self, y: f64, height: f32) -> bool {
-        (self.min_y..=self.max_y).contains(&(y * f64::from(height)))
-    }
-}
 
 /// The shared hit fields for cube and hex maps.
 pub type GridRaycastHit = GridRayHit;
 
 impl GridMap3d {
-    /// Pick whole cells by base height, matching the visual floor slice. Distance and
-    /// normal are world-space. Invalid transforms and invalid rays return no hit.
+    /// Pick whole cells by discrete Y layer, matching the visual floor cutaway.
+    /// Distance and normal are world-space. Invalid transforms and invalid rays return no hit.
     pub fn raycast_world_ray(
         &self,
         world_from_map: Affine3A,
         ray: Ray3d,
         max_distance: f32,
-        slice: Option<ActiveFloorSlice>,
+        slice: Option<FloorLayerSlice>,
     ) -> Option<GridRaycastHit> {
         self.cast_world(world_from_map, ray, max_distance, slice, false)
     }
 
-    /// Like raycast_world_ray, skipping entries that allow line of sight.
+    /// Like [`Self::raycast_world_ray`], skipping entries that allow line of sight.
     pub fn raycast_world_ray_los(
         &self,
         world_from_map: Affine3A,
         ray: Ray3d,
         max_distance: f32,
-        slice: Option<ActiveFloorSlice>,
+        slice: Option<FloorLayerSlice>,
     ) -> Option<GridRaycastHit> {
         self.cast_world(world_from_map, ray, max_distance, slice, true)
     }
@@ -51,13 +117,17 @@ impl GridMap3d {
         transform: Affine3A,
         ray: Ray3d,
         limit: f32,
-        floors: Option<ActiveFloorSlice>,
+        floors: Option<FloorLayerSlice>,
         los_only: bool,
     ) -> Option<GridRayHit> {
-        if !transform.is_finite() || transform.matrix3.determinant() == 0. {
+        let det = transform.matrix3.determinant();
+        if !transform.is_finite() || !det.is_finite() || det == 0. {
             return None;
         }
         let inverse = transform.inverse();
+        if !inverse.is_finite() {
+            return None;
+        }
         let direction = inverse.transform_vector3(ray.direction());
         let scale = direction.as_dvec3().length();
         let local = Ray3d::new(inverse.transform_point3(ray.origin()), direction)?;
@@ -77,7 +147,14 @@ impl GridMap3d {
             raycast_grid_filtered(self, local, distance, None, los_only, floors).ok()??
         };
         hit.distance /= scale;
-        hit.normal = (inverse.matrix3.transpose() * hit.normal).try_normalize()?;
+        // Transform the normal in f64 to avoid f32 length-squared underflow under
+        // extreme anisotropic scales (e.g. (1e-23, 1e23, 1.0)).
+        let local_normal = hit.normal.as_dvec3();
+        let mut world_normal = local_normal;
+        world_normal.x = inverse.matrix3.x_axis.as_dvec3().dot(local_normal);
+        world_normal.y = inverse.matrix3.y_axis.as_dvec3().dot(local_normal);
+        world_normal.z = inverse.matrix3.z_axis.as_dvec3().dot(local_normal);
+        hit.normal = world_normal.try_normalize()?.as_vec3();
         Some(hit)
     }
 }
@@ -86,6 +163,7 @@ struct GridRay {
     origin: [f64; 3],
     direction: [f64; 3],
     los_only: bool,
+    floors: Option<FloorLayerSlice>,
 }
 impl GridRay {
     fn clip(&self, axis: usize, lo: f64, hi: f64, interval: &mut [f64; 2]) -> bool {
@@ -169,7 +247,10 @@ impl GridRay {
             return Ok(None);
         };
         let e = map.entry(anchor.value)?;
-        if e.occlusion.is_open(local) || (self.los_only && !e.blocks_los) {
+        if e.occlusion.is_open(local)
+            || (self.los_only && !e.blocks_los)
+            || self.floors.is_some_and(|s| !s.admits_cell(p.y, anchor, e))
+        {
             return Ok(None);
         }
         let shape = e.visual.block().map_or(GridBlockShape::Solid, |v| v.0);
@@ -291,7 +372,7 @@ fn raycast_grid_filtered(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
     los_only: bool,
-    floors: Option<ActiveFloorSlice>,
+    floors: Option<FloorLayerSlice>,
 ) -> Result<Option<GridRayHit>, E> {
     if map.topology != GridTopology::Cube {
         return Err(E::UnsupportedTopology);
@@ -299,11 +380,16 @@ fn raycast_grid_filtered(
     if !max_distance.is_finite() || max_distance < 0. {
         return Err(E::InvalidRay);
     }
+    if floors.is_some_and(|s| s.min_y > s.max_y) {
+        return Ok(None);
+    }
+    let kit_height = floors.map_or(1, |_| max_kit_height(map));
     let size = map.cell_size.as_dvec3();
     let ray = GridRay {
         origin: (ray.origin().as_dvec3() / size).to_array(),
         direction: (ray.direction().as_dvec3() / size).to_array(),
         los_only,
+        floors,
     };
     let mut interval = [0., max_distance];
     if let Some(s) = slice {
@@ -319,6 +405,9 @@ fn raycast_grid_filtered(
     let mut best = None;
     for (&c, ch) in &map.chunks {
         let base = c.origin().ok_or(E::CoordinateOverflow)?;
+        if floors.is_some_and(|s| !s.intersects_chunk(base.y, kit_height)) {
+            continue;
+        }
         let mut range = interval;
         if !base.array().into_iter().enumerate().all(|(i, v)| {
             let lo = f64::from(v);
@@ -330,10 +419,7 @@ fn raycast_grid_filtered(
         }
         if let Some(hit) = ray.traverse(range, base, |[x, y, z], span| {
             let p = P::new(x, y, z);
-            if p.chunk_coord() == c
-                && ch.occupied(p.index())
-                && floors.is_none_or(|s| s.contains_base(f64::from(y), map.cell_size.y))
-            {
+            if p.chunk_coord() == c && ch.occupied(p.index()) {
                 ray.refine(map, p, span)
             } else {
                 Ok(None)

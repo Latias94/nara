@@ -259,7 +259,7 @@ pub struct AtmosphericSky3d {
 
 impl Default for AtmosphericSky3d {
     fn default() -> Self {
-        Self::noon()
+        Self::NOON
     }
 }
 
@@ -294,8 +294,22 @@ impl AtmosphericSky3d {
     };
 
     /// A clear summer sky at solar noon.
-    pub fn noon() -> Self {
-        Self::at_time(12.0, SOLSTICE_DAY)
+    ///
+    /// Stored as exact `f32` literals rather than runtime libm transcendentals so
+    /// `AtmosphericSky3d::type_schema().postcard_schema_hash()` stays bit-identical across
+    /// optimization levels (e.g. `sinf`/`cosf` vs `___sincosf_stret`) and target platforms.
+    pub const NOON: Self = Self {
+        sun_direction: Vec3::new(0.0, 0.9797154, 0.200394),
+        moon_direction: Vec3::new(0.056416504, -0.978155, -0.20007484),
+        moon_phase: 0.49101627,
+        sidereal_angle_rad: FRAC_PI_2,
+        observer_latitude_rad: 35.0_f32.to_radians(),
+        ..Self::CLEAR
+    };
+
+    /// A clear summer sky at solar noon.
+    pub const fn noon() -> Self {
+        Self::NOON
     }
 
     /// A clear equinox sky with the sun just above the western horizon.
@@ -737,4 +751,54 @@ pub fn unit(direction: Vec3, fallback: Vec3) -> Vec3 {
         .as_dvec3()
         .try_normalize()
         .map_or(fallback, |direction| direction.as_vec3())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_reflect::Schema;
+
+    #[test]
+    fn default_noon_sky_is_const_exact_and_matches_orbital_evaluation() {
+        let noon = AtmosphericSky3d::default();
+        assert_eq!(noon, AtmosphericSky3d::NOON);
+        assert_eq!(noon, AtmosphericSky3d::noon());
+        assert_eq!(
+            noon.sun_direction.x.to_bits(),
+            0,
+            "sun_direction.x must be +0.0, not -0.0"
+        );
+        assert!((noon.sun_direction.length() - 1.0).abs() < 1e-6);
+        assert!((noon.moon_direction.length() - 1.0).abs() < 1e-6);
+
+        let evaluated = AtmosphericSky3d::at_time(12.0, SOLSTICE_DAY);
+        assert!(
+            noon.sun_direction
+                .abs_diff_eq(evaluated.sun_direction, 1e-5),
+            "sun_direction mismatch: {:?} vs {:?}",
+            noon.sun_direction,
+            evaluated.sun_direction
+        );
+        assert!(
+            noon.moon_direction
+                .abs_diff_eq(evaluated.moon_direction, 1e-5),
+            "moon_direction mismatch: {:?} vs {:?}",
+            noon.moon_direction,
+            evaluated.moon_direction
+        );
+        assert!((noon.moon_phase - evaluated.moon_phase).abs() < 1e-6);
+        assert!((noon.sidereal_angle_rad - evaluated.sidereal_angle_rad).abs() < 1e-6);
+        assert!((noon.observer_latitude_rad - evaluated.observer_latitude_rad).abs() < 1e-6);
+
+        // Pin the schema hash so debug/release optimization levels and target libm
+        // implementations can never silently diverge cooked scene / save hashes.
+        let hash = AtmosphericSky3d::type_schema()
+            .unwrap()
+            .postcard_schema_hash()
+            .to_string();
+        assert_eq!(
+            hash, "d5480b9f6e6a7464471dfe57171889541cc5040083861481e9888d89c0e529da",
+            "AtmosphericSky3d postcard_schema_hash must stay bit-exact across builds and targets"
+        );
+    }
 }

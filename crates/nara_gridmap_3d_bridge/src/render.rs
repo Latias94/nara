@@ -8,7 +8,7 @@ use nara_ecs::{
     Query, Ref, ResMut, Resource,
 };
 use nara_gridmap_3d::{
-    ActiveFloorSlice, BakeOptions, ChunkDirtyDomains as Dirty, GridChunkCoord, GridMap3d,
+    BakeOptions, ChunkDirtyDomains as Dirty, FloorLayerSlice, GridChunkCoord, GridMap3d,
     GridMap3dError, GridMaterialBinding, GridMaterialSlotId, PublicationToken, TerrainMeshingMode,
     bake_chunk_with_options,
 };
@@ -21,10 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Component, Clone, Debug, Default)]
 pub struct GridMaterialPalette(pub BTreeMap<GridMaterialSlotId, StandardMaterial>);
 
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GridMapRenderConfig {
-    /// Show cells whose base lies in this map-local height interval.
-    pub floor_slice: Option<ActiveFloorSlice>,
+    /// Show cells in this discrete Y-layer cutaway range.
+    pub floor_slice: Option<FloorLayerSlice>,
     pub meshing: TerrainMeshingMode,
     /// Per map. Zero pauses baking but still retires unloaded chunks.
     pub max_chunks_per_frame: usize,

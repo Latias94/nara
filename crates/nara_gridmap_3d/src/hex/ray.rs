@@ -59,22 +59,19 @@ struct Cast<'a> {
     direction: Point,
     range: [f64; 2],
     los_only: bool,
-    floors: Option<ActiveFloorSlice>,
+    floors: Option<FloorLayerSlice>,
     best: Option<HexRayHit>,
 }
 impl Cast<'_> {
     fn refine(&mut self, p: Cell) -> Result<(), Error> {
-        if self
-            .floors
-            .is_some_and(|s| !s.contains_base(f64::from(p.y), self.map.cell_size.y))
-        {
-            return Ok(());
-        }
         let ResolvedCell::Occupied { anchor, local } = self.map.resolve_cell(p) else {
             return Ok(());
         };
         let e = self.map.entry(anchor.value)?;
-        if e.occlusion.is_open(local) || (self.los_only && !e.blocks_los) {
+        if e.occlusion.is_open(local)
+            || (self.los_only && !e.blocks_los)
+            || self.floors.is_some_and(|s| !s.admits_cell(p.y, anchor, e))
+        {
             return Ok(());
         }
         let shape = e.visual.block().map_or(GridBlockShape::Solid, |v| v.0);
@@ -243,7 +240,7 @@ pub(crate) fn raycast_hex_grid_filtered(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
     los_only: bool,
-    floors: Option<ActiveFloorSlice>,
+    floors: Option<FloorLayerSlice>,
 ) -> Result<Option<HexRayHit>, Error> {
     if !map.topology.is_hex() {
         return Err(Error::UnsupportedTopology);
@@ -251,6 +248,10 @@ pub(crate) fn raycast_hex_grid_filtered(
     if !max_distance.is_finite() || max_distance < 0. {
         return Err(Error::InvalidRay);
     }
+    if floors.is_some_and(|s| s.min_y > s.max_y) {
+        return Ok(None);
+    }
+    let kit_height = floors.map_or(1, |_| crate::raycast::max_kit_height(map));
     let mut range = [0., max_distance];
     if let Some(s) = slice {
         if !s.min_y.is_finite() || !s.max_y.is_finite() || s.min_y > s.max_y {
@@ -287,6 +288,9 @@ pub(crate) fn raycast_hex_grid_filtered(
     // parallelogram (corner reach 2/3), then restrict ownership to its 16³ cells.
     for (&chunk, data) in &map.chunks {
         let base = chunk.origin().ok_or(Error::CoordinateOverflow)?;
+        if floors.is_some_and(|s| !s.intersects_chunk(base.y, kit_height)) {
+            continue;
+        }
         let mut span = range;
         if let Some(hit) = cast.best {
             span[1] = hit.distance;

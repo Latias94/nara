@@ -147,7 +147,8 @@ fn ui_compile_rejects_final_symlinks_for_source_and_checked_image() {
     }
 }
 
-#[cfg(unix)]
+// macOS APFS/HFS+ reject non-UTF-8 filenames with EILSEQ at the VFS layer.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn non_unicode_cwd_only_affects_paths_resolved_against_it() {
     let tmp = tempfile::tempdir().unwrap();

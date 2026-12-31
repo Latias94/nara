@@ -1088,7 +1088,7 @@ impl GpuTimestampProfiler {
                     Some(PendingSlot::AwaitingReadback(pending)) => pending.resolve_index.clone(),
                     _ => None,
                 })
-                .last()
+                .next_back()
         }
         #[cfg(target_family = "wasm")]
         None
@@ -1429,9 +1429,9 @@ fn roll_up_passes(
         }
     }
     let mut empty_scopes = 0u128;
-    for idx in 0..scopes.len() {
+    for (idx, scope) in scopes.iter().enumerate() {
         let bit = 1u128 << idx;
-        if had_pass_mask & bit == 0 && scopes[idx].dropped_children == 0 {
+        if had_pass_mask & bit == 0 && scope.dropped_children == 0 {
             empty_scopes |= bit;
         }
     }

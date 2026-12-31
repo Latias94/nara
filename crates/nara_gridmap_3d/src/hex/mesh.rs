@@ -40,18 +40,18 @@ struct Piece<'a> {
     anchor: ResolvedAnchor,
 }
 impl<'a> Piece<'a> {
-    fn lookup(s: &'a ResolvedChunkSnapshot, p: Cell) -> Option<Self> {
+    fn lookup(s: SnapshotView<'a>, p: Cell) -> Option<Self> {
         let ResolvedCell::Occupied { anchor, local } = s.cell(p.array())? else {
             return None;
         };
-        let entry = s.palette().get(anchor.value.palette_id)?;
+        let entry = s.snapshot.palette().get(anchor.value.palette_id)?;
         Some(Self {
             entry,
             local,
             anchor,
         })
     }
-    fn at(s: &'a ResolvedChunkSnapshot, p: Cell) -> Option<Self> {
+    fn at(s: SnapshotView<'a>, p: Cell) -> Option<Self> {
         Self::lookup(s, p).filter(|piece| !piece.entry.occlusion.is_open(piece.local))
     }
     fn mask(self, t: GridTopology, f: HexFace) -> Mask {
@@ -86,7 +86,7 @@ impl<'a> Piece<'a> {
 
 // Each corner touches two other columns. Cap AO samples those columns in
 // the outside layer. Wall AO also sees the neighbor above or below the face.
-fn ao(s: &ResolvedChunkSnapshot, p: Cell, face: HexFace, point: Point) -> f32 {
+fn ao(s: SnapshotView<'_>, p: Cell, face: HexFace, point: Point) -> f32 {
     let corners = ring(s.topology).unwrap();
     let distance =
         |i: usize| (corners[i][0] - point[0]).powi(2) + (corners[i][2] - point[2]).powi(2);
@@ -345,7 +345,7 @@ pub(crate) fn kit_transform(
 }
 
 fn visibility(
-    s: &ResolvedChunkSnapshot,
+    s: SnapshotView<'_>,
     p: Cell,
     piece: Piece<'_>,
     facet: &Facet,
@@ -384,9 +384,10 @@ pub(crate) fn collision_faces(
     proxies: &GridKitCollisionProxies,
     mut emit: impl FnMut(&[Vec3]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let view = SnapshotView::full(s, 0);
     let [x, y, z] = p.local();
     let local = Cell::new(x, y, z);
-    let piece = Piece::at(s, local).ok_or(Error::InvalidPiece(p))?;
+    let piece = Piece::at(view, local).ok_or(Error::InvalidPiece(p))?;
     let shape = piece.entry.visual.block().map_or(Solid, |v| v.0);
     envelope::check_thickness(shape, s, piece.anchor.value.orientation, p)?;
     let base = s
@@ -394,7 +395,7 @@ pub(crate) fn collision_faces(
         .local_origin(local, s.cell_size)
         .ok_or(Error::InvalidCellSize)?;
     for facet in envelope::facets(s.topology, piece.anchor.value.orientation, shape, p)? {
-        if visibility(s, local, piece, &facet, Some(proxies)).1 {
+        if visibility(view, local, piece, &facet, Some(proxies)).1 {
             continue;
         }
         let vertices: Vec<_> = facet
@@ -408,22 +409,25 @@ pub(crate) fn collision_faces(
 }
 
 fn polygon(
-    s: &ResolvedChunkSnapshot,
+    s: SnapshotView<'_>,
     p: Cell,
     piece: Piece<'_>,
     facet: Facet,
     options: &BakeOptions,
+    emit_render: bool,
 ) -> Result<Option<Polygon>, Error> {
     let e = piece.entry;
     let block = e.visual.block();
     let (hidden, blocked) = visibility(s, p, piece, &facet, None);
-    let slot = block.filter(|_| !hidden).map(|(_, faces, _)| {
-        let mut binding = s
-            .palette()
-            .binding(faces.for_face(material(s.topology, facet.local)));
-        binding.cast_shadow &= e.cast_shadow;
-        binding
-    });
+    let slot = block
+        .filter(|_| emit_render && !hidden)
+        .map(|(_, faces, _)| {
+            let mut binding = s
+                .palette()
+                .binding(faces.for_face(material(s.topology, facet.local)));
+            binding.cast_shadow &= e.cast_shadow;
+            binding
+        });
     let policy = Policy {
         slot,
         scale: block.map_or(1., |b| b.2),
@@ -479,8 +483,9 @@ pub fn bake_hex_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, 
 }
 
 pub(crate) fn bake_prepared(
-    s: &ResolvedChunkSnapshot,
+    s: SnapshotView<'_>,
     options: &BakeOptions,
+    emit_render: bool,
     base: Cell,
     absolute: Point,
     origin: Vec3,
@@ -502,12 +507,13 @@ pub(crate) fn bake_prepared(
                     .checked_add(local.array())
                     .ok_or(Error::CoordinateOverflow)?;
                 let e = piece.entry;
-                if let VisualRepr::KitMesh {
-                    mesh,
-                    pivot_offset,
-                    visual_bounds_overshoot,
-                    double_sided,
-                } = e.visual
+                if emit_render
+                    && let VisualRepr::KitMesh {
+                        mesh,
+                        pivot_offset,
+                        visual_bounds_overshoot,
+                        double_sided,
+                    } = e.visual
                     && piece.anchor.coord == p
                 {
                     let ambient_ao = ring(s.topology)
@@ -520,7 +526,7 @@ pub(crate) fn bake_prepared(
                         anchor: p,
                         palette_id: e.id,
                         mesh,
-                        local_transform: kit_transform(s, piece.anchor, pivot_offset)?,
+                        local_transform: kit_transform(s.snapshot, piece.anchor, pivot_offset)?,
                         reflected: piece.anchor.value.orientation.is_reflected(),
                         visual_bounds_overshoot,
                         ambient_ao,
@@ -529,18 +535,23 @@ pub(crate) fn bake_prepared(
                     });
                 }
                 if e.occlusion.is_open(piece.local)
-                    || (!options.simulation && e.visual.block().is_none())
+                    || (!options.simulation && (!emit_render || e.visual.block().is_none()))
                 {
                     continue;
                 }
                 let shape = e.visual.block().map_or(Solid, |v| v.0);
                 if options.simulation && e.solid_collider {
-                    envelope::check_thickness(shape, s, piece.anchor.value.orientation, p)?;
+                    envelope::check_thickness(
+                        shape,
+                        s.snapshot,
+                        piece.anchor.value.orientation,
+                        p,
+                    )?;
                 }
                 for facet in envelope::facets(s.topology, piece.anchor.value.orientation, shape, p)?
                 {
                     let side = facet.world as usize;
-                    let Some(poly) = polygon(s, local, piece, facet, options)? else {
+                    let Some(poly) = polygon(s, local, piece, facet, options, emit_render)? else {
                         continue;
                     };
                     if shape == Solid && side < 6 {

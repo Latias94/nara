@@ -328,11 +328,11 @@ enum CliCommand {
         command: UiCommand,
     },
     /// Run static, gameplay, performance or budget checks.
-    #[command(subcommand_negates_reqs = true)]
+    #[command(arg_required_else_help = true)]
     Verify {
         /// Run a suite with its default options. Use a subcommand for suite-specific flags.
-        #[arg(long, required = true, value_parser = verification::suite)]
-        suite: Option<VerifySuite>,
+        #[arg(long, value_enum)]
+        suite: Option<VerifySuiteArg>,
         #[command(subcommand)]
         command: Option<VerifyCommand>,
     },
@@ -660,7 +660,7 @@ enum UiCommand {
     },
 }
 mod verification;
-use verification::{ReplayCommand, VerifyCommand, replay_command, verify_command};
+use verification::{ReplayCommand, VerifyCommand, VerifySuiteArg, replay_command, verify_command};
 #[cfg(feature = "delivery")]
 mod capture;
 #[cfg(feature = "delivery")]

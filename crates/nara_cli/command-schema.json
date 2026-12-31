@@ -1415,8 +1415,14 @@
         {
           "id": "suite",
           "long": "suite",
-          "required": true,
-          "takes_value": true
+          "takes_value": true,
+          "values": [
+            "static",
+            "gameplay",
+            "perf",
+            "all",
+            "budget"
+          ]
         },
         {
           "id": "help",
@@ -1424,7 +1430,7 @@
           "short": "h"
         }
       ],
-      "mcp": null,
+      "mcp": "nara_verify",
       "name": "verify",
       "path": "verify",
       "required_groups": [],
@@ -1916,7 +1922,8 @@
           "requires_trust": true,
           "subcommands": []
         }
-      ]
+      ],
+      "trust_when": "with --suite gameplay, all, or budget"
     },
     {
       "about": "Compare logs or run a verification probe",

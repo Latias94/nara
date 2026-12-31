@@ -28,6 +28,14 @@ fn verify_exit_codes_and_badges_distinguish_failures_from_tool_errors() {
     };
     let before = directory_contents(root);
     verify(&["verify", "--suite", "static", "perf"], 2);
+    let invalid_suite = verify(&["verify", "--suite", "bogus"], 2);
+    assert!(
+        invalid_suite["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("possible values"),
+        "{invalid_suite}"
+    );
     let positional = verify(&["verify", "static"], 0);
     let named = verify(&["verify", "--suite", "static"], 0);
     assert_eq!(named["badges"], positional["badges"]);
