@@ -1,7 +1,8 @@
 use crate::delivery::product_validation::{self, Decoded};
+#[cfg(any(feature = "2d", feature = "3d"))]
+use nara_asset::cooked::NpakEntryKind;
 use nara_asset::{
     AssetProductRef, ImportedProduct,
-    cooked::NpakEntryKind,
     image::{ImageAsset, ImageColorSpace, ImageFlags, ImageFormat},
     model::Material3dAsset,
 };
