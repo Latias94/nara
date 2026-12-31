@@ -229,6 +229,7 @@ pub struct AudioPlayback {
     residency: Residency,
     resync: bool,
     pub(super) clock_paused: bool,
+    media_paused: bool,
     generation: u64,
     finishes: std::collections::VecDeque<PendingFinish>,
     // Presentation only. Ordered generations collapse delivered tombstones

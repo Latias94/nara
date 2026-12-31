@@ -141,7 +141,11 @@ impl Candidate {
             entity,
             score: (track.settings.priority, rank.to_bits(), Reverse(order)),
             eligible: !track.virtualizes
-                || (gain >= floor && !mixer.bus_paused(&track.bus).unwrap_or(false)),
+                || if playback.media_paused {
+                    incumbent
+                } else {
+                    gain >= floor && !mixer.bus_paused(&track.bus).unwrap_or(false)
+                },
             admitted: false,
             attempted: false,
         })
@@ -157,6 +161,10 @@ impl AudioPlayback {
         budget: &AudioVoiceBudget,
         candidates: &mut Vec<Candidate>,
     ) {
+        self.media_paused = self
+            .transport
+            .as_ref()
+            .is_some_and(|t| mixer.media_paused(&t.bus));
         if let Some(track) = &self.transport {
             match Candidate::new(
                 entity,
@@ -302,7 +310,7 @@ impl AudioPlayerUpdate<'_, '_> {
             let track = playback.transport.as_ref().unwrap();
             // Reserve fallback residency in the same priority order used by the
             // final placement pass. Physical admission returns this reservation.
-            let fallback = track.virtualizes.then(|| {
+            let fallback = (track.virtualizes && !playback.media_paused).then(|| {
                 if virtual_free == 0 {
                     return Outcome::Rejected;
                 }
@@ -353,6 +361,12 @@ impl AudioPlayerUpdate<'_, '_> {
                 continue;
             }
             self.live.0.remove(&c.entity);
+            if p.media_paused && t.virtualizes {
+                // Suspended transports need no virtual slot and cannot finish.
+                p.residency = Residency::Pending;
+                p.voice = None;
+                continue;
+            }
             let virtualize = t.virtualizes && diagnostics.virtual_voices < virtual_limit;
             if !c.attempted && p.residency != Residency::Virtual {
                 let gain = self

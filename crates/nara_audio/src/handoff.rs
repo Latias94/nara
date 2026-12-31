@@ -56,13 +56,28 @@ impl<T> AudioSender<T> {
         self.control.get_mut().unwrap().deferred = Some(item);
         self.reap();
     }
+    /// For ordered publishers that already reserved space. Never drain the
+    /// reverse ring here: the owning protocol must observe every returned order.
+    pub(crate) fn publish_reserved(&mut self, item: Box<T>) {
+        let revision = self.revision.load(Ordering::Relaxed);
+        self.control
+            .get_mut()
+            .unwrap()
+            .pending
+            .push((revision, item))
+            .expect("reserved publication");
+    }
     pub(crate) fn discard_pending(&mut self) {
         self.revision.fetch_add(1, Ordering::Release);
         self.control.get_mut().unwrap().deferred = None;
     }
     pub(crate) fn reap(&mut self) {
+        self.reap_with(|_| {});
+    }
+    pub(crate) fn reap_with(&mut self, mut acknowledge: impl FnMut(&T)) {
         let control = self.control.get_mut().unwrap();
         while let Ok(item) = control.retired.pop() {
+            acknowledge(&item);
             drop(item);
         }
         // DSP edits beyond ring capacity coalesce on control until its next pump.

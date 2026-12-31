@@ -88,7 +88,13 @@ impl Drop for AudioRenderEffect {
     fn drop(&mut self) {
         // One producer, one publication, only after the final render callback.
         if let Some(kernel) = self.kernel.take() {
+            #[cfg(all(test, feature = "device"))]
+            let signal = kernel.shared.exit_signal.get().cloned();
             let _ = self.exit.push(kernel);
+            #[cfg(all(test, feature = "device"))]
+            if let Some(thread) = signal {
+                thread.unpark();
+            }
         }
     }
 }

@@ -8,13 +8,16 @@ pub struct IntraVideoDecoder {
 }
 impl IntraVideoDecoder {
     pub fn encode(f: &DecodedVideoFrame) -> Result<Vec<u8>, VideoError> {
-        if f.validate()? > MAX || f.pixel_format == PixelFormat::P010 {
+        if f.validate()? > MAX
+            || expanded_bytes(&f.pixel_format.layout(f.coded_size)?) > MAX
+            || f.pixel_format == PixelFormat::P010
+        {
             return Err(VideoError::Budget);
         }
         let FrameStorage::Cpu(p) = &f.storage else {
             return Err(VideoError::InvalidFrame);
         };
-        let mut out = b"NVI0\x01\x00".to_vec();
+        let mut out = b"NVI0\x02\x00".to_vec();
         out.extend([f.pixel_format as u8, p.0.len() as u8]);
         for d in f.coded_size {
             out.extend(d.to_le_bytes())
@@ -25,6 +28,18 @@ impl IntraVideoDecoder {
                 .map_err(|_| VideoError::InvalidFrame)?
                 .to_le_bytes(),
         );
+        let v = f.visible_rect;
+        for value in [
+            v.x,
+            v.y,
+            v.width,
+            v.height,
+            f.display_size[0],
+            f.display_size[1],
+            f.rotation as u32,
+        ] {
+            out.extend(value.to_le_bytes());
+        }
         for plane in &p.0 {
             for y in 0..plane.rows {
                 let original = plane.row(y).unwrap();
@@ -60,20 +75,35 @@ impl IntraVideoDecoder {
         if c.codec != VideoCodec::Intra
             || c.format == PixelFormat::P010
             || b.len() > 8 << 20
-            || b.len() < 28
-            || &b[..6] != b"NVI0\x01\x00"
+            || b.len() < 56
+            || &b[..6] != b"NVI0\x02\x00"
             || b[6] != c.format as u8
             || b[7] as usize != layout.len()
             || b[8..12] != c.coded_size[0].to_le_bytes()
             || b[12..16] != c.coded_size[1].to_le_bytes()
-            || layout.iter().map(|(w, h)| w * h).sum::<usize>() > MAX
+            || expanded_bytes(&layout) > MAX
         {
             return Err(err());
         }
         let pts = MediaTime(i64::from_le_bytes(b[16..24].try_into().unwrap()));
         let duration =
             Duration::from_micros(u32::from_le_bytes(b[24..28].try_into().unwrap()).into());
-        b = &b[28..];
+        let field = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let visible_rect = VisibleRect {
+            x: field(28),
+            y: field(32),
+            width: field(36),
+            height: field(40),
+        };
+        let display_size = [field(44), field(48)];
+        let rotation = match field(52) {
+            0 => Rotation::R0,
+            90 => Rotation::R90,
+            180 => Rotation::R180,
+            270 => Rotation::R270,
+            _ => return Err(err()),
+        };
+        b = &b[56..];
         let mut planes = vec![];
         for (w, h) in layout {
             let mut data = Vec::new();
@@ -107,18 +137,20 @@ impl IntraVideoDecoder {
         if !b.is_empty() {
             return Err(err());
         }
-        Ok(DecodedVideoFrame {
+        let frame = DecodedVideoFrame {
             stream_generation: g,
             pts,
             duration,
             coded_size: c.coded_size,
-            display_size: c.coded_size,
-            visible_rect: VisibleRect::full(c.coded_size),
-            rotation: Rotation::R0,
+            display_size,
+            visible_rect,
+            rotation,
             pixel_format: c.format,
             color: c.color,
             storage: FrameStorage::Cpu(CpuPlanes(planes)),
-        })
+        };
+        frame.validate()?;
+        Ok(frame)
     }
 }
 impl VideoDecoder for IntraVideoDecoder {
@@ -169,7 +201,7 @@ impl VideoDecoder for IntraVideoDecoder {
 /// Color bars, stepped gray, continuous ramp, moving marker and asymmetric corners.
 pub fn test_pattern(c: &VideoStreamConfig, index: u32) -> Result<DecodedVideoFrame, VideoError> {
     let layout = c.format.layout(c.coded_size)?;
-    if c.format == PixelFormat::P010 || layout.iter().map(|(w, h)| w * h).sum::<usize>() > MAX {
+    if c.format == PixelFormat::P010 || expanded_bytes(&layout) > MAX {
         return Err(VideoError::Budget);
     }
     let [width, height] = c.coded_size.map(|x| x as usize);
