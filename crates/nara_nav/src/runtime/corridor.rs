@@ -59,14 +59,13 @@ impl<V: SurfacePoint> Runtime<V> {
         if !self.history.only_carves_since(sequence) {
             return None;
         }
-        let state = corridor.export_state();
         let layer = |key: hodox::identity::SurfaceKey| (key.island, key.incarnation, key.sheet);
-        if layer(start.key) != layer(state.visits.first()?.surface) {
+        if layer(start.key) != layer(corridor.first_surface()?) {
             return None;
         }
-        let last = state.visits.last()?.surface;
+        let last = corridor.last_surface()?;
         let pose = self.world.view().island(last.island)?.pose;
-        let goal = pose.local_to_world(V::from_xyz(state.goal));
+        let goal = pose.local_to_world(V::from_xyz(corridor.local_goal()));
         let end = self.nearest(goal, 1e-6, filter)?;
         if layer(end.key) != layer(last) {
             return None;
