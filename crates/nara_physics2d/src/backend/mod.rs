@@ -45,6 +45,20 @@ impl Default for WorldInner2d {
 }
 
 impl WorldInner2d {
+    #[cfg(all(test, feature = "baryx"))]
+    pub(crate) fn as_baryx(&self) -> Option<&baryx::BaryxWorld2d> {
+        #[cfg(feature = "rapier")]
+        match self {
+            Self::Baryx(world) => Some(world),
+            Self::Rapier(_) => None,
+        }
+        #[cfg(not(feature = "rapier"))]
+        {
+            let Self::Baryx(world) = self;
+            Some(world)
+        }
+    }
+
     pub(crate) fn try_new(backend: PhysicsBackend) -> Result<Self, PhysicsError2d> {
         match backend {
             #[cfg(feature = "rapier")]

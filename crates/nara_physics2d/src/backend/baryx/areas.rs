@@ -1,5 +1,5 @@
 use super::*;
-use crate::area::effects::{AreaEffectResolver, AreaSample};
+use crate::area::effects::{AreaEffect, AreaEffectResolver, AreaSample};
 
 #[derive(Default)]
 pub(super) struct AreaScratch {
@@ -11,10 +11,16 @@ pub(super) struct AreaScratch {
     departed: Vec<Entity>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AppliedArea {
+    pub(super) effect: AreaEffect,
+    pub(super) resting: f32,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct BaryxAreaState {
     pub(super) overlaps: AreaOverlaps,
-    pub(super) applied: BTreeMap<Entity, (f32, f32, f32, Vec2)>,
+    pub(super) applied: BTreeMap<Entity, AppliedArea>,
     pub(super) errors: BTreeMap<Entity, PhysicsError2d>,
 }
 
@@ -124,8 +130,38 @@ impl BaryxWorld2d {
             {
                 continue;
             }
-            let next = (effect.gravity_scale, linear, angular, force);
-            if force != Vec2::ZERO {
+            let previous = self.state.areas.applied.get(&body_entity);
+            let changed = previous.is_none_or(|applied| applied.effect != effect);
+            let world = self.storage.world();
+            let mut awake = world.is_body_awake(body_id) == Some(true);
+            let mut resting = 0.;
+            if force != Vec2::ZERO && awake && !changed {
+                // Baryx 0.7 resets the sleep timer even on an awake body. Accumulate
+                // only intervals the solver itself qualified as resting, and bound
+                // slow drift across the full sleep window.
+                let config = world.config();
+                let elapsed = world.body_sleep_time(body_id).unwrap_or_default();
+                if elapsed > 0.
+                    && world.body_velocity(body_id).is_some_and(|(v, w)| {
+                        let extent = (bounds.max - bounds.min).length() * self.inv_ppm();
+                        (v.length() + w.abs() * extent) * config.sleep_time_threshold
+                            <= config.linear_slop
+                    })
+                {
+                    resting = previous.map_or(0., |p| p.resting) + elapsed;
+                    if resting >= config.sleep_time_threshold {
+                        resting = 0.;
+                        if self.only_static_support(body_entity) {
+                            checked_native!(
+                                self,
+                                self.storage.world_mut().set_body_sleeping(body_id, true)
+                            );
+                            awake = self.storage.world().is_body_awake(body_id) == Some(true);
+                        }
+                    }
+                }
+            }
+            if force != Vec2::ZERO && (changed || awake) {
                 // Native forces accumulate in meters. Check for overflow again after scaling.
                 let native_force = self.to_world_vec(force);
                 if !(self.to_world_vec(entry.user_force) + native_force).is_finite() {
@@ -139,19 +175,49 @@ impl BaryxWorld2d {
                     self,
                     self.storage.world_mut().apply_force(body_id, native_force)
                 );
-            } else if self.state.areas.applied.get(&body_entity) != Some(&next)
-                && self.storage.world().is_body_awake(body_id) == Some(false)
-            {
+            } else if changed && !awake {
                 checked_native!(self, self.storage.world_mut().wake_body(body_id));
             }
             self.scratch
                 .areas
                 .overrides
                 .insert(body_entity, (effect.gravity_scale, linear, angular));
-            self.state.areas.applied.insert(body_entity, next);
+            self.state
+                .areas
+                .applied
+                .insert(body_entity, AppliedArea { effect, resting });
         }
         self.scratch.areas.hits = hits;
         self.wake_departed_bodies();
+    }
+
+    // Manual sleep parks a whole native island. Never park a moving neighbor.
+    fn only_static_support(&self, body: Entity) -> bool {
+        if self
+            .state
+            .joints
+            .values()
+            .any(|j| j.spec.first == body || j.spec.second == body)
+        {
+            return false;
+        }
+        let mut supported = false;
+        for pair in self.state.active_contacts.values() {
+            if pair.is_sensor || (pair.a != body && pair.b != body) {
+                continue;
+            }
+            let other = if pair.a == body { pair.b } else { pair.a };
+            if self
+                .state
+                .bodies
+                .get(&other)
+                .is_none_or(|b| b.motion != RigidBodyMode::Static)
+            {
+                return false;
+            }
+            supported = true;
+        }
+        supported
     }
 
     fn wake_departed_bodies(&mut self) {

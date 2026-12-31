@@ -1,6 +1,8 @@
 //! Versioned continuation data following the native host checkpoint. The candidate App
 //! supplies authored collider and joint definitions, indexed by stable keys.
+use super::super::areas::AppliedArea;
 use super::*;
+use crate::area::effects::AreaEffect;
 use PhysicsError2d::CheckpointFailed as Invalid;
 use std::collections::BTreeSet;
 type Result<T> = std::result::Result<T, PhysicsError2d>;
@@ -200,6 +202,8 @@ macro_rules! record {
         }
     };
 }
+record!(AreaEffect, gravity_scale: f32, damping: [f32; 2], extra_force: Vec2);
+record!(AppliedArea, effect: AreaEffect, resting: f32);
 record!(ShapeId, index: u32, generation: u32);
 record!(JointId, index: u32, generation: u32);
 record!(PhysicsPose2d, translation: Vec2, rotation: f32);
@@ -415,6 +419,7 @@ impl BaryxWorld2d {
             w.put(body.is_some())?;
             if let Some(b) = body {
                 w.put(self.network.ecs_parked.contains(&e))?;
+                b.deferred_position.write(&mut w)?;
                 b.parent_axes.write(&mut w)?;
                 b.motion.write(&mut w)?;
                 b.locked_axes.write(&mut w)?;
@@ -475,13 +480,7 @@ impl BaryxWorld2d {
                     passage.write(&mut w)?;
                 }
             }
-            w.put(
-                self.state
-                    .areas
-                    .applied
-                    .get(&e)
-                    .map(|&(a, b, c, d)| ((a, b), (c, d))),
-            )?;
+            w.put(self.state.areas.applied.get(&e).copied())?;
         }
         let key = |e: Entity| self.network.keys.get(&e).copied();
         let mut contacts: Vec<_> = self
@@ -589,6 +588,10 @@ impl BaryxWorld2d {
                         return Err(Invalid);
                     }
                     self.network.ecs_parked.insert(e);
+                }
+                b.deferred_position = r.get()?;
+                if b.deferred_position.is_some() && !h.quarantine().is_quarantined(key) {
+                    return Err(Invalid);
                 }
                 b.parent_axes = r.get()?;
                 b.motion = r.get()?;
@@ -707,14 +710,13 @@ impl BaryxWorld2d {
                     return Err(Invalid);
                 }
             }
-            if let Some(((scale, linear), (angular, force))) = r.get()? {
-                if !nonnegative_finite(linear) || !nonnegative_finite(angular) {
+            if let Some(applied) = r.get::<Option<AppliedArea>>()? {
+                if !applied.effect.damping.into_iter().all(nonnegative_finite)
+                    || !nonnegative_finite(applied.resting)
+                {
                     return Err(Invalid);
                 }
-                self.state
-                    .areas
-                    .applied
-                    .insert(e, (scale, linear, angular, force));
+                self.state.areas.applied.insert(e, applied);
             }
         }
         if !owners.is_empty()

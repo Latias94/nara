@@ -316,10 +316,15 @@ impl BaryxWorld2d {
                 .ok_or(PhysicsError2d::NetworkIdentity)?
                 .body_id;
             let key = self.network.require_key(entity)?;
-            self.storage
+            if self
+                .storage
                 .host_mut()?
                 .bind_existing_body(key, id)
-                .map_err(|_| BodySyncError::RolledBack(PhysicsError2d::NetworkIdentity))?;
+                .is_err()
+            {
+                let _ = self.storage.world_mut().destroy_body(id);
+                return Err(BodySyncError::RolledBack(PhysicsError2d::NetworkIdentity));
+            }
         }
         Ok(NativeEdit {
             staged,
@@ -385,6 +390,8 @@ impl BaryxWorld2d {
             body_id,
             motion,
             parked: false,
+            #[cfg(feature = "reelback")]
+            deferred_position: None,
             sync_rolled_back: false,
             explicit_body: input.kind.is_some(),
             collider: None,

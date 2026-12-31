@@ -372,7 +372,7 @@ impl RapierStaticScene2d {
                     include(self.ids[handle]) && (0.0..=max_distance).contains(&hit.time_of_impact)
                 })
                 .try_fold(None, |nearest, (handle, collider, hit)| {
-                    let hit = self.ray_hit(handle, collider, &ray, hit)?;
+                    let hit = self.ray_hit(handle, collider, &ray, hit, solid)?;
                     Ok(Some(
                         nearest
                             .filter(|prior| !StaticRayHit::compare(prior, &hit).is_gt())
@@ -395,7 +395,7 @@ impl RapierStaticScene2d {
             query
                 .intersect_ray(ray, max_toi, false)
                 .filter(|(_, _, hit)| (0.0..=max_distance).contains(&hit.time_of_impact))
-                .map(|(handle, collider, hit)| self.ray_hit(handle, collider, &ray, hit))
+                .map(|(handle, collider, hit)| self.ray_hit(handle, collider, &ray, hit, false))
                 .collect::<Result<Vec<_>, _>>()
         })?;
         hits.sort_unstable_by(StaticRayHit::compare);
@@ -494,10 +494,12 @@ impl RapierStaticScene2d {
         collider: &Collider,
         ray: &Ray,
         hit: RayIntersection,
+        solid: bool,
     ) -> Result<StaticRayHit<Vec2>, CollisionError> {
         let id = self.ids[&handle];
         let point = ray.point_at(hit.time_of_impact);
         let normal = surface_normal(collider, ray, hit)
+            .or_else(|| (solid && hit.time_of_impact == 0.0).then_some(-ray.dir))
             .filter(|_| point.is_finite())
             .ok_or(CollisionError::InvalidRayHit(id))?;
         Ok(StaticRayHit {

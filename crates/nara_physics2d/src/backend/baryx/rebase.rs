@@ -44,6 +44,7 @@ impl BaryxWorld2d {
         self.state
             .one_way_passages
             .retain(|&e, _| inputs.entities.contains_spawned(e));
+        let native_delta = self.to_world_vec(event.delta.truncate());
         let entries = self.state.bodies.iter();
         #[cfg(feature = "reelback")]
         let entries = entries.chain(&self.network.parked);
@@ -51,6 +52,10 @@ impl BaryxWorld2d {
             let Some(mut tf) = self.storage.world().body_transform(entry.body_id) else {
                 continue;
             };
+            #[cfg(feature = "reelback")]
+            if let Some(p) = entry.deferred_position {
+                tf.p = to_bx_vec2(p);
+            }
             let scene = self.from_world_vec(tf.p);
             let desired = context.translate(entity, scene);
             // Keep the native uniform shift bit-exact, including its warm starts.
@@ -60,13 +65,18 @@ impl BaryxWorld2d {
                 }
                 scratch.corrections.push((entity, tf));
             }
+            #[cfg(feature = "reelback")]
+            if entry.deferred_position.is_some() && desired == scene - event.delta.truncate() {
+                // A later uniform shift must also move an earlier deferred correction.
+                tf.p -= native_delta;
+                scratch.corrections.push((entity, tf));
+            }
             if self.state.dynamic_bodies.contains(&entity)
                 && self.storage.world().is_body_awake(entry.body_id) == Some(false)
             {
                 scratch.sleepers.push(entity);
             }
         }
-        let native_delta = self.to_world_vec(event.delta.truncate());
         match &mut self.storage {
             BaryxStorage::Standalone(w) => {
                 let _ = w.shift_origin(native_delta);
@@ -130,39 +140,47 @@ impl BaryxWorld2d {
 
     fn adjust_native_poses(&mut self, scratch: &mut RebaseScratch) {
         for &(entity, target) in &scratch.corrections {
-            let entry = self.state.bodies.get(&entity);
-            if entry.is_some_and(|b| !b.parked) {
-                scratch.adjusted.push(entity);
-            }
             #[cfg(feature = "reelback")]
-            let entry = entry.or_else(|| self.network.parked.get(&entity));
-            let Some(entry) = entry else {
+            if let Some(entry) = self.network.parked.get_mut(&entity) {
+                entry.deferred_position = Some(from_bx_vec2(target.p));
+                continue;
+            }
+            let Some(entry) = self.state.bodies.get(&entity) else {
                 continue;
             };
-            let id = entry.body_id;
+            if !entry.parked {
+                scratch.adjusted.push(entity);
+            }
             if self
                 .storage
                 .world()
-                .body_transform(id)
-                .is_none_or(|tf| tf.p == target.p)
+                .body_transform(entry.body_id)
+                .is_some_and(|tf| tf.p != target.p)
             {
-                continue;
-            }
-            checked_native!(
-                self,
-                self.storage.world_mut().set_body_transform(id, target)
-            );
-            if entry.motion == RigidBodyMode::KinematicPosition {
-                let p = self.to_world_vec(entry.world_target.translation);
-                let q = to_bx_rot2(entry.world_target.rotation);
-                if p != target.p || q != target.q {
-                    checked_native!(
-                        self,
-                        self.storage.world_mut().set_kinematic_target(id, p, q)
-                    );
-                }
+                let inv_ppm = self.inv_ppm();
+                checked_native!(
+                    self,
+                    Self::correct_rebase_pose(self.storage.world_mut(), entry, target, inv_ppm)
+                );
             }
         }
+    }
+
+    pub(super) fn correct_rebase_pose(
+        world: &mut World2d,
+        entry: &BaryxBodyEntry,
+        target: Transform2,
+        inv_ppm: f32,
+    ) -> Result<(), baryx_2d::PhysicsError> {
+        world.set_body_transform(entry.body_id, target)?;
+        if entry.motion == RigidBodyMode::KinematicPosition {
+            let p = to_bx_vec2(entry.world_target.translation * inv_ppm);
+            let q = to_bx_rot2(entry.world_target.rotation);
+            if p != target.p || q != target.q {
+                world.set_kinematic_target(entry.body_id, p, q)?;
+            }
+        }
+        Ok(())
     }
 
     fn restore_rebase_sleep(&mut self, entities: &[Entity]) {

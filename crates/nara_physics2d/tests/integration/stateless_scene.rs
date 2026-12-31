@@ -430,3 +430,23 @@ fn static_overlap_skips_excluded_and_disabled_candidates() {
         );
     }
 }
+
+#[test]
+fn solid_rays_from_interior_points_hit_immediately() {
+    for &backend in BACKENDS {
+        for (shape, origin) in [
+            (Collider2d::rect(Vec2::splat(2.)), Vec2::new(0.25, 0.1)),
+            (Collider2d::circle(1.), Vec2::ZERO),
+        ] {
+            let collider = shape_collider(&shape, PhysicsPose2d::IDENTITY).unwrap();
+            let scene = StaticCollisionScene::with_backend(backend, [collider]).unwrap();
+            let hit = scene
+                .cast_ray_solid(origin, Vec2::X * 2., 3., StaticQueryFilter::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.distance, 0.);
+            assert_eq!(hit.point, origin);
+            assert_eq!(hit.normal, Vec2::NEG_X);
+        }
+    }
+}

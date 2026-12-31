@@ -6,7 +6,7 @@ use nara_ecs::{Commands, DetectChanges, SystemParam};
 #[cfg(feature = "rapier")]
 use rapier2d::prelude::RigidBodyHandle;
 
-pub(crate) type DisabledBodies<'w, 's> = Query<
+type SleepPolicies<'w, 's> = Query<
     'w,
     's,
     (
@@ -17,6 +17,12 @@ pub(crate) type DisabledBodies<'w, 's> = Query<
     ),
     With<nara_ecs::Disabled>,
 >;
+
+#[derive(SystemParam)]
+pub(crate) struct DisabledBodies<'w, 's> {
+    policies: SleepPolicies<'w, 's>,
+    membership: Res<'w, Membership>,
+}
 
 pub(crate) type DropThroughs<'w, 's> = Query<'w, 's, (Entity, &'static mut OneWayPassThrough2d)>;
 pub(crate) type StepQueries<'w, 's> = (
@@ -47,16 +53,18 @@ pub(crate) fn should_park(
     explicit_body: bool,
     collider: Option<&ColliderSpec>,
 ) -> bool {
-    disabled
-        .get(entity)
-        .is_ok_and(|(policy, kind, shape, compound)| {
-            *policy == PhysicsDisablePolicy2d::Sleep
-                && (!explicit_body || kind)
-                && collider.is_none_or(|spec| match spec {
-                    ColliderSpec::Primitive(_) => shape,
-                    ColliderSpec::Compound(_) => compound,
-                })
-        })
+    !disabled.membership.custom_disabled.contains(&entity)
+        && disabled
+            .policies
+            .get(entity)
+            .is_ok_and(|(policy, kind, shape, compound)| {
+                *policy == PhysicsDisablePolicy2d::Sleep
+                    && (!explicit_body || kind)
+                    && collider.is_none_or(|spec| match spec {
+                        ColliderSpec::Primitive(_) => shape,
+                        ColliderSpec::Compound(_) => compound,
+                    })
+            })
 }
 
 // Keep the solver's runtime fallback in ECS index order, including slot reuse.
@@ -85,7 +93,12 @@ pub(crate) fn step_physics(
         return Ok(());
     }
     let physics = &mut *physics;
-    let changes = edits.collect(physics, &bodies, settings.is_changed());
+    let changes = edits.collect(
+        physics,
+        &disabled.membership,
+        &bodies,
+        settings.is_changed(),
+    );
     match &mut physics.inner {
         #[cfg(feature = "rapier")]
         WorldInner2d::Rapier(world) => {

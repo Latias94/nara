@@ -1076,3 +1076,162 @@ fn portable_deduplicates_movers_and_rejects_negative_inertia_or_damping_atomical
         assert_eq!(digest, target.networked_full_digest().unwrap());
     }
 }
+
+#[test]
+fn quarantined_exempt_body_defers_rebase_until_reentry() {
+    use nara_scene::spatial::{FloatingOrigin3d, FloatingOriginSettings3d, OriginExempt};
+    let (mut app, ids) = fixture(2);
+    let (mut peer, peer_ids) = fixture(2);
+    let world = app.world_mut().unwrap();
+    world.entity_mut(ids[1]).insert(OriginExempt);
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .quarantine_entity(ids[1], CompletedTick(0))
+        .unwrap();
+    let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+    settings.rebase_threshold = 64.;
+    settings.grid_snap = 1.;
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform::from_xyz(128., 0., 0.)))
+        .id();
+    for epoch in 1..=2 {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(anchor)
+            .unwrap()
+            .set_xy(Vec2::X * 128.);
+        app.update_with_delta(DT / 4).unwrap();
+        let p = app.world().resource::<PhysicsWorld2d>();
+        p.networked_step_result().unwrap();
+        let h = p.networked_host().unwrap();
+        assert_eq!(h.origin().epoch(), epoch);
+        assert_eq!(
+            h.world()
+                .body_transform(h.body_id(key(1)).unwrap())
+                .unwrap()
+                .p
+                .x,
+            1. - 128. * epoch as f32
+        );
+        assert!(p.body_pose(ids[1]).is_none());
+        assert!(
+            p.colliders_at_point(Vec2::X, Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        let state = &p.network_backend().unwrap().state;
+        assert_eq!(state.active_contacts.values().count(), 0);
+        assert_eq!(state.active_shape_pairs.iter().count(), 0);
+        assert!(
+            !state
+                .pending_rebase_contacts
+                .iter()
+                .any(|(_, started)| *started)
+        );
+    }
+    let bytes = app
+        .world()
+        .resource::<PhysicsWorld2d>()
+        .export_portable_networked()
+        .unwrap();
+    peer.world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld2d>()
+        .import_portable_networked(&bytes)
+        .unwrap();
+    for (mut app, e) in [(app, ids[1]), (peer, peer_ids[1])] {
+        let mut p = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        p.restore_quarantined_entity(e).unwrap();
+        let h = p.networked_host().unwrap();
+        assert_eq!(
+            h.world()
+                .body_transform(h.body_id(key(1)).unwrap())
+                .unwrap()
+                .p,
+            to_bx_vec2(Vec2::X)
+        );
+        assert_eq!(p.body_pose(e).unwrap().translation, Vec2::X);
+        assert_eq!(
+            p.colliders_at_point(Vec2::X, Default::default()).unwrap(),
+            [e]
+        );
+    }
+}
+
+#[test]
+fn reclaim_destroys_joint_owned_by_a_non_endpoint() {
+    let (mut app, ids) = fixture(2);
+    let ecs = app.world_mut().unwrap();
+    let owner = ecs
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.5),
+            Transform::from_xy(10., 0.),
+            crate::Joint2d::new(ids[0], ids[1], crate::JointKind2d::Fixed),
+        ))
+        .id();
+    ecs.resource_mut::<PhysicsWorld2d>()
+        .register_networked_entity(owner, key(2), 2)
+        .unwrap();
+    app.step_fixed(DT).unwrap();
+    let mut p = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let joint = p.network_backend().unwrap().state.joints[&owner].joint_id;
+    p.quarantine_entity(owner, CompletedTick(1)).unwrap();
+    assert_eq!(
+        p.reclaim_quarantined_before(CompletedTick(2)).unwrap(),
+        [key(2)]
+    );
+    let b = p.network_backend().unwrap();
+    assert!(b.storage.world().joint_desc(joint).is_none());
+    assert!(!b.state.joints.contains_key(&owner));
+    assert!(!b.state.joint_disables_contacts(ids[0], ids[1]));
+    assert!(!b.state.joint_errors.contains_key(&owner));
+    assert!(p.body_pose(ids[0]).is_some() && p.body_pose(ids[1]).is_some());
+    p.networked_full_digest().unwrap();
+    p.export_portable_networked().unwrap();
+}
+
+#[test]
+fn committed_reconcile_updates_point_queries_immediately() {
+    let (mut app, ids) = fixture(1);
+    let ecs = app.world_mut().unwrap();
+    let mut p = ecs.remove_resource::<PhysicsWorld2d>().unwrap();
+    let mut t = target();
+    t.position[0] = 0.08;
+    t.authoritative_sleeping = false;
+    let point = Vec2::X * 0.54;
+    assert!(
+        p.colliders_at_point(point, Default::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        p.reconcile_committed_body(ecs, ids[0], key(0), 2, &t)
+            .unwrap(),
+        NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+    ));
+    assert_eq!(
+        p.colliders_at_point(point, Default::default()).unwrap(),
+        ids
+    );
+}
+
+#[test]
+fn duplicate_native_binding_destroys_only_the_staged_body() {
+    let (mut app, ids) = fixture(1);
+    let ecs = app.world_mut().unwrap();
+    let mut physics = ecs.remove_resource::<PhysicsWorld2d>().unwrap();
+    let b = physics.network_backend_mut().unwrap();
+    let original = b.retire_body_metadata(ids[0]).unwrap().body_id;
+    // Call local synchronization directly so outer step rollback cannot hide a leak.
+    let mut bodies = ecs.query_filtered::<BodyInput, BodyFilter>();
+    let input = bodies.get(ecs, ids[0]).unwrap();
+    assert!(matches!(
+        b.synchronize_body(input, PhysicsInterpolation::default()),
+        Err(BodySyncError::RolledBack(PhysicsError2d::NetworkIdentity))
+    ));
+    let mut live = Vec::new();
+    b.storage.world().visit_bodies(|id, _| live.push(id));
+    assert_eq!(live, [original]);
+    assert_eq!(b.storage.host().unwrap().body_id(key(0)), Some(original));
+}

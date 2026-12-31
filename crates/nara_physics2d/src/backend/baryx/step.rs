@@ -842,11 +842,11 @@ mod tests {
     use nara_app::App;
 
     fn backend(app: &App) -> &BaryxWorld2d {
-        match &app.world().resource::<PhysicsWorld2d>().inner {
-            crate::backend::WorldInner2d::Baryx(world) => world,
-            #[cfg(feature = "rapier")]
-            crate::backend::WorldInner2d::Rapier(_) => panic!("expected Baryx"),
-        }
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .inner
+            .as_baryx()
+            .expect("expected Baryx")
     }
 
     #[test]

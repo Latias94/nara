@@ -182,6 +182,7 @@ pub(crate) mod effects {
         pub(crate) authored_force: Vec2,
     }
 
+    #[derive(Clone, Copy, PartialEq)]
     pub(crate) struct AreaEffect {
         pub(crate) gravity_scale: f32,
         pub(crate) damping: [f32; 2],

@@ -951,11 +951,12 @@ mod tests {
             ))
             .id();
         app.step_fixed(Duration::from_millis(16)).unwrap();
-        let physics = match &app.world().resource::<PhysicsWorld2d>().inner {
-            crate::backend::WorldInner2d::Baryx(world) => world,
-            #[cfg(feature = "rapier")]
-            crate::backend::WorldInner2d::Rapier(_) => panic!("expected Baryx"),
-        };
+        let physics = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .inner
+            .as_baryx()
+            .expect("expected Baryx");
         let state = &physics.state;
         let shape = |e: Entity| state.bodies[&e].collider.as_ref().unwrap().shapes[0].id;
         let world = physics.storage.world();

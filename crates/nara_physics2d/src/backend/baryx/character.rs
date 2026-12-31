@@ -696,7 +696,7 @@ impl BaryxWorld2d {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Physics2dPlugin, PhysicsWorld2d, RigidBody2d, backend::WorldInner2d};
+    use crate::{Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
     use nara_app::App;
 
     #[test]
@@ -717,11 +717,12 @@ mod tests {
         });
         let dt = Duration::from_millis(16);
         app.step_fixed(dt).unwrap();
-        let world = match &app.world().resource::<PhysicsWorld2d>().inner {
-            WorldInner2d::Baryx(world) => world,
-            #[cfg(feature = "rapier")]
-            WorldInner2d::Rapier(_) => panic!("expected Baryx"),
-        };
+        let world = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .inner
+            .as_baryx()
+            .expect("expected Baryx");
         for (up, expected) in [(Vec2::Y, below), (Vec2::NEG_Y, above)] {
             let character = PlatformerCharacter::new(
                 Collider2d::circle(0.6),

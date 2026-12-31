@@ -5,12 +5,13 @@ use crate::{
 };
 use bevy_ecs::{
     change_detection::{ContiguousRef, DetectChanges, Ref, Tick},
+    component::ComponentId,
     entity_disabling::DefaultQueryFilters,
     lifecycle::{AddEvent, RemoveEvent},
     observer::{Observer, On},
-    prelude::{Component, FromWorld, RemovedComponents, World},
+    prelude::{Component, EntityRef, Mut, RemovedComponents, World},
     query::ArchetypeFilter,
-    system::{SystemChangeTick, SystemParam},
+    system::{SystemChangeTick, SystemParam, SystemState},
 };
 use nara_ecs::Disabled;
 
@@ -67,38 +68,93 @@ impl<T: Component, F: ArchetypeFilter + 'static> FilteredEdits<'_, '_, T, F> {
 }
 
 #[derive(Resource, Default)]
-pub(crate) struct Membership(EntityHashSet);
+pub(crate) struct Membership {
+    pending: EntityHashSet,
+    changed: EntityHashSet,
+    pub(super) custom_disabled: EntityHashSet,
+}
 
+#[derive(Default)]
 struct Work {
     dirty: EntityHashSet,
     ordered: Vec<(bool, (Option<u32>, BodyOrder), Entity)>,
 }
 
-// Observe the same disabling components that the body query captures at initialization.
-impl FromWorld for Work {
-    fn from_world(world: &mut World) -> Self {
-        let filters: Vec<_> = world
-            .get_resource::<DefaultQueryFilters>()
-            .into_iter()
-            .flat_map(DefaultQueryFilters::disabling_ids)
-            .collect();
-        if !filters.is_empty() {
-            world.spawn(
-                Observer::new(|event: On<AddEvent>, mut edits: ResMut<Membership>| {
-                    edits.0.insert(event.entity);
-                })
-                .with_components(filters.iter().copied()),
-            );
-            world.spawn(
-                Observer::new(|event: On<RemoveEvent>, mut edits: ResMut<Membership>| {
-                    edits.0.insert(event.entity);
-                })
-                .with_components(filters),
-            );
+type UnfilteredMembership = SystemState<(
+    Query<
+        'static,
+        'static,
+        EntityRef<'static>,
+        bevy_ecs::query::Without<bevy_ecs::resource::IsResource>,
+    >,
+    ResMut<'static, Membership>,
+)>;
+
+// Bevy captures default filters when each query is initialized. Observe later
+// registrations explicitly, including tags already present at registration.
+pub(crate) fn refresh_membership(
+    world: &mut World,
+    mut known: Local<Vec<ComponentId>>,
+    mut state: Local<Option<UnfilteredMembership>>,
+) {
+    let state = state.get_or_insert_with(|| {
+        world
+            .try_resource_scope(|world, _: Mut<DefaultQueryFilters>| SystemState::new(world))
+            .unwrap_or_else(|| SystemState::new(world))
+    });
+    let disabled = world.component_id::<Disabled>();
+    let start = known.len();
+    if let Some(filters) = world.get_resource::<DefaultQueryFilters>()
+        && filters.disabling_ids().count() != start
+    {
+        for id in filters.disabling_ids() {
+            if !known.contains(&id) {
+                known.push(id);
+            }
         }
-        Self {
-            dirty: EntityHashSet::default(),
-            ordered: Vec::new(),
+    }
+    let added = &known[start..];
+    if !added.is_empty() {
+        world.spawn(
+            Observer::new(|event: On<AddEvent>, mut edits: ResMut<Membership>| {
+                edits.pending.insert(event.entity);
+            })
+            .with_components(added.iter().copied()),
+        );
+        world.spawn(
+            Observer::new(|event: On<RemoveEvent>, mut edits: ResMut<Membership>| {
+                edits.pending.insert(event.entity);
+            })
+            .with_components(added.iter().copied()),
+        );
+    }
+    let (entities, mut edits) = state
+        .get_mut(world)
+        .expect("physics membership initialized");
+    let Membership {
+        pending,
+        changed,
+        custom_disabled,
+    } = &mut *edits;
+    changed.clear();
+    std::mem::swap(pending, changed);
+    if added.iter().any(|&id| Some(id) != disabled) {
+        changed.extend(
+            entities
+                .iter()
+                .filter(|e| added.iter().any(|&id| e.contains_id(id)))
+                .map(|e| e.id()),
+        );
+    }
+    for &e in changed.iter() {
+        if entities.get(e).is_ok_and(|entity| {
+            known
+                .iter()
+                .any(|&id| Some(id) != disabled && entity.contains_id(id))
+        }) {
+            custom_disabled.insert(e);
+        } else {
+            custom_disabled.remove(&e);
         }
     }
 }
@@ -106,7 +162,6 @@ impl FromWorld for Work {
 #[derive(SystemParam)]
 pub(crate) struct BodyEdits<'w, 's> {
     work: Local<'s, Work>,
-    membership: ResMut<'w, Membership>,
     policy: FilteredEdits<'w, 's, PhysicsDisablePolicy2d, With<Disabled>>,
     ticks: SystemChangeTick,
     point_forces: Query<'w, 's, Entity, (BodyFilter, With<ExternalForceAtPoint2d>)>,
@@ -144,6 +199,7 @@ impl BodyEdits<'_, '_> {
     pub(super) fn collect(
         &mut self,
         physics: &PhysicsWorld2d,
+        membership: &Membership,
         bodies: &Query<BodyInput, BodyFilter>,
         full: bool,
     ) -> impl Iterator<Item = (bool, Entity)> + '_ {
@@ -183,7 +239,7 @@ impl BodyEdits<'_, '_> {
         ]
         .into_iter()
         .any(|missed| missed);
-        dirty.extend(self.membership.0.drain());
+        dirty.extend(membership.changed.iter().copied());
         if full || missed || !physics.is_synchronized() {
             dirty.extend(bodies.iter().map(|input| input.entity));
             dirty.extend(physics.body_entities());
@@ -192,7 +248,9 @@ impl BodyEdits<'_, '_> {
         // Torque depends on the current center of mass even for a constant world-space force.
         dirty.extend(&self.point_forces);
         for entity in dirty.drain() {
-            if let Ok(input) = bodies.get(entity) {
+            if !membership.custom_disabled.contains(&entity)
+                && let Ok(input) = bodies.get(entity)
+            {
                 ordered.push((true, registration_order(input.order_key()), entity));
             } else if physics.contains_body(entity) {
                 ordered.push((
@@ -306,5 +364,77 @@ fn custom_disabling_component_removes_sleep_policy_body_from_queries() {
                 !disabled
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn late_disabling_filters_rescan_existing_tags_and_observe_future_changes() {
+    #[derive(nara_ecs::Component)]
+    struct Suspended;
+    #[derive(nara_ecs::Component)]
+    struct Hidden;
+    for &backend in TEST_BACKENDS {
+        let mut app = nara_app::App::new();
+        app.add_plugin(crate::Physics2dPlugin::with_backend(backend))
+            .unwrap();
+        let e = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Collider2d::circle(1.),
+                PhysicsDisablePolicy2d::Sleep,
+                Suspended,
+            ))
+            .id();
+        let check = |app: &mut nara_app::App, present| {
+            app.step_fixed(nara_app::FixedTime::DEFAULT_TIMESTEP)
+                .unwrap();
+            let p = app.world().resource::<PhysicsWorld2d>();
+            assert_eq!(p.contains_body(e), present, "{backend:?}");
+            assert_eq!(
+                p.colliders_at_point(Vec2::ZERO, Default::default())
+                    .unwrap()
+                    .contains(&e),
+                present
+            );
+        };
+        check(&mut app, true);
+        app.world_mut()
+            .unwrap()
+            .register_disabling_component::<Suspended>();
+        check(&mut app, false);
+        app.world_mut().unwrap().entity_mut(e).remove::<Suspended>();
+        check(&mut app, true);
+        app.world_mut()
+            .unwrap()
+            .register_disabling_component::<Hidden>();
+        check(&mut app, true);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(e)
+            .insert((Hidden, Suspended));
+        check(&mut app, false);
+        app.world_mut().unwrap().entity_mut(e).remove::<Suspended>();
+        check(&mut app, false);
+        app.world_mut().unwrap().entity_mut(e).remove::<Hidden>();
+        check(&mut app, true);
+        app.world_mut().unwrap().entity_mut(e).insert(Disabled);
+        app.step_fixed(nara_app::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        let p = app.world().resource::<PhysicsWorld2d>();
+        assert!(p.contains_body(e));
+        assert!(
+            p.colliders_at_point(Vec2::ZERO, Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        app.world_mut().unwrap().entity_mut(e).insert(Hidden);
+        check(&mut app, false);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(e)
+            .remove::<(Disabled, Hidden)>();
+        check(&mut app, true);
     }
 }

@@ -1226,3 +1226,41 @@ fn rebase_observes_a_new_drop_request_without_consuming_it() {
             .is_empty()
     );
 }
+
+#[test]
+fn rebase_transition_digest_uses_snapshot_order_across_swapped_allocations() {
+    let encode = |reverse| {
+        let mut app = baryx_app();
+        let world = app.world_mut().unwrap();
+        let mut ids = [world.spawn_empty().id(), world.spawn_empty().id()];
+        if reverse {
+            ids.reverse();
+        }
+        let [sensor, visitor] = ids;
+        world.entity_mut(sensor).insert((
+            OriginExempt,
+            Sensor2d,
+            Collider2d::circle(1.),
+            Transform::IDENTITY,
+        ));
+        world.entity_mut(visitor).insert((
+            RigidBody2d::KinematicPosition,
+            Collider2d::circle(1.),
+            Transform::from_xy(128.5, 0.25),
+        ));
+        app.step_fixed(STEP).unwrap();
+        let world = app.world_mut().unwrap();
+        let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+        settings.rebase_threshold = 64.;
+        settings.grid_snap = 1.;
+        world.spawn((FloatingOrigin3d, Transform::from_xy(128., 0.)));
+        app.update_with_delta(STEP / 4).unwrap();
+        let b = baryx_ref(app.world().resource::<PhysicsWorld2d>());
+        assert_eq!(b.state.pending_rebase_contacts.len(), 1);
+        let order = |e| ids.iter().position(|&id| id == e).map(|i| i as u64);
+        let mut out = FixedBytes::new(&order);
+        b.encode_solver_state(&ids, &mut out);
+        out.try_finish().unwrap()
+    };
+    assert_eq!(encode(false), encode(true));
+}

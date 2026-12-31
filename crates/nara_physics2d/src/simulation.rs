@@ -29,7 +29,7 @@ mod checkpoint;
 pub use checkpoint::PhysicsCheckpoint2d;
 
 mod dirty;
-pub(crate) use dirty::Membership;
+pub(crate) use dirty::{Membership, refresh_membership};
 
 #[cfg(feature = "rapier")]
 mod events;

@@ -28,6 +28,9 @@ pub(super) struct BaryxBodyEntry {
     pub(super) body_id: BodyId,
     pub(super) motion: RigidBodyMode,
     pub(super) parked: bool,
+    // Desired native position while the host keeps this body quarantined.
+    #[cfg(feature = "reelback")]
+    pub(super) deferred_position: Option<Vec2>,
     pub(super) sync_rolled_back: bool,
     pub(super) explicit_body: bool,
     pub(super) collider: Option<BaryxBodyCollider>,

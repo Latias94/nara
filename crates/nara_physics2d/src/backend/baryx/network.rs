@@ -172,6 +172,23 @@ impl BaryxWorld2d {
         self.state.synchronized = false;
         Ok(())
     }
+    fn with_network_backup<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<T, PhysicsError2d>,
+    ) -> Result<T, PhysicsError2d> {
+        let mut backup = None;
+        self.capture(&mut backup)?;
+        let backup = backup.ok_or(PhysicsError2d::CheckpointFailed)?;
+        let result = edit(self);
+        if result.is_err() {
+            self.restore(&backup)?;
+        }
+        self.storage
+            .host_mut()?
+            .recycle_slot(&mut Some(backup.native));
+        result
+    }
+
     pub(super) fn reenter(&mut self, e: Entity) -> Result<(), PhysicsError2d> {
         if !self.network.parked.contains_key(&e) {
             return Err(PhysicsError2d::NetworkIdentity);
@@ -181,11 +198,24 @@ impl BaryxWorld2d {
             .host_mut()?
             .reenter_entity(key)
             .map_err(|_| PhysicsError2d::CheckpointFailed)?;
-        let entry = self
+        let mut entry = self
             .network
             .parked
             .remove(&e)
             .ok_or(PhysicsError2d::NetworkIdentity)?;
+        if let Some(p) = entry.deferred_position.take() {
+            let inv_ppm = self.inv_ppm();
+            let world = self.storage.world_mut();
+            let mut target = world
+                .body_transform(entry.body_id)
+                .ok_or(PhysicsError2d::NetworkIdentity)?;
+            target.p = to_bx_vec2(p);
+            Self::correct_rebase_pose(world, &entry, target, inv_ppm)
+                .map_err(PhysicsError2d::NetworkNative)?;
+            world
+                .sync_queries()
+                .map_err(PhysicsError2d::NetworkNative)?;
+        }
         self.state.body_entities.insert(entry.body_id, e);
         if let Some(col) = &entry.collider {
             for sh in &col.shapes {
@@ -477,7 +507,16 @@ impl PhysicsWorld2d {
     }
     pub fn restore_quarantined_entity(&mut self, e: Entity) -> Result<(), PhysicsError2d> {
         let b = self.network_backend_mut()?;
-        b.reenter(e)?;
+        // Automatic reentry already runs inside the fixed-step transaction.
+        if b.network
+            .parked
+            .get(&e)
+            .is_some_and(|entry| entry.deferred_position.is_some())
+        {
+            b.with_network_backup(|b| b.reenter(e))?;
+        } else {
+            b.reenter(e)?;
+        }
         b.state.synchronized = false;
         Ok(())
     }
@@ -507,30 +546,40 @@ impl PhysicsWorld2d {
         {
             return Ok(Vec::new());
         }
-        let mut backup = None;
-        b.capture(&mut backup)?;
-        let backup = backup.ok_or(PhysicsError2d::CheckpointFailed)?;
-        let result = b.storage.host_mut()?.reclaim_quarantined(tick);
-        if result.is_err() {
-            b.restore(&backup)?;
-        }
-        b.storage.host_mut()?.recycle_slot(&mut Some(backup.native));
-        let keys = result.map_err(|_| PhysicsError2d::CheckpointFailed)?;
-        b.state
-            .joints
-            .retain(|_, j| !touches(j.spec.first, j.spec.second));
-        b.state.one_way_exits.retain(|&(a, b)| !touches(a, b));
-        for &key in &keys {
-            let e = b.network.resolve_key(key)?;
-            b.network.parked.remove(&e);
-            b.network.ecs_parked.remove(&e);
-            b.network.release(e, key);
-            b.state.retired_order.remove(&e);
-            b.state.posture_residuals.remove(&e);
-            b.state.errors.remove(&e);
-        }
-        b.state.rebuild_joint_index();
-        Ok(keys)
+        b.with_network_backup(|b| {
+            let keys = b
+                .storage
+                .host_mut()?
+                .reclaim_quarantined(tick)
+                .map_err(network_error)?;
+            // Native body reclamation destroys incident joints, but not joints owned
+            // by a separate entity. Destroy those in stable key order as well.
+            b.state
+                .joints
+                .retain(|_, j| !touches(j.spec.first, j.spec.second));
+            for &key in &keys {
+                let e = b.network.resolve_key(key)?;
+                if let Some(joint) = b.state.joints.remove(&e) {
+                    b.storage
+                        .world_mut()
+                        .destroy_joint(joint.joint_id)
+                        .map_err(PhysicsError2d::NetworkNative)?;
+                }
+                b.state.joint_errors.remove(&e);
+            }
+            b.state.rebuild_joint_index();
+            b.state.one_way_exits.retain(|&(a, b)| !touches(a, b));
+            for &key in &keys {
+                let e = b.network.resolve_key(key)?;
+                b.network.parked.remove(&e);
+                b.network.ecs_parked.remove(&e);
+                b.network.release(e, key);
+                b.state.retired_order.remove(&e);
+                b.state.posture_residuals.remove(&e);
+                b.state.errors.remove(&e);
+            }
+            Ok(keys)
+        })
     }
 }
 pub(super) fn network_error(e: BaryxError) -> PhysicsError2d {
@@ -690,6 +739,10 @@ impl PhysicsWorld2d {
             Teleported => return Err(PhysicsError2d::CheckpointFailed),
             ReconciledPreservingWarmStart { .. } => {}
         }
+        b.storage
+            .world_mut()
+            .sync_queries()
+            .map_err(PhysicsError2d::NetworkNative)?;
         let w = b.storage.world();
         let tf = w.body_transform(id).expect("reconciled body");
         let (lin, ang) = w.body_velocity(id).expect("reconciled body");
@@ -751,6 +804,7 @@ impl PhysicsWorld2d {
             bytes.flag(b.network.ecs_parked.contains(&e));
             b.encode_topology(e, &mut bytes);
             if let Some(entry) = b.state.bodies.get(&e).or_else(|| b.network.parked.get(&e)) {
+                bytes.option(entry.deferred_position, |o, p| o.floats(p.to_array()));
                 bytes.u64(entry.mass_version);
                 bytes.u64(entry.pose.tick);
                 bytes.floats(entry.accepted.translation.to_array());

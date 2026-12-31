@@ -936,11 +936,12 @@ fn baryx_2d_toggling_lock_rotation_preserves_velocity_and_reattaches_joint() {
 
 #[test]
 fn teleport_and_rotation_lock_preserve_velocity_unless_overridden() {
-    for backend in [
+    let backends: &[PhysicsBackend] = &[
         PhysicsBackend::Baryx,
         #[cfg(feature = "rapier")]
         PhysicsBackend::Rapier,
-    ] {
+    ];
+    for &backend in backends {
         let mut app = App::new();
         app.add_plugin(Physics2dPlugin::with_backend(backend))
             .unwrap();
