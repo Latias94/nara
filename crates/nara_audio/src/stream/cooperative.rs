@@ -170,6 +170,14 @@ fn lock_slot<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 type OpenResult<T> = Result<T, crate::AudioError>;
+
+// Reopening user-provided bytes can unwind here or when the executor resumes
+// a task panic during result delivery. Keep both paths inside the player.
+pub(super) fn catch_open<T>(open: impl FnOnce() -> OpenResult<T>) -> OpenResult<T> {
+    catch_unwind(AssertUnwindSafe(open))
+        .unwrap_or_else(|_| Err(AudioStreamError::DecoderPanicked.into()))
+}
+
 type PendingTask<T> = Mutex<Option<nara_app::tasks::Task<OpenResult<T>>>>;
 pub(super) trait CancelTask: Send + Sync {
     fn cancel(&self);
@@ -187,10 +195,9 @@ impl<T: Send + 'static> OpenTask<T> {
     }
     /// Runtime callers take only completed tasks. A close racing delivery wins by taking the handle.
     pub(super) fn finish(self) -> OpenResult<T> {
-        let task = lock_slot(&self.0)
-            .take()
-            .ok_or(crate::AudioError::OutputChanged)?;
-        nara_app::tasks::block_on(task)
+        let task = lock_slot(&self.0).take();
+        let task = task.ok_or(crate::AudioError::OutputChanged)?;
+        catch_open(|| nara_app::tasks::block_on(task))
     }
 }
 impl PcmPump {

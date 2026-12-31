@@ -48,6 +48,8 @@ const STOP_TIMEOUT: Duration = Duration::from_millis(100);
 struct Worker {
     thread: Thread,
     finished: Receiver<()>,
+    #[cfg(test)]
+    join: Option<thread::JoinHandle<()>>,
 }
 impl Worker {
     fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<Self> {
@@ -59,6 +61,8 @@ impl Worker {
         Ok(Self {
             thread: handle.thread().clone(),
             finished,
+            #[cfg(test)]
+            join: Some(handle),
         })
     }
 
@@ -361,19 +365,16 @@ impl DevChannelClient {
             self.link.close();
             io::Error::other("development channel receive state poisoned")
         })?;
-        // A frame may have arrived before the reader published the terminal error.
+        // Link cancellation can race a completed read. Only the reader publishes
+        // termination, after its last enqueue. Recheck all requested lanes then.
+        let Some(error) = terminal.as_mut() else {
+            return Ok(None);
+        };
         if let Some(frame) = receive() {
             drop(terminal);
             return self.consume(frame).map(Some);
         }
-        if let Some(error) = terminal.take() {
-            *terminal = Some(io::ErrorKind::BrokenPipe.into());
-            return Err(error);
-        }
-        if self.link.closed.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        Ok(None)
+        Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into()))
     }
 
     fn consume(&self, frame: DevChannelFrame) -> io::Result<DevChannelFrame> {
@@ -426,6 +427,8 @@ impl DevChannelClient {
         let link = Arc::new(Link {
             stream,
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            before_enqueue: Mutex::default(),
         });
         let (send, send_queue) = lanes::channels();
         let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
@@ -457,19 +460,18 @@ impl DevChannelClient {
         let reader_sender = client.sender.clone();
         client.reader = Some(Worker::spawn("nara-dev-read", move || {
             let _close = CloseOnExit(&link);
-            let error = read_incoming(
+            let mut exit = ReaderExit {
+                terminal: &read_error,
+                error: None,
+            };
+            exit.error = read_incoming(
                 &mut input,
                 &recv_queue,
                 &link,
                 &dropped_non_control,
                 &reader_sender,
             )
-            .err()
-            .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into());
-            // Poison is terminal too. The guard shuts down both directions on exit.
-            if let Ok(mut terminal) = read_error.lock() {
-                *terminal = Some(error);
-            }
+            .err();
         })?);
         Ok(client)
     }
@@ -563,6 +565,23 @@ impl DevChannelSender {
     }
 }
 
+struct ReaderExit<'a> {
+    terminal: &'a Mutex<Option<io::Error>>,
+    error: Option<io::Error>,
+}
+
+impl Drop for ReaderExit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut terminal) = self.terminal.lock() {
+            *terminal = Some(
+                self.error
+                    .take()
+                    .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()),
+            );
+        }
+    }
+}
+
 struct CloseOnExit<'a>(&'a Link);
 impl Drop for CloseOnExit<'_> {
     fn drop(&mut self) {
@@ -573,6 +592,8 @@ impl Drop for CloseOnExit<'_> {
 struct Link {
     stream: TcpStream,
     closed: AtomicBool,
+    #[cfg(test)]
+    before_enqueue: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Link {
@@ -696,6 +717,13 @@ fn read_incoming(
             q.credits
                 .accepted
                 .insert(frame.sequence, frame.topic.clone());
+        }
+        #[cfg(test)]
+        {
+            let hook = link.before_enqueue.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         loop {
             match incoming.get(lane).try_send(frame) {

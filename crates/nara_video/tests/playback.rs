@@ -975,6 +975,47 @@ fn reserved_ids_and_misplaced_blocks_fail_before_reading_the_payload() {
     }
 }
 
+fn check_credit_shrink(mut decoder: impl VideoDecoder, packets: [EncodedVideoPacket; 2]) {
+    decoder.configure(&config()).unwrap();
+    decoder.set_output_credit(2);
+    let [first_pts, second_pts] = packets.each_ref().map(|packet| packet.pts);
+    for packet in packets {
+        assert!(matches!(
+            decoder.enqueue(packet),
+            Ok(EnqueueResult::Accepted)
+        ));
+    }
+    decoder.set_output_credit(1);
+    let first = decoder.poll_frame().unwrap().unwrap();
+    assert_eq!(first.pts, first_pts);
+    assert!(decoder.poll_frame().unwrap().is_none());
+    drop(first);
+    assert!(decoder.poll_frame().unwrap().is_none());
+    decoder.set_output_credit(1);
+    assert_eq!(decoder.poll_frame().unwrap().unwrap().pts, second_pts);
+    assert!(decoder.drain_eos().unwrap());
+}
+
+#[test]
+fn mock_retains_buffered_output_after_credit_shrinks() {
+    check_credit_shrink(
+        MockVideoDecoder::default(),
+        [0, 1].map(|i| packet(StreamGeneration(1), i)),
+    );
+}
+
+#[cfg(feature = "reference-codec")]
+#[test]
+fn intra_retains_buffered_output_after_credit_shrinks() {
+    let packets = [0, 1].map(|i| {
+        let frame = test_pattern(&config(), i).unwrap();
+        let mut encoded = packet(frame.stream_generation, frame.pts.0);
+        encoded.data = IntraVideoDecoder::encode(&frame).unwrap().into();
+        encoded
+    });
+    check_credit_shrink(IntraVideoDecoder::default(), packets);
+}
+
 #[test]
 fn delayed_output_obeys_current_credit_and_live_lease_limit() {
     let mut decoder = MockVideoDecoder {

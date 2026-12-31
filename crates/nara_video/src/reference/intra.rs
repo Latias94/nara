@@ -191,11 +191,14 @@ impl VideoDecoder for IntraVideoDecoder {
         Ok(EnqueueResult::Accepted)
     }
     fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame>, VideoError> {
-        Ok(if self.credit == 0 {
-            None
-        } else {
-            self.frames.pop_front()
-        })
+        if self.credit == 0 {
+            return Ok(None);
+        }
+        let frame = self.frames.pop_front();
+        if frame.is_some() {
+            self.credit -= 1;
+        }
+        Ok(frame)
     }
     fn drain_eos(&mut self) -> Result<bool, VideoError> {
         Ok(self.frames.is_empty())

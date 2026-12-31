@@ -1010,7 +1010,7 @@ pub(crate) mod test_ogg {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) struct OggFile(pub(crate) std::path::PathBuf);
+    pub(crate) struct OggFile(Option<std::path::PathBuf>);
 
     #[cfg(not(target_family = "wasm"))]
     impl OggFile {
@@ -1023,7 +1023,7 @@ pub(crate) mod test_ogg {
                 let path = root.join(format!("nara-fixture-{nonce:016x}.ogg"));
                 match std::fs::File::create_new(&path) {
                     Ok(file) => {
-                        let guard = Self(path);
+                        let guard = Self(Some(path));
                         let mut file = file;
                         file.write_all(&fixture()).unwrap();
                         return guard;
@@ -1034,12 +1034,22 @@ pub(crate) mod test_ogg {
             }
             panic!("no free audio fixture path");
         }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            self.0.as_deref().expect("live fixture")
+        }
+
+        pub(crate) fn cleanup(mut self) -> std::io::Result<()> {
+            std::fs::remove_file(self.0.take().expect("live fixture"))
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
     impl Drop for OggFile {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            if let Some(path) = self.0.take() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -1050,12 +1060,13 @@ pub(crate) mod test_ogg {
         let mut retired = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let second = OggFile::new();
-            retired = Some(second.0.clone());
+            retired = Some(second.path().to_owned());
             panic!("simulated test failure");
         }));
         assert!(result.is_err());
         assert!(!retired.unwrap().try_exists().unwrap());
-        assert_eq!(std::fs::read(&first.0).unwrap(), fixture());
+        assert_eq!(std::fs::read(first.path()).unwrap(), fixture());
+        first.cleanup().unwrap();
     }
 
     pub(crate) fn opus_fixture() -> Vec<u8> {

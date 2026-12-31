@@ -44,46 +44,60 @@ impl AudioStreamPlayback {
                         | StreamAssetState::Released
                 ) && self.request == Some(Request::Play)
         }) {
-            let request = match StreamRequest::new(source.clone(), clip, mixer, bus) {
-                Ok(request) => request,
-                Err(error) => {
-                    mixer.rejected(bus, rejection(&error));
-                    self.request = None;
-                    self.asset = Some(StreamAsset {
-                        key,
-                        state: StreamAssetState::Failed,
-                    });
-                    self.candidate_failed(error);
-                    return None;
-                }
+            // Drop the old task before admission. A running read can outlive
+            // cancellation, so observe its lease without extending its lifetime.
+            let retiring_probe = match self.asset.take().map(|asset| asset.state) {
+                Some(StreamAssetState::Loading(request)) => request.probe.clone(),
+                Some(StreamAssetState::Pending { retiring_probe }) => retiring_probe,
+                _ => Weak::new(),
             };
             self.asset = Some(StreamAsset {
                 key,
-                state: StreamAssetState::Loading(request),
+                state: StreamAssetState::Pending { retiring_probe },
             });
             self.source = None;
             self.terminal_source = None;
             self.begin_candidate(PlaybackState::WaitingForClip);
         }
         let asset = self.asset.as_mut()?;
-        if let StreamAssetState::Loading(request) = &mut asset.state
+        match asset.poll(source, mixer, bus) {
+            Ok(stream) => stream,
+            Err(error) => {
+                mixer.rejected(bus, rejection(&error));
+                asset.state = StreamAssetState::Failed;
+                self.request = None;
+                self.candidate_failed(error);
+                None
+            }
+        }
+    }
+}
+
+impl StreamAsset {
+    fn poll(
+        &mut self,
+        source: &RuntimeAssetSource,
+        mixer: &AudioMixer,
+        bus: &AudioBusId,
+    ) -> Result<Option<AudioStream>, AudioError> {
+        if let StreamAssetState::Pending { retiring_probe } = &self.state {
+            // Sample before reservation so a release racing a full pool still retries.
+            let retiring = retiring_probe.strong_count() != 0;
+            match StreamRequest::new(source.clone(), self.key.0, mixer, bus) {
+                Ok(request) => self.state = StreamAssetState::Loading(request),
+                Err(AudioError::SoundCapacity(_)) if retiring => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        if let StreamAssetState::Loading(request) = &mut self.state
             && request.task.as_ref().is_some_and(|t| t.is_finished())
             && let Some(task) = request.task.take()
         {
-            match task.finish() {
-                Ok(stream) => asset.state = StreamAssetState::Ready(stream),
-                Err(error) => {
-                    mixer.rejected(bus, rejection(&error));
-                    asset.state = StreamAssetState::Failed;
-                    self.request = None;
-                    self.candidate_failed(error);
-                    return None;
-                }
-            }
+            self.state = StreamAssetState::Ready(task.finish()?);
         }
-        match &asset.state {
-            StreamAssetState::Ready(stream) => Some(stream.clone()),
-            _ => None,
+        match &self.state {
+            StreamAssetState::Ready(stream) => Ok(Some(stream.clone())),
+            _ => Ok(None),
         }
     }
 }
@@ -99,6 +113,7 @@ impl StreamRequest {
         let epoch = mixer.audio_epoch();
         let lease = mixer.pump.task_lease()?;
         let probe = mixer.reserve_stream_decoder(bus)?;
+        let probe_lease = Arc::downgrade(&probe);
         #[cfg(feature = "cooked")]
         let cancel = nara_asset::SegmentCancellation::default();
         #[cfg(feature = "cooked")]
@@ -132,6 +147,7 @@ impl StreamRequest {
             })
         });
         Ok(Self {
+            probe: probe_lease,
             output,
             epoch,
             task: Some(mixer.pump.register_open(task)),

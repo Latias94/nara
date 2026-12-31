@@ -136,6 +136,159 @@ fn retired_preopen_cannot_publish_a_stale_error() {
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+fn replacing_a_blocked_asset_retries_after_the_only_probe_retires() {
+    use nara_asset::{AssetLoadError, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode};
+    use std::sync::{Mutex, mpsc};
+
+    struct BlockedAsset {
+        first: AssetId,
+        entered: mpsc::Sender<AssetId>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl RuntimeAssetBackend for BlockedAsset {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Source
+        }
+        fn read_asset(
+            &self,
+            id: AssetId,
+            _: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.entered.send(id).unwrap();
+            if id == self.first {
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            Ok(crate::stream::test_ogg::fixture())
+        }
+    }
+    let first = "0193a100-1111-7000-8000-000000000801".parse().unwrap();
+    let second = "0193a100-1111-7000-8000-000000000802".parse().unwrap();
+    let (entered, reads) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let source = RuntimeAssetSource::new(BlockedAsset {
+        first,
+        entered,
+        resume: Mutex::new(resume),
+    });
+    let assets = Some((&source, 1));
+    let mut mixer = AudioMixer::mock().unwrap();
+    mixer
+        .set_voice_limits(crate::VoiceAdmissionLimits {
+            streams: 1,
+            ..mixer.voice_limits()
+        })
+        .unwrap();
+    let mut player = AudioStreamPlayer::new(first);
+    let mut playback = AudioStreamPlayback::default();
+    playback.update(&player, &mut mixer, assets);
+    assert_eq!(reads.recv_timeout(Duration::from_secs(5)).unwrap(), first);
+    player.clip = Some(second);
+    for _ in 0..3 {
+        playback.update(&player, &mut mixer, assets);
+        assert_eq!(playback.state(), PlaybackState::WaitingForClip);
+        assert!(playback.error().is_none());
+        assert_eq!(mixer.voice_totals().streaming, 1);
+        assert!(mixer.voice_decisions().is_empty());
+    }
+    assert!(reads.try_recv().is_err());
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while playback.state() != PlaybackState::Playing {
+        assert!(std::time::Instant::now() < deadline);
+        playback.update(&player, &mut mixer, assets);
+        assert!(playback.error().is_none());
+        std::thread::yield_now();
+    }
+    assert_eq!(reads.try_recv().unwrap(), second);
+    assert!(reads.try_recv().is_err());
+    assert_eq!(mixer.voice_totals().streaming, 1);
+    assert_eq!(mixer.voice_decisions().len(), 1);
+    mixer.advance_mock(Duration::from_millis(10));
+    assert!(playback.position().unwrap() > Duration::ZERO);
+}
+
+#[cfg(all(panic = "unwind", not(target_family = "wasm")))]
+#[test]
+fn reopening_panic_preserves_the_active_voice_and_releases_candidate_leases() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PanicOnReopen {
+        bytes: Arc<[u8]>,
+        opens: AtomicUsize,
+    }
+    impl nara_core::ReopenableBytes for PanicOnReopen {
+        fn byte_len(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn open_reader(&self) -> std::io::Result<Box<dyn nara_core::SeekableRead>> {
+            assert_eq!(
+                self.opens.fetch_add(1, Ordering::Relaxed),
+                0,
+                "injected reopen panic"
+            );
+            Ok(Box::new(std::io::Cursor::new(self.bytes.clone())))
+        }
+    }
+    for asynchronous in [false, true] {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let mut player = AudioStreamPlayer::music(
+            AudioStream::from_bytes(crate::stream::test_ogg::fixture()).unwrap(),
+        );
+        let mut playback = AudioStreamPlayback::default();
+        playback.update(&player, &mut mixer, None);
+        mixer.advance_mock(Duration::from_millis(10));
+        let (generation, before) = playback.clock_sample().unwrap();
+        let decisions = mixer.voice_decisions().len();
+        let source = Arc::new(PanicOnReopen {
+            bytes: crate::stream::test_ogg::fixture().into(),
+            opens: AtomicUsize::new(0),
+        });
+        let candidate = AudioStream::from_reopenable(source.clone()).unwrap();
+        player.stream = Some(candidate.clone());
+        if asynchronous {
+            // Exercise the device's task delivery path with a deterministic mock clock.
+            player.autoplay = false;
+            playback.update(&player, &mut mixer, None);
+            playback.open_async(candidate.source, Some(candidate.info), &mixer, &player);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !playback.opening.as_ref().unwrap().task.is_finished() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
+        for _ in 0..3 {
+            playback.update(&player, &mut mixer, None);
+            assert!(matches!(
+                playback.error(),
+                Some(AudioError::Stream(crate::AudioStreamError::DecoderPanicked))
+            ));
+            assert_eq!(playback.state(), PlaybackState::Playing);
+            mixer.advance_mock(Duration::from_millis(10));
+        }
+        let (current, after) = playback.clock_sample().unwrap();
+        assert_eq!(generation, current);
+        assert!(after > before);
+        assert_eq!(source.opens.load(Ordering::Relaxed), 2);
+        assert_eq!(mixer.voice_decisions().len(), decisions + 1);
+        assert_eq!(
+            mixer.voice_decisions().last().unwrap().reason,
+            crate::VoiceDecisionReason::StreamWorkerFailed
+        );
+        assert_eq!(mixer.voice_totals().streaming, 1);
+        assert!(!mixer.pump.workers_pending());
+        playback.stop();
+        playback.update(&player, &mut mixer, None);
+        mixer.advance_mock(Duration::from_millis(50));
+        assert_eq!(mixer.voice_totals().streaming, 0);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
 fn blocked_probe_keeps_close_pending_until_io_returns() {
     use nara_app::{App, RuntimeCandidateRetirementState, RuntimeClosePolicy, RuntimeInstance};
     use std::sync::{Mutex, mpsc};
@@ -490,7 +643,7 @@ fn manual_async_music_replacement_keeps_seek_and_clock_under_pressure() {
     mixer.advance_mock(Duration::from_millis(10));
     let before = playback.clock_sample().unwrap();
     let fixture = crate::stream::test_ogg::OggFile::new();
-    let next = AudioStream::from_file(&fixture.0).unwrap();
+    let next = AudioStream::from_file(fixture.path()).unwrap();
     player.stream = Some(next.clone());
     playback.play();
     playback.update(&player, &mut mixer, None);
@@ -517,4 +670,6 @@ fn manual_async_music_replacement_keeps_seek_and_clock_under_pressure() {
     mixer.advance_mock(Duration::from_millis(10));
     assert!(playback.clock_sample().unwrap().0 > seek);
     assert!(Arc::ptr_eq(playback.source.as_ref().unwrap(), &next.source));
+    drop((playback, player, next, mixer));
+    fixture.cleanup().unwrap();
 }

@@ -233,6 +233,7 @@ struct StreamAsset {
 }
 
 enum StreamAssetState {
+    Pending { retiring_probe: Weak<()> },
     Loading(StreamRequest),
     Ready(AudioStream),
     Released,
@@ -241,6 +242,7 @@ enum StreamAssetState {
 }
 
 struct StreamRequest {
+    probe: Weak<()>,
     output: OutputIdentity,
     epoch: crate::AudioEpoch,
     task: Option<super::cooperative::OpenTask<AudioStream>>,

@@ -32,10 +32,12 @@ impl AudioStreamPlayback {
             let manual = self.request.take() == Some(Request::Play);
             if self.opening.is_some()
                 || self.preparing.is_some()
-                || self
-                    .asset
-                    .as_ref()
-                    .is_some_and(|asset| matches!(asset.state, StreamAssetState::Loading(_)))
+                || self.asset.as_ref().is_some_and(|asset| {
+                    matches!(
+                        asset.state,
+                        StreamAssetState::Pending { .. } | StreamAssetState::Loading(_)
+                    )
+                })
             {
                 self.cancel_open();
                 self.source = None;
@@ -163,13 +165,15 @@ impl AudioStreamPlayback {
                 return;
             }
             let prepared = mixer.reserve_stream_decoder(&player.bus).and_then(|lease| {
-                PreparedStream::prepare(
-                    &selected,
-                    expected,
-                    Controls::from(player),
-                    (mixer.backend.stream_output(), mixer.pump.clone()),
-                    lease,
-                )
+                crate::stream::cooperative::catch_open(|| {
+                    PreparedStream::prepare(
+                        &selected,
+                        expected,
+                        Controls::from(player),
+                        (mixer.backend.stream_output(), mixer.pump.clone()),
+                        lease,
+                    )
+                })
             });
             self.start(player, mixer, prepared);
         } else if self

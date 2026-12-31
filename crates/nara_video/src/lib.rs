@@ -272,12 +272,13 @@ pub enum DecoderWait {
     ExternalLease,
     Callback,
 }
-/// Output credit includes callbacks and buffered output. Implementations must not
-/// produce more frames than the latest credit, even between calls to poll_frame.
+/// Output credit covers callbacks and buffered output. Each delivered frame consumes
+/// one credit. Buffered frames beyond a reduced grant wait for more credit.
 pub trait VideoDecoder {
     type Lease;
     fn capabilities(&self) -> DecoderCapabilities;
     fn configure(&mut self, config: &VideoStreamConfig) -> Result<(), VideoError>;
+    /// Replaces the remaining number of frames that may be delivered by `poll_frame`.
     fn set_output_credit(&mut self, frames: usize);
     /// A backend with a pending callback must provide its own bounded timeout.
     fn wait_reason(&self) -> DecoderWait {

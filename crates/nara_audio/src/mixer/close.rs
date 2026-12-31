@@ -350,7 +350,7 @@ mod tests {
         app.add_plugin(AudioPlugin::mock()).unwrap();
         let mixer = app.world().resource::<AudioMixer>();
         let pump = mixer.pump.clone();
-        let stream = crate::AudioStream::from_file(&fixture.0).unwrap();
+        let stream = crate::AudioStream::from_file(fixture.path()).unwrap();
         let n = stream.frame_count();
         let mut standalone = crate::MusicPrefetch::from_stream(stream);
         standalone.prime(mixer, 0..n).unwrap();
@@ -364,6 +364,8 @@ mod tests {
         assert!(RuntimeInstance::start(app).unwrap().finish().is_ok());
         assert!(!pump.workers_pending());
         assert!(standalone.fill().is_err());
+        drop(standalone);
+        fixture.cleanup().unwrap();
     }
     #[test]
     fn reserve_before_open_bounds_late_generations() {

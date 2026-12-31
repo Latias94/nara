@@ -122,6 +122,7 @@ impl VideoDecoder for MockVideoDecoder {
             return Ok(None);
         };
         let c = self.config.as_ref().ok_or(VideoError::InvalidState)?;
+        self.credit -= 1;
         self.live.set(self.live.get() + 1);
         Ok(Some(DecodedVideoFrame {
             stream_generation: if std::mem::take(&mut self.stale_once) {
