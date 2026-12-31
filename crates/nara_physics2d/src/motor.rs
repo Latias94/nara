@@ -365,7 +365,7 @@ fn adjust_posture(
     let next_half = step.next_half;
     if step.clearance > 0.0 {
         let travel = up * step.clearance;
-        let blocked = !physics.has_body(entity)
+        let blocked = !physics.contains_body(entity)
             || physics
                 .posture_blocked_collider(collider, origin, travel, config, filter, input.pass)?;
         if blocked {
@@ -399,7 +399,7 @@ fn adjust_posture(
         let travel = up * (next_half - half);
         let mut start = new_base;
         start.translation -= travel;
-        let blocked = !physics.has_body(entity)
+        let blocked = !physics.contains_body(entity)
             || physics
                 .posture_blocked_collider(&resized, start, travel, config, filter, input.pass)?;
         if blocked {
