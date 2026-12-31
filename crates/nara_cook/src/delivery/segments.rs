@@ -45,7 +45,7 @@ use cleanup::{PendingPacks, prune_packs};
 #[cfg(feature = "web-export")]
 mod web_budget;
 #[cfg(feature = "web-export")]
-pub use web_budget::{WebSegmentBudgetError, WebSegmentLimit};
+pub use web_budget::{WebIntegrityError, WebSegmentBudgetError, WebSegmentLimit};
 #[cfg(feature = "web-export")]
 use web_budget::{validate_web_input, validate_web_segments};
 
@@ -202,6 +202,22 @@ impl<'a> Grouping<'a> {
     }
 
     fn complete(mut self, scenes: &[AssetId]) -> Self {
+        // Reserve shard boundaries before walking scenes. Strong users link to
+        // these groups, even when a single scene needs multiple sibling shards.
+        for (&root, companions) in &self.pack.policy.isolated_fonts {
+            let id = SegmentId(self.groups.len() as u32);
+            let mut members = Vec::new();
+            for key in std::iter::once(&root).chain(companions) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.index.entry(*key) {
+                    entry.insert(id);
+                    members.push(*key);
+                }
+            }
+            if !members.is_empty() {
+                members.sort_unstable();
+                self.groups.push(members);
+            }
+        }
         for &key in self.pack.products.keys() {
             if self.deferred.contains(&key) {
                 continue;
@@ -261,6 +277,7 @@ pub(super) fn boot_products(pack: &Pack, boot_assets: &[AssetId]) -> Vec<AssetPr
 }
 
 pub(super) struct PublishedPacks {
+    policy: super::DeliveryPolicy,
     pub(super) manifest: AssetBuildManifest,
     pub(super) bytes: u64,
     pub(super) cleanup_warning: Option<crate::diagnostics::Diagnostic>,
@@ -269,6 +286,7 @@ pub(super) struct PublishedPacks {
 impl PublishedPacks {
     pub(super) fn report(&self, output: &Path) -> SegmentedDeliveryReport {
         SegmentedDeliveryReport {
+            policy: self.policy.clone(),
             manifest: output.join(ASSET_BUILD_MANIFEST),
             packs: output.join("packs"),
             bytes: self.bytes + self.manifest.encode().len() as u64,
@@ -623,12 +641,13 @@ fn publish_packs_with_budget(
         #[cfg(feature = "web-export")]
         if let Some(budget) = web_budget {
             validate_web_input(
-                pack,
+                Some(pack),
                 this,
                 file.file(),
                 byte_len,
                 entries.len() as u32,
                 budget,
+                |_| {},
             )?;
         }
         file.file().rewind()?;
@@ -652,6 +671,10 @@ fn publish_packs_with_budget(
             if existing.metadata()?.len() != descriptor.byte_len
                 || hash(&mut existing)? != descriptor.digest
             {
+                #[cfg(feature = "web-export")]
+                if web_budget.is_some() {
+                    return Err(web_budget::WebIntegrityError::Digest(this).into());
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "immutable pack does not match its content address",
@@ -693,6 +716,7 @@ fn publish_packs_with_budget(
     }
     let manifest = AssetBuildManifest::new(boot, descriptors.collect(), index)?;
     Ok(PublishedPacks {
+        policy: pack.policy.clone(),
         manifest,
         bytes,
         cleanup_warning: None,
@@ -718,6 +742,7 @@ fn check_deferred_isolation(kind: nara_asset::NpakEntryKind, prefix: &str) {
     use nara_asset::{NpakEntryKind as K, cooked::NpakCompression};
     let id = "0193a100-1111-7000-8000-000000000701".parse().unwrap();
     let mut pack = Pack {
+        policy: Default::default(),
         products: Default::default(),
         paths: Default::default(),
         limits: Default::default(),
@@ -770,6 +795,7 @@ fn cleanup_warns_about_linked_stale_packs_without_invalidating_the_commit() {
         std::os::unix::fs::symlink(&outside, path).unwrap();
     }
     let pack = Pack {
+        policy: Default::default(),
         products: Default::default(),
         paths: Default::default(),
         limits: Default::default(),

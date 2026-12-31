@@ -216,6 +216,7 @@ fn export_with_policy(
         emit,
     )?;
     cooker.contracts = importers.contracts;
+    cooker.font_delivery = importers.font_delivery;
     let roots = cooker.resolve_roots(profile, stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, stop)?;
     let host_archive = || {

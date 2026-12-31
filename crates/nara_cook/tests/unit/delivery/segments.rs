@@ -62,6 +62,7 @@ fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]
 
 fn pack(products: impl IntoIterator<Item = (AssetProductRef, Payload)>) -> Pack {
     Pack {
+        policy: Default::default(),
         limits: Default::default(),
         products: products.into_iter().collect(),
         paths: BTreeMap::new(),
@@ -501,7 +502,7 @@ fn web_input_uses_actual_stored_lengths_and_zstd_workspace() {
     let encoded = bytes.len() as u64;
     let validate = |input_decode_bytes| {
         validate_web_input(
-            &pack,
+            Some(&pack),
             SegmentId(1),
             &mut io::Cursor::new(&bytes),
             encoded,
@@ -510,6 +511,7 @@ fn web_input_uses_actual_stored_lengths_and_zstd_workspace() {
                 input_decode_bytes,
                 ..Default::default()
             },
+            |_| {},
         )
     };
     let error = validate(bytes.len() - 1).unwrap_err();
@@ -1177,12 +1179,13 @@ fn preset_caps_both_web_payload_and_encoded_pack_without_raising_tighter_limits(
     )])
     .unwrap();
     let error = validate_web_input(
-        &pack,
+        Some(&pack),
         SegmentId(1),
         &mut io::Cursor::new(&bytes),
         bytes.len() as u64,
         1,
         SegmentBudgetConfig::default(),
+        |_| {},
     )
     .unwrap_err();
     assert_eq!(

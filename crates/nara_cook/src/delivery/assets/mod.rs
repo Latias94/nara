@@ -41,6 +41,7 @@ mod scene;
 mod source;
 
 pub(super) struct Cooker {
+    pub(super) font_delivery: super::FontDeliveryPlan,
     pub(super) contracts: Option<super::ProductContractRegistry>,
     target: super::ExportTarget,
     limits: CookPackLimits,
@@ -172,6 +173,7 @@ impl Cooker {
         };
         Ok(Self {
             contracts: None,
+            font_delivery: Default::default(),
             target: export.map_or(super::ExportTarget::Host, |plan| plan.target),
             source,
             limits: policy.limits,
@@ -206,6 +208,7 @@ impl Cooker {
         pinned_baked_scenes: &[AssetId],
     ) -> Self {
         Self {
+            font_delivery: Default::default(),
             contracts: index.contracts.clone(),
             target: super::ExportTarget::Host,
             limits: CookPackLimits::default(),

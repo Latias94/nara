@@ -39,6 +39,9 @@ impl From<&DeliveryError> for Diagnostic {
         use DeliveryError as Delivery;
 
         let (code, stage) = match error {
+            #[cfg(feature = "web-export")]
+            Delivery::WebIntegrity(_) => ("web_integrity", "export"),
+            Delivery::FontDelivery(_) => ("font_delivery", "cook"),
             Delivery::Project(error) => return Self::from(error),
             Delivery::Build(error) => return Self::from(error),
             Delivery::SchemaCache(error) => return Self::from(error),

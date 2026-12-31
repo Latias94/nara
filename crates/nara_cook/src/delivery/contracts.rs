@@ -508,12 +508,14 @@ impl ProductContractRegistry {
     pub fn with_importers(self, importers: ImporterRegistry) -> DeliveryImporters {
         DeliveryImporters {
             importers,
+            font_delivery: Default::default(),
             contracts: Some(self),
         }
     }
 }
 
 pub struct DeliveryImporters {
+    pub(super) font_delivery: super::FontDeliveryPlan,
     pub(super) importers: ImporterRegistry,
     pub(super) contracts: Option<ProductContractRegistry>,
 }
@@ -522,6 +524,7 @@ impl From<ImporterRegistry> for DeliveryImporters {
     fn from(importers: ImporterRegistry) -> Self {
         Self {
             importers,
+            font_delivery: Default::default(),
             contracts: None,
         }
     }

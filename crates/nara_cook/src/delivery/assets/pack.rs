@@ -360,6 +360,13 @@ impl Cooker {
         let mut skipped_external_sources = BTreeSet::new();
         let mut product_graph: BTreeMap<AssetProductRef, Vec<AssetProductRef>> = BTreeMap::new();
         let mut links = ProductLinks::default();
+        links
+            .policy
+            .co_resident
+            .clone_from(&self.font_delivery.co_resident);
+        for &id in self.font_delivery.fonts.keys() {
+            walk.schedule(self, AssetProductRef::primary(id), None);
+        }
         for &id in scenes {
             check_stop(stop)?;
             links.require_primary(AssetProductRef::primary(id), id, NpakEntryKind::Scene);
@@ -412,6 +419,30 @@ impl Cooker {
                         &mut options,
                     )?;
                     check_stop(stop)?;
+                    // Cache hits and fresh imports share the same mandatory G3 gate.
+                    let bundle = if let Some(plan) = self.font_delivery.fonts.get(&id) {
+                        plan.cook(
+                            bundle,
+                            &mut links.policy,
+                            |fallback| {
+                                let asset = self.asset(fallback)?;
+                                if asset.meta.importer() != nara_asset::FONT_IMPORTER {
+                                    return Err(crate::delivery::FontDeliveryError::Source(
+                                        fallback,
+                                    )
+                                    .into());
+                                }
+                                self.read(
+                                    asset,
+                                    nara_asset_formats::font::MAX_FONT_CONTAINER_BYTES,
+                                    inputs.as_deref_mut(),
+                                )
+                            },
+                            stop,
+                        )?
+                    } else {
+                        bundle
+                    };
                     for product in bundle.products() {
                         check_stop(stop)?;
                         budget.reserve(source, product)?;
@@ -484,6 +515,16 @@ impl Cooker {
                             let mut payload = self
                                 .pack_product(source, product, &mut links, stop)
                                 .map_err(|error| walk.locate(error, product_ref))?;
+                            if product_ref.is_primary() && kind == NpakEntryKind::Font {
+                                payload.deferred_dependencies.extend(
+                                    links
+                                        .policy
+                                        .isolated_fonts
+                                        .keys()
+                                        .filter(|key| key.source_id() == id)
+                                        .copied(),
+                                );
+                            }
                             normalize_product_dependencies(
                                 source,
                                 product_ref,
@@ -711,6 +752,7 @@ impl Payload {
 }
 
 pub(in crate::delivery) struct Pack {
+    pub(in crate::delivery) policy: crate::delivery::DeliveryPolicy,
     pub(in crate::delivery) limits: CookPackLimits,
     pub(in crate::delivery) products: BTreeMap<AssetProductRef, Payload>,
     pub(in crate::delivery) paths: BTreeMap<AssetId, AssetSourcePath>,

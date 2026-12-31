@@ -73,6 +73,7 @@ pub(super) struct TileSurfaceMapCheck {
 
 #[derive(Default)]
 pub(super) struct ProductLinks {
+    pub(super) policy: crate::delivery::DeliveryPolicy,
     // Set union gives exact-pixel consumers precedence over ordinary sampled uses.
     pub(super) textures: BTreeMap<AssetId, nara_asset::image::TextureConstraints>,
     #[cfg(feature = "3d")]
@@ -740,6 +741,7 @@ impl ProductLinks {
             })
             .collect::<Result<_, DeliveryError>>()?;
         Ok(Pack {
+            policy: self.policy,
             limits: cooker.limits,
             products: pack,
             paths,

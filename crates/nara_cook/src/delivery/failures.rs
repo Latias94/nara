@@ -22,6 +22,11 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum DeliveryError {
+    #[cfg(feature = "web-export")]
+    #[error(transparent)]
+    WebIntegrity(#[from] super::WebIntegrityError),
+    #[error(transparent)]
+    FontDelivery(#[from] super::FontDeliveryError),
     #[error(
         "insufficient space at {path}: need {required_bytes} additional bytes, {available_bytes} available"
     )]

@@ -116,3 +116,23 @@ fn collection_and_instance_identities_are_canonical() {
         assert!(instance(0, [coords[0], (*b"slnt", value)]).is_err());
     }
 }
+
+#[test]
+fn second_collection_face_cooks_to_standalone_sfnt_without_losing_source_identity() {
+    use crate::font_subset::{FontRunSpec, cook_font_subsets};
+    let face = FontFace::from_bytes(collection(), 1).unwrap();
+    let spec = FontRunSpec {
+        text: "航".into(),
+        ..Default::default()
+    };
+    let cook = cook_font_subsets(std::slice::from_ref(&face), &[spec], Default::default()).unwrap();
+    let artifact = cook.artifacts.into_values().next().unwrap();
+    assert_eq!(artifact.source_face_id, face.id());
+    assert_eq!(
+        artifact.instance_id,
+        FontInstance::new(face, []).unwrap().id()
+    );
+    let output = FontContainer::from_bytes(artifact.subset_bytes.to_vec()).unwrap();
+    assert_eq!(output.face_count(), 1);
+    assert!(output.face(0).unwrap().charmap().map('航').is_some());
+}

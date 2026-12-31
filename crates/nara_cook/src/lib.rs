@@ -21,6 +21,9 @@ pub use delivery::{
 pub mod diagnostics;
 #[cfg(feature = "delivery")]
 pub mod external_importer;
+#[cfg(feature = "delivery")]
+#[path = "delivery/assets/font_subset.rs"]
+pub mod font_subset;
 #[cfg(feature = "3d")]
 pub mod graphs;
 #[cfg(feature = "3d")]

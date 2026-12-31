@@ -189,6 +189,7 @@ fn cook_with_policy_inner(
     let plan = super::ExportPlan::resolve(profile, policy.preset.as_deref(), None)?;
     let mut cooker = prepare(&session, Some(&plan), policy, stop, emit)?;
     cooker.contracts = importers.contracts;
+    cooker.font_delivery = importers.font_delivery;
     let roots = cooker.resolve_roots(profile, stop)?;
     let mut inputs = CookInputs::default();
     let pack =

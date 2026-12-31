@@ -237,6 +237,8 @@ pub struct ExportBuildReport {
 
 #[derive(Debug)]
 pub struct SegmentedDeliveryReport {
+    /// Resolved shard companions and simultaneous leases for Web requalification.
+    pub policy: super::DeliveryPolicy,
     pub manifest: PathBuf,
     pub packs: PathBuf,
     pub bytes: u64,
