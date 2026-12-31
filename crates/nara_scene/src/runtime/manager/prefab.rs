@@ -22,6 +22,31 @@ use super::{
     spawn::{is_published_snapshot, offset_roots, require_plugin, validate_parent},
 };
 
+fn managed_component(ty: std::any::TypeId) -> bool {
+    use crate::{partition::*, spatial::*};
+    use std::any::TypeId;
+    const MANAGED: &[TypeId] = &[
+        TypeId::of::<crate::EntityIdentity>(),
+        TypeId::of::<super::SceneEntityIdentity>(),
+        TypeId::of::<super::SceneMember>(),
+        TypeId::of::<PrefabOrigin>(),
+        TypeId::of::<PrefabMember>(),
+        TypeId::of::<PrefabParentUnloadPolicy>(),
+        TypeId::of::<nara_ecs::ChildOf>(),
+        TypeId::of::<nara_ecs::Children>(),
+        TypeId::of::<GlobalTransform>(),
+        TypeId::of::<GlobalRenderOrder2d>(),
+        TypeId::of::<InheritedVisibility>(),
+        TypeId::of::<SpatialAffineOverride>(),
+        TypeId::of::<PersistentWorldMember>(),
+        TypeId::of::<super::PersistentWorldOwned>(),
+        TypeId::of::<PersistentPlacement>(),
+        TypeId::of::<ChunkEntityPersistedState>(),
+        TypeId::of::<nara_scene_data::AnimationTargetScope>(),
+    ];
+    MANAGED.contains(&ty)
+}
+
 mod builder;
 mod requests;
 pub use crate::prefab_identity::{PrefabMember, PrefabOrigin};
@@ -190,6 +215,12 @@ fn instantiate_prefab_asset(
         .prepare_with_policy(&registry, root_uuid, options.unknown_components)?
         .into_parts();
     offset_roots(&mut prepared, options.transform)?;
+    let original = if overrides.components.is_empty() {
+        None
+    } else {
+        prepared.prepare_overrides(&registry, &overrides.components)?;
+        Some(prepared.immediate_products(&registry)?)
+    };
     let inserts = overrides.prepare(&mut prepared, prefab.root_slot() as usize)?;
     validate_parent(world, prefab_id, options.parent)?;
     let registered: Vec<_> = overrides
@@ -234,15 +265,51 @@ fn instantiate_prefab_asset(
             let root = AssetProductRef::primary(prefab_id);
             let include_published_root =
                 is_published_snapshot(world, root, asset.bytes(), PrefabAsset::bytes);
-            synchronous = SceneDependencies::new(
-                world,
-                root,
-                asset.asset_dependencies(),
-                include_published_root,
-                options.skip_unregistered_dependencies,
-                pin,
-                optional_products(world, &prepared),
-            )?;
+            let optional = optional_products(world, &prepared);
+            synchronous = if let Some(original) = original {
+                let mut products = prepared.immediate_products(&registry)?;
+                let replaced = |p: &AssetProductRef| original.contains(p) && !products.contains(p);
+                // Published prefab edges describe the unedited template. Keep metadata
+                // and unrelated edges, but never pull a replaced link back into the lease.
+                let mut recorded = Vec::new();
+                if include_published_root {
+                    recorded.extend(
+                        world
+                            .resource::<AssetServer>()
+                            .dependency_graph()
+                            .dependencies_of(root)
+                            .iter()
+                            .copied()
+                            .filter(|edge| !replaced(&edge.target)),
+                    );
+                }
+                products.extend(
+                    asset
+                        .asset_dependencies()
+                        .iter()
+                        .copied()
+                        .filter(|p| !original.contains(p)),
+                );
+                SceneDependencies::from_edges(
+                    world,
+                    root,
+                    &products.into_iter().collect::<Vec<_>>(),
+                    &recorded,
+                    options.skip_unregistered_dependencies,
+                    pin,
+                    optional,
+                )?
+            } else {
+                SceneDependencies::new(
+                    world,
+                    root,
+                    asset.asset_dependencies(),
+                    include_published_root,
+                    options.skip_unregistered_dependencies,
+                    pin,
+                    optional,
+                )?
+            };
             synchronous.advance(world, None)?;
             (None, &mut synchronous, None)
         }
@@ -303,8 +370,6 @@ fn instantiate_prefab_asset(
             kind: ActivationKind::Additive,
             preload: None,
             retain_on_failure: false,
-            suppressed_despawned: 0,
-            suppressed_migrated: 0,
             inbound_spawns: Vec::new(),
             apply_live_origin: false,
             authored_world_space: false,

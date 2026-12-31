@@ -45,7 +45,7 @@ pub struct SceneWorkBudget {
     pub max_decode_columns_per_step: usize,
     /// Maximum component rows decoded across all preparing scenes in one tick.
     pub max_decode_rows_per_step: usize,
-    /// Maximum detached entities despawned across all retiring scenes in one tick.
+    /// Maximum retirement work units (edge inspections, detaches and leaf removals) across all retiring scenes in one tick.
     pub max_retire_entities_per_step: usize,
     /// Optional wall-clock soft cap per tick (ignored when `deterministic` is `true`).
     pub max_step_time: Option<Duration>,
@@ -104,8 +104,8 @@ pub(crate) struct StepBudgetTracker {
     max_step_time: Option<Duration>,
     deterministic: bool,
     work_done: usize,
-    #[cfg(not(target_arch = "wasm32"))]
-    started: Option<std::time::Instant>,
+
+    started: Option<nara_app::profiling::TraceInstant>,
 }
 
 #[cfg(feature = "runtime")]
@@ -122,9 +122,9 @@ impl StepBudgetTracker {
             },
             deterministic: budget.deterministic,
             work_done: 0,
-            #[cfg(not(target_arch = "wasm32"))]
+
             started: if !budget.deterministic && budget.max_step_time.is_some() {
-                Some(std::time::Instant::now())
+                Some(nara_app::profiling::TraceInstant::now())
             } else {
                 None
             },
@@ -139,24 +139,19 @@ impl StepBudgetTracker {
             max_step_time: None,
             deterministic: true,
             work_done: 0,
-            #[cfg(not(target_arch = "wasm32"))]
+
             started: None,
         }
-    }
-
-    pub(crate) const fn is_unlimited(&self) -> bool {
-        self.retire_remaining == usize::MAX && self.max_step_time.is_none()
     }
 
     pub(crate) fn wall_time_exceeded(&self) -> bool {
         if self.deterministic {
             return false;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+
         if let (Some(limit), Some(started)) = (self.max_step_time, self.started) {
             return started.elapsed() >= limit;
         }
-        let _ = self.max_step_time;
         false
     }
 
@@ -252,6 +247,9 @@ pub struct SceneActivationGate {
     publish_participants: BTreeSet<String>,
     retire_participants: BTreeSet<String>,
     last_attempt: u64,
+    // A key-only acknowledgement is ambiguous once outstanding work was cancelled.
+    cancelled_work: BTreeMap<SceneActivationKey, BTreeSet<String>>,
+    retired: BTreeSet<SceneActivationKey>,
     pending_publish: BTreeMap<SceneActivationKey, PublishBarrier>,
     pending_retire: BTreeMap<SceneActivationKey, (u64, BTreeSet<String>)>,
     aborted: BTreeSet<SceneActivationKey>,
@@ -338,9 +336,33 @@ impl SceneActivationGate {
         true
     }
 
-    /// Records a `PrePublish` readiness acknowledgement from `participant`.
+    /// Acknowledges synchronous work. Delayed responses must use [`Self::ack_publish_attempt`].
     pub fn ack_publish(&mut self, key: SceneActivationKey, participant: &str) -> bool {
-        let Some(barrier) = self.pending_publish.get_mut(&key) else {
+        if self
+            .cancelled_work
+            .get(&key)
+            .is_some_and(|names| names.contains(participant))
+        {
+            return false;
+        }
+        let Some(attempt) = self.publish_attempt(key) else {
+            return false;
+        };
+        self.ack_publish_attempt(key, attempt, participant)
+    }
+
+    /// Async readers must return the attempt captured when their work started.
+    pub fn ack_publish_attempt(
+        &mut self,
+        key: SceneActivationKey,
+        attempt: u64,
+        participant: &str,
+    ) -> bool {
+        let Some(barrier) = self
+            .pending_publish
+            .get_mut(&key)
+            .filter(|b| b.attempt == attempt)
+        else {
             return false;
         };
         barrier.waiting.remove(participant)
@@ -366,7 +388,13 @@ impl SceneActivationGate {
 
     /// Consumes a satisfied `PrePublish` barrier immediately before atomic publish.
     pub fn commit_publish(&mut self, key: SceneActivationKey) -> bool {
-        if self.is_publish_acked(key) {
+        let Some(attempt) = self.publish_attempt(key) else {
+            return false;
+        };
+        self.commit_publish_attempt(key, attempt)
+    }
+    pub fn commit_publish_attempt(&mut self, key: SceneActivationKey, attempt: u64) -> bool {
+        if self.publish_attempt(key) == Some(attempt) && self.is_publish_acked(key) {
             self.pending_publish.remove(&key);
             self.aborted.remove(&key);
             true
@@ -378,8 +406,20 @@ impl SceneActivationGate {
     /// Aborts a pending `PrePublish` barrier, causing `SceneManager` to fail the activation cleanly
     /// without spawning any entities.
     pub fn abort(&mut self, key: SceneActivationKey) {
-        self.cancel_publish(key);
+        if !self.cancelled_work.contains_key(&key)
+            && let Some(attempt) = self.publish_attempt(key)
+        {
+            self.abort_attempt(key, attempt);
+        }
+    }
+
+    pub fn abort_attempt(&mut self, key: SceneActivationKey, attempt: u64) -> bool {
+        if self.publish_attempt(key) != Some(attempt) {
+            return false;
+        }
+        self.close_publish(key, false);
         self.aborted.insert(key);
+        true
     }
 
     #[must_use]
@@ -389,7 +429,30 @@ impl SceneActivationGate {
 
     /// Clears a `PrePublish` barrier when `SceneManager` cancels or fails a pending request.
     pub fn cancel_publish(&mut self, key: SceneActivationKey) {
+        self.close_publish(key, true);
+    }
+
+    pub fn cancel_publish_attempt(&mut self, key: SceneActivationKey, attempt: u64) -> bool {
+        if self.publish_attempt(key) != Some(attempt) {
+            return false;
+        }
+        self.close_publish(key, true);
+        true
+    }
+
+    fn close_publish(&mut self, key: SceneActivationKey, cancelled: bool) {
         if let Some(barrier) = self.pending_publish.remove(&key) {
+            let outstanding = if cancelled {
+                &barrier.participants
+            } else {
+                &barrier.waiting
+            };
+            if !outstanding.is_empty() {
+                self.cancelled_work
+                    .entry(key)
+                    .or_default()
+                    .extend(outstanding.iter().cloned());
+            }
             for participant in barrier.participants {
                 if let Some(keys) = self.cancelled.get_mut(&participant) {
                     keys.insert((key, barrier.attempt));
@@ -397,6 +460,21 @@ impl SceneActivationGate {
             }
         }
         self.aborted.remove(&key);
+    }
+
+    // Manager-issued instance IDs never repeat. Once the request ends, keep only
+    // participant receipts. Do not tear down a newer barrier installed by an observer.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn finish_visit(&mut self, key: SceneActivationKey, attempt: Option<u64>) {
+        if self
+            .publish_attempt(key)
+            .is_some_and(|active| Some(active) != attempt)
+        {
+            return;
+        }
+        self.close_publish(key, true);
+        self.cancelled_work.remove(&key);
+        self.retired.remove(&key);
     }
 
     /// Consume cancellations alongside the participant's lifecycle event batch.
@@ -413,10 +491,21 @@ impl SceneActivationGate {
         &mut self,
         participant: &str,
     ) -> BTreeSet<(SceneActivationKey, u64)> {
-        self.cancelled
+        let receipts = self
+            .cancelled
             .get_mut(participant)
             .map(std::mem::take)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Synchronous lifecycle readers drain old work before processing their next event batch.
+        for &(key, _) in &receipts {
+            if let Some(names) = self.cancelled_work.get_mut(&key) {
+                names.remove(participant);
+                if names.is_empty() {
+                    self.cancelled_work.remove(&key);
+                }
+            }
+        }
+        receipts
     }
 
     /// Opens a `Retiring` barrier for `key`. Returns `true` when one or more participants must
@@ -436,9 +525,28 @@ impl SceneActivationGate {
         true
     }
 
-    /// Records a `Retiring` unmount acknowledgement from `participant`.
+    /// Acknowledges synchronous work. Delayed responses must use [`Self::ack_retire_attempt`].
     pub fn ack_retire(&mut self, key: SceneActivationKey, participant: &str) -> bool {
-        let Some((_, waiting)) = self.pending_retire.get_mut(&key) else {
+        if self.retired.contains(&key) {
+            return false;
+        }
+        let Some(attempt) = self.retire_attempt(key) else {
+            return false;
+        };
+        self.ack_retire_attempt(key, attempt, participant)
+    }
+
+    pub fn ack_retire_attempt(
+        &mut self,
+        key: SceneActivationKey,
+        attempt: u64,
+        participant: &str,
+    ) -> bool {
+        let Some((_, waiting)) = self
+            .pending_retire
+            .get_mut(&key)
+            .filter(|(id, _)| *id == attempt)
+        else {
             return false;
         };
         waiting.remove(participant)
@@ -463,8 +571,15 @@ impl SceneActivationGate {
 
     /// Consumes a satisfied `Retiring` barrier right before despawning entities.
     pub fn commit_retire(&mut self, key: SceneActivationKey) -> bool {
-        if self.is_retire_acked(key) {
+        let Some(attempt) = self.retire_attempt(key) else {
+            return false;
+        };
+        self.commit_retire_attempt(key, attempt)
+    }
+    pub fn commit_retire_attempt(&mut self, key: SceneActivationKey, attempt: u64) -> bool {
+        if self.retire_attempt(key) == Some(attempt) && self.is_retire_acked(key) {
             self.pending_retire.remove(&key);
+            self.retired.insert(key);
             true
         } else {
             false
@@ -552,4 +667,32 @@ fn exhausted_barrier_attempts_cannot_publish_or_ack_a_reused_attempt() {
     assert!(gate.prepare_retire(key));
     assert!(!gate.ack_retire(key, "tiles"));
     assert!(!gate.commit_retire(key));
+}
+
+#[test]
+fn stale_publish_and_retire_completions_cannot_cross_attempts() {
+    let region = RegionId::new(AssetId::try_from_bytes([1; 16]).unwrap(), [0; 3]);
+    let key = SceneActivationKey::new(region, SceneInstanceId::from_raw(1), 1);
+    let mut gate = SceneActivationGate::default();
+    gate.register_participant("worker");
+    assert!(gate.prepare_publish(key));
+    let old = gate.publish_attempt(key).unwrap();
+    gate.cancel_publish(key);
+    assert!(gate.prepare_publish(key));
+    let new = gate.publish_attempt(key).unwrap();
+    assert!(!gate.ack_publish(key, "worker"));
+    gate.abort(key);
+    assert!(!gate.abort_attempt(key, old));
+    assert!(!gate.ack_publish_attempt(key, old, "worker"));
+    assert!(!gate.is_publish_acked(key));
+    assert!(gate.ack_publish_attempt(key, new, "worker"));
+    assert!(!gate.commit_publish_attempt(key, old));
+    assert!(gate.commit_publish_attempt(key, new));
+    assert!(gate.prepare_retire(key));
+    let old = gate.retire_attempt(key).unwrap();
+    assert!(gate.ack_retire_attempt(key, old, "worker"));
+    assert!(gate.commit_retire_attempt(key, old));
+    assert!(gate.prepare_retire(key));
+    assert!(!gate.ack_retire_attempt(key, old, "worker"));
+    assert!(!gate.is_retire_acked(key));
 }

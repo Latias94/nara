@@ -895,3 +895,77 @@ fn wire_budgets_stop_before_mutation_and_keep_the_host_usable() {
         }
     }
 }
+
+#[cfg(panic = "unwind")]
+#[test]
+fn guest_panics_preserve_runner_queue_and_shutdown_once() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    struct Fault(bool, Rc<Cell<u32>>);
+    impl GuestScriptModule for Fault {
+        fn declared_grants(&self) -> ScriptGrantRequirements {
+            Default::default()
+        }
+        fn initialize(&mut self) -> Result<(), GuestScriptError> {
+            assert!(!self.0, "candidate");
+            Ok(())
+        }
+        fn step(
+            &mut self,
+            _: &GuestStepContext,
+            _: &mut ScriptBridgeClient<'_>,
+        ) -> Result<(), GuestScriptError> {
+            Ok(())
+        }
+        fn on_update(
+            &mut self,
+            _: Duration,
+            _: &mut ScriptBridgeClient<'_>,
+        ) -> Result<(), GuestScriptError> {
+            panic!("update")
+        }
+        fn on_shutdown(&mut self) {
+            self.1.set(self.1.get() + 1);
+            panic!("shutdown")
+        }
+    }
+    let mut f = Fixture::new();
+    let id = script_id("fault");
+    let calls = Rc::new(Cell::new(0));
+    let module = |fail| Box::new(Fault(fail, calls.clone()));
+    let mut host = GuestScriptHost::new(f.world(), ScriptTransport::Value).unwrap();
+    host.register_module(id.clone(), module(false), Default::default(), 0)
+        .unwrap();
+    ScriptHostRunner::install(&mut f.app, host).unwrap();
+    for fail in [true, false] {
+        f.world().non_send_mut::<ScriptHostRunner>().queue_reload(
+            id.clone(),
+            module(fail),
+            Default::default(),
+            0,
+        );
+    }
+    f.app.update_with_delta(Duration::ZERO).unwrap();
+    let mut runner = f.world().non_send_mut::<ScriptHostRunner>();
+    assert_eq!(
+        runner
+            .drain_reload_results()
+            .map(|r| r.is_ok())
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+    assert_eq!(
+        runner
+            .last_update
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .faults
+            .len(),
+        1
+    );
+    assert_eq!(calls.get(), 2);
+    drop(f);
+    assert_eq!(calls.get(), 3);
+}

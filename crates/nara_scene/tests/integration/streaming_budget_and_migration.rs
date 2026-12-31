@@ -4047,3 +4047,213 @@ fn retired_loading_mismatched_and_manual_calls_cannot_displace_ready_regions() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_region_bindings(&app, current);
 }
+
+#[test]
+fn split_then_rejoin_transfers_source_lease_and_each_independent_record() {
+    let [a, b, c] = [91, 92, 93].map(|id| RegionId::new(asset_id(id), [i32::from(id), 0, 0]));
+    let mut source = multi_entity_doc(a.scene, 91, 2, 0.);
+    source.entities[1].parent = Some(entity_uuid(91, 1));
+    let mut app = base_app(build_source(vec![
+        (a.scene, source),
+        (b.scene, multi_entity_doc(b.scene, 92, 1, 0.)),
+        (c.scene, multi_entity_doc(c.scene, 93, 1, 0.)),
+    ]));
+    app.world_mut()
+        .unwrap()
+        .init_resource::<PartitionChunkLedger>();
+    let [first, second, third] = [a, b, c].map(|r| load_ready(&mut app, r));
+    let world = app.world_mut().unwrap();
+    let [root, child] = [1, 2].map(|index| {
+        world.resource::<SceneManager>().entities(first).unwrap()[&entity_uuid(91, index)]
+    });
+    SceneManager::migrate_entity_ownership(world, root, MigrationTarget::Scene(second)).unwrap();
+    SceneManager::migrate_entity_ownership(world, child, MigrationTarget::Scene(third)).unwrap();
+    world.resource_mut::<SceneManager>().despawn_scene(first);
+    world.resource_mut::<SceneManager>().despawn_scene(second);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(a.scene))
+    );
+    assert!(
+        !world
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(b.scene))
+    );
+    let holder = world.resource::<SceneManager>().entities(third).unwrap()[&entity_uuid(93, 1)];
+    world.entity_mut(child).insert(ChildOf(holder));
+    SceneManager::migrate_entity_ownership(world, holder, MigrationTarget::PersistentWorld)
+        .unwrap();
+    let child_id = PersistentPlacementId::new(a, entity_uuid(91, 2));
+    let ledger = world.resource::<PartitionChunkLedger>();
+    assert!(ledger.inbound_record(c, child_id).is_none());
+    assert!(ledger.persistent_world_record(child_id).is_some());
+    ledger.snapshot().validate().unwrap();
+    world.resource_scope(|world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+        assert!(ledger.despawn_and_record_region(world, c, entity_uuid(93, 1)));
+        assert!(ledger.is_despawned(a, child_id.entity));
+        assert!(ledger.persistent_world_record(child_id).is_none());
+        ledger.snapshot().validate().unwrap();
+    });
+}
+
+#[test]
+fn migration_revalidates_after_detach_and_excludes_separate_persistent_owners() {
+    use nara_ecs::{Commands, On, bevy_ecs::lifecycle::Remove};
+    let region = RegionId::new(asset_id(94), [0; 3]);
+    let mut app = base_app(build_source(vec![(
+        region.scene,
+        multi_entity_doc(region.scene, 94, 1, 0.),
+    )]));
+    let dest = load_ready(&mut app, region);
+    let world = app.world_mut().unwrap();
+    let [a, b] = [1, 2].map(|i| {
+        world
+            .spawn((EntityIdentity(entity_uuid(95, i)), Transform::IDENTITY))
+            .id()
+    });
+    for e in [a, b] {
+        SceneManager::migrate_entity_ownership(world, e, MigrationTarget::PersistentWorld).unwrap();
+    }
+    world.entity_mut(b).insert(ChildOf(a));
+    let receipt =
+        SceneManager::migrate_entity_ownership(world, a, MigrationTarget::Scene(dest)).unwrap();
+    assert_eq!(receipt.migrated_entities, [a]);
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .is_persistent_world_entity(b)
+    );
+    let parent = world.spawn(Transform::IDENTITY).id();
+    let root = world.spawn((Transform::IDENTITY, ChildOf(parent))).id();
+    world.add_observer(move |event: On<Remove<ChildOf>>, mut commands: Commands| {
+        if event.entity == root {
+            commands.entity(root).despawn();
+        }
+    });
+    assert!(
+        SceneManager::migrate_entity_ownership(world, root, MigrationTarget::PersistentWorld)
+            .is_err()
+    );
+    assert!(
+        !world
+            .resource::<SceneManager>()
+            .is_persistent_world_entity(root)
+    );
+}
+
+#[test]
+fn pending_inbound_uses_replaced_template_without_losing_the_current_ack() {
+    let a = RegionId::new(asset_id(96), [0; 3]);
+    let b = RegionId::new(asset_id(97), [1, 0, 0]);
+    let mut app = base_app(build_source(vec![
+        (a.scene, multi_entity_doc(a.scene, 96, 1, 0.)),
+        (b.scene, multi_entity_doc(b.scene, 97, 1, 0.)),
+    ]));
+    app.world_mut()
+        .unwrap()
+        .init_resource::<PartitionChunkLedger>();
+    let [source, destination] = [a, b].map(|region| load_ready(&mut app, region));
+    let world = app.world_mut().unwrap();
+    let uuid = entity_uuid(96, 1);
+    let entity = world.resource::<SceneManager>().entities(source).unwrap()[&uuid];
+    SceneManager::migrate_entity_ownership(world, entity, MigrationTarget::Scene(destination))
+        .unwrap();
+    world
+        .resource_mut::<SceneManager>()
+        .despawn_scene(destination);
+    until(&mut app, |app| {
+        app.world().get_entity(entity).is_err().then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let handle = nara_asset::load_asset_sync::<SceneAsset>(world, a.scene).unwrap();
+    world
+        .resource_mut::<SceneActivationGate>()
+        .register_publish_participant("pause");
+    let next = world.resource_mut::<SceneManager>().load_region_scene(b);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(next)?
+            .is_pending_publish()
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let key = SceneActivationKey::new(
+        b,
+        next,
+        world.resource::<SceneManager>().generation(next).unwrap(),
+    );
+    let attempt = world
+        .resource::<SceneActivationGate>()
+        .publish_attempt(key)
+        .unwrap();
+    let mut replacement = multi_entity_doc(a.scene, 96, 1, 0.);
+    replacement.entities[0].set(&NpcTag { tier: 777 }).unwrap();
+    let bytes = cook_flattened_scene(&replacement, &catalog())
+        .unwrap()
+        .bytes;
+    // Publish both the slot and version. A raw store insert invalidates residency and
+    // correctly causes a reload from the original archive on the next asset tick.
+    world.resource_scope(
+        |world, mut assets: nara_ecs::Mut<nara_asset::Assets<SceneAsset>>| {
+            world.resource_scope(
+                |world, mut states: nara_ecs::Mut<nara_asset::AssetStates>| {
+                    assets
+                        .commit_loaded(
+                            handle,
+                            SceneAsset::from_cooked(bytes).unwrap(),
+                            &mut states,
+                            &mut world.resource_mut::<nara_asset::AssetEvents>(),
+                        )
+                        .unwrap();
+                },
+            );
+        },
+    );
+    assert!(nara_asset::is_runtime_asset_resident(world, handle.id()));
+    assert!(
+        world
+            .resource_mut::<SceneActivationGate>()
+            .ack_publish_attempt(key, attempt, "pause")
+    );
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(next)?
+            .is_ready()
+            .then_some(())
+    });
+    let world = app.world();
+    let entity = world.resource::<SceneManager>().entities(next).unwrap()[&uuid];
+    assert_eq!(world.get::<NpcTag>(entity), Some(&NpcTag { tier: 777 }));
+}
+
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+#[test]
+fn region_reload_plan_refuses_both_replacement_policies() {
+    use nara_scene::{
+        HotReloadInstanceDecision, HotReloadInstancePolicy, SceneHotReloadCoordinator,
+    };
+    let region = RegionId::new(asset_id(98), [0; 3]);
+    let doc = multi_entity_doc(region.scene, 98, 1, 0.);
+    let asset =
+        SceneAsset::from_cooked(cook_flattened_scene(&doc, &catalog()).unwrap().bytes).unwrap();
+    let mut app = base_app(build_source(vec![(region.scene, doc)]));
+    let instance = load_ready(&mut app, region);
+    let mut coordinator = SceneHotReloadCoordinator::default();
+    for policy in [
+        HotReloadInstancePolicy::RebuildInstance,
+        HotReloadInstancePolicy::PreserveSnapshot,
+    ] {
+        coordinator.set_policy(instance, policy);
+        let plan = coordinator.plan_hot_reload_impact(app.world(), region.scene, 2, &asset);
+        assert!(
+            matches!(plan.decisions.as_slice(),[HotReloadInstanceDecision::Rejected {instance:id,..}] if *id==instance)
+        );
+    }
+}

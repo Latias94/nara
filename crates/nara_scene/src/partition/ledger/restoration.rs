@@ -77,6 +77,7 @@ impl PlacementRestore {
 }
 
 pub(crate) struct RegionPublish {
+    stamp: LedgerStamp,
     key: crate::SceneActivationKey,
     usage: LedgerUsage,
 }
@@ -159,6 +160,7 @@ impl PartitionChunkLedger {
             return Err(PartitionLedgerError::DuplicateEntry("active region"));
         }
         Ok(RegionPublish {
+            stamp: self.stamp(),
             key,
             usage: self.with_region(key.region)?,
         })
@@ -172,16 +174,17 @@ impl PartitionChunkLedger {
         suppressed_despawned: usize,
         suppressed_migrated: usize,
         restored_mutated: usize,
-    ) {
+    ) -> Result<(), PartitionLedgerError> {
+        if self.stamp() != plan.stamp {
+            return Err(PartitionLedgerError::InvalidActivation);
+        }
         let crate::SceneActivationKey {
             region,
             instance,
             generation,
         } = plan.key;
         let record = self.regions.entry(region).or_default();
-        assert!(record.active_instance.is_none() && record.live_entities.is_empty());
         self.usage = plan.usage;
-        assert!(generation > record.last_generation);
         record.last_generation = generation;
         record.active_instance = Some((instance, generation));
         record.visit_count = record.visit_count.saturating_add(1);
@@ -210,5 +213,6 @@ impl PartitionChunkLedger {
         self.inbound_entities_spawned = self
             .inbound_entities_spawned
             .saturating_add(inbound_count as u64);
+        Ok(())
     }
 }

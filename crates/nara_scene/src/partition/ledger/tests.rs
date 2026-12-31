@@ -290,7 +290,13 @@ fn default_snapshot_roundtrips_and_invalid_version_fails_encode_before_writing()
         PartitionLedgerSnapshot::CURRENT_VERSION
     );
     let encoded = default_snapshot.try_encode_bytes().unwrap();
-    assert_eq!(default_snapshot.encode_bytes().unwrap(), encoded);
+    assert_eq!(
+        PartitionLedgerSnapshot::decode_bytes(&encoded)
+            .unwrap()
+            .try_encode_bytes()
+            .unwrap(),
+        encoded
+    );
     assert_eq!(
         PartitionLedgerSnapshot::decode_bytes(&encoded).unwrap(),
         default_snapshot
@@ -307,7 +313,7 @@ fn default_snapshot_roundtrips_and_invalid_version_fails_encode_before_writing()
             Err(PartitionLedgerError::UnsupportedVersion(bad_version))
         );
         assert_eq!(
-            invalid.encode_bytes(),
+            invalid.validate(),
             Err(PartitionLedgerError::UnsupportedVersion(bad_version))
         );
     }
@@ -390,7 +396,7 @@ fn record_mutated_rejects_oversized_value_before_writing() {
             .unwrap(),
         (MAX_STATE_PAIRS_PER_ENTITY + 1) as u64
     );
-    let bytes = guarded.snapshot().encode_bytes().unwrap();
+    let bytes = guarded.snapshot().try_encode_bytes().unwrap();
     let decoded = PartitionLedgerSnapshot::decode_bytes(&bytes).unwrap();
     assert_eq!(decoded, guarded.snapshot());
 }
@@ -453,7 +459,7 @@ fn schema_postcard_roundtrip_preserves_3d_regions_migrations_and_persistent_worl
     let decoded = PartitionLedgerSnapshot::decode_postcard(&postcard_bytes).unwrap();
     assert_eq!(decoded, snapshot);
 
-    let binary_bytes = snapshot.encode_bytes().unwrap();
+    let binary_bytes = snapshot.try_encode_bytes().unwrap();
     let decoded_bin = PartitionLedgerSnapshot::decode_bytes(&binary_bytes).unwrap();
     assert_eq!(decoded_bin, snapshot);
 }
@@ -499,7 +505,7 @@ fn snapshot_bijection_and_unit_quaternion_validation() {
         Err(PartitionLedgerError::InconsistentMigrationState)
     );
     assert_eq!(
-        dangling.encode_bytes(),
+        dangling.try_encode_bytes(),
         Err(PartitionLedgerError::InconsistentMigrationState)
     );
     assert!(
@@ -788,7 +794,10 @@ fn detach_observer_replans_ledger_usage_and_rolls_back_failed_admission() {
                 "kept"
             );
             let snapshot = ledger.snapshot();
-            assert_eq!(ledger.usage.bytes, snapshot.encode_bytes().unwrap().len());
+            assert_eq!(
+                ledger.usage.bytes,
+                snapshot.try_encode_bytes().unwrap().len()
+            );
             assert_eq!(
                 ledger.usage.entities,
                 PartitionChunkLedger::try_from_snapshot(snapshot)
@@ -808,7 +817,10 @@ fn admission_matches_npl1_and_rejects_unencodable_deltas() {
     let mut ledger = PartitionChunkLedger::new();
     let verify = |ledger: &PartitionChunkLedger| {
         let snapshot = ledger.snapshot();
-        assert_eq!(ledger.usage.bytes, snapshot.encode_bytes().unwrap().len());
+        assert_eq!(
+            ledger.usage.bytes,
+            snapshot.try_encode_bytes().unwrap().len()
+        );
         let restored = PartitionChunkLedger::try_from_snapshot(snapshot).unwrap();
         assert_eq!(ledger.usage.entities, restored.usage.entities);
     };
@@ -925,4 +937,93 @@ fn crossing_between_finite_endpoints_rejects_infinite_displacement() {
     assert!(
         ChunkCoord2d::crossed_chunks_along([-f64::MAX, 0.], [f64::MAX, 0.], f64::MAX).is_none()
     );
+}
+
+#[test]
+fn reconcile_suppresses_linked_descendants_and_keeps_idempotent_duplicates() {
+    let mut ledger = PartitionChunkLedger::new();
+    let mut world = World::new();
+    let region = RegionId::new(asset_id(1), [0; 3]);
+    let parent = world.spawn_empty().id();
+    let relay = world.spawn(nara_ecs::ChildOf(parent)).id();
+    let child = world.spawn(nara_ecs::ChildOf(relay)).id();
+    let kept = world.spawn_empty().id();
+    ledger.record_region_despawned(region, entity_id(1));
+    let report = ledger.reconcile_activation(
+        &mut world,
+        SceneActivationKey::new(region, SceneInstanceId::from_raw(1), 1),
+        &[
+            (entity_id(2), child),
+            (entity_id(1), parent),
+            (entity_id(3), kept),
+            (entity_id(3), kept),
+        ],
+    );
+    assert!(report.refusal.is_none());
+    assert_eq!(report.duplicates_prevented, 0);
+    assert!(world.get_entity(child).is_err());
+    assert!(world.get_entity(kept).is_ok());
+    assert_eq!(ledger.live_entity_count(region), 1);
+    assert!(
+        ledger
+            .active_placement(PersistentPlacementId::new(region, entity_id(2)))
+            .is_none()
+    );
+}
+
+#[test]
+fn publish_plan_rejects_a_replaced_ledger_of_equal_revision() {
+    let region = RegionId::new(asset_id(1), [0; 3]);
+    let plan = PartitionChunkLedger::new()
+        .prepare_region_publish(SceneActivationKey::new(
+            region,
+            SceneInstanceId::from_raw(1),
+            1,
+        ))
+        .unwrap();
+    let mut replacement = PartitionChunkLedger::new();
+    assert_eq!(
+        replacement.commit_region_publish(plan, &PlacementRestore::default(), 0, 0, 0, 0),
+        Err(PartitionLedgerError::InvalidActivation)
+    );
+    assert_eq!(replacement.chunk_visit_count(region), 0);
+}
+
+#[test]
+fn checked_pose_honors_exact_root_affine_and_rejects_unrepresentable_coordinates() {
+    let mut world = World::new();
+    let mut affine = Affine3A::from_translation(Vec3::X).as_daffine3();
+    let entity = world
+        .spawn((Transform::IDENTITY, SpatialAffineOverride(affine)))
+        .id();
+    assert_eq!(
+        extract_local_origin_pose(&world, entity)
+            .unwrap()
+            .0
+            .translation,
+        Vec3::X
+    );
+    affine.matrix3.y_axis.x = 0.5;
+    world
+        .entity_mut(entity)
+        .insert(SpatialAffineOverride(affine));
+    assert_eq!(
+        extract_local_origin_pose(&world, entity),
+        Err(PartitionLedgerError::InvalidPose)
+    );
+    let record = MigratedInboundRecord {
+        placement: PersistentPlacementId::new(RegionId::new(asset_id(1), [0; 3]), entity_id(1)),
+        template_scene: asset_id(1),
+        template_entity: entity_id(1),
+        absolute_translation: [1e100, 0., 0.].into(),
+        rotation: Quat::IDENTITY,
+        scale: Vec3::ONE,
+        persisted_state: None,
+    };
+    for exempt in [true, false] {
+        assert_eq!(
+            record.checked_local_transform(WorldOriginOffset3d::default(), exempt),
+            Err(PartitionLedgerError::InvalidPose)
+        );
+    }
 }

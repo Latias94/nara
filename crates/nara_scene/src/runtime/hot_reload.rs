@@ -168,6 +168,14 @@ impl SceneHotReloadCoordinator {
             })
             .filter_map(|(instance, _)| {
                 let policy = self.policy(manager, instance)?;
+                if manager.region(instance).is_some()
+                    && matches!(policy, RebuildInstance | PreserveSnapshot)
+                {
+                    return Some(Rejected {
+                        instance,
+                        reason: "Region scenes require partition activation to rebuild".into(),
+                    });
+                }
                 if policy == DeferUntilNextLoad {
                     return Some(Deferred {
                         instance,
@@ -271,7 +279,6 @@ pub enum SceneHotReloadEvent {
 
 #[derive(Default, Resource)]
 struct ReloadState {
-    scene_revision: u64,
     pending: BTreeMap<AssetProductRef, PendingReload>,
     committed: BTreeMap<AssetProductRef, AssetReloaded>,
     load_failure: Option<(SceneInstanceId, String)>,
@@ -322,10 +329,14 @@ fn prune_registrations(
     mut state: ResMut<ReloadState>,
     mut coordinator: ResMut<SceneHotReloadCoordinator>,
 ) {
-    if state.scene_revision == manager.revision() {
+    if state.committed.is_empty()
+        && coordinator.plans.is_empty()
+        && coordinator.policies.is_empty()
+        && coordinator.preservers.is_empty()
+        && coordinator.deferred.is_empty()
+    {
         return;
     }
-    state.scene_revision = manager.revision();
     coordinator
         .policies
         .retain(|&id, _| manager.state(id).is_some());
@@ -335,7 +346,7 @@ fn prune_registrations(
     coordinator
         .deferred
         .retain(|&id, _| manager.state(id).is_some());
-    if !coordinator.plans.is_empty() {
+    {
         let live: BTreeSet<_> = manager.ready_instances().map(|(_, scene)| scene).collect();
         coordinator.plans.retain(|scene, _| live.contains(scene));
         state
@@ -896,6 +907,17 @@ fn report_load_failure(world: &mut World) {
 }
 
 fn report_failure(world: &mut World, scene: AssetId, instance: SceneInstanceId, message: String) {
+    world
+        .resource_mut::<SceneHotReloadCoordinator>()
+        .deferred
+        .remove(&instance);
+    world
+        .resource_mut::<Messages<SceneHotReloadEvent>>()
+        .write(SceneHotReloadEvent::Failed {
+            scene,
+            instance,
+            message: message.clone(),
+        });
     report_outcome(
         world,
         instance,
@@ -903,12 +925,4 @@ fn report_failure(world: &mut World, scene: AssetId, instance: SceneInstanceId, 
         Some(ReloadSyncReason::ConsumerRejected),
         Some(message.clone()),
     );
-    eprintln!("Could not hot-reload scene {scene}: {message}");
-    world
-        .resource_mut::<Messages<SceneHotReloadEvent>>()
-        .write(SceneHotReloadEvent::Failed {
-            scene,
-            instance,
-            message,
-        });
 }

@@ -153,14 +153,44 @@ impl PartitionChunkLedger {
         }
 
         let mut actions = Vec::with_capacity(spawned.len());
-        let mut seen_in_batch = BTreeSet::new();
+        let mut seen_in_batch = BTreeMap::new();
+        // A linked despawn removes the entire hierarchy, even through unmarked relays.
+        let mut suppressed = BTreeSet::new();
+        let mut pending: Vec<_> = spawned
+            .iter()
+            .filter_map(|&(uuid, e)| {
+                matches!(
+                    record.persisted_entities.get(&uuid),
+                    Some(ChunkEntityState::Despawned | ChunkEntityState::Migrated { .. })
+                )
+                .then_some(e)
+            })
+            .collect();
+        while let Some(entity) = pending.pop() {
+            if suppressed.insert(entity)
+                && let Some(children) = world.get::<Children>(entity)
+            {
+                pending.extend(children.iter().copied());
+            }
+        }
         {
             record.active_instance = Some((instance, generation));
             record.last_generation = record.last_generation.max(generation);
             record.visit_count = record.visit_count.saturating_add(1);
             for &(entity_uuid, entity) in spawned {
-                if !seen_in_batch.insert(entity_uuid) {
+                if let Some(&previous) = seen_in_batch.get(&entity_uuid) {
+                    if previous == entity {
+                        continue;
+                    }
                     actions.push(ReconcileAction::DespawnDuplicate(entity));
+                    continue;
+                }
+                seen_in_batch.insert(entity_uuid, entity);
+                if suppressed.contains(&entity) {
+                    actions.push(ReconcileAction::SuppressDespawned(entity));
+                    continue;
+                }
+                if world.get_entity(entity).is_err() {
                     continue;
                 }
                 match record.persisted_entities.get(&entity_uuid) {

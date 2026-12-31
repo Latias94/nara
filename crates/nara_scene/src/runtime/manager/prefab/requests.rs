@@ -3,7 +3,6 @@ use nara_asset::{
     AssetPrefetches, AssetRequest, AssetRequestStatus, AssetRequests, AssetSlotRevision,
 };
 use nara_ecs::{Message, Resource};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PrefabSpawnRequest {
@@ -21,7 +20,10 @@ impl PrefabSpawnRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PrefabSpawnTicket(u64);
+pub struct PrefabSpawnTicket(usize, u64, u64);
+
+#[derive(Default, Resource)]
+struct QueueGeneration(u64);
 
 #[derive(Debug, Message, thiserror::Error)]
 #[error("prefab request {request:?} for {prefab} blocked by {blocking_product}: {source}")]
@@ -33,18 +35,41 @@ pub struct PrefabSpawnFailed {
 }
 
 /// Queue an additive spawn. Observe [PrefabReady] on success or read [PrefabSpawnFailed].
-#[derive(Default, Resource)]
+#[derive(Resource)]
 pub struct PrefabSpawnRequests {
+    world: usize,
+    generation: Option<u64>,
+    last: u64,
+    rejected: Vec<AssetId>,
     pending: BTreeMap<PrefabSpawnTicket, Pending>,
+}
+
+impl nara_ecs::bevy_ecs::world::FromWorld for PrefabSpawnRequests {
+    fn from_world(world: &mut World) -> Self {
+        use nara_ecs::bevy_ecs::storage::SparseSetIndex;
+        let mut sequence = world.get_resource_or_init::<QueueGeneration>();
+        let generation = sequence.0.checked_add(1);
+        if let Some(next) = generation {
+            sequence.0 = next;
+        }
+        Self {
+            world: world.id().sparse_set_index(),
+            generation,
+            last: 0,
+            rejected: Vec::new(),
+            pending: BTreeMap::new(),
+        }
+    }
 }
 
 impl PrefabSpawnRequests {
     pub fn request_spawn(&mut self, request: PrefabSpawnRequest) -> PrefabSpawnTicket {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("prefab ticket IDs exhausted");
-        let ticket = PrefabSpawnTicket(id);
+        let Some((generation, id)) = self.generation.zip(self.last.checked_add(1)) else {
+            self.rejected.push(request.prefab);
+            return PrefabSpawnTicket(self.world, 0, 0);
+        };
+        self.last = id;
+        let ticket = PrefabSpawnTicket(self.world, generation, id);
         self.pending.insert(
             ticket,
             Pending {
@@ -164,6 +189,21 @@ impl Pending {
 }
 
 pub(in crate::runtime::manager) fn advance_requests(world: &mut World) {
+    let mut queue = world.resource_mut::<PrefabSpawnRequests>();
+    let ticket = PrefabSpawnTicket(queue.world, 0, 0);
+    for prefab in std::mem::take(&mut queue.rejected) {
+        world
+            .resource_mut::<Messages<PrefabSpawnFailed>>()
+            .write(PrefabSpawnFailed {
+                request: ticket,
+                prefab,
+                blocking_product: AssetProductRef::primary(prefab),
+                source: SceneError::ValidationFailed {
+                    scene_id: prefab,
+                    message: "prefab ticket IDs exhausted".into(),
+                },
+            });
+    }
     // Keep later tickets visible to activation hooks. New requests start next frame.
     let tickets: Vec<_> = world
         .resource::<PrefabSpawnRequests>()

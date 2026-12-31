@@ -251,8 +251,6 @@ impl ReloadActivation {
                 kind: self.kind,
                 preload: None,
                 retain_on_failure: false,
-                suppressed_despawned: 0,
-                suppressed_migrated: 0,
                 inbound_spawns: Vec::new(),
                 apply_live_origin: false,
                 authored_world_space: false,
@@ -292,6 +290,12 @@ pub(in crate::runtime) fn prepare_reload_scene(
             && manager
                 .reload_scene(previous)
                 .is_some_and(|live| live.asset.bytes() != reload.asset.bytes()));
+    if changed && manager.region(previous).is_some() {
+        return Err(SceneError::ValidationFailed {
+            scene_id,
+            message: "Region scenes require partition activation to rebuild".into(),
+        });
+    }
     let replace = mode != ReloadMode::ValidateProducts && kind.replaces_main();
     let origin_kind = if replace {
         kind
@@ -387,8 +391,6 @@ fn activate_sync(
             kind,
             preload: None,
             retain_on_failure: false,
-            suppressed_despawned: 0,
-            suppressed_migrated: 0,
             inbound_spawns: Vec::new(),
             apply_live_origin: false,
             authored_world_space: false,

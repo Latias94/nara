@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem::size_of_val,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use nara_ecs::{Entity, Resource, World, bevy_ecs::world::WorldId};
@@ -58,7 +57,10 @@ impl RuntimeBridgeLimits {
     }
 }
 
-/// A live protocol endpoint for one world. Opening a session installs only this resource.
+#[derive(Default, Resource)]
+struct SessionSequence(u32);
+
+/// A live protocol endpoint for one world.
 #[derive(Debug, Resource)]
 pub struct RuntimeBridgeSession {
     world: WorldId,
@@ -70,12 +72,15 @@ pub struct RuntimeBridgeSession {
 impl RuntimeBridgeSession {
     /// Opens a new session and invalidates any earlier session on this world.
     pub fn open(world: &mut World, limits: RuntimeBridgeLimits) -> Result<u64, RuntimeBridgeError> {
-        static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-        let session_id = NEXT_SESSION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
+        use nara_ecs::bevy_ecs::storage::SparseSetIndex;
+        let namespace = u32::try_from(world.id().sparse_set_index())
             .map_err(|_| RuntimeBridgeError::SessionIdsExhausted)?;
+        let mut sequence = world.get_resource_or_init::<SessionSequence>();
+        sequence.0 = sequence
+            .0
+            .checked_add(1)
+            .ok_or(RuntimeBridgeError::SessionIdsExhausted)?;
+        let session_id = (u64::from(namespace) << 32) | u64::from(sequence.0);
         world.insert_resource(Self {
             world: world.id(),
             session_id,
@@ -337,6 +342,8 @@ pub enum RuntimeBridgeError {
     OperationInProgress { operation_id: u64 },
     #[error("action arguments cannot be encoded for idempotency")]
     InvalidActionArguments,
+    #[error("action receipts are unavailable until a new session is opened")]
+    ActionCacheFault,
 }
 
 /// Commits an ordered batch at an exclusive world boundary. Individual results acknowledge only
@@ -491,13 +498,13 @@ impl ResponseBudget {
     fn reserve_error(&mut self, error: &RuntimeBridgeError) -> Result<(), RuntimeBridgeError> {
         match error {
             RuntimeBridgeError::Action(action) => match action {
-                RuntimeActionError::Handler(message) => self.reserve_bytes(message.capacity()),
+                RuntimeActionError::Handler(message) => self.reserve_bytes(message.len()),
                 RuntimeActionError::UnknownAction(id) => self.reserve_bytes(id.as_str().len()),
                 RuntimeActionError::MissingArgument { action, name }
                 | RuntimeActionError::UnknownArgument { action, name }
                 | RuntimeActionError::ArgumentKind { action, name, .. } => {
                     self.reserve_bytes(action.as_str().len())?;
-                    self.reserve_bytes(name.capacity())
+                    self.reserve_bytes(name.len())
                 }
                 RuntimeActionError::QueueFull => Ok(()),
             },
@@ -515,7 +522,7 @@ impl ResponseBudget {
                     if let ComponentFieldPathSegment::Field(name)
                     | ComponentFieldPathSegment::Variant(name) = segment
                     {
-                        self.reserve_bytes(name.capacity())?;
+                        self.reserve_bytes(name.len())?;
                     }
                 }
             }
@@ -537,11 +544,11 @@ impl ResponseBudget {
         self.reserve::<ActionDescriptor>(actions.len())?;
         for action in actions {
             self.reserve_bytes(action.id.as_str().len())?;
-            self.reserve_bytes(action.doc.capacity())?;
-            self.reserve::<ActionParamSchema>(action.params.capacity())?;
+            self.reserve_bytes(action.doc.len())?;
+            self.reserve::<ActionParamSchema>(action.params.len())?;
             for param in &action.params {
-                self.reserve_bytes(param.name.capacity())?;
-                self.reserve_bytes(param.doc.capacity())?;
+                self.reserve_bytes(param.name.len())?;
+                self.reserve_bytes(param.doc.len())?;
             }
         }
         Ok(())
@@ -894,29 +901,15 @@ fn execute_json_metered(
     check_request_size(request_json)?;
     let request = decode_json_seed(request_json, request_decode::RequestSeed::new(world))
         .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
-    let budget = wire::EncodedBudget::new(maximum);
-    if budget.exhausted {
-        return Err(RuntimeBridgeCodecError::ResponseTooLarge);
-    }
-    let mut encode_error = None;
-    let response = execute_metered(world, request, memory, grants, budget, |budget, result| {
-        budget.measure(result, &mut encode_error, |trial, result| {
-            encode_json_to_writer(trial, result)
-        })
-    });
-    if let Some(error) = encode_error
-        && response.results.is_empty()
-    {
-        return Err(RuntimeBridgeCodecError::Encode(error));
-    }
-    if response.results.is_empty()
-        && response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded)
-    {
-        return Err(RuntimeBridgeCodecError::ResponseTooLarge);
-    }
-    let mut output = wire::FrameWriter::new(maximum);
-    let result = encode_json_to_writer(&mut output, &response);
-    output.finish(result)
+    execute_wire_metered(
+        world,
+        request,
+        memory,
+        grants,
+        maximum,
+        |writer, value| encode_json_to_writer(writer, value),
+        |writer, value| encode_json_to_writer(writer, value),
+    )
 }
 
 #[cfg(feature = "postcard")]
@@ -953,6 +946,27 @@ fn execute_postcard_metered(
             "trailing bytes after the batch".into(),
         ));
     }
+    execute_wire_metered(
+        world,
+        request,
+        memory,
+        grants,
+        maximum,
+        |writer, value| encode_postcard_to_writer(value, writer).map(|_| ()),
+        |writer, value| encode_postcard_to_writer(value, writer).map(|_| ()),
+    )
+}
+
+#[cfg(any(feature = "serde", feature = "postcard"))]
+fn execute_wire_metered<E: std::fmt::Display>(
+    world: &mut World,
+    request: RuntimeBatchRequest,
+    memory: &mut ResponseBudget,
+    grants: Option<&script_host::ScriptGrantRequirements>,
+    maximum: usize,
+    item: impl Fn(&mut wire::EncodedBudget, &RuntimeOpResult) -> Result<(), E>,
+    frame: impl FnOnce(&mut wire::FrameWriter, &RuntimeBatchResponse) -> Result<(), E>,
+) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
     let budget = wire::EncodedBudget::new(maximum);
     if budget.exhausted {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
@@ -960,7 +974,7 @@ fn execute_postcard_metered(
     let mut encode_error = None;
     let response = execute_metered(world, request, memory, grants, budget, |budget, result| {
         budget.measure(result, &mut encode_error, |trial, result| {
-            encode_postcard_to_writer(result, trial).map(|_| ())
+            item(trial, result)
         })
     });
     if let Some(error) = encode_error
@@ -974,405 +988,12 @@ fn execute_postcard_metered(
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
     let mut output = wire::FrameWriter::new(maximum);
-    let result = encode_postcard_to_writer(&response, &mut output).map(|_| ());
+    let result = frame(&mut output, &response);
     output.finish(result)
 }
 
 #[cfg(any(feature = "serde", feature = "postcard"))]
-mod wire {
-    use std::{collections::btree_map::Entry, fmt, io, marker::PhantomData};
-
-    use serde::{
-        Deserialize, Deserializer,
-        de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
-    };
-
-    use super::{
-        BTreeMap, ComponentTypeId, ComponentValue, ComponentValueDecodeBudget, LiveEntityAddress,
-        MAX_BULK_TRANSFORMS, MAX_REQUIRED_COMPONENTS, RuntimeBridgeCodecError, RuntimeOp,
-    };
-
-    pub(super) const MAX_WIRE_OPERATIONS: usize = 4_096;
-    const MAX_ACTION_ARGS: usize = 256;
-
-    pub(super) fn deserialize_component_value<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<ComponentValue, D::Error> {
-        ComponentValueDecodeBudget::default().deserialize_tagged(deserializer, 0)
-    }
-
-    pub(super) struct BoundedComponentValue<'a>(pub(super) &'a mut ComponentValueDecodeBudget);
-
-    impl<'de> DeserializeSeed<'de> for BoundedComponentValue<'_> {
-        type Value = ComponentValue;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            self.0.deserialize_tagged(deserializer, 0)
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    #[derive(Clone, Copy)]
-    pub(super) struct BoundedOptionComponentValue;
-
-    #[cfg(feature = "serde")]
-    impl<'de> DeserializeSeed<'de> for BoundedOptionComponentValue {
-        type Value = Option<ComponentValue>;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            deserializer.deserialize_option(OptionComponentValueVisitor)
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    struct OptionComponentValueVisitor;
-
-    #[cfg(feature = "serde")]
-    impl<'de> Visitor<'de> for OptionComponentValueVisitor {
-        type Value = Option<ComponentValue>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an optional component value")
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            deserialize_component_value(deserializer).map(Some)
-        }
-    }
-
-    #[cfg(feature = "serde")]
-    pub(super) fn deserialize_option_component_value<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<ComponentValue>, D::Error> {
-        BoundedOptionComponentValue.deserialize(deserializer)
-    }
-
-    pub(super) fn deserialize_operations<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<RuntimeOp>, D::Error> {
-        deserializer.deserialize_seq(BoundedSequence {
-            maximum: MAX_WIRE_OPERATIONS,
-            name: "batch operations",
-            item: PhantomData,
-        })
-    }
-
-    pub(super) fn deserialize_required_components<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<ComponentTypeId>, D::Error> {
-        deserializer.deserialize_seq(BoundedSequence {
-            maximum: MAX_REQUIRED_COMPONENTS as usize,
-            name: "required component IDs",
-            item: PhantomData,
-        })
-    }
-
-    pub(super) fn deserialize_transform_targets<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<LiveEntityAddress>, D::Error> {
-        deserializer.deserialize_seq(BoundedSequence {
-            maximum: MAX_BULK_TRANSFORMS as usize,
-            name: "packed transform targets",
-            item: PhantomData,
-        })
-    }
-
-    pub(super) fn deserialize_transform_values<'de, const STRIDE: usize, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<f32>, D::Error> {
-        deserializer.deserialize_seq(BoundedSequence {
-            maximum: MAX_BULK_TRANSFORMS as usize * STRIDE,
-            name: "packed transform values",
-            item: PhantomData,
-        })
-    }
-
-    pub(super) struct BoundedSequence<T> {
-        maximum: usize,
-        name: &'static str,
-        item: PhantomData<T>,
-    }
-
-    impl<T> BoundedSequence<T> {
-        pub(super) const fn new(maximum: usize, name: &'static str) -> Self {
-            Self {
-                maximum,
-                name,
-                item: PhantomData,
-            }
-        }
-
-        pub(super) fn deserialize_using<'de, D, S>(
-            self,
-            input: D,
-            item: S,
-        ) -> Result<Vec<T>, D::Error>
-        where
-            D: Deserializer<'de>,
-            S: DeserializeSeed<'de, Value = T> + Copy,
-        {
-            input.deserialize_seq(SeededSequence { bounds: self, item })
-        }
-
-        fn read<'de, A: SeqAccess<'de>>(
-            &self,
-            mut sequence: A,
-            mut next: impl FnMut(&mut A) -> Result<Option<T>, A::Error>,
-        ) -> Result<Vec<T>, A::Error> {
-            let hint = sequence.size_hint().unwrap_or_default();
-            let expected = SequenceLimit(self.maximum, self.name);
-            if hint > self.maximum {
-                return Err(de::Error::invalid_length(hint, &expected));
-            }
-            let mut items = Vec::with_capacity(hint);
-            while items.len() < self.maximum {
-                let Some(item) = next(&mut sequence)? else {
-                    return Ok(items);
-                };
-                if items.len() == items.capacity() {
-                    items.reserve_exact((items.len().max(4)).min(self.maximum - items.len()));
-                }
-                items.push(item);
-            }
-            sequence.next_element_seed(RejectExtra {
-                length: self.maximum + 1,
-                expected: &expected,
-            })?;
-            Ok(items)
-        }
-    }
-
-    struct SequenceLimit(usize, &'static str);
-
-    impl de::Expected for SequenceLimit {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "at most {} {}", self.0, self.1)
-        }
-    }
-
-    impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedSequence<T> {
-        type Value = Vec<T>;
-
-        fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
-            input.deserialize_seq(self)
-        }
-    }
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSequence<T> {
-        type Value = Vec<T>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "at most {} {}", self.maximum, self.name)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Vec<T>, A::Error> {
-            self.read(sequence, |sequence| sequence.next_element())
-        }
-    }
-
-    struct SeededSequence<T, S> {
-        bounds: BoundedSequence<T>,
-        item: S,
-    }
-
-    impl<'de, T, S: DeserializeSeed<'de, Value = T> + Copy> Visitor<'de> for SeededSequence<T, S> {
-        type Value = Vec<T>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            de::Expected::fmt(
-                &SequenceLimit(self.bounds.maximum, self.bounds.name),
-                formatter,
-            )
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
-            self.bounds
-                .read(sequence, |sequence| sequence.next_element_seed(self.item))
-        }
-    }
-
-    // Reject the first excess entry before decoding its contents when a length hint is missing.
-    struct RejectExtra<'a> {
-        length: usize,
-        expected: &'a dyn de::Expected,
-    }
-
-    impl<'de> DeserializeSeed<'de> for RejectExtra<'_> {
-        type Value = ();
-
-        fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
-            Err(de::Error::invalid_length(self.length, self.expected))
-        }
-    }
-
-    pub(super) fn deserialize_action_args<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<BTreeMap<String, ComponentValue>, D::Error> {
-        deserializer.deserialize_map(ActionArgsVisitor)
-    }
-
-    struct ActionArgsVisitor;
-
-    impl<'de> Visitor<'de> for ActionArgsVisitor {
-        type Value = BTreeMap<String, ComponentValue>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "at most {MAX_ACTION_ARGS} action arguments")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            if let Some(length) = map.size_hint()
-                && length > MAX_ACTION_ARGS
-            {
-                return Err(de::Error::invalid_length(length, &self));
-            }
-            let mut budget = ComponentValueDecodeBudget::default();
-            let mut args = BTreeMap::new();
-            while let Some(key) = map.next_key_seed(budget.key_seed())? {
-                if args.len() == MAX_ACTION_ARGS {
-                    return Err(de::Error::invalid_length(MAX_ACTION_ARGS + 1, &self));
-                }
-                let Entry::Vacant(entry) = args.entry(key) else {
-                    return Err(de::Error::custom("duplicate action argument key"));
-                };
-                entry.insert(map.next_value_seed(BoundedComponentValue(&mut budget))?);
-            }
-            Ok(args)
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    pub(super) struct EncodedBudget {
-        maximum: usize,
-        bytes: usize,
-        pub(super) exhausted: bool,
-    }
-
-    impl EncodedBudget {
-        const ENVELOPE_OVERHEAD: usize = 512;
-        const ITEM_OVERHEAD: usize = 1;
-
-        pub(super) const fn new(maximum: usize) -> Self {
-            Self {
-                maximum,
-                bytes: Self::ENVELOPE_OVERHEAD,
-                exhausted: maximum < Self::ENVELOPE_OVERHEAD,
-            }
-        }
-
-        pub(super) fn measure<E: fmt::Display>(
-            &mut self,
-            result: Option<&super::RuntimeOpResult>,
-            error: &mut Option<String>,
-            encode: impl FnOnce(&mut Self, &super::RuntimeOpResult) -> Result<(), E>,
-        ) -> bool {
-            // Nothing else writes between preflight and confirmation. The largest truncated
-            // receipt has two u64 fields, a boolean and a null value, including JSON tags.
-            const RECEIPT_BYTES: usize = 192;
-            let Some(result) = result else {
-                return self.maximum - self.bytes >= RECEIPT_BYTES + Self::ITEM_OVERHEAD;
-            };
-            let mut trial = *self;
-            trial.reserve_separator();
-            if trial.exhausted {
-                return false;
-            }
-            if let Err(source) = encode(&mut trial, result) {
-                *error = (!trial.exhausted).then(|| source.to_string());
-                return false;
-            }
-            *error = None;
-            *self = trial;
-            true
-        }
-
-        fn reserve_separator(&mut self) {
-            if self.bytes.saturating_add(Self::ITEM_OVERHEAD) > self.maximum {
-                self.exhausted = true;
-            } else {
-                self.bytes += Self::ITEM_OVERHEAD;
-            }
-        }
-    }
-
-    impl io::Write for EncodedBudget {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.maximum - self.bytes {
-                self.exhausted = true;
-                return Err(io::Error::other("frame byte limit exceeded"));
-            }
-            self.bytes += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    pub(super) struct FrameWriter {
-        maximum: usize,
-        bytes: Vec<u8>,
-        too_large: bool,
-    }
-
-    impl FrameWriter {
-        pub(super) fn new(maximum: usize) -> Self {
-            Self {
-                maximum,
-                bytes: Vec::new(),
-                too_large: false,
-            }
-        }
-
-        pub(super) fn as_bytes(&self) -> &[u8] {
-            &self.bytes
-        }
-
-        pub(super) fn finish(
-            self,
-            result: Result<(), impl fmt::Display>,
-        ) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
-            if self.too_large {
-                return Err(RuntimeBridgeCodecError::ResponseTooLarge);
-            }
-            result.map_err(|error| RuntimeBridgeCodecError::Encode(error.to_string()))?;
-            Ok(self.bytes)
-        }
-    }
-
-    impl io::Write for FrameWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.maximum - self.bytes.len() {
-                self.too_large = true;
-                return Err(io::Error::other("frame byte limit exceeded"));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-}
+mod wire;
 
 #[cfg(any(feature = "serde", feature = "postcard"))]
 mod page_index {

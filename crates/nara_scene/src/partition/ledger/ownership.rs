@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) struct OwnershipTransferPlan {
-    stamp: (u64, u64),
+    stamp: LedgerStamp,
     usage: LedgerUsage,
     destination: OwnershipTarget,
     inbound: MigratedInboundRecord,
@@ -87,6 +87,33 @@ impl PartitionChunkLedger {
             usage,
             destination,
             inbound,
+        })
+    }
+
+    pub(crate) fn migrate_subtree(
+        &mut self,
+        root: Entity,
+        plan: OwnershipTransferPlan,
+        destination: Option<(SceneInstanceId, u64)>,
+        descendants: &[(PersistentPlacementId, Entity)],
+        independent: Vec<(Entity, MigratedInboundRecord)>,
+    ) -> Result<(), PartitionLedgerError> {
+        let owner = plan.destination;
+        if independent.is_empty() {
+            let plan = self.revalidate_migration(plan)?;
+            self.record_migration(plan, root, destination, descendants);
+            return Ok(());
+        }
+        let placements =
+            std::iter::once(plan.inbound.placement).chain(descendants.iter().map(|&(p, _)| p));
+        self.transaction(placements, Some(owner), |ledger| {
+            let plan = ledger.revalidate_migration(plan)?;
+            ledger.record_migration(plan, root, destination, descendants);
+            for (entity, record) in independent {
+                let next = ledger.plan_migration(owner, record)?;
+                ledger.record_migration(next, entity, destination, &[]);
+            }
+            Ok(())
         })
     }
 
@@ -278,7 +305,7 @@ impl PartitionChunkLedger {
 
 impl MigratedInboundRecord {
     fn refresh_pose(&mut self, world: &World, entity: Entity, origin: WorldOriginOffset3d) -> bool {
-        let Some((transform, exempt)) = extract_local_origin_pose(world, entity) else {
+        let Ok((transform, exempt)) = extract_local_origin_pose(world, entity) else {
             return false;
         };
         let position = if exempt {

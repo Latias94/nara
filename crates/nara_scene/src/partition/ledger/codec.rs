@@ -49,25 +49,21 @@ impl PartitionLedgerSnapshot {
         Ok(bytes)
     }
 
-    pub fn encode_bytes(&self) -> Result<Vec<u8>, PartitionLedgerError> {
-        self.try_encode_bytes()
-    }
-
-    /// Decodes a snapshot previously produced by [`Self::encode_bytes`].
+    /// Decodes a snapshot previously produced by [`Self::try_encode_bytes`].
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, PartitionLedgerError> {
         if bytes.len() > MAX_LEDGER_PAYLOAD_BYTES {
             return Err(PartitionLedgerError::LimitExceeded("payload bytes"));
         }
         let mut reader = ByteReader::new(bytes);
-        let magic = reader.read_array::<4>()?;
+        let magic = reader.array::<4>()?;
         if &magic != LEDGER_MAGIC {
             return Err(PartitionLedgerError::InvalidHeader);
         }
-        let version = reader.read_u32()?;
+        let version = reader.u32()?;
         if version != Self::CURRENT_VERSION {
             return Err(PartitionLedgerError::UnsupportedVersion(version));
         }
-        let region_count = usize::try_from(reader.read_u32()?)
+        let region_count = usize::try_from(reader.u32()?)
             .map_err(|_| PartitionLedgerError::LimitExceeded("chunk count"))?;
         if region_count > MAX_LEDGER_CHUNKS {
             return Err(PartitionLedgerError::LimitExceeded("chunk count"));
@@ -89,8 +85,8 @@ impl PartitionLedgerSnapshot {
             if !seen_regions.insert(region) {
                 return Err(PartitionLedgerError::DuplicateEntry("chunk record"));
             }
-            let visit_count = reader.read_u64()?;
-            let entity_count = usize::try_from(reader.read_u32()?)
+            let visit_count = reader.u64()?;
+            let entity_count = usize::try_from(reader.u32()?)
                 .map_err(|_| PartitionLedgerError::LimitExceeded("entity count"))?;
             if entity_count > MAX_ENTITIES_PER_CHUNK {
                 return Err(PartitionLedgerError::LimitExceeded("entities per chunk"));
@@ -115,7 +111,7 @@ impl PartitionLedgerSnapshot {
                 if !seen_entities.insert(entity) {
                     return Err(PartitionLedgerError::DuplicateEntry("chunk entity"));
                 }
-                let tag = reader.read_u8()?;
+                let tag = reader.u8()?;
                 let state = match tag {
                     0 => ChunkEntityState::Despawned,
                     1 => {
@@ -126,7 +122,7 @@ impl PartitionLedgerSnapshot {
                         }
                     }
                     2 => {
-                        let dest_tag = reader.read_u8()?;
+                        let dest_tag = reader.u8()?;
                         let destination = match dest_tag {
                             0 => OwnershipTarget::Region(read_region_id(&mut reader)?),
                             1 => OwnershipTarget::PersistentWorld,
@@ -138,8 +134,11 @@ impl PartitionLedgerSnapshot {
                 };
                 entities.push(ChunkEntityStateSnapshot { entity, state });
             }
-            let inbound =
-                reader.read_inbound_batch(&mut total_entities, "inbound entities per chunk")?;
+            let inbound = read_inbound_batch(
+                &mut reader,
+                &mut total_entities,
+                "inbound entities per chunk",
+            )?;
             regions.push(ChunkStateSnapshot {
                 region,
                 visit_count,
@@ -147,8 +146,11 @@ impl PartitionLedgerSnapshot {
                 inbound,
             });
         }
-        let persistent_world =
-            reader.read_inbound_batch(&mut total_entities, "persistent world entities")?;
+        let persistent_world = read_inbound_batch(
+            &mut reader,
+            &mut total_entities,
+            "persistent world entities",
+        )?;
         if reader.remaining() != 0 {
             return Err(PartitionLedgerError::TrailingBytes(reader.remaining()));
         }
@@ -172,16 +174,16 @@ fn write_region_id(
 }
 
 fn read_region_id(reader: &mut ByteReader<'_>) -> Result<RegionId, PartitionLedgerError> {
-    let x = reader.read_i32()?;
-    let y = reader.read_i32()?;
-    let z = reader.read_i32()?;
-    let scene = AssetId::try_from_uuid(Uuid::from_bytes(reader.read_array::<16>()?))
+    let x = reader.i32()?;
+    let y = reader.i32()?;
+    let z = reader.i32()?;
+    let scene = AssetId::try_from_uuid(Uuid::from_bytes(reader.array::<16>()?))
         .map_err(|_| PartitionLedgerError::InvalidUuid)?;
     Ok(RegionId::new(scene, [x, y, z]))
 }
 
 fn read_entity_uuid(reader: &mut ByteReader<'_>) -> Result<EntityUuid, PartitionLedgerError> {
-    EntityUuid::try_from_uuid(Uuid::from_bytes(reader.read_array::<16>()?))
+    EntityUuid::try_from_uuid(Uuid::from_bytes(reader.array::<16>()?))
         .map_err(|_| PartitionLedgerError::InvalidUuid)
 }
 
@@ -202,8 +204,8 @@ fn write_state_map(
 fn read_state_map(
     reader: &mut ByteReader<'_>,
 ) -> Result<PersistedEntityState, PartitionLedgerError> {
-    let revision = reader.read_u64()?;
-    let pair_count = usize::try_from(reader.read_u32()?)
+    let revision = reader.u64()?;
+    let pair_count = usize::try_from(reader.u32()?)
         .map_err(|_| PartitionLedgerError::LimitExceeded("state pair count"))?;
     if pair_count > MAX_STATE_PAIRS_PER_ENTITY {
         return Err(PartitionLedgerError::LimitExceeded(
@@ -218,8 +220,8 @@ fn read_state_map(
     }
     let mut state = BTreeMap::new();
     for _ in 0..pair_count {
-        let key = reader.read_string()?;
-        let value = reader.read_string()?;
+        let key = read_string(reader)?;
+        let value = read_string(reader)?;
         if state.insert(key, value).is_some() {
             return Err(PartitionLedgerError::DuplicateEntry("entity state key"));
         }
@@ -259,19 +261,13 @@ fn read_inbound_record(
 ) -> Result<MigratedInboundRecord, PartitionLedgerError> {
     let home_region = read_region_id(reader)?;
     let entity = read_entity_uuid(reader)?;
-    let template_scene = AssetId::try_from_uuid(Uuid::from_bytes(reader.read_array::<16>()?))
+    let template_scene = AssetId::try_from_uuid(Uuid::from_bytes(reader.array::<16>()?))
         .map_err(|_| PartitionLedgerError::InvalidUuid)?;
     let template_entity = read_entity_uuid(reader)?;
-    let absolute_translation =
-        WorldPoint3d::new(reader.read_f64()?, reader.read_f64()?, reader.read_f64()?);
-    let rotation = Quat::from_xyzw(
-        reader.read_f32()?,
-        reader.read_f32()?,
-        reader.read_f32()?,
-        reader.read_f32()?,
-    );
-    let scale = Vec3::new(reader.read_f32()?, reader.read_f32()?, reader.read_f32()?);
-    let has_state = reader.read_u8()?;
+    let absolute_translation = WorldPoint3d::new(reader.f64()?, reader.f64()?, reader.f64()?);
+    let rotation = Quat::from_xyzw(reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?);
+    let scale = Vec3::new(reader.f32()?, reader.f32()?, reader.f32()?);
+    let has_state = reader.u8()?;
     let persisted_state = match has_state {
         0 => None,
         1 => Some(read_state_map(reader)?),
@@ -373,101 +369,58 @@ impl BoundedWriter {
     }
 }
 
-struct ByteReader<'a> {
-    bytes: &'a [u8],
-    cursor: usize,
+use nara_core::wire::{ByteReader, WireError};
+
+impl From<WireError> for PartitionLedgerError {
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::InvalidUtf8(_) => Self::InvalidUtf8,
+            WireError::AllocationFailed => Self::AllocationFailed,
+            WireError::TrailingBytes(n) => Self::TrailingBytes(n),
+            WireError::NonFiniteFloat => Self::InvalidPose,
+            WireError::LimitExceeded { .. } | WireError::IntegerOverflow => {
+                Self::LimitExceeded("wire length")
+            }
+            _ => Self::UnexpectedEof,
+        }
+    }
+}
+fn read_inbound_batch(
+    reader: &mut ByteReader<'_>,
+    total: &mut usize,
+    field: &'static str,
+) -> Result<Vec<MigratedInboundRecord>, PartitionLedgerError> {
+    let count =
+        usize::try_from(reader.u32()?).map_err(|_| PartitionLedgerError::LimitExceeded(field))?;
+    if count > MAX_ENTITIES_PER_CHUNK {
+        return Err(PartitionLedgerError::LimitExceeded(field));
+    }
+    *total = total
+        .checked_add(count)
+        .filter(|&n| n <= MAX_TOTAL_ENTITIES)
+        .ok_or(PartitionLedgerError::LimitExceeded("total entities"))?;
+    if count > reader.remaining() / MIN_INBOUND_BYTES {
+        return Err(PartitionLedgerError::UnexpectedEof);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count)
+        .map_err(|_| PartitionLedgerError::AllocationFailed)?;
+    for _ in 0..count {
+        rows.push(read_inbound_record(reader)?);
+    }
+    Ok(rows)
 }
 
-impl<'a> ByteReader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, cursor: 0 }
+fn read_string(reader: &mut ByteReader<'_>) -> Result<String, PartitionLedgerError> {
+    let len = usize::try_from(reader.u32()?)
+        .map_err(|_| PartitionLedgerError::LimitExceeded("string length"))?;
+    if len > MAX_STRING_BYTES {
+        return Err(PartitionLedgerError::LimitExceeded("string length"));
     }
-
-    const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.cursor)
-    }
-
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], PartitionLedgerError> {
-        let end = self
-            .cursor
-            .checked_add(len)
-            .ok_or(PartitionLedgerError::UnexpectedEof)?;
-        let slice = self
-            .bytes
-            .get(self.cursor..end)
-            .ok_or(PartitionLedgerError::UnexpectedEof)?;
-        self.cursor = end;
-        Ok(slice)
-    }
-
-    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], PartitionLedgerError> {
-        let slice = self.read_slice(N)?;
-        let mut out = [0; N];
-        out.copy_from_slice(slice);
-        Ok(out)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, PartitionLedgerError> {
-        Ok(self.read_array::<1>()?[0])
-    }
-
-    fn read_u32(&mut self) -> Result<u32, PartitionLedgerError> {
-        Ok(u32::from_le_bytes(self.read_array::<4>()?))
-    }
-
-    fn read_i32(&mut self) -> Result<i32, PartitionLedgerError> {
-        Ok(i32::from_le_bytes(self.read_array::<4>()?))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, PartitionLedgerError> {
-        Ok(u64::from_le_bytes(self.read_array::<8>()?))
-    }
-
-    fn read_f32(&mut self) -> Result<f32, PartitionLedgerError> {
-        Ok(f32::from_le_bytes(self.read_array::<4>()?))
-    }
-
-    fn read_f64(&mut self) -> Result<f64, PartitionLedgerError> {
-        Ok(f64::from_le_bytes(self.read_array::<8>()?))
-    }
-
-    fn read_inbound_batch(
-        &mut self,
-        total: &mut usize,
-        field: &'static str,
-    ) -> Result<Vec<MigratedInboundRecord>, PartitionLedgerError> {
-        let count = usize::try_from(self.read_u32()?)
-            .map_err(|_| PartitionLedgerError::LimitExceeded(field))?;
-        if count > MAX_ENTITIES_PER_CHUNK {
-            return Err(PartitionLedgerError::LimitExceeded(field));
-        }
-        *total = total
-            .checked_add(count)
-            .filter(|&n| n <= MAX_TOTAL_ENTITIES)
-            .ok_or(PartitionLedgerError::LimitExceeded("total entities"))?;
-        if count > self.remaining() / MIN_INBOUND_BYTES {
-            return Err(PartitionLedgerError::UnexpectedEof);
-        }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(count)
-            .map_err(|_| PartitionLedgerError::AllocationFailed)?;
-        for _ in 0..count {
-            rows.push(read_inbound_record(self)?);
-        }
-        Ok(rows)
-    }
-
-    fn read_string(&mut self) -> Result<String, PartitionLedgerError> {
-        let len = usize::try_from(self.read_u32()?)
-            .map_err(|_| PartitionLedgerError::LimitExceeded("string length"))?;
-        if len > MAX_STRING_BYTES {
-            return Err(PartitionLedgerError::LimitExceeded("string length"));
-        }
-        let slice = self.read_slice(len)?;
-        std::str::from_utf8(slice)
-            .map(str::to_owned)
-            .map_err(|_| PartitionLedgerError::InvalidUtf8)
-    }
+    let slice = reader.take(len)?;
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|_| PartitionLedgerError::InvalidUtf8)
 }
 
 #[test]

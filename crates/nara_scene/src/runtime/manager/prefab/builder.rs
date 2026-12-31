@@ -1,7 +1,6 @@
 use super::*;
-use crate::{EntityIdentity, Name, SceneMember, cooked::PreparedScene, spatial::GlobalTransform};
+use crate::{Name, cooked::PreparedScene};
 use nara_core::{Quat, Vec2, Vec3};
-use nara_ecs::{ChildOf, Children};
 use std::any::TypeId;
 
 type Insert = Box<dyn FnOnce(&mut World, Entity) + Send + Sync>;
@@ -30,21 +29,12 @@ impl Overrides {
         scene: &mut PreparedScene<'_>,
         slot: usize,
     ) -> Result<Vec<Insert>, SceneError> {
-        if self.components.iter().any(|ty| {
-            [
-                TypeId::of::<EntityIdentity>(),
-                TypeId::of::<SceneMember>(),
-                TypeId::of::<PrefabOrigin>(),
-                TypeId::of::<PrefabMember>(),
-                TypeId::of::<PrefabParentUnloadPolicy>(),
-                TypeId::of::<ChildOf>(),
-                TypeId::of::<Children>(),
-                TypeId::of::<GlobalTransform>(),
-                TypeId::of::<crate::spatial::GlobalRenderOrder2d>(),
-                TypeId::of::<crate::spatial::SpatialAffineOverride>(),
-            ]
-            .contains(ty)
-        }) {
+        if self
+            .components
+            .iter()
+            .copied()
+            .any(super::managed_component)
+        {
             return Err(SceneError::InvalidPrefabOverride(
                 "hierarchy, global transforms and membership are managed by the scene",
             ));

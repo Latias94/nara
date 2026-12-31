@@ -117,7 +117,7 @@ pub(super) fn retire_with_budget(
                 if let Some(region) = entry.region {
                     let key = SceneActivationKey::new(region, instance, entry.generation);
                     if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
-                        gate.cancel_publish(key);
+                        gate.finish_visit(key, entry.publish_attempt);
                     }
                     if pending_req.is_some_and(|req| req.pre_publish_emitted) {
                         emit_lifecycle(
@@ -167,7 +167,12 @@ pub(super) fn retire_with_budget(
                             .get_resource_mut::<SceneActivationGate>()
                             .is_some_and(|mut gate| gate.prepare_retire(key));
                         if gated {
-                            job.awaiting_retire_ack = true;
+                            job.retire_attempt = Some(
+                                world
+                                    .resource::<SceneActivationGate>()
+                                    .retire_attempt(key)
+                                    .unwrap_or(0),
+                            );
                             job.budget_or_gate_paused = true;
                             world
                                 .resource_mut::<SceneManager>()
@@ -180,12 +185,14 @@ pub(super) fn retire_with_budget(
             }
         }
 
-        if job.awaiting_retire_ack {
+        if let Some(attempt) = job.retire_attempt {
             if let Some(region) = job.entry.region {
                 let key = SceneActivationKey::new(region, instance, job.entry.generation);
                 let acked = world
                     .get_resource::<SceneActivationGate>()
-                    .is_none_or(|gate| gate.is_retire_acked(key));
+                    .is_some_and(|gate| {
+                        gate.retire_attempt(key) == Some(attempt) && gate.is_retire_acked(key)
+                    });
                 if !acked {
                     world
                         .resource_mut::<SceneManager>()
@@ -194,44 +201,20 @@ pub(super) fn retire_with_budget(
                     continue;
                 }
                 if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
-                    gate.commit_retire(key);
+                    gate.commit_retire_attempt(key, attempt);
                 }
             }
-            job.awaiting_retire_ack = false;
+            job.retire_attempt = None;
         }
 
-        let (dependents, complete) = if budget.is_unlimited() {
-            despawn_members(world, instance, &mut job, &mut newly_retiring)
-        } else {
-            despawn_members_bounded(world, instance, &mut job, &mut newly_retiring, budget)
-        };
+        let (dependents, complete) =
+            despawn_members_bounded(world, instance, &mut job, &mut newly_retiring, budget);
         pending.extend(dependents.into_iter().rev());
-        let retired_candidates: Vec<_> = if complete {
-            job.entry
-                .entities
-                .iter()
-                .map(|(&uuid, &live)| (uuid, live))
-                .collect()
-        } else {
-            job.entry
-                .entities
-                .iter()
-                .filter(|&(&uuid, &live)| {
-                    !has_live_identity(
-                        world,
-                        LiveEntityAddress {
-                            instance,
-                            entity: uuid,
-                        },
-                        live,
-                    )
-                })
-                .map(|(&uuid, &live)| (uuid, live))
-                .collect()
-        };
         let finished_notify = {
             let mut manager = world.resource_mut::<SceneManager>();
-            manager.remove_uuid_candidates(instance, retired_candidates);
+            if complete {
+                manager.remove_uuid_candidates(instance, std::mem::take(&mut job.entry.entities));
+            }
             if complete
                 && let Some(region) = job.entry.region
                 && manager.retiring_regions.get(&region) == Some(&instance)
@@ -248,6 +231,11 @@ pub(super) fn retire_with_budget(
             }
         };
         if let Some((region, generation, scene_id)) = finished_notify {
+            if let Some(region) = region
+                && let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>()
+            {
+                gate.finish_visit(SceneActivationKey::new(region, instance, generation), None);
+            }
             emit(world, SceneEvent::Unloaded { instance, scene_id });
             if let Some(region) = region {
                 emit_lifecycle(
@@ -267,6 +255,20 @@ pub(super) fn retire_with_budget(
         .clear_retirement(newly_retiring);
 }
 
+#[derive(Default)]
+pub(super) struct Cleanup {
+    slots: EntityHashMap<EntityUuid>,
+    pending: BTreeSet<Entity>,
+    stack: Vec<Entity>,
+    scan: Vec<(Entity, usize)>,
+    scanned: EntityHashSet,
+    inspected: BTreeSet<(Entity, Entity)>,
+    visited: EntityHashSet,
+    detached: BTreeSet<(Entity, Entity)>,
+    stalled: Option<(Entity, Entity)>,
+    started: bool,
+}
+
 fn despawn_members_bounded(
     world: &mut World,
     instance: SceneInstanceId,
@@ -276,192 +278,192 @@ fn despawn_members_bounded(
 ) -> (BTreeSet<SceneInstanceId>, bool) {
     world.init_resource::<SceneMemberIndex>();
     let committed = job.entry.state == SceneLoadState::Ready;
-    let transferred = |world: &World, entity| {
-        committed
-            && (world.get::<PersistentWorldMember>(entity).is_some()
-                || world.get::<PersistentWorldOwned>(entity).is_some()
-                || world
-                    .get::<SceneMember>(entity)
-                    .is_some_and(|&SceneMember(owner)| {
-                        owner != instance
-                            && world.resource::<SceneManager>().state(owner)
-                                == Some(&SceneLoadState::Ready)
-                    }))
-    };
-
-    const MAX_CLEANUP_PASSES: usize = 8;
-    let mut dependents = BTreeSet::new();
-    let mut hit_budget = false;
-
-    for _ in 0..MAX_CLEANUP_PASSES {
-        if job.queue.is_empty() {
-            job.owned_set.clear();
-            job.transferred_slots.clear();
-            for &entity in job.entry.entities.values() {
-                if transferred(world, entity) {
-                    job.transferred_slots.insert(entity);
-                } else if world.get_entity(entity).is_ok() {
-                    job.owned_set.insert(entity);
-                }
-            }
-            for entity in scene_members(world, instance) {
-                if world.get_entity(entity).is_ok() {
-                    job.owned_set.insert(entity);
-                }
-            }
-            if job.owned_set.is_empty() {
-                job.budget_or_gate_paused = false;
-                job.state = SceneLoadState::Retiring {
-                    remaining: 0,
-                    total: job.total_entities,
-                };
-                return (dependents, true);
-            }
-            let (despawn, detach) = retirement_order(
-                world,
-                instance,
-                &job.owned_set,
-                &job.transferred_slots,
-                committed,
+    let plan = &mut job.cleanup;
+    if !plan.started {
+        plan.started = true;
+        plan.slots
+            .extend(job.entry.entities.iter().map(|(&uuid, &e)| (e, uuid)));
+        plan.pending.extend(plan.slots.keys().copied());
+        plan.pending.extend(scene_members(world, instance));
+        job.total_entities = job.total_entities.max(plan.pending.len());
+        if committed {
+            plan.scan.extend(
+                plan.pending
+                    .iter()
+                    .copied()
+                    .filter(|&e| world.get::<Children>(e).is_some())
+                    .map(|e| (e, 0)),
             );
-            dependents.extend(detach.iter().filter_map(|&(_, dep)| dep));
-            {
-                let mut manager = world.resource_mut::<SceneManager>();
-                newly_retiring.instances.extend(
-                    std::iter::once(instance)
-                        .chain(dependents.iter().copied())
-                        .filter(|&inst| manager.retiring.instances.insert(inst)),
-                );
-                newly_retiring.entities.extend(
-                    despawn
-                        .iter()
-                        .copied()
-                        .chain(
-                            detach
-                                .iter()
-                                .filter_map(|(entity, dep)| dep.map(|_| *entity)),
-                        )
-                        .filter(|&entity| manager.retiring.entities.insert(entity)),
-                );
+        }
+    }
+    if world
+        .resource_mut::<SceneManager>()
+        .retiring
+        .instances
+        .insert(instance)
+    {
+        newly_retiring.instances.insert(instance);
+    }
+    let mut dependents = BTreeSet::new();
+    let mut passes = 0;
+    // Bound observer-created work even for synchronous rollback. Resume at the exact
+    // edge next step. A leaf consumes one unit, a descent or detach consumes one.
+    let mut fuel = plan.pending.len().saturating_mul(4).saturating_add(4096);
+    if let Some(pair) = plan.stalled.take() {
+        plan.detached.remove(&pair);
+    }
+    while fuel > 0 && budget.retire_remaining() > 0 {
+        fuel -= 1;
+        // Reserve cascade owners before any removal hook can detach a different root.
+        if let Some((parent, slot)) = plan.scan.pop() {
+            if slot == 0 && !plan.scanned.insert(parent) {
+                continue;
             }
-            for (entity, _) in detach {
-                if let Ok(mut target) = world.get_entity_mut(entity) {
-                    target.remove::<ChildOf>();
+            if let Some(&child) = world.get::<Children>(parent).and_then(|c| c.get(slot)) {
+                plan.scan.push((parent, slot + 1));
+                plan.inspected.insert((parent, child));
+                budget.consume_retire(1);
+                if world.get::<PersistentWorldMember>(child).is_some()
+                    || world.get::<PersistentWorldOwned>(child).is_some()
+                {
+                    continue;
+                }
+                if let Some(&SceneMember(dep)) = world.get::<SceneMember>(child)
+                    && dep != instance
+                {
+                    if !plan.slots.contains_key(&child)
+                        && world.get::<PrefabParentUnloadPolicy>(child)
+                            == Some(&PrefabParentUnloadPolicy::DespawnWithParent)
+                    {
+                        dependents.insert(dep);
+                        if world
+                            .resource_mut::<SceneManager>()
+                            .retiring
+                            .instances
+                            .insert(dep)
+                        {
+                            newly_retiring.instances.insert(dep);
+                        }
+                    }
+                } else if !plan.pending.contains(&child) && world.get::<Children>(child).is_some() {
+                    plan.scan.push((child, 0));
                 }
             }
-            job.total_entities = job.total_entities.max(despawn.len());
-            // Reverse so popping from the end despawns children (leaves) first in O(1)!
-            let mut stack = despawn;
-            stack.reverse();
-            job.queue = stack;
+            continue;
         }
-
-        let limit = budget.retire_remaining();
-        if limit == 0 {
-            hit_budget = true;
-            break;
-        }
-        let mut despawned_this_pass = 0usize;
-        let under_retiring_owner = |world: &World, owned: &BTreeSet<Entity>, entity| {
-            ancestor_chain(world, entity)
-                .skip(1)
-                .take_while(|parent| {
-                    (owned.contains(parent) || world.get::<SceneMember>(*parent).is_none())
-                        && world.get::<PersistentWorldMember>(*parent).is_none()
-                        && world.get::<PersistentWorldOwned>(*parent).is_none()
-                })
-                .find(|parent| owned.contains(parent))
-                .is_some_and(|parent| !transferred(world, parent))
-        };
-
-        while despawned_this_pass < limit {
-            if despawned_this_pass > 0 && budget.time_exceeded() {
-                hit_budget = true;
-                break;
+        if plan.stack.is_empty() {
+            if plan.pending.is_empty() {
+                world.flush();
+                plan.pending.extend(scene_members(world, instance));
+                passes += 1;
+                if passes >= 8 {
+                    break;
+                }
             }
-            let Some(entity) = job.queue.pop() else {
+            let Some(&root) = plan.pending.first() else {
                 break;
             };
-            if transferred(world, entity) {
-                if under_retiring_owner(world, &job.owned_set, entity)
-                    && let Ok(mut target) = world.get_entity_mut(entity)
-                {
-                    target.remove::<ChildOf>();
+            plan.visited.insert(root);
+            plan.stack.push(root);
+        }
+        let entity = plan.stack[plan.stack.len() - 1];
+        let owned = |e| {
+            let owner = world.get::<SceneMember>(e).map(|m| m.0);
+            let slot = plan.slots.contains_key(&e);
+            if slot && !committed {
+                return true;
+            }
+            if world.get::<PersistentWorldMember>(e).is_some()
+                || world.get::<PersistentWorldOwned>(e).is_some()
+            {
+                return false;
+            }
+            owner.is_none_or(|id| {
+                id == instance
+                    || (slot
+                        && world.resource::<SceneManager>().state(id)
+                            != Some(&SceneLoadState::Ready))
+            })
+        };
+        let managed = plan.pending.contains(&entity)
+            || ancestor_chain(world, entity)
+                .skip(1)
+                .take_while(|&p| owned(p))
+                .any(|p| plan.pending.contains(&p));
+        if managed && owned(entity) && world.get_entity(entity).is_ok() {
+            if let Some(&child) = world
+                .get::<Children>(entity)
+                .and_then(|children| children.last())
+            {
+                if owned(child) {
+                    if !plan.inspected.remove(&(entity, child)) {
+                        budget.consume_retire(1);
+                    }
+                    if !plan.visited.insert(child) {
+                        plan.stalled = Some((entity, child));
+                        break;
+                    }
+                    plan.stack.push(child);
+                } else {
+                    budget.consume_retire(1);
+                    if !plan.detached.insert((entity, child)) {
+                        plan.stalled = Some((entity, child));
+                        break;
+                    }
+                    if committed
+                        && !plan.slots.contains_key(&child)
+                        && world.get::<PrefabParentUnloadPolicy>(child)
+                            == Some(&PrefabParentUnloadPolicy::DespawnWithParent)
+                        && let Some(&SceneMember(dep)) = world.get::<SceneMember>(child)
+                        && dep != instance
+                    {
+                        dependents.insert(dep);
+                        let mut manager = world.resource_mut::<SceneManager>();
+                        if manager.retiring.instances.insert(dep) {
+                            newly_retiring.instances.insert(dep);
+                        }
+                        if manager.retiring.entities.insert(child) {
+                            newly_retiring.entities.insert(child);
+                        }
+                    }
+                    if let Ok(mut target) = world.get_entity_mut(child) {
+                        target.remove::<ChildOf>();
+                    }
+                    world.flush();
                 }
                 continue;
             }
-            if (job.owned_set.contains(&entity)
-                || under_retiring_owner(world, &job.owned_set, entity))
-                && world.get_entity(entity).is_ok()
+            if world
+                .resource_mut::<SceneManager>()
+                .retiring
+                .entities
+                .insert(entity)
             {
-                loop {
-                    let mut foreign = Vec::new();
-                    let mut visited = EntityHashSet::default();
-                    let mut stack = vec![entity];
-                    while let Some(node) = stack.pop() {
-                        if !visited.insert(node) {
-                            continue;
-                        }
-                        let Some(children) = world.get::<Children>(node) else {
-                            continue;
-                        };
-                        for &child in children.iter() {
-                            if (world.get::<PersistentWorldMember>(child).is_some()
-                                || world.get::<PersistentWorldOwned>(child).is_some())
-                                && (!job.owned_set.contains(&child) || transferred(world, child))
-                            {
-                                foreign.push((child, None));
-                            } else if let Some(&SceneMember(owner)) =
-                                world.get::<SceneMember>(child)
-                                && owner != instance
-                                && (!job.owned_set.contains(&child) || transferred(world, child))
-                            {
-                                let dependent = (committed
-                                    && !job.transferred_slots.contains(&child)
-                                    && !transferred(world, child)
-                                    && world.get::<PrefabParentUnloadPolicy>(child)
-                                        == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
-                                .then_some(owner);
-                                foreign.push((child, dependent));
-                            } else {
-                                stack.push(child);
-                            }
-                        }
-                    }
-                    if foreign.is_empty() {
-                        break;
-                    }
-                    for &(child, dependent) in &foreign {
-                        if let Some(dependent) = dependent {
-                            dependents.insert(dependent);
-                        }
-                        if let Ok(mut target) = world.get_entity_mut(child) {
-                            target.remove::<ChildOf>();
-                        }
-                    }
-                }
-                if !transferred(world, entity)
-                    && (job.owned_set.contains(&entity)
-                        || under_retiring_owner(world, &job.owned_set, entity))
-                    && let Ok(entity_mut) = world.get_entity_mut(entity)
-                {
-                    entity_mut.despawn();
-                    despawned_this_pass += 1;
-                    budget.consume_retire(1);
-                }
+                newly_retiring.entities.insert(entity);
             }
+            world.despawn(entity);
         }
-        world.flush();
-        if !job.queue.is_empty() {
-            hit_budget = true;
-            break;
+        budget.consume_retire(1);
+        plan.stack.pop();
+        plan.visited.remove(&entity);
+        plan.pending.remove(&entity);
+        if let Some(uuid) = plan.slots.remove(&entity) {
+            job.entry.entities.remove(&uuid);
+            world
+                .resource_mut::<SceneManager>()
+                .remove_uuid_candidates(instance, [(uuid, entity)]);
         }
     }
-
-    let remaining_members = scene_members(world, instance).count();
-    let complete = job.queue.is_empty() && remaining_members == 0;
-    let remaining = job.queue.len().max(remaining_members);
-    job.budget_or_gate_paused = !complete && hit_budget;
+    world.flush();
+    let remaining = plan.pending.len().max(
+        world
+            .resource::<SceneMemberIndex>()
+            .0
+            .get(&instance)
+            .map_or(0, |members| members.len()),
+    );
+    let complete = remaining == 0 && plan.stack.is_empty();
+    job.budget_or_gate_paused = !complete && (passes < 8 || plan.stalled.is_some());
     job.state = SceneLoadState::Retiring {
         remaining,
         total: job.total_entities.max(remaining),
@@ -470,6 +472,10 @@ fn despawn_members_bounded(
 }
 
 impl SceneManager {
+    /// The parent and child that prevented safe cleanup on the latest retirement step.
+    pub fn retirement_stall(&self, instance: SceneInstanceId) -> Option<(Entity, Entity)> {
+        self.unfinished_retirements.get(&instance)?.cleanup.stalled
+    }
     fn clear_retirement(&mut self, retirement: Retirement) {
         for entity in retirement.entities {
             self.retiring.entities.remove(&entity);
@@ -478,21 +484,6 @@ impl SceneManager {
             self.retiring.instances.remove(&instance);
         }
     }
-}
-
-fn despawn_members(
-    world: &mut World,
-    instance: SceneInstanceId,
-    job: &mut RetirementJob,
-    newly_retiring: &mut Retirement,
-) -> (BTreeSet<SceneInstanceId>, bool) {
-    despawn_members_bounded(
-        world,
-        instance,
-        job,
-        newly_retiring,
-        &mut StepBudgetTracker::unlimited(),
-    )
 }
 
 pub(super) fn scene_members(
@@ -514,55 +505,4 @@ pub(super) fn ancestor_chain(world: &World, entity: Entity) -> impl Iterator<Ite
         world.get::<ChildOf>(entity).map(ChildOf::parent)
     })
     .take_while(move |&entity| visited.insert(entity))
-}
-
-type DetachedInstances = Vec<(Entity, Option<SceneInstanceId>)>;
-
-fn retirement_order(
-    world: &World,
-    instance: SceneInstanceId,
-    entities: &BTreeSet<Entity>,
-    transferred: &EntityHashSet,
-    committed: bool,
-) -> (Vec<Entity>, DetachedInstances) {
-    let mut visited = EntityHashSet::default();
-    let mut despawn = Vec::new();
-    let mut detach = Vec::new();
-    let mut pending: Vec<_> = entities
-        .iter()
-        .rev()
-        .map(|&entity| (entity, false))
-        .collect();
-    while let Some((entity, returning)) = pending.pop() {
-        if returning {
-            despawn.push(entity);
-            continue;
-        }
-        if !visited.insert(entity) {
-            continue;
-        }
-        if !entities.contains(&entity)
-            && (world.get::<PersistentWorldMember>(entity).is_some()
-                || world.get::<PersistentWorldOwned>(entity).is_some())
-        {
-            detach.push((entity, None));
-        } else if !entities.contains(&entity)
-            && let Some(&SceneMember(child)) = world.get::<SceneMember>(entity)
-            && child != instance
-        {
-            let dependent = (committed
-                && !transferred.contains(&entity)
-                && world.get::<PrefabParentUnloadPolicy>(entity)
-                    == Some(&PrefabParentUnloadPolicy::DespawnWithParent))
-            .then_some(child);
-            detach.push((entity, dependent));
-        } else {
-            // Remove children first so Bevy's linked despawns cannot recurse down the hierarchy.
-            pending.push((entity, true));
-            if let Some(children) = world.get::<Children>(entity) {
-                pending.extend(children.iter().rev().map(|&child| (child, false)));
-            }
-        }
-    }
-    (despawn, detach)
 }

@@ -188,265 +188,22 @@ fn unindex_member(mut world: DeferredWorld, ctx: HookContext) {
 }
 
 #[derive(Component)]
+#[cfg_attr(feature="serde",component(on_discard = discard_live_address))]
 struct SceneEntityIdentity(LiveEntityAddress);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SceneLoadState {
-    LoadingScene,
-    LoadingDependencies {
-        loaded: usize,
-        total: usize,
-    },
-    /// Incrementally decoding columns and filtering suppressed rows off-world inside owned
-    /// `PreparedScene<'static>` without spawning any ECS entities.
-    Preparing {
-        decoded_columns: usize,
-        total_columns: usize,
-        decoded_rows: usize,
-        total_rows: usize,
-    },
-    /// Off-world preparation and validation finished; waiting for [`SceneActivationGate`]
-    /// acknowledgements before atomic publish.
-    PendingPublish,
-    Ready,
-    /// Detached from active partition indexes; awaiting retirement gate ack and bounded despawn.
-    Retiring {
-        remaining: usize,
-        total: usize,
-    },
-    /// All entities finished despawning and leases have been released.
-    Unloaded,
-    Failed(String),
-}
-
-impl SceneLoadState {
-    #[must_use]
-    pub const fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready)
-    }
-
-    #[must_use]
-    pub const fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
-
-    #[must_use]
-    pub const fn is_preparing(&self) -> bool {
-        matches!(self, Self::Preparing { .. })
-    }
-
-    #[must_use]
-    pub const fn is_pending_publish(&self) -> bool {
-        matches!(self, Self::PendingPublish)
-    }
-
-    #[must_use]
-    pub const fn is_retiring(&self) -> bool {
-        matches!(self, Self::Retiring { .. })
-    }
-
-    #[must_use]
-    pub const fn is_unloaded(&self) -> bool {
-        matches!(self, Self::Unloaded)
-    }
-
-    /// Fraction of the scene and its required dependencies that have loaded.
-    #[must_use]
-    pub fn fraction(&self) -> f32 {
-        match *self {
-            Self::LoadingScene | Self::Retiring { .. } | Self::Unloaded | Self::Failed(_) => 0.0,
-            Self::LoadingDependencies { loaded, total } => dependency_fraction(loaded, total),
-            Self::Preparing {
-                decoded_rows,
-                total_rows,
-                ..
-            } => {
-                if total_rows == 0 {
-                    1.0
-                } else {
-                    (decoded_rows.min(total_rows) as f64 / total_rows as f64) as f32
-                }
-            }
-            Self::PendingPublish | Self::Ready => 1.0,
-        }
+#[cfg(feature = "serde")]
+fn discard_live_address(mut world: DeferredWorld, ctx: HookContext) {
+    if let Some(address) = world.get::<SceneEntityIdentity>(ctx.entity).map(|id| id.0) {
+        super::bridge::live::discard_address(&mut world, address);
     }
 }
 
-/// Identifies one preload request before it is consumed by an activation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ScenePreloadId(u64);
-
-/// Asset preparation progress reported after each scene update.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SceneLoadProgress {
-    LoadingScene,
-    LoadingDependencies {
-        loaded: usize,
-        total: usize,
-    },
-    /// The scene and its dependencies are resident. Activation still validates native components.
-    Ready,
-    /// The asset mount, scene, or a prepared dependency changed.
-    Stale,
-    Failed(String),
-}
-
-impl SceneLoadProgress {
-    #[must_use]
-    pub const fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready)
-    }
-
-    /// Reports a load error. An invalidated preload has the separate `Stale` state.
-    #[must_use]
-    pub const fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed(_))
-    }
-
-    /// Fraction of the scene and its required dependencies that have loaded.
-    #[must_use]
-    pub fn fraction(&self) -> f32 {
-        match *self {
-            Self::LoadingScene | Self::Stale | Self::Failed(_) => 0.0,
-            Self::LoadingDependencies { loaded, total } => dependency_fraction(loaded, total),
-            Self::Ready => 1.0,
-        }
-    }
-}
-
-fn dependency_fraction(loaded: usize, total: usize) -> f32 {
-    ((loaded.min(total) as f64 + 1.0) / (total as f64 + 1.0)) as f32
-}
-
-#[derive(Message, Debug, Clone, PartialEq, Eq)]
-pub enum SceneEvent {
-    Ready {
-        instance: SceneInstanceId,
-        scene_id: AssetId,
-    },
-    Unloaded {
-        instance: SceneInstanceId,
-        scene_id: AssetId,
-    },
-    Failed {
-        instance: SceneInstanceId,
-        scene_id: AssetId,
-        message: String,
-    },
-}
-
-#[derive(Debug, Error)]
-pub enum SceneError {
-    #[error("scene root {entity} has a non-finite or sheared transform offset")]
-    InvalidTransformOffset { entity: EntityUuid },
-    #[error("invalid prefab root override: {0}")]
-    InvalidPrefabOverride(&'static str),
-    #[error("install ScenePlugin before loading scenes")]
-    MissingPlugin,
-    #[error("mount a runtime asset source before loading a scene by path")]
-    MissingAssetSource,
-    #[error(transparent)]
-    InvalidPath(#[from] AssetPathError),
-    #[error("scene path '{0}' is not in the mounted asset index")]
-    UnknownPath(AssetPath),
-    #[error(
-        "scene path '{0}' cannot be resolved because the mounted asset source has no path index; load scenes by UUID on segmented or pathless mounts"
-    )]
-    PathLookupUnsupported(AssetPath),
-    #[error(transparent)]
-    Asset(#[from] AssetLoadError),
-    #[error(transparent)]
-    ManagedAsset(Box<nara_asset::AssetRequestError>),
-    #[error("dependency {reference} failed: {source}")]
-    DependencyLoad {
-        reference: AssetProductRef,
-        source: std::sync::Arc<AssetLoadError>,
-    },
-    #[error(transparent)]
-    Request(#[from] AssetError),
-    #[error(transparent)]
-    Source(#[from] SceneAssetError),
-    #[error(transparent)]
-    Cooked(#[from] CookedSceneError),
-    #[error(transparent)]
-    App(#[from] nara_app::PluginError),
-    #[error(transparent)]
-    Registration(#[from] nara_reflect::SchemaRegistrationError),
-    #[error("scene asset or dependency '{reference}' failed: {message}")]
-    LoadFailed {
-        reference: AssetProductRef,
-        message: String,
-    },
-    #[error("scene '{scene_id}' dependency '{reference}' is no longer resident")]
-    DependencyNotResident {
-        scene_id: AssetId,
-        reference: AssetProductRef,
-    },
-    #[error("scene '{scene_id}' dependency '{reference}' changed during preparation")]
-    DependencyChanged {
-        scene_id: AssetId,
-        reference: AssetProductRef,
-    },
-    #[error("dependency '{reference}' has conflicting expected kinds {first:?} and {second:?}")]
-    ConflictingDependencyKinds {
-        reference: AssetProductRef,
-        first: NpakEntryKind,
-        second: NpakEntryKind,
-    },
-    #[error(
-        "scene '{scene_id}' entity {entity} {component}.{field} refers to '{reference}' of kind {actual:?}, expected {expected:?}"
-    )]
-    AssetKindMismatch {
-        scene_id: AssetId,
-        entity: EntityUuid,
-        component: &'static str,
-        field: &'static str,
-        reference: Box<AssetProductRef>,
-        expected: NpakEntryKind,
-        actual: NpakEntryKind,
-    },
-    #[error("scene '{scene_id}' failed dependency validation: {message}")]
-    DependencyValidationFailed { scene_id: AssetId, message: String },
-    #[error("scene '{scene_id}' failed application validation: {message}")]
-    ValidationFailed { scene_id: AssetId, message: String },
-    #[error("parent entity {parent:?} of scene or prefab '{scene_id}' does not exist")]
-    MissingParent { scene_id: AssetId, parent: Entity },
-    #[error(
-        "parent entity {parent:?} of scene or prefab '{scene_id}' belongs to a retiring hierarchy"
-    )]
-    RetiringParent { scene_id: AssetId, parent: Entity },
-    #[error("prefab would reuse the UUID of a live entity: {0}")]
-    PrefabUuidInUse(EntityUuid),
-    #[error("scene '{scene_id}' was cancelled during activation")]
-    ActivationCancelled { scene_id: AssetId },
-    #[error("scene preload {preload:?} is unknown, cancelled, or already consumed")]
-    UnknownPreload { preload: ScenePreloadId },
-    #[error("scene preload {preload:?} is still loading")]
-    PreloadNotReady { preload: ScenePreloadId },
-    #[error("preload for scene '{scene_id}' is stale")]
-    PreloadStale { scene_id: AssetId },
-    #[error("preload for scene '{scene_id}' failed: {message}")]
-    PreloadFailed { scene_id: AssetId, message: String },
-    #[error("a scene transition is already in progress")]
-    TransitionInProgress,
-    #[error(transparent)]
-    PartitionLedger(#[from] crate::partition::PartitionLedgerError),
-    #[error("migration target scene instance {instance:?} is not Ready or is retiring")]
-    InvalidMigrationTarget { instance: SceneInstanceId },
-    #[error("migration source entity {entity:?} does not exist or is retiring")]
-    MigrationSourceMissing { entity: Entity },
-    #[error("migrating entity UUID {uuid} conflicts with an existing entity in {target:?}")]
-    MigrationUuidConflict {
-        uuid: EntityUuid,
-        target: SceneInstanceId,
-    },
-    #[error("failed to preserve transform/origin domain during migration: {0}")]
-    Reparent(#[from] crate::ReparentError),
-}
-
+mod lifecycle;
+pub use lifecycle::{SceneError, SceneEvent, SceneLoadProgress, SceneLoadState, ScenePreloadId};
 type SceneValidator = Box<dyn FnOnce(&PreparedScene<'_>) -> Result<(), String> + Send + Sync>;
 
 struct PreparedInboundSpawn {
+    version: Arc<preparation::TemplateVersion>,
     record: MigratedInboundRecord,
     prepared: PreparedScene<'static>,
     lease: SceneLease,
@@ -455,14 +212,11 @@ struct PreparedInboundSpawn {
 enum PendingPrepare {
     Decoding {
         decoder: IncrementalScenePrepare,
-        suppressed_despawned: usize,
-        suppressed_migrated: usize,
     },
     LoadingInboundTemplates {
         prepared: PreparedScene<'static>,
-        suppressed_despawned: usize,
-        suppressed_migrated: usize,
         inbound: Vec<MigratedInboundRecord>,
+        template_scenes: BTreeSet<AssetId>,
         template_handles: BTreeMap<AssetId, Handle<SceneAsset>>,
         template_pins: BTreeMap<AssetId, AssetLease>,
         template_deps: BTreeMap<AssetId, SceneDependencies>,
@@ -472,8 +226,6 @@ enum PendingPrepare {
     },
     ReadyToPublish {
         prepared: PreparedScene<'static>,
-        suppressed_despawned: usize,
-        suppressed_migrated: usize,
         inbound_spawns: Vec<PreparedInboundSpawn>,
     },
 }
@@ -484,8 +236,10 @@ struct PendingScene {
     region: Option<RegionId>,
     generation: u64,
     pre_publish_emitted: bool,
-    planned_revision: Option<(u64, u64)>,
+    publish_attempt: Option<u64>,
+    planned_revision: Option<crate::partition::LedgerStamp>,
     structure: RegionStructure,
+    versions: BTreeMap<AssetId, Arc<preparation::TemplateVersion>>,
     scene: Option<Handle<SceneAsset>>,
     prepared: Option<(SceneAsset, SceneDependencies)>,
     prepare: Option<PendingPrepare>,
@@ -501,7 +255,7 @@ struct Instance {
     scene_id: AssetId,
     region: Option<RegionId>,
     generation: u64,
-    gated: bool,
+    publish_attempt: Option<u64>,
     staged_in_world: bool,
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     reload: Option<ReloadScene>,
@@ -510,7 +264,7 @@ struct Instance {
     prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
     migrated_prefab_targets: EntityHashMap<(Arc<AnimationTargetBindings>, EntityUuid)>,
     lease: Option<SceneLease>,
-    migrated_leases: BTreeMap<MigratedLeaseKey, Vec<SceneLease>>,
+    migrated_leases: migrate::PlacementLeases,
     failed_inputs: Option<SceneRetryStamp>,
 }
 
@@ -534,7 +288,7 @@ impl Instance {
             scene_id,
             region,
             generation,
-            gated: false,
+            publish_attempt: None,
             staged_in_world: false,
             #[cfg(all(feature = "hot-reload", any(unix, windows)))]
             reload: None,
@@ -558,12 +312,10 @@ struct RetirementJob {
     // Rollbacks were never published and must not emit Unloaded.
     notify_unloaded: bool,
     retire_event_emitted: bool,
-    awaiting_retire_ack: bool,
+    retire_attempt: Option<u64>,
     budget_or_gate_paused: bool,
-    queue: Vec<Entity>,
     total_entities: usize,
-    transferred_slots: EntityHashSet,
-    owned_set: BTreeSet<Entity>,
+    cleanup: retirement::Cleanup,
 }
 
 impl RetirementJob {
@@ -577,12 +329,10 @@ impl RetirementJob {
             },
             notify_unloaded,
             retire_event_emitted: false,
-            awaiting_retire_ack: false,
+            retire_attempt: None,
             budget_or_gate_paused: false,
-            queue: Vec::new(),
             total_entities: total,
-            transferred_slots: EntityHashSet::default(),
-            owned_set: BTreeSet::new(),
+            cleanup: retirement::Cleanup::default(),
         }
     }
 }
@@ -1175,20 +925,23 @@ pub struct SceneSpawnOutcome {
 pub(super) fn refresh_scene_leases(server: Res<AssetServer>, mut manager: ResMut<SceneManager>) {
     let revision = server.dependency_graph().revision();
     if manager.lease_graph_revision != revision {
+        let mut refreshed = HashMap::new();
+        let mut refresh = |lease: &mut Arc<SceneLease>| {
+            let key = Arc::as_ptr(lease);
+            // Keep the old allocation alive until all aliases point at the same fresh pin.
+            let (_, next) = refreshed
+                .entry(key)
+                .or_insert_with(|| (lease.clone(), Arc::new(lease.clone_lease(&server))));
+            *lease = next.clone();
+        };
         for entry in manager.instances.values_mut() {
             if let Some(lease) = entry.lease.as_mut() {
                 lease.refresh(&server);
             }
-            for leases in entry.migrated_leases.values_mut() {
-                for lease in leases {
-                    lease.refresh(&server);
-                }
-            }
+            entry.migrated_leases.values_mut().for_each(&mut refresh);
         }
         for entry in manager.persistent_world.values_mut() {
-            for lease in &mut entry.leases {
-                lease.refresh(&server);
-            }
+            entry.leases.values_mut().for_each(&mut refresh);
         }
         manager.lease_graph_revision = revision;
     }
@@ -1257,8 +1010,6 @@ struct Activation<'a> {
     kind: ActivationKind,
     preload: Option<&'a PreloadStamp>,
     retain_on_failure: bool,
-    suppressed_despawned: usize,
-    suppressed_migrated: usize,
     inbound_spawns: Vec<PreparedInboundSpawn>,
     apply_live_origin: bool,
     authored_world_space: bool,
@@ -1274,393 +1025,5 @@ fn emit_lifecycle(world: &mut World, event: SceneChunkLifecycleEvent) {
     }
 }
 
-#[test]
-fn member_index_tracks_backfill_transfers_and_hook_spawns() {
-    #[derive(Component)]
-    struct SpawnOnRemoval;
-    let mut world = World::new();
-    let first = SceneInstanceId::from_raw(1);
-    let second = SceneInstanceId::from_raw(2);
-    world
-        .register_component_hooks::<SpawnOnRemoval>()
-        .on_remove(|mut world, _| {
-            world
-                .commands()
-                .spawn(SceneMember(SceneInstanceId::from_raw(1)));
-        });
-    let entity = world.spawn((SceneMember(first), SpawnOnRemoval)).id();
-    world.init_resource::<SceneMemberIndex>();
-    assert_eq!(scene_members(&world, first).next(), Some(entity));
-    world.entity_mut(entity).insert(SceneMember(second));
-    assert!(scene_members(&world, first).next().is_none());
-    assert_eq!(scene_members(&world, second).next(), Some(entity));
-    world.despawn(entity);
-    world.flush();
-    assert!(scene_members(&world, second).next().is_none());
-    let spawned = scene_members(&world, first).next().unwrap();
-    world.entity_mut(spawned).remove::<SceneMember>();
-    assert!(world.resource::<SceneMemberIndex>().0.is_empty());
-}
-
-#[test]
-fn incomplete_retirement_retains_still_live_uuid_candidates_until_completed() {
-    #[derive(Component)]
-    struct PersistentSpawnHook;
-
-    #[derive(Resource, Default)]
-    struct RemainingSpawns(usize);
-
-    let mut world = World::new();
-    world.init_resource::<SceneManager>();
-    world.init_resource::<Messages<SceneEvent>>();
-    world.insert_resource(RemainingSpawns(10));
-
-    let instance = SceneInstanceId::from_raw(41);
-    let scene_id: AssetId = "0193f100-2222-7000-8000-000000000140".parse().unwrap();
-    let kept_uuid: EntityUuid = "0193f100-2222-7000-8000-000000000141".parse().unwrap();
-    let gone_uuid: EntityUuid = "0193f100-2222-7000-8000-000000000142".parse().unwrap();
-    let stubborn_uuid: EntityUuid = "0193f100-2222-7000-8000-000000000143".parse().unwrap();
-
-    world
-        .register_component_hooks::<PersistentSpawnHook>()
-        .on_remove(|mut world, _| {
-            let remaining = &mut world.resource_mut::<RemainingSpawns>().0;
-            if *remaining > 0 {
-                *remaining -= 1;
-                world.commands().spawn((
-                    SceneMember(SceneInstanceId::from_raw(41)),
-                    PersistentSpawnHook,
-                ));
-            }
-        });
-
-    let kept = world
-        .spawn((
-            SceneMember(instance),
-            SceneEntityIdentity(LiveEntityAddress {
-                instance,
-                entity: kept_uuid,
-            }),
-            PersistentSpawnHook,
-        ))
-        .id();
-    let gone = world
-        .spawn((
-            SceneMember(instance),
-            SceneEntityIdentity(LiveEntityAddress {
-                instance,
-                entity: gone_uuid,
-            }),
-        ))
-        .id();
-    let mut entry = Instance::loading(scene_id);
-    entry.state = SceneLoadState::Ready;
-    entry.entities.insert(kept_uuid, kept);
-    entry.entities.insert(gone_uuid, gone);
-    let mut manager = world.resource_mut::<SceneManager>();
-    manager.instances.insert(instance, entry);
-    manager
-        .uuid_candidates
-        .entry(kept_uuid)
-        .or_default()
-        .insert(kept, instance);
-    manager
-        .uuid_candidates
-        .entry(gone_uuid)
-        .or_default()
-        .insert(gone, instance);
-
-    let other = SceneInstanceId::from_raw(42);
-    let mut other_entry = Instance::loading(scene_id);
-    other_entry.state = SceneLoadState::Ready;
-    world
-        .resource_mut::<SceneManager>()
-        .instances
-        .insert(other, other_entry);
-
-    unload(&mut world, instance);
-    assert!(
-        world
-            .resource::<SceneManager>()
-            .unfinished_retirements
-            .contains_key(&instance)
-    );
-    assert!(
-        !world
-            .resource::<SceneManager>()
-            .uuid_candidates
-            .contains_key(&gone_uuid)
-    );
-
-    // Transferred or still-live candidates owned by a sibling instance must never be evicted
-    // when this instance completes its unfinished retirement.
-    let stubborn = world
-        .spawn((
-            SceneMember(other),
-            SceneEntityIdentity(LiveEntityAddress {
-                instance: other,
-                entity: stubborn_uuid,
-            }),
-        ))
-        .id();
-    world
-        .resource_mut::<SceneManager>()
-        .uuid_candidates
-        .entry(stubborn_uuid)
-        .or_default()
-        .insert(stubborn, other);
-    world
-        .resource_mut::<SceneManager>()
-        .unfinished_retirements
-        .get_mut(&instance)
-        .unwrap()
-        .entry
-        .entities
-        .insert(stubborn_uuid, stubborn);
-
-    // Add a still-live entity for `instance` and verify an incomplete retry preserves its candidate.
-    world.resource_mut::<RemainingSpawns>().0 = 24;
-    let live_member = world
-        .spawn((
-            SceneMember(instance),
-            SceneEntityIdentity(LiveEntityAddress {
-                instance,
-                entity: kept_uuid,
-            }),
-            PersistentSpawnHook,
-        ))
-        .id();
-    world
-        .resource_mut::<SceneManager>()
-        .uuid_candidates
-        .entry(kept_uuid)
-        .or_default()
-        .insert(live_member, instance);
-    // Keep a second live entity under `kept_uuid` that survives the first pass by holding another
-    // entity reference in `unfinished_retirements` while `other` owns `stubborn`.
-    let job = world
-        .resource_mut::<SceneManager>()
-        .unfinished_retirements
-        .remove(&instance)
-        .unwrap();
-    retire(&mut world, instance, Some(job));
-    assert!(
-        world
-            .resource::<SceneManager>()
-            .unfinished_retirements
-            .contains_key(&instance)
-    );
-    assert!(
-        world
-            .resource::<SceneManager>()
-            .uuid_in_use(&world, stubborn_uuid, None)
-    );
-
-    // Now allow cleanup to finish and verify retirement completes while keeping `other`'s UUID live.
-    world.resource_mut::<RemainingSpawns>().0 = 0;
-    let job = world
-        .resource_mut::<SceneManager>()
-        .unfinished_retirements
-        .remove(&instance)
-        .unwrap();
-    retire(&mut world, instance, Some(job));
-    assert!(
-        !world
-            .resource::<SceneManager>()
-            .unfinished_retirements
-            .contains_key(&instance)
-    );
-    assert!(
-        world
-            .resource::<SceneManager>()
-            .uuid_in_use(&world, stubborn_uuid, None)
-    );
-}
-
-#[cfg(feature = "serde")]
-#[test]
-fn rollback_staging_retires_live_bridge_field_versions() {
-    use super::bridge::{
-        RuntimeBridgeLimits, RuntimeBridgeSession, RuntimeOp,
-        live::{
-            FencedWrite, LiveBridgeRequest, LiveBridgeResponse, LiveReceiptLimits, LiveSampleStamp,
-            LiveWriteAtomicity, OperationKey, ReliableWriteBatch, ReliableWritePayload,
-            SamplePhase, execute_live_bridge,
-        },
-    };
-    use crate::{ScenePlugin, spatial::Transform};
-    use nara_app::App;
-    use nara_asset::AssetPlugin;
-    use nara_reflect::{
-        ComponentFieldPath, ComponentRegistryPlugin, ComponentTypeId, ComponentValue,
-        RegisterRuntimeAccess, RuntimeComponentPermissions, Schema,
-    };
-
-    let mut app = App::new();
-    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
-        .unwrap();
-    app.register_runtime_access::<Transform>(RuntimeComponentPermissions::read_write())
-        .unwrap();
-    let world = app.world_mut().unwrap();
-
-    let instance = SceneInstanceId::from_raw(77);
-    let scene_id: AssetId = "0193f100-2222-7000-8000-000000000176".parse().unwrap();
-    let uuid: EntityUuid = "0193f100-2222-7000-8000-000000000177".parse().unwrap();
-    let entity = world
-        .spawn((
-            SceneMember(instance),
-            SceneEntityIdentity(LiveEntityAddress {
-                instance,
-                entity: uuid,
-            }),
-            Transform::IDENTITY,
-        ))
-        .id();
-    let mut entry = Instance::loading(scene_id);
-    entry.state = SceneLoadState::Ready;
-    entry.entities.insert(uuid, entity);
-    let world_id = world.id();
-    let mut manager = world.resource_mut::<SceneManager>();
-    manager.world = Some(world_id);
-    manager.instances.insert(instance, entry);
-
-    RuntimeBridgeSession::open_live(
-        world,
-        1,
-        RuntimeBridgeLimits::default(),
-        LiveReceiptLimits::default(),
-    )
-    .unwrap();
-    let payload = ReliableWritePayload {
-        fence: Default::default(),
-        expected_revision: None,
-        atomicity: LiveWriteAtomicity::Batch,
-        operations: vec![FencedWrite {
-            operation: RuntimeOp::WriteField {
-                target: LiveEntityAddress {
-                    instance,
-                    entity: uuid,
-                },
-                component: ComponentTypeId::new(Transform::COMPONENT_ID),
-                path: "translation.x".parse::<ComponentFieldPath>().unwrap(),
-                value: ComponentValue::f64(3.0).unwrap(),
-            },
-            expected_value: None,
-            expected_field_version: None,
-        }],
-    };
-    let key = OperationKey {
-        session_epoch: 1,
-        caller_id: 1,
-        op_id: 1,
-        request_digest: payload.digest().unwrap(),
-    };
-    let stamp = LiveSampleStamp {
-        session_epoch: 1,
-        control_gen: 0,
-        fixed_tick: 1,
-        sample_phase: SamplePhase::PostFixed,
-    };
-    let write_resp = execute_live_bridge(
-        world,
-        stamp,
-        LiveBridgeRequest::ReliableWrite(ReliableWriteBatch { key, payload }),
-    );
-    assert!(
-        matches!(
-            write_resp,
-            LiveBridgeResponse::Receipt(receipt) if receipt.committed_prefix == 1
-        ),
-        "unexpected write response: {write_resp:?}"
-    );
-    let before = execute_live_bridge(
-        world,
-        stamp,
-        LiveBridgeRequest::ReadField {
-            session_epoch: 1,
-            target: LiveEntityAddress {
-                instance,
-                entity: uuid,
-            },
-            component: ComponentTypeId::new(Transform::COMPONENT_ID),
-            path: "translation.x".parse().unwrap(),
-        },
-    );
-    assert!(
-        matches!(
-            before,
-            LiveBridgeResponse::Field {
-                field_version: 1,
-                ..
-            }
-        ),
-        "unexpected pre-rollback read: {before:?}"
-    );
-
-    rollback_staging(world, instance, false);
-
-    // Recreate an entity at the same address; its field version must have been cleared by rollback_staging.
-    let revived = world
-        .spawn((
-            SceneMember(instance),
-            SceneEntityIdentity(LiveEntityAddress {
-                instance,
-                entity: uuid,
-            }),
-            Transform::IDENTITY,
-        ))
-        .id();
-    let mut entry = Instance::loading(scene_id);
-    entry.state = SceneLoadState::Ready;
-    entry.entities.insert(uuid, revived);
-    world
-        .resource_mut::<SceneManager>()
-        .instances
-        .insert(instance, entry);
-    let after = execute_live_bridge(
-        world,
-        stamp,
-        LiveBridgeRequest::ReadField {
-            session_epoch: 1,
-            target: LiveEntityAddress {
-                instance,
-                entity: uuid,
-            },
-            component: ComponentTypeId::new(Transform::COMPONENT_ID),
-            path: "translation.x".parse().unwrap(),
-        },
-    );
-    assert!(
-        matches!(
-            after,
-            LiveBridgeResponse::Field {
-                field_version: 0,
-                ..
-            }
-        ),
-        "expected cleared field version after rollback_staging, got: {after:?}"
-    );
-}
-
-#[test]
-fn exhausted_ids_cannot_replace_live_regions_or_enqueue_zero() {
-    let scene = AssetId::try_from_bytes([1; 16]).unwrap();
-    let region = RegionId::new(scene, [0; 3]);
-    let mut manager = SceneManager {
-        next: u64::MAX - 1,
-        ..Default::default()
-    };
-    let last = manager.load_region_scene(region);
-    assert_eq!(manager.generation(last), Some(u64::MAX));
-    let failed = manager.load_region_scene(RegionId::new(scene, [1; 3]));
-    assert!(manager.state(failed).is_some_and(SceneLoadState::is_failed));
-    assert_eq!(manager.load_region_scene(region), last);
-    assert_eq!(manager.pending.len(), 1);
-    assert_eq!(manager.region_instances.len(), 1);
-    let preload = manager.preload_scene(scene);
-    assert!(
-        manager
-            .preload_progress(preload)
-            .is_some_and(SceneLoadProgress::is_failed)
-    );
-}
+#[cfg(test)]
+mod tests;

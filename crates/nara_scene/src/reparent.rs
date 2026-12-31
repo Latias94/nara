@@ -162,8 +162,14 @@ impl DetachSnapshot {
             order: world.get::<RenderOrder2d>(child).copied(),
         }
     }
-    pub(crate) fn restore(self, world: &mut World, child: Entity) {
-        let mut entity = world.entity_mut(child);
+    pub(crate) fn restore(self, world: &mut World, child: Entity) -> Result<(), ReparentError> {
+        let mut chain = Vec::new();
+        if !hierarchy_into(world, self.parent, &mut chain) || chain.contains(&child) {
+            return Err(ReparentError::InvalidHierarchy);
+        }
+        let mut entity = world
+            .get_entity_mut(child)
+            .map_err(|_| ReparentError::InvalidHierarchy)?;
         if let Some(local) = self.local {
             entity.insert(local);
         } else {
@@ -171,6 +177,8 @@ impl DetachSnapshot {
         }
         if let Some(affine) = self.affine {
             entity.insert(affine);
+        } else {
+            entity.remove::<SpatialAffineOverride>();
         }
         if let Some(order) = self.order {
             entity.insert(order);
@@ -187,9 +195,14 @@ impl DetachSnapshot {
         if !self.had_global_order {
             entity.remove::<crate::spatial::GlobalRenderOrder2d>();
         }
-        world
-            .entity_mut(self.parent)
-            .insert_children(self.sibling_index, &[child]);
+        let mut parent = world
+            .get_entity_mut(self.parent)
+            .map_err(|_| ReparentError::InvalidHierarchy)?;
+        let index = self
+            .sibling_index
+            .min(parent.get::<Children>().map_or(0, |c| c.len()));
+        parent.insert_children(index, &[child]);
+        Ok(())
     }
 }
 

@@ -66,7 +66,7 @@ impl SceneDependencies {
         )
     }
 
-    fn from_edges(
+    pub(super) fn from_edges(
         world: &World,
         root: AssetProductRef,
         direct: &[AssetProductRef],
@@ -300,6 +300,21 @@ impl SceneDependencies {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn expanded_products(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        std::iter::once(self.root).chain(
+            self.required
+                .iter()
+                .filter_map(|(&product, req)| req.expanded.as_ref().map(|_| product)),
+        )
+    }
+
+    pub(super) fn resident_handles(&self) -> impl Iterator<Item = AssetHandleId> + '_ {
+        self.required
+            .values()
+            .filter(|requirement| requirement.slot_revision.is_some())
+            .filter_map(|requirement| requirement.handle)
     }
 
     pub(super) fn handles(&self) -> impl Iterator<Item = AssetHandleId> + '_ {
