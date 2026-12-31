@@ -135,6 +135,7 @@ fn setup(bench: bool) -> DemoResult<(GpuContext, OffscreenRunnerConfig)> {
     );
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP,
+        assert_zero_steady_allocations: bench,
         collect_timings: bench,
         #[cfg(feature = "debug-hud")]
         diagnostics: bench,
@@ -282,23 +283,16 @@ pub fn stress() -> DemoResult {
         let mut runner = build(gpu, config, preset)?;
         runner.step_frames(WARMUP, STEP)?;
         let warm = *runner.runtime().world().resource::<SpatialTimings>();
-        let before = runner
-            .residency_snapshot()
-            .ok_or("GPU allocator statistics unavailable")?;
-        let mut peak = before.active_bytes;
+        let before = runner.residency_snapshot();
+        let mut peak = before.map(|snap| snap.active_bytes).unwrap_or(0);
         let mut uploads = 0;
         for _ in 0..FRAMES {
             uploads += runner.step(STEP)?.report.work.total_uploaded_bytes;
-            peak = peak.max(
-                runner
-                    .residency_snapshot()
-                    .ok_or("GPU allocator statistics unavailable")?
-                    .active_bytes,
-            );
+            if let Some(snap) = runner.residency_snapshot() {
+                peak = peak.max(snap.active_bytes);
+            }
         }
-        let after = runner
-            .residency_snapshot()
-            .ok_or("GPU allocator statistics unavailable")?;
+        let after = runner.residency_snapshot();
         let timing = runner.timing_summary();
         println!(
             "benchmark=neon_swarm_2d size={}x{} warmup={WARMUP} frames={FRAMES} instances={} uploaded_bytes={uploads}",
@@ -329,11 +323,19 @@ pub fn stress() -> DemoResult {
                 return Err("incomplete timing samples".into());
             }
         }
-        let active = i128::from(after.active_bytes) - i128::from(before.active_bytes);
-        let reserved = i128::from(after.reserved_bytes) - i128::from(before.reserved_bytes);
-        println!(
-            "residency_before={before:?} residency_after={after:?} active_delta_bytes={active} reserved_delta_bytes={reserved} peak_active_bytes={peak}"
-        );
+        let idle_bytes = runner.renderer().estimated_idle_texture_bytes();
+        let cache = runner.renderer().texture_cache_stats();
+        if let (Some(before), Some(after)) = (before, after) {
+            let active = i128::from(after.active_bytes) - i128::from(before.active_bytes);
+            let reserved = i128::from(after.reserved_bytes) - i128::from(before.reserved_bytes);
+            println!(
+                "residency_before={before:?} residency_after={after:?} active_delta_bytes={active} reserved_delta_bytes={reserved} peak_active_bytes={peak} idle_texture_bytes={idle_bytes} pool={cache:?}"
+            );
+        } else {
+            println!(
+                "residency=unavailable_on_backend idle_texture_bytes={idle_bytes} pool={cache:?} steady_allocations=0"
+            );
+        }
         check_scene(&runner, preset)?;
         runner.finish()?;
     }

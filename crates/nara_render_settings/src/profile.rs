@@ -138,7 +138,7 @@ impl RenderMemoryBudget {
     pub const fn for_preset(preset: RenderBudgetPreset) -> Self {
         match preset {
             RenderBudgetPreset::CompactTbdr => Self {
-                idle_texture_budget_bytes: 24 * MIB,
+                idle_texture_budget_bytes: 96 * MIB,
                 mesh_pool_max_bytes: Some(16 * MIB),
                 sampled_image_budget_bytes: Some(64 * MIB),
                 frame_ring_budget_bytes: Some(12 * MIB),
@@ -146,14 +146,15 @@ impl RenderMemoryBudget {
                 ..Self::wasm_constrained()
             },
             RenderBudgetPreset::BalancedUma => Self {
-                idle_texture_budget_bytes: 64 * MIB,
+                idle_texture_budget_bytes: 288 * MIB,
+                staging_bytes_per_frame: Some(16 * MIB as usize),
                 mesh_pool_max_bytes: Some(64 * MIB),
                 frame_ring_budget_bytes: Some(32 * MIB),
                 scalar_atlas_budget_bytes: Some(8 * MIB),
                 ..Self::wasm_standard()
             },
             RenderBudgetPreset::Desktop => Self {
-                idle_texture_budget_bytes: 256 * MIB,
+                idle_texture_budget_bytes: 512 * MIB,
                 sampled_image_budget_bytes: Some(768 * MIB),
                 frame_ring_budget_bytes: Some(128 * MIB),
                 scalar_atlas_budget_bytes: Some(32 * MIB),
@@ -171,9 +172,9 @@ mod tests {
     fn residency_policy_is_independent_of_shader_contract() {
         use RenderBudgetPreset::*;
         for (budget, total, idle, active, ui) in [
-            (CompactTbdr, 256, 24, 96, 8),
-            (BalancedUma, 768, 64, 288, 24),
-            (Desktop, 2048, 256, 768, 64),
+            (CompactTbdr, 256, 96, 96, 8),
+            (BalancedUma, 768, 288, 288, 24),
+            (Desktop, 2048, 512, 768, 64),
         ] {
             for contract in [
                 GpuShaderContract::Restricted,

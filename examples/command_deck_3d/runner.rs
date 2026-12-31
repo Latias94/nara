@@ -203,30 +203,25 @@ pub fn stress() -> DemoResult {
     let warm = s.runner.step_frames(FRAMES, STEP)?;
     s.check(&warm, 4)?;
     drop(warm);
-    let before = s
-        .runner
-        .residency_snapshot()
-        .ok_or("GPU residency unavailable")?;
-    let mut peak = before.active_bytes;
+    let before = s.runner.residency_snapshot();
+    let mut peak = before.map(|snap| snap.active_bytes).unwrap_or(0);
+    let mut created_buffers = 0u64;
+    let mut created_textures = 0u64;
     for i in 0..FRAMES {
         let frame = s.runner.step(STEP)?;
+        created_buffers += frame.report.work.created_buffer_calls;
+        created_textures += frame.report.work.created_texture_calls;
         let metrics = s.metrics()?;
         if i + 1 == FRAMES {
             s.check(&frame, 4)?;
             println!("{metrics:?}");
         }
         drop(frame);
-        peak = peak.max(
-            s.runner
-                .residency_snapshot()
-                .ok_or("GPU residency unavailable")?
-                .active_bytes,
-        );
+        if let Some(snap) = s.runner.residency_snapshot() {
+            peak = peak.max(snap.active_bytes);
+        }
     }
-    let after = s
-        .runner
-        .residency_snapshot()
-        .ok_or("GPU residency unavailable")?;
+    let after = s.runner.residency_snapshot();
     let timing = s.runner.timing_summary();
     println!("benchmark=command_deck_3d size=1280x720 warmup={FRAMES} frames={FRAMES}");
     for (unit, summary) in [("cpu", timing.cpu), ("gpu", timing.gpu)] {
@@ -242,13 +237,23 @@ pub fn stress() -> DemoResult {
             return Err("incomplete timing samples".into());
         }
     }
-    let active = i128::from(after.active_bytes) - i128::from(before.active_bytes);
-    let reserved = i128::from(after.reserved_bytes) - i128::from(before.reserved_bytes);
-    println!(
-        "before={before:?} after={after:?} peak_active_bytes={peak} active_delta_bytes={active} reserved_delta_bytes={reserved}"
-    );
+    let idle_bytes = s.runner.renderer().estimated_idle_texture_bytes();
+    let cache = s.runner.renderer().texture_cache_stats();
+    let residency_changed = if let (Some(before), Some(after)) = (before, after) {
+        let active = i128::from(after.active_bytes) - i128::from(before.active_bytes);
+        let reserved = i128::from(after.reserved_bytes) - i128::from(before.reserved_bytes);
+        println!(
+            "before={before:?} after={after:?} peak_active_bytes={peak} active_delta_bytes={active} reserved_delta_bytes={reserved} idle_texture_bytes={idle_bytes} pool={cache:?} created_buffers={created_buffers} created_textures={created_textures}"
+        );
+        active != 0 || reserved != 0
+    } else {
+        println!(
+            "residency=unavailable_on_backend idle_texture_bytes={idle_bytes} pool={cache:?} created_buffers={created_buffers} created_textures={created_textures}"
+        );
+        false
+    };
     s.runner.finish()?;
-    if active != 0 || reserved != 0 {
+    if residency_changed {
         return Err("steady-state GPU residency changed".into());
     }
     Ok(())
