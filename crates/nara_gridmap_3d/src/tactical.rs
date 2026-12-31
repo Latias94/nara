@@ -6,12 +6,38 @@ use crate::{
     CHUNK_SIZE, GridBlockShape, GridCellCoord, GridCoverClass, GridMap3d, GridTopology,
     ResolvedCell,
 };
+use nara_core::{Affine3A, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const TACTICAL_SUBSTEPS_PER_CELL: i64 = 8;
 
+impl GridTopology {
+    /// Horizontal cell center at the absolute walking height, including partial steps.
+    pub fn span_local_center(self, span: TacticalSpanId, cell_size: Vec3) -> Vec3 {
+        let p = GridCellCoord::new(span.column.a, 0, span.column.b);
+        let Some([x, _, z]) = self.local_origin(p, cell_size) else {
+            return Vec3::NAN;
+        };
+        let offset = if self.is_hex() { 0. } else { 0.5 };
+        Vec3::new(
+            (x + offset * f64::from(cell_size.x)) as f32,
+            (span.floor_substeps as f64 / TACTICAL_SUBSTEPS_PER_CELL as f64
+                * f64::from(cell_size.y)) as f32,
+            (z + offset * f64::from(cell_size.z)) as f32,
+        )
+    }
+}
+
 impl GridMap3d {
+    pub fn span_local_center(&self, span: TacticalSpanId) -> Vec3 {
+        self.topology.span_local_center(span, self.cell_size)
+    }
+
+    pub fn span_world_center(&self, world_from_map: Affine3A, span: TacticalSpanId) -> Vec3 {
+        world_from_map.transform_point3(self.span_local_center(span))
+    }
+
     /// Identifies a publication even when the final occupied column was evicted and
     /// there is no resident chunk from which to obtain a publication token.
     pub fn publication_epoch(&self) -> (u64, u64) {

@@ -24,6 +24,18 @@ pub struct ResolvedChunkSnapshot {
     cells: Box<[ResolvedCell]>,
 }
 impl ResolvedChunkSnapshot {
+    // Mask the halo too so hidden neighbors neither cull faces nor contribute AO.
+    pub(crate) fn retain_floor_slice(&mut self, base: P, slice: ActiveFloorSlice) {
+        let side = CHUNK_SIZE as usize + 2;
+        for plane in self.cells.chunks_exact_mut(side * side) {
+            for (row, cells) in plane.chunks_exact_mut(side).enumerate() {
+                let y = f64::from(base.y) + row as f64 - 1.;
+                if !slice.contains_base(y, self.cell_size.y) {
+                    cells.fill(ResolvedCell::Air);
+                }
+            }
+        }
+    }
     pub fn palette(&self) -> &GridCellPalette {
         &self.palette
     }

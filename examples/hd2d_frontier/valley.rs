@@ -1,8 +1,8 @@
 //! The walkable causeway lies at y = 0. All three finishes share one half-meter grid.
 use super::{art::*, *};
 use nara::gridmap_3d::GridCellCoord as P;
+use nara::gridmap_3d::{GridMapRenderConfig, GridMaterialPalette};
 use nara::world3d::{FoliageSettings3d, WaterPreset3d};
-use nara_gridmap_3d_bridge::render::{GridMapRenderConfig, GridMaterialPalette};
 
 fn ground(world: &mut World, stone: &StandardMaterial) -> Demo {
     let cliff = PaletteId::try_new(1)?;
@@ -348,7 +348,7 @@ pub fn build(world: &mut World) -> Demo {
 
 #[test]
 fn unified_ground_culls_internal_material_boundaries() -> Demo {
-    use nara_gridmap_3d_bridge::{GridMap3dPlugins, render::GridMapRenderProxy};
+    use nara::gridmap_3d::{GridMap3dPlugins, GridMapRenderProxy};
     let mut app = App::new();
     app.add_plugin(nara_render_data_3d::RenderData3dPlugin)?;
     app.add_plugins(GridMap3dPlugins)?;

@@ -1,7 +1,7 @@
 use nara::prelude::*;
 use std::{error::Error, time::Duration};
 
-// Rebuild with the nara_ui example `rebuild_fretb -- --write`.
+// Rebuild with `nara ui compile examples/first_game.fret -o examples/first_game.fretb`.
 const FRETB: &[u8] = include_bytes!("first_game.fretb");
 
 #[derive(Component)]

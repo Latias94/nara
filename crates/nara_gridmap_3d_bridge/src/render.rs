@@ -8,8 +8,8 @@ use nara_ecs::{
     Query, Ref, ResMut, Resource,
 };
 use nara_gridmap_3d::{
-    BakeOptions, ChunkDirtyDomains as Dirty, GridChunkCoord, GridMap3d, GridMap3dError,
-    GridMaterialBinding, GridMaterialSlotId, PublicationToken, TerrainMeshingMode,
+    ActiveFloorSlice, BakeOptions, ChunkDirtyDomains as Dirty, GridChunkCoord, GridMap3d,
+    GridMap3dError, GridMaterialBinding, GridMaterialSlotId, PublicationToken, TerrainMeshingMode,
     bake_chunk_with_options,
 };
 use nara_render_data_3d::{Mesh3d, NotShadowCaster, StandardMaterial};
@@ -21,8 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Component, Clone, Debug, Default)]
 pub struct GridMaterialPalette(pub BTreeMap<GridMaterialSlotId, StandardMaterial>);
 
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct GridMapRenderConfig {
+    /// Show cells whose base lies in this map-local height interval.
+    pub floor_slice: Option<ActiveFloorSlice>,
     pub meshing: TerrainMeshingMode,
     /// Per map. Zero pauses baking but still retires unloaded chunks.
     pub max_chunks_per_frame: usize,
@@ -33,6 +35,7 @@ pub struct GridMapRenderConfig {
 impl Default for GridMapRenderConfig {
     fn default() -> Self {
         Self {
+            floor_slice: None,
             meshing: TerrainMeshingMode::default(),
             max_chunks_per_frame: 8,
             region_chunks: 4,
@@ -175,6 +178,7 @@ impl MapState {
                 &snapshot,
                 BakeOptions {
                     simulation: false,
+                    floor_slice: self.config.floor_slice,
                     vertex_ao: self.config.enable_vertex_ao,
                     slot_vertex_ao,
                 },
@@ -275,6 +279,7 @@ fn hydrate(
         let fresh = matches!(entry, std::collections::btree_map::Entry::Vacant(_));
         let cache = entry.or_default();
         let all = cache.config.enable_vertex_ao != config.enable_vertex_ao
+            || cache.config.floor_slice != config.floor_slice
             || cache.config.meshing != config.meshing
             || cache.overrides != palette.is_some()
             || palette.as_ref().is_some_and(|p| p.is_changed());

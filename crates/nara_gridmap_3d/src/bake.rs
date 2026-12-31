@@ -189,8 +189,10 @@ pub fn bake_all_chunks(map: &GridMap3d) -> Result<Vec<GridChunkBakeOutput>, Grid
         .map(|c| bake_chunk(&map.snapshot(c)?))
         .collect()
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BakeOptions {
+    /// Show whole cells by map-local base height. Simulation always uses the complete map.
+    pub floor_slice: Option<ActiveFloorSlice>,
     /// Include collision, navigation source and welded walkable surfaces.
     pub simulation: bool,
     pub vertex_ao: bool,
@@ -201,6 +203,7 @@ pub struct BakeOptions {
 impl Default for BakeOptions {
     fn default() -> Self {
         Self {
+            floor_slice: None,
             simulation: true,
             vertex_ao: true,
             slot_vertex_ao: None,
@@ -363,6 +366,37 @@ pub fn bake_chunk_with_options(
     if !origin.is_finite() {
         return Err(GridMap3dError::InvalidGeometry(base));
     }
+    if let Some(slice) = options.floor_slice {
+        let mut visible = s.clone();
+        visible.retain_floor_slice(base, slice);
+        let mut draw = bake_prepared(
+            &visible,
+            &BakeOptions {
+                simulation: false,
+                ..options.clone()
+            },
+            base,
+            absolute,
+            origin,
+        )?;
+        if options.simulation {
+            let full = bake_prepared(s, options, base, absolute, origin)?;
+            draw.collision = full.collision;
+            draw.nav_source = full.nav_source;
+            draw.walkable_surface = full.walkable_surface;
+        }
+        return Ok(draw);
+    }
+    bake_prepared(s, options, base, absolute, origin)
+}
+
+fn bake_prepared(
+    s: &ResolvedChunkSnapshot,
+    options: &BakeOptions,
+    base: GridCellCoord,
+    absolute: [f64; 3],
+    origin: Vec3,
+) -> Result<GridChunkBakeOutput, GridMap3dError> {
     check_budget(s, options)?;
     if s.topology.is_hex() {
         return crate::hex::bake_prepared(s, options, base, absolute, origin);
