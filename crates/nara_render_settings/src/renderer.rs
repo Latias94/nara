@@ -670,6 +670,18 @@ pub struct RenderMemoryBudget {
     pub frame_ring_max_slots: Option<usize>,
     /// PBR scalar atlas budget (`None` uses the platform tier default).
     pub scalar_atlas_budget_bytes: Option<u64>,
+    /// FFT ocean maps and working buffers.
+    pub ocean_budget_bytes: Option<u64>,
+    /// Foliage trail history shared across views.
+    pub foliage_trail_budget_bytes: Option<u64>,
+    /// Total GPU particle residency.
+    pub vfx_gpu_budget_bytes: Option<u64>,
+    /// Hidden particle pools within the total particle budget.
+    pub vfx_hidden_pool_budget_bytes: Option<u64>,
+    /// Decoded video queue per player.
+    pub video_decoded_budget_bytes: Option<u64>,
+    /// Video upload slots per texture, clamped to 2..=3.
+    pub video_upload_slots: Option<usize>,
     /// Screen-coverage-driven mip streaming policy.
     pub mip_streaming: MipStreamingConfig,
 }
@@ -687,6 +699,13 @@ impl RenderMemoryBudget {
     pub const DEFAULT_DESKTOP_FRAME_RING_SINGLE_BYTES: u64 = 32 * 1024 * 1024;
     pub const DEFAULT_DESKTOP_FRAME_RING_SLOTS: usize = 128;
     pub const DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+    pub const DEFAULT_DESKTOP_OCEAN_BUDGET_BYTES: u64 = 96 << 20;
+    pub const DEFAULT_DESKTOP_FOLIAGE_TRAIL_BUDGET_BYTES: u64 = 64 << 20;
+    pub const DEFAULT_DESKTOP_VFX_GPU_BUDGET_BYTES: u64 = 256 << 20;
+    pub const DEFAULT_DESKTOP_VFX_HIDDEN_POOL_BUDGET_BYTES: u64 = 32 << 20;
+    pub const DEFAULT_DESKTOP_VIDEO_DECODED_BUDGET_BYTES: u64 = 96 << 20;
+    pub const DEFAULT_DESKTOP_VIDEO_UPLOAD_SLOTS: usize = 3;
 
     /// Explicit high-retention desktop policy for reusing a full 4K MSAA working set.
     /// The standard Desktop preset instead caps idle retention at 256 MiB.
@@ -707,6 +726,12 @@ impl RenderMemoryBudget {
             frame_ring_max_single_bytes: None,
             frame_ring_max_slots: None,
             scalar_atlas_budget_bytes: None,
+            ocean_budget_bytes: Some(Self::DEFAULT_DESKTOP_OCEAN_BUDGET_BYTES),
+            foliage_trail_budget_bytes: Some(Self::DEFAULT_DESKTOP_FOLIAGE_TRAIL_BUDGET_BYTES),
+            vfx_gpu_budget_bytes: Some(Self::DEFAULT_DESKTOP_VFX_GPU_BUDGET_BYTES),
+            vfx_hidden_pool_budget_bytes: Some(Self::DEFAULT_DESKTOP_VFX_HIDDEN_POOL_BUDGET_BYTES),
+            video_decoded_budget_bytes: Some(Self::DEFAULT_DESKTOP_VIDEO_DECODED_BUDGET_BYTES),
+            video_upload_slots: Some(Self::DEFAULT_DESKTOP_VIDEO_UPLOAD_SLOTS),
             mip_streaming: MipStreamingConfig::desktop(),
         }
     }
@@ -730,6 +755,12 @@ impl RenderMemoryBudget {
             frame_ring_max_single_bytes: Some(16 * MIB),
             frame_ring_max_slots: Some(64),
             scalar_atlas_budget_bytes: Some(16 * MIB),
+            ocean_budget_bytes: Some(48 * MIB),
+            foliage_trail_budget_bytes: Some(32 * MIB),
+            vfx_gpu_budget_bytes: Some(96 * MIB),
+            vfx_hidden_pool_budget_bytes: Some(16 * MIB),
+            video_decoded_budget_bytes: Some(48 * MIB),
+            video_upload_slots: Some(3),
             mip_streaming: MipStreamingConfig::wasm_standard(),
         }
     }
@@ -753,6 +784,12 @@ impl RenderMemoryBudget {
             frame_ring_max_single_bytes: Some(8 * MIB),
             frame_ring_max_slots: Some(48),
             scalar_atlas_budget_bytes: Some(8 * MIB),
+            ocean_budget_bytes: Some(16 * MIB),
+            foliage_trail_budget_bytes: Some(8 * MIB),
+            vfx_gpu_budget_bytes: Some(32 * MIB),
+            vfx_hidden_pool_budget_bytes: Some(4 * MIB),
+            video_decoded_budget_bytes: Some(24 * MIB),
+            video_upload_slots: Some(2),
             mip_streaming: MipStreamingConfig::wasm_constrained(),
         }
     }
@@ -762,13 +799,9 @@ impl RenderMemoryBudget {
     pub const fn minimal_test() -> Self {
         const MIB: u64 = 1024 * 1024;
         Self {
-            preset: crate::RenderBudgetPreset::CompactTbdr,
             idle_texture_budget_bytes: 32 * MIB,
-            allow_ssr_with_msaa: false,
             max_active_texture_bytes: Some(32 << 20),
             max_total_ui_atlas_bytes: Some(4 << 20),
-            max_active_textures: None,
-            staging_bytes_per_frame: Some(4 * 1024 * 1024),
             max_history_pairs: Some(16),
             mesh_pool_max_bytes: Some(16 * MIB),
             sampled_image_budget_bytes: Some(32 * MIB),
@@ -777,6 +810,7 @@ impl RenderMemoryBudget {
             frame_ring_max_slots: Some(32),
             scalar_atlas_budget_bytes: Some(4 * MIB),
             mip_streaming: MipStreamingConfig::minimal_test(),
+            ..Self::wasm_constrained()
         }
     }
 
@@ -830,6 +864,55 @@ impl RenderMemoryBudget {
         match self.scalar_atlas_budget_bytes {
             Some(bytes) => bytes,
             None => Self::DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_ocean_budget_bytes(self) -> u64 {
+        match self.ocean_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_OCEAN_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_foliage_trail_budget_bytes(self) -> u64 {
+        match self.foliage_trail_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_FOLIAGE_TRAIL_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_vfx_gpu_budget_bytes(self) -> u64 {
+        match self.vfx_gpu_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_VFX_GPU_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_vfx_hidden_pool_budget_bytes(self) -> u64 {
+        match self.vfx_hidden_pool_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_VFX_HIDDEN_POOL_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_video_decoded_budget_bytes(self) -> u64 {
+        match self.video_decoded_budget_bytes {
+            Some(bytes) => bytes,
+            None => Self::DEFAULT_DESKTOP_VIDEO_DECODED_BUDGET_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_video_upload_slots(self) -> usize {
+        match self.video_upload_slots {
+            Some(0..=2) => 2,
+            Some(_) => 3,
+            None => Self::DEFAULT_DESKTOP_VIDEO_UPLOAD_SLOTS,
         }
     }
 

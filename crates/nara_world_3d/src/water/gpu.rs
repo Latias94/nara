@@ -1,4 +1,4 @@
-use nara_render_core::gpu::{GpuAllocationId, GpuByteBudget};
+use nara_render_core::gpu::{GpuAllocationId, GpuByteBudget, RenderMemoryBudget};
 use std::collections::{HashMap, VecDeque};
 
 use nara_ecs::{Entity, World};
@@ -26,7 +26,6 @@ use super::{
 
 const WATER_LABEL: &str = "nara_water3d";
 const WATER_GRID_CACHE_BYTES: u64 = 8 * 1024 * 1024;
-const OCEAN_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
 const OCEAN_IDLE_FRAMES: u64 = 60;
 pub(super) const FOAM_LAYERS_PER_VIEW: u32 = 16;
 pub(super) const FOAM_LAYERS_PER_SUBMISSION: u32 = 64;
@@ -572,7 +571,7 @@ impl WaterGpu {
             grid_vertex_defaults,
             grids: WaterGridCache::new(WATER_GRID_CACHE_BYTES),
             oceans: HashMap::new(),
-            ocean_budget: GpuByteBudget::new(OCEAN_BUDGET_BYTES),
+            ocean_budget: GpuByteBudget::new(0),
             frame: 0,
             foam,
             foam_frames: Vec::new(),
@@ -614,6 +613,8 @@ impl WaterGpu {
 
     pub(super) fn begin_frame(&mut self, world: &World) {
         self.frame = self.frame.saturating_add(1);
+        let limit = RenderMemoryBudget::effective(world).resolved_ocean_budget_bytes();
+        self.ocean_budget.set_limit(limit);
         let before = self.oceans.len();
         self.oceans.retain(|&entity, maps| {
             world.get_entity(entity).is_ok_and(|entity| {
@@ -621,6 +622,17 @@ impl WaterGpu {
                     && self.frame.saturating_sub(maps.last_use) <= OCEAN_IDLE_FRAMES
             })
         });
+        // A submitted command can outlive its cache entry. Trim only resident maps,
+        // leaving outstanding reservations charged against future admission.
+        if self.ocean_budget.used() > limit {
+            let mut resident: u64 = self.oceans.values().map(|m| m.reservation.bytes()).sum();
+            while resident > limit {
+                let Some(bytes) = self.evict_oldest_ocean() else {
+                    break;
+                };
+                resident = resident.saturating_sub(bytes);
+            }
+        }
         if before != self.oceans.len() {
             self.bindings.clear();
         }
@@ -651,6 +663,17 @@ impl WaterGpu {
         }
     }
 
+    fn evict_oldest_ocean(&mut self) -> Option<u64> {
+        let (&victim, _) = self
+            .oceans
+            .iter()
+            .filter(|(_, maps)| maps.last_use < self.frame)
+            .min_by_key(|(entity, maps)| (maps.last_use, **entity))?;
+        self.oceans
+            .remove(&victim)
+            .map(|maps| maps.reservation.bytes())
+    }
+
     pub(super) fn admit_ocean(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -674,27 +697,27 @@ impl WaterGpu {
             self.oceans.remove(&entity);
             self.bindings.clear();
         }
-        if self.cache.ocean_compute.is_none()
-            && super::ocean::admit(gpu.gpu_context().into()).is_err()
-        {
-            return false;
-        }
+        self.cache.ocean_compute.is_some() || super::ocean::admit(gpu.gpu_context().into()).is_ok()
+    }
+
+    fn prepare_ocean_maps(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        entity: Entity,
+        config: OceanSpectrumConfig,
+    ) -> bool {
         if !self.oceans.contains_key(&entity) {
             let bytes = OceanMaps::bytes(config.resolution);
+            if bytes > self.ocean_budget.limit() {
+                return false;
+            }
             let reservation = loop {
                 if let Some(reservation) = self.ocean_budget.reserve(bytes) {
                     break reservation;
                 }
-                let victim = self
-                    .oceans
-                    .iter()
-                    .filter(|(_, maps)| maps.last_use < self.frame)
-                    .min_by_key(|(entity, maps)| (maps.last_use, **entity))
-                    .map(|(&entity, _)| entity);
-                let Some(victim) = victim else {
+                if self.evict_oldest_ocean().is_none() {
                     return false;
-                };
-                self.oceans.remove(&victim);
+                }
                 self.bindings.clear();
             };
             let compute = self
@@ -750,7 +773,20 @@ impl WaterGpu {
         pending: &mut [PendingWater],
         reset_geometry: bool,
     ) -> Result<FoamTargets, WgpuRenderError> {
+        // The first submission and a world switch have no prior begin_frame.
+        // Settle FFT residency before selecting foam history or packing uniforms.
+        if let Some(draw) = pending.first() {
+            self.ocean_budget
+                .set_limit(draw.foam_pose.ocean_budget_bytes);
+        }
         for (index, draw) in pending.iter_mut().enumerate() {
+            if let Some(config) = draw.spectrum
+                && !self.prepare_ocean_maps(gpu, draw.entity, config)
+            {
+                draw.spectrum = None;
+                draw.uniform.control[0] = 0;
+                draw.foam.layers[2] = 0;
+            }
             let layer = (index as u32).min(layers);
             draw.foam.layers[0] = layer;
             draw.uniform.control[1] = if layer < layers { layer } else { 0 };
@@ -997,6 +1033,32 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
+
+    #[test]
+    fn water_extraction_captures_ocean_limits_without_resetting_foam() {
+        use nara_render_core::gpu::RenderBudgetPreset::*;
+        let mut world = World::new();
+        let water = Water3d::default();
+        let surface = crate::gpu::Surface::new(
+            world.spawn(water).id(),
+            water,
+            nara_core::Affine3A::IDENTITY,
+        )
+        .unwrap();
+        let mut path = super::super::foam::FoamPosePath::default();
+        let mut capture = |world: &World| path.capture(world, &surface, Default::default());
+        world.insert_resource(RenderMemoryBudget::for_preset(Desktop));
+        let desktop = capture(&world);
+        assert_eq!(desktop.ocean_budget_bytes, 96 << 20);
+        world.insert_resource(RenderMemoryBudget::for_preset(CompactTbdr));
+        let compact = capture(&world);
+        assert_eq!(compact.ocean_budget_bytes, 16 << 20);
+        assert!(desktop.matches(compact));
+        world
+            .resource_mut::<RenderMemoryBudget>()
+            .ocean_budget_bytes = Some(0);
+        assert_eq!(capture(&world).ocean_budget_bytes, 0);
+    }
 
     #[test]
     fn authored_water_and_gpu_grids_resolve_identically() {

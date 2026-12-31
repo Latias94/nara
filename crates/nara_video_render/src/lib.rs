@@ -19,6 +19,26 @@ pub use cutscene::*;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const VIDEO: &str = include_str!(concat!(env!("OUT_DIR"), "/VIDEO.wgsl"));
 type Result<T> = std::result::Result<T, WgpuRenderError>;
+
+/// Match player queue depth to the upload ring. Encoded input uses a quarter,
+/// half or all of the platform packet and byte ceilings, independently of overrides.
+#[must_use]
+pub fn video_limits_for_budget(budget: &RenderMemoryBudget) -> VideoLimits {
+    let platform = VideoLimits::default();
+    let divisor = match budget.preset {
+        RenderBudgetPreset::CompactTbdr => 4,
+        RenderBudgetPreset::BalancedUma => 2,
+        RenderBudgetPreset::Desktop => 1,
+    };
+    VideoLimits {
+        max_decoded_frames: budget.resolved_video_upload_slots(),
+        decoded_bytes: usize::try_from(budget.resolved_video_decoded_budget_bytes())
+            .unwrap_or(usize::MAX),
+        max_encoded_packets: platform.max_encoded_packets / divisor,
+        encoded_bytes: platform.encoded_bytes / divisor,
+    }
+}
+
 /// No staging slot can replace the committed image. The current input is retained for retry.
 #[derive(Debug)]
 pub struct VideoUploadExhausted;
@@ -367,6 +387,23 @@ impl Drop for VideoTexture {
     }
 }
 impl VideoTexture {
+    /// Allocate the upload ring with the same depth as the player queue.
+    pub fn for_budget(
+        config: VideoStreamConfig,
+        extent: [u32; 2],
+        generation: StreamGeneration,
+        budget: &RenderMemoryBudget,
+        external: bool,
+    ) -> Result<Self> {
+        Self::new(
+            config,
+            extent,
+            generation,
+            budget.resolved_video_upload_slots(),
+            external,
+        )
+    }
+
     pub fn observe(&self) -> VideoTextureObserver {
         VideoTextureObserver(Rc::downgrade(&self.state))
     }
@@ -777,6 +814,70 @@ impl PersistentImageProducer for VideoTexture {
         drop(s);
         drop(retired);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn video_player_and_texture_share_budget_limits() {
+    use RenderBudgetPreset::*;
+    let config = VideoStreamConfig {
+        codec: VideoCodec::Vp9,
+        coded_size: [2048, 2048], // 16 MiB per RGBA frame.
+        format: PixelFormat::Rgba8,
+        profile: 0,
+        bit_depth: 8,
+        codec_private: vec![],
+        color: Default::default(),
+    };
+    let platform = VideoLimits::default();
+    for (preset, mib, slots, divisor) in [
+        (CompactTbdr, 24, 2, 4),
+        (BalancedUma, 48, 3, 2),
+        (Desktop, 96, 3, 1),
+    ] {
+        let budget = RenderMemoryBudget::for_preset(preset);
+        let limits = video_limits_for_budget(&budget);
+        assert_eq!(limits.decoded_bytes, mib << 20);
+        assert_eq!(limits.max_decoded_frames, slots);
+        assert_eq!(
+            limits.max_encoded_packets,
+            platform.max_encoded_packets / divisor
+        );
+        assert_eq!(limits.encoded_bytes, platform.encoded_bytes / divisor);
+        let texture = VideoTexture::for_budget(
+            config.clone(),
+            config.coded_size,
+            StreamGeneration(1),
+            &budget,
+            false,
+        )
+        .unwrap();
+        assert_eq!(texture.state.borrow().count, slots);
+        let decoder = MockVideoDecoder {
+            output_window: 2,
+            ..Default::default()
+        };
+        let mut player = VideoPlayer::new(decoder, limits);
+        if preset == CompactTbdr {
+            assert_eq!(
+                player.open(config.clone()),
+                Err(VideoError::InsufficientOutputWindow { required: 2 })
+            );
+        } else {
+            player.open(config.clone()).unwrap();
+        }
+    }
+    let budget = RenderMemoryBudget {
+        video_decoded_budget_bytes: Some(12 << 20),
+        video_upload_slots: Some(2),
+        ..RenderMemoryBudget::desktop()
+    };
+    let limits = video_limits_for_budget(&budget);
+    assert_eq!(limits.decoded_bytes, 12 << 20);
+    assert_eq!(limits.max_decoded_frames, 2);
+    assert_eq!(limits.max_encoded_packets, platform.max_encoded_packets);
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
+    assert_eq!(player.open(config), Err(VideoError::Budget));
 }
 
 #[cfg(test)]

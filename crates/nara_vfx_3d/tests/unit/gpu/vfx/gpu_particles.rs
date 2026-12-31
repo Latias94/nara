@@ -1872,7 +1872,11 @@ fn trail_probe(
     max_segments: u32,
 ) -> impl Fn(&[Particle]) -> Vec<[u32; 4]> + '_ {
     let device = gpu.device();
-    let mut state = DeviceParticles::new(device, None);
+    let mut state = DeviceParticles::new(
+        device,
+        None,
+        RenderMemoryBudget::default().resolved_vfx_gpu_budget_bytes(),
+    );
     let size = TrailSize::checked(
         crate::GpuParticleTrail3d {
             max_trails: slots,
@@ -2591,6 +2595,75 @@ fn first_event_queue_aborts_but_published_shared_stream_survives() {
 }
 
 #[test]
+fn live_particle_budget_trims_hidden_pools_before_visible_allocations() {
+    use nara_render_core::gpu::RenderBudgetPreset::*;
+    let mut world = World::new();
+    let mut particles = GpuParticles::default();
+    let mut hidden: Vec<_> = (0..9)
+        .map(|age| {
+            let entity = world.spawn_empty().id();
+            HiddenPool {
+                entity,
+                stream: entity,
+                age,
+                bytes: 4 << 20,
+                events: 0,
+            }
+        })
+        .collect();
+    for (preset, total, slots) in [
+        (Desktop, 256, 8),
+        (BalancedUma, 96, 4),
+        (CompactTbdr, 32, 1),
+    ] {
+        world.insert_resource(RenderMemoryBudget::for_preset(preset));
+        particles.extract(&world, &[]);
+        assert_eq!(particles.gpu_limit, total << 20);
+        let mut streams = Default::default();
+        retain_hidden(
+            &mut hidden,
+            &mut streams,
+            &RenderMemoryBudget::effective(&world),
+            36 << 20,
+            |_| {},
+        );
+        assert_eq!(streams.len(), slots);
+        hidden.retain(|pool| streams.contains(&pool.stream));
+    }
+    let mut budget = RenderMemoryBudget::effective(&world);
+    budget.vfx_hidden_pool_budget_bytes = Some(8 << 20);
+    budget.vfx_gpu_budget_bytes = Some(4 << 20);
+    world.insert_resource(budget);
+    particles.extract(&world, &[]);
+    assert_eq!(particles.gpu_limit, 4 << 20);
+    // One hidden pool fits in isolation, but visible allocations occupy half the cap.
+    let mut evicted = Vec::new();
+    retain_hidden(
+        &mut hidden,
+        &mut Default::default(),
+        &budget,
+        6 << 20,
+        |id| evicted.push(id),
+    );
+    assert_eq!(evicted, [hidden[0].entity]);
+    budget.vfx_gpu_budget_bytes = Some(3 << 20);
+    retain_hidden(&mut hidden, &mut Default::default(), &budget, 0, |id| {
+        evicted.push(id)
+    });
+    assert_eq!(evicted.len(), 2);
+    budget.vfx_gpu_budget_bytes = Some(32 << 20);
+    budget.vfx_hidden_pool_budget_bytes = Some(0);
+    retain_hidden(
+        &mut hidden,
+        &mut Default::default(),
+        &budget,
+        4 << 20,
+        |id| evicted.push(id),
+    );
+    assert_eq!(evicted.len(), 3);
+}
+
+#[test]
 fn hidden_eviction_is_order_independent_and_charges_a_family_once() {
     let mut world = World::new();
     let mut ids = std::array::from_fn::<_, 4, _>(|_| world.spawn_empty().id());
@@ -2605,7 +2678,13 @@ fn hidden_eviction_is_order_independent_and_charges_a_family_once() {
             events: 2 << 20,
         });
         let mut evicted = Vec::new();
-        retain_hidden(&mut hidden, &mut Default::default(), |id| evicted.push(id));
+        retain_hidden(
+            &mut hidden,
+            &mut Default::default(),
+            &RenderMemoryBudget::default(),
+            0,
+            |id| evicted.push(id),
+        );
         assert_eq!(evicted, [c, old]);
     }
 }
@@ -2632,14 +2711,13 @@ fn additive_pipeline_runs_survive_camera_distance_reversal() {
     }
 }
 
-fn budgeted_renderer(gpu: &GpuContext, limit: u64) -> Renderer {
-    let mut device = DeviceParticles::new(gpu.device(), None);
-    device.budget.set_limit(limit);
-    let mut pass = nara_render_3d::Gpu3dPass::default();
-    pass.register_feature(GpuParticles {
-        gpu: Some(device),
-        ..Default::default()
+fn budgeted_renderer(gpu: &GpuContext, world: &mut World, limit: u64) -> Renderer {
+    world.insert_resource(RenderMemoryBudget {
+        vfx_gpu_budget_bytes: Some(limit),
+        ..RenderMemoryBudget::effective(world)
     });
+    let mut pass = nara_render_3d::Gpu3dPass::default();
+    pass.register_feature(GpuParticles::default());
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
@@ -2652,8 +2730,8 @@ fn budgeted_renderer(gpu: &GpuContext, limit: u64) -> Renderer {
 #[ignore = "requires a native Vulkan adapter"]
 fn gpu_particles_peak_sdf_resize_binds_neutral_then_retries_on_release() {
     let gpu = vulkan_without_bc();
-    let mut renderer = budgeted_renderer(&gpu, 600_000);
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut renderer = budgeted_renderer(&gpu, scene.app.world_mut().unwrap(), 600_000);
     let w = scene.app.world_mut().unwrap();
     w.despawn(scene.through);
     w.get_mut::<GpuParticleEmitter3d>(scene.bounce)
@@ -2721,8 +2799,12 @@ fn gpu_particles_peak_sdf_resize_binds_neutral_then_retries_on_release() {
 #[ignore = "requires a native Vulkan adapter"]
 fn gpu_particles_shrinking_pool_recovers_on_the_next_admission() {
     let gpu = vulkan_without_bc();
-    let mut renderer = budgeted_renderer(&gpu, EmitterGpu::storage_bytes(16384).unwrap() + 65536);
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut renderer = budgeted_renderer(
+        &gpu,
+        scene.app.world_mut().unwrap(),
+        EmitterGpu::storage_bytes(16384).unwrap() + 65536,
+    );
     let w = scene.app.world_mut().unwrap();
     w.despawn(scene.wall);
     w.despawn(scene.through);

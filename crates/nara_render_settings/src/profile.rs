@@ -168,6 +168,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subsystem_limits_follow_the_preset_and_live_overrides() {
+        use RenderBudgetPreset::*;
+        let mut world = nara_ecs::World::new();
+        for (tier, preset, ocean, trail, gpu, hidden, decoded, slots) in [
+            (PlatformTier::Desktop, Desktop, 96, 64, 256, 32, 96, 3),
+            (
+                PlatformTier::WasmStandard,
+                BalancedUma,
+                48,
+                32,
+                96,
+                16,
+                48,
+                3,
+            ),
+            (
+                PlatformTier::WasmConstrained,
+                CompactTbdr,
+                16,
+                8,
+                32,
+                4,
+                24,
+                2,
+            ),
+            (PlatformTier::MinimalTest, CompactTbdr, 16, 8, 32, 4, 24, 2),
+        ] {
+            let config = RuntimeRenderProfile::for_tier(tier).resolve();
+            world.insert_resource(config);
+            for memory in [
+                RenderMemoryBudget::effective(&world),
+                RenderMemoryBudget::for_tier(tier),
+            ] {
+                assert_eq!(memory.preset, preset);
+                assert_eq!(memory.ocean_budget_bytes, Some(ocean * MIB));
+                assert_eq!(memory.foliage_trail_budget_bytes, Some(trail * MIB));
+                assert_eq!(memory.vfx_gpu_budget_bytes, Some(gpu * MIB));
+                assert_eq!(memory.vfx_hidden_pool_budget_bytes, Some(hidden * MIB));
+                assert_eq!(memory.video_decoded_budget_bytes, Some(decoded * MIB));
+                assert_eq!(memory.video_upload_slots, Some(slots));
+            }
+        }
+        let mut live = RenderMemoryBudget::effective(&world);
+        live.ocean_budget_bytes = Some(0);
+        live.foliage_trail_budget_bytes = Some(1);
+        live.vfx_gpu_budget_bytes = Some(2);
+        live.vfx_hidden_pool_budget_bytes = Some(3);
+        live.video_decoded_budget_bytes = Some(4);
+        live.video_upload_slots = Some(usize::MAX);
+        world.insert_resource(live);
+        let resolved = world
+            .resource::<ResolvedRenderConfig>()
+            .effective(&world)
+            .memory;
+        assert_eq!(resolved, RenderMemoryBudget::effective(&world));
+        assert_eq!(resolved.preset, CompactTbdr);
+        assert_eq!(resolved.resolved_ocean_budget_bytes(), 0);
+        assert_eq!(resolved.resolved_foliage_trail_budget_bytes(), 1);
+        assert_eq!(resolved.resolved_vfx_gpu_budget_bytes(), 2);
+        assert_eq!(resolved.resolved_vfx_hidden_pool_budget_bytes(), 3);
+        assert_eq!(resolved.resolved_video_decoded_budget_bytes(), 4);
+        assert_eq!(resolved.resolved_video_upload_slots(), 3);
+        live.video_upload_slots = Some(0);
+        assert_eq!(live.resolved_video_upload_slots(), 2);
+    }
+
+    #[test]
     fn residency_policy_is_independent_of_shader_contract() {
         use RenderBudgetPreset::*;
         for (budget, total, idle, active, ui) in [

@@ -1,5 +1,6 @@
 use nara_render_core::gpu::{
-    BufferGrowth, GpuByteBudget, ResidencyBindGroupCache, ResidentBuffer, ViewResourceMap,
+    BufferGrowth, GpuByteBudget, RenderMemoryBudget, ResidencyBindGroupCache, ResidentBuffer,
+    ViewResourceMap,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -161,6 +162,7 @@ pub(crate) struct GpuParticles {
     collision: CollisionCameras,
     time: VirtualTime,
     capture: u64,
+    gpu_limit: u64,
     gpu: Option<DeviceParticles>,
     draws: Vec<Draw>,
     draw_view: Option<RenderViewId>,
@@ -179,10 +181,27 @@ struct HiddenPool {
 fn retain_hidden(
     hidden: &mut [HiddenPool],
     streams: &mut std::collections::HashSet<Entity>,
+    budget: &RenderMemoryBudget,
+    used: u64,
     mut evict: impl FnMut(Entity),
 ) {
     hidden.sort_unstable_by_key(|pool| (pool.age, pool.entity.to_bits()));
-    let mut remaining = HIDDEN_LIMIT;
+    let total = budget.resolved_vfx_gpu_budget_bytes();
+    let mut remaining = budget.resolved_vfx_hidden_pool_budget_bytes().min(total);
+    let excess = used.saturating_sub(total);
+    // Leave room for visible pools and outstanding submissions after a total cap cut.
+    // An event queue shared with a visible emitter is already charged outside this pool.
+    if excess > 0 {
+        let mut counted = std::collections::HashSet::new();
+        let mut bytes = 0_u64;
+        for pool in hidden.iter() {
+            bytes = bytes.saturating_add(pool.bytes);
+            if !streams.contains(&pool.stream) && counted.insert(pool.stream) {
+                bytes = bytes.saturating_add(pool.events);
+            }
+        }
+        remaining = remaining.min(bytes.saturating_sub(excess));
+    }
     for pool in hidden {
         let events = if streams.contains(&pool.stream) {
             0
@@ -348,9 +367,9 @@ impl RenderFeature3d for GpuParticles {
         if self.gpu.is_none() && !ctx.allow_dispatch {
             return Result::Pending;
         }
-        let gpu = self
-            .gpu
-            .get_or_insert_with(|| DeviceParticles::new(ctx.device, ctx.pipeline_cache));
+        let gpu = self.gpu.get_or_insert_with(|| {
+            DeviceParticles::new(ctx.device, ctx.pipeline_cache, self.gpu_limit)
+        });
         let v = recipe.variant;
         if recipe.pass == Pass::Compute {
             if v >= COMPUTE.len() as u64 {
@@ -484,6 +503,8 @@ impl RenderFeature3d for GpuParticles {
             self.clear_caches();
         }
         self.world = Some(world.id());
+        let budget = RenderMemoryBudget::effective(world);
+        self.gpu_limit = budget.resolved_vfx_gpu_budget_bytes();
         self.capture = self.capture.wrapping_add(1);
         self.time = frames
             .first()
@@ -555,6 +576,7 @@ impl RenderFeature3d for GpuParticles {
         self.meshes.prune();
         self.images.prune();
         if let Some(gpu) = &mut self.gpu {
+            gpu.budget.set_limit(self.gpu_limit);
             gpu.collision.prune(&self.collision);
             gpu.compact_indices.prune(self.capture);
             let mut hidden = Vec::new();
@@ -611,9 +633,15 @@ impl RenderFeature3d for GpuParticles {
                 });
                 true
             });
-            retain_hidden(&mut hidden, &mut self.live_streams, |entity| {
-                gpu.emitters.remove(&entity);
-            });
+            retain_hidden(
+                &mut hidden,
+                &mut self.live_streams,
+                &budget,
+                gpu.budget.used(),
+                |entity| {
+                    gpu.emitters.remove(&entity);
+                },
+            );
             gpu.events
                 .retain(|stream, _| self.live_streams.contains(stream));
         }
@@ -652,9 +680,9 @@ impl RenderFeature3d for GpuParticles {
         if self.gpu.as_ref().is_some_and(|gpu| gpu.device != *device) {
             self.gpu = None;
         }
-        let gpu = self
-            .gpu
-            .get_or_insert_with(|| DeviceParticles::new(device, context.pipeline_cache()));
+        let gpu = self.gpu.get_or_insert_with(|| {
+            DeviceParticles::new(device, context.pipeline_cache(), self.gpu_limit)
+        });
         if gpu.fields.is_none() {
             gpu.fields = Some(interactions::FieldsGpu::new(context, &gpu.budget)?);
         }
@@ -1605,7 +1633,11 @@ impl DeviceParticles {
         Ok(())
     }
 
-    fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        limit: u64,
+    ) -> Self {
         let sampler = |address_mode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(LABEL),
@@ -1635,7 +1667,7 @@ impl DeviceParticles {
             ribbon_layout: None,
             compute: Default::default(),
             fields: None,
-            budget: GpuByteBudget::new(256 << 20),
+            budget: GpuByteBudget::new(limit),
             pending_views: Vec::new(),
             events: HashMap::new(),
             resetting: Default::default(),
@@ -2104,8 +2136,6 @@ struct Storage {
     indirect: PoolBuffer,
     ranks: PoolBuffer,
 }
-
-const HIDDEN_LIMIT: u64 = 32 << 20;
 
 // Maintenance runs even for emitters excluded from all view demands.
 fn pool_policy(world: &World, entity: Entity, age: u64) -> Option<bool> {
