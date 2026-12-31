@@ -32,12 +32,35 @@ impl AssetServer {
         reference: AssetProductRef,
         cancel: crate::SegmentCancellation,
     ) -> impl std::future::Future<Output = Result<(), AssetLoadError>> + Send + use<> {
+        self.prefetch_prioritized(
+            reference,
+            cancel,
+            self.io.order(super::IoPriority::Normal),
+            false,
+        )
+    }
+
+    #[cfg(feature = "cooked-portable")]
+    pub(super) fn prefetch_prioritized(
+        &self,
+        reference: AssetProductRef,
+        cancel: crate::SegmentCancellation,
+        order: super::io_scheduler::Order,
+        frame_bound: bool,
+    ) -> impl std::future::Future<Output = Result<(), AssetLoadError>> + Send + use<> {
         let source = self.runtime.source.clone();
+        let scheduler = self.io.clone();
+        let generation = self.runtime_source_generation();
         async move {
-            source
-                .ok_or(AssetError::MissingRuntimeSource)?
-                .request_product(reference, &cancel)
-                .await
+            let source = source.ok_or(AssetError::MissingRuntimeSource)?;
+            let _permit = scheduler
+                .prefetch(reference, &source, order, frame_bound, &cancel, generation)
+                .await?;
+            let result = source.request_product(reference, &cancel).await;
+            if cancel.is_cancelled() {
+                return Err(crate::SegmentError::Cancelled.into());
+            }
+            result
         }
     }
 
@@ -68,6 +91,15 @@ impl AssetServer {
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
         self.enqueue_product(reference, true, RequestMode::Load)
+    }
+
+    pub fn load_product_with_priority<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+        priority: super::IoPriority,
+    ) -> Result<Handle<T>, AssetError> {
+        self.check_product_loader(reference, true, TypeId::of::<T>(), type_name::<T>())?;
+        self.enqueue_attempt(reference, RequestMode::Load, false, priority)
     }
 
     /// Whether a decode deferred on a cold source product can now make progress.
@@ -184,6 +216,16 @@ impl AssetServer {
             return Err(AssetError::MissingLoader(type_name::<T>()));
         }
         let backend = source.backend();
+        if let Some(kind) = backend.import_kind(reference) {
+            if let Some(actual) = kind.filter(|&actual| actual != expected) {
+                return Err(AssetError::WrongRuntimeProductKind {
+                    reference,
+                    expected,
+                    actual,
+                });
+            }
+            return self.validate_product_type::<T>(reference);
+        }
         let actual = backend
             .product_kind(reference)
             .map_err(|error| error.into_kind_request(reference))?;
@@ -258,9 +300,21 @@ impl AssetServer {
                 || check_kind
                 || source.backend().has_verified_product_kinds())
         {
-            source
-                .backend()
-                .validate_product_kind(reference, expected)?;
+            if expected != NpakEntryKind::Video
+                && let Some(kind) = source.backend().import_kind(reference)
+            {
+                if let Some(actual) = kind.filter(|&actual| actual != expected) {
+                    return Err(AssetError::WrongRuntimeKind {
+                        id: reference.source_id(),
+                        expected,
+                        actual,
+                    });
+                }
+            } else {
+                source
+                    .backend()
+                    .validate_product_kind(reference, expected)?;
+            }
         }
         Ok(())
     }
@@ -270,11 +324,12 @@ impl AssetServer {
         reference: AssetProductRef,
         mode: RequestMode,
     ) -> Result<Handle<T>, AssetError> {
-        self.enqueue_attempt(reference, mode, false)
+        self.enqueue_attempt(reference, mode, false, super::IoPriority::Normal)
     }
 
     pub(crate) fn retain_standalone(&mut self, id: AssetHandleId) {
         self.runtime.managed_only.remove(&id);
+        self.runtime.touched.insert(id);
     }
 
     pub(super) fn enqueue_managed<T: Asset>(
@@ -282,11 +337,12 @@ impl AssetServer {
         reference: AssetProductRef,
         check: bool,
         joining: bool,
+        priority: super::IoPriority,
     ) -> Result<Handle<T>, AssetError> {
         if check {
             self.check_product_loader(reference, true, TypeId::of::<T>(), type_name::<T>())?;
         }
-        self.enqueue_attempt(reference, RequestMode::RetryInitial, !joining)
+        self.enqueue_attempt(reference, RequestMode::RetryInitial, !joining, priority)
     }
 
     fn enqueue_attempt<T: Asset>(
@@ -294,6 +350,7 @@ impl AssetServer {
         reference: AssetProductRef,
         mode: RequestMode,
         managed: bool,
+        priority: super::IoPriority,
     ) -> Result<Handle<T>, AssetError> {
         let handle = self.reserve_product(reference)?;
         let id = handle.id();
@@ -303,14 +360,17 @@ impl AssetServer {
             self.runtime.managed_only.insert(id, reference);
         }
         let requests = &mut self.runtime.requests;
-        let mode = requests
-            .get(&id)
-            .map_or(mode, |queued| mode.max(queued.mode));
+        let mut order = self.io.order(priority);
+        let mode = requests.get(&id).map_or(mode, |queued| {
+            order.merge(queued.order);
+            mode.max(queued.mode)
+        });
         requests.insert(
             id,
             Request {
                 reference,
                 handle: id,
+                order,
                 asset_type: TypeId::of::<T>(),
                 requested_at: AssetStates::removal_epoch(),
                 source_generation: self.runtime.source_generation,
@@ -339,9 +399,25 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<AssetHandleId, AssetError> {
-        self.dependency_loader(reference)?
-            .0
-            .request(self, reference)
+        // Untyped requests need the Rust type before they can return a handle.
+        // Resolve known primary kinds directly and admit only an unavoidable import.
+        let source = self
+            .runtime_source()
+            .ok_or(AssetError::MissingRuntimeSource)?;
+        let loader = match source.backend().import_kind(reference) {
+            Some(Some(kind)) => self.runtime.registry.kind_loader(kind)?,
+            Some(None) => {
+                let bytes = super::io_scheduler::charge(source, reference);
+                let _permit = self
+                    .io
+                    .admit(reference, bytes, None)
+                    .and_then(|permit| permit.ok_or(AssetLoadError::IoBusy { reference }))
+                    .map_err(|error| error.into_kind_request(reference))?;
+                self.dependency_loader(reference)?
+            }
+            None => self.dependency_loader(reference)?,
+        };
+        loader.0.request(self, reference)
     }
 
     pub(super) fn dependency_loader(
@@ -370,14 +446,38 @@ impl AssetServer {
 pub(super) fn load_sync<T>(
     world: &mut World,
     refresh: bool,
+    reference: AssetProductRef,
+    typed: Option<TypeId>,
     request_load: impl FnOnce(&mut AssetServer) -> Result<T, AssetError>,
     handle_id: impl FnOnce(&T) -> AssetHandleId,
 ) -> Result<T, AssetLoadError> {
     publication_states(world)?;
+    let mut admitted = None;
     let (result, request, source, loader, registry) = {
         let mut server = world
             .get_resource_mut::<AssetServer>()
             .ok_or(AssetLoadError::MissingPlugin)?;
+        // For a first synchronous claim, validate imported kinds under the same
+        // permit as the decode. A mismatch must not claim the UUID.
+        if let Some(source) = server.runtime_source()
+            && source.backend().import_kind(reference).is_some()
+            && (typed.is_none() || server.product_handle_id(reference).is_none())
+        {
+            let bytes = super::io_scheduler::charge(source, reference);
+            admitted = server.io.admit(reference, bytes, None)?;
+            if admitted.is_some() {
+                if let Some(expected) = typed
+                    .and_then(|ty| server.runtime.registry.loaders.get(&ty))
+                    .and_then(|loader| loader.0.cooked_kind())
+                {
+                    source
+                        .backend()
+                        .validate_product_kind(reference, expected)?;
+                }
+            } else if typed.is_none() {
+                return Err(AssetLoadError::IoBusy { reference });
+            }
+        }
         let result = request_load(&mut server)?;
         let handle = handle_id(&result);
         let runtime = &mut server.runtime;
@@ -406,32 +506,81 @@ pub(super) fn load_sync<T>(
     } else {
         request
     };
+    let scheduler = world.resource::<AssetServer>().io.clone();
     if !request.current_or_requeue(world) {
+        scheduler.release_reservation(request.order);
         return Err(crate::AssetStateError::StaleCommit { id: handle }.into());
     }
-    if already_settled(world, request, &loader)? {
+    let settled = already_settled(world, request, &loader);
+    if !matches!(settled, Ok(false)) {
+        scheduler.release_reservation(request.order);
+        settled?;
+        crate::residency::touch(world, handle);
         return Ok(result);
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-    let task = take_current(world, handle).filter(|_| !refresh);
-    let resident = super::is_runtime_asset_resident(world, handle);
-    world
-        .resource_mut::<AssetStates>()
-        .set_loading(handle, resident);
-    #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-    let outcome = task
+    let completed = take_current(world, handle)
         .map(nara_app::tasks::block_on)
         .filter(|_outcome| {
+            if refresh {
+                return false;
+            }
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             if let Some(project) = &_outcome.project {
                 return project.check_current().is_ok() && !project.is_pending(world);
             }
             true
-        })
-        .unwrap_or_else(|| loader.0.read(request, &source, &registry));
+        });
     #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
-    let outcome = loader.0.read(request, &source, &registry);
-    finish(world, request, outcome)?;
+    let completed = None;
+    let outcome = if let Some(completed) = completed {
+        completed
+    } else {
+        let admission = super::catch_asset_load(request.reference, || {
+            if admitted.is_some() {
+                return Ok(admitted);
+            }
+            let charge = super::io_scheduler::charge(&source, request.reference);
+            world
+                .resource::<AssetServer>()
+                .io
+                .admit(request.reference, charge, None)
+        });
+        match admission {
+            Ok(Some(permit)) => loader.0.read(request, &source, &registry, permit),
+            Ok(None) => {
+                requeue(world, request);
+                return Err(AssetLoadError::IoBusy {
+                    reference: request.reference,
+                });
+            }
+            Err(error) => super::LoadOutcome::failed(error),
+        }
+    };
+    scheduler.release_reservation(request.order);
+    let resident = super::is_runtime_asset_resident(world, handle);
+    world
+        .resource_mut::<AssetStates>()
+        .set_loading(handle, resident);
+    if let Err(error) = finish(world, request, outcome) {
+        // A managed subscriber may be waiting on the same queued request.
+        if let AssetLoadError::IoAdmission {
+            reference,
+            estimated_bytes,
+            limits,
+        } = error
+        {
+            world.resource_mut::<AssetStates>().record_load_error(
+                handle,
+                AssetLoadError::IoAdmission {
+                    reference,
+                    estimated_bytes,
+                    limits,
+                },
+            );
+        }
+        return Err(error);
+    }
     Ok(result)
 }
 
@@ -529,6 +678,18 @@ pub(super) fn take_current(world: &mut World, handle: AssetHandleId) -> Option<J
     .then_some(load.task)
 }
 
+pub(super) fn mark_queued_reload(world: &mut World, handle: AssetHandleId) {
+    if world
+        .resource::<AssetStates>()
+        .state(handle)
+        .is_some_and(|s| matches!(s.load_state(), LoadState::Removed))
+    {
+        world
+            .resource_mut::<AssetStates>()
+            .set_loading(handle, false);
+    }
+}
+
 pub(super) fn requeue(world: &mut World, mut request: Request) {
     if !world
         .resource::<AssetStates>()
@@ -536,13 +697,17 @@ pub(super) fn requeue(world: &mut World, mut request: Request) {
     {
         return;
     }
+    mark_queued_reload(world, request.handle);
     let mut server = world.resource_mut::<AssetServer>();
     request.source_generation = server.runtime_source_generation();
     server
         .runtime
         .requests
         .entry(request.handle)
-        .and_modify(|queued| queued.mode = queued.mode.max(request.mode))
+        .and_modify(|queued| {
+            queued.mode = queued.mode.max(request.mode);
+            queued.order.merge(request.order);
+        })
         .or_insert(request);
 }
 
@@ -566,13 +731,14 @@ pub(super) fn spawn(
     source: RuntimeAssetSource,
     loader: RegisteredLoader,
     registry: AssetLoaderRegistry,
+    permit: super::io_scheduler::Permit,
 ) {
     let version = world
         .resource::<AssetStates>()
         .version(request.handle)
         .unwrap_or(AssetVersion::ZERO);
     let slot = loader.0.slot_snapshot(world, request.handle);
-    let task = io_pool().spawn(async move { loader.0.read(request, &source, &registry) });
+    let task = io_pool().spawn(async move { loader.0.read(request, &source, &registry, permit) });
     let mut pending = world.resource_mut::<PendingLoads>();
     pending.loads.insert(
         request.handle,

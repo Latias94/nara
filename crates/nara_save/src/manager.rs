@@ -765,7 +765,7 @@ pub enum SaveSlotStatus {
 impl SaveSlotStatus {
     fn from_error(error: &SaveError) -> Self {
         match error {
-            SaveError::PermissionDenied | SaveError::QuotaExceeded => {
+            SaveError::PermissionDenied | SaveError::QuotaExceeded { .. } => {
                 Self::ReadOnly(error.to_string())
             }
             _ => Self::Error(error.to_string()),

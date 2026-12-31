@@ -396,6 +396,11 @@ impl<B: SaveBackend> SaveStore<B> {
             .map(|slot| slot.with_limits(self.limits)))
     }
 
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
     pub const fn backend(&self) -> &B {
         &self.backend
     }

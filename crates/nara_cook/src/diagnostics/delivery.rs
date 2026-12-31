@@ -106,6 +106,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::AssetBuildManifest(_) => ("asset_build_manifest", "cook"),
             #[cfg(feature = "3d")]
             Delivery::PsoManifest(_) => ("pso_manifest", "cook"),
+            Delivery::InsufficientSpace { .. } => ("insufficient-space", "cook"),
             Delivery::Io(_) => ("io", "cook"),
         };
         let mut diagnostic = Self::new(

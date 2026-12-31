@@ -166,3 +166,87 @@ pub(super) fn write_archive(
     file.sync_all()?;
     Ok(file.metadata()?.len())
 }
+
+// Use a conservative cluster size for removable media and large NTFS volumes.
+// Round each file independently, including a directory entry for empty files.
+pub(super) fn allocation(bytes: u64) -> u64 {
+    aligned(bytes, 64 << 10)
+}
+
+fn aligned(bytes: u64, unit: u64) -> u64 {
+    bytes.max(1).div_ceil(unit).saturating_mul(unit)
+}
+
+#[test]
+fn allocation_rounds_each_small_file_before_adding_the_batch() {
+    for unit in [4096, 65536] {
+        assert_eq!(
+            (0..2000).map(|len| aligned(len, unit)).sum::<u64>(),
+            2000 * unit
+        );
+        assert_eq!(aligned(unit, unit), unit);
+        assert_eq!(aligned(unit + 1, unit), 2 * unit);
+        assert_eq!(aligned(u64::MAX, unit), u64::MAX);
+    }
+}
+
+// Keep public options independent of the host's filesystem probe.
+pub(super) fn check_output_space(
+    destination: &Path,
+    required_bytes: u64,
+    probe: impl FnOnce(&Path) -> io::Result<Option<u64>>,
+) -> Result<(), DeliveryError> {
+    if let Some(available_bytes) = probe(destination)?
+        && available_bytes < required_bytes
+    {
+        return Err(DeliveryError::InsufficientSpace {
+            path: destination.to_owned(),
+            required_bytes,
+            available_bytes,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn preflight_export(
+    destination: &Path,
+    packs: u64,
+    static_files: u64,
+    executable: Option<u64>,
+) -> Result<(), DeliveryError> {
+    let remaining = packs
+        .saturating_add(static_files)
+        .saturating_add(executable.map_or(0, allocation));
+    preflight(destination, remaining)
+}
+
+pub(super) fn preflight(destination: &Path, required_bytes: u64) -> Result<(), DeliveryError> {
+    #[cfg(test)]
+    if let Some(limit) = SPACE_LIMIT.get() {
+        return check_output_space(destination, required_bytes, |_| Ok(Some(limit)));
+    }
+    check_output_space(destination, required_bytes, nara_core::fs::available_space)
+}
+
+#[cfg(test)]
+thread_local! { pub(super) static SPACE_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
+
+#[test]
+fn probes_the_requested_volume_and_permits_unknown_capacity() {
+    let probe = |path: &Path| {
+        Ok(if path == Path::new("cook") {
+            Some(1024)
+        } else {
+            Some(511)
+        })
+    };
+    check_output_space(Path::new("cook"), 1024, probe).unwrap();
+    assert!(matches!(
+        check_output_space(Path::new("export"), 512, probe),
+        Err(DeliveryError::InsufficientSpace {
+            available_bytes: 511,
+            ..
+        })
+    ));
+    check_output_space(Path::new("unknown"), u64::MAX, |_| Ok(None)).unwrap();
+}

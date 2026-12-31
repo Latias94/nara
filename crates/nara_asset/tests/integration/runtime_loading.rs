@@ -170,6 +170,25 @@ fn development_import_shares_a_cacheable_bundle_and_refreshes_exact_products() {
         "test",
     )
     .unwrap();
+    // Even a named product cannot trigger an import before admission.
+    let (mut denied, _) = app(source.clone());
+    let mut server = denied.world_mut().unwrap().resource_mut::<AssetServer>();
+    server.set_io_limits(nara_asset::IoLimits {
+        max_in_flight_reads: 0,
+        ..Default::default()
+    });
+    assert!(server.load_product_dependency(aux).is_err());
+    let rejected = server.load_product::<Text>(aux).unwrap();
+    denied.update().unwrap();
+    assert!(matches!(
+        denied
+            .world()
+            .resource::<AssetStates>()
+            .load_error(rejected.id())
+            .as_deref(),
+        Some(AssetLoadError::IoAdmission { .. })
+    ));
+    assert_eq!(imports.load(Ordering::Relaxed), 0);
     let backend = source.backend();
     assert_eq!(
         backend.kind(primary.source_id()).unwrap(),
@@ -854,4 +873,395 @@ fn idle_asset_updates_do_not_bump_asset_server_change_tick() {
         );
     }
     assert_eq!(hits.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn prioritized_requests_coalesce_and_oversize_fails_without_reading() {
+    use nara_asset::{AssetProductRef, IoLimits, IoPriority};
+    let (mut app, hits) = app(memory(b"hello"));
+    let mut server = app.world_mut().unwrap().resource_mut::<AssetServer>();
+    server.set_io_limits(IoLimits {
+        max_in_flight_reads: 1,
+        max_in_flight_bytes: 4,
+    });
+    let product = AssetProductRef::primary(MAIN.parse().unwrap());
+    let handle = server
+        .load_product_with_priority::<Text>(product, IoPriority::Low)
+        .unwrap();
+    assert_eq!(
+        handle,
+        server
+            .load_product_with_priority::<Text>(product, IoPriority::Critical)
+            .unwrap()
+    );
+    assert_eq!(server.io_scheduler_stats().queued_requests, 1);
+    update_until_settled(&mut app, handle);
+    let error = app
+        .world()
+        .resource::<AssetStates>()
+        .load_error(handle.id())
+        .unwrap();
+    assert!(matches!(
+        *error,
+        AssetLoadError::IoAdmission {
+            estimated_bytes: 5,
+            ..
+        }
+    ));
+    let stats = app.world().resource::<AssetServer>().io_scheduler_stats();
+    assert_eq!(stats.rejected_requests, 1);
+    assert_eq!(
+        (
+            stats.in_flight_reads,
+            stats.queued_requests,
+            hits.load(Ordering::Relaxed)
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn queued_managed_cancellation_preserves_other_consumers_and_standalone_demand() {
+    use nara_asset::{AssetProductRef, AssetRequests, IoPriority};
+    for mode in 0..3 {
+        let (mut app, hits) = app(memory(b"hello"));
+        let key = AssetProductRef::primary(MAIN.parse().unwrap());
+        let mut requests = app.world_mut().unwrap().resource_mut::<AssetRequests>();
+        let first = requests.request_product_with_priority::<Text>(key, IoPriority::Low);
+        let _other = (mode == 1).then(|| requests.request_product::<Text>(key));
+        app.update().unwrap();
+        let handle = app
+            .world()
+            .resource::<AssetServer>()
+            .get_product_handle::<Text>(key)
+            .unwrap();
+        if mode == 2 {
+            assert_eq!(request(&mut app), handle);
+        }
+        drop(first);
+        if mode == 0 {
+            app.update().unwrap();
+            let stats = app.world().resource::<AssetServer>().io_scheduler_stats();
+            assert_eq!((stats.cancelled_requests, stats.queued_requests), (1, 0));
+            assert_eq!(hits.load(Ordering::Relaxed), 0);
+        } else {
+            update_until_settled(&mut app, handle);
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[test]
+fn cpu_pressure_protects_pins_touch_frame_and_newer_values_then_restores_baseline() {
+    use nara_asset::{AssetProductRef, AssetResidencyPolicy, MemoryLedgerResource};
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+    for replace in [false, true] {
+        let (mut app, hits) = app(memory(b"hello"));
+        let ledger = MemoryLedger::new(MemoryCeilingProfile::MinimalTest);
+        app.insert_resource(MemoryLedgerResource::new(ledger.clone()))
+            .unwrap();
+        let baseline = AssetResidencyPolicy {
+            bytes: Some((1024, 512)),
+            count: None,
+            grace_frames: 12,
+        };
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<AssetServer>()
+            .set_residency_policy(baseline);
+        let id = MAIN.parse().unwrap();
+        let pressure = ledger
+            .try_reserve(MemoryDomain::CpuAudioPcm, 60 << 20)
+            .unwrap();
+        let handle = load_asset_sync::<Text>(app.world_mut().unwrap(), id).unwrap();
+        app.update().unwrap();
+        assert!(app.world().resource::<Assets<Text>>().contains(handle));
+        let pin = app
+            .world()
+            .resource::<AssetServer>()
+            .acquire_lease(AssetProductRef::primary(id));
+        app.update().unwrap();
+        assert!(app.world().resource::<Assets<Text>>().contains(handle));
+        drop(pin);
+        if replace {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<Assets<Text>>()
+                .insert(handle, Text(vec![42]));
+        }
+        app.update().unwrap();
+        assert_eq!(
+            app.world().resource::<Assets<Text>>().contains(handle),
+            replace
+        );
+        drop(pressure);
+        app.update().unwrap();
+        assert_eq!(
+            app.world().resource::<AssetServer>().residency_policy(),
+            baseline
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        if !replace {
+            assert_eq!(
+                load_asset_sync::<Text>(app.world_mut().unwrap(), id).unwrap(),
+                handle
+            );
+            assert_eq!(hits.load(Ordering::Relaxed), 2);
+        }
+    }
+}
+
+#[test]
+fn real_dispatch_uses_fifo_within_priority_even_when_handles_are_reversed() {
+    use nara_asset::{AssetProductRef, IoLimits, IoPriority::*};
+    let mut memory = MemoryAssetSource::new();
+    memory
+        .insert(&asset_id_path(DEPENDENCY.parse().unwrap()), b" world")
+        .unwrap();
+    let ids: Vec<_> = (3..=7)
+        .map(|n| format!("0193a100-1111-7000-8000-{n:012}").parse().unwrap())
+        .collect();
+    for &id in &ids {
+        memory.insert(&asset_id_path(id), b"hello").unwrap();
+    }
+    let (mut app, hits) = app(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        memory,
+    ));
+    let mut server = app.world_mut().unwrap().resource_mut::<AssetServer>();
+    server.set_io_limits(IoLimits {
+        max_in_flight_reads: 1,
+        max_in_flight_bytes: 100,
+    });
+    for &id in ids.iter().rev() {
+        server
+            .reserve_product::<Text>(AssetProductRef::primary(id))
+            .unwrap();
+    }
+    let handles: Vec<_> = ids
+        .into_iter()
+        .zip([Low, Normal, High, Critical, Critical])
+        .map(|(id, priority)| {
+            server
+                .load_product_with_priority::<Text>(AssetProductRef::primary(id), priority)
+                .unwrap()
+        })
+        .collect();
+    // Join each selected decode before advancing the epoch, independent of worker speed.
+    for (step, index) in [3, 4, 2, 1, 0].into_iter().enumerate() {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<AssetServer>()
+                .io_scheduler_stats()
+                .queued_requests,
+            4 - step
+        );
+        let id = app
+            .world()
+            .resource::<AssetServer>()
+            .stable_id(handles[index].id())
+            .unwrap();
+        assert_eq!(
+            load_asset_sync::<Text>(app.world_mut().unwrap(), id).unwrap(),
+            handles[index]
+        );
+    }
+    let order: Vec<_> = app
+        .world()
+        .resource::<AssetEvents>()
+        .iter()
+        .map(|event| event.id())
+        .collect();
+    assert_eq!(
+        order,
+        [
+            handles[3].id(),
+            handles[4].id(),
+            handles[2].id(),
+            handles[1].id(),
+            handles[0].id()
+        ]
+    );
+    assert_eq!(hits.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn synchronous_admission_failure_reaches_the_waiting_managed_ticket() {
+    use nara_asset::{AssetRequestStatus, AssetRequests, IoLimits};
+    let (mut app, hits) = app(memory(b"hello"));
+    let id = MAIN.parse().unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<AssetServer>().set_io_limits(IoLimits {
+        max_in_flight_reads: 1,
+        max_in_flight_bytes: 4,
+    });
+    let ticket = world.resource_mut::<AssetRequests>().request::<Text>(id);
+    app.update().unwrap();
+    assert!(matches!(
+        load_asset_sync::<Text>(app.world_mut().unwrap(), id),
+        Err(AssetLoadError::IoAdmission {
+            estimated_bytes: 5,
+            ..
+        })
+    ));
+    app.update().unwrap();
+    assert!(matches!(ticket.status(), AssetRequestStatus::Failed(err)
+        if matches!(*err.source, AssetLoadError::IoAdmission { estimated_bytes: 5, .. })));
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        app.world()
+            .resource::<AssetServer>()
+            .io_scheduler_stats()
+            .rejected_requests,
+        1
+    );
+}
+
+#[test]
+fn elevated_pressure_uses_lru_and_preserves_same_frame_cache_hits() {
+    use nara_asset::{AssetProductRef, AssetResidencyPolicy, MemoryLedgerResource};
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+    let first = MAIN.parse().unwrap();
+    let second = "0193a100-1111-7000-8000-000000000003".parse().unwrap();
+    let mut source = files(b"hello");
+    source.insert(&asset_id_path(second), b"other").unwrap();
+    let (mut app, hits) = app(RuntimeAssetSource::from_memory(
+        RuntimeAssetMode::Source,
+        source,
+    ));
+    let baseline = AssetResidencyPolicy {
+        bytes: None,
+        count: Some((4, 4)),
+        grace_frames: 0,
+    };
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .set_residency_policy(baseline);
+    let a = load_asset_sync::<Text>(app.world_mut().unwrap(), first).unwrap();
+    app.update().unwrap();
+    let b = load_asset_sync::<Text>(app.world_mut().unwrap(), second).unwrap();
+    app.update().unwrap();
+    assert!(app.world().resource::<Assets<Text>>().contains(a));
+    let ledger = MemoryLedger::new(MemoryCeilingProfile::MinimalTest);
+    let _pressure = ledger
+        .try_reserve(MemoryDomain::CpuAudioPcm, 50 << 20)
+        .unwrap();
+    app.insert_resource(MemoryLedgerResource::new(ledger))
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_scope(|world, mut server: nara_ecs::Mut<AssetServer>| {
+            assert_eq!(
+                server
+                    .get_or_load_product(
+                        AssetProductRef::primary(first),
+                        world.get_resource::<Assets<Text>>(),
+                        world.get_resource::<AssetStates>()
+                    )
+                    .unwrap(),
+                a
+            );
+        });
+    for _ in 0..4 {
+        app.update().unwrap();
+        let assets = app.world().resource::<Assets<Text>>();
+        assert!(assets.contains(a));
+        assert!(!assets.contains(b));
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn embedded_dependency_extends_the_root_byte_charge_without_another_slot() {
+    for limit in [5, 11] {
+        let (mut app, _) = app(memory(b"hello"));
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<AssetServer>()
+            .set_io_limits(nara_asset::IoLimits {
+                max_in_flight_reads: 1,
+                max_in_flight_bytes: limit,
+            });
+        let result = load_asset_sync::<Text>(world, MAIN.parse().unwrap());
+        if limit == 5 {
+            assert!(matches!(
+                result,
+                Err(AssetLoadError::IoAdmission {
+                    estimated_bytes: 11,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(
+                world
+                    .resource::<Assets<Text>>()
+                    .get(result.unwrap())
+                    .unwrap()
+                    .0,
+                b"hello world"
+            );
+        }
+        let stats = world.resource::<AssetServer>().io_scheduler_stats();
+        assert_eq!((stats.in_flight_reads, stats.in_flight_bytes), (0, 0));
+    }
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn dropped_managed_worker_cannot_publish_or_restart_on_remount() {
+    use nara_asset::{AssetProductRef, AssetRequests};
+    let (mut app, hits) = app(memory(b"hello"));
+    let key = AssetProductRef::primary(MAIN.parse().unwrap());
+    let ticket = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetRequests>()
+        .request_product::<Text>(key);
+    app.update().unwrap();
+    app.update().unwrap();
+    let handle = app
+        .world()
+        .resource::<AssetServer>()
+        .get_product_handle::<Text>(key)
+        .unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .load_state(),
+        &LoadState::Loading
+    );
+    drop(ticket);
+    app.set_asset_source(memory(b"changed")).unwrap();
+    app.update().unwrap();
+    let server = app.world().resource::<AssetServer>();
+    assert_eq!(server.io_scheduler_stats().queued_requests, 0);
+    assert!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .is_none()
+    );
+    assert!(!app.world().resource::<Assets<Text>>().contains(handle));
+    assert!(hits.load(Ordering::Relaxed) <= 1);
+}
+
+#[test]
+fn typed_residency_includes_embedded_payload_bytes() {
+    let (mut app, _) = app(memory(b"hello"));
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<AssetServer>()
+        .set_residency_policy(nara_asset::AssetResidencyPolicy {
+            bytes: Some((10, 5)),
+            count: None,
+            grace_frames: 0,
+        });
+    let handle = load_asset_sync::<Text>(world, MAIN.parse().unwrap()).unwrap();
+    app.update().unwrap();
+    app.update().unwrap();
+    assert!(!app.world().resource::<Assets<Text>>().contains(handle));
 }

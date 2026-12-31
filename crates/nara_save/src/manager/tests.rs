@@ -183,6 +183,26 @@ mod native {
     }
 
     #[test]
+    fn quota_events_include_new_shortfalls_and_deduplicate_idle_polls() {
+        let key = config().slot;
+        let mut view = session::SaveView::<Progress>::default();
+        let mut worker = session::SaveView {
+            status: SaveSlotStatus::ReadOnly("quota".into()),
+            request_state: SaveRequestState::Rejected("quota".into()),
+            ..Default::default()
+        };
+        for (required, available) in [(100, 30), (120, 10)] {
+            worker.quota = Some((Some(required), Some(available)));
+            view.publish(&key, &mut worker, false);
+            view.publish(&key, &mut worker, false);
+            assert!(
+                matches!(view.events.pop_front(),Some(SaveLifecycleEvent::Failed(_,failure)) if failure.quota_exceeded && failure.required_bytes==Some(required) && failure.available_bytes==Some(available))
+            );
+            assert!(view.events.is_empty());
+        }
+    }
+
+    #[test]
     fn latest_unconsumed_failure_survives_bounded_history() {
         let mut view = session::SaveView::<Progress>::default();
         let key = config().slot;
@@ -266,7 +286,7 @@ mod native {
         assert_eq!(manager.readiness().pending_slots, 1);
         assert!(matches!(
             manager.get_mut("one").unwrap().flush_blocking(),
-            Err(SaveError::QuotaExceeded)
+            Err(SaveError::QuotaExceeded { .. })
         ));
         assert_eq!(manager.readiness().failed_slots, 1);
         assert!(manager.readiness().has_failures());
@@ -274,7 +294,13 @@ mod native {
         assert_eq!(manager.readiness().persistence, SavePersistence::ReadOnly);
         assert!(
             matches!(manager.drain_events().collect::<Vec<_>>().as_slice(),
-            [SaveLifecycleEvent::Failed(key, SaveFailure{status: SaveSlotStatus::ReadOnly(_), request_state: SaveRequestState::Rejected(_)})]
+            [SaveLifecycleEvent::Failed(key, SaveFailure {
+                quota_exceeded: true,
+                required_bytes: None,
+                available_bytes: None,
+                status: SaveSlotStatus::ReadOnly(_),
+                request_state: SaveRequestState::Rejected(_),
+            })]
             if key.as_str() == "one")
         );
         manager
@@ -812,7 +838,7 @@ mod native {
                         false
                     )
                     .await,
-                Err(SaveError::QuotaExceeded)
+                Err(SaveError::QuotaExceeded { .. })
             ));
             assert_eq!(session.view.snapshot.as_deref(), Some(&Progress::new(1, 9)));
 

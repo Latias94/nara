@@ -127,6 +127,35 @@ impl ProductOverlay {
 }
 
 impl RuntimeAssetBackend for ProductOverlay {
+    fn import_kind(&self, reference: AssetProductRef) -> Option<Option<NpakEntryKind>> {
+        if self.overrides.contains_key(&reference) {
+            return None;
+        }
+        let primary = self.primary.backend();
+        if let Some(kind) = primary.import_kind(reference) {
+            return Some(kind);
+        }
+        let fallback = self.fallback.as_ref()?.backend().import_kind(reference)?;
+        match primary.product_kind(reference) {
+            Ok(Some(_)) => None,
+            Err(AssetLoadError::NotFound { reference: key }) if key == reference => Some(fallback),
+            Ok(None) => Some(None),
+            Err(_) => None,
+        }
+    }
+
+    fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+        if let Some((_, bytes)) = self.overrides.get(&product) {
+            return Some((bytes.len() as u64).max(1));
+        }
+        if self.primary.backend().import_kind(product).is_some() {
+            return None;
+        }
+        self.source_for_kind(product)
+            .ok()?
+            .estimated_read_bytes(product)
+    }
+
     fn mode(&self) -> RuntimeAssetMode {
         self.primary.backend().mode()
     }
@@ -447,6 +476,7 @@ impl RuntimeAssetBackend for ProductOverlay {
         let fallback = self
             .fallback
             .as_ref()
+            .filter(|fallback| !Arc::ptr_eq(&self.primary.backend, &fallback.backend))
             .and_then(|fallback| fallback.maintain_residency(policy));
         merge_residency_stats(primary, fallback)
     }
@@ -547,6 +577,30 @@ mod distribution {
     }
 
     impl RuntimeAssetBackend for OverlayAssetBackend {
+        fn import_kind(&self, reference: AssetProductRef) -> Option<Option<NpakEntryKind>> {
+            // A lower layer's catalogue cannot establish the winning kind.
+            for (index, source) in self.candidates(reference).enumerate() {
+                if let Some(kind) = source.backend().import_kind(reference) {
+                    return Some(if index == 0 { kind } else { None });
+                }
+            }
+            None
+        }
+
+        fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+            self.lookup(product, |backend| {
+                if backend.import_kind(product).is_some() {
+                    return Ok(None);
+                }
+                if let AssetResidency::Missing(reference) = backend.residency(product, None) {
+                    return Err(AssetLoadError::NotFound { reference });
+                }
+                Ok(backend.estimated_read_bytes(product))
+            })
+            .ok()
+            .flatten()
+        }
+
         fn mode(&self) -> RuntimeAssetMode {
             self.base.backend().mode()
         }
@@ -786,9 +840,12 @@ mod distribution {
         }
 
         fn maintain_residency(&self, policy: AssetResidencyPolicy) -> Option<AssetResidencyStats> {
-            self.layers().fold(None, |acc, (source, _)| {
-                merge_residency_stats(acc, source.maintain_residency(policy))
-            })
+            let mut seen = std::collections::HashSet::new();
+            self.layers()
+                .filter(|(source, _)| seen.insert(std::sync::Arc::as_ptr(&source.backend)))
+                .fold(None, |acc, (source, _)| {
+                    merge_residency_stats(acc, source.maintain_residency(policy))
+                })
         }
     }
 }

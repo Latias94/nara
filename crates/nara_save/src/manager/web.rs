@@ -28,6 +28,10 @@ pub trait ManagedBackend: SaveBackend + Send + Sync + 'static {
     fn write_unavailable_reason(&self) -> Option<&SaveError> {
         None
     }
+    /// Refresh a failed quota probe without changing the selected storage.
+    fn retry_access(&mut self) -> crate::SaveFuture<'_, Result<(), SaveError>> {
+        Box::pin(async { Err(SaveError::PermissionDenied) })
+    }
     fn changed(&self) -> bool {
         false
     }
@@ -51,6 +55,9 @@ impl ManagedBackend for crate::IndexedDbSaveBackend {
     fn write_unavailable_reason(&self) -> Option<&SaveError> {
         Self::write_unavailable_reason(self)
     }
+    fn retry_access(&mut self) -> crate::SaveFuture<'_, Result<(), SaveError>> {
+        Box::pin(Self::retry_access(self))
+    }
     fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
         self.new_operation_id()
     }
@@ -63,6 +70,9 @@ impl ManagedBackend for ResilientWebSaveBackend {
     fn write_unavailable_reason(&self) -> Option<&SaveError> {
         Self::write_unavailable_reason(self)
     }
+    fn retry_access(&mut self) -> crate::SaveFuture<'_, Result<(), SaveError>> {
+        Box::pin(Self::retry_access(self))
+    }
     fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
         self.new_operation_id()
     }
@@ -73,8 +83,12 @@ impl ManagedBackend for ResilientWebSaveBackend {
 
 type Reopen<T, B> = fn(SaveManagerConfig<T>, Arc<str>, Option<B>) -> Work<T, B>;
 
+// Only an open failure has no session to return. Keep the session even on
+// failed access probes and indeterminate migrations.
+type Completed<T, B> = Result<(Session<T, B>, Result<(), SaveError>), SaveError>;
+
 struct Work<T, B> {
-    task: Task<Result<Session<T, B>, SaveError>>,
+    task: Task<Completed<T, B>>,
     may_write: bool,
     request: u64,
 }
@@ -94,6 +108,7 @@ pub struct WebSaveSlot<T, B = super::PlatformBackend> {
     pub(super) queued: Option<(Option<T>, u64)>,
     pub(super) retry_in: Duration,
     open_error: Option<SaveError>,
+    rejected_write: bool,
     reopen: Option<Reopen<T, B>>,
 }
 
@@ -154,6 +169,7 @@ impl<T: Schema> WebSaveSlot<T> {
             closing: false,
             write_wait: super::WriteWait::default(),
             open_error: None,
+            rejected_write: false,
             reopen: Some(Self::open),
         }
     }
@@ -169,13 +185,13 @@ impl<T: Schema> WebSaveSlot<T> {
                 Some(backend) => backend,
                 None => ResilientWebSaveBackend::open_namespace(config.namespace(), &role).await?,
             };
-            let reason = backend.write_unavailable_reason().map(ToString::to_string);
+            let reason = backend.write_unavailable_reason().cloned();
             let mut session = Session::new(&config, SaveStore::with_backend(backend));
             session.set_read_only_reason(reason);
-            let _ = session
+            let result = session
                 .advance(ResilientWebSaveBackend::new_operation_id, false)
                 .await;
-            Ok(session)
+            Ok((session, result))
         });
         Work {
             task,
@@ -202,10 +218,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         config: SaveManagerConfig<T>,
         store: SaveStore<B>,
     ) -> Result<Self, SaveError> {
-        let reason = store
-            .backend()
-            .write_unavailable_reason()
-            .map(ToString::to_string);
+        let reason = store.backend().write_unavailable_reason().cloned();
         let mut session = Session::new(&config, store);
         session.set_read_only_reason(reason);
         session.advance(ManagedBackend::operation_id, false).await?;
@@ -228,8 +241,97 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             closing: false,
             write_wait: super::WriteWait::default(),
             open_error: None,
+            rejected_write: false,
             reopen: None,
         }
+    }
+
+    /// Re-probe a quota-limited backend and reload this slot's baseline before accepting writes.
+    pub async fn retry_access(&mut self) -> Result<(), SaveError> {
+        if self.closing {
+            return Err(SaveError::Closing);
+        }
+        if self.task.is_some()
+            || self.queued.is_some()
+                && !self
+                    .idle
+                    .as_ref()
+                    .is_some_and(Session::suspended_checkpoint)
+        {
+            return Err(SaveError::SlotBusy);
+        }
+        let work = if let Some(error) = &self.open_error {
+            let Some(reopen) = self
+                .reopen
+                .filter(|_| matches!(error, SaveError::QuotaExceeded { .. }))
+            else {
+                return Err(error.clone());
+            };
+            reopen(self.config.clone(), self.role.clone(), None)
+        } else {
+            let session = self.idle.as_ref().ok_or(SaveError::SlotBusy)?;
+            if session.unsupported_database_version {
+                return Err(SaveError::UnsupportedDatabaseVersion);
+            }
+            let probe = match session
+                .read_only_reason
+                .as_ref()
+                .or_else(|| session.store.backend().write_unavailable_reason())
+            {
+                Some(SaveError::QuotaExceeded { .. }) => true,
+                Some(error) => return Err(error.clone()),
+                None if !session.store.backend().capabilities().writable => {
+                    return Err(SaveError::PermissionDenied);
+                }
+                None => false,
+            };
+            if session.has_pending_write() && !(probe && session.suspended_checkpoint()) {
+                return Err(SaveError::SlotBusy);
+            }
+            let may_write = session.has_pending_write() || self.config.migration.is_some();
+            let mut session = self.idle.take().ok_or(SaveError::SlotBusy)?;
+            let task = io_pool().spawn_local(async move {
+                if probe {
+                    if let Err(error) = session.store.backend_mut().retry_access().await {
+                        session.unsupported_database_version =
+                            matches!(error, SaveError::UnsupportedDatabaseVersion);
+                        if matches!(
+                            error,
+                            SaveError::QuotaExceeded { .. }
+                                | SaveError::PermissionDenied
+                                | SaveError::UnsupportedDatabaseVersion
+                        ) {
+                            session.set_read_only_reason(Some(error.clone()));
+                        }
+                        session.view.capabilities = Some(session.store.backend().capabilities());
+                        session.view.quota = super::session::quota_details(&error);
+                        session.view.status = SaveSlotStatus::from_error(&error);
+                        return Ok((session, Err(error)));
+                    }
+                    session.set_read_only_reason(None);
+                }
+                // A suspended submission goes through receipt and revision checks
+                // before any replay. Its operation ID is retained by the session.
+                let result = session.advance(ManagedBackend::operation_id, true).await;
+                Ok((session, result))
+            });
+            Work {
+                task,
+                may_write,
+                request: self.write_wait.request,
+            }
+        };
+        // Dropping this waiter leaves the complete operation attached for poll/close.
+        let work = self.task.insert(work);
+        let completed = (&mut work.task).await;
+        let result = match &completed {
+            Ok((session, result)) => result
+                .clone()
+                .and_then(|()| session.read_only_reason.clone().map_or(Ok(()), Err)),
+            Err(error) => Err(error.clone()),
+        };
+        self.finish_work(completed);
+        result
     }
 
     /// Observes completed I/O and drives retries. Drive with unscaled frame time.
@@ -254,41 +356,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                 }
                 return;
             };
-            let request = work.request;
-            self.task = None;
-            self.startup = None;
-            self.retry_in = RETRY_INTERVAL;
-            match result {
-                Ok(mut session) => {
-                    self.backend_name = session.store.backend().backend_name();
-                    let writable = !session.unsupported_database_version
-                        && session.store.backend().capabilities().writable;
-                    let reject_queued = !writable
-                        && session.pending_operation().is_none()
-                        && self.queued.take().is_some();
-                    if reject_queued {
-                        self.write_wait.complete(self.write_wait.request);
-                    } else if !session.has_pending_write() {
-                        self.write_wait.complete(request);
-                    }
-                    self.view
-                        .publish(&self.config.slot, &mut session.view, reject_queued);
-                    self.idle = Some(session);
-                    self.open_error = None;
-                }
-                Err(error) => {
-                    if !Self::retryable_open(&error) || (self.closing && self.queued.is_some()) {
-                        self.reject_open(error.to_string());
-                    } else if self.queued.is_some() {
-                        self.view.request_state = SaveRequestState::Retrying {
-                            reason: error.to_string(),
-                        };
-                    }
-                    self.view
-                        .transition(&self.config.slot, SaveSlotStatus::from_error(&error));
-                    self.open_error = Some(error);
-                }
-            }
+            self.finish_work(result);
         }
         if let Some(error) = &self.open_error {
             // Opening has no submitted transaction. A queued checkpoint cannot
@@ -307,7 +375,56 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         self.start_write();
     }
 
+    fn finish_work(&mut self, result: Completed<T, B>) {
+        let request = self.task.take().expect("completed work").request;
+        self.startup = None;
+        self.retry_in = RETRY_INTERVAL;
+        match result {
+            Ok((mut session, _)) => {
+                self.backend_name = session.store.backend().backend_name();
+                let writable = session.read_only_reason.is_none()
+                    && !session.unsupported_database_version
+                    && session.store.backend().capabilities().writable;
+                let reject_queued = !writable
+                    && session.pending_operation().is_none()
+                    && self.queued.take().is_some();
+                if reject_queued {
+                    self.write_wait.complete(self.write_wait.request);
+                } else if !session.has_pending_write() {
+                    self.write_wait.complete(request);
+                }
+                // Rejections before dispatch only exist in the outer view. An
+                // opening failure, by contrast, can be cleared by a refresh.
+                if self.rejected_write && session.pending_operation().is_none() {
+                    session
+                        .view
+                        .request_state
+                        .clone_from(&self.view.request_state);
+                }
+                self.view
+                    .publish(&self.config.slot, &mut session.view, reject_queued);
+                self.rejected_write |= reject_queued;
+                self.idle = Some(session);
+                self.open_error = None;
+            }
+            Err(error) => {
+                if !Self::retryable_open(&error) || (self.closing && self.queued.is_some()) {
+                    self.reject_open(error.to_string());
+                } else if self.queued.is_some() {
+                    self.view.request_state = SaveRequestState::Retrying {
+                        reason: error.to_string(),
+                    };
+                }
+                self.view.quota = super::session::quota_details(&error);
+                self.view
+                    .transition(&self.config.slot, SaveSlotStatus::from_error(&error));
+                self.open_error = Some(error);
+            }
+        }
+    }
+
     fn reject_open(&mut self, reason: String) {
+        self.rejected_write |= self.queued.is_some();
         self.queued = None;
         self.write_wait.complete(self.write_wait.request);
         self.view.request_state = SaveRequestState::Rejected(reason);
@@ -396,6 +513,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
     }
 
     pub(super) fn start_import(&mut self) {
+        self.rejected_write = false;
         self.write_wait.accept();
         self.retry_in = Duration::ZERO;
         self.start_write();
@@ -413,6 +531,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         {
             let error = SaveError::UnsupportedDatabaseVersion;
             if !self.has_pending_write() {
+                self.rejected_write = true;
                 self.view.request_state = SaveRequestState::Rejected(error.to_string());
             }
             return Err(error);
@@ -425,35 +544,48 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         {
             return Err(SaveError::SlotBusy);
         }
-        if self
-            .idle
-            .as_ref()
-            .is_some_and(|session| !session.store.backend().capabilities().writable)
+        if let Some(session) = &self.idle
+            && (session.read_only_reason.is_some()
+                || !session.store.backend().capabilities().writable)
         {
+            let error = session
+                .read_only_reason
+                .as_ref()
+                .or_else(|| session.store.backend().write_unavailable_reason())
+                .cloned()
+                .unwrap_or(SaveError::PermissionDenied);
             if !self.has_pending_write() {
-                self.view.request_state =
-                    SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
+                self.rejected_write = true;
+                self.view.request_state = SaveRequestState::Rejected(error.to_string());
             }
-            return Err(SaveError::PermissionDenied);
+            return Err(error);
         }
         if self.task.is_none()
             && self.idle.is_none()
             && !self.open_error.as_ref().is_some_and(Self::retryable_open)
         {
+            if let Some(error) = &self.open_error {
+                self.rejected_write = true;
+                self.view.request_state = SaveRequestState::Rejected(error.to_string());
+                return Err(error.clone());
+            }
             let message = match &self.view.status {
                 SaveSlotStatus::Error(message) | SaveSlotStatus::ReadOnly(message) => {
                     message.clone()
                 }
                 _ => "Save storage is unavailable.".into(),
             };
+            self.rejected_write = true;
             self.view.request_state = SaveRequestState::Rejected(message.clone());
             return Err(SaveError::Backend {
                 location: self.config.slot.location(),
                 message,
             });
         }
+        self.rejected_write = false;
         self.write_wait.accept();
         self.queued = Some((value, self.view.reload_generation));
+        self.view.last_quota = None;
         self.view.request_state = SaveRequestState::Accepted;
         self.start_write();
         Ok(())
@@ -461,7 +593,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
 
     fn start_write(&mut self) {
         let Some(session) = &self.idle else { return };
-        if session.unsupported_database_version {
+        if session.unsupported_database_version || session.suspended_checkpoint() {
             return;
         }
         let refresh = session.store.backend().changed() || session.refresh_import;
@@ -494,8 +626,8 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
         let may_write = session.has_pending_write()
             || (self.config.migration.is_some() && !session.refresh_import);
         let task = io_pool().spawn_local(async move {
-            let _ = session.advance(ManagedBackend::operation_id, refresh).await;
-            Ok(session)
+            let result = session.advance(ManagedBackend::operation_id, refresh).await;
+            Ok((session, result))
         });
         self.task = Some(Work {
             task,

@@ -301,7 +301,7 @@ fn failed_transactions_leave_data_revision_and_receipts_intact() {
                 .await;
             match fault {
                 Abort => assert!(matches!(result, Err(SaveError::Aborted))),
-                QuotaExceeded => assert!(matches!(result, Err(SaveError::QuotaExceeded))),
+                QuotaExceeded => assert!(matches!(result, Err(SaveError::QuotaExceeded { .. }))),
                 PermissionDenied => assert!(matches!(result, Err(SaveError::PermissionDenied))),
                 Blocked => assert!(matches!(result, Err(SaveError::Blocked))),
                 VersionChange => assert!(matches!(result, Err(SaveError::VersionChange))),

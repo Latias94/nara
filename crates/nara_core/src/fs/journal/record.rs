@@ -417,22 +417,29 @@ fn restore(
     apply: bool,
 ) -> io::Result<()> {
     let (name, backup) = spec.entries[i];
-    let mut current = optional_not_found(dir.open_publish_file(name))?;
-    let actual = current
-        .as_mut()
-        .map(|f| Image::read(f.file()))
-        .transpose()?;
+    // A reader can deny replacement on Windows. An unchanged target needs
+    // only read access. retire() acquires and verifies its own rename handle.
+    let mut current = optional_not_found(dir.open_file(name))?;
+    let actual = current.as_mut().map(Image::read).transpose()?;
     if actual == slot.previous {
         return Ok(());
     }
     if let (Some(old), Some(now), Some(file)) = (slot.previous, actual, current.as_mut())
         && old.digest == now.digest
-        && owner.owns(i, file.file())?
+        && owner.owns(i, file)?
     {
         return Ok(());
     }
     if !slot.mutated() || actual.is_some_and(|a| !slot.owns(a)) {
         return Err(conflict(i, name));
+    }
+    #[cfg(windows)]
+    if !apply && let Some(image) = actual {
+        // Check delete access before rolling back any other slot.
+        let mut target = dir.open_publish_file(name)?;
+        if identity_token(FileIdentity::of(target.file())?) != image.token {
+            return Err(conflict(i, name));
+        }
     }
     let mut restore = None;
     if let Some(old) = slot.previous {

@@ -105,6 +105,12 @@ pub(super) fn stage(
                 source: io::Error::new(io::ErrorKind::InvalidData, "wasm-opt returned no version"),
             });
         }
+        super::super::archive_io::preflight(
+            staging,
+            super::allocation(artifact_size(&wasm)?)
+                .saturating_mul(3)
+                .saturating_add(super::MAX_HTML_BYTES as u64),
+        )?;
         optimize(project, &wasm, executable, stop, emit)?;
         Some(version)
     } else {
@@ -112,6 +118,13 @@ pub(super) fn stage(
     };
     let validated = validate_startup(staging)?;
     let bytes = validated.len() as u64;
+    // Both compressed variants coexist with the input and the atomic page rewrite.
+    super::super::archive_io::preflight(
+        staging,
+        super::allocation(bytes)
+            .saturating_mul(3)
+            .saturating_add(super::MAX_HTML_BYTES as u64),
+    )?;
     record_wasm_size(staging, bytes)?;
     Ok(StagedWasm {
         bytes,

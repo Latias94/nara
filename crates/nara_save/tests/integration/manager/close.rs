@@ -190,7 +190,7 @@ fn polling_does_not_hide_rejection_from_flush_or_close() {
     }
     assert!(matches!(
         slot.flush_blocking(),
-        Err(SaveError::QuotaExceeded)
+        Err(SaveError::QuotaExceeded { .. })
     ));
     let mut app = App::new();
     app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, MemorySaveBackend>())
@@ -698,7 +698,13 @@ fn pending_identity_survives_typed_observation_failures() {
             SaveError::PermissionDenied,
             SaveRecoveryCause::PermissionDenied,
         ),
-        (SaveError::QuotaExceeded, SaveRecoveryCause::QuotaExceeded),
+        (
+            SaveError::QuotaExceeded {
+                required_bytes: None,
+                available_bytes: None,
+            },
+            SaveRecoveryCause::QuotaExceeded,
+        ),
         (
             SaveError::Conflict {
                 current_revision: None,

@@ -151,6 +151,23 @@ impl CookReceipt {
         })
     }
 
+    pub(super) fn estimated_bytes(&self) -> io::Result<u64> {
+        // Include space for the version, length and fixed-size digest wrapper.
+        struct Count(u64);
+        impl io::Write for Count {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0 = self.0.saturating_add(buf.len() as u64);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(256);
+        serde_json::to_writer(&mut count, self)?;
+        Ok(count.0)
+    }
+
     pub(super) fn stage(
         self,
         state: &SourceDirectory,

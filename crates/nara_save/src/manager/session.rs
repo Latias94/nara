@@ -13,6 +13,8 @@ use crate::{
 };
 
 pub(super) struct SaveView<T> {
+    pub(super) last_quota: Option<(Option<u64>, Option<u64>)>,
+    pub(super) quota: Option<(Option<u64>, Option<u64>)>,
     pub(super) events: std::collections::VecDeque<SaveLifecycleEvent>,
     pub(super) capabilities: Option<crate::SaveCapabilities>,
     pub(super) status: SaveSlotStatus,
@@ -29,6 +31,8 @@ impl<T> Default for SaveView<T> {
     fn default() -> Self {
         Self {
             status: SaveSlotStatus::Loading,
+            last_quota: None,
+            quota: None,
             events: Default::default(),
             capabilities: None,
             request_state: SaveRequestState::Opening,
@@ -41,12 +45,22 @@ impl<T> Default for SaveView<T> {
     }
 }
 
+pub(super) fn quota_details(error: &SaveError) -> Option<(Option<u64>, Option<u64>)> {
+    match error {
+        SaveError::QuotaExceeded {
+            required_bytes,
+            available_bytes,
+        } => Some((*required_bytes, *available_bytes)),
+        _ => None,
+    }
+}
+
 pub(super) fn is_terminal_write_error(error: &SaveError) -> bool {
     matches!(
         error,
         SaveError::PermissionDenied
             | SaveError::UnsupportedDatabaseVersion
-            | SaveError::QuotaExceeded
+            | SaveError::QuotaExceeded { .. }
             | SaveError::InvalidSlot(_)
             | SaveError::InvalidAppId(_)
             | SaveError::WrongNamespace { .. }
@@ -130,7 +144,7 @@ pub(super) struct Session<T, B> {
     submission: Option<Submission<T>>,
     pub(super) refresh_import: bool,
     pending_remote_merge: bool,
-    read_only_reason: Option<String>,
+    pub(super) read_only_reason: Option<SaveError>,
     pub(super) direct_blocking: bool,
 }
 
@@ -166,8 +180,23 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
     }
 
     #[cfg(not(any(unix, windows)))]
-    pub(super) fn set_read_only_reason(&mut self, reason: Option<String>) {
+    pub(super) fn set_read_only_reason(&mut self, reason: Option<SaveError>) {
         self.read_only_reason = reason;
+        // A previously read-only revision can now require migration.
+        self.baseline = Baseline::Reload;
+    }
+
+    fn unavailable(&self) -> SaveError {
+        match &self.read_only_reason {
+            Some(SaveError::QuotaExceeded {
+                required_bytes,
+                available_bytes,
+            }) => SaveError::QuotaExceeded {
+                required_bytes: *required_bytes,
+                available_bytes: *available_bytes,
+            },
+            _ => SaveError::PermissionDenied,
+        }
     }
 
     pub(super) fn queue(&mut self, value: T, merge: bool) {
@@ -204,7 +233,9 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
 
     pub(super) fn needs_retry(&self) -> bool {
         !self.unsupported_database_version
-            && (self.has_pending_write() || !matches!(self.baseline, Baseline::Observed(_)))
+            && !self.suspended_checkpoint()
+            && (self.has_pending_write()
+                || (self.view.quota.is_none() && !matches!(self.baseline, Baseline::Observed(_))))
     }
 
     pub(super) fn has_pending_write(&self) -> bool {
@@ -217,7 +248,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         }
         let super::ManagedImportPolicy::RequireUnchanged = request.policy;
         if !self.store.backend().capabilities().writable {
-            return Err(SaveError::PermissionDenied);
+            return Err(self.unavailable());
         }
         let current_revision = match self.baseline {
             Baseline::Observed(revision) => revision,
@@ -247,8 +278,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         }
     }
 
+    pub(super) fn suspended_checkpoint(&self) -> bool {
+        self.read_only_reason.is_some()
+            && matches!(self.submission, Some(Submission::Checkpoint(_)))
+    }
     pub(super) fn recovery_stalled(&self) -> bool {
-        (self.unsupported_database_version && self.has_pending_write())
+        self.suspended_checkpoint()
+            || (self.unsupported_database_version && self.has_pending_write())
             || matches!(
                 self.submission,
                 Some(Submission::Import(_, ImportAction::Observed))
@@ -321,6 +357,14 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         };
         if let Some((operation_id, cause, reason)) = decision.uncertainty() {
             if let Recovery::Indeterminate { last_error, .. } = &decision {
+                #[cfg(not(any(unix, windows)))]
+                if matches!(
+                    last_error,
+                    SaveError::QuotaExceeded { .. } | SaveError::PermissionDenied
+                ) {
+                    self.read_only_reason = Some(last_error.clone());
+                }
+                self.view.quota = quota_details(last_error);
                 self.view.status = SaveSlotStatus::from_error(last_error);
             } else {
                 self.view.status = SaveSlotStatus::Error(reason.clone());
@@ -376,6 +420,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         operation_id: impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
         refresh: bool,
     ) -> Result<(), SaveError> {
+        self.view.quota = None;
         let had_write = self.has_pending_write();
         if had_write {
             self.opening_rejected = false;
@@ -408,6 +453,12 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         if let Baseline::Observed(revision) = self.baseline {
             self.view.revision = revision;
         }
+        #[cfg(not(any(unix, windows)))]
+        if let Err(error @ (SaveError::PermissionDenied | SaveError::QuotaExceeded { .. })) =
+            &result
+        {
+            self.read_only_reason = Some(error.clone());
+        }
         self.view.capabilities = Some(self.store.backend().capabilities());
         // Public results may collapse a replay error to Indeterminate. Keep its actual status.
         if self.pending_operation().is_some() {
@@ -415,20 +466,31 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 matches!(result, Err(SaveError::UnsupportedDatabaseVersion));
             return result;
         }
+        self.view.quota = result
+            .as_ref()
+            .err()
+            .or(self.read_only_reason.as_ref())
+            .and_then(quota_details);
         // Keep the original decode error visible while the quarantined revision is unchanged.
         self.view.status = match (&result, &self.baseline) {
             (
                 Ok(()) | Err(SaveError::Quarantined { .. }),
                 Baseline::Quarantined { message, .. },
             ) => SaveSlotStatus::Error(message.clone()),
-            (Ok(()), _) if self.store.backend().capabilities().writable => SaveSlotStatus::Ready,
+            (Ok(()), _)
+                if self.read_only_reason.is_none()
+                    && self.store.backend().capabilities().writable =>
+            {
+                SaveSlotStatus::Ready
+            }
             (Ok(()), _) => SaveSlotStatus::ReadOnly(
                 self.read_only_reason
-                    .clone()
+                    .as_ref()
+                    .map(ToString::to_string)
                     .unwrap_or_else(|| "Save storage is read-only.".into()),
             ),
             (Err(SaveError::PermissionDenied), _) if let Some(reason) = &self.read_only_reason => {
-                SaveSlotStatus::ReadOnly(reason.clone())
+                SaveSlotStatus::ReadOnly(reason.to_string())
             }
             (Err(error), _) => SaveSlotStatus::from_error(error),
         };
@@ -588,7 +650,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 });
             }
             if !self.store.backend().capabilities().writable {
-                return Err(SaveError::PermissionDenied);
+                return Err(self.unavailable());
             }
             let snapshot = match pending {
                 Pending::Put(checkpoint) => {

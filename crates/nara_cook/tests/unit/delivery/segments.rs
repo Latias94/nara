@@ -778,7 +778,7 @@ fn cook_serializes_concurrent_publications() {
 }
 
 #[test]
-fn failed_first_manifest_rename_leaves_no_desktop_archive() {
+fn invalid_manifest_target_fails_before_staging() {
     let project = tempfile::tempdir().unwrap();
     let state = ProjectWorkspaceLayout::new(project.path()).cook_dir();
     fs::create_dir_all(state.join(ASSET_BUILD_MANIFEST)).unwrap();
@@ -791,7 +791,8 @@ fn failed_first_manifest_rename_leaves_no_desktop_archive() {
     );
     assert!(result.is_err());
     assert!(state.join(ASSET_BUILD_MANIFEST).is_dir());
-    assert_eq!(fs::read_dir(state.join("packs")).unwrap().count(), 0);
+    // Rollback size inspection now detects the invalid target before staging.
+    assert!(!state.join("packs").exists());
     assert!(!state.join(GAME_ARCHIVE).exists());
     assert!(!state.join(PSO_MANIFEST).exists());
     assert!(!state.join(PSO_MANIFEST_COOKED).exists());
@@ -1399,4 +1400,310 @@ fn shared_directory_bypass_keeps_foreign_file_marker_and_backup() {
             assert_eq!(fs::read(tmp.path().join(entry)).unwrap(), bytes);
         }
     }
+}
+
+#[test]
+fn capacity_rejection_precedes_staging_but_follows_journal_recovery() {
+    use crate::delivery::archive_io::SPACE_LIMIT;
+    let root = tempfile::tempdir().unwrap();
+    let layout = ProjectWorkspaceLayout::new(root.path());
+    let old = two_scene_pack(&[42; 4096]);
+    let attempt = || cook(&old, &scene_ids(), &[], root.path(), &mut || false);
+    SPACE_LIMIT.set(Some(0));
+    let Err(DeliveryError::InsufficientSpace { required_bytes, .. }) = attempt() else {
+        panic!("missing estimate")
+    };
+    assert!(!layout.cook_packs_dir().exists());
+    assert!(!layout.cook_archive().exists());
+    SPACE_LIMIT.set(None);
+    attempt().unwrap();
+    let state = SourceDirectory::open_root(&layout.cook_dir()).unwrap();
+    let original = read_generation(&layout.cook_dir());
+    let dir = state.open_dir("packs").unwrap();
+    let scenes = scene_ids();
+    let groups = Grouping::boot(&old, &scenes, &[]).complete(&scenes);
+    let duplicate = groups.peak_bytes(Some(&dir), true, &mut || false).unwrap();
+    assert!(
+        duplicate.segments
+            < groups
+                .peak_bytes(None, true, &mut || false)
+                .unwrap()
+                .segments
+    );
+    assert!(duplicate.segments > 4096 * groups.groups.len() as u64);
+    SPACE_LIMIT.set(Some(required_bytes));
+    assert!(matches!(
+        attempt(),
+        Err(DeliveryError::InsufficientSpace { .. })
+    ));
+    assert_eq!(read_generation(&layout.cook_dir()), original);
+    publish_replacement(&state, false);
+    assert!(layout.cook_pending().exists());
+    SPACE_LIMIT.set(Some(0));
+    assert!(matches!(
+        attempt(),
+        Err(DeliveryError::InsufficientSpace { .. })
+    ));
+    assert!(!layout.cook_pending().exists());
+    assert_eq!(read_generation(&layout.cook_dir()), original);
+    SPACE_LIMIT.set(None);
+}
+
+#[test]
+fn partial_segment_storage_full_prunes_only_new_packs() {
+    let root = tempfile::tempdir().unwrap();
+    let layout = ProjectWorkspaceLayout::new(root.path());
+    cook(
+        &two_scene_pack(b"old"),
+        &scene_ids(),
+        &[],
+        root.path(),
+        &mut || false,
+    )
+    .unwrap();
+    let original = read_generation(&layout.cook_dir());
+    let names = || {
+        fs::read_dir(layout.cook_packs_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = names();
+    FULL_SEGMENT.set(Some(1));
+    let result = cook(
+        &two_scene_pack(b"changed"),
+        &scene_ids(),
+        &[],
+        root.path(),
+        &mut || false,
+    );
+    FULL_SEGMENT.set(None);
+    assert!(matches!(result,Err(DeliveryError::Io(e)) if e.kind()==io::ErrorKind::StorageFull));
+    assert_eq!(read_generation(&layout.cook_dir()), original);
+    assert_eq!(names(), before);
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn web_space_check_precedes_pack_creation() {
+    use crate::delivery::archive_io::SPACE_LIMIT;
+    let root = tempfile::tempdir().unwrap();
+    SPACE_LIMIT.set(Some(0));
+    assert!(matches!(
+        export_web(
+            &two_scene_pack(b"scene"),
+            &scene_ids(),
+            &[],
+            root.path(),
+            &mut || false
+        ),
+        Err(DeliveryError::InsufficientSpace { .. })
+    ));
+    SPACE_LIMIT.set(None);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn failed_rollback_copy_does_not_publish_any_target() {
+    let root = tempfile::tempdir().unwrap();
+    let layout = ProjectWorkspaceLayout::new(root.path());
+    cook(
+        &two_scene_pack(b"stable"),
+        &scene_ids(),
+        &[],
+        root.path(),
+        &mut || false,
+    )
+    .unwrap();
+    let original = read_generation(&layout.cook_dir());
+    let state = SourceDirectory::open_root(&layout.cook_dir()).unwrap();
+    let journal = JournaledDirCommit::new(&state, COOK_JOURNAL);
+    // Fail before the second existing target's copy, after creating a real archive backup.
+    let result = journal.begin_with(
+        Some(&[None; 5]),
+        |index, exists| {
+            if index > 0 && exists {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            } else {
+                Ok(())
+            }
+        },
+        |_, _, error| error,
+    );
+    assert!(matches!(result,Err(error) if error.kind()==io::ErrorKind::StorageFull));
+    assert_eq!(original, read_generation(&layout.cook_dir()));
+    recover(&state).unwrap();
+    assert_eq!(original, read_generation(&layout.cook_dir()));
+    assert!(!journal.has_pending().unwrap());
+}
+
+#[test]
+fn archive_bound_covers_both_compression_outcomes_and_generated_index() {
+    let mut random = 42u32;
+    let noise: Vec<_> = (0..4096)
+        .map(|_| {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            (random >> 24) as u8
+        })
+        .collect();
+    let mut estimates = Vec::new();
+    for bytes in [vec![42; 4096], noise] {
+        let mut input = two_scene_pack(&bytes);
+        input.products.get_mut(&key(1)).unwrap().compression = NpakCompression::Lz4;
+        let scene = Some(key(1));
+        let boot = [key(1)];
+        let estimate = input.standalone_bytes(scene, &boot).unwrap();
+        let mut archive = io::Cursor::new(Vec::new());
+        input
+            .write(&mut archive, scene, &boot, ArchiveKind::Standalone)
+            .unwrap();
+        assert!(estimate >= archive.into_inner().len() as u64 + input.pso_bytes());
+        estimates.push(estimate);
+    }
+    assert_eq!(estimates[0], estimates[1]);
+}
+
+#[test]
+fn pack_peak_groups_by_volume_and_saturates_instead_of_wrapping() {
+    use crate::delivery::archive_io::SPACE_LIMIT;
+    let root = Path::new("cook");
+    let peak = PackPeak {
+        metadata: 10,
+        segments: 50,
+    };
+    SPACE_LIMIT.set(Some(50));
+    peak.check(root, 40, true).unwrap();
+    assert!(
+        matches!(peak.check(root, 40, false), Err(DeliveryError::InsufficientSpace {
+        path, required_bytes: 100, ..
+    }) if path == root)
+    );
+    SPACE_LIMIT.set(Some(49));
+    assert!(
+        matches!(peak.check(root, 39, true), Err(DeliveryError::InsufficientSpace {
+        path, required_bytes: 50, ..
+    }) if path == root.join(ProjectWorkspaceLayout::PACKS_DIR))
+    );
+    assert!(matches!(
+        peak.check(root, u64::MAX, false),
+        Err(DeliveryError::InsufficientSpace {
+            required_bytes: u64::MAX,
+            ..
+        })
+    ));
+    SPACE_LIMIT.set(None);
+}
+
+#[cfg(windows)]
+#[test]
+fn denied_manifest_replacement_rolls_back_published_files_and_new_segments() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let layout = ProjectWorkspaceLayout::new(root.path());
+    cook(
+        &two_scene_pack(b"old"),
+        &scene_ids(),
+        &[],
+        root.path(),
+        &mut || false,
+    )
+    .unwrap();
+    let generation = read_generation(&layout.cook_dir());
+    let files = || {
+        fs::read_dir(layout.cook_packs_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = files();
+    // Permit preflight and backup reads but deny replacement of the manifest.
+    let guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(layout.cook_asset_manifest())
+        .unwrap();
+    let mut saw_new_pack = false;
+    let result = cook(
+        &two_scene_pack(b"new"),
+        &scene_ids(),
+        &[],
+        root.path(),
+        &mut || {
+            saw_new_pack |= files()
+                .difference(&before)
+                .any(|name| Path::new(name).extension().is_some_and(|ext| ext == "npak"));
+            false
+        },
+    );
+    drop(guard);
+    assert!(matches!(result, Err(DeliveryError::Io(_))));
+    assert!(saw_new_pack);
+    assert_eq!(read_generation(&layout.cook_dir()), generation);
+    assert!(!layout.cook_pending().exists());
+    assert_eq!(files(), before);
+}
+
+#[test]
+fn capture_reservation_excludes_both_pso_companions() {
+    let mut pack = two_scene_pack(b"scene");
+    let capture = pack.archive_bytes(Some(key(1)), &[]).unwrap();
+    pack.pso_manifest = Some(vec![1; 128 << 10]);
+    pack.pso_manifest_cooked = Some(vec![2; 1]);
+    assert_eq!(pack.archive_bytes(Some(key(1)), &[]).unwrap(), capture);
+    assert_eq!(
+        pack.standalone_bytes(Some(key(1)), &[]).unwrap(),
+        capture + (192 << 10)
+    );
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn host_and_web_preflight_count_static_files_alongside_packs_before_staging() {
+    use crate::delivery::{
+        archive_io::{SPACE_LIMIT, preflight_export},
+        static_files, web,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir_in(root.path()).unwrap();
+    let assets = root.path().join("static");
+    fs::create_dir(&assets).unwrap();
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        fs::write(assets.join(name), b"x").unwrap();
+    }
+    let profile = nara_manifest::ProjectDelivery {
+        web_static_dir: Some("static".into()),
+        extra_files: vec!["static".into()],
+        ..Default::default()
+    };
+    let input = two_scene_pack(b"scene");
+    let page = web::page_bytes(root.path(), staging.path(), &profile, "Title", &mut || {
+        false
+    })
+    .unwrap();
+    let extras = static_files::extra_bytes(
+        root.path(),
+        staging.path(),
+        &profile.extra_files,
+        "game".as_ref(),
+        &mut || false,
+    )
+    .unwrap();
+    assert_eq!((page, extras), (6 * 65536, 4 * 65536));
+    let web = web_bytes(&input, &scene_ids(), &[], &mut || false).unwrap();
+    let host = input.standalone_bytes(Some(key(1)), &[]).unwrap();
+    for (packs, files) in [(host, extras), (web, page)] {
+        SPACE_LIMIT.set(Some(packs.max(files)));
+        let result = preflight_export(staging.path(), packs, files, None);
+        SPACE_LIMIT.set(None);
+        assert!(
+            matches!(result,Err(DeliveryError::InsufficientSpace{path,required_bytes,..}) if path==staging.path() && required_bytes==packs+files)
+        );
+    }
+    SPACE_LIMIT.set(Some(host + extras));
+    let result = preflight_export(staging.path(), host, extras, Some(32));
+    SPACE_LIMIT.set(None);
+    assert!(
+        matches!(result,Err(DeliveryError::InsufficientSpace{required_bytes,..}) if required_bytes==host+extras+65536)
+    );
+    assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
 }
