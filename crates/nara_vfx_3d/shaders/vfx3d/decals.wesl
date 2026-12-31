@@ -186,7 +186,7 @@ fn receiver(pixel: vec2i, depth: f32, ndc_per_pixel: vec2f, clip: vec2f, raster:
     // Reject empty clusters and missed projectors before sampling neighboring depths.
     while end > start {
         let decal = decals[decal_clusters[end - 1u]];
-        let local = decal.local_from_center * (world - decal.center.xyz);
+        let local = decal.local_from_center * (relative - decal.center.xyz);
         if decal_footprint(decal, abs(local)) != 0.0 {
             return Receiver(pixel, depth, ndc_per_pixel, homogeneous, relative, world, start, end);
         }
@@ -208,8 +208,8 @@ fn shade_decals(r: Receiver, tangent_x: vec3f, tangent_y: vec3f) -> vec4f {
         end -= 1u;
         let decal = decals[decal_clusters[end]];
         let inverse = decal.local_from_center;
-        // Subtract the world-space center before scaling thin decals into local space.
-        let local = inverse * (world - decal.center.xyz);
+        // Subtract the camera-relative center before scaling thin decals into local space.
+        let local = inverse * (r.relative - decal.center.xyz);
         let footprint = decal_footprint(decal, abs(local));
         if footprint == 0.0 {
             continue;

@@ -3,11 +3,8 @@
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res, bevy_ecs::query::AnyOf};
-use nara_scene::{
-    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
-    spatial::{GlobalTransform, OriginRebaseHandlerSet, SpatialConsumerSet, Transform},
-};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res};
+use nara_scene::spatial::{GlobalTransform, SpatialConsumerSet, Transform};
 
 mod blade;
 pub use blade::BladeTrail3d;
@@ -18,9 +15,8 @@ pub struct VfxLighting3d {
 }
 mod curve;
 mod decal;
-#[cfg(feature = "wgpu")]
-pub(crate) mod gpu_origin;
 mod particle;
+pub(crate) mod rebase;
 #[cfg(any(feature = "wgpu", test))]
 mod scene;
 mod trail;
@@ -85,6 +81,7 @@ pub enum BillboardAlignment3d {
 /// A textured world-space quad centered at the entity's world position.
 #[derive(Clone, Debug, Component)]
 #[require(Transform)]
+#[component(on_discard = crate::authored::release::<nara_scene::components::Billboard3dSource,()>)]
 pub struct Billboard3d {
     pub alignment: BillboardAlignment3d,
     /// Full width and height in world units at unit transform scale.
@@ -121,22 +118,13 @@ impl Default for Billboard3d {
 pub use nara_render_data::VfxSimulationSet;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    #[cfg(feature = "wgpu")]
-    gpu_origin::install(app)?;
+    rebase::install(app)?;
     app.register_fixed_checkpoint::<ParticleEmitter3d>()?;
     app.add_systems(
         CoreStage::FixedUpdate,
         advance_fixed_particles.in_set(nara_scene::spatial::SpatialFixedSet::Particles),
     )?;
     app.add_systems(
-        WorldOriginRebase,
-        blade::rebase_blades.in_set(OriginRebaseHandlerSet::Vfx3d),
-    )?;
-    app.add_systems(
-        WorldOriginRebase,
-        rebase_vfx.in_set(OriginRebaseHandlerSet::Vfx3d),
-    )?
-    .add_systems(
         CoreStage::PostUpdate,
         (
             advance_particles,
@@ -152,27 +140,6 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             .in_set(SpatialConsumerSet::Vfx),
     )?;
     Ok(())
-}
-
-fn rebase_vfx(
-    event: Res<WorldOriginRebaseEvent>,
-    poses: Res<WorldOriginRebasePoses3d>,
-    mut effects: Query<(Entity, AnyOf<(&mut ParticleEmitter3d, &mut Trail3d)>)>,
-) {
-    let fallback = -event.delta;
-    for (entity, (emitter, trail)) in &mut effects {
-        let displacement = poses.translate_position(entity, Vec3::ZERO, fallback);
-        let residual = poses.translate_position(entity, -displacement, fallback);
-        if displacement == Vec3::ZERO && residual == Vec3::ZERO {
-            continue;
-        }
-        if let Some(mut emitter) = emitter {
-            emitter.translate_origin((displacement.as_dvec3() + residual.as_dvec3()).to_array());
-        }
-        if let Some(mut trail) = trail {
-            trail.rebase_positions(|position| poses.translate_position(entity, position, fallback));
-        }
-    }
 }
 
 fn advance_fixed_particles(

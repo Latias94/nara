@@ -25,7 +25,7 @@ struct Params {
     end_color: vec4f,
     collision: vec4f, // Enabled, restitution, friction, soft fade distance.
     time_wind: vec4f, // Simulation step, wrapped wind phase, wind influence, camera exposure.
-    counts: vec4u, // Capacity, total emissions, new emitter emissions, virtual frame.
+    counts: vec4u, // Capacity, total emissions, committed baseline, virtual frame.
     control: vec4u, // Shape, seed, group count, additive blend.
     froxel_range: vec4f,
     depth_axis: vec4f,
@@ -114,7 +114,9 @@ fn cs_begin() {
     let initialized = args.initialized != 0u;
     args.run = u32(!initialized || args.frame != p.counts.w);
     if args.run == 0u { return; }
-    // New streams start at zero. Resized pools inherit the last submitted emission count.
+    // Fresh storage inherits committed consumption. Resizes copy the exact GPU cursor
+    // before this pass and supply a zero CPU baseline.
+    if !initialized && args.emitted == 0u { args.emitted = p.counts.z; }
     args.ordinary_births = min(p.counts.y - args.emitted, p.counts.x);
     args.total_spawn_request = args.ordinary_births;
     outgoing.capacity = p.stream.w;
@@ -145,7 +147,13 @@ fn send_event(particle: Particle, trigger: u32, contact: Contact) -> f32 {
         let index = atomicAdd(&outgoing.count, 1u);
         if index >= outgoing.capacity { atomicAdd(&outgoing.dropped, 1u); continue; }
         let lineage = (depth + 1u) | (i << 4u);
-        outgoing.events[index] = Event(particle.birth_high, vec4f(particle.birth_low.xyz + particle.offset_age.xyz, 0.0),
+        // Error-free two-sum keeps the residual small across successive generations.
+        let a = particle.birth_high.xyz;
+        let b = particle.birth_low.xyz + particle.offset_age.xyz;
+        let high = a + b;
+        let rounded = high - a;
+        let low = (a - (high - rounded)) + (b - rounded);
+        outgoing.events[index] = Event(vec4f(high, 0.0), vec4f(low, 0.0),
             vec4f(contact.normal, contact.impact_speed), vec4u(rule.y, rule.z, lineage, particle.generation));
         cooldown = max(cooldown, bitcast<f32>(rule.w));
     }
@@ -616,6 +624,16 @@ fn advance_particle(particle: ptr<function, Particle>, dt: f32) {
     if !is_settled(state) { (*particle).offset_age.w += dt * age_rate; }
 }
 
+fn integrate(particle: ptr<function, Particle>, duration: f32) {
+    if duration <= 0.0 { return; }
+    let steps = clamp(u32(ceil(duration / 0.0333333)), 1u, 16u);
+    let dt = duration / f32(steps);
+    for (var s = 0u; s < steps; s += 1u) {
+        advance_particle(particle, dt);
+        if expired(*particle, 0.0) { break; }
+    }
+}
+
 @compute @workgroup_size(PARTICLE_GROUP_SIZE)
 fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
     if id.x >= p.counts.x || args.run == 0u { return; }
@@ -623,7 +641,12 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) 
     let total_dt = p.time_wind.x;
     if expired(particle, total_dt) {
         let was_alive = particle.generation != 0u && particle.velocity_life.w > 0.0;
-        if was_alive { _ = send_event(particle,1u,Contact()); }
+        if was_alive {
+            let remaining = select(particle.velocity_life.w - particle.offset_age.w,
+                p.rest.x - particle.rest_timer, is_settled(particle.state_flags));
+            integrate(&particle, clamp(remaining, 0.0, total_dt));
+            _ = send_event(particle, 1u, Contact());
+        }
         let rank = ranks[id.x] + ranks[p.counts.x + group.x];
         if args.total_spawn_request == 0u || rank >= args.total_spawn_request {
             particles[id.x].velocity_life.w = 0.0;
@@ -639,15 +662,10 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) 
             particle.lineage_flags = e.info.z;
         }
     } else {
-        let steps = clamp(u32(ceil(total_dt / 0.0333333)), 1u, 16u);
-        let dt = total_dt / f32(steps);
-        for (var s = 0u; s < steps; s += 1u) {
-            advance_particle(&particle, dt);
-            if expired(particle, 0.0) {
-                _ = send_event(particle,1u,Contact());
-                particle.velocity_life.w = 0.0;
-                break;
-            }
+        integrate(&particle, total_dt);
+        if expired(particle, 0.0) {
+            _ = send_event(particle, 1u, Contact());
+            particle.velocity_life.w = 0.0;
         }
     }
     particles[id.x] = particle;
@@ -986,10 +1004,12 @@ fn mesh_normal(input: Vertex, front: bool) -> vec3f {
 }
 
 fn mesh_alpha(input: Vertex) -> f32 {
+    var alpha = input.color.a;
     if raster.collision.w > 0.0 {
-        return input.color.a * soft_fade(input, textureLoad(draw_depth, vec2i(input.position.xy), 0));
+        alpha *= soft_fade(input, textureLoad(draw_depth, vec2i(input.position.xy), 0));
     }
-    return input.color.a;
+    if alpha <= 0.0 { discard; }
+    return min(alpha, 1.0);
 }
 
 fn shade_lit_particle(input: Vertex, normal: vec3f, rgb: vec3f, alpha: f32) -> vec4f {

@@ -748,7 +748,7 @@ fn two_full_views_keep_all_alternating_decal_runs_until_idle() {
         std::iter::once((RenderLayers::ALL, frustum_at(0.0))),
     );
     let mut gpu = GpuDecals::default();
-    let mut cache = DecalGroups::new();
+    let mut cache = common::group_cache();
     let mut keys = Vec::new();
     for x in [0.0, 0.1] {
         let view = orthographic_view_at(x);
@@ -765,17 +765,20 @@ fn two_full_views_keep_all_alternating_decal_runs_until_idle() {
         assert_eq!(gpu.runs.len(), 1);
         for run in &gpu.runs {
             let key = ((view.id, run.clusters.clone()), [None; 3]);
-            cache.get(&key, 1, || keys.len());
+            cache.optional(key.0.clone(), key.1, || keys.len());
             keys.push(key);
         }
     }
-    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.len(), 2);
     for (index, key) in keys.iter().enumerate() {
-        assert_eq!(cache.get(key, 1, || panic!("active run evicted")), index);
+        assert_eq!(
+            cache.optional(key.0.clone(), key.1, || panic!("active run evicted")),
+            index
+        );
     }
-    cache.begin_frame(2);
-    cache.begin_frame(3);
-    assert_eq!(cache.entries.len(), 2);
+    cache.begin_frame();
+    cache.begin_frame();
+    assert_eq!(cache.len(), 2);
 }
 
 #[test]
@@ -930,4 +933,102 @@ fn restricted_decal_prewarm_and_runtime_reject_before_shader_creation() {
         ));
         assert!(decals.gpu.is_none());
     }
+}
+
+#[test]
+fn rejects_nonfinite_decal_fades() {
+    use nara_render_data_3d::{DecalAngleFade3d, DecalDistanceFade3d};
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for (start, end) in [(invalid, 1.), (0., invalid)] {
+            for decal in [
+                Decal3d {
+                    angle_fade: Some(DecalAngleFade3d {
+                        start_radians: start,
+                        end_radians: end,
+                    }),
+                    ..Default::default()
+                },
+                Decal3d {
+                    distance_fade: Some(DecalDistanceFade3d { start, end }),
+                    ..Default::default()
+                },
+            ] {
+                assert!(
+                    Decal::new(
+                        Entity::PLACEHOLDER,
+                        decal,
+                        Mat4::IDENTITY,
+                        RenderLayers::DEFAULT
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+}
+#[test]
+fn auxiliary_view_preserves_primary_decal_counts() {
+    let d = DecalDiagnostics::default();
+    let target = RenderTarget::PrimaryWindow;
+    let [main, aux] = [(); 2].map(|_| RenderViewId::try_acquire().unwrap());
+    d.publish(
+        target,
+        main,
+        DecalStats {
+            visible: 7,
+            ..Default::default()
+        },
+    );
+    d.publish(target, aux, DecalStats::default());
+    assert_eq!(d.view(target, main).unwrap().visible, 7);
+    assert_eq!(d.view(target, aux).unwrap().visible, 0);
+}
+
+#[test]
+fn oversized_decal_preserves_tint_and_uploads_camera_relative_center() {
+    let x = 65536.;
+    let view = orthographic_view_at(x);
+    let mut decal = Decal::new(
+        Entity::PLACEHOLDER,
+        Decal3d::default(),
+        Mat4::from_translation(Vec3::X * (x + 0.25)),
+        RenderLayers::DEFAULT,
+    )
+    .unwrap();
+    decal.image = Some(
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255; 8],
+        )
+        .unwrap(),
+    );
+    let scene = DecalScene {
+        items: vec![decal],
+        ..Default::default()
+    };
+    let mut gpu = GpuDecals::default();
+    gpu.prepare(
+        &scene,
+        (&view, &RenderLayers::DEFAULT.into(), Default::default()),
+        ViewFog::default(),
+        false,
+        wgpu::Backend::Vulkan,
+        &wgpu::Limits {
+            max_texture_dimension_2d: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(gpu.stats.oversized_textures, 1);
+    assert_eq!(gpu.data[0].flags, 0);
+    let origin = FogCamera::new(
+        Camera::new(view.mapping_3d().unwrap()).unwrap(),
+        ViewFog::default(),
+    )
+    .origin();
+    assert_eq!(gpu.data[0].center, [0.25, 0., -origin.z, 1.]);
+    assert_eq!(gpu.data[0].color, scene.items[0].data.color);
 }

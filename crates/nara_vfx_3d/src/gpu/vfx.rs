@@ -30,15 +30,12 @@ mod tests;
 use geometry::{Instance, ViewInstances, ViewUniform};
 use pipeline::{PipelineKey, Pipelines};
 
-const RETAIN_IMAGES: usize = 1_024;
-#[cfg(all(test, not(target_family = "wasm")))]
-use super::active_groups::MAX_GROUPS as MAX_IMAGES;
-
+use super::common::{self, DeviceState, PacketMailbox, group_cache};
 #[derive(Default)]
 pub(super) struct GpuVfx {
     pub(super) diagnostics: Option<super::VfxBudgetDiagnostics>,
     pub(super) reactive: ReactiveReplay,
-    gpu: Option<DeviceVfx>,
+    gpu: Option<DeviceState<DeviceVfx>>,
     view: ViewInstances,
     bytes: Vec<u8>,
     commands: Vec<DrawCommand>,
@@ -96,13 +93,16 @@ impl GpuVfx {
         } else {
             key
         };
-        if self.gpu.as_ref().is_some_and(|g| g.device != *ctx.device) {
+        if common::admit_samples(key.samples, ctx.per_sample_shading).is_err() {
+            return Unsupported;
+        }
+        if self.gpu.as_ref().is_some_and(|g| g.stale(ctx.device, None)) {
             self.clear_caches();
         }
         if self
             .gpu
             .as_mut()
-            .is_some_and(|g| g.pipelines.cache.resident(&key, 0).is_some())
+            .is_some_and(|g| g.value.pipelines.cache.resident(&key, 0).is_some())
         {
             return Resident { cache_hit: true };
         }
@@ -112,26 +112,30 @@ impl GpuVfx {
         if key.admit(ctx.device.into()).is_err() {
             return Unsupported;
         }
-        let gpu = self
-            .gpu
-            .get_or_insert_with(|| DeviceVfx::new(ctx.device, ctx.pipeline_cache));
-        match gpu.pipelines.get(key, ctx.scene_lighting_layout, 0) {
+        let gpu = self.gpu.get_or_insert_with(|| {
+            DeviceState::new(
+                ctx.device,
+                DeviceVfx::new(ctx.device, ctx.per_sample_shading, ctx.pipeline_cache),
+            )
+        });
+        match gpu.value.pipelines.get(key, ctx.scene_lighting_layout, 0) {
             Ok(_) => Resident { cache_hit: false },
             Err(_) => Failed,
         }
     }
 
-    pub(super) fn begin_frame(&mut self, frame: u64) {
+    pub(super) fn begin_frame(&mut self) {
         self.abort_frame();
         if let Some(gpu) = &mut self.gpu {
+            let gpu = &mut gpu.value;
             gpu.view_groups.begin_frame();
             gpu.lit_groups.begin_frame();
-            gpu.images.begin_frame(frame);
+            gpu.images.begin_frame();
         }
     }
 
     pub(super) fn abort_frame(&mut self) {
-        self.reactive.packets().clear();
+        self.reactive.packets.clear();
         self.cursor = None;
         self.commands.clear();
     }
@@ -139,6 +143,7 @@ impl GpuVfx {
     pub(super) fn clear_caches(&mut self) {
         self.abort_frame();
         self.gpu = None;
+        self.reactive.views.clear();
     }
 
     /// Prepares depth-ordered effects for the scene's shared transparent pass.
@@ -163,6 +168,9 @@ impl GpuVfx {
             ..
         } = view;
         let samples = validate_target(view, color, depth)?;
+        let per_sample = common::per_sample_shading(context.adapter);
+        common::admit_samples(samples, per_sample)?;
+        let epoch = Some(context.gpu_context().epoch());
         let uniform = self.view.prepare(scene, (view, visibility, jitter), fog)?;
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.records().views.insert(
@@ -181,7 +189,7 @@ impl GpuVfx {
         if self
             .gpu
             .as_ref()
-            .is_some_and(|gpu| gpu.device != *context.device)
+            .is_some_and(|gpu| gpu.stale(context.device, epoch))
         {
             self.clear_caches();
         }
@@ -198,9 +206,14 @@ impl GpuVfx {
                 key.mask().admit(context.gpu_context().into())?;
             }
         }
-        let gpu = self
-            .gpu
-            .get_or_insert_with(|| DeviceVfx::new(context.device, context.pipeline_cache()));
+        let gpu = self.gpu.get_or_insert_with(|| {
+            DeviceState::new(
+                context.device,
+                DeviceVfx::new(context.device, per_sample, context.pipeline_cache()),
+            )
+        });
+        gpu.epoch = epoch;
+        let gpu = &mut gpu.value;
 
         self.bytes.clear();
         self.bytes
@@ -258,7 +271,7 @@ impl GpuVfx {
                     });
                 }
             }
-            self.reactive.packets().insert(
+            self.reactive.packets.insert(
                 view.id,
                 MaskPacket {
                     group: view_group.clone(),
@@ -350,26 +363,19 @@ struct LitInputs<'a> {
 }
 struct DeviceVfx {
     lit_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView, wgpu::TextureView)>,
-    device: wgpu::Device,
+
     pipelines: Pipelines,
     view_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView)>,
-    images: ImageGroups<wgpu::TextureView, wgpu::BindGroup>,
-}
-
-type ImageGroups<K, V> = super::active_groups::ActiveGroups<K, V, RETAIN_IMAGES>;
-
-fn lit_cache<K, V>() -> ResidencyBindGroupCache<K, V> {
-    ResidencyBindGroupCache::new(super::active_groups::MAX_GROUPS, 3)
+    images: ResidencyBindGroupCache<wgpu::TextureView>,
 }
 
 impl DeviceVfx {
-    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+    fn new(device: &wgpu::Device, per_sample: bool, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self {
-            device: device.clone(),
-            pipelines: Pipelines::new(device, cache),
+            pipelines: Pipelines::new(device, per_sample, cache),
             view_groups: ResidencyBindGroupCache::default(),
-            lit_groups: lit_cache(),
-            images: ImageGroups::new(),
+            lit_groups: group_cache(),
+            images: group_cache(),
         }
     }
 
@@ -408,17 +414,13 @@ impl DeviceVfx {
                 .then(|| self.pipelines.get(key.mask(), None, frame))
                 .transpose()?;
             let mask_image = (style.reactive && lighting.is_some())
-                .then(|| self.image(context, style.image.as_ref(), frame))
+                .then(|| self.image(context, style.image.as_ref()))
                 .transpose()?;
             let image = if lighting.is_some() {
-                let view = if let Some(image) = &style.image {
-                    context.sampled_image(image)?
-                } else {
-                    context.white_image()?
-                };
+                let (view, image_id) = sampled_view(context, style.image.as_ref())?;
                 self.lit_groups.optional(
                     (inputs.buffer.clone(), inputs.depth.clone(), view.clone()),
-                    inputs.residency,
+                    [inputs.residency[0], inputs.residency[1], image_id],
                     || {
                         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
                         self.pipelines.lit_group(
@@ -431,7 +433,7 @@ impl DeviceVfx {
                     },
                 )
             } else {
-                self.image(context, style.image.as_ref(), frame)?
+                self.image(context, style.image.as_ref())?
             };
             let mesh = style
                 .mesh
@@ -460,19 +462,34 @@ impl DeviceVfx {
         &mut self,
         context: &mut RenderPassContext<'_>,
         image: Option<&ImageAsset>,
-        frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let view = match image {
-            Some(image) => context.sampled_image(image)?,
-            None => context.white_image()?,
-        };
-        Ok(self.images.get(&view, frame, || {
+        let (view, id) = sampled_view(context, image)?;
+        Ok(self.images.optional(view.clone(), [id], || {
             let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
             self.pipelines.image_group(context.device, &view, &sampler)
         }))
     }
 }
 
+fn sampled_view(
+    context: &mut RenderPassContext<'_>,
+    image: Option<&ImageAsset>,
+) -> Result<
+    (
+        wgpu::TextureView,
+        Option<nara_render_core::gpu::GpuAllocationId>,
+    ),
+    WgpuRenderError,
+> {
+    let (view, id) = match image {
+        Some(image) => {
+            let (view, id, _) = context.sampled_image_with_residency(image)?;
+            (view, Some(id))
+        }
+        None => (context.white_image()?, None),
+    };
+    Ok((view, id))
+}
 fn same_style(a: &VfxStyle, b: &VfxStyle) -> bool {
     a.reactive == b.reactive
         && a.lit == b.lit
@@ -541,18 +558,11 @@ struct MaskPacket {
     end: u64,
     commands: Vec<DrawCommand>,
 }
-type Packets = std::collections::HashMap<nara_render_core::RenderViewId, MaskPacket>;
 #[derive(Clone, Default)]
 pub(super) struct ReactiveReplay {
-    packets: Arc<std::sync::Mutex<Packets>>,
+    particles: gpu_particles::MaskPackets,
+    packets: Arc<PacketMailbox<nara_render_core::RenderViewId, MaskPacket>>,
     views: std::collections::HashSet<nara_render_core::RenderViewId>,
-}
-impl ReactiveReplay {
-    fn packets(&self) -> std::sync::MutexGuard<'_, Packets> {
-        self.packets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 impl nara_render_3d::RenderFeature3d for ReactiveReplay {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
@@ -569,26 +579,47 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         frames: &[&nara_render_core::RenderFramePacket],
     ) {
         self.views.clear();
-        let Some(mut query) = world.try_query::<(
-            nara_ecs::EntityRef,
-            &crate::VfxLighting3d,
-            Option<&nara_render_data::RenderLayers>,
-        )>() else {
+        gpu_particles::reactive_views(world, frames, &mut self.views);
+        let Some(mut query) = world.try_query::<(nara_ecs::EntityRef, &crate::VfxLighting3d)>()
+        else {
             return;
         };
+        if !query
+            .iter(world)
+            .any(|(e, style)| style.reactive && super::cpu_source(e))
+        {
+            return;
+        }
+        let mut scene = VfxScene::default();
+        let mut queries = crate::vfx::VfxQueries::default();
         for view in frames.iter().flat_map(|f| f.views()) {
-            let visibility = nara_render_3d::ViewVisibility::capture(world, view);
-            if query.iter(world).any(|(e, style, layers)| {
-                style.reactive
-                    && super::cpu_source(e)
-                    && visibility.sees(e.id(), layers.copied().unwrap_or_default())
-            }) {
+            if !self.views.contains(&view.id)
+                && super::inspect_cpu_view(world, view, &mut scene, &mut queries, |style| {
+                    style.reactive
+                })
+            {
                 self.views.insert(view.id);
             }
         }
     }
+    fn clear_caches(&mut self) {
+        self.views.clear();
+        self.packets.clear();
+        self.particles.clear();
+    }
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.views.contains(&view.id)
+    }
+    fn prepare_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        context: &mut nara_render_3d::RenderFeature3dPrepare<'_, '_>,
+        view: &nara_render_3d::RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
+            context.record_draw_calls(self.particles.count(&view.view.id));
+        }
+        Ok(())
     }
     fn draw_surface_output(
         &mut self,
@@ -596,9 +627,10 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         pass: &mut wgpu::RenderPass<'_>,
         view: &nara_render_3d::RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
-            && let Some(packet) = self.packets().remove(&view.view.id)
-        {
+        if output != nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
+            return Ok(());
+        }
+        if let Some(packet) = self.packets.remove(&view.view.id) {
             pass.set_vertex_buffer(
                 0,
                 packet
@@ -608,6 +640,11 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
             pass.set_bind_group(0, &packet.group, &[]);
             for command in packet.commands {
                 command.draw(pass, command.instances.clone());
+            }
+        }
+        if let Some(draws) = self.particles.remove(&view.view.id) {
+            for draw in draws {
+                draw.replay(pass);
             }
         }
         Ok(())

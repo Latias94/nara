@@ -11,7 +11,7 @@ struct VfxView {
 }
 
 @group(0) @binding(0) var<uniform> vfx_view: VfxView;
-@group(0) @binding(1) var vfx_scene_depth_msaa: texture_depth_multisampled_2d;
+@if(MSAA) @group(0) @binding(1) var vfx_scene_depth_msaa: texture_depth_multisampled_2d;
 @group(0) @binding(1) var vfx_scene_depth: texture_depth_2d;
 @group(1) @binding(0) var vfx_image: texture_2d<f32>;
 @group(1) @binding(1) var vfx_sampler: sampler;
@@ -41,7 +41,7 @@ struct VfxFragment {
     @location(3) @interpolate(flat) softness: f32,
 }
 
-struct VfxSample {
+@if(MSAA) struct VfxSample {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
     @location(1) color: vec4f,
@@ -49,7 +49,7 @@ struct VfxSample {
     @location(3) @interpolate(flat) softness: f32,
 }
 
-fn per_sample(v: VfxFragment) -> VfxSample {
+@if(MSAA) fn per_sample(v: VfxFragment) -> VfxSample {
     return VfxSample(v.position, v.uv, v.color, v.relative, v.softness);
 }
 
@@ -95,7 +95,7 @@ fn vfx_mesh(matrix: mat4x4f, vertex: VfxMeshVertex, instance: VfxInstance) -> Vf
     return vfx_quad(vfx_view.relative_to_clip, index, instance);
 }
 
-@vertex fn vs_vfx_quad_msaa(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxSample {
+@if(MSAA) @vertex fn vs_vfx_quad_msaa(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxSample {
     return per_sample(vfx_quad(vfx_view.relative_to_clip, index, instance));
 }
 
@@ -103,7 +103,7 @@ fn vfx_mesh(matrix: mat4x4f, vertex: VfxMeshVertex, instance: VfxInstance) -> Vf
     return vfx_mesh(vfx_view.relative_to_clip, vertex, instance);
 }
 
-@vertex fn vs_vfx_mesh_msaa(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxSample {
+@if(MSAA) @vertex fn vs_vfx_mesh_msaa(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxSample {
     return per_sample(vfx_mesh(vfx_view.relative_to_clip, vertex, instance));
 }
 
@@ -111,7 +111,7 @@ fn vfx_mesh(matrix: mat4x4f, vertex: VfxMeshVertex, instance: VfxInstance) -> Vf
     return shade_vfx(fragment, textureLoad(vfx_scene_depth, vec2i(fragment.position.xy), 0));
 }
 
-@fragment fn fs_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+@if(MSAA) @fragment fn fs_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
     return shade_vfx(fragment, textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), sample));
 }
@@ -136,12 +136,12 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
 
 @group(1) @binding(2) var<uniform> lit_view: VfxView;
 @group(1) @binding(3) var lit_depth: texture_depth_2d;
-@group(1) @binding(3) var lit_depth_msaa: texture_depth_multisampled_2d;
+@if(MSAA) @group(1) @binding(3) var lit_depth_msaa: texture_depth_multisampled_2d;
 @vertex fn vs_lit_vfx_quad(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxFragment {
     return vfx_quad(lit_view.relative_to_clip, index, instance);
 }
 
-@vertex fn vs_lit_vfx_quad_msaa(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxSample {
+@if(MSAA) @vertex fn vs_lit_vfx_quad_msaa(@builtin(vertex_index) index: u32, instance: VfxInstance) -> VfxSample {
     return per_sample(vfx_quad(lit_view.relative_to_clip, index, instance));
 }
 
@@ -149,7 +149,7 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
     return vfx_mesh(lit_view.relative_to_clip, vertex, instance);
 }
 
-@vertex fn vs_lit_vfx_mesh_msaa(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxSample {
+@if(MSAA) @vertex fn vs_lit_vfx_mesh_msaa(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxSample {
     return per_sample(vfx_mesh(lit_view.relative_to_clip, vertex, instance));
 }
 
@@ -157,7 +157,7 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
     return shade_lit_vfx(fragment, false, textureLoad(lit_depth, vec2i(fragment.position.xy), 0));
 }
 
-@fragment fn fs_lit_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+@if(MSAA) @fragment fn fs_lit_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
     return shade_lit_vfx(fragment, false, textureLoad(lit_depth_msaa, vec2i(v.position.xy), sample));
 }
@@ -166,7 +166,7 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
 @fragment fn fs_lit_additive(fragment: VfxFragment) -> @location(0) vec4f {
     return shade_lit_vfx(fragment, true, textureLoad(lit_depth, vec2i(fragment.position.xy), 0));
 }
-@fragment fn fs_lit_additive_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+@if(MSAA) @fragment fn fs_lit_additive_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
     return shade_lit_vfx(fragment, true, textureLoad(lit_depth_msaa, vec2i(v.position.xy), sample));
 }
@@ -177,6 +177,7 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
     let coverage = vfx_depth_coverage(scene_depth,fragment.position.xyz,fragment.relative,fragment.softness,
         lit_view.viewport,lit_view.clip_to_relative,lit_view.depth_axis.xyz);
     let alpha = color.a * coverage;
+    if alpha <= 0.0 { discard; }
     let shaded = lit_vfx(fragment.position.xy,fragment.relative,normal,color.rgb,additive);
     let camera = lit_view.fog_camera;
     var fog = camera.settings;
@@ -197,7 +198,7 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
 }
 
 // The mask is single-sampled even when its source color pass uses MSAA.
-@fragment fn fs_vfx_mask_msaa(v: VfxFragment) -> @location(0) f32 {
+@if(MSAA) @fragment fn fs_vfx_mask_msaa(v: VfxFragment) -> @location(0) f32 {
     var coverage = 0.;
     for (var i = 0; i < 4; i++) {
         coverage = max(coverage, vfx_depth_coverage(textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), i),
