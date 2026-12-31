@@ -20,7 +20,7 @@ pub(crate) type DisabledBodies<'w, 's> = Query<
 >;
 
 pub(crate) type DropThroughs<'w, 's> = Query<'w, 's, (Entity, &'static mut OneWayPassThrough2d)>;
-type StepQueries<'w, 's> = (
+pub(crate) type StepQueries<'w, 's> = (
     Query<'w, 's, BodyInput, BodyFilter>,
     DisabledBodies<'w, 's>,
     AreaInputs<'w, 's>,
@@ -60,7 +60,7 @@ pub(crate) fn step_physics(
         Res<nara_physics::PhysicsInterpolationSettings>,
     ),
     (mut physics, mut edits): (ResMut<PhysicsWorld2d>, dirty::BodyEdits),
-    (bodies, disabled, area_inputs, mut drop_throughs): StepQueries,
+    (bodies, disabled, area_inputs, drop_throughs): StepQueries,
     joints: JointInputs,
     mut messages: PhysicsMessages2d<'_>,
     (teleports, mut commands): (Query<nara_ecs::Entity, With<crate::Teleport2d>>, Commands),
@@ -72,6 +72,7 @@ pub(crate) fn step_physics(
     match &mut physics.inner {
         #[cfg(feature = "rapier")]
         WorldInner2d::Rapier(world) => {
+            let mut drop_throughs = drop_throughs;
             world.step_physics(
                 changes,
                 &bodies,
@@ -95,16 +96,10 @@ pub(crate) fn step_physics(
         WorldInner2d::Baryx(world) => {
             world.step_physics(
                 changes,
-                &bodies,
-                &disabled,
-                &area_inputs,
-                &mut drop_throughs,
+                (bodies, disabled, area_inputs, drop_throughs),
                 &joints,
-                &mut messages,
-                &mut commands,
-                &mut scratch.warnings,
-                settings.default_mode,
-                dt,
+                (&mut messages, &mut commands, &mut scratch.warnings),
+                (settings.default_mode, dt),
                 #[cfg(feature = "reelback")]
                 time.tick(),
             );

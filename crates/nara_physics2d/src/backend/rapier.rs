@@ -478,10 +478,6 @@ impl RapierWorld2d {
         self.errors.keys().copied().collect()
     }
 
-    pub(crate) fn has_body(&self, entity: Entity) -> bool {
-        self.bodies.contains_key(&entity)
-    }
-
     pub(crate) fn retain_posture_residuals(&mut self, mut keep: impl FnMut(Entity) -> bool) {
         self.posture_residuals.retain(|&entity, _| keep(entity));
     }

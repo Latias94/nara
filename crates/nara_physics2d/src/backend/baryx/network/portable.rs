@@ -193,7 +193,7 @@ record!(
     push_impulse_scale
 );
 record!(
-    BaryxPendingPush,
+    PendingCharacterPush<Vec2>,
     target_entity,
     local_point,
     direction,
@@ -258,7 +258,11 @@ impl BaryxWorld2d {
     // The full digest in the extra header binds the candidate's committed definitions
     // to the imported native handles, including the ordered part-to-handle mapping.
     pub(super) fn encode_topology(&self, e: Entity, out: &mut FixedBytes<'_>) {
-        let body = self.bodies.get(&e).or_else(|| self.network.parked.get(&e));
+        let body = self
+            .state
+            .bodies
+            .get(&e)
+            .or_else(|| self.network.parked.get(&e));
         out.option(body.and_then(|b| b.collider.as_ref()), |out, c| {
             match &c.spec {
                 ColliderSpec::Primitive(shape) => {
@@ -278,7 +282,7 @@ impl BaryxWorld2d {
                 out.u64(id.generation.into());
             }
         });
-        out.option(self.joints.get(&e), |out, j| {
+        out.option(self.state.joints.get(&e), |out, j| {
             j.encode_spec(out);
             out.u64(j.joint_id.index.into());
             out.u64(j.joint_id.generation.into());
@@ -292,15 +296,15 @@ impl BaryxWorld2d {
         w.put(2u32)?;
         w.put(self.storage.host().ok_or(Invalid)?.driver().dt)?;
         self.network.area_exits.write(&mut w)?;
-        self.gravity.write(&mut w)?;
-        self.pending_pushes.write(&mut w)?;
-        self.moving_bodies.write(&mut w)?;
-        self.pending_rebase_contacts.write(&mut w)?;
-        self.configured.write(&mut w)?;
-        self.custom_gravity.write(&mut w)?;
-        self.pixels_per_meter.write(&mut w)?;
-        self.committed_tick.write(&mut w)?;
-        for pairs in [&self.one_way_exits, &self.solver_passages] {
+        self.state.gravity.write(&mut w)?;
+        self.state.pending_pushes.write(&mut w)?;
+        self.state.moving_bodies.write(&mut w)?;
+        self.state.pending_rebase_contacts.write(&mut w)?;
+        self.state.configured.write(&mut w)?;
+        self.state.custom_gravity.write(&mut w)?;
+        self.state.pixels_per_meter.write(&mut w)?;
+        self.state.committed_tick.write(&mut w)?;
+        for pairs in [&self.state.one_way_exits, &self.state.solver_passages] {
             let mut sorted: Vec<_> = pairs.iter().copied().collect();
             sorted.sort_by_key(|(a, b)| (self.network.keys[a], self.network.keys[b]));
             w.put(sorted)?;
@@ -310,7 +314,11 @@ impl BaryxWorld2d {
         for (_, e) in keys {
             w.put(e)?;
             w.put(self.network.epochs[&e])?;
-            let body = self.bodies.get(&e).or_else(|| self.network.parked.get(&e));
+            let body = self
+                .state
+                .bodies
+                .get(&e)
+                .or_else(|| self.network.parked.get(&e));
             w.put(body.is_some())?;
             if let Some(b) = body {
                 w.put(self.network.ecs_parked.contains(&e))?;
@@ -344,12 +352,13 @@ impl BaryxWorld2d {
                 w.put(shapes)?;
             }
             w.put(
-                self.joints
+                self.state
+                    .joints
                     .get(&e)
                     .map(|j| (j.joint_id, (j.mass_ver_a, j.mass_ver_b))),
             )?;
-            w.put(self.posture_residuals.get(&e).copied())?;
-            let passages = self.one_way_passages.get(&e);
+            w.put(self.state.posture_residuals.get(&e).copied())?;
+            let passages = self.state.one_way_passages.get(&e);
             w.put(passages.map_or(0, BTreeMap::len))?;
             if let Some(map) = passages {
                 let mut sorted: Vec<_> = map.iter().collect();
@@ -360,7 +369,8 @@ impl BaryxWorld2d {
                 }
             }
             w.put(
-                self.areas
+                self.state
+                    .areas
                     .applied
                     .get(&e)
                     .map(|&(a, b, c, d)| ((a, b), (c, d))),
@@ -368,6 +378,7 @@ impl BaryxWorld2d {
         }
         let key = |e: Entity| self.network.keys[&e];
         let mut contacts: Vec<_> = self
+            .state
             .active_contacts
             .values()
             .map(|p| p.ordered_by(key))
@@ -376,7 +387,7 @@ impl BaryxWorld2d {
         w.put(contacts)?;
         // Native shape IDs are local to the snapshot. Pair entries use authored part indices.
         let mut parts = HashMap::new();
-        for (&e, body) in &self.bodies {
+        for (&e, body) in &self.state.bodies {
             if let Some(c) = &body.collider {
                 for sh in &c.shapes {
                     parts.insert(shape_key_2d(sh.id), (e, sh.part_index));
@@ -384,7 +395,7 @@ impl BaryxWorld2d {
             }
         }
         let mut groups = Vec::new();
-        for (&(a, b, sensor), pairs) in &self.active_shape_pairs {
+        for (&(a, b, sensor), pairs) in self.state.active_shape_pairs.iter() {
             let (a, b) = if key(a) < key(b) { (a, b) } else { (b, a) };
             let mut indices = BTreeSet::new();
             for (x, y) in pairs {
@@ -402,7 +413,7 @@ impl BaryxWorld2d {
         }
         groups.sort_by_key(|&((a, b), (sensor, _))| (key(a), key(b), sensor));
         w.put(groups)?;
-        let mut overlaps: Vec<_> = self.areas.overlaps.pairs().collect();
+        let mut overlaps: Vec<_> = self.state.areas.overlaps.pairs().collect();
         overlaps.sort_by_key(|&(a, b)| (key(a), key(b)));
         w.put(overlaps)?;
         Ok(w.data)
@@ -424,35 +435,36 @@ impl BaryxWorld2d {
             owners.insert(id, body);
         });
         let mut joints = BTreeSet::new();
-        self.gravity = r.get()?;
-        self.pending_pushes = r.get()?;
-        self.moving_bodies = r.get()?;
-        self.pending_rebase_contacts = r.get()?;
-        self.configured = r.get()?;
-        self.custom_gravity = r.get()?;
-        if r.get::<f32>()? != self.pixels_per_meter {
+        self.state.gravity = r.get()?;
+        self.state.pending_pushes = r.get()?;
+        self.state.moving_bodies = r.get()?;
+        self.state.pending_rebase_contacts = r.get()?;
+        self.state.configured = r.get()?;
+        self.state.custom_gravity = r.get()?;
+        if r.get::<f32>()? != self.state.pixels_per_meter {
             return Err(Invalid);
         }
-        self.committed_tick = r.get()?;
-        self.one_way_exits = r.get()?;
-        self.solver_passages = r.get()?;
-        self.visual_bodies.clear();
-        self.retired_order.clear();
-        self.one_way_passages.clear();
-        self.areas.applied.clear();
+        self.state.committed_tick = r.get()?;
+        self.state.one_way_exits = r.get()?;
+        self.state.solver_passages = r.get()?;
+        self.state.visual_bodies.clear();
+        self.state.retired_order.clear();
+        self.state.one_way_passages.clear();
+        self.state.areas.applied.clear();
         if r.count()? != r.entities.len() {
             return Err(Invalid);
         }
-        self.body_entities.clear();
-        self.shape_entities.clear();
-        self.zero_mask_entities.clear();
-        self.posture_residuals.clear();
+        self.state.body_entities.clear();
+        self.state.shape_entities.clear();
+        self.state.zero_mask_entities.clear();
+        self.state.posture_residuals.clear();
         for (key, e) in self.ordered_keys() {
             if r.get::<Entity>()? != e {
                 return Err(Invalid);
             }
             self.network.epochs.insert(e, r.get()?);
             let body = self
+                .state
                 .bodies
                 .remove(&e)
                 .or_else(|| self.network.parked.remove(&e));
@@ -513,24 +525,24 @@ impl BaryxWorld2d {
                             return Err(Invalid);
                         }
                         sh.id = id;
-                        if !parked && self.shape_entities.insert(id, e).is_some() {
+                        if !parked && self.state.shape_entities.insert(id, e).is_some() {
                             return Err(Invalid);
                         }
                     }
                     if !parked && (c.groups.memberships.0 == 0 || c.groups.filters.0 == 0) {
-                        self.zero_mask_entities.insert(e);
+                        self.state.zero_mask_entities.insert(e);
                     }
                 }
                 if parked {
-                    self.retired_order.insert(e, b.order);
+                    self.state.retired_order.insert(e, b.order);
                     self.network.parked.insert(e, b);
                 } else {
-                    self.body_entities.insert(b.body_id, e);
-                    self.bodies.insert(e, b);
+                    self.state.body_entities.insert(b.body_id, e);
+                    self.state.bodies.insert(e, b);
                 }
             }
             match (
-                self.joints.get_mut(&e),
+                self.state.joints.get_mut(&e),
                 r.get::<Option<(JointId, (u64, u64))>>()?,
             ) {
                 (None, None) => {}
@@ -551,29 +563,34 @@ impl BaryxWorld2d {
                 _ => return Err(Invalid),
             }
             if let Some(value) = r.get()? {
-                self.posture_residuals.insert(e, value);
+                self.state.posture_residuals.insert(e, value);
             }
             for _ in 0..r.count()? {
                 let platform = r.get()?;
-                self.one_way_passages
+                self.state
+                    .one_way_passages
                     .entry(e)
                     .or_default()
                     .insert(platform, r.get()?);
             }
             if let Some(((a, b), (c, d))) = r.get()? {
-                self.areas.applied.insert(e, (a, b, c, d));
+                self.state.areas.applied.insert(e, (a, b, c, d));
             }
         }
-        if !owners.is_empty() || h.entities().len() != self.bodies.len() + self.network.parked.len()
+        if !owners.is_empty()
+            || h.entities().len() != self.state.bodies.len() + self.network.parked.len()
         {
             return Err(Invalid);
         }
-        self.synchronized = false;
-        self.active_contacts = Default::default();
+        self.state.synchronized = false;
+        self.state.active_contacts = Default::default();
         for pair in r.get::<Vec<ContactPair<Vec2>>>()? {
-            self.active_contacts.transition(pair, true).ok_or(Invalid)?;
+            self.state
+                .active_contacts
+                .transition(pair, true)
+                .ok_or(Invalid)?;
         }
-        self.active_shape_pairs.clear();
+        self.state.active_shape_pairs.clear();
         for _ in 0..r.count()? {
             let (a, b): (Entity, Entity) = r.get()?;
             if self.network.keys[&a] >= self.network.keys[&b] {
@@ -582,6 +599,7 @@ impl BaryxWorld2d {
             let sensor = r.get()?;
             let shape = |e, part: usize| {
                 let c = self
+                    .state
                     .bodies
                     .get(&e)
                     .and_then(|b| b.collider.as_ref())
@@ -600,16 +618,16 @@ impl BaryxWorld2d {
                 }
             }
 
-            if self
-                .active_shape_pairs
-                .insert((a, b, sensor), pairs)
-                .is_some()
-            {
+            if pairs.is_empty() || self.state.active_shape_pairs.is_active(a, b, sensor) {
                 return Err(Invalid);
             }
+            self.state
+                .active_shape_pairs
+                .replace_pairs(a, b, sensor, pairs);
         }
-        self.areas.overlaps = Default::default();
-        self.areas
+        self.state.areas.overlaps = Default::default();
+        self.state
+            .areas
             .overlaps
             .update(r.get()?, |a, b| (a, b), |_, _, _| {});
         if !r.data.is_empty() {
