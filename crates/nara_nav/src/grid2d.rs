@@ -1,8 +1,11 @@
 //! Mutable XY grids with integer movement costs and deterministic row-major ties.
 
 use glam::Vec2;
-use hodox_grid::{CellData, ChunkCoord, ChunkedGrid, CornerCutting, GridChunk, GridTopology};
+use hodox_grid::{
+    CellData, ChunkCoord, ChunkedGrid, CornerCutting, GridChunk, GridProjection, GridTopology,
+};
 
+mod cook;
 mod partition;
 mod projection;
 mod queries;
@@ -16,7 +19,7 @@ pub use projection::{TileGridProjectionExt, cell_to_hex_axial, hex_axial_to_cell
 pub use search::{GridPath2d, GridPathOptions};
 pub(crate) use tilemap::sync_tilemap_grids;
 
-pub use hodox_grid::{GridFlowField, GridScratch};
+pub use hodox_grid::{FovOptions, GridFlowField, GridScratch, RadiusMetric};
 pub use queries::FlowField2d;
 
 const TOPOLOGY: GridTopology = GridTopology::Square8 {
@@ -77,8 +80,8 @@ pub enum GridNavError {
 struct Layout {
     width: u32,
     height: u32,
-    origin: Vec2,
-    cell_size: f32,
+    projection: GridProjection,
+    topology: GridTopology,
 }
 
 impl Layout {
@@ -87,18 +90,20 @@ impl Layout {
     }
 
     fn world_to_cell(self, world: Vec2) -> Option<GridCell> {
-        let cell = queries::projection(self.origin, self.cell_size).world_to_cell(
-            hodox_grid::verim::DVec2::new(world.x.into(), world.y.into()),
-        )?;
+        let cell = self
+            .projection
+            .world_to_cell(hodox_grid::verim::DVec2::new(
+                world.x.into(),
+                world.y.into(),
+            ))?;
         let local = GridCell::local(cell);
         self.contains(local).then_some(local)
     }
 
     fn matches(self, other: Self) -> bool {
-        self.width == other.width
-            && self.height == other.height
-            && self.cell_size.to_bits() == other.cell_size.to_bits()
-            && self.origin.to_array().map(f32::to_bits) == other.origin.to_array().map(f32::to_bits)
+        self == other
+            && projection::origin(self.projection).map(f64::to_bits)
+                == projection::origin(other.projection).map(f64::to_bits)
     }
 }
 
@@ -111,7 +116,7 @@ pub struct GridSnapshot2d {
 }
 
 // Budget every page as independently writable, even when open templates are shared.
-// Include the clearance byte, page metadata and directory entries in both topologies.
+// Include the clearance byte, page metadata and directory entries for the lazy cardinal view.
 fn page_bytes(side: u32) -> u64 {
     (size_of::<GridChunk>() + 128) as u64
         + u64::from(side).pow(2) * (size_of::<CellData>() + 1) as u64
@@ -134,14 +139,16 @@ fn page_side(w: u32, h: u32, max_cells: usize) -> Option<u32> {
         .min_by_key(|&s| pages(s) * page_bytes(s))
 }
 
-/// A rectangular grid with a lower-left origin. New cells are open, cost 10 and use area bit 1.
+/// A bounded logical grid. New cells are open, cost 10 and use area bit 1.
+/// The default orthogonal map uses a lower-left origin. Hex origins are centers.
+/// Automatic tilemap mutation logs require square orthogonal cells.
 /// Attach to a tilemap entity with a mutation log for automatic local obstacle updates
 /// by Nav2dPlugin. The radius defaults to zero until the first explicit tilemap update.
 #[derive(Clone, Debug, nara_ecs::Component)]
 pub struct GridNav2d {
     tilemap: Option<tilemap::Cursor>,
     tilemap_agent_radius: Option<f32>,
-    cardinal: ChunkedGrid,
+    cardinal: std::sync::OnceLock<ChunkedGrid>,
     layout: Layout,
     grid: ChunkedGrid,
     revision: u64,
@@ -167,14 +174,55 @@ impl GridNav2d {
         origin: Vec2,
         max_cells: usize,
     ) -> Result<Self, GridNavError> {
+        Self::projected(
+            width,
+            height,
+            TOPOLOGY,
+            queries::projection(origin, cell_size),
+            max_cells,
+        )
+    }
+
+    /// Bounds are logical coordinates. Hex grids use axial (q, r) cells.
+    pub fn with_projection(
+        width: u32,
+        height: u32,
+        topology: GridTopology,
+        projection: GridProjection,
+    ) -> Result<Self, GridNavError> {
+        Self::projected(width, height, topology, projection, Self::MAX_CELLS)
+    }
+
+    /// Convert authored storage indices with [TileGridProjectionExt::storage_to_logical].
+    pub fn from_tile_projection(
+        width: u32,
+        height: u32,
+        tile_size: Vec2,
+        origin: Vec2,
+        tiles: nara_asset::TileGridProjection2d,
+        diagonal: bool,
+    ) -> Result<Self, GridNavError> {
+        let projection = tiles
+            .hodox_projection(
+                tile_size,
+                hodox_grid::verim::DVec2::new(origin.x.into(), origin.y.into()),
+            )
+            .ok_or(GridNavError::InvalidGeometry)?;
+        Self::with_projection(width, height, tiles.topology(diagonal), projection)
+    }
+
+    fn projected(
+        width: u32,
+        height: u32,
+        topology: GridTopology,
+        projection: GridProjection,
+        max_cells: usize,
+    ) -> Result<Self, GridNavError> {
         let max_cells = max_cells.min(Self::MAX_CELLS);
         let side = page_side(width, height, max_cells)
             .ok_or(GridNavError::InvalidDimensions { max_cells })?;
-        let end = origin + Vec2::new(width as f32, height as f32) * cell_size;
-        if cell_size <= 0.0 || !end.is_finite() || !origin.is_finite() || !end.cmpgt(origin).all() {
-            return Err(GridNavError::InvalidGeometry);
-        }
-        let mut grid = ChunkedGrid::new(TOPOLOGY, side as u16).expect("clamped chunk size");
+        projection::validate(projection, topology, width, height)?;
+        let mut grid = ChunkedGrid::new(topology, side as u16).expect("clamped chunk size");
         // Reuse equal page shapes, including long, thin maps with mostly padding.
         let mut templates = [None, None, None, None];
         for y in 0..height.div_ceil(side) {
@@ -207,12 +255,18 @@ impl GridNav2d {
         Ok(Self {
             tilemap: None,
             tilemap_agent_radius: None,
-            cardinal: search::cardinal_view(&grid),
+            // Preserve allocation-free first queries on pristine maps. Writes
+            // drop this cache and never reconstruct it until a cardinal query.
+            cardinal: if matches!(topology, GridTopology::Square8 { .. }) {
+                search::cardinal_view(&grid).into()
+            } else {
+                Default::default()
+            },
             layout: Layout {
                 width,
                 height,
-                origin,
-                cell_size,
+                projection,
+                topology,
             },
             grid,
             revision: 0,
@@ -225,11 +279,15 @@ impl GridNav2d {
     pub fn height(&self) -> u32 {
         self.layout.height
     }
+    pub fn topology(&self) -> GridTopology {
+        self.layout.topology
+    }
+    /// Horizontal tile extent for squares, circumradius for hexes.
     pub fn cell_size(&self) -> f32 {
-        self.layout.cell_size
+        projection::scale(self.projection())
     }
     pub fn origin(&self) -> Vec2 {
-        self.layout.origin
+        Vec2::from_array(projection::origin(self.projection()).map(|x| x as f32))
     }
     pub fn revision(&self) -> u64 {
         self.revision
@@ -244,8 +302,31 @@ impl GridNav2d {
         if !self.layout.contains(cell) {
             return None;
         }
-        let center = Vec2::new(cell.x as f32 + 0.5, cell.y as f32 + 0.5);
-        Some(self.origin() + center * self.cell_size())
+        Some(projection::center(self.projection(), cell.graph()))
+    }
+
+    /// Atomically replace cells in order. Duplicate entries count as writes, last value wins.
+    pub fn edit_batch(
+        &mut self,
+        edits: &[(GridCell, CellData)],
+    ) -> Result<(), hodox_grid::GridError> {
+        if edits.iter().any(|(c, _)| !self.layout.contains(*c)) {
+            return Err(hodox_grid::GridError::OutOfBounds);
+        }
+        self.replace_cells(edits.iter().map(|(c, data)| (c.graph(), *data)))
+    }
+
+    fn replace_cells(
+        &mut self,
+        edits: impl ExactSizeIterator<Item = (GlobalGridCell, CellData)>,
+    ) -> Result<(), hodox_grid::GridError> {
+        let count = edits.len();
+        if count != 0 {
+            self.cardinal.take();
+            self.grid.edit_batch(edits)?;
+            self.advance_revision(count as u64);
+        }
+        Ok(())
     }
 
     fn edit(
@@ -262,26 +343,10 @@ impl GridNav2d {
             return false;
         }
         let (a, b) = (min.graph(), max.graph());
-        let (first, _, _) = self.grid.cell_to_chunk_local(a);
-        let (last, _, _) = self.grid.cell_to_chunk_local(b);
-        let keys =
-            (first.x..=last.x).flat_map(|x| (first.y..=last.y).map(move |y| ChunkCoord::new(x, y)));
-        // Release the second directory's references before Arc::make_mut.
-        for key in keys.clone() {
-            self.cardinal.unmount_chunk(key);
-        }
+        self.cardinal.take();
         write(&mut self.grid, a, b).expect("resident rectangle");
-        for key in keys {
-            self.share_page(key);
-        }
         self.advance_revision(1);
         true
-    }
-
-    fn share_page(&mut self, key: ChunkCoord) {
-        self.cardinal
-            .mount_chunk(key, self.grid.resident_chunks()[&key].clone())
-            .expect("same page geometry");
     }
 
     pub fn is_world_walkable(&self, world: Vec2, mask: u32) -> bool {
@@ -353,7 +418,7 @@ impl GridNav2d {
             return Err(GridNavError::SnapshotLayoutMismatch);
         }
         self.grid.restore_snapshot(&snapshot.hodox);
-        self.cardinal = search::cardinal_view(&self.grid);
+        self.cardinal.take();
         self.tilemap_agent_radius = snapshot.tilemap_agent_radius;
         self.tilemap = None;
         self.advance_revision(1);

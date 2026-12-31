@@ -1401,3 +1401,54 @@ fn alpha_picking_samples_streamable_sprite_tail_quadrants_with_zero_provider_cal
     );
     assert_eq!(provider.0.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn projected_tile_picks_use_signed_storage_and_projected_sort_centers() {
+    use nara_asset::{TileCoord, TileGridProjection2d as P, TileStaggerIndex};
+    for projection in [
+        P::Orthogonal,
+        P::IsometricDiamond,
+        P::HexPointy {
+            stagger_index: TileStaggerIndex::Odd,
+            hex_side_length: 5.,
+        },
+        P::HexFlat {
+            stagger_index: TileStaggerIndex::Even,
+            hex_side_length: 8.,
+        },
+    ] {
+        let size = Vec2::new(16., 10.);
+        let layer = PickTileLayer2d::new(size, 3, 2, 1, vec![0, 1, 0, 1, 0, 1])
+            .with_origin(-2, -1)
+            .with_projection(projection)
+            .with_y_sort_anchor(Vec2::Y);
+        for y in -1..=0 {
+            for x in -2..=0 {
+                let center = projection.cell_center_local(TileCoord::new(x, y), size);
+                let hit = |skip| {
+                    layer.hit_order(
+                        &GlobalTransform::default(),
+                        center + Vec2::splat(0.25),
+                        None,
+                        skip,
+                        (Default::default(), 0.),
+                    )
+                };
+                assert_eq!(hit(true).is_some(), (x + y) % 2 == 0);
+                assert_eq!(hit(false).unwrap().sort_y, center.y + 1.);
+            }
+        }
+        let outside = projection.cell_center_local(TileCoord::new(1, -1), size);
+        assert!(
+            layer
+                .hit_order(
+                    &GlobalTransform::default(),
+                    outside,
+                    None,
+                    false,
+                    (Default::default(), 0.)
+                )
+                .is_none()
+        );
+    }
+}

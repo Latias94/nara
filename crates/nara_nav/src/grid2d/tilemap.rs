@@ -76,38 +76,6 @@ pub(crate) fn sync_tilemap_grids(
 }
 
 impl GridNav2d {
-    /// Compile the walkable footprint for one mask into a uniform-cost runtime
-    /// surface. Select clearance explicitly. Tile dilation tests cell centers
-    /// and does not guarantee clearance at cell edges. Use
-    /// `hodox_cook::Tilemap2d::from_area_grid` for authored area costs.
-    pub fn compile_nav_mesh(
-        &self,
-        area_mask: u32,
-        grid: hodox_cook::TileGridSpec,
-        mode: hodox_cook::TilemapMeshMode,
-        profile: hodox::identity::AgentProfile,
-        clearance: hodox::identity::WallClearanceConvention,
-    ) -> Result<crate::NavMesh2dAsset, crate::NavMeshError> {
-        let cells = (0..self.height())
-            .flat_map(|y| {
-                (0..self.width()).map(move |x| {
-                    self.is_walkable(super::GridCell::new(x, y), area_mask)
-                        .then_some(hodox::filter::NavAreaId::DEFAULT)
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut map = hodox_cook::Tilemap2d::from_area_grid(
-            self.width() as usize,
-            self.height() as usize,
-            self.cell_size().into(),
-            cells,
-            profile,
-        );
-        map.origin = self.origin().as_dvec2().to_array();
-        map.wall_clearance = clearance;
-        crate::NavMesh2dAsset::from_bundle(hodox_cook::compile_tilemap_2d(&map, grid, mode)?)
-    }
-
     /// Apply one map's pending edits to its dedicated local navigation grid.
     /// The grid origin must lie on a tile boundary. Keep the same radius for
     /// incremental updates. Use [Self::rebuild_tilemap] for a new grid or radius.
@@ -139,6 +107,9 @@ fn patch_tilemap(
         return Err(GridNavError::InvalidAgentRadius);
     }
     let size = grid.cell_size();
+    if grid.projection() != super::queries::projection(grid.origin(), size) {
+        return Err(GridNavError::InvalidTilemapGrid);
+    }
     let (ox, oy) = tile_origin(grid.origin(), size)?;
     let bounds = TileRect {
         min: (ox, oy),
@@ -517,33 +488,20 @@ impl TilePatch {
     }
 
     pub(super) fn apply(&self, grid: &mut GridNav2d, bounds: TileRect) {
-        let local = |x, y| GlobalGridCell::new(x - bounds.min.0, y - bounds.min.1);
         let (left, bottom) = self.output.min;
-        let (right, top) = self.output.max;
-        let min = local(left, bottom);
-        let max = local(right, top);
-        if min == max {
-            grid.set_blocked(super::GridCell::local(min), self.blocked[0]);
-            return;
-        }
-        let side = i32::from(grid.grid.chunk_size());
-        for py in min.y / side..=max.y / side {
-            for px in min.x / side..=max.x / side {
-                let key = hodox_grid::ChunkCoord::new(px, py);
-                let mut cells = grid.grid.resident_chunks()[&key].cells().to_vec();
-                let (ox, oy) = (px * side, py * side);
-                for y in min.y.max(oy)..=max.y.min(oy + side - 1) {
-                    for x in min.x.max(ox)..=max.x.min(ox + side - 1) {
-                        cells[((y - oy) * side + x - ox) as usize].blocked =
-                            self.blocked[self.index(bounds.min.0 + x, bounds.min.1 + y)];
-                    }
-                }
-                let page = hodox_grid::GridChunk::new(side as u16, cells).expect("complete page");
-                grid.grid.mount_chunk(key, page).expect("resident page");
-                grid.share_page(key);
-            }
-        }
-        grid.advance_revision(area(self.output) as u64);
+        let width = (self.output.max.0 - left + 1) as usize;
+        // The iterator owns its read snapshot. Hodox drops it after grouping
+        // writes, before making the first edited page mutable.
+        let source = grid.grid.clone();
+        let edits = (0..area(self.output)).map(move |i| {
+            let x = left + (i % width) as i32;
+            let y = bottom + (i / width) as i32;
+            let cell = GlobalGridCell::new(x - bounds.min.0, y - bounds.min.1);
+            let mut data = source.get_cell(cell).expect("resident patch");
+            data.blocked = self.blocked[self.index(x, y)];
+            (cell, data)
+        });
+        grid.replace_cells(edits).expect("resident patch");
     }
 }
 
@@ -924,14 +882,21 @@ mod regressions {
         grid.clear_dirty_chunks();
         let before = grid.grid.revision();
         assert_eq!(grid.rebuild_tilemap(&log, 0.).unwrap(), 65536);
-        assert_eq!(grid.grid.revision() - before, 16);
+        // Hodox records each entry even though it rebuilds each page once.
+        assert_eq!(grid.grid.revision() - before, 65536);
         assert_eq!(grid.take_dirty_chunks().len(), 16);
         assert!(grid.dirty_chunks().is_empty());
+        assert!(grid.cardinal.get().is_none());
+        let view = super::super::search::search_grid(
+            &grid.grid,
+            &grid.cardinal,
+            super::super::GridPathOptions {
+                diagonal: false,
+                ..Default::default()
+            },
+        );
         for (key, page) in grid.grid.resident_chunks() {
-            assert!(std::sync::Arc::ptr_eq(
-                page,
-                &grid.cardinal.resident_chunks()[key]
-            ));
+            assert!(std::sync::Arc::ptr_eq(page, &view.resident_chunks()[key]));
         }
         for y in 0..256 {
             for x in 0..256 {

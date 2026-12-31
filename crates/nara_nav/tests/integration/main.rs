@@ -4,6 +4,8 @@ mod crossings;
 mod crowd;
 #[cfg(feature = "2d")]
 mod grid2d;
+#[cfg(feature = "2d")]
+mod grid_capabilities;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod live_surface;
 #[cfg(feature = "2d")]

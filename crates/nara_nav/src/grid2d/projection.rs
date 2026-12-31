@@ -175,3 +175,63 @@ impl TileGridProjectionExt for TileGridProjection2d {
         })
     }
 }
+
+pub(super) const fn origin(p: GridProjection) -> [f64; 2] {
+    let (GridProjection::Orthogonal { origin, .. }
+    | GridProjection::IsoDiamond { origin, .. }
+    | GridProjection::HexPointy { origin, .. }
+    | GridProjection::HexFlat { origin, .. }) = p;
+    [origin.x, origin.y]
+}
+pub(super) const fn scale(p: GridProjection) -> f32 {
+    match p {
+        GridProjection::Orthogonal { cell_size: s, .. }
+        | GridProjection::IsoDiamond { tile_size: s, .. } => s.x as f32,
+        GridProjection::HexPointy { radius, .. } | GridProjection::HexFlat { radius, .. } => {
+            radius as f32
+        }
+    }
+}
+pub(super) fn center(p: GridProjection, c: GridCell) -> Vec2 {
+    let v = p.cell_center(c);
+    Vec2::new(v.x as f32, v.y as f32)
+}
+pub(super) fn validate(
+    p: GridProjection,
+    t: GridTopology,
+    width: u32,
+    height: u32,
+) -> Result<(), super::GridNavError> {
+    let invalid = super::GridNavError::InvalidGeometry;
+    if p.validate(t).is_err() || !scale(p).is_finite() || scale(p) <= 0. {
+        return Err(invalid);
+    }
+    for x in [0, width as i32 - 1] {
+        for y in [0, height as i32 - 1] {
+            let (v, n) = p.cell_corners(GridCell::new(x, y));
+            if v[..n]
+                .iter()
+                .any(|a| !(a.x as f32).is_finite() || !(a.y as f32).is_finite())
+            {
+                return Err(invalid);
+            }
+        }
+    }
+    if let GridProjection::Orthogonal { origin, cell_size } = p
+        && ((origin.x + width as f64 * cell_size.x) as f32 <= origin.x as f32
+            || (origin.y + height as f64 * cell_size.y) as f32 <= origin.y as f32)
+    {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+pub(super) fn at_zero(mut p: GridProjection) -> GridProjection {
+    match &mut p {
+        GridProjection::Orthogonal { origin, .. }
+        | GridProjection::IsoDiamond { origin, .. }
+        | GridProjection::HexPointy { origin, .. }
+        | GridProjection::HexFlat { origin, .. } => *origin = DVec2::ZERO,
+    }
+    p
+}

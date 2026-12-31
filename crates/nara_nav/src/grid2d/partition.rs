@@ -1,13 +1,14 @@
+mod query;
 use super::tilemap::{self, Cursor, Dilation, SyncScope, TilePatch};
-use super::{
-    GridCell, GridNav2d, GridNavError, GridPathOptions, PADDING, TOPOLOGY, queries,
-    search::{Search, filter},
-};
-use glam::{DVec2, Vec2};
+use super::{GridCell, GridNav2d, GridNavError, GridPathOptions, PADDING, TOPOLOGY, queries};
+use glam::Vec2;
+#[cfg(test)]
+use h::GridScratch;
 pub use hodox_grid::GridCell as GlobalGridCell;
-use hodox_grid::{self as h, ChunkCoord, ChunkedGrid, GridChunk, GridError, GridScratch};
+use hodox_grid::{self as h, ChunkCoord, ChunkedGrid, GridChunk, GridError};
 use nara_asset::tilemap::{TileRect, TilemapConsumer, TilemapMutationLog, TilemapSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 
 /// Signed 2D navigation chunk coordinate spanning negative and positive regions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,18 +78,23 @@ impl From<GridNav2d> for ResidentChunk {
 pub struct PartitionedGridNav2d {
     chunk_width: u32,
     chunk_height: u32,
-    cell_size: f32,
-    world_origin: Vec2,
     unified: ChunkedGrid,
-    cardinal: ChunkedGrid,
-    chunks: BTreeMap<NavChunkCoord2d, ResidentChunk>,
+    cardinal: OnceLock<ChunkedGrid>,
+    projection: h::GridProjection,
+    chunks: Arc<BTreeMap<NavChunkCoord2d, ResidentChunk>>,
     pub(crate) staged: Option<(NavChunkCoord2d, GridNav2d)>,
     revision: u64,
 }
 
 /// Committed residency, ownership, terrain, and tilemap cursors at one rollback point.
 #[derive(Clone, Debug)]
-pub struct PartitionedGridSnapshot2d(PartitionedGridNav2d);
+pub struct PartitionedGridSnapshot2d {
+    dimensions: (u32, u32),
+    projection: h::GridProjection,
+    unified: h::GridSnapshot,
+    chunks: Arc<BTreeMap<NavChunkCoord2d, ResidentChunk>>,
+    revision: u64,
+}
 
 fn page_range(c: i32, n: u32) -> (i64, std::ops::RangeInclusive<i64>) {
     let base = i64::from(c) * i64::from(n);
@@ -104,6 +110,19 @@ impl PartitionedGridNav2d {
         cell_size: f32,
         world_origin: Vec2,
     ) -> Result<Self, PartitionedGridNavError> {
+        Self::with_projection(
+            chunk_width,
+            chunk_height,
+            TOPOLOGY,
+            queries::projection(world_origin, cell_size),
+        )
+    }
+    pub fn with_projection(
+        chunk_width: u32,
+        chunk_height: u32,
+        topology: h::GridTopology,
+        projection: h::GridProjection,
+    ) -> Result<Self, PartitionedGridNavError> {
         let direct = chunk_width == chunk_height && chunk_width <= 64;
         let pages = |n: u32| u64::from(n).div_ceil(64);
         if super::page_side(chunk_width, chunk_height, GridNav2d::MAX_CELLS).is_none()
@@ -118,22 +137,16 @@ impl PartitionedGridNav2d {
                 max_cells: GridNav2d::MAX_CELLS,
             });
         }
-        if !cell_size.is_finite() || cell_size <= 0.0 || !world_origin.is_finite() {
-            return Err(PartitionedGridNavError::InvalidGeometry);
-        }
+        super::projection::validate(projection, topology, chunk_width, chunk_height)
+            .map_err(|_| PartitionedGridNavError::InvalidGeometry)?;
         Ok(Self {
             chunk_width,
             chunk_height,
-            cell_size,
-            world_origin,
-            cardinal: ChunkedGrid::new(
-                h::GridTopology::Square4,
-                if direct { chunk_width as u16 } else { 64 },
-            )
-            .expect("valid page side"),
-            unified: ChunkedGrid::new(TOPOLOGY, if direct { chunk_width as u16 } else { 64 })
+            projection,
+            cardinal: OnceLock::new(),
+            unified: ChunkedGrid::new(topology, if direct { chunk_width as u16 } else { 64 })
                 .expect("valid page side"),
-            chunks: BTreeMap::new(),
+            chunks: Default::default(),
             staged: None,
             revision: 0,
         })
@@ -151,12 +164,13 @@ impl PartitionedGridNav2d {
 
     #[must_use]
     pub const fn cell_size(&self) -> f32 {
-        self.cell_size
+        super::projection::scale(self.projection)
     }
 
     #[must_use]
     pub const fn world_origin(&self) -> Vec2 {
-        self.world_origin
+        let [x, y] = super::projection::origin(self.projection);
+        Vec2::new(x as f32, y as f32)
     }
 
     #[must_use]
@@ -191,7 +205,7 @@ impl PartitionedGridNav2d {
         coord: NavChunkCoord2d,
         f: impl FnOnce(&mut GridNav2d) -> R,
     ) -> Option<R> {
-        let chunk = self.chunks.get_mut(&coord)?;
+        let chunk = Arc::make_mut(&mut self.chunks).get_mut(&coord)?;
         let mut edited = chunk.grid.clone();
         let result = f(&mut edited);
         if !edited.layout.matches(chunk.grid.layout) {
@@ -202,14 +216,28 @@ impl PartitionedGridNav2d {
         Some(result)
     }
 
-    /// Lower-left world origin of `coord`.
-    #[must_use]
+    /// World anchor of local cell zero in this chunk's projection.
     pub fn chunk_origin_world(&self, coord: NavChunkCoord2d) -> Vec2 {
-        let offset = DVec2::new(
-            f64::from(coord.x) * f64::from(self.chunk_width) * f64::from(self.cell_size),
-            f64::from(coord.y) * f64::from(self.chunk_height) * f64::from(self.cell_size),
-        );
-        (self.world_origin.as_dvec2() + offset).as_vec2()
+        Vec2::from_array(super::projection::origin(self.chunk_projection(coord)).map(|v| v as f32))
+    }
+    pub(crate) fn chunk_projection(&self, coord: NavChunkCoord2d) -> h::GridProjection {
+        use h::GridProjection::*;
+        let x = f64::from(coord.x) * f64::from(self.chunk_width);
+        let y = f64::from(coord.y) * f64::from(self.chunk_height);
+        let mut p = self.projection;
+        let basis = super::projection::at_zero(p);
+        let zero = basis.cell_center(GlobalGridCell::default());
+        let dx = basis.cell_center(GlobalGridCell::new(1, 0)) - zero;
+        let dy = basis.cell_center(GlobalGridCell::new(0, 1)) - zero;
+        match &mut p {
+            Orthogonal { origin, cell_size } => {
+                *origin += h::verim::DVec2::new(x * cell_size.x, y * cell_size.y)
+            }
+            IsoDiamond { origin, .. } | HexPointy { origin, .. } | HexFlat { origin, .. } => {
+                *origin += dx * x + dy * y
+            }
+        }
+        p
     }
 
     /// Maps a signed global cell to `(chunk, local_cell)` using Euclidean division.
@@ -253,8 +281,7 @@ impl PartitionedGridNav2d {
     /// Returns the world-space center of `cell`.
     #[must_use]
     pub fn global_cell_to_world(&self, cell: GlobalGridCell) -> Vec2 {
-        let center = DVec2::new(f64::from(cell.x) + 0.5, f64::from(cell.y) + 0.5);
-        (self.world_origin.as_dvec2() + center * f64::from(self.cell_size)).as_vec2()
+        super::projection::center(self.projection, cell)
     }
 
     /// Returns the owning chunk coordinate for a finite world position.
@@ -273,7 +300,7 @@ impl PartitionedGridNav2d {
         grid: GridNav2d,
     ) -> Result<Option<GridNav2d>, PartitionedGridNavError> {
         self.validate_mount(coord, &grid)?;
-        let previous = self.chunks.insert(coord, grid.into());
+        let previous = Arc::make_mut(&mut self.chunks).insert(coord, grid.into());
         self.sync_chunk(coord);
         Ok(previous.map(|c| c.grid))
     }
@@ -285,7 +312,7 @@ impl PartitionedGridNav2d {
     ) -> Result<(), PartitionedGridNavError> {
         if grid.width() != self.chunk_width
             || grid.height() != self.chunk_height
-            || grid.cell_size() != self.cell_size
+            || grid.cell_size() != self.cell_size()
         {
             return Err(PartitionedGridNavError::ChunkLayoutMismatch {
                 width: grid.width(),
@@ -293,6 +320,12 @@ impl PartitionedGridNav2d {
                 expected_width: self.chunk_width,
                 expected_height: self.chunk_height,
             });
+        }
+        if self.unified.topology() != grid.topology()
+            || super::projection::at_zero(self.projection)
+                != super::projection::at_zero(grid.projection())
+        {
+            return Err(PartitionedGridNavError::InvalidGeometry);
         }
         if !self.fits_mount(coord) {
             return Err(PartitionedGridNavError::InvalidChunkDimensions {
@@ -305,7 +338,7 @@ impl PartitionedGridNav2d {
     // Shared square pages cost no extra cell storage. For copied pages count
     // only new residents, including misaligned rectangles spanning page seams.
     fn fits_mount(&self, coord: NavChunkCoord2d) -> bool {
-        if self.chunk_width == self.chunk_height && self.chunk_width <= 64 {
+        if self.direct() {
             return true;
         }
         let (_, xs) = page_range(coord.x, self.chunk_width);
@@ -331,20 +364,20 @@ impl PartitionedGridNav2d {
                 max_cells: GridNav2d::MAX_CELLS,
             });
         }
-        let grid = GridNav2d::new(
+        let grid = GridNav2d::with_projection(
             self.chunk_width,
             self.chunk_height,
-            self.cell_size,
-            self.chunk_origin_world(coord),
+            self.unified.topology(),
+            self.chunk_projection(coord),
         )?;
-        self.chunks.insert(coord, grid.into());
+        Arc::make_mut(&mut self.chunks).insert(coord, grid.into());
         self.sync_chunk(coord);
         Ok(())
     }
 
     /// Unmounts `coord`, immediately rendering its region unresident and non-walkable.
     pub fn unmount_chunk(&mut self, coord: NavChunkCoord2d) -> Option<GridNav2d> {
-        let removed = self.chunks.remove(&coord)?;
+        let removed = Arc::make_mut(&mut self.chunks).remove(&coord)?;
         self.sync_chunk(coord);
         Some(removed.grid)
     }
@@ -355,7 +388,7 @@ impl PartitionedGridNav2d {
         grid: GridNav2d,
         owner: nara_scene::SceneActivationKey,
     ) {
-        self.chunks.insert(
+        Arc::make_mut(&mut self.chunks).insert(
             coord,
             ResidentChunk {
                 grid,
@@ -377,7 +410,7 @@ impl PartitionedGridNav2d {
     }
 
     fn tile_bounds(&self, coord: NavChunkCoord2d) -> Result<TileRect, GridNavError> {
-        let (ox, oy) = tilemap::tile_origin(self.world_origin, self.cell_size)?;
+        let (ox, oy) = tilemap::tile_origin(self.world_origin(), self.cell_size())?;
         let axis = |origin: i32, c: i32, side: u32| {
             let start = i64::from(origin) + i64::from(c) * i64::from(side);
             let end = start + i64::from(side) - 1;
@@ -413,11 +446,14 @@ impl PartitionedGridNav2d {
         if !agent_radius.is_finite() || agent_radius < 0. {
             return Err(GridNavError::InvalidAgentRadius);
         }
-        tilemap::tile_origin(self.world_origin, self.cell_size)?;
-        let dilation = Dilation::new(agent_radius, self.cell_size);
+        if self.projection != queries::projection(self.world_origin(), self.cell_size()) {
+            return Err(GridNavError::InvalidTilemapGrid);
+        }
+        tilemap::tile_origin(self.world_origin(), self.cell_size())?;
+        let dilation = Dilation::new(agent_radius, self.cell_size());
         for attempt in 0..=tilemap::MAX_OPTIMISTIC_RETRIES {
             let mut state = log.snapshot();
-            if state.tile_size() != Vec2::splat(self.cell_size) {
+            if state.tile_size() != Vec2::splat(self.cell_size()) {
                 return Err(GridNavError::InvalidTilemapGrid);
             }
             // On idle ticks validate coverage without cloning either directory.
@@ -474,7 +510,7 @@ impl PartitionedGridNav2d {
     ) -> Result<(Self, usize), GridNavError> {
         let mut scanned = 0usize;
         let mut plan = Vec::new();
-        for (&coord, chunk) in &self.chunks {
+        for (&coord, chunk) in self.chunks.iter() {
             let bounds = self.tile_bounds(coord)?;
             let output = TilePatch::partition_output(&chunk.grid, log, state, bounds, dilation);
             if let Some(rect) = output {
@@ -486,15 +522,39 @@ impl PartitionedGridNav2d {
             plan.push((coord, bounds, output));
         }
         let mut staged = self.clone();
+        let mut writes = Vec::new();
         for (coord, bounds, output) in plan {
-            let grid = &mut staged.chunks.get_mut(&coord).unwrap().grid;
+            let grid = &mut Arc::make_mut(&mut staged.chunks)
+                .get_mut(&coord)
+                .unwrap()
+                .grid;
             grid.tilemap_agent_radius = Some(dilation.agent_radius);
             grid.tilemap = Some(Cursor::committed(log, state, SyncScope::Partition(bounds)));
             if let Some(output) = output {
                 // Only one halo is live at a time, even when all residents overlap.
                 TilePatch::partition(state, output, dilation)?.apply(grid, bounds);
-                staged.sync_chunk(coord);
+                if self.direct() {
+                    staged.sync_chunk(coord);
+                } else {
+                    for y in output.min.1..=output.max.1 {
+                        for x in output.min.0..=output.max.0 {
+                            let local =
+                                GridCell::new((x - bounds.min.0) as u32, (y - bounds.min.1) as u32);
+                            if let Some(c) = self.compose_global_cell(coord, local) {
+                                writes.push((c, grid.grid.get_cell(local.graph()).unwrap()));
+                            }
+                        }
+                    }
+                    staged.revision = staged.revision.wrapping_add(1);
+                }
             }
+        }
+        if !writes.is_empty() {
+            staged.cardinal.take();
+            staged
+                .unified
+                .edit_batch(writes)
+                .expect("resident partition patch");
         }
         Ok((staged, scanned))
     }
@@ -505,22 +565,23 @@ impl PartitionedGridNav2d {
         if let Some(cursor) = self.chunk(coord).and_then(|g| g.tilemap.as_ref())
             && Some(cursor.scope) != self.tile_bounds(coord).ok().map(SyncScope::Partition)
         {
-            self.chunks.get_mut(&coord).unwrap().grid.tilemap = None;
+            Arc::make_mut(&mut self.chunks)
+                .get_mut(&coord)
+                .unwrap()
+                .grid
+                .tilemap = None;
         }
         self.revision = self.revision.wrapping_add(1);
-        let side = u32::from(self.unified.chunk_size());
-        if self.chunk_width == side && self.chunk_height == side {
+        self.cardinal.take();
+        if self.direct() {
             let key = ChunkCoord::new(coord.x, coord.y);
             if let Some(chunk) = self.chunks.get(&coord) {
                 let page = &chunk.grid.grid.resident_chunks()[&ChunkCoord::default()];
                 // A chunk completely outside signed cell space has no graph cells.
-                for grid in [&mut self.unified, &mut self.cardinal] {
-                    let result = grid.mount_chunk(key, page.clone());
-                    debug_assert!(matches!(result, Ok(()) | Err(GridError::OutOfBounds)));
-                }
+                let result = self.unified.mount_chunk(key, page.clone());
+                debug_assert!(matches!(result, Ok(()) | Err(GridError::OutOfBounds)));
             } else {
                 self.unified.unmount_chunk(key);
-                self.cardinal.unmount_chunk(key);
             }
         } else {
             self.sync_rect(coord);
@@ -552,7 +613,6 @@ impl PartitionedGridNav2d {
                         .any(|(c, _)| (first.y..=last.y).contains(&c.y))
                     {
                         self.unified.unmount_chunk(key);
-                        self.cardinal.unmount_chunk(key);
                         continue;
                     }
                 }
@@ -570,14 +630,52 @@ impl PartitionedGridNav2d {
                     }
                 }
                 let page = std::sync::Arc::new(GridChunk::new(64, cells).expect("64 by 64 page"));
-                self.cardinal
-                    .mount_chunk(key, page.clone())
-                    .expect("addressable page");
                 self.unified
                     .mount_chunk(key, page)
                     .expect("addressable page");
             }
         }
+    }
+
+    fn direct(&self) -> bool {
+        self.chunk_width == self.chunk_height && self.chunk_width <= 64
+    }
+
+    /// Validate residency before modifying either directory. Each local and unified
+    /// page is rebuilt at most once, including pages spanning multiple residents.
+    pub fn edit_batch(&mut self, edits: &[(GlobalGridCell, h::CellData)]) -> Result<(), GridError> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let mut groups = BTreeMap::new();
+        for &(cell, data) in edits {
+            let (coord, local) = self.split_global_cell(cell).ok_or(GridError::OutOfBounds)?;
+            if !self.chunks.contains_key(&coord) {
+                return Err(GridError::OutOfBounds);
+            }
+            groups
+                .entry(coord)
+                .or_insert_with(Vec::new)
+                .push((local, data));
+        }
+        self.cardinal.take();
+        let revision = self.revision.wrapping_add(edits.len() as u64);
+        if !self.direct() {
+            self.unified.edit_batch(edits.iter().copied())?;
+        }
+        for (coord, group) in groups {
+            Arc::make_mut(&mut self.chunks)
+                .get_mut(&coord)
+                .unwrap()
+                .grid
+                .edit_batch(&group)
+                .expect("validated resident");
+            if self.direct() {
+                self.sync_chunk(coord);
+            }
+        }
+        self.revision = revision;
+        Ok(())
     }
 
     fn edit_cell(
@@ -588,13 +686,14 @@ impl PartitionedGridNav2d {
         let Some((coord, local)) = self.split_global_cell(cell) else {
             return false;
         };
-        let Some(chunk) = self.chunks.get_mut(&coord) else {
+        let direct = self.direct();
+        let Some(chunk) = Arc::make_mut(&mut self.chunks).get_mut(&coord) else {
             return false;
         };
         if !write(&mut chunk.grid, local) {
             return false;
         }
-        if self.chunk_width == self.chunk_height && self.chunk_width <= 64 {
+        if direct {
             self.sync_chunk(coord);
         } else {
             let data = chunk
@@ -602,7 +701,7 @@ impl PartitionedGridNav2d {
                 .grid
                 .get_cell(local.graph())
                 .expect("resident cell");
-            self.cardinal.set_cell(cell, data).expect("resident page");
+            self.cardinal.take();
             self.unified.set_cell(cell, data).expect("resident page");
             self.revision = self.revision.wrapping_add(1);
         }
@@ -632,90 +731,26 @@ impl PartitionedGridNav2d {
         self.world_to_global_cell(world)
             .is_some_and(|c| self.is_walkable(c, mask))
     }
-    fn search_grid(&self, options: GridPathOptions) -> &ChunkedGrid {
-        if options.diagonal {
-            &self.unified
-        } else {
-            &self.cardinal
-        }
-    }
-    pub fn find_path_astar(
-        &self,
-        start: GlobalGridCell,
-        goal: GlobalGridCell,
-        options: GridPathOptions,
-    ) -> Option<PartitionedGridPath2d> {
-        Search::Astar.path(self.search_grid(options), start, goal, options)
-    }
-    pub fn find_path_jps(
-        &self,
-        start: GlobalGridCell,
-        goal: GlobalGridCell,
-        options: GridPathOptions,
-    ) -> Option<PartitionedGridPath2d> {
-        Search::Jps.path(self.search_grid(options), start, goal, options)
-    }
-    /// Reuse caller-owned storage, returning ScratchTooSmall without resizing it.
-    pub fn find_path_astar_into(
-        &self,
-        start: GlobalGridCell,
-        goal: GlobalGridCell,
-        options: GridPathOptions,
-        scratch: &mut GridScratch,
-        out: &mut Vec<GlobalGridCell>,
-    ) -> Result<Option<h::PathStats>, GridError> {
-        Search::Astar.path_into(
-            self.search_grid(options),
-            start,
-            goal,
-            options,
-            scratch,
-            out,
-        )
-    }
-    /// Reuse caller-owned storage, returning ScratchTooSmall without resizing it.
-    pub fn find_path_jps_into(
-        &self,
-        start: GlobalGridCell,
-        goal: GlobalGridCell,
-        options: GridPathOptions,
-        scratch: &mut GridScratch,
-        out: &mut Vec<GlobalGridCell>,
-    ) -> Result<Option<h::PathStats>, GridError> {
-        Search::Jps.path_into(
-            self.search_grid(options),
-            start,
-            goal,
-            options,
-            scratch,
-            out,
-        )
-    }
-    pub fn find_world_path(
-        &self,
-        start_world: Vec2,
-        goal_world: Vec2,
-        options: GridPathOptions,
-    ) -> Option<PartitionedGridPath2d> {
-        self.find_path_astar(
-            self.world_to_global_cell(start_world)?,
-            self.world_to_global_cell(goal_world)?,
-            options,
-        )
-    }
     pub fn as_hodox_grid(&self) -> &ChunkedGrid {
         &self.unified
     }
+    pub fn topology(&self) -> h::GridTopology {
+        self.unified.topology()
+    }
     pub fn projection(&self) -> h::GridProjection {
-        queries::projection(self.world_origin, self.cell_size)
+        self.projection
     }
     pub fn digest(&self) -> [u8; 32] {
         self.unified.digest()
     }
     pub fn capture_snapshot(&self) -> PartitionedGridSnapshot2d {
-        let mut snapshot = self.clone();
-        snapshot.staged = None;
-        PartitionedGridSnapshot2d(snapshot)
+        PartitionedGridSnapshot2d {
+            dimensions: (self.chunk_width, self.chunk_height),
+            projection: self.projection,
+            unified: self.unified.capture_snapshot(),
+            chunks: self.chunks.clone(),
+            revision: self.revision,
+        }
     }
     /// Restore the committed partition and revision exactly between publications.
     pub fn restore_snapshot(
@@ -725,7 +760,12 @@ impl PartitionedGridNav2d {
         if self.staged.is_some() {
             return Err(PartitionedGridNavError::StagedPublishPending);
         }
-        *self = snapshot.0.clone();
+        (self.chunk_width, self.chunk_height) = snapshot.dimensions;
+        self.projection = snapshot.projection;
+        self.chunks = snapshot.chunks.clone();
+        self.unified.restore_snapshot(&snapshot.unified);
+        self.cardinal.take();
+        self.revision = snapshot.revision;
         Ok(())
     }
     /// Unified Hodox page addresses touched since the last drain or clear.
@@ -733,97 +773,10 @@ impl PartitionedGridNav2d {
         self.unified.dirty_chunks()
     }
     pub fn take_dirty_chunks(&mut self) -> BTreeSet<ChunkCoord> {
-        self.cardinal.clear_dirty_chunks();
         self.unified.take_dirty_chunks()
     }
     pub fn clear_dirty_chunks(&mut self) {
-        self.cardinal.clear_dirty_chunks();
         self.unified.clear_dirty_chunks();
-    }
-    pub fn build_flow_field(&self, goals: &[GlobalGridCell], area_mask: u32) -> h::GridFlowField {
-        queries::flow(
-            &self.unified,
-            goals,
-            area_mask,
-            self.chunks.len() * (self.chunk_width * self.chunk_height) as usize,
-        )
-    }
-    pub fn compute_reachable(
-        &self,
-        origin: GlobalGridCell,
-        max_cost: u64,
-        area_mask: u32,
-        scratch: &mut GridScratch,
-    ) -> Result<h::ReachableRange, GridError> {
-        h::compute_reachable(
-            &self.unified,
-            origin,
-            max_cost,
-            &h::AreaMaskRule(filter(area_mask)),
-            Default::default(),
-            scratch,
-        )
-    }
-    fn resident(&self, cell: GlobalGridCell) -> bool {
-        self.split_global_cell(cell)
-            .is_some_and(|(coord, _)| self.chunks.contains_key(&coord))
-    }
-    pub fn has_line_of_sight(&self, from: GlobalGridCell, to: GlobalGridCell) -> bool {
-        self.resident(from) && self.resident(to) && queries::sight(&self.unified, from, to)
-    }
-    pub fn compute_fov_into(
-        &self,
-        origin: GlobalGridCell,
-        max_range: u32,
-        out: &mut Vec<GlobalGridCell>,
-    ) -> Result<(), GridError> {
-        if !self.resident(origin) {
-            out.clear();
-            return Err(GridError::OutOfBounds);
-        }
-        queries::buffered(out, |scratch, out| {
-            h::compute_fov_square_into(
-                &self.unified,
-                origin,
-                max_range,
-                h::RadiusMetric::Chebyshev,
-                scratch,
-                out,
-            )
-        })?;
-        out.retain(|&c| self.resident(c));
-        Ok(())
-    }
-    /// Choose the clearance convention of the supplied terrain explicitly.
-    /// Mixed or manually edited chunks do not imply a common erosion distance.
-    pub fn extract_wall_segments_into(
-        &self,
-        min: GlobalGridCell,
-        max: GlobalGridCell,
-        clearance: h::GridWallClearance,
-        out: &mut Vec<h::GridWallSegment>,
-    ) -> Result<(), GridError> {
-        queries::buffered(out, |scratch, out| {
-            self.extract_wall_segments_with_scratch_into(min, max, clearance, scratch, out)
-        })
-    }
-    pub fn extract_wall_segments_with_scratch_into(
-        &self,
-        min: GlobalGridCell,
-        max: GlobalGridCell,
-        clearance: h::GridWallClearance,
-        scratch: &mut GridScratch,
-        out: &mut Vec<h::GridWallSegment>,
-    ) -> Result<(), GridError> {
-        queries::walls(
-            &self.unified,
-            self.projection(),
-            min,
-            max,
-            clearance,
-            scratch,
-            out,
-        )
     }
 }
 
