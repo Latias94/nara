@@ -393,30 +393,39 @@ pub(super) fn fit_perf(id: &Value, result: &mut ToolOutput, cap: usize) {
         if shrink_perf(data) {
             continue;
         }
-        if let Some(o) = data.as_object_mut()
-            && let Some(key) = o
-                .keys()
-                .filter(|k| k.as_str() != "profiler")
-                .min_by_key(|k| k.as_str() == "network")
-                .cloned()
-        {
-            o.remove(&key);
+        if nara_dev_protocol::session_rpc::shrink_perf_summary(data) {
             continue;
         }
-        if let Some(o) = data.get_mut("profiler").and_then(Value::as_object_mut)
-            && o.remove("sample").is_some()
-        {
-            continue;
-        }
-        *result = ToolOutput::error(
-            "budget_too_small",
-            "Profiler summary exceeds response budget",
-        );
+        *result = ToolOutput::error("budget_too_small", "Perf summary exceeds response budget");
         break;
     }
 }
 
 #[cfg(test)]
+#[test]
+fn mcp_perf_minimal_summary_and_escaped_ids() {
+    for (cap, id) in [
+        (512, json!(1)),
+        (4096, json!("\u{1}".repeat(256))),
+        (16384, json!("\u{1}".repeat(256))),
+        (100, json!(1)),
+    ] {
+        let mut result = ToolOutput::structured(
+            json!({"data":{"network":null,"health":{"gpu_breaker":{"measured":"open"}},"frame":4}}),
+            true,
+        );
+        fit_perf(&id, &mut result, cap);
+        if cap == 100 {
+            assert_eq!(result.value["diagnostics"][0]["code"], "budget_too_small");
+        } else {
+            assert!(fits_tool(&id, &result, cap));
+            assert_eq!(
+                result.value["data"]["health"],
+                json!({"gpu_breaker":{"measured":"open"}})
+            );
+        }
+    }
+}
 #[test]
 fn mcp_perf_default_and_focused_wire() {
     use nara_dev_protocol::session_rpc::{PerfObservation, PerfQuery, project_perf};
@@ -437,14 +446,18 @@ fn mcp_perf_default_and_focused_wire() {
         let mut result = ToolOutput {
             execution: None,
             ok: true,
-            value: json!({"data":{"profiler":p,"secret":"untrusted"},"stamp":{"session_epoch":88}}),
+            value: json!({"data":{"profiler":p,"health":{"gpu_breaker":{"measured":"open"}},"secret":"untrusted"},"stamp":{"session_epoch":88}}),
         };
         project_perf(&mut result.value["data"]);
-        let id = json!("\\\"雪".repeat(50));
+        let id = json!("\u{1}".repeat(256));
         fit_perf(&id, &mut result, cap);
         assert_eq!(
             result.value["data"]["profiler"]["report"]["verdict"],
             "exceeded"
+        );
+        assert_eq!(
+            result.value["data"]["health"]["gpu_breaker"]["measured"],
+            "open"
         );
         assert!(result.value["data"]["secret"].is_null());
         let mut wire = Vec::new();

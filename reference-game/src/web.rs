@@ -26,7 +26,6 @@ pub(super) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let source =
         RuntimeAssetSource::preload_web_source(SegmentBudgetConfig::wasm_standard()).await?;
     let mut app = super::web_app_with_source(source)?;
-    app.insert_resource(nara::render_core::gpu::RenderMemoryBudget::wasm_standard())?;
     app.run()?;
     Ok(())
 }
@@ -36,7 +35,6 @@ pub(super) struct PendingSaves;
 
 #[derive(Default, Resource)]
 struct WebSaves {
-    settings_notice: Option<String>,
     notice: String,
 }
 
@@ -52,8 +50,18 @@ pub(super) fn restore_saves(app: &mut App) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-pub(super) fn settings_notice(world: &World) -> Option<&str> {
-    world.get_resource::<WebSaves>()?.settings_notice.as_deref()
+// retry_access installs its worker on the slot on first poll. Dropping the waiter is
+// cancellation safe. Normal frame polling finishes it before the queued checkpoint.
+pub(super) fn retry_access<T: nara::reflect::Schema>(slot: &mut ManagedSaveSlot<T>) {
+    use std::task::{Context, Poll, Waker};
+    let mut retry = std::pin::pin!(slot.retry_access());
+    match retry.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        // Repeated input can coalesce a newer checkpoint behind the active probe.
+        Poll::Pending | Poll::Ready(Ok(()) | Err(SaveError::SlotBusy)) => {}
+        Poll::Ready(Err(error)) => {
+            eprintln!("Night Relay could not restore storage access: {error}");
+        }
+    }
 }
 
 fn poll_web_saves(world: &mut World) -> SystemResult {
@@ -66,14 +74,10 @@ fn poll_web_saves(world: &mut World) -> SystemResult {
             .map(ManagedSaveSlot::status);
         let settings = settings::storage_status(world);
         let waiting = blocks_input(world.resource::<RealTime>().elapsed, [progress, settings]);
-        let progress_notice = storage_notice("Progress", progress, !waiting);
-        saves.settings_notice = storage_notice("Settings", settings, !waiting);
-        let notice = progress_notice
-            .as_deref()
-            .into_iter()
-            .chain(saves.settings_notice.as_deref())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut notice = world.resource::<super::storage::SaveWarnings>().message();
+        if !waiting && [progress, settings].contains(&Some(&SaveSlotStatus::Loading)) {
+            notice.push_str(" Saving will resume when storage finishes loading.");
+        }
         if !waiting {
             world.remove_resource::<PendingSaves>();
         }
@@ -83,19 +87,4 @@ fn poll_web_saves(world: &mut World) -> SystemResult {
         }
         Ok(())
     })
-}
-
-fn storage_notice(label: &str, status: Option<&SaveSlotStatus>, timed_out: bool) -> Option<String> {
-    match status {
-        Some(SaveSlotStatus::ReadOnly(error)) => {
-            Some(format!("{label} storage is read-only ({error})."))
-        }
-        Some(SaveSlotStatus::Error(error)) => {
-            Some(format!("{label} storage could not load or save ({error})."))
-        }
-        None | Some(SaveSlotStatus::Loading) if timed_out => Some(format!(
-            "{label} is still loading. Saving will resume after recovery."
-        )),
-        _ => None,
-    }
 }

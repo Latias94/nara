@@ -15,8 +15,9 @@ use nara::{
     prelude::*,
     render_core::RenderFrameTarget,
     render_wgpu::{
-        OffscreenRunner, OffscreenRunnerConfig, RenderPassRegistry, WgpuNativeWorkStats,
-        desktop::{DesktopPresentation, DesktopPresentedFrame},
+        OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError, RenderPassRegistry,
+        RenderReport, SteadyStateBudget, WgpuNativeWorkStats,
+        desktop::{DesktopGpuHealth, DesktopPresentation, DesktopPresentedFrame},
         wgpu,
     },
     render3d::configure_pso_prewarm,
@@ -37,39 +38,104 @@ const GPU_TIMEOUT: Duration = Duration::from_secs(30);
 const SOFTWARE_GPU_TIMEOUT: Duration = Duration::from_secs(180);
 const MIN_WARM_FRAMES: usize = 8;
 
+mod quality;
 mod terminal;
 
-// The cooked route uses one bind group at rest and up to three during movement.
-// Account for every category, including transient geometry after a pulse.
-fn steady_gpu_work(work: WgpuNativeWorkStats) -> bool {
-    work.created_buffer_calls == 0
-        && work.created_texture_calls == 0
-        && work.created_pipeline_calls == 0
-        && work.total_bind_group_calls() <= 3
+fn steady_budget() -> SteadyStateBudget {
+    SteadyStateBudget {
+        max_buffer_creations: 0,
+        max_texture_creations: 0,
+        max_pipeline_creations: 0,
+        max_bind_group_creations: 3,
+        ..Default::default()
+    }
+}
+
+// Keep functional verification available on shipping builds. Never certify
+// allocation counters unless the host compiled the instrumentation.
+fn measured_budget() -> GameResult<Option<SteadyStateBudget>> {
+    let budget = steady_budget();
+    match budget.check(0, WgpuNativeWorkStats::default()) {
+        Ok(()) => Ok(Some(budget)),
+        Err(OffscreenRunnerError::StatsUnavailable) => {
+            eprintln!(
+                "GPU allocation budget NOT VERIFIED. Rebuild with --features desktop,nara/gpu-resource-stats to measure steady work."
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[test]
-fn steady_gpu_budget_rejects_cold_pipelines_and_combined_bind_group_churn() {
+fn steady_gpu_budget_rejects_cold_pipelines_and_combined_bind_group_churn() -> GameResult<()> {
+    let Some(budget) = measured_budget()? else {
+        assert!(matches!(
+            steady_budget().check(1, Default::default()),
+            Err(OffscreenRunnerError::StatsUnavailable)
+        ));
+        return Ok(());
+    };
     let mut work = WgpuNativeWorkStats {
         created_other_bind_group_calls: 3,
         ..Default::default()
     };
-    assert!(steady_gpu_work(work));
+    budget.check(1, work)?;
     work.created_geometry_bind_group_calls = 1;
-    assert!(!steady_gpu_work(work));
+    assert!(budget.check(2, work).is_err());
     work.created_geometry_bind_group_calls = 0;
     work.created_pipeline_calls = 1;
-    assert!(!steady_gpu_work(work));
+    assert!(budget.check(3, work).is_err());
+    Ok(())
+}
+
+fn presented_raster(
+    native: Extent2d,
+    direct: bool,
+    canvas: Option<WorldCanvas>,
+    scale: Option<f32>,
+) -> Option<Extent2d> {
+    let scale = scale.filter(|s| (0.25..=1.0).contains(s))?;
+    match (direct, canvas) {
+        (true, None) if scale == 1.0 => Some(native),
+        (false, Some(canvas)) if scale < 1.0 => {
+            // Match the host's even-pixel alignment, including odd native sizes.
+            let axis = |n: u32| ((f64::from(n) * f64::from(scale)).round() as u32 & !1).max(1);
+            let expected = Extent2d::new(axis(native.width), axis(native.height))?;
+            (canvas.extent() == expected).then_some(expected)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn window_probe_requires_matching_live_drs_geometry() {
+    let native = Extent2d::new(1120, 720).unwrap();
+    let canvas = WorldCanvas::new(980, 630);
+    assert_eq!(presented_raster(native, true, None, Some(1.)), Some(native));
+    assert_eq!(
+        presented_raster(native, false, canvas, Some(0.875)),
+        Extent2d::new(980, 630)
+    );
+    assert_eq!(presented_raster(native, false, canvas, Some(0.95)), None);
+    assert_eq!(presented_raster(native, false, None, Some(0.875)), None);
+    assert_eq!(presented_raster(native, true, None, None), None);
 }
 
 pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
     terminal::install(app)?;
+    let mut work = WorkAudit::new()?;
+    let mut previous_policy = None;
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut last: Option<DesktopPresentedFrame> = None;
     let mut warm_frames = 0;
     app.add_systems(
         Last,
         move |presentation: Res<DesktopPresentation>,
+              health: Res<DesktopGpuHealth>,
+              pacing: Res<FramePacingConfig>,
+              tier: Option<Res<RenderQualityTier>>,
+              canvas: Option<Res<WorldCanvas>>,
               terminal: Res<terminal::TerminalProbe>,
               ui: NonSend<Ui>,
               surfaces: Res<crate::presentation::hud::VaultUi>,
@@ -81,17 +147,19 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
                 return;
             }
             if let Some(frame) = presentation.latest().filter(|frame| Some(*frame) != last) {
-                if !last.is_some_and(|previous| {
-                    previous.frame_index.checked_add(1) == Some(frame.frame_index)
-                        && previous.surface_generation == frame.surface_generation
-                        && previous.extent == frame.extent
+                let raster = presented_raster(frame.extent, frame.direct_surface, canvas.as_deref().copied(), health.drs_scale);
+                let policy = (raster, tier.as_deref().copied());
+                if previous_policy != Some(policy) || last.is_some_and(|previous| {
+                    previous.frame_index.checked_add(1) != Some(frame.frame_index)
                 }) {
                     warm_frames = 0;
                 }
+                previous_policy = Some(policy);
                 last = Some(frame);
-                if frame.direct_surface
+                if raster.is_some()
+                    && tier.is_some()
+                    && health.frame_limit == pacing.effective_limit()
                     && frame.world_instances > 10
-                    && steady_gpu_work(frame.work)
                     && surfaces.hud.is_some_and(|hud| {
                         [surfaces.terminal, hud].into_iter().all(|id| {
                             ui.presentation(id).is_some_and(|surface| {
@@ -110,13 +178,26 @@ pub(crate) fn install_window(app: &mut App) -> GameResult<()> {
                 } else {
                     warm_frames = 0;
                 }
-                if warm_frames == MIN_WARM_FRAMES {
-                    exit.request_success();
+                // Allow transient attachments to settle after a raster or tier change.
+                const SETTLE: usize = 4;
+                if warm_frames > SETTLE {
+                    work.record(frame.frame_index, frame.work);
+                }
+                if warm_frames == SETTLE + MIN_WARM_FRAMES {
+                    println!("Relay Vault presented {warm_frames} consecutive frames at {raster:?}, DRS {:?}, frame limit {}", health.drs_scale, health.frame_limit);
+                    match work.finish() {
+                        Ok(()) => exit.request_success(),
+                        Err(error) => {
+                            eprintln!("Relay Vault window budget failed: {error}");
+                            exit.request_exit();
+                        }
+                    }
+                    return;
                 }
             }
             if Instant::now() >= deadline {
                 eprintln!(
-                    "Relay Vault window steady timeout: warm_frames={warm_frames}, last={last:?}, hud={:?}, terminal={:?}",
+                    "Relay Vault window steady timeout: warm_frames={warm_frames}, health={health:?}, last={last:?}, hud={:?}, terminal={:?}",
                     surfaces.hud.and_then(|id| ui.presentation(id)),
                     ui.presentation(surfaces.terminal),
                 );
@@ -238,6 +319,7 @@ pub(crate) fn verify_gpu(
     manifest: Option<PsoManifest>,
 ) -> GameResult<()> {
     let extent = Extent2d::new(320, 208).ok_or("invalid Relay Vault probe extent")?;
+    let mut work = WorkAudit::new()?;
     let (mut runner, target) = offscreen(source, manifest, extent, false)?;
     let backend = runner.renderer().context().adapter().get_info().backend;
     let mut motion_states = BTreeSet::new();
@@ -328,7 +410,8 @@ pub(crate) fn verify_gpu(
                         .is_some_and(|settings| {
                             settings.sub_emitters.iter().any(|rule| {
                                 rule.trigger == nara::vfx3d::SubEmitterTrigger3d::OnCollision
-                                    && instance.emitters().get(rule.emitter as usize) == Some(&impact)
+                                    && instance.emitters().get(rule.emitter as usize)
+                                        == Some(&impact)
                             })
                         })
             });
@@ -358,19 +441,13 @@ pub(crate) fn verify_gpu(
         if output.report.world_instances(target) < 12 {
             return Err("Relay Vault did not draw its level and rig".into());
         }
-        let work = output.report.work;
         // Two-hop async cooked assets (NMAT -> NM3S and NVFX -> child GPU emitters) finish
         // hydrating by frame 5; every steady frame thereafter must allocate zero buffers/textures.
         if frame_index >= 6 {
-            if !steady_gpu_work(work) {
-                if !(42..=43).contains(&frame_index) {
-                    return Err(format!(
-                        "Relay Vault exceeded the GPU work budget on steady frame {frame_index}: {work:?}"
-                    )
-                    .into());
-                }
+            if (42..=43).contains(&frame_index) {
                 consecutive_warm = 0;
             } else {
+                work.observe(&output.report, target)?;
                 consecutive_warm += 1;
             }
         }
@@ -482,11 +559,66 @@ pub(crate) fn verify_gpu(
     {
         return Err(format!("Relay Vault GPU probe: {consecutive_warm} consecutive warm frames, {changed_pixels} changed pixels, states {motion_states:?}, airborne {airborne}, {pose_changes} changed joint poses, visor peak {blink_peak}, {footsteps} footsteps, particles {pulse_particles}, gpu_sparks_fired {gpu_sparks_fired}, drone moving {drone_moved}").into());
     }
+    quality::verify_transitions(&mut runner, target, &mut work)?;
     runner.finish()?;
+    work.finish()?;
     println!(
-        "{backend:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} steady GPU frames",
+        "{backend:?}: Relay Vault verified Idle, Run and Jump, {pose_changes} changed joint poses, {changed_pixels} changed pixels, visor peak {blink_peak}, {footsteps} footsteps, {objective_pixels} mask pixels, pulse sparks, drone patrol and {consecutive_warm} consecutive frames",
     );
     Ok(())
+}
+
+// Retain the first violation so the remaining tiers and pressure recovery are
+// exercised even when a renderer exceeds its budget early in the route.
+struct WorkAudit {
+    budget: Option<SteadyStateBudget>,
+    failure: Option<(u64, WgpuNativeWorkStats)>,
+    peaks: [u64; 4],
+}
+
+impl WorkAudit {
+    fn new() -> GameResult<Self> {
+        Ok(Self {
+            budget: measured_budget()?,
+            failure: None,
+            peaks: [0; 4],
+        })
+    }
+    fn observe(&mut self, report: &RenderReport, target: RenderFrameTarget) -> GameResult<()> {
+        let packet = report
+            .presented_packet(target)
+            .ok_or("missing presented Vault frame")?;
+        self.record(packet.frame_index(), report.work);
+        Ok(())
+    }
+    fn record(&mut self, frame: u64, work: WgpuNativeWorkStats) {
+        let Some(budget) = self.budget else { return };
+        let counts = [
+            work.created_buffer_calls,
+            work.created_texture_calls,
+            work.created_pipeline_calls,
+            work.total_bind_group_calls(),
+        ];
+        for (peak, count) in self.peaks.iter_mut().zip(counts) {
+            *peak = (*peak).max(count);
+        }
+        if budget.check(frame, work).is_err() {
+            self.failure.get_or_insert((frame, work));
+        }
+    }
+    fn finish(&self) -> GameResult<()> {
+        if let Some(budget) = self.budget {
+            let [buffers, textures, pipelines, groups] = self.peaks;
+            println!(
+                "Relay Vault steady creation peaks: buffers={buffers}, textures={textures}, pipelines={pipelines}, bind groups={groups}"
+            );
+            if let Some((frame, work)) = self.failure {
+                budget.check(frame, work)?;
+            }
+            println!("Relay Vault steady GPU allocation budget verified");
+        }
+        Ok(())
+    }
 }
 
 fn key(

@@ -175,6 +175,7 @@ impl SupervisedOffscreenRunner {
             RuntimeState::Running | RuntimeState::Paused
         ) && self.runner.runtime().pending_control() != Some(RuntimeControl::Stop)
         {
+            self.runner.maintain_recovery(Instant::now())?;
             self.runner.refresh_window()?;
             if nara_dev_runtime::DevRuntimeOutputDriver::presented_frame(
                 &self.output,

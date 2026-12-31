@@ -4,8 +4,12 @@ use nara::{
     core::camera::rh::view::look_to_mat4,
     ecs::{bevy_ecs::schedule::common_conditions::on_message, schedule::IntoScheduleConfigs},
     prelude::*,
-    render_wgpu::post_process::{BloomMode, BloomSettings, HdrSettings},
-    render3d::{Fog3d, FogMode3d, GtaoSettings},
+    render_core::ViewPipelineId,
+    render_wgpu::{
+        RenderPassRegistry,
+        post_process::{BloomMode, BloomSettings, HdrSettings},
+    },
+    render3d::{Fog3d, FogMode3d, Gpu3dPass, GtaoSettings, SsrSettings},
 };
 
 use crate::{
@@ -19,6 +23,9 @@ mod music;
 #[cfg(test)]
 pub(crate) use music::MIX;
 mod outline;
+mod quality;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use quality::GateFog;
 mod vault;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,10 +38,19 @@ pub(crate) use vault::PulseSparks;
 
 const CAMERA_OFFSET: Vec3 = Vec3::new(1.9, 8.0, 9.9);
 const CAMERA_PIVOT: Vec3 = Vec3::new(0.0, 0.15, 0.0);
+const BLOOM_INTENSITY: f32 = 0.17;
 pub(crate) const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z + 0.23);
 const TERMINAL_SIZE: Vec2 = Vec2::new(1.52, 0.76);
 
 pub(crate) fn install(app: &mut App, target: RenderTarget, audio: bool) -> GameResult<()> {
+    // Skin the small pilot rig in the vertex shader. Compute pre-skinning
+    // creates two bind groups per primitive every frame for this six-part rig.
+    app.world_mut()?
+        .get_non_send_mut::<RenderPassRegistry>()
+        .ok_or("Relay Vault needs the 3D render pass registry")?
+        .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+        .ok_or("Relay Vault needs the stock 3D view pass")?
+        .set_pre_skin_enabled(false);
     let camera = install_camera(app, target)?;
     vault::install(app)?;
     hud::install(app, target)?;
@@ -74,9 +90,16 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 enabled: true,
                 soft_knee: 0.0,
                 threshold: 1.2,
-                intensity: 0.17,
+                intensity: BLOOM_INTENSITY,
                 radius: 5.0,
                 mode: BloomMode::MipChain,
+            },
+            SsrSettings {
+                enabled: false,
+                max_distance: 12.0,
+                max_steps: 32,
+                intensity: 0.3,
+                ..Default::default()
             },
             Camera {
                 target,
@@ -130,6 +153,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
         ))
         .id();
     install_camera_reset(app, camera)?;
+    quality::install(app, camera)?;
     Ok(camera)
 }
 
@@ -168,12 +192,13 @@ fn relay_vault_schedules_are_unambiguous() -> GameResult<()> {
     crate::pilot::install_animation_tick(&mut app)?;
     let camera = app.world_mut()?.spawn_empty().id();
     install_camera_reset(&mut app, camera)?;
+    quality::install(&mut app, camera)?;
     vault::install_systems(&mut app)?;
     hud::install_systems(&mut app)?;
     outline::install_systems(&mut app)?;
     audio::install_systems(&mut app)?;
     crate::pilot::install_footstep_system(&mut app)?;
-    for stage in [FixedUpdate, Update, RenderExtract] {
+    for stage in [FixedUpdate, Update, PostUpdate, RenderExtract] {
         let report = app.inspect_schedule(stage)?;
         assert!(!report.systems.is_empty());
         assert!(report.ambiguities.is_empty(), "{:?}", report.ambiguities);

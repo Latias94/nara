@@ -562,6 +562,8 @@ impl PcmCredits {
     ) -> crate::AudioBackendDiagnostics {
         snapshot.context_state = Some(context);
         snapshot.worklet_active = active;
+        snapshot.underruns_measured =
+            active && context == ContextState::Running && self.report.is_some();
         snapshot.target_buffer_frames = self.target_chunks * CHUNK_FRAMES;
         if active {
             let report = self.report.unwrap_or_default();

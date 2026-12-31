@@ -57,6 +57,7 @@ pub(super) struct Runtime {
     scene: Option<String>,
     #[arg(long)]
     helper: Option<PathBuf>,
+    /// JSON, TOML or RON limits, including optional health thresholds from [verify.budget.health].
     #[arg(long)]
     budget_file: Option<PathBuf>,
     #[arg(long)]
@@ -228,6 +229,7 @@ pub(super) fn verify_command(
             max_draw_calls: perf.max_draw_calls,
             max_frame_ns: perf.max_frame_ns,
             baseline_draw_calls: perf.baseline_draw_calls,
+            health: None,
         },
         replay_log: game.log.map(absolute),
         replay: ReplayRunOptions {

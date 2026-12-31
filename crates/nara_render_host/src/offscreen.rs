@@ -456,6 +456,14 @@ pub struct OffscreenRunner {
     runtime: RuntimeInstance,
     renderer: Renderer,
     transition: crate::device::DeviceTransition,
+    #[cfg(any(
+        feature = "render-diagnostics",
+        all(
+            feature = "dev-runtime",
+            any(windows, target_os = "linux", target_os = "macos")
+        )
+    ))]
+    pressure_epoch: Option<u64>,
     readback: RefCell<FrameReadback>,
     primary: Option<Handle<RenderImage2d>>,
     config: OffscreenRunnerConfig,
@@ -640,6 +648,14 @@ impl OffscreenRunner {
             extent: None,
             status: Default::default(),
             runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
+            #[cfg(any(
+                feature = "render-diagnostics",
+                all(
+                    feature = "dev-runtime",
+                    any(windows, target_os = "linux", target_os = "macos")
+                )
+            ))]
+            pressure_epoch: Some(renderer.context().epoch().nonzero().get()),
             renderer,
             transition,
             readback: RefCell::new(FrameReadback::default()),
@@ -686,6 +702,14 @@ impl OffscreenRunner {
             );
         }
         outcome.output?;
+        #[cfg(any(
+            feature = "render-diagnostics",
+            all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            )
+        ))]
+        runner.sync_health()?;
         Ok(runner)
     }
 
@@ -1119,7 +1143,11 @@ impl OffscreenRunner {
         frame: &OffscreenFrame,
         error: WgpuRenderError,
     ) -> Result<T, OffscreenRunnerError> {
-        self.observe_device_loss()?;
+        if matches!(error, WgpuRenderError::DeviceLost) {
+            self.record_device_loss(std::time::Instant::now())?;
+        } else {
+            self.observe_device_loss()?;
+        }
         if let (Some(backing), Some(permit)) = (&mut self.window, frame.1) {
             backing.discard(&self.runtime, permit);
         }
@@ -1136,7 +1164,11 @@ impl OffscreenRunner {
         completion: Result<(), WgpuRenderError>,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let index = self.frame_index;
-        self.observe_device_loss()?;
+        if matches!(completion, Err(WgpuRenderError::DeviceLost)) {
+            self.record_device_loss(std::time::Instant::now())?;
+        } else {
+            self.observe_device_loss()?;
+        }
         let mut validated = (|| {
             completion?;
             frame.validate(&output)?;
@@ -1174,9 +1206,29 @@ impl OffscreenRunner {
                 _ => {}
             }
         }
+        #[cfg(any(
+            feature = "render-diagnostics",
+            all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            )
+        ))]
+        let effective = {
+            let epoch = output.report.ticket.ticket().epoch.nonzero().get();
+            self.pressure_epoch = validated.is_ok().then_some(epoch);
+            self.live_pressure()
+        };
         let observation = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 frame.finish(world, validated.is_ok());
+                #[cfg(any(
+                    feature = "render-diagnostics",
+                    all(
+                        feature = "dev-runtime",
+                        any(windows, target_os = "linux", target_os = "macos")
+                    )
+                ))]
+                crate::recovery::publish_health(world, effective);
                 #[cfg(feature = "gpu-resource-stats")]
                 self.renderer
                     .publish_submission(world, &output.report, true);
@@ -1237,7 +1289,17 @@ impl OffscreenRunner {
         self.transition.history.lose(epoch.get(), now);
         if before != self.gpu_recovery() {
             let outcome = self.runtime.with_driver_scope(|scope| {
-                scope.with_world_mut(|world| world.insert_resource(self.transition.history.stats))
+                scope.with_world_mut(|world| {
+                    world.insert_resource(self.transition.history.stats);
+                    #[cfg(any(
+                        feature = "render-diagnostics",
+                        all(
+                            feature = "dev-runtime",
+                            any(windows, target_os = "linux", target_os = "macos")
+                        )
+                    ))]
+                    crate::recovery::publish_health(world, None);
+                })
             })?;
             if let Some(fault) = outcome.post_operation_fault {
                 return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
@@ -1259,6 +1321,57 @@ impl OffscreenRunner {
             backing.refresh(&mut self.runtime, &mut self.renderer)?;
         }
         self.sync_pressure();
+        #[cfg(any(
+            feature = "render-diagnostics",
+            all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            )
+        ))]
+        self.sync_health()?;
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "render-diagnostics",
+        all(
+            feature = "dev-runtime",
+            any(windows, target_os = "linux", target_os = "macos")
+        )
+    ))]
+    fn live_pressure(&self) -> Option<nara_render_core::gpu::RenderMemoryPressure> {
+        let ctx = self.renderer.context();
+        let epoch = ctx.epoch().nonzero();
+        let lifecycle = self
+            .runtime
+            .world()
+            .get_resource::<nara_window::LifecycleStateMachine>();
+        (self.pressure_epoch == Some(epoch.get())
+            && self.transition.history.is_live(epoch.get())
+            && !ctx.is_lost()
+            && lifecycle.is_none_or(|m| m.snapshot(None).gpu_epoch == Some(epoch)))
+        .then(|| {
+            nara_render_core::gpu::RenderMemoryPressure(self.renderer.effective_memory_pressure())
+        })
+    }
+
+    #[cfg(any(
+        feature = "render-diagnostics",
+        all(
+            feature = "dev-runtime",
+            any(windows, target_os = "linux", target_os = "macos")
+        )
+    ))]
+    fn sync_health(&mut self) -> Result<(), OffscreenRunnerError> {
+        let effective = self.live_pressure();
+        let outcome = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                crate::recovery::publish_health(world, effective);
+            })
+        })?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
         Ok(())
     }
 

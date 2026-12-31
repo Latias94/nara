@@ -753,6 +753,31 @@ fn untrusted_inspection_and_probe_skip_external_importer_registration() {
 }
 
 #[test]
+fn mcp_perf_health_limits_are_accepted_on_budget_suite() {
+    let cancelled = AtomicBool::new(false);
+    let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("report.json"),
+        r#"{"health":{"io_queued":{"measured":5}}}"#,
+    )
+    .unwrap();
+    let options = McpOptions {
+        trusted: true,
+        ..Default::default()
+    };
+    let mut session = Session::new(project.path(), &options, None);
+    session.lifecycle = Lifecycle::Ready;
+    let reply=session.call_tool(Tool::Verify,json!({"suite":"budget","budget_report":"report.json","budgets":{"health":{"max_io_queued":4}}}),&control);
+    assert_eq!(reply.value["exit_code"], 1, "{}", reply.value);
+    let check = &reply.value["budget"]["checks"][0];
+    assert_eq!(check["metric"], "io_queued");
+    assert_eq!(check["observed"], 5);
+    assert_eq!(check["limit"], 4);
+    assert_eq!(check["health_outcome"], "exceeded");
+}
+
+#[test]
 fn repeated_infrastructure_failures_back_off_but_budget_violations_retry() {
     use nara_scene::authoring::SceneDocument;
 

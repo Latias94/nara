@@ -57,6 +57,8 @@ pub struct AudioBackendDiagnostics {
     /// Native xruns or contiguous silence episodes since worklet attachment.
     /// A prolonged stall reports once, then refreshes counters when PCM resumes.
     pub underrun_count: u64,
+    /// True only for connected native output or a running worklet with a valid report.
+    pub underruns_measured: bool,
     pub underrun_frames: u64,
     /// Last reported worklet ring fill, excluding in-transit chunks.
     pub buffered_frames: usize,
@@ -67,6 +69,10 @@ pub struct AudioBackendDiagnostics {
 }
 
 impl AudioBackendDiagnostics {
+    pub fn measured_underruns(&self) -> Option<u64> {
+        self.underruns_measured.then_some(self.underrun_count)
+    }
+
     pub(super) fn new(output: AudioOutput, sample_rate: u32, rendered_frames: u64) -> Self {
         Self {
             output,
@@ -78,6 +84,7 @@ impl AudioBackendDiagnostics {
             context_state: None,
             worklet_active: false,
             underrun_count: 0,
+            underruns_measured: false,
             underrun_frames: 0,
             buffered_frames: 0,
             target_buffer_frames: 0,

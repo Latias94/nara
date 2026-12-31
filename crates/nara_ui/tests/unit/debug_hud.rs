@@ -8,6 +8,68 @@ use crate::{UiFrameWork, UiPlugin, UiPresentation};
 
 use super::*;
 
+fn populate_health(diagnostics: &mut RenderDiagnostics) {
+    let health = diagnostics.health_mut();
+    health.cpu_pressure.set_nominal();
+    health.gpu_pressure.set_elevated();
+    health.set_drs_scale(0.875);
+    health.drs_timing_source.set_estimate();
+    health.set_pacing(1, 2);
+    health.gpu_breaker.set_degraded();
+    health.set_device_counts(5, 4, 2);
+    health.set_io(3, 1, 0);
+    health.set_audio(Some(2), Some(1), None);
+    health.set_storage(None, Some(1));
+    diagnostics.add_health_provider(|_, health| {
+        health.cpu_pressure.set_nominal();
+        health.set_io(3, 1, 0);
+        health.set_audio(Some(2), Some(1), None);
+        health.set_storage(None, Some(1));
+    });
+}
+
+#[test]
+fn health_distinguishes_missing_providers_and_measured_zero() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
+    let id = app.world().non_send::<DebugHud>().metrics.mounted.unwrap();
+    let read = |app: &App| read_value(app.world().non_send::<Ui>(), id, "health");
+    assert!(read(&app).as_str().unwrap().contains("0 queued"));
+    // Other AssetPlugin systems require the server, so refresh just the HUD while detached.
+    let world = app.world_mut().unwrap();
+    let server = world.remove_resource::<nara_asset::AssetServer>().unwrap();
+    RenderDiagnostics::refresh_health(world);
+    assert_eq!(
+        health_text(world.resource::<RenderDiagnostics>()),
+        "Unavailable"
+    );
+    world.insert_resource(server);
+    let mut diagnostics = app.world_mut().unwrap().resource_mut::<RenderDiagnostics>();
+    diagnostics.health_mut().set_audio(None, None, None);
+    assert_eq!(health_text(&diagnostics), "Unavailable");
+    populate_health(&mut diagnostics);
+    app.update_with_delta(UPDATE_INTERVAL).unwrap();
+    let value = read(&app);
+    let label = value.as_str().unwrap();
+    for field in [
+        "CPU Nominal",
+        "GPU Elevated",
+        "Frames 1/2",
+        "DRS 87.5% (estimate)",
+        "Breaker Degraded",
+        "Recent losses 2",
+        "3 queued",
+        "0 rejected",
+        "Audio underruns 2",
+        "Storage quota failures 1",
+    ] {
+        assert!(label.contains(field), "{label}");
+    }
+    assert!(!label.contains("reopen"));
+}
+
 #[test]
 fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
     let mut app = App::new();
@@ -401,6 +463,55 @@ fn metrics_key(phase: ButtonTransitionPhase) -> InputEdgeKind {
     }
 }
 
+#[test]
+fn metrics_actions_stay_inside_every_viewport() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
+    let id = app.world().non_send::<DebugHud>().metrics.mounted.unwrap();
+    let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+    let mut document = ui.document_mut(id).unwrap();
+    let mixed = "GPU Elevated   Frames 1/2\nDRS 87.5%\nBreaker Open\nI/O 3 queued\nAudio underruns 2\nStorage quota failures 1";
+    let extreme = "Audio underruns 18446744073709551615\n".repeat(8);
+    for label in ["Unavailable", mixed, &extreme] {
+        set(document.data_mut(), "health", text(label));
+        for [width, height] in [[640., 400.], [640., 420.], [640., 540.], [360., 720.]] {
+            document
+                .prepare(ViewportMetrics::new([width, height]), 1., 0.)
+                .unwrap();
+            let tree = document.tree();
+            let mut stack = vec![document.root()];
+            let mut buttons = Vec::new();
+            let mut body_bottom = None;
+            while let Some(node) = stack.pop() {
+                stack.extend_from_slice(tree.children(node));
+                let Some(key) = tree.key(node) else { continue };
+                if key.starts_with("debug-") || matches!(key, "metrics-body" | "frame-metrics") {
+                    let b = tree.visual_bounds(node).unwrap();
+                    assert!(
+                        b.width > 0.
+                            && b.height > 0.
+                            && b.x >= 0.
+                            && b.y >= 0.
+                            && b.x + b.width <= width
+                            && b.y + b.height <= height,
+                        "{key} {b:?} in {width}x{height}"
+                    );
+                    if key.starts_with("debug-") {
+                        buttons.push(b);
+                    }
+                    if key == "metrics-body" {
+                        body_bottom = Some(b.y + b.height);
+                    }
+                }
+            }
+            assert_eq!(buttons.len(), 4);
+            assert!(buttons.iter().all(|b| b.y >= body_bottom.unwrap()));
+        }
+    }
+}
+
 fn present_metrics(app: &mut App) -> (UiId, Vec2) {
     let world = app.world_mut().unwrap();
     let id = world.non_send::<DebugHud>().metrics.mounted.unwrap();
@@ -459,4 +570,74 @@ fn read_value(ui: &Ui, id: UiId, key: &str) -> UiValue {
     let document = ui.document(id).unwrap();
     let data = document.data();
     data.get(data.find_path(key).unwrap()).unwrap().clone()
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn render_health_panel() {
+    use nara_render_core::RenderPlugin;
+    use nara_window::{WindowPlugin, WindowResolution};
+    let window = Window::new("Health", WindowResolution::new(640, 400));
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        InputPlugin,
+        RenderPlugin::default(),
+        WindowPlugin {
+            primary_window: Some(window.clone()),
+        },
+        UiPlugin,
+        UiDebugHudPlugin,
+    ))
+    .unwrap();
+    populate_health(&mut app.world_mut().unwrap().resource_mut::<RenderDiagnostics>());
+    use nara_render_core::gpu::{GpuContext, GpuDeviceRequirements};
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(descriptor),
+        None,
+        app.world().resource::<GpuDeviceRequirements>().clone(),
+    )
+    .unwrap();
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket,
+        gpu::{FrameReadback, Renderer},
+    };
+
+    let extent = Extent2d::new(
+        window.resolution.physical_width,
+        window.resolution.physical_height,
+    )
+    .unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
+    let mut renderer = Renderer::new(gpu);
+    renderer.adopt_passes(app.world_mut().unwrap()).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut builder =
+        RenderFrameBuilder::new(generation, 1, app.world().resource::<ExtractedViews>());
+    builder.primary_window(Some(window.id));
+    builder.add_window(&window, true);
+    let frame = builder
+        .build()
+        .unwrap()
+        .with_window_backing(window.id, image)
+        .unwrap();
+    let output = renderer.render_frame(app.world(), &frame, &[]).unwrap();
+    let pixels = FrameReadback::default()
+        .read_image_rgba8(
+            renderer.context(),
+            &output.images[0].1,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    renderer.poll_gpu().unwrap();
+
+    assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 180));
+    if let Some(path) = std::env::var_os("NARA_UI_HEALTH_PNG") {
+        nara_render_host::write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
+    }
 }

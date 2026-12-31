@@ -742,6 +742,14 @@ pub(crate) fn headless_app(source: &RuntimeAssetSource) -> GameResult<App> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn prove_route(app: &mut App) -> GameResult<()> {
+    drive_escape(app, step)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drive_escape(
+    app: &mut App,
+    mut step: impl FnMut(&mut App, usize) -> GameResult<()>,
+) -> GameResult<()> {
     use ButtonTransitionPhase::{Pressed, Released};
     use KeyCode::{KeyE, KeyS, KeyW, Space};
 

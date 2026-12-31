@@ -67,6 +67,7 @@ pub async fn start_segmented() -> Result<(), wasm_bindgen::JsValue> {
 async fn start_web() -> GameResult<()> {
     use nara::{
         asset::SegmentBudgetConfig,
+        render_core::gpu::RenderMemoryBudget,
         save::{install_web_save_backend, prelude::notify_web_save_status},
     };
 
@@ -80,7 +81,11 @@ async fn start_web() -> GameResult<()> {
                 .unwrap_or_else(|| "could not load the web PSO manifest".into())
         })?;
     let mut app = window_app(&source, manifest)?;
-    app.insert_resource(nara::render_core::gpu::RenderMemoryBudget::wasm_standard())?;
+    // This explicit browser budget takes precedence over the adapter callback.
+    app.insert_resource(RenderMemoryBudget {
+        allow_ssr_with_msaa: false,
+        ..RenderMemoryBudget::wasm_standard()
+    })?;
     let status = install_web_save_backend(&mut app, PROJECT_ID.parse()?, "campaign").await?;
     if status.fallback_reason().is_some() {
         notify_web_save_status(Some("Save storage is session-only."));
@@ -318,10 +323,10 @@ fn run_window(
     let exit = app.run()?;
     if verify {
         if exit != AppExit::Success {
-            return Err("Relay Vault closed or timed out before it presented its scene".into());
+            return Err("Relay Vault window verification failed or was interrupted".into());
         }
         println!(
-            "Relay Vault verified screen priority, terminal occlusion, terminal activation, and eight allocation-free presentations"
+            "Relay Vault verified screen priority, terminal occlusion, terminal activation, and consecutive presentations"
         );
     }
     Ok(())

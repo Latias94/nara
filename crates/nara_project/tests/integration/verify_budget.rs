@@ -160,3 +160,77 @@ fn budget_publishes_an_independent_trace_and_rechecks_wasm_identity() {
     assert_eq!(fs::read(&saved).unwrap(), WASM);
     assert_eq!(fs::read(&trace).unwrap(), b"previous capture");
 }
+
+#[cfg(feature = "delivery")]
+#[test]
+#[ignore = "requires a native WGPU adapter and NARA_SHOT_BIN"]
+fn built_in_shot_samples_health_for_budget_and_standalone_perf() {
+    use nara_project::workflow::verify::PerfBudgets;
+    use nara_telemetry::HealthBudget;
+    let helper = std::env::var_os("NARA_SHOT_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let name = format!("nara-shot{}", std::env::consts::EXE_SUFFIX);
+            exe.ancestors()
+                .skip(1)
+                .take(5)
+                .map(|dir| dir.join(&name))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect(
+            "set NARA_SHOT_BIN or build `cargo build --locked -p nara_shot --bin nara-shot` in this target dir",
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Probe'\nversion='1.0.0'\n[delivery]\nscenes=['main.scene.ron']\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(root.join("assets/main.scene.ron.meta"),r#"AssetMeta(id:"0193f300-657f-7000-8000-000000000101", importer:"nara.scene",settings:())"#).unwrap();
+    fs::write(root.join("assets/main.scene.ron"),r#"Scene(version:1,id:"0193f300-657f-7000-8000-000000000102",entities:[(id:"0193f300-657f-7000-8000-000000000103",name:"Camera",components:{"nara.Transform":(),"nara.Camera":(clear_color:(0.04,0.06,0.1,1.0))})])"#).unwrap();
+    nara_cook::delivery::cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    for suite in [VerifySuite::Budget, VerifySuite::Perf] {
+        let options = VerifyOptions {
+            suite,
+            trust: ProjectTrust::Trusted,
+            helper: Some(helper.clone()),
+            budget: (suite == VerifySuite::Budget).then(BudgetOptions::default),
+            budgets: PerfBudgets {
+                health: Some(HealthBudget {
+                    max_io_queued: Some(4),
+                    max_io_rejected: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = verify_project(root, &options, || false, |_| {}, |_| {});
+        assert!(report.ok, "{:?}", report.diagnostics);
+        let b = report.budget.unwrap();
+        assert!(b.snapshot_count >= 2);
+        assert_eq!(b.health_sample_count, Some(b.snapshot_count));
+        assert!(b.capture.is_some());
+        assert_eq!(b.checks.len(), 2);
+        assert!(
+            b.checks
+                .iter()
+                .all(|c| c.ok && c.valid_samples == Some(b.snapshot_count))
+        );
+        if suite == VerifySuite::Perf {
+            let samples = report.perf.unwrap().health_samples;
+            assert_eq!(samples.len(), b.snapshot_count);
+            assert!(samples.iter().all(|s| s.io_queued.value().is_some()
+                && s.gpu_pressure.value().is_some()
+                && s.audio_underruns.is_missing_provider()));
+        }
+    }
+}

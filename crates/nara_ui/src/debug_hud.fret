@@ -16,6 +16,8 @@ extern readonly draws: String
 
 extern readonly textures: String
 
+extern readonly health: String
+
 extern readonly samples: List<FrameSample>
 
 extern readonly passes: List<PassSample>
@@ -102,7 +104,8 @@ export component Metrics() {
         skin: PanelSkin,
         key: "frame-metrics",
         inset_start: $view.safe_start + 12px,
-        w: 348px,
+        w: clamp(0px, 348px, 100vw - $view.safe_start - $view.safe_end - 24px),
+        h: clamp(0px, 480px, 100vh - $view.safe_top - $view.safe_bottom - 24px),
         inset_top: $view.safe_top + 12px,
     ) {
         text("Frame metrics (F3)", skin: TitleSkin)
@@ -114,8 +117,11 @@ export component Metrics() {
         }
         text(draws, skin: BodySkin)
         text(textures, skin: SecondarySkin)
-        text("Render graph", skin: TitleSkin)
-        scroll_view(h: 132px, axis: .y, gap: 2px) {
+        scroll_view(h: .fill, axis: .y, gap: 4px, key: "metrics-body") {
+            if (reload != "") { text(reload, skin: BodySkin) }
+            text("Health", skin: TitleSkin)
+            text(health, skin: SecondarySkin)
+            text("Render graph", skin: TitleSkin)
             for pass in passes key pass.id {
                 text(pass.label, skin: SecondarySkin, h: 17px)
             }
@@ -127,25 +133,26 @@ export component Metrics() {
                 label: colliders == true ? "Colliders: On" : "Colliders: Off",
             ) {
                 on click => emit toggle_colliders()
+                text(colliders == true ? "Colliders: On" : "Colliders: Off", font_size: 12px, hit: .none)
             }
-            button(skin: ToggleSkin, label: skeletons == true ? "Skeletons: On" : "Skeletons: Off") {
+            button(skin: ToggleSkin, key: "debug-skeletons", label: skeletons == true ? "Skeletons: On" : "Skeletons: Off") {
                 on click => emit toggle_skeletons()
+                text(skeletons == true ? "Skeletons: On" : "Skeletons: Off", font_size: 12px, hit: .none)
             }
             button(
                 skin: ToggleSkin,
-                label: navigation == true ? "Navigation: On" : "Navigation: Off",
+                key: "debug-navigation", label: navigation == true ? "Navigation: On" : "Navigation: Off",
             ) {
                 on click => emit toggle_navigation()
+                text(navigation == true ? "Navigation: On" : "Navigation: Off", font_size: 12px, hit: .none)
             }
             button(
                 skin: ToggleSkin,
-                label: shadows == true ? "Shadow frustums: On" : "Shadow frustums: Off",
+                key: "debug-shadows", label: shadows == true ? "Shadow frustums: On" : "Shadow frustums: Off",
             ) {
                 on click => emit toggle_shadows()
+                text(shadows == true ? "Shadow frustums: On" : "Shadow frustums: Off", font_size: 12px, hit: .none)
             }
-        }
-        if (reload != "") {
-            text(reload, skin: BodySkin)
         }
     }
 }

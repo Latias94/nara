@@ -21,6 +21,7 @@ use nara::{
         InputWindowEvent, InputWindowId, MouseWheelUnit, TouchPhase,
     },
     prelude::*,
+    render_data::{GlyphRasterLane, GlyphResidencyCache, RenderQualityTier},
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     save::{SaveSlotKey, SaveStore},
     ui::{
@@ -73,6 +74,7 @@ enum Step {
     Title,
     AdjustSettings,
     WindowMode,
+    Quality,
     DisableBloom,
     Rebind,
     Capture,
@@ -131,7 +133,7 @@ struct Verification {
     buffer_uploads: u64,
     title_world_instances: usize,
     playing_world_instances: usize,
-    steady_frame: Option<u64>,
+    steady_frame: Option<(u64, u64)>,
     trace: bool,
 }
 
@@ -191,7 +193,7 @@ pub(in crate::desktop) fn verify_r3(app: &mut App, save_dir: &Path) -> Result<()
     verify_reopened(reopened.world_mut()?, &receipt.settings)?;
     reopened.finish()?;
     println!(
-        "NIGHT_RELAY_R3 title=true settings=true bloom_disabled=true callsign={} ime_commit=true ime_cancel=true scroll=true rebind=true pause_resume=true retry=true sector_select=true automatic_advance=true settings_round_trip=true progress_round_trip=true rumble_pulses={} steady_zero_frames={} steady_buffer_writes={} title_world_instances={} playing_world_instances={} presented={}x{}",
+        "NIGHT_RELAY_R3 title=true settings=true bloom_disabled=true callsign={} ime_commit=true ime_cancel=true scroll=true rebind=true pause_resume=true retry=true sector_select=true automatic_advance=true settings_round_trip=true progress_round_trip=true rumble_pulses={} steady_zero_frames={} steady_buffer_writes={} title_world_instances={} playing_world_instances={} presented={}x{} quality=medium bitmap_font=true exit_sectors=2 exit_pages=2 exit_glyphs=4 steady_bitmap_upload_delta=0",
         receipt.settings.callsign,
         receipt.rumble_pulses,
         receipt.quiet_frames,
@@ -317,10 +319,21 @@ impl Verification {
                 verify_mixer(world, settings)?;
                 verify_arrival_bus(world, settings)?;
                 if press(world, ui, "picker-next", 0.5) {
+                    self.step = Step::Quality;
+                }
+            }
+            Step::Quality => {
+                if press(world, ui, "quality-1", 0.5) {
                     self.step = Step::DisableBloom;
+                } else {
+                    scroll(world, ui, -3.0);
                 }
             }
             Step::DisableBloom => {
+                require(
+                    *world.resource::<RenderQualityTier>() == RenderQualityTier::Medium,
+                    "quality picker did not update the live render tier",
+                )?;
                 require(
                     world.resource::<Settings>().borderless,
                     "window mode picker did not select borderless",
@@ -490,6 +503,13 @@ impl Verification {
                     }
                     return Ok(None);
                 }
+                self.record_steady(presented, verify_gate(world, Sector::One)?)?;
+                if self.quiet_frames < 8 {
+                    return Ok(None);
+                }
+                self.steady_frame = None;
+                self.quiet_frames = 0;
+                self.buffer_uploads = 0;
                 self.playing_world_instances = presented.world_instances;
                 self.flight_origin = world.resource::<Round>().position();
                 stick(world, 0.85);
@@ -623,7 +643,8 @@ impl Verification {
                     "replaying Sector 1 changed the wrong score",
                 )?;
                 if camera_effect::<ScreenFadeSettings>(world).is_none() {
-                    self.record_steady(presented);
+                    let uploads = verify_gate(world, Sector::Two)?;
+                    self.record_steady(presented, uploads)?;
                 }
                 if self.quiet_frames >= 8 {
                     return Ok(Some(Receipt {
@@ -653,24 +674,97 @@ impl Verification {
         verify_flight_audio_pause(world, true)
     }
 
-    fn record_steady(&mut self, frame: DesktopPresentedFrame) {
-        let adjacent = self
-            .steady_frame
-            .replace(frame.frame_index)
-            .is_some_and(|previous| previous + 1 == frame.frame_index);
+    fn record_steady(&mut self, frame: DesktopPresentedFrame, uploads: u64) -> Result<(), String> {
+        let previous = self.steady_frame.replace((frame.frame_index, uploads));
+        let adjacent = previous.is_some_and(|(index, _)| index + 1 == frame.frame_index);
         if !adjacent {
             self.quiet_frames = 0;
             self.buffer_uploads = 0;
         }
         let work = frame.work;
         if work.created_texture_calls == 0 && work.created_buffer_calls == 0 {
+            if self.quiet_frames > 0 {
+                require(
+                    previous.is_some_and(|(_, bytes)| uploads == bytes),
+                    "BitmapFont upload_bytes changed between steady frames",
+                )?;
+            }
             self.quiet_frames += 1;
             self.buffer_uploads += work.issued_buffer_write_calls;
         } else {
             self.quiet_frames = 0;
             self.buffer_uploads = 0;
         }
+        Ok(())
     }
+}
+
+fn verify_gate(world: &World, sector: Sector) -> Result<u64, String> {
+    use nara::{
+        render_core::image::image_resource_key,
+        render_data::{FontAtlas2d, Text2d},
+        render2d::{
+            lighting::LightShadow2d,
+            sprite_render::batching::{QueuedSpriteItems, TextureUvRect},
+        },
+    };
+    let effects = world.resource::<ArenaEffects>();
+    let casts = |entity: Option<Entity>| {
+        entity
+            .and_then(|e| world.get::<LightShadow2d>(e))
+            .map(|s| s.casts_shadows)
+    };
+    require(
+        world.resource::<Campaign>().sector == sector
+            && casts(effects.pilot) == Some(true)
+            && casts(effects.gate) == Some(false)
+            && camera_effect::<BloomSettings>(world).is_none(),
+        "medium shadows or disabled Bloom did not survive scene activation",
+    )?;
+    let owner = SceneMember(world.resource::<ArenaInstance>().0);
+    let sign = world.resource::<super::super::fonts::GateSign>().label();
+    let atlas = world
+        .resource::<Assets<FontAtlas2d>>()
+        .get(sign.font.ok_or("missing EXIT font")?)
+        .ok_or("missing EXIT atlas")?;
+    let mut draws = world
+        .resource::<QueuedSpriteItems>()
+        .as_slice()
+        .iter()
+        .filter(|item| {
+            world.get::<SceneMember>(item.entity) == Some(&owner)
+                && world
+                    .get::<Text2d>(item.entity)
+                    .is_some_and(|text| text.text == "EXIT" && text.font == sign.font)
+        })
+        .collect::<Vec<_>>();
+    draws.sort_by_key(|item| item.source_order);
+    require(
+        draws.len() == 4 && atlas.pages.len() == 2 && atlas.pages[0] != atlas.pages[1],
+        "EXIT must queue four glyphs on two distinct pages",
+    )?;
+    for ((item, ch), page) in draws.iter().zip("EXIT".chars()).zip([0, 0, 1, 1]) {
+        let glyph = atlas.glyph(ch).ok_or("missing EXIT glyph")?;
+        let image = item
+            .image
+            .as_ref()
+            .and_then(|texture| texture.asset())
+            .ok_or("missing queued EXIT image")?;
+        require(
+            glyph.page == page
+                && image.identity().key() == image_resource_key(atlas.pages[usize::from(page)])
+                && item.instance.uv == TextureUvRect::from_texture_region(glyph.region),
+            "queued EXIT glyph uses the wrong page or UVs",
+        )?;
+    }
+    let metrics = world.resource::<GlyphResidencyCache>().metrics();
+    let bitmap = metrics.lane(GlyphRasterLane::BitmapFont);
+    let pages = 2 * 10 * 7 * 4;
+    require(
+        bitmap.resident_bytes >= pages && bitmap.upload_bytes >= pages,
+        "both EXIT pages must be resident",
+    )?;
+    Ok(bitmap.upload_bytes)
 }
 
 fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String> {
@@ -678,6 +772,8 @@ fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String>
     require(
         saved == expected
             && saved.callsign == CALLSIGN
+            && saved.quality == RenderQualityTier::Medium
+            && *world.resource::<RenderQualityTier>() == saved.quality
             && saved.borderless
             && saved.muted
             && !saved.bloom

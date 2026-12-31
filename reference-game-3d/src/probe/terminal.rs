@@ -13,17 +13,15 @@ use nara::{
     },
     picking::PickPointer,
     prelude::*,
-    render_core::ExtractedViews,
+    render_core::WorldCanvasFrame,
     render_wgpu::desktop::DesktopPresentation,
     ui::{FretAction, UiActionEvent, core::PseudoState},
-    window::{Window, WindowId, backend::BackendWindowHandles},
+    window::{Window, WindowId, WindowResolution, backend::BackendWindowHandles},
 };
 
 use crate::{
     GameResult,
-    presentation::hud::{
-        TERMINAL_ACTION, TERMINAL_BUTTON, VaultUi, authored_node, terminal_surface,
-    },
+    presentation::hud::{TERMINAL_ACTION, TERMINAL_BUTTON, VaultUi, authored_node},
     simulation::{Phase, Run},
 };
 
@@ -149,7 +147,7 @@ struct Presented<'w, 's> {
     controls: Res<'w, nara::input::VirtualControls>,
     surfaces: Res<'w, VaultUi>,
     ui: NonSend<'w, Ui>,
-    views: Res<'w, ExtractedViews>,
+    canvas: Option<Res<'w, WorldCanvas>>,
     windows: Query<'w, 's, &'static Window>,
     pointer: WorldPointer<'w, 's>,
     cameras: Query<'w, 's, &'static RayPick3d>,
@@ -166,7 +164,29 @@ impl Presented<'_, '_> {
                 return None;
             }
         }
-        let mode = terminal_surface();
+        let window = self
+            .windows
+            .iter()
+            .find(|window| window.id == frame.window)?;
+        let resolution = window.resolution;
+        // The survey camera covers the window. Resolve it from the displayed
+        // geometry, since extraction can already be preparing another frame.
+        let center = Vec2::new(
+            resolution.physical_width as f32,
+            resolution.physical_height as f32,
+        ) / (2.0 * resolution.scale_factor as f32);
+        let (stamp, mut views) = self.pointer.arbitrate(window.id, center, None)?;
+        if stamp.frame_index != frame.frame_index {
+            return None;
+        }
+        let view = views.find(|v| v.mapping_3d().is_some())?;
+        let panel = self.ui.world_presentation(
+            terminal,
+            RenderTarget::Window(window.id),
+            view.id,
+            stamp,
+        )?;
+        let mode = panel.mode;
         let UiSurfaceMode::WorldSpace3d {
             transform,
             size_meters,
@@ -188,18 +208,13 @@ impl Presented<'_, '_> {
         let point = transform.transform_point3(
             ((uv - Vec2::splat(0.5)) * size_meters * Vec2::new(1.0, -1.0)).extend(0.0),
         );
-        let window = self
-            .windows
-            .iter()
-            .find(|window| window.id == frame.window)?;
-        let view = self.views.as_slice().iter().rev().find(|view| {
-            view.mapping_3d().is_some() && view.target.window_id(Some(window.id)) == Some(window.id)
-        })?;
-        let logical =
-            view.world_to_viewport_3d(point)?.truncate() / window.resolution.scale_factor as f32;
-        // Extract can be one frame ahead of presentation. Check the displayed ray as well.
+        let logical = raster_to_logical(
+            panel.view.world_to_viewport_3d(point)?.truncate(),
+            window.resolution,
+            self.canvas.as_deref().copied(),
+        )?;
         let ray = self.pointer.ray_3d(window.id, logical)?;
-        if ray.frame_index != frame.frame_index || ray.view != view.id {
+        if ray.presentation != stamp || ray.view != view.id {
             return None;
         }
         let hit = mode.intersect_world_ray(ray.ray)?;
@@ -218,6 +233,39 @@ impl Presented<'_, '_> {
             menu_visible: authored_node(screen.tree(), screen.root(), "run-menu").is_some(),
         })
     }
+}
+
+fn raster_to_logical(
+    pixel: Vec2,
+    window: WindowResolution,
+    canvas: Option<WorldCanvas>,
+) -> Option<Vec2> {
+    let Some(canvas) = canvas else {
+        return Some(pixel / window.scale_factor as f32);
+    };
+    let frame = WorldCanvasFrame::new(canvas, window)?;
+    let extent = frame.extent();
+    let uv = pixel / Vec2::new(extent.width as f32, extent.height as f32);
+    // uv_to_panel already returns logical points, including DPI and letterboxing.
+    frame
+        .mapping()
+        .uv_to_panel(uv.to_array())
+        .map(Vec2::from_array)
+}
+
+#[test]
+fn drs_projection_uses_the_displayed_canvas_and_applies_dpi_once() {
+    let window = WindowResolution::new(1120, 720).with_scale_factor(1.75);
+    let canvas = WorldCanvas::from_pixel_art(
+        nara::render_core::PixelArtPreset2d::new([840, 540].into()).with_integer_scaling(false),
+    );
+    let pixel = Vec2::new(630.0, 135.0);
+    let point = raster_to_logical(pixel, window, canvas).unwrap();
+    assert!(point.abs_diff_eq(Vec2::new(840., 180.) / 1.75, 0.001));
+    assert_eq!(
+        raster_to_logical(Vec2::new(840., 180.), window, None),
+        Some(point)
+    );
 }
 
 #[derive(SystemParam)]

@@ -7,6 +7,7 @@ use nara::{
         HapticCommand, HapticRequest, HapticSourceId, HapticTarget, HapticsMixer, InputSeatId,
     },
     prelude::*,
+    render_data::RenderQualityTier,
     render_wgpu::{BloomSettings, ScreenFadeSettings},
     render2d::{
         lighting::{
@@ -49,6 +50,30 @@ pub(super) struct ArenaEffects {
     powered: bool,
 }
 
+// Spend the shadow budget on the pilot first, then the exit, then collectibles.
+fn shadow(role: Actor, quality: RenderQualityTier) -> LightShadow2d {
+    use RenderQualityTier::{High, Low, Ultra};
+    let radius = match role {
+        Actor::Pilot if quality != Low => 10.,
+        Actor::Gate if matches!(quality, High | Ultra) => 11.,
+        Actor::Cell(_) if quality == Ultra => 7.,
+        _ => 0.,
+    };
+    LightShadow2d {
+        casts_shadows: radius > 0.,
+        source_radius: radius,
+    }
+}
+
+pub(super) fn apply_quality(world: &mut World, quality: RenderQualityTier) {
+    for (actor, mut settings) in world
+        .query::<(&SceneActor, &mut LightShadow2d)>()
+        .iter_mut(world)
+    {
+        *settings = shadow(actor.role, quality);
+    }
+}
+
 pub(super) fn dress_arena(world: &mut World) -> SystemResult {
     let owner = SceneMember(world.resource::<ArenaInstance>().0);
     let previous = world.get_resource::<ArenaEffects>();
@@ -76,6 +101,10 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         .filter(|(_, member, _, _, _)| **member == owner)
         .map(|(entity, _, actor, source, pose)| (entity, actor.role, source.clone(), *pose))
         .collect::<Vec<_>>();
+    let quality = world
+        .get_resource::<RenderQualityTier>()
+        .copied()
+        .unwrap_or_default();
     for (entity, role, source, pose) in sources {
         if source.image.is_some()
             && let Some(mut sprite) = world.get_mut::<Sprite>(entity)
@@ -91,10 +120,7 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
                         intensity: 1.05,
                         radius: 190.0,
                     },
-                    LightShadow2d {
-                        casts_shadows: true,
-                        source_radius: 10.0,
-                    },
+                    shadow(role, quality),
                 ));
                 effects.pilot = Some(entity);
                 effects.tail = Some(spawn_tail(world, owner, entity)?);
@@ -106,10 +132,7 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
                         intensity: 0.95,
                         radius: 130.0,
                     },
-                    LightShadow2d {
-                        casts_shadows: true,
-                        source_radius: 7.0,
-                    },
+                    shadow(role, quality),
                 ));
                 effects.cells[index] = Some(spawn_cell_sparks(world, owner, pose, index)?);
             }
@@ -120,12 +143,19 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
                         intensity: 1.0,
                         radius: 165.0,
                     },
-                    LightShadow2d {
-                        casts_shadows: true,
-                        source_radius: 11.0,
-                    },
+                    shadow(role, quality),
                 ));
                 effects.gate = Some(entity);
+                if let Some(sign) = world.get_resource::<super::fonts::GateSign>() {
+                    // Keep the sign on the arena side of the gate, clear of the HUD.
+                    let offset = if pose.xy().y > 0. { -25. } else { 25. };
+                    world.spawn((
+                        owner,
+                        sign.label(),
+                        Transform::from_xy(pose.xy().x, pose.xy().y + offset),
+                        Visibility::Inherited,
+                    ));
+                }
                 if effects.powered {
                     if let Some(mut transform) = world.get_mut::<Transform>(entity) {
                         transform.scale = pose.scale * Vec3::new(POWERED_SCALE, POWERED_SCALE, 1.0);
@@ -142,10 +172,7 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
                         intensity: 0.85,
                         radius: 110.0,
                     },
-                    LightShadow2d {
-                        casts_shadows: false,
-                        source_radius: 0.0,
-                    },
+                    shadow(role, quality),
                 ));
             }
         }

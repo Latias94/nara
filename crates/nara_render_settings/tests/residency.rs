@@ -44,3 +44,28 @@ fn borrowed_and_default_hits_allocate_nothing() {
     }
     assert_eq!(ALLOCATIONS.replace(None), Some(0));
 }
+
+#[test]
+fn degradation_and_recovery_allocate_nothing() {
+    use nara_core::MemoryPressureLevel::{Critical, Elevated, Nominal};
+    use nara_render_settings::{
+        EffectDegradationConfig, EffectDegradationController, PlatformTier, RuntimeRenderProfile,
+    };
+
+    let profile = RuntimeRenderProfile::for_tier(PlatformTier::Desktop).resolve();
+    let config = EffectDegradationConfig::default();
+    let mut controller = EffectDegradationController::default();
+    ALLOCATIONS.set(Some(0));
+    for (pressure, scale, frames) in [
+        (Nominal, Some(7_500), config.step_down_frames),
+        (Elevated, None, config.step_down_frames),
+        (Critical, None, 1),
+        (Nominal, Some(10_000), 4 * config.cooldown_frames),
+    ] {
+        for _ in 0..frames {
+            std::hint::black_box(controller.observe(&config, &profile, pressure, scale, true));
+        }
+    }
+    assert_eq!(ALLOCATIONS.replace(None), Some(0));
+    assert_eq!(controller.current_level(), 0);
+}

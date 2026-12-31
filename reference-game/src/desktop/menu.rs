@@ -76,8 +76,8 @@ pub(super) struct MenuFlow {
     pub(super) capture: Option<BindingSlot>,
     note: String,
     volume_previews: [Option<(TransactionId, f32)>; 2],
-    #[cfg(target_arch = "wasm32")]
-    settings_save_note: Option<String>,
+    save_warnings: super::storage::SaveWarnings,
+    projected_settings: Option<Settings>,
     sync_view: bool,
     clock: FlightClock,
     resume_layer: Option<InputContextToken>,
@@ -113,8 +113,8 @@ impl MenuFlow {
             capture: None,
             note: String::new(),
             volume_previews: [None; 2],
-            #[cfg(target_arch = "wasm32")]
-            settings_save_note: None,
+            save_warnings: Default::default(),
+            projected_settings: None,
             sync_view: false,
             clock: FlightClock::default(),
             resume_layer: None,
@@ -221,7 +221,7 @@ impl MenuFlow {
         self.screen = screen;
         self.view = next;
         self.note = note;
-        self.sync_view = matches!(screen, Screen::Settings(_));
+        self.sync_view = self.view.is_some();
         self.clock.set_playing(world, screen == Screen::Playing)?;
         Ok(())
     }
@@ -308,7 +308,10 @@ impl MenuFlow {
             InputCaptureResult::Captured(input) => {
                 let result = world.resource_mut::<Settings>().rebind(slot, input);
                 match result {
-                    Ok(()) => self.set_note("Binding updated."),
+                    Ok(()) => {
+                        settings::record_edits(world);
+                        self.set_note("Binding updated.");
+                    }
                     Err(error) => self.set_note(error.to_string()),
                 }
             }
@@ -343,6 +346,7 @@ impl MenuFlow {
                         && let Some(canonical) =
                             control.apply(&mut world.resource_mut::<Settings>(), value)
                     {
+                        settings::record_edits(world);
                         view.accept_write(world, &event.action, action, canonical);
                         self.sync_view = true;
                     }
@@ -381,6 +385,9 @@ impl MenuFlow {
             return Ok(());
         }
         play_menu_sound(world, true);
+        if action == "retry-save" {
+            return super::storage::retry(world);
+        }
         if action == "quit" {
             world.resource_mut::<AppExitRequests>().request_exit();
             return Ok(());
@@ -429,6 +436,7 @@ impl MenuFlow {
             }
             (Screen::Settings(_), "reset-defaults") => {
                 world.resource_mut::<Settings>().reset_bindings();
+                settings::record_edits(world);
                 self.set_note("Default bindings restored.");
             }
             (Screen::Settings(_), binding) if self.capture.is_none() => {
@@ -460,13 +468,11 @@ impl MenuFlow {
     }
 
     fn refresh_view(&mut self, world: &mut World) -> SystemResult {
-        #[cfg(target_arch = "wasm32")]
+        if let Some(warnings) = world.get_resource::<super::storage::SaveWarnings>()
+            && *warnings != self.save_warnings
         {
-            let status = super::web::settings_notice(world);
-            if status != self.settings_save_note.as_deref() {
-                self.settings_save_note = status.map(str::to_owned);
-                self.sync_view = true;
-            }
+            self.save_warnings.clone_from(warnings);
+            self.sync_view = true;
         }
         if matches!(self.screen, Screen::Settings(_))
             && let Some(prompts) = settings::Prompts::from_world(world)
@@ -489,14 +495,18 @@ impl MenuFlow {
                 );
             }
         }
+        if matches!(self.screen, Screen::Settings(_))
+            && self.projected_settings.as_ref() != Some(world.resource::<Settings>())
+        {
+            self.sync_view = true;
+        }
         if std::mem::take(&mut self.sync_view)
             && let Some(view) = &self.view
         {
             let settings = world.resource::<Settings>().clone();
             let note = self.note.as_str();
-            #[cfg(target_arch = "wasm32")]
-            let note = self.settings_save_note.as_deref().unwrap_or(note);
             view.sync(world, &settings, note, self.capture)?;
+            self.projected_settings = Some(settings);
         }
         Ok(())
     }

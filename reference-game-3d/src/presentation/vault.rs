@@ -547,29 +547,33 @@ fn spawn_effects(world: &mut World) -> Result<(), Box<dyn Error>> {
         },
     ));
     // Localized Froxel Noise Fog volume beneath the warm gate floodlight beam.
-    world.spawn((
-        Name::new("Gate floodlight fog volume"),
-        FogVolume3d {
-            noise: Some(FogVolumeNoise3d {
-                space: FogNoiseSpace3d::WorldAnchored,
-                channel: FogNoiseChannel3d::Red,
-                scale: Vec3::splat(0.45),
-                offset: Vec3::ZERO,
-                velocity: Vec3::new(0.08, 0.14, 0.04),
-                strength: 0.75,
-                contrast: 1.4,
-            }),
-            shape: FogVolumeShape3d::Ellipsoid,
-            half_extents: Vec3::new(2.2, 1.9, 2.0),
-            density: 0.095,
-            albedo: LinearRgb::new(1.0, 0.68, 0.36),
-            emissive: LinearRgb::new(0.025, 0.012, 0.004),
-            edge_falloff: 0.45,
-            blend_mode: FogVolumeBlend3d::Additive,
-            anisotropy_override: Some(0.55),
-        },
-        Transform::from_translation(Vec3::new(-0.35, 1.85, -1.55)),
-    ));
+    let fog = world
+        .spawn((
+            Name::new("Gate floodlight fog volume"),
+            RenderLayers::default(),
+            FogVolume3d {
+                noise: Some(FogVolumeNoise3d {
+                    space: FogNoiseSpace3d::WorldAnchored,
+                    channel: FogNoiseChannel3d::Red,
+                    scale: Vec3::splat(0.45),
+                    offset: Vec3::ZERO,
+                    velocity: Vec3::new(0.08, 0.14, 0.04),
+                    strength: 0.75,
+                    contrast: 1.4,
+                }),
+                shape: FogVolumeShape3d::Ellipsoid,
+                half_extents: Vec3::new(2.2, 1.9, 2.0),
+                density: 0.095,
+                albedo: LinearRgb::new(1.0, 0.68, 0.36),
+                emissive: LinearRgb::new(0.025, 0.012, 0.004),
+                edge_falloff: 0.45,
+                blend_mode: FogVolumeBlend3d::Additive,
+                anisotropy_override: Some(0.55),
+            },
+            Transform::from_translation(Vec3::new(-0.35, 1.85, -1.55)),
+        ))
+        .id();
+    world.insert_resource(super::quality::GateFog(fog));
     // Analytical floor & side-wall colliders for deterministic GPU spark bounces & sub-emitters.
     world.spawn((
         Name::new("Vault GPU particle colliders"),

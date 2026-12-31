@@ -128,6 +128,7 @@ impl Plugin for UiDebugHudPlugin {
                 "rate",
                 "draws",
                 "textures",
+                "health",
                 "samples",
                 "passes",
                 "colliders",
@@ -183,11 +184,25 @@ impl Plugin for UiDebugHudPlugin {
             .add_systems(CoreStage::Update, toggle_layers)?
             .add_systems(
                 CoreStage::Extract,
-                update_overlays
+                (RenderDiagnostics::refresh_health, update_overlays)
+                    .chain()
                     .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
                     .after(crate::mounted_asset::patch_bundles)
                     .before(crate::WorldHudSyncSet),
             )?;
+        #[cfg(feature = "audio")]
+        app.world_mut()?
+            .resource_mut::<RenderDiagnostics>()
+            .add_health_provider(|world, health| {
+                if let Some(mixer) = world.get_resource::<nara_audio::AudioMixer>() {
+                    let backend = mixer.backend_diagnostics();
+                    health.backfill_audio(
+                        backend.measured_underruns(),
+                        backend.reopens,
+                        backend.reopen_failures,
+                    );
+                }
+            });
         app.world_mut()?.insert_non_send(DebugHud {
             metrics: Panel::new(metrics),
             inspector: Panel::new(inspector),
@@ -358,6 +373,72 @@ fn toggle_layers(
     }
 }
 
+fn health_text(diagnostics: &RenderDiagnostics) -> String {
+    let Some(h) = diagnostics.health() else {
+        return "Unavailable".into();
+    };
+    let mut lines = Vec::new();
+    let mut pressure = Vec::new();
+    if let Some(cpu) = h.cpu_pressure.value() {
+        pressure.push(format!("CPU {cpu}"));
+    }
+    if let Some(gpu) = h.gpu_pressure.value() {
+        pressure.push(format!("GPU {gpu}"));
+    }
+    if let Some((used, limit)) = h.frames_in_flight.value().zip(h.frame_limit.value()) {
+        pressure.push(format!("Frames {used}/{limit}"));
+    }
+    if !pressure.is_empty() {
+        lines.push(pressure.join("   "));
+    }
+    if let Some(scale) = h.drs_scale_bps.value() {
+        let source = h
+            .drs_timing_source
+            .value()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        lines.push(format!("DRS {}%{source}", f32::from(*scale) / 100.0));
+    }
+    if let Some(state) = h.gpu_breaker.value() {
+        let recent = h
+            .recent_device_losses
+            .value()
+            .map(|n| format!("   Recent losses {n}"))
+            .unwrap_or_default();
+        lines.push(format!("Breaker {state}{recent}"));
+    }
+    let mut io = Vec::new();
+    for (label, n) in [
+        ("queued", h.io_queued.value().copied().map(u64::from)),
+        ("active", h.io_in_flight.value().copied().map(u64::from)),
+        ("rejected", h.io_rejected.value().copied()),
+    ] {
+        if let Some(n) = n {
+            io.push(format!("{n} {label}"));
+        }
+    }
+    if !io.is_empty() {
+        lines.push(format!("IO   {}", io.join("   ")));
+    }
+    for (label, n) in [
+        ("Audio underruns", h.audio_underruns),
+        ("Audio reopen failures", h.audio_reopen_failures),
+        ("Storage quota failures", h.storage_quota_failures),
+    ] {
+        if let Some(n) = n.value().filter(|n| **n > 0) {
+            lines.push(format!("{label} {n}"));
+        }
+    }
+    if h.storage_free_bytes.value() == Some(&0) {
+        lines.push("Storage full".into());
+    }
+    if lines.is_empty() {
+        "Unavailable".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
 fn update_overlays(
     mut ui: NonSendMut<Ui>,
     mut hud: NonSendMut<DebugHud>,
@@ -429,6 +510,7 @@ impl DebugHud {
             })
             .collect();
         set(data, "samples", UiValue::List(samples));
+        set(data, "health", text(health_text(diagnostics)));
 
         if let Some(frame) = diagnostics.latest_frame() {
             set(
