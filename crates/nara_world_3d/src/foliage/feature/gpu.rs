@@ -667,7 +667,7 @@ type HeightfieldKey = (usize, usize, u64);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TerrainSplatKey {
     Heightfield(HeightfieldKey),
-    Indexed(Entity, u64),
+    Indexed(Entity, GpuAllocationId),
 }
 
 struct HeightfieldBuffers {
@@ -677,9 +677,8 @@ struct HeightfieldBuffers {
 }
 
 struct IndexedTerrainSplatBuffer {
-    source: Arc<TerrainMaterialSplat3d>,
-    revision: u64,
-    buffer: wgpu::Buffer,
+    source: Weak<TerrainMaterialSplat3d>,
+    record: Arc<crate::heightfield::IndexedSplat>,
     last_used: u64,
 }
 fn clipped_capacity(limit: u32, x: u32, z: u32) -> Option<u32> {
@@ -835,7 +834,7 @@ struct MotionBindings {
     last_used: u64,
 }
 
-type SelectionKey = (bool, nara_render_data::RenderLayers, u32);
+type SelectionKey = (bool, nara_render_data::RenderLayers, u32, Entity);
 type MotionKey = (RenderViewId, bool, SelectionKey);
 struct ViewMotion {
     interactors: wgpu::Buffer,
@@ -864,7 +863,6 @@ pub(super) struct FoliageGpu {
     heightfield_buffers: SharedHeightfieldBuffers,
     fields: HashMap<HeightfieldKey, HeightfieldBuffers>,
     indexed_splats: HashMap<Entity, IndexedTerrainSplatBuffer>,
-    next_splat_revision: u64,
     slots: Vec<Slot>,
     submission: u64,
 }
@@ -1190,7 +1188,6 @@ impl FoliageGpu {
             heightfield_buffers,
             fields: HashMap::new(),
             indexed_splats: HashMap::new(),
-            next_splat_revision: 1,
             slots: Vec::new(),
             submission: 0,
         })
@@ -1320,7 +1317,7 @@ impl FoliageGpu {
                         TerrainSplatKey::Indexed(entity, rev) => self
                             .indexed_splats
                             .get(&entity)
-                            .is_none_or(|cached| cached.revision != rev),
+                            .is_none_or(|cached| cached.record.residency.id() != rev),
                     }
             }) {
                 slot.cull = None;
@@ -1364,22 +1361,21 @@ impl FoliageGpu {
         entity: Entity,
         splat: &Arc<TerrainMaterialSplat3d>,
     ) -> Result<TerrainSplatKey, WgpuRenderError> {
-        if let Some(cached) = self.indexed_splats.get_mut(&entity) {
-            cached.last_used = self.submission;
-            if Arc::ptr_eq(&cached.source, splat) || *cached.source == **splat {
-                cached.source = Arc::clone(splat);
-                return Ok(TerrainSplatKey::Indexed(entity, cached.revision));
-            }
-        }
-        let buffer = self.heightfield_buffers.indexed(gpu, entity, splat)?;
-        let revision = self.next_splat_revision;
-        self.next_splat_revision = self.next_splat_revision.saturating_add(1).max(1);
+        // Reuse the canonical sample identity on an unchanged local snapshot,
+        // but always resolve the device record in case terrain replaced it.
+        let source = Arc::downgrade(splat);
+        let canonical = self
+            .indexed_splats
+            .get(&entity)
+            .filter(|cached| Weak::ptr_eq(&cached.source, &source))
+            .map_or(splat, |cached| &cached.record.source);
+        let record = self.heightfield_buffers.indexed(gpu, entity, canonical)?;
+        let revision = record.residency.id();
         self.indexed_splats.insert(
             entity,
             IndexedTerrainSplatBuffer {
-                source: Arc::clone(splat),
-                revision,
-                buffer,
+                source,
+                record,
                 last_used: self.submission,
             },
         );
@@ -1496,7 +1492,7 @@ impl FoliageGpu {
         }
         let terrain_splat_buffer = match terrain_splat_key {
             TerrainSplatKey::Heightfield(key) => &self.fields[&key].splats,
-            TerrainSplatKey::Indexed(entity, _) => &self.indexed_splats[&entity].buffer,
+            TerrainSplatKey::Indexed(entity, _) => &self.indexed_splats[&entity].record.buffer,
         };
         let (_, bindings) = slot.cull.get_or_insert_with(|| {
             (

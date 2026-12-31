@@ -621,6 +621,20 @@ fn post_process_pixels_encode_linear_window_output_once() {
     let (window, _) = target.draw(&mut renderer, &RenderInput::capture(&world, packet));
     assert_eq!(linear, [[64, 191, 255, 255]; 16]);
     assert_eq!(window, [[137, 225, 255, 255]; 16]);
+    // Coverage premultiplies linear RGB before the window applies the sRGB transfer.
+    for (alpha, expected) in [(0., [0, 0, 0, 0]), (0.5, [99, 165, 188, 128])] {
+        let packet = window_packet(extent, None, Color::rgba(0.25, 0.75, 1., alpha));
+        let (window, _) = target.draw(&mut renderer, &RenderInput::capture(&world, packet));
+        for pixel in window {
+            assert!(
+                pixel
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(got, want)| got.abs_diff(want) <= 1),
+                "{pixel:?} vs {expected:?}"
+            );
+        }
+    }
 }
 
 struct ReadbackTarget {

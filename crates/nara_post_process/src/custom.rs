@@ -289,7 +289,7 @@ enum MaterialKind {
     Typed {
         #[cfg(feature = "shader-reflect")]
         shader: Option<PostProcessShaderAsset>,
-        source: fn(&World, Entity) -> Option<ShaderSource>,
+        source: fn(&World, Entity, bool) -> Option<ShaderSource>,
         uniform_size: usize,
         layout: RefCell<Option<Arc<MaterialParameterLayout>>>,
         encode: fn(&World, Entity, &mut Vec<u8>),
@@ -303,7 +303,7 @@ pub struct MaterialPass {
     stage: PostProcessStage,
     kind: MaterialKind,
     programs: RefCell<HashMap<ProgramKey, CustomState>>,
-    compiled: RefCell<HashMap<PipelineKey, CompiledProgram>>,
+    compiled: RefCell<HashMap<PipelineKey, CachedProgram>>,
     errors: RefCell<Vec<PostProcessShaderDiagnostic>>,
     last_inputs: Cell<PostProcessSceneInputs>,
     // Planning can freeze multiple cameras and multiple entries of the same stack.
@@ -312,6 +312,7 @@ pub struct MaterialPass {
     // Only reflected, mutable parameters need a per-invocation fallback during a layout edit.
     last_uniform: HashMap<ProgramKey, Vec<u8>>,
     frame: u64,
+    access: Cell<u64>,
 }
 
 fn custom_effects(world: &World, camera: Entity) -> impl Iterator<Item = &CustomPostProcess> {
@@ -337,6 +338,7 @@ impl MaterialPass {
             bytes: Vec::new(),
             last_uniform: HashMap::new(),
             frame: 0,
+            access: Cell::new(0),
         }
     }
 
@@ -363,10 +365,10 @@ impl MaterialPass {
             MaterialKind::Typed {
                 #[cfg(feature = "shader-reflect")]
                 shader,
-                source: |world, camera| {
+                source: |world, camera, include_disabled| {
                     let material = world
                         .get::<M>(camera)
-                        .filter(|material| material.enabled())?;
+                        .filter(|material| include_disabled || material.enabled())?;
                     match M::SHADER {
                         #[cfg(feature = "shader-reflect")]
                         FullscreenShader::Wgsl(_) => Some(ShaderSource::Wgsl),
@@ -402,7 +404,7 @@ impl MaterialPass {
                 layout,
                 ..
             } => Some(MaterialSource {
-                shader: source(world, camera)?,
+                shader: source(world, camera, false)?,
                 uniform: UniformContract {
                     size: *uniform_size,
                     layout: layout.borrow().clone(),
@@ -449,11 +451,13 @@ impl MaterialPass {
         if state.active.as_ref().is_some_and(|a| {
             a.key.1 != format
                 || !compatible(view.dimension(), a.scene_inputs)
-                || compiled.get(&a.key).is_none_or(|p| &p.gpu.device != device)
+                || &a.program.device != device
         }) {
             state.clear_shader();
         }
         state.last_used = self.frame;
+        self.access.set(self.access.get().saturating_add(1));
+        state.access = self.access.get();
         let shader = match source.shader {
             #[cfg(feature = "shader-reflect")]
             ShaderSource::Wgsl => {
@@ -494,6 +498,7 @@ impl MaterialPass {
                         && let Some(p) = compiled.get_mut(&active.key)
                     {
                         p.last_used = self.frame;
+                        p.access = state.access;
                     }
                     return Ok(state.active.as_ref().map(|active| active.scene_inputs));
                 }
@@ -515,51 +520,83 @@ impl MaterialPass {
             {
                 return Err(rejected.error.clone());
             }
-            let fallback = state.active.as_ref().map(|a| a.key);
-            if compiled.get(&key).is_some_and(|p| &p.gpu.device != device) {
-                compiled.remove(&key);
-            }
-            if compiled.len() >= MAX_MATERIAL_PROGRAMS && !compiled.contains_key(&key) {
-                let oldest = compiled
+            let published = state
+                .active
+                .as_ref()
+                .filter(|a| a.key == key)
+                .map(|a| &a.program)
+                .or_else(|| compiled.get(&key).map(|entry| &entry.program))
+                .filter(|program| &program.device == device)
+                .cloned();
+            // A pending validation belongs to its invocation. A failed or pending
+            // edit cannot evict a published program, even at full capacity.
+            let program = if let Some(program) = published {
+                state.candidate = None;
+                program
+            } else {
+                if state
+                    .candidate
+                    .as_ref()
+                    .is_none_or(|(k, gpu)| *k != key || &gpu.device != device)
+                {
+                    state.candidate = Some((
+                        key,
+                        CustomGpu::new(
+                            device,
+                            shader
+                                .parameter_layout()
+                                .map(MaterialParameterLayout::byte_size),
+                            inputs,
+                        ),
+                    ));
+                }
+                let (_, mut candidate) = state.candidate.take().expect("candidate initialized");
+                if !candidate.plan_pipeline(
+                    device,
+                    gpu.pipeline_cache(),
+                    &shader,
+                    key,
+                    self.frame,
+                    (target, Some(gpu.callbacks()), state.active.is_some()),
+                )? {
+                    state.candidate = Some((key, candidate));
+                    return Ok(());
+                }
+                Arc::new(CompiledProgram {
+                    device: device.clone(),
+                    gpu: std::sync::Mutex::new(candidate),
+                })
+            };
+            if compiled.len() >= MAX_MATERIAL_PROGRAMS
+                && !compiled.contains_key(&key)
+                && let Some(oldest) = compiled
                     .iter()
-                    .filter(|(k, p)| Some(**k) != fallback && p.last_used < self.frame)
-                    .min_by_key(|(_, p)| p.last_used)
+                    .min_by_key(|(_, p)| p.access)
                     .map(|(k, _)| *k)
-                    .ok_or(WgpuRenderError::Capacity("fullscreen compiled programs"))?;
+            {
                 compiled.remove(&oldest);
             }
-            let program = compiled.entry(key).or_insert_with(|| CompiledProgram {
-                last_used: self.frame,
-                gpu: CustomGpu::new(
-                    device,
-                    shader
-                        .parameter_layout()
-                        .map(MaterialParameterLayout::byte_size),
-                    inputs,
-                ),
-            });
-            program.last_used = self.frame;
-            if program.gpu.plan_pipeline(
-                device,
-                gpu.pipeline_cache(),
-                &shader,
+            compiled.insert(
                 key,
-                self.frame,
-                (target, Some(gpu.callbacks()), fallback.is_some()),
-            )? {
-                if let MaterialKind::Typed { layout, .. } = &self.kind
-                    && let Some(reflected) = shader.parameter_layout()
-                {
-                    layout
-                        .borrow_mut()
-                        .get_or_insert_with(|| Arc::new(reflected.clone()));
-                }
-                state.active = Some(ActiveEffect {
-                    key,
-                    scene_inputs: inputs,
-                    parameter_layout: shader.parameter_layout().cloned(),
-                });
+                CachedProgram {
+                    last_used: self.frame,
+                    access: state.access,
+                    program: program.clone(),
+                },
+            );
+            if let MaterialKind::Typed { layout, .. } = &self.kind
+                && let Some(reflected) = shader.parameter_layout()
+            {
+                layout
+                    .borrow_mut()
+                    .get_or_insert_with(|| Arc::new(reflected.clone()));
             }
+            state.active = Some(ActiveEffect {
+                program,
+                key,
+                scene_inputs: inputs,
+                parameter_layout: shader.parameter_layout().cloned(),
+            });
             Ok(())
         })();
         state.last_error = result.as_ref().err().cloned();
@@ -586,6 +623,7 @@ impl MaterialPass {
             && let Some(program) = compiled.get_mut(&active.key)
         {
             program.last_used = self.frame;
+            program.access = state.access;
         }
         Ok(state.active.as_ref().map(|a| a.scene_inputs))
     }
@@ -605,12 +643,30 @@ impl PostProcessPass for MaterialPass {
                 .views()
                 .iter()
                 .filter_map(|view| {
+                    let mut programs = self.programs.borrow_mut();
+                    let mut touch = |shader, invocation| {
+                        if let Some(state) = programs.get_mut(&self.key(view, shader, invocation)) {
+                            state.last_used = self.frame;
+                        }
+                    };
                     let active = match self.kind {
                         MaterialKind::Typed { source, .. } => {
-                            source(world, view.camera_entity).is_some()
+                            if let Some(shader) = source(world, view.camera_entity, true) {
+                                touch(shader, 0);
+                            }
+                            source(world, view.camera_entity, false).is_some()
                         }
-                        MaterialKind::Custom => custom_effects(world, view.camera_entity)
-                            .any(|e| e.stage == self.stage && e.enabled),
+                        MaterialKind::Custom => {
+                            let mut active = false;
+                            for (index, e) in custom_effects(world, view.camera_entity).enumerate()
+                            {
+                                if e.stage == self.stage {
+                                    touch(ShaderSource::Asset(e.shader), index);
+                                    active |= e.enabled;
+                                }
+                            }
+                            active
+                        }
                     };
                     active.then_some(view.id)
                 })
@@ -647,7 +703,7 @@ impl PostProcessPass for MaterialPass {
             let oldest = programs
                 .iter()
                 .filter(|(_, program)| program.last_used < self.frame)
-                .min_by_key(|(_, program)| program.last_used)
+                .min_by_key(|(_, program)| (program.last_used, program.access))
                 .map(|(key, _)| *key)
                 .ok_or(WgpuRenderError::Capacity("fullscreen material programs"))?;
             programs.remove(&oldest);
@@ -700,10 +756,9 @@ impl PostProcessPass for MaterialPass {
         self.errors.get_mut().clear();
         self.frame = self.frame.saturating_add(1);
         let programs = self.programs.get_mut();
-        self.compiled.get_mut().retain(|_, p| {
-            p.gpu.bindings.begin_frame();
-            self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES
-        });
+        self.compiled
+            .get_mut()
+            .retain(|_, p| self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES);
         programs.retain(|_, p| self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES);
         self.last_uniform
             .retain(|key, _| programs.contains_key(key));
@@ -789,12 +844,11 @@ impl PostProcessPass for MaterialPass {
         let Some(active) = &state.active else {
             return Ok(());
         };
-        let gpu = &mut self
-            .compiled
-            .get_mut()
-            .get_mut(&active.key)
-            .ok_or(WgpuRenderError::InvalidTarget("missing fullscreen program"))?
-            .gpu;
+        let mut gpu = active
+            .program
+            .gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scene = scene::bindings(active.scene_inputs, context, pass)?;
         let expected_size = active
             .parameter_layout
@@ -812,6 +866,10 @@ impl PostProcessPass for MaterialPass {
                 &self.bytes,
             )?)
         };
+        if gpu.bindings_frame != self.frame {
+            gpu.bindings.begin_frame();
+            gpu.bindings_frame = self.frame;
+        }
         let group = gpu.bind_source(context, pass.read(0)?, scene, uniform)?;
         let mut pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
         let pipeline = gpu.pipeline.as_ref().ok_or(WgpuRenderError::InvalidTarget(
@@ -863,6 +921,7 @@ fn validate_uniform(
 }
 
 struct ActiveEffect {
+    program: Arc<CompiledProgram>,
     key: PipelineKey,
     scene_inputs: PostProcessSceneInputs,
     parameter_layout: Option<MaterialParameterLayout>,
@@ -870,6 +929,8 @@ struct ActiveEffect {
 
 #[derive(Default)]
 struct CustomState {
+    candidate: Option<(PipelineKey, CustomGpu)>,
+    access: u64,
     revision: Option<AssetSlotRevision>,
     last_used: u64,
     active: Option<ActiveEffect>,
@@ -885,6 +946,7 @@ struct RejectedEffect {
 
 impl CustomState {
     fn clear_shader(&mut self) {
+        self.candidate = None;
         self.revision = None;
         self.active = None;
         self.rejected = None;
@@ -894,9 +956,14 @@ impl CustomState {
 fn compatible(dimension: ViewDimension, inputs: PostProcessSceneInputs) -> bool {
     dimension == ViewDimension::ThreeD || !inputs.textures.into_iter().any(|used| used)
 }
-struct CompiledProgram {
+struct CachedProgram {
     last_used: u64,
-    gpu: CustomGpu,
+    access: u64,
+    program: Arc<CompiledProgram>,
+}
+struct CompiledProgram {
+    device: wgpu::Device,
+    gpu: std::sync::Mutex<CustomGpu>,
 }
 
 fn layouts_match(authored: &MaterialParameterLayout, provided: &MaterialParameterLayout) -> bool {
@@ -919,6 +986,7 @@ struct CustomGpu {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     parameter_size: Option<u32>,
+    bindings_frame: u64,
     bindings: ResidencyBindGroupCache<[Option<GpuAllocationId>; 6]>,
 }
 
@@ -954,6 +1022,7 @@ impl CustomGpu {
             layout,
             pipeline_layout,
             parameter_size,
+            bindings_frame: 0,
             bindings: Default::default(),
         }
     }

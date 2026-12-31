@@ -172,6 +172,16 @@ fn ddgi_hardware_rt_captures_offscreen_emissive_wall_behind_camera() {
         "control={control:?}, lit={red:?}"
     );
     use nara_scene::spatial::{GlobalTransform, Transform};
+    let active = scene.world.remove_resource::<ActiveRtScene>().unwrap();
+    let direct = floor_rgb(&fallback(&mut scene));
+    assert!(direct.x < red.x - 40., "stale RT history {direct:?}");
+    assert!(
+        (direct.x - control.x).abs() <= 2.,
+        "{direct:?} vs {control:?}"
+    );
+    scene.world.insert_resource(active);
+    let relit = floor_rgb(&scene.draw());
+    assert!(relit.x > control.x + 50.);
     let pose = Transform::from_xyz(24., 3.5, 3.7);
     let proxy = scene
         .world
@@ -201,6 +211,10 @@ fn ddgi_hardware_rt_captures_offscreen_emissive_wall_behind_camera() {
     scene.world.remove_resource::<ActiveRtScene>();
     let removed = floor_rgb(&fallback(&mut scene));
     assert!(removed.x < red.x - 40., "stale RT history {removed:?}");
+    assert!(
+        (removed.x - control.x).abs() <= 2. && (removed.y - control.y).abs() <= 2.,
+        "stale red or green {removed:?} vs {control:?}"
+    );
 }
 
 #[test]

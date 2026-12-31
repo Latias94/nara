@@ -282,20 +282,21 @@ impl TerrainGpu {
         snapshot: &Arc<Terrain3d>,
         source: &TerrainMaterialSplat3d,
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
-        if let Some((cached, _, buffer)) = self.material_splats.get_mut(&entity) {
-            if Arc::ptr_eq(cached, snapshot) {
-                return Ok(buffer.clone());
-            }
-            // Compare only once per changed snapshot, even across multiple cascades.
-            if cached.settings.material_splat.as_ref() == Some(source) {
-                *cached = Arc::clone(snapshot);
-                return Ok(buffer.clone());
-            }
-        }
-        let source = Arc::new(source.clone());
-        let buffer = shared.indexed(gpu, entity, &source)?;
+        let source = self
+            .material_splats
+            .get(&entity)
+            .filter(|(cached, _)| {
+                Arc::ptr_eq(cached, snapshot)
+                    || cached.settings.material_splat.as_ref() == Some(source)
+            })
+            .map_or_else(
+                || Arc::new(source.clone()),
+                |(_, record)| record.source.clone(),
+            );
+        let record = shared.indexed(gpu, entity, &source)?;
+        let buffer = record.buffer.clone();
         self.material_splats
-            .insert(entity, (Arc::clone(snapshot), source, buffer.clone()));
+            .insert(entity, (snapshot.clone(), record));
         Ok(buffer)
     }
 

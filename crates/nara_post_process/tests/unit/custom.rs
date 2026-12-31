@@ -231,4 +231,95 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
         matches!(&typed.errors.borrow()[0].error,WgpuRenderError::Validation(message) if message.contains("binding 2"))
     );
     assert_eq!(typed.compiled.borrow().len(), 1);
+    // Fill every published slot, then validate a candidate while a later view
+    // needs its old program. Use a fresh cache independent of the typed ABI.
+    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
+    let mut cases = Vec::new();
+    let stage = PostProcessStage::AfterView;
+    let plan = |pass: &MaterialPass, world: &World, view: &ExtractedView| {
+        pass.plan_view_with_gpu(
+            world,
+            &frame,
+            target,
+            &gpu,
+            PostProcessInvocation {
+                view: Some(view),
+                index: 0,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    };
+    let shader_for = |i: usize| {
+        PostProcessShaderAsset::from_wgsl(
+            SHADER
+                .replace("@group(0) @binding(2) var<uniform> tint: Tint;", "")
+                .replace("* tint.color", &format!("* {}.0", i + 1)),
+        )
+        .unwrap()
+    };
+    pass.begin_planning();
+    for i in 0..MAX_MATERIAL_PROGRAMS {
+        let handle = nara_asset::allocate_anonymous_handle().unwrap();
+        world
+            .resource_mut::<Assets<PostProcessShaderAsset>>()
+            .insert(handle, shader_for(i));
+        view.id = RenderViewId::try_acquire().unwrap();
+        view.camera_entity = world.spawn(CustomPostProcess::new(handle, stage)).id();
+        plan(&pass, &world, &view);
+        cases.push((
+            view,
+            handle,
+            pass.key(&view, ShaderSource::Asset(handle), 0),
+        ));
+    }
+    assert_eq!(pass.compiled.borrow().len(), MAX_MATERIAL_PROGRAMS);
+    let (first, edit, key) = cases[0];
+    let (last, bad, fallback) = cases[MAX_MATERIAL_PROGRAMS - 1];
+    let program = |pass: &MaterialPass, key| {
+        pass.programs.borrow()[&key]
+            .active
+            .as_ref()
+            .unwrap()
+            .program
+            .clone()
+    };
+    let saved_key = pass.programs.borrow()[&fallback]
+        .active
+        .as_ref()
+        .unwrap()
+        .key;
+    // Make the last view the eviction victim before the first reload poll.
+    for (v, _, _) in &cases[..MAX_MATERIAL_PROGRAMS - 1] {
+        plan(&pass, &world, v);
+    }
+    let old = program(&pass, key);
+    let saved = program(&pass, fallback);
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(edit, shader_for(MAX_MATERIAL_PROGRAMS));
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(bad, PostProcessShaderAsset::from_wgsl(SHADER).unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        pass.begin_planning();
+        plan(&pass, &world, &first);
+        plan(&pass, &world, &last);
+        for (v, _, _) in &cases[1..MAX_MATERIAL_PROGRAMS - 1] {
+            plan(&pass, &world, v);
+        }
+        assert!(Arc::ptr_eq(&saved, &program(&pass, fallback)));
+        assert!(pass.programs.borrow()[&fallback].last_error.is_some());
+        assert_eq!(pass.compiled.borrow().len(), MAX_MATERIAL_PROGRAMS);
+        if !Arc::ptr_eq(&old, &program(&pass, key)) {
+            assert!(!pass.compiled.borrow().contains_key(&saved_key));
+            break;
+        }
+        // Repeat planning the first camera in this frame so its pending
+        // candidate is newer than the rejected invocation on the next poll.
+        plan(&pass, &world, &first);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
 }

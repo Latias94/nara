@@ -1080,7 +1080,10 @@ fn nvfx_hydration_is_atomic_and_reuses_the_running_stream() {
         .id();
     let mut scratch = vec![];
     crate::effect::sync(w, &mut scratch, &mut None, &mut Default::default());
-    let child = w.get::<crate::VfxEffect3dInstance>(owner).unwrap().emitters[0];
+    let child = w
+        .get::<crate::VfxEffect3dInstance>(owner)
+        .unwrap()
+        .emitters()[0];
     let generation = w
         .get::<GpuParticlePlayback>(child)
         .unwrap()
@@ -1122,7 +1125,10 @@ fn nvfx_hydration_is_atomic_and_reuses_the_running_stream() {
         w.get_mut::<VfxEffect3dSource>(owner).unwrap().playing = playing;
         crate::effect::sync(w, &mut scratch, &mut None, &mut Default::default());
         assert!(w.get_entity(damaged).is_err());
-        damaged = w.get::<crate::VfxEffect3dInstance>(owner).unwrap().emitters[0];
+        damaged = w
+            .get::<crate::VfxEffect3dInstance>(owner)
+            .unwrap()
+            .emitters()[0];
         assert_eq!(
             w.get::<GpuParticlePlayback>(damaged).unwrap().is_playing(),
             playing
@@ -1472,7 +1478,7 @@ fn nvfx_switch_restarts_and_removed_instance_reaps_the_entire_old_family() {
             w.get::<GpuParticleSpawnClock>(sparks).unwrap().current,
             i as u32 + 1
         );
-        previous = live.emitters.clone();
+        previous = live.emitters().to_vec();
     }
     // Exercise the scheduling guard independently of the normal hydration sweep.
     use nara_ecs::bevy_ecs::system::RunSystemOnce;
@@ -1552,7 +1558,7 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
     sync(w);
     let old = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
     let digest = old.digest;
-    let child = old.emitters[0];
+    let child = old.emitters()[0];
     d.emitters[0].renderer = VfxRendererKind3d::Mesh;
     d.emitters[0].mesh = Some(mesh);
     d.emitters.push(VfxEmitterDef3d {
@@ -1566,7 +1572,7 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
         sync(w);
         let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
         assert_eq!(live.digest, digest);
-        assert_eq!(live.emitters, [child]);
+        assert_eq!(live.emitters(), [child]);
         assert_eq!(
             w.get::<GpuParticleEmitter3d>(child).unwrap().spawn_rate,
             11.
@@ -1598,10 +1604,7 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
             let saved = w.resource_mut::<Assets<MeshAsset>>().remove(mh).unwrap();
             sync(w);
             let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
-            assert_eq!(
-                (live.digest, live.emitters.as_slice()),
-                (digest, [child].as_slice())
-            );
+            assert_eq!((live.digest, live.emitters()), (digest, [child].as_slice()));
             publish_fixture(w, mh, saved);
             w.get_mut::<VfxEffect3dSource>(id)
                 .unwrap()
@@ -1645,9 +1648,9 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
     );
     sync(w);
     let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
-    assert_eq!(live.emitters.len(), 2);
+    assert_eq!(live.emitters().len(), 2);
     assert_eq!(
-        w.get::<GpuParticleEmitter3d>(live.emitters[0])
+        w.get::<GpuParticleEmitter3d>(live.emitters()[0])
             .unwrap()
             .spawn_rate,
         42.

@@ -106,7 +106,7 @@ struct TerrainGpu {
     textures: TerrainTextureCache,
     uniforms: Option<nara_render_core::gpu::ResidentBuffer>,
     local_shadow_uniforms: Option<nara_render_core::gpu::ResidentBuffer>,
-    material_splats: HashMap<Entity, (Arc<Terrain3d>, Arc<TerrainMaterialSplat3d>, wgpu::Buffer)>,
+    material_splats: HashMap<Entity, (Arc<Terrain3d>, Arc<crate::heightfield::IndexedSplat>)>,
     bindings: HashMap<TerrainBindingKey, TerrainBinding>,
     submission: Option<NonZeroU64>,
     frame: u64,

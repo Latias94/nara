@@ -21,13 +21,35 @@ struct HeightfieldBuffers {
     heights: SampleBuffers<f32>,
     splats: SampleBuffers<[u8; 4]>,
     default_splat: Option<wgpu::Buffer>,
-    indexed: HashMap<
-        nara_ecs::Entity,
-        (
-            Weak<nara_render_data_3d::TerrainMaterialSplat3d>,
-            wgpu::Buffer,
-        ),
-    >,
+    indexed: HashMap<nara_ecs::Entity, Weak<IndexedSplat>>,
+}
+
+pub(crate) struct IndexedSplat {
+    pub(crate) source: Arc<nara_render_data_3d::TerrainMaterialSplat3d>,
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) residency: nara_render_core::gpu::GpuAllocation,
+}
+
+impl HeightfieldBuffers {
+    fn resolve_indexed(
+        &mut self,
+        entity: nara_ecs::Entity,
+        source: &Arc<nara_render_data_3d::TerrainMaterialSplat3d>,
+        create: impl FnOnce() -> Result<wgpu::Buffer, WgpuRenderError>,
+    ) -> Result<Arc<IndexedSplat>, WgpuRenderError> {
+        if let Some(record) = self.indexed.get(&entity).and_then(Weak::upgrade)
+            && (Arc::ptr_eq(&record.source, source) || record.source == *source)
+        {
+            return Ok(record);
+        }
+        let record = Arc::new(IndexedSplat {
+            source: source.clone(),
+            buffer: create()?,
+            residency: Default::default(),
+        });
+        self.indexed.insert(entity, Arc::downgrade(&record));
+        Ok(record)
+    }
 }
 
 type SampleBuffers<T> = HashMap<(usize, usize), (Weak<[T]>, wgpu::Buffer)>;
@@ -127,7 +149,7 @@ impl SharedHeightfieldBuffers {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         entity: nara_ecs::Entity,
         source: &Arc<nara_render_data_3d::TerrainMaterialSplat3d>,
-    ) -> Result<wgpu::Buffer, WgpuRenderError> {
+    ) -> Result<Arc<IndexedSplat>, WgpuRenderError> {
         let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.epoch != Some(gpu.epoch) {
             *cache = HeightfieldBuffers {
@@ -135,30 +157,20 @@ impl SharedHeightfieldBuffers {
                 ..Default::default()
             };
         }
-        if let Some((old, buffer)) = cache.indexed.get_mut(&entity)
-            && old
-                .upgrade()
-                .is_some_and(|s| Arc::ptr_eq(&s, source) || *s == **source)
-        {
-            *old = Arc::downgrade(source);
-            return Ok(buffer.clone());
-        }
-        let buffer = immutable_buffer(
-            gpu,
-            "nara_terrain3d_material_splats",
-            wgpu::BufferUsages::STORAGE,
-            bytemuck::cast_slice(&source.texels.0),
-        )?;
-        cache
-            .indexed
-            .insert(entity, (Arc::downgrade(source), buffer.clone()));
-        Ok(buffer)
+        cache.resolve_indexed(entity, source, || {
+            immutable_buffer(
+                gpu,
+                "nara_terrain3d_material_splats",
+                wgpu::BufferUsages::STORAGE,
+                bytemuck::cast_slice(&source.texels.0),
+            )
+        })
     }
     pub(crate) fn prune(&self) {
         let mut buffers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         buffers
             .indexed
-            .retain(|_, (source, _)| source.strong_count() > 0);
+            .retain(|_, record| record.strong_count() > 0);
         buffers
             .heights
             .retain(|_, (source, _)| source.strong_count() > 0);

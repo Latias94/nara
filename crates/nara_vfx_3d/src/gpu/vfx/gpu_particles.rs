@@ -154,6 +154,7 @@ pub(crate) struct GpuParticles {
     interactions: interactions::Snapshot,
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
+    admission: Vec<usize>,
     demand: Vec<(Entity, RenderLayers, bool)>,
     live_streams: std::collections::HashSet<Entity>,
     layers: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
@@ -165,6 +166,40 @@ pub(crate) struct GpuParticles {
     draw_view: Option<RenderViewId>,
     meshes: AssetSnapshots<MeshAsset>,
     images: AssetSnapshots<ImageAsset>,
+}
+
+#[derive(Clone, Copy)]
+struct HiddenPool {
+    entity: Entity,
+    stream: Entity,
+    age: u64,
+    bytes: u64,
+    events: u64,
+}
+fn retain_hidden(
+    hidden: &mut [HiddenPool],
+    streams: &mut std::collections::HashSet<Entity>,
+    mut evict: impl FnMut(Entity),
+) {
+    hidden.sort_unstable_by_key(|pool| (pool.age, pool.entity.to_bits()));
+    let mut remaining = HIDDEN_LIMIT;
+    for pool in hidden {
+        let events = if streams.contains(&pool.stream) {
+            0
+        } else {
+            pool.events
+        };
+        if let Some(next) = pool
+            .bytes
+            .checked_add(events)
+            .and_then(|bytes| remaining.checked_sub(bytes))
+        {
+            remaining = next;
+            streams.insert(pool.stream);
+        } else {
+            evict(pool.entity);
+        }
+    }
 }
 
 struct Emitter {
@@ -206,9 +241,8 @@ impl GpuParticles {
     fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
         let matches = |candidate| target.is_none_or(|target| candidate == target);
         if let Some(gpu) = &mut self.gpu {
-            for queue in gpu.events.values_mut() {
-                queue.finish(target, submitted);
-            }
+            gpu.events
+                .retain(|_, queue| queue.settle(target, submitted));
             for (entity, view, stamp, _) in
                 gpu.pending_views.extract_if(.., |entry| matches(entry.3))
             {
@@ -217,9 +251,8 @@ impl GpuParticles {
                 }
             }
             gpu.emitters
-                .retain(|_, state| submitted || !state.created_for.is_some_and(matches));
+                .retain(|_, state| state.lifetime.settle(target, submitted));
             for state in gpu.emitters.values_mut() {
-                state.created_for.take_if(|t| matches(*t));
                 if let Some((_, old)) = state.previous.take_if(|(owner, _)| matches(*owner))
                     && !submitted
                 {
@@ -524,7 +557,7 @@ impl RenderFeature3d for GpuParticles {
         if let Some(gpu) = &mut self.gpu {
             gpu.collision.prune(&self.collision);
             gpu.compact_indices.prune(self.capture);
-            let mut hidden_bytes = 0u64;
+            let mut hidden = Vec::new();
             gpu.emitters.retain(|&entity, state| {
                 state.clock.pending = None;
                 state.views.retain(|_, view_state| {
@@ -552,34 +585,35 @@ impl RenderFeature3d for GpuParticles {
                     .get::<InheritedVisibility>(entity)
                     .is_none_or(|v| v.get())
                 {
+                    self.live_streams.insert(
+                        world
+                            .get::<crate::effect::Family>(entity)
+                            .map_or(entity, |f| f.stream),
+                    );
                     return true;
                 }
                 let stream = world
                     .get::<crate::effect::Family>(entity)
                     .map_or(entity, |family| family.stream);
+                let Some(bytes) = state.resident_bytes() else {
+                    return false;
+                };
                 let events = gpu
                     .events
                     .get(&stream)
-                    .filter(|_| !self.live_streams.contains(&stream))
-                    .map_or(0, |queue| EventQueue::bytes(queue.capacity));
-                let Some(bytes) = state
-                    .resident_bytes()
-                    .and_then(|bytes| bytes.checked_add(events))
-                else {
-                    return false;
-                };
-                if bytes > HIDDEN_LIMIT - hidden_bytes {
-                    return false;
-                }
-                self.live_streams.insert(stream);
-                hidden_bytes += bytes;
+                    .map_or(0, |q| EventQueue::bytes(q.capacity));
+                hidden.push(HiddenPool {
+                    entity,
+                    stream,
+                    age: self.capture.wrapping_sub(state.last_used),
+                    bytes,
+                    events,
+                });
                 true
             });
-            self.live_streams.extend(gpu.emitters.keys().map(|&e| {
-                world
-                    .get::<crate::effect::Family>(e)
-                    .map_or(e, |f| f.stream)
-            }));
+            retain_hidden(&mut hidden, &mut self.live_streams, |entity| {
+                gpu.emitters.remove(&entity);
+            });
             gpu.events
                 .retain(|stream, _| self.live_streams.contains(stream));
         }
@@ -657,7 +691,10 @@ impl RenderFeature3d for GpuParticles {
         }
         let mut draws = 0;
         // Give nearer visible pools first choice of any spare trail capacity.
-        self.emitters.sort_unstable_by(|a, b| {
+        self.admission.clear();
+        self.admission.extend(0..self.emitters.len());
+        self.admission.sort_unstable_by(|&a, &b| {
+            let (a, b) = (&self.emitters[a], &self.emitters[b]);
             let distance = |e: &Emitter| {
                 e.transform
                     .translation()
@@ -667,11 +704,11 @@ impl RenderFeature3d for GpuParticles {
                 .total_cmp(&distance(b))
                 .then(a.entity.to_bits().cmp(&b.entity.to_bits()))
         });
-        for emitter in self
-            .emitters
-            .iter()
-            .filter(|emitter| layers.sees(emitter.entity, emitter.layers))
-        {
+        for &index in &self.admission {
+            let emitter = &self.emitters[index];
+            if !layers.sees(emitter.entity, emitter.layers) {
+                continue;
+            }
             let capacity = emitter.settings.capacity();
             let groups = dispatch::dispatch_workgroups_1d(
                 capacity,
@@ -724,6 +761,11 @@ impl RenderFeature3d for GpuParticles {
                 .ok_or(WgpuRenderError::Capacity("particle pool"))?;
             let available = gpu.budget.limit().saturating_sub(gpu.budget.used());
             if base > available {
+                if let Some(pool) = gpu.emitters.get_mut(&emitter.entity)
+                    && pool.capacity != capacity
+                {
+                    pool.lifetime.retire_for.get_or_insert(view.temporal.target);
+                }
                 if let Some(d) = &self.diagnostics {
                     d.records().degraded_particle_pools += 1;
                 }
@@ -769,7 +811,7 @@ impl RenderFeature3d for GpuParticles {
                         Arc::clone(&emitter.identity),
                         &gpu.budget,
                     )?;
-                    state.created_for = Some(view.temporal.target);
+                    state.lifetime.created_for = Some(view.temporal.target);
                     v.insert(state)
                 }
             };
@@ -826,6 +868,7 @@ impl RenderFeature3d for GpuParticles {
                 }
                 state.trail = next;
             }
+            state.lifetime.retire_for = None;
             state.last_used = self.capture;
             for b in [
                 &state.storage.particles,
@@ -1040,9 +1083,9 @@ impl RenderFeature3d for GpuParticles {
                     self.interactions.records.len() as u32,
                     emitter.options.rule_count,
                     family.map_or(4, |f| f.budgets.max_event_depth),
-                    u32::from(self.interactions.sdf.is_some()),
+                    u32::from(particle_fields.sdf().is_some()),
                 ];
-                if let Some(sdf) = &self.interactions.sdf {
+                if let Some(sdf) = particle_fields.sdf() {
                     params.sdf_from_relative = sdf.world_to_uv.to_cols_array_2d();
                 }
                 if let Some(f) = family {
@@ -1150,7 +1193,7 @@ impl RenderFeature3d for GpuParticles {
                     )
                 });
                 self.draws.push(Draw {
-                    order: DrawOrder::new(view, emitter),
+                    order: DrawOrder::new(view, emitter, index),
                     key,
                     reactive,
                     scene: scene_group.clone(),
@@ -1226,7 +1269,7 @@ impl RenderFeature3d for GpuParticles {
                 )
             });
             self.draws.push(Draw {
-                order: DrawOrder::new(view, emitter),
+                order: DrawOrder::new(view, emitter, index),
                 key,
                 reactive,
                 scene: scene_group.clone(),
@@ -1329,13 +1372,15 @@ const fn optional_input(key: nara_render_core::gpu::GraphResourceKey) -> Feature
 #[derive(Clone, Copy)]
 struct DrawOrder {
     alpha: bool,
+    extraction: usize,
     depth: f32,
     entity: u64,
 }
 impl DrawOrder {
-    fn new(view: &RenderFeature3dView<'_>, e: &Emitter) -> Self {
+    fn new(view: &RenderFeature3dView<'_>, e: &Emitter, extraction: usize) -> Self {
         let center = e.transform.translation();
         Self {
+            extraction,
             alpha: e.settings.blend == VfxBlendMode::Alpha,
             depth: (center - view.eye.truncate()).dot(view.forward),
             entity: e.entity.to_bits(),
@@ -1349,7 +1394,7 @@ impl DrawOrder {
                     .total_cmp(&self.depth)
                     .then(self.entity.cmp(&other.entity))
             } else {
-                std::cmp::Ordering::Equal
+                self.extraction.cmp(&other.extraction)
             }
         })
     }
@@ -1890,8 +1935,24 @@ impl SimulationClock {
     }
 }
 
+/// New allocations publish on commit. Displaced allocations retire on commit.
+#[derive(Default)]
+struct PoolLifetime {
+    created_for: Option<RenderTarget>,
+    retire_for: Option<RenderTarget>,
+}
+impl PoolLifetime {
+    fn settle(&mut self, target: Option<RenderTarget>, submitted: bool) -> bool {
+        let matches = |owner: &mut RenderTarget| target.is_none_or(|target| *owner == target);
+        let created = self.created_for.take_if(matches).is_some();
+        let retired = self.retire_for.take_if(matches).is_some();
+        if submitted { !retired } else { !created }
+    }
+}
+
 /// Queue ownership follows the target which first encoded the family this frame.
 struct EventQueue {
+    lifetime: PoolLifetime,
     previous: Option<Box<EventQueue>>,
     buffers: [PoolBuffer; 2],
     parity: usize,
@@ -1920,9 +1981,21 @@ impl EventQueue {
                 budget,
             )
         };
-        Ok(Self {
+        let buffers = [make()?, make()?];
+        Ok(Self::unpublished(
+            buffers,
+            capacity,
+            ctx.frame_packet().temporal_target(),
+        ))
+    }
+    fn unpublished(buffers: [PoolBuffer; 2], capacity: u32, target: RenderTarget) -> Self {
+        Self {
+            lifetime: PoolLifetime {
+                created_for: Some(target),
+                ..Default::default()
+            },
             previous: None,
-            buffers: [make()?, make()?],
+            buffers,
             parity: 0,
             generation: 1,
             step: 0,
@@ -1930,7 +2003,11 @@ impl EventQueue {
             reset: false,
             stepped: false,
             capacity,
-        })
+        }
+    }
+    fn settle(&mut self, target: Option<RenderTarget>, submitted: bool) -> bool {
+        self.finish(target, submitted);
+        self.lifetime.settle(target, submitted)
     }
     fn stage(
         &mut self,
@@ -1998,9 +2075,9 @@ impl EventQueue {
     }
 }
 struct EmitterGpu {
+    lifetime: PoolLifetime,
     clock: SimulationClock,
     previous: Option<(RenderTarget, Box<EmitterGpu>)>,
-    created_for: Option<RenderTarget>,
     last_used: u64,
     capacity: u32,
     identity: Arc<()>,
@@ -2104,7 +2181,7 @@ impl EmitterGpu {
             identity,
             clock: SimulationClock::default(),
             previous: None,
-            created_for: None,
+            lifetime: PoolLifetime::default(),
             last_used: 0,
             pending_reset: None,
             views: Default::default(),
@@ -2173,7 +2250,7 @@ impl ViewBinding {
                 buffer(16, &fields.buffer),
                 buffer(17, &queue.buffers[queue.parity]),
                 buffer(18, &queue.buffers[1 - queue.parity]),
-                texture_binding(19, &fields.sdf),
+                texture_binding(19, &fields.volume().1),
                 sampler_binding(20, &fields.sampler),
                 buffer(1, &storage.particles),
                 buffer(2, &storage.alive),

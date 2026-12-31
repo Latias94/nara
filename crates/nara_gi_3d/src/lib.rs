@@ -66,6 +66,7 @@ impl Plugin for Gi3dPlugin {
         app.init_resource::<SscsRuntimeStatus>()?;
         app.add_render_feature_3d(ViewPipelineId::RENDER_3D, sscs::ContactShadows::default())?;
         app.add_render_feature_3d(ViewPipelineId::RENDER_3D, ddgi::DiffuseProbes::default())?;
+        app.add_render_feature_3d(ViewPipelineId::RENDER_3D, ddgi::DiffuseProbes::ambient())?;
         Ok(())
     }
 }
@@ -75,6 +76,7 @@ impl Plugin for Gi3dPlugin {
 pub fn install_gi_3d(pass: &mut Gpu3dPass) {
     pass.register_feature(sscs::ContactShadows::default());
     pass.register_feature(ddgi::DiffuseProbes::default());
+    pass.register_feature(ddgi::DiffuseProbes::ambient());
 }
 
 mod ddgi;

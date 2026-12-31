@@ -1441,6 +1441,19 @@ fn trail_short_recovery_long_persistence_and_multi_field_isolation() {
             rgb[0] - rgb[1]
         };
         let baseline_soil = soil_index(&baseline);
+        let distant = |cap: &mut Capture, w: &World| {
+            let view = make_view_with_id(
+                view_id,
+                img,
+                camera,
+                Vec3::new(0., 11., 35.),
+                focus,
+                Color::BLACK,
+                nara_render_core::RenderLayerMask::DEFAULT,
+            );
+            cap.draw(w, &[img], &[view]).0.pop().unwrap()
+        };
+        let distant_baseline = distant(&mut capture, &world);
 
         // Capture a calibrated 5% live crush reference while paused (delta = 0) so it does not
         // pollute either the GPU trail ring or the CPU FootprintTrail history.
@@ -1517,6 +1530,9 @@ fn trail_short_recovery_long_persistence_and_multi_field_isolation() {
         let diff_init = mean_abs_diff(&baseline, &after_despawn);
         let soil_rise_init = (soil_index(&after_despawn) - baseline_soil).max(0.0);
 
+        // The 30 m field is still visible, but 35 m exceeds half the field
+        // plus half the stamping extent. Track decay at a fixed distant eye.
+        let mut distant_diffs = Vec::new();
         // Advance to t = +0.5s after stamp (elapsed = 700ms).
         let step_ms = 50u64;
         while elapsed_ms < 700 {
@@ -1528,7 +1544,20 @@ fn trail_short_recovery_long_persistence_and_multi_field_isolation() {
                 Duration::from_millis(elapsed_ms),
                 Duration::from_millis(dt),
             );
-            let _ = render(&mut capture, &world);
+            if trail_enabled && recovery_seconds == 0.5 {
+                distant_diffs.push(mean_abs_diff(
+                    &distant_baseline,
+                    &distant(&mut capture, &world),
+                ));
+            } else {
+                let _ = render(&mut capture, &world);
+            }
+        }
+        if !distant_diffs.is_empty() {
+            assert!(
+                distant_diffs[0] > 0. && distant_diffs[0] > *distant_diffs.last().unwrap(),
+                "frozen history {distant_diffs:?}"
+            );
         }
         let at_0_5s = render(&mut capture, &world);
         let diff_0_5s = mean_abs_diff(&baseline, &at_0_5s);
@@ -1774,150 +1803,143 @@ fn trail_short_recovery_long_persistence_and_multi_field_isolation() {
     );
 }
 
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-fn restricted_zero_storage_textures_renders_foliage_with_cpu_trail_fallback() {
-    use nara_render_3d::{
-        FeatureDescriptor, RenderFeature3d, RenderFeature3dPrepare,
-        RenderFeature3dShadowCasterView, ShadowStability, ViewBlackboard,
-    };
-    use nara_render_core::{
-        RenderFramePacket, RenderPresentationStamp,
-        gpu::{GpuCapabilitiesSummary, WgpuRenderError},
-    };
+use nara_render_3d::{
+    FeatureDescriptor, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    ShadowStability, ViewBlackboard,
+};
+use nara_render_core::{
+    RenderFramePacket, RenderPresentationStamp,
+    gpu::{GpuCapabilitiesSummary, WgpuRenderError},
+};
 
-    /// Wraps `FoliageFeature3d` while reporting `max_storage_textures_per_shader_stage = 0` so we
-    /// exercise the restricted-capability fallback end-to-end inside a real `Gpu3dPass`.
-    struct RestrictedStorageFoliage(FoliageFeature3d);
+struct ObservedFoliage(
+    FoliageFeature3d,
+    Option<Arc<std::sync::Mutex<(usize, usize)>>>,
+);
 
-    impl RenderFeature3d for RestrictedStorageFoliage {
-        fn prepare_device(
-            &mut self,
-            mut capabilities: GpuCapabilitiesSummary,
-            backend: wgpu::Backend,
-        ) {
+impl RenderFeature3d for ObservedFoliage {
+    fn prepare_device(&mut self, mut capabilities: GpuCapabilitiesSummary, backend: wgpu::Backend) {
+        if self.1.is_none() {
             capabilities.storage_textures = false;
             capabilities.max_storage_textures_per_shader_stage = 0;
-            self.0.prepare_device(capabilities, backend);
         }
+        self.0.prepare_device(capabilities, backend);
+    }
 
-        fn begin_frame_extraction(
-            &mut self,
-            world: &World,
-            frames: &[&RenderFramePacket],
-            complete: bool,
-        ) {
-            self.0.begin_frame_extraction(world, frames, complete);
-        }
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.0.begin_frame_extraction(world, frames, complete);
+    }
 
-        fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-            self.0.finish_target(frame, submitted);
-        }
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.0.finish_target(frame, submitted);
+    }
 
-        fn retire_targets(
-            &mut self,
-            retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool,
-        ) {
-            self.0.retire_targets(retired);
-        }
+    fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        self.0.retire_targets(retired);
+    }
 
-        fn finish_frame_extraction(&mut self, submitted: bool) {
-            self.0.finish_frame_extraction(submitted);
-        }
-
-        fn descriptor(&self) -> FeatureDescriptor {
-            self.0.descriptor()
-        }
-
-        fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-            self.0.inspect_demand(world, frames);
-        }
-
-        fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-            self.0.extract(world, frames);
-        }
-
-        fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-            self.0.extract_inspected(world, frames);
-        }
-
-        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-            self.0.is_active_for_view(view)
-        }
-
-        fn shadow_caster_bounds(
-            &self,
-            view: &ExtractedView,
-            visit: &mut dyn FnMut(nara_core::Aabb3d),
-        ) {
-            self.0.shadow_caster_bounds(view, visit);
-        }
-
-        fn prepare_depth_prepass(
-            &mut self,
-            gpu: &mut RenderFeature3dPrepare<'_, '_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.prepare_depth_prepass(gpu, board)
-        }
-
-        fn depth_prepass(
-            &mut self,
-            pass: &mut wgpu::RenderPass<'_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.depth_prepass(pass, board)
-        }
-
-        fn shadow_stability(
-            &self,
-            cascade: &RenderFeature3dShadowCasterView<'_>,
-        ) -> ShadowStability {
-            self.0.shadow_stability(cascade)
-        }
-
-        fn prepare_shadow_cascade(
-            &mut self,
-            cascade: &RenderFeature3dShadowCasterView<'_>,
-            gpu: &mut RenderFeature3dPrepare<'_, '_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.prepare_shadow_cascade(cascade, gpu, board)
-        }
-
-        fn shadow_cascade(
-            &mut self,
-            cascade: &RenderFeature3dShadowCasterView<'_>,
-            pass: &mut wgpu::RenderPass<'_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.shadow_cascade(cascade, pass, board)
-        }
-
-        fn prepare(
-            &mut self,
-            gpu: &mut RenderFeature3dPrepare<'_, '_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.prepare(gpu, board)
-        }
-
-        fn draw(
-            &mut self,
-            pass: &mut wgpu::RenderPass<'_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.draw(pass, board)
-        }
-
-        fn clear_caches(&mut self) {
-            self.0.clear_caches();
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.0.finish_frame_extraction(submitted);
+        if submitted && let Some(sink) = &self.1 {
+            let stats = self.0.trail_interactor_stats();
+            *sink.lock().unwrap() = (stats.submitted, stats.applied);
         }
     }
 
+    fn descriptor(&self) -> FeatureDescriptor {
+        self.0.descriptor()
+    }
+
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.0.inspect_demand(world, frames);
+    }
+
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.0.extract(world, frames);
+    }
+
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.0.extract_inspected(world, frames);
+    }
+
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.0.is_active_for_view(view)
+    }
+
+    fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(nara_core::Aabb3d)) {
+        self.0.shadow_caster_bounds(view, visit);
+    }
+
+    fn prepare_depth_prepass(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.prepare_depth_prepass(gpu, board)
+    }
+
+    fn depth_prepass(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.depth_prepass(pass, board)
+    }
+
+    fn shadow_stability(&self, cascade: &RenderFeature3dShadowCasterView<'_>) -> ShadowStability {
+        self.0.shadow_stability(cascade)
+    }
+
+    fn prepare_shadow_cascade(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.prepare_shadow_cascade(cascade, gpu, board)
+    }
+
+    fn shadow_cascade(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.shadow_cascade(cascade, pass, board)
+    }
+
+    fn prepare(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.prepare(gpu, board)
+    }
+
+    fn draw(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.draw(pass, board)
+    }
+
+    fn clear_caches(&mut self) {
+        self.0.clear_caches();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn restricted_zero_storage_textures_renders_foliage_with_cpu_trail_fallback() {
     let mut capture = Capture::with_setup(256, 192, |pass| {
         pass.register_feature(nara_world_3d::TerrainFeature3d::default());
-        pass.register_feature(RestrictedStorageFoliage(FoliageFeature3d::default()));
+        pass.register_feature(ObservedFoliage(FoliageFeature3d::default(), None));
     });
 
     let mut world = base_world(false);
@@ -2006,4 +2028,67 @@ fn restricted_zero_storage_textures_renders_foliage_with_cpu_trail_fallback() {
         diff > 1.5,
         "restricted device without storage textures must fall back to CPU FootprintTrail persistence (diff={diff})"
     );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn full_trail_budget_migrates_contacts_between_views_after_commit() {
+    let sink = Arc::new(std::sync::Mutex::new((0, 0)));
+    let mut capture = Capture::with_setup(64, 64, |pass| {
+        pass.register_feature(ObservedFoliage(
+            FoliageFeature3d::default(),
+            Some(sink.clone()),
+        ))
+    });
+    let mut world = base_world(false);
+    let img = capture.image();
+    let views = [0, 1].map(|layer| {
+        let camera = spawn_camera(&mut world, MsaaSamples::Off);
+        let mask = RenderLayers::layer(layer);
+        world.get_mut::<Camera>(camera).unwrap().render_layers = mask;
+        let mut view = make_view_with_id(
+            RenderViewId::try_acquire().unwrap(),
+            img,
+            camera,
+            Vec3::new(0., 2., 3.),
+            Vec3::ZERO,
+            Color::BLACK,
+            mask.mask(),
+        );
+        view.order = i32::from(layer);
+        view
+    });
+    let mut field = FoliageField3d::new(Arc::new(
+        Heightfield3dAsset::flat(3, 3, Vec2::splat(4.), 0.).unwrap(),
+    ));
+    field.settings.trail_enabled = true;
+    field.settings.trail_recovery_seconds = 0.1;
+    field.settings.max_blades = 16;
+    for index in 0..65 {
+        world.spawn((
+            field.clone(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+            RenderLayers::layer(u8::from(index == 64)),
+        ));
+    }
+    let contact = world
+        .spawn((
+            WorldInteractor3d::default(),
+            GlobalTransform::IDENTITY,
+            RenderLayers::layer(0),
+        ))
+        .id();
+    for (tick, expected) in [(1, (64, 64)), (2, (1, 0)), (3, (1, 1))] {
+        if tick == 2 {
+            world.entity_mut(contact).insert(RenderLayers::layer(1));
+        }
+        extract_interactors(
+            &mut world,
+            Duration::from_secs(tick),
+            Duration::from_secs(1),
+        );
+        capture.draw(&world, &[img], &views);
+        assert_eq!(*sink.lock().unwrap(), expected, "frame {tick}");
+    }
 }

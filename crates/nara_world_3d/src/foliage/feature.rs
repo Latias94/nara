@@ -127,6 +127,21 @@ fn interaction_layers(view: RenderLayers, field: RenderLayers) -> RenderLayers {
     RenderLayers::from_bits(view.bits() & field.bits())
 }
 impl ExtractedField {
+    fn bounds(&self, layers: RenderLayers) -> Option<Aabb3d> {
+        let terrain = self
+            .clipmap(layers)
+            .map_or(&self.surface.component.heightfield, |clipmap| {
+                &clipmap.heightfield
+            });
+        let half = terrain.size() * 0.5;
+        let (low, high) = terrain.height_range();
+        Aabb3d::new(
+            Vec3::new(-half.x, low, -half.y),
+            Vec3::new(half.x, high, half.y),
+        )?
+        .transformed(self.surface.world_from_local)
+    }
+
     pub(super) fn clipmap(&self, mask: RenderLayers) -> Option<&TerrainClipmap> {
         self.terrain
             .as_ref()
@@ -457,19 +472,7 @@ impl RenderFeature3d for FoliageFeature3d {
             else {
                 continue;
             };
-            let terrain = field
-                .clipmap(mask.layers())
-                .map_or(&field.surface.component.heightfield, |clipmap| {
-                    &clipmap.heightfield
-                });
-            let half = terrain.size() * 0.5;
-            let (low, high) = terrain.height_range();
-            if let Some(bounds) = Aabb3d::new(
-                Vec3::new(-half.x, low, -half.y),
-                Vec3::new(half.x, high, half.y),
-            )
-            .and_then(|bounds| bounds.transformed(field.surface.world_from_local))
-            {
+            if let Some(bounds) = field.bounds(mask.layers()) {
                 let extent = Vec3::splat(distance + blade_reach(settings));
                 if let Some(bounds) = Aabb3d::new(bounds.min() - extent, bounds.max() + extent) {
                     visit(bounds);
@@ -677,7 +680,7 @@ impl FoliageFeature3d {
                     continue;
                 };
                 let binding =
-                    trail.sample_binding_for_field(gpu, view.view.id, field.surface.entity);
+                    trail.sample_binding_for_field(gpu, view.view.id, field.surface.entity)?;
                 let use_live_only =
                     field.surface.component.settings.trail_enabled && supports_gpu_trail;
                 entries.push((index, distance, use_live_only, binding));
@@ -726,15 +729,17 @@ impl FoliageFeature3d {
         {
             let layers = interaction_layers(mask.layers(), self.fields[index].layers);
             let margin = uniform.interactor_margin();
-            let key = (*live, layers, margin.to_bits());
+            let field = &self.fields[index];
+            let key = (*live, layers, margin.to_bits(), field.surface.entity);
             let (count, _) = selections.entry(key).or_insert_with(|| {
-                let selection = if *live {
-                    self.footprints
-                        .select_live_only(view.view, layers, shadow_proj, margin)
-                } else {
-                    self.footprints
-                        .select(view.view, layers, shadow_proj, margin)
-                };
+                let selection = self.footprints.select_mode(
+                    view.view,
+                    layers,
+                    shadow_proj,
+                    margin,
+                    !*live,
+                    field.bounds(mask.layers()),
+                );
                 let start = self.upload_bytes.len() as u64;
                 self.upload_bytes
                     .extend_from_slice(bytemuck::cast_slice(selection.rows()));

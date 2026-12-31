@@ -138,3 +138,31 @@ impl RenderFeature3d for RequiredHistories {
         graph.history_textures(slots.iter().map(|slot| (slot.as_str(), desc)), false);
     }
 }
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn inactive_probes_resolve_without_opaque_history() {
+    for (enabled, intensity) in [(false, 1.), (true, 0.)] {
+        let mut scene = RenderTest::new(|_| {});
+        scene
+            .world
+            .entity_mut(scene.camera)
+            .insert(nara_gi_3d::DdgiVolume3d {
+                enabled,
+                intensity,
+                ..volume()
+            });
+        let frame = scene.draw();
+        assert_eq!(
+            scene.active_textures(&frame),
+            0,
+            "no history slots after readback"
+        );
+        assert!(!frame.passes().contains(&"3d.opaque_history"));
+        let status = scene.gi_status();
+        assert!(
+            !status.diffuse_probes_active && status.issues.is_empty(),
+            "{status:?}"
+        );
+    }
+}

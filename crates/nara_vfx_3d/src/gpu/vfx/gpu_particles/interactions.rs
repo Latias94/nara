@@ -156,15 +156,26 @@ pub(super) struct FieldsGpu {
     pub empty_froxel_lut: wgpu::TextureView,
     pub buffer: PoolBuffer,
     dirty: nara_render_core::gpu::DirtyRangePolicy,
-    allocation: nara_render_core::gpu::MeteredAllocation<wgpu::Texture>,
-    pub sdf: wgpu::TextureView,
-    resident: Option<StaticSdfVolume3d>,
+    neutral: Volume,
+    resident: Option<(StaticSdfVolume3d, Volume)>,
     capture: u64,
     pub sampler: wgpu::Sampler,
 }
+type Volume = (
+    nara_render_core::gpu::MeteredAllocation<wgpu::Texture>,
+    wgpu::TextureView,
+);
 impl FieldsGpu {
+    pub(super) fn volume(&self) -> &Volume {
+        self.resident
+            .as_ref()
+            .map_or(&self.neutral, |(_, volume)| volume)
+    }
+    pub(super) fn sdf(&self) -> Option<&StaticSdfVolume3d> {
+        self.resident.as_ref().map(|(field, _)| field)
+    }
     pub(super) fn sdf_residency(&self) -> nara_render_core::gpu::GpuAllocationId {
-        self.allocation.id()
+        self.volume().0.id()
     }
 
     pub fn new(
@@ -182,14 +193,19 @@ impl FieldsGpu {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
-        let empty = ctx.create_texture(&desc);
-        let lut = ctx.create_texture(&wgpu::TextureDescriptor {
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING,
-            ..desc
-        });
-        let (allocation, sdf) = volume(ctx, [1; 3], budget)?;
+        let empty = ctx.uploads().create_texture(&desc, None)?;
+        let empty = empty.get(ctx.gpu_context().epoch())?;
+        let lut = ctx.uploads().create_texture(
+            &wgpu::TextureDescriptor {
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING,
+                ..desc
+            },
+            None,
+        )?;
+        let lut = lut.get(ctx.gpu_context().epoch())?;
+        let neutral = volume(ctx, [1; 3], budget)?;
         Ok(Self {
             capture: 0,
             empty_field: empty.create_view(&Default::default()),
@@ -205,8 +221,7 @@ impl FieldsGpu {
                 budget,
             )?,
             dirty: Default::default(),
-            allocation,
-            sdf,
+            neutral,
             resident: None,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
@@ -249,32 +264,38 @@ impl FieldsGpu {
             {
                 return Err(WgpuRenderError::InvalidTarget("invalid particle SDF"));
             }
-            if self
-                .resident
-                .as_ref()
-                .is_none_or(|r| r.dimensions != dims || !Arc::ptr_eq(&s.samples, &r.samples))
-            {
-                if self.resident.as_ref().is_none_or(|r| r.dimensions != dims) {
-                    (self.allocation, self.sdf) = volume(ctx, dims, budget)?;
-                }
-                let texture = self.sdf.texture();
-                ctx.uploads().write_texture(
-                    texture.as_image_copy(),
-                    bytemuck::cast_slice(&s.samples),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(dims[0] * 2),
-                        rows_per_image: Some(dims[1]),
-                    },
-                    texture.size(),
-                );
-                self.resident = Some(s.clone());
+            let unchanged = self
+                .sdf()
+                .is_some_and(|r| r.dimensions == dims && Arc::ptr_eq(&s.samples, &r.samples));
+            if self.sdf().is_none_or(|r| r.dimensions != dims) {
+                // In-flight submissions retain their own charge. Drop the local lease on
+                // peak pressure so the next capture can retry against the released budget.
+                self.resident = match volume(ctx, dims, budget) {
+                    Ok(volume) => Some((s.clone(), volume)),
+                    Err(WgpuRenderError::Capacity(_) | WgpuRenderError::ByteBudget { .. }) => None,
+                    Err(error) => return Err(error),
+                };
             }
-        } else if self.resident.is_some() {
-            (self.allocation, self.sdf) = volume(ctx, [1; 3], budget)?;
+            if let Some((field, (_, view))) = &mut self.resident {
+                *field = s.clone();
+                if !unchanged {
+                    let texture = view.texture();
+                    ctx.uploads().write_texture(
+                        texture.as_image_copy(),
+                        bytemuck::cast_slice(&s.samples),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(dims[0] * 2),
+                            rows_per_image: Some(dims[1]),
+                        },
+                        texture.size(),
+                    );
+                }
+            }
+        } else {
             self.resident = None;
         }
-        ctx.uploads().retain_charge(&self.allocation);
+        ctx.uploads().retain_charge(&self.volume().0);
         self.capture = capture;
         Ok(())
     }
@@ -283,13 +304,7 @@ fn volume(
     device: &mut RenderFeature3dPrepare<'_, '_>,
     [width, height, depth_or_array_layers]: [u32; 3],
     budget: &GpuByteBudget,
-) -> Result<
-    (
-        nara_render_core::gpu::MeteredAllocation<wgpu::Texture>,
-        wgpu::TextureView,
-    ),
-    WgpuRenderError,
-> {
+) -> Result<Volume, WgpuRenderError> {
     let texture = device.uploads().create_texture(
         &wgpu::TextureDescriptor {
             label: Some("particle SDF"),
