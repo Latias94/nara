@@ -238,6 +238,13 @@ pub(crate) struct JointState {
 
 #[cfg(feature = "rapier")]
 impl JointState {
+    #[cfg(feature = "debug-draw")]
+    pub(crate) fn ordered_handles(&self) -> impl Iterator<Item = ImpulseJointHandle> {
+        let mut joints: Vec<_> = self.entries.iter().collect();
+        joints.sort_unstable_by_key(|&(&owner, j)| (j.order, owner));
+        joints.into_iter().map(|(_, j)| j.handle)
+    }
+
     pub(crate) fn contains(&self, entity: Entity) -> bool {
         self.entries.contains_key(&entity)
     }

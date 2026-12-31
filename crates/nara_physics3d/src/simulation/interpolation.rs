@@ -19,14 +19,14 @@ pub(crate) struct PreviousPhysicsPose3d {
 }
 
 impl PreviousPhysicsPose3d {
-    pub(crate) fn translate(&mut self, delta: Vec3) {
-        self.previous.translation += delta;
-        self.current.translation += delta;
+    pub(crate) fn translate(&mut self, translate: impl Fn(Vec3) -> Vec3) {
+        self.previous.translation = translate(self.previous.translation);
+        self.current.translation = translate(self.current.translation);
         if let Some(visual) = &mut self.visual {
-            visual.translation += delta;
+            visual.translation = translate(visual.translation);
         }
         if let Some(target) = &mut self.character_target {
-            target.translation += delta;
+            target.translation = translate(target.translation);
         }
     }
 

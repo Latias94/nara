@@ -159,7 +159,10 @@ impl BaryxWorld3d {
     }
 
     pub(super) fn clear_body_activity(&mut self, e: Entity) {
+        self.state.compound_bounds.remove(&e);
+        self.state.persistent_loads.remove(&e);
         self.retire_vehicle_supports(e);
+        self.state.areas.effects.applied.remove(&e);
         self.state.velocity_kinematics.remove(&e);
         self.state.kinematics.remove(&e);
         self.scratch.step_area_forces.remove(&e);
@@ -235,7 +238,9 @@ impl BaryxWorld3d {
         let mut plan = self.plan_body_sync(&input, target)?;
         let staged = self.apply_native_body_edit(&input, &mut plan)?;
         self.commit_body_wrapper_state(&input, &plan, staged)?;
-        Ok(self.sync_body_dynamics(&input, &plan))
+        let consumed = self.sync_body_dynamics(&input, &plan);
+        self.state.index_loads(input.entity);
+        Ok(consumed)
     }
 
     fn validate_body_input(
@@ -494,12 +499,7 @@ impl BaryxWorld3d {
         let networked = self.storage.host().is_some();
         #[cfg(feature = "reelback")]
         let user_data = if networked {
-            self.network
-                .keys
-                .get(&entity)
-                .ok_or(PhysicsError3d::NetworkIdentity)?
-                .network_id
-                .get()
+            self.network.require_key(entity)?.network_id.get()
         } else {
             entity.to_bits()
         };
@@ -575,11 +575,19 @@ impl BaryxWorld3d {
                 .as_ref()
                 .ok_or(PhysicsError3d::NetworkIdentity)?
                 .body_id;
-            let key = self.network.keys[&entity];
-            self.storage
-                .host_mut()?
-                .bind_existing_body(key, id)
-                .map_err(|_| BodySyncError::RolledBack(PhysicsError3d::NetworkIdentity))?;
+            let bind = self.network.require_key(entity).and_then(|key| {
+                self.storage
+                    .host_mut()?
+                    .bind_existing_body(key, id)
+                    .map_err(|_| PhysicsError3d::NetworkIdentity)
+            });
+            if let Err(error) = bind {
+                self.storage
+                    .world_mut()
+                    .destroy_body(id)
+                    .map_err(PhysicsError3d::NetworkNative)?;
+                return Err(BodySyncError::RolledBack(error));
+            }
         }
         // Publish contact transitions and handle changes only after the native commit.
         if !created && (remount || plan.type_changed) {
@@ -601,6 +609,9 @@ impl BaryxWorld3d {
             self.state.velocity_kinematics.remove(&entity);
         }
         let previous = staged.and_then(|body| self.state.bodies.insert(entity, body));
+        if remount {
+            self.state.index_compound(entity)?;
+        }
         let body_id = self.state.bodies[&entity].body_id;
         if created {
             self.state.body_entities.insert(body_id, entity);
@@ -824,5 +835,31 @@ impl BaryxWorld3d {
             at_point: impulse_at_point.is_some(),
             step_force: step_force_consumed,
         }
+    }
+}
+
+impl BaryxWorldState3d {
+    pub(super) fn index_loads(&mut self, e: Entity) {
+        if self.bodies.get(&e).is_some_and(|b| {
+            b.motion == RigidBodyMode::Dynamic
+                && (b.user_force != Vec3::ZERO || b.user_torque != Vec3::ZERO)
+        }) {
+            self.persistent_loads.insert(e);
+        } else {
+            self.persistent_loads.remove(&e);
+        }
+    }
+    pub(super) fn index_compound(&mut self, e: Entity) -> Result<(), PhysicsError3d> {
+        self.compound_bounds.remove(&e);
+        if let Some(ColliderSpec::Compound(c)) = self
+            .bodies
+            .get(&e)
+            .and_then(|b| b.collider.as_ref())
+            .map(|c| &c.spec)
+        {
+            self.compound_bounds
+                .insert(e, c.inner.baryx_compound(c.parts())?.bounds);
+        }
+        Ok(())
     }
 }

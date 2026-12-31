@@ -390,6 +390,7 @@ impl BaryxShape3d {
 /// Validated `baryx-3d` representation of a [`crate::CompoundCollider3d`].
 #[derive(Clone, Debug)]
 pub(crate) struct BaryxCompound3d {
+    pub(super) bounds: ColliderBounds,
     pub(crate) parts: Vec<(Transform3, Shape3d)>,
 }
 
@@ -410,7 +411,16 @@ impl BaryxCompound3d {
             shape.validate_pose(tf)?;
             expanded.push((compose_tf3(tf, shape.local_offset), shape.shape));
         }
-        let built = Self { parts: expanded };
+        let mut bounds = expanded.iter().map(|(pose, shape)| shape.world_aabb(*pose));
+        let mut local = bounds.next().ok_or(PhysicsError3d::InvalidCollider)?;
+        for b in bounds {
+            local.min = local.min.min(b.min);
+            local.max = local.max.max(b.max);
+        }
+        let built = Self {
+            bounds: ColliderBounds(local),
+            parts: expanded,
+        };
         let (mass, com, inertia) = built.unit_mass_properties(Transform3::IDENTITY);
         if !positive_finite(mass)
             || !(1.0 / mass).is_finite()
@@ -558,7 +568,7 @@ impl BaryxCharacter3d {
 }
 
 impl BaryxWorld3d {
-    fn collider_world_pose(
+    pub(super) fn collider_world_pose(
         &self,
         entry: &BaryxBodyEntry,
         col: &BaryxBodyCollider,
@@ -604,7 +614,7 @@ impl BaryxWorld3d {
     }
 
     pub(crate) fn static_geometry(&self) -> Vec<ColliderGeometry3d<'_>> {
-        let mut colliders: Vec<_> = self
+        let colliders: Vec<_> = self
             .state
             .bodies
             .iter()
@@ -614,42 +624,7 @@ impl BaryxWorld3d {
                     .then(|| (entity, &col.spec, self.collider_world_pose(entry, col)))
             })
             .collect();
-        colliders.sort_unstable_by_key(|&(entity, _, _)| entity);
-        colliders
-            .into_iter()
-            .flat_map(|(entity, spec, pose)| {
-                let (primitive, parts) = match spec {
-                    ColliderSpec::Primitive(shape) => (Some(shape), &[][..]),
-                    ColliderSpec::Compound(compound) => (None, compound.parts()),
-                };
-                primitive
-                    .into_iter()
-                    .map(move |shape| ColliderGeometry3d {
-                        entity,
-                        part_index: 0,
-                        body: RigidBody3d::Static,
-                        shape,
-                        pose,
-                        sensor: false,
-                    })
-                    .chain(
-                        parts
-                            .iter()
-                            .enumerate()
-                            .map(move |(part_index, (local, shape))| ColliderGeometry3d {
-                                entity,
-                                part_index,
-                                body: RigidBody3d::Static,
-                                shape,
-                                pose: PhysicsPose3d::new(
-                                    pose.translation + pose.rotation * local.translation,
-                                    pose.rotation * normalize_rotation(local.rotation),
-                                ),
-                                sensor: false,
-                            }),
-                    )
-            })
-            .collect()
+        crate::simulation::static_geometry(colliders, |e| self.entity_order(e))
     }
 
     pub(crate) fn compound_colliders(&self) -> Vec<CompoundColliderGeometry3d<'_>> {
@@ -672,5 +647,22 @@ impl BaryxWorld3d {
             .collect();
         result.sort_unstable_by_key(|c| (self.entity_order(c.entity), c.entity));
         result
+    }
+}
+
+/// A compound's local enclosing box includes gaps between its parts.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ColliderBounds(Aabb3);
+impl ColliderBounds {
+    pub(super) fn overlaps(self, pose: PhysicsPose3d, min: Vec3, max: Vec3) -> bool {
+        let rotation = pose.rotation.as_dquat();
+        let basis = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| (rotation * axis.as_dvec3()).to_array());
+        let (lo, hi) = nara_physics::transformed_aabb(
+            from_bx_vec3(self.0.min).to_array(),
+            from_bx_vec3(self.0.max).to_array(),
+            pose.translation.to_array(),
+            basis,
+        );
+        Vec3::from_array(lo).cmple(max).all() && Vec3::from_array(hi).cmpge(min).all()
     }
 }

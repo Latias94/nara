@@ -1,6 +1,8 @@
 use super::*;
+use crate::Teleport3d;
 use crate::{Collider3d, Physics3dPlugin, RigidBody3d};
 use nara_app::App;
+use nara_ecs::Messages;
 use nara_scene::spatial::SpatialPlugin;
 use std::time::Duration;
 const DT: Duration = Duration::from_millis(16);
@@ -811,4 +813,164 @@ fn portable_joint_cannot_change_endpoints_or_definition() {
         assert!(p.import_portable_networked(&bytes).is_err());
         assert_eq!(p.networked_full_digest().unwrap(), before);
     }
+}
+
+#[test]
+fn reclaim_releases_both_binding_directions_and_owner_only_joint() {
+    let (mut app, ids) = fixture(3);
+    let owner = ids[2];
+    let ecs = app.world_mut().unwrap();
+    ecs.entity_mut(owner).insert(crate::Joint3d::new(
+        ids[0],
+        ids[1],
+        crate::JointKind3d::Fixed,
+    ));
+    ecs.entity_mut(owner)
+        .insert((Teleport3d, Transform::from_xyz(8., 0., 0.)));
+    app.step_fixed(DT).unwrap();
+    let ecs = app.world_mut().unwrap();
+    let replacement = ecs.spawn_empty().id();
+    let mut p = ecs.resource_mut::<PhysicsWorld3d>();
+    p.networked_step_result().unwrap();
+    assert!(
+        p.network_backend()
+            .unwrap()
+            .state
+            .joints
+            .contains_key(&owner)
+    );
+    assert_eq!(
+        p.register_networked_entity(owner, key(4), 2),
+        Err(PhysicsError3d::NetworkIdentity)
+    );
+    assert_eq!(
+        p.register_networked_entity(replacement, key(2), 2),
+        Err(PhysicsError3d::NetworkIdentity)
+    );
+    p.quarantine_entity(owner, CompletedTick(1)).unwrap();
+    assert_eq!(
+        p.reclaim_quarantined_before(CompletedTick(2)).unwrap(),
+        [key(2)]
+    );
+    let b = p.network_backend().unwrap();
+    assert!(!b.state.joints.contains_key(&owner));
+    assert!(!b.state.retired_order.contains_key(&owner));
+    assert!(b.state.disabled_contact_joint_count.is_empty());
+    assert_eq!(
+        b.network.require_key(owner),
+        Err(PhysicsError3d::NetworkIdentity)
+    );
+    assert_eq!(
+        b.network.resolve_key(key(2)),
+        Err(PhysicsError3d::NetworkIdentity)
+    );
+    p.register_networked_entity(replacement, key(2), 3).unwrap();
+    assert_eq!(
+        p.network_backend()
+            .unwrap()
+            .network
+            .resolve_key(key(2))
+            .unwrap(),
+        replacement
+    );
+}
+
+#[test]
+fn soft_correction_refreshes_queries_and_discards_old_kinematic_motion() {
+    let (mut app, ids) = fixture(1);
+    let e = ids[0];
+    let ecs = app.world_mut().unwrap();
+    let mut p = ecs.remove_resource::<PhysicsWorld3d>().unwrap();
+    let entry = p
+        .network_backend_mut()
+        .unwrap()
+        .state
+        .bodies
+        .get_mut(&e)
+        .unwrap();
+    entry.kinematic_vel = (Vec3::X, Vec3::Z);
+    entry.pending_kinematic_target = Some(entry.pose.current);
+    let mut t = target();
+    t.authoritative_sleeping = false;
+    t.position[0] = 0.04;
+    t.linear_velocity[0] = 1.;
+    assert!(matches!(
+        p.reconcile_committed_body(ecs, e, key(0), 2, &t).unwrap(),
+        NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+    ));
+    let body = &p.network_backend().unwrap().state.bodies[&e];
+    assert_eq!(body.kinematic_vel, (Vec3::ZERO, Vec3::ZERO));
+    assert!(body.pending_kinematic_target.is_none());
+    let x = body.pose.current.translation.x;
+    assert!(x > 0.);
+    assert_eq!(
+        p.colliders_at_point(Vec3::X * (0.5 + x * 0.5), Default::default())
+            .unwrap(),
+        [e]
+    );
+}
+
+#[test]
+fn portable_v1_rejects_bad_counts_and_resets_local_errors() {
+    let (mut app, ids) = fixture(1);
+    let mut p = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
+    let wire = p.export_portable_networked().unwrap();
+    let version = u32::from_le_bytes(*wire.last_chunk().unwrap()) as usize + 32;
+    assert_eq!(wire[version..version + 4], 1u32.to_le_bytes());
+    for (offset, value) in [(version, 2u32), (version + 8, u32::MAX)] {
+        let mut bad = wire.clone();
+        bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(
+            p.import_portable_networked(&bad),
+            Err(PhysicsError3d::CheckpointFailed)
+        );
+        assert_eq!(p.export_portable_networked().unwrap(), wire);
+    }
+    let state = &mut p.network_backend_mut().unwrap().state;
+    state.errors.insert(ids[0], PhysicsError3d::InvalidCollider);
+    state
+        .joint_errors
+        .insert(ids[0], PhysicsError3d::InvalidJoint);
+    state
+        .areas
+        .errors
+        .insert(ids[0], PhysicsError3d::InvalidPhysicsArea);
+    p.import_portable_networked(&wire).unwrap();
+    let state = &p.network_backend().unwrap().state;
+    assert!(
+        state.errors.is_empty() && state.joint_errors.is_empty() && state.areas.errors.is_empty()
+    );
+}
+
+#[test]
+fn failed_contact_refresh_rolls_back_origin_pose_and_queued_ecs_points() {
+    use nara_scene::spatial::FloatingOrigin3d;
+    let (mut app, ids) = fixture(1);
+    let ecs = app.world_mut().unwrap();
+    let point = Vec3::new(1., 2., 3.);
+    ecs.entity_mut(ids[0])
+        .insert(crate::ExternalForceAtPoint3d {
+            point,
+            ..Default::default()
+        });
+    ecs.spawn((FloatingOrigin3d, Transform::from_xyz(50000., 0., 0.)));
+    ecs.resource_mut::<PhysicsWorld3d>()
+        .network_backend_mut()
+        .unwrap()
+        .fail_refresh = true;
+    assert!(app.update_with_delta(Duration::ZERO).is_err());
+    let p = app.world().resource::<PhysicsWorld3d>();
+    assert_eq!(
+        p.networked_step_result(),
+        Err(PhysicsError3d::CheckpointFailed)
+    );
+    assert_eq!(p.networked_host().unwrap().origin().epoch(), 0);
+    assert_eq!(p.body_pose(ids[0]).unwrap().translation, Vec3::ZERO);
+    assert_eq!(
+        app.world()
+            .get::<crate::ExternalForceAtPoint3d>(ids[0])
+            .unwrap()
+            .point,
+        point
+    );
 }

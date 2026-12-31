@@ -322,7 +322,7 @@ mod rapier_impl {
             delta: Duration,
             filter: PhysicsQueryFilter3d,
         ) -> Result<CharacterMovement3d, PhysicsError3d> {
-            let rapier = &character.inner.rapier;
+            let rapier = &character.inner.0.rapier;
             let pose = validate_sweep(&rapier.shape, pose, displacement)?;
             self.with_queries(filter, |queries| {
                 rapier.sweep(
@@ -345,7 +345,7 @@ mod rapier_impl {
             (filter, settings): (PhysicsQueryFilter3d, Option<crate::CharacterPush>),
             include: impl Fn(Entity) -> bool,
         ) -> Result<CharacterMovement3d, PhysicsError3d> {
-            let rapier = &character.inner.rapier;
+            let rapier = &character.inner.0.rapier;
             let pose = validate_sweep(&rapier.shape, pose, displacement)?;
             let seconds = delta.as_secs_f32();
             let push = settings

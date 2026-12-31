@@ -190,8 +190,12 @@ fn triangulate_baryx(
                     let b = (j * ntheta + next) as u32;
                     let c = ((j + 1) * ntheta + i) as u32;
                     let d = ((j + 1) * ntheta + next) as u32;
-                    tris.push([a, b, d]);
-                    tris.push([a, d, c]);
+                    if j > 0 {
+                        tris.push([a, b, d]);
+                    }
+                    if j + 1 < rings {
+                        tris.push([a, d, c]);
+                    }
                 }
             }
             (verts, tris)

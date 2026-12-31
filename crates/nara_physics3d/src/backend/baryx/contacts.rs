@@ -2,6 +2,7 @@ use super::*;
 pub(super) type OverlapMap =
     HashMap<(Entity, Entity), (ContactPair<Vec3>, Vec<(ShapeId, ShapeId)>)>;
 type Pair = (Entity, Entity);
+type PairGeometry = (Vec3, Vec3, f32, Vec<(ShapeId, ShapeId)>);
 #[derive(Default)]
 pub(super) struct ContactScratch {
     manifold_geom: Vec<ManifoldSample>,
@@ -219,21 +220,37 @@ impl BaryxWorld3d {
         {
             return false;
         }
-        !self.state.joints.values().any(|j| {
-            !j.spec.contacts_enabled
-                && ((j.spec.first == a && j.spec.second == b)
-                    || (j.spec.first == b && j.spec.second == a))
-        })
+        !self
+            .state
+            .disabled_contact_joint_count
+            .contains_key(&canonical_entity_pair(a, b))
     }
 
-    pub(super) fn collect_kinematic_solid_contacts(&mut self, pairs: &mut OverlapMap) {
+    pub(super) fn collect_solid_contacts(
+        &mut self,
+        pairs: &mut OverlapMap,
+        exempt: Option<&EntityHashSet>,
+    ) {
         pairs.clear();
-        if self.state.kinematics.is_empty() {
+        if self.state.kinematics.is_empty() && exempt.is_none() {
             return;
         }
+        let mut query = std::mem::take(&mut self.scratch.overlaps);
         let non_dynamic_mask =
             (1u8 << (BodyType::Static as u8)) | (1u8 << (BodyType::Kinematic as u8));
-        for &entity in &self.state.kinematics {
+        for &entity in self
+            .state
+            .kinematics
+            .iter()
+            .chain(exempt.into_iter().flatten())
+        {
+            if !self
+                .state
+                .body_entities
+                .contains_key(&self.state.bodies[&entity].body_id)
+            {
+                continue;
+            }
             let entry = &self.state.bodies[&entity];
             let Some(col) = entry.collider.as_ref() else {
                 continue;
@@ -241,69 +258,111 @@ impl BaryxWorld3d {
             if col.sensor {
                 continue;
             }
-            let Some(bounds) = self.entity_world_aabb(entity) else {
+            let Some(current) = self.storage.world().body_transform(entry.body_id) else {
                 continue;
             };
-            let qf = QueryFilter3d {
-                body_types: non_dynamic_mask,
-                collision: to_bx_filter(col.groups),
-                sensor_mode: SensorMode::Exclude,
-                exclude_body: Some(entry.body_id),
-                ..QueryFilter3d::ALL
+            // Velocity-driven motion against fixed geometry follows the native
+            // sensor/solver boundary. Explicit targets and rebases use the new pose.
+            let previous = self
+                .scratch
+                .velocity_start
+                .get(&entity)
+                .copied()
+                .filter(|&p| exempt.is_none() && p != current);
+            let mask = if exempt.is_some() {
+                QueryFilter3d::ALL.body_types
+            } else if previous.is_some() {
+                1 << BodyType::Kinematic as u8
+            } else {
+                non_dynamic_mask
             };
-            let mut candidates = Vec::new();
-            checked_native!(
-                self,
-                self.storage.world().query_aabb(bounds, qf, &mut candidates)
-            );
-            let mut visited = EntityHashSet::default();
-            for sid in candidates {
-                let Some(&other) = self.state.shape_entities.get(&sid) else {
+            let samples = std::iter::once((current, mask))
+                .chain(previous.map(|p| (p, 1 << BodyType::Static as u8)));
+            for (sample, body_types) in samples {
+                let Some(bounds) = self.collider_bounds_at(col, sample) else {
                     continue;
                 };
-                if other == entity || !visited.insert(other) {
-                    continue;
-                }
-                let Some(other_entry) = self.state.bodies.get(&other) else {
-                    continue;
+                let qf = QueryFilter3d {
+                    body_types,
+                    collision: to_bx_filter(col.groups),
+                    sensor_mode: SensorMode::Exclude,
+                    exclude_body: Some(entry.body_id),
+                    ..QueryFilter3d::ALL
                 };
-                if other_entry.motion == RigidBodyMode::Dynamic || self.is_sensor_entity(other) {
-                    continue;
-                }
-                let (a, b) = if self.entity_order(entity) <= self.entity_order(other) {
-                    (entity, other)
-                } else {
-                    (other, entity)
-                };
-                if pairs.contains_key(&(a, b)) || !self.pair_groups_and_joints_allow(a, b) {
-                    continue;
-                }
-                if let Some((point, normal, penetration, shape_pairs)) =
-                    self.state.collide_entity_pair(self.storage.world(), a, b)
-                {
-                    pairs.insert(
-                        (a, b),
-                        (
-                            ContactPair {
-                                a,
-                                b,
-                                point,
-                                normal,
-                                penetration,
-                                is_sensor: false,
-                            },
-                            shape_pairs,
-                        ),
-                    );
+                query.candidates.clear();
+                checked_native!(
+                    self,
+                    self.storage
+                        .world()
+                        .query_aabb(bounds, qf, &mut query.candidates)
+                );
+                query.visited.clear();
+                for sid in query.candidates.drain(..) {
+                    let Some(&other) = self.state.shape_entities.get(&sid) else {
+                        continue;
+                    };
+                    if other == entity || !query.visited.insert(other) {
+                        continue;
+                    }
+                    let Some(other_entry) = self.state.bodies.get(&other) else {
+                        continue;
+                    };
+                    let cross =
+                        exempt.is_some_and(|set| set.contains(&entity) != set.contains(&other));
+                    let dynamic = entry.motion == RigidBodyMode::Dynamic
+                        || other_entry.motion == RigidBodyMode::Dynamic;
+                    if self.is_sensor_entity(other)
+                        || (dynamic && !cross)
+                        || (!dynamic && !self.state.kinematics.contains(&entity))
+                    {
+                        continue;
+                    }
+                    let (a, b) = if self.entity_order(entity) <= self.entity_order(other) {
+                        (entity, other)
+                    } else {
+                        (other, entity)
+                    };
+                    if pairs.contains_key(&(a, b)) || !self.pair_groups_and_joints_allow(a, b) {
+                        continue;
+                    }
+                    let world = self.storage.world();
+                    let Some(other_pose) = world.body_transform(other_entry.body_id) else {
+                        continue;
+                    };
+                    let poses = if entity == a {
+                        (sample, other_pose)
+                    } else {
+                        (other_pose, sample)
+                    };
+                    if let Some((point, normal, penetration, shape_pairs)) =
+                        self.state.collide_at(world, a, b, poses)
+                    {
+                        pairs.insert(
+                            (a, b),
+                            (
+                                ContactPair {
+                                    a,
+                                    b,
+                                    point,
+                                    normal,
+                                    penetration,
+                                    is_sensor: false,
+                                },
+                                shape_pairs,
+                            ),
+                        );
+                    }
                 }
             }
         }
+        self.scratch.overlaps = query;
     }
 
     #[allow(clippy::type_complexity)]
     pub(super) fn collect_sensor_overlaps(
         &mut self,
     ) -> HashMap<(Entity, Entity), (ContactPair<Vec3>, Vec<(ShapeId, ShapeId)>)> {
+        let mut query = std::mem::take(&mut self.scratch.overlaps);
         let mut pairs = HashMap::new();
         for (&entity, entry) in &self.state.bodies {
             let Some(col) = entry.collider.as_ref() else {
@@ -321,17 +380,19 @@ impl BaryxWorld3d {
                 exclude_body: Some(entry.body_id),
                 ..QueryFilter3d::ALL
             };
-            let mut candidates = Vec::new();
+            query.candidates.clear();
             checked_native!(
                 self,
-                self.storage.world().query_aabb(bounds, qf, &mut candidates)
+                self.storage
+                    .world()
+                    .query_aabb(bounds, qf, &mut query.candidates)
             );
-            let mut visited = EntityHashSet::default();
-            for sid in candidates {
+            query.visited.clear();
+            for sid in query.candidates.drain(..) {
                 let Some(&other) = self.state.shape_entities.get(&sid) else {
                     continue;
                 };
-                if other == entity || !visited.insert(other) {
+                if other == entity || !query.visited.insert(other) {
                     continue;
                 }
                 let Some(other_entry) = self.state.bodies.get(&other) else {
@@ -371,6 +432,7 @@ impl BaryxWorld3d {
                 }
             }
         }
+        self.scratch.overlaps = query;
         pairs
     }
 
@@ -429,7 +491,7 @@ impl BaryxWorld3d {
             let normal = from_bx_vec3(m.normal) * sign;
             let mut m_total_n = 0.0f32;
             let mut m_max_n = 0.0f32;
-            let mut best_point = Vec3::ZERO;
+            let mut best_point = None;
             let mut best_pen = 0.0f32;
             for p in m.points() {
                 let pen = (-p.separation).max(0.0);
@@ -439,15 +501,15 @@ impl BaryxWorld3d {
                     0.0
                 };
                 m_total_n += imp;
+                best_pen = best_pen.max(pen);
                 if imp >= m_max_n {
                     m_max_n = imp;
-                    best_point = from_bx_vec3(p.point);
-                    best_pen = best_pen.max(pen);
+                    best_point = Some(from_bx_vec3(p.point));
                 }
             }
-            if !m.points().is_empty() && best_point == Vec3::ZERO {
-                best_point = from_bx_vec3(m.points()[0].point);
-            }
+            let Some(best_point) = best_point else {
+                return;
+            };
             let m_total_t = if a_active || b_active {
                 m.friction_impulse.length()
             } else {
@@ -583,19 +645,26 @@ impl BaryxWorld3d {
 }
 
 impl BaryxWorldState3d {
-    #[allow(clippy::type_complexity)]
     pub(super) fn collide_entity_pair(
         &self,
         world: &World3d,
         a: Entity,
         b: Entity,
-    ) -> Option<(Vec3, Vec3, f32, Vec<(ShapeId, ShapeId)>)> {
-        let entry_a = self.bodies.get(&a)?;
-        let entry_b = self.bodies.get(&b)?;
-        let col_a = entry_a.collider.as_ref()?;
-        let col_b = entry_b.collider.as_ref()?;
-        let pose_a = world.body_transform(entry_a.body_id)?;
-        let pose_b = world.body_transform(entry_b.body_id)?;
+    ) -> Option<PairGeometry> {
+        let pose_a = world.body_transform(self.bodies.get(&a)?.body_id)?;
+        let pose_b = world.body_transform(self.bodies.get(&b)?.body_id)?;
+        self.collide_at(world, a, b, (pose_a, pose_b))
+    }
+
+    fn collide_at(
+        &self,
+        world: &World3d,
+        a: Entity,
+        b: Entity,
+        (pose_a, pose_b): (BodyPose3d, BodyPose3d),
+    ) -> Option<PairGeometry> {
+        let col_a = self.bodies.get(&a)?.collider.as_ref()?;
+        let col_b = self.bodies.get(&b)?.collider.as_ref()?;
         let tf_body_a = Transform3 {
             p: pose_a.p,
             q: pose_a.q,
@@ -729,7 +798,7 @@ impl BaryxWorldState3d {
 
     fn reconcile_kinematic_solid_contacts(
         &mut self,
-        pre_step_kinematic_contacts: &OverlapMap,
+        kinematic_contacts: &OverlapMap,
         scratch: &mut ContactScratch,
     ) {
         if self.kinematics.is_empty() {
@@ -737,10 +806,10 @@ impl BaryxWorldState3d {
         }
         let ordered_kin = &mut scratch.ordered_kin;
         ordered_kin.clear();
-        ordered_kin.extend(pre_step_kinematic_contacts.keys().copied());
+        ordered_kin.extend(kinematic_contacts.keys().copied());
         ordered_kin.sort_unstable_by_key(|&(a, b)| (self.entity_order(a), self.entity_order(b)));
         for &key in ordered_kin.iter() {
-            let (pair, shape_pairs) = &pre_step_kinematic_contacts[&key];
+            let (pair, shape_pairs) = &kinematic_contacts[&key];
             self.active_shape_pairs.replace_pairs(
                 pair.a,
                 pair.b,
@@ -759,7 +828,7 @@ impl BaryxWorldState3d {
                         .get(e)
                         .is_none_or(|b| b.motion != RigidBodyMode::Dynamic)
                 })
-                && !pre_step_kinematic_contacts.contains_key(&(pair.a, pair.b))
+                && !kinematic_contacts.contains_key(&(pair.a, pair.b))
         }));
         ended_kinematic
             .sort_unstable_by_key(|pair| (self.entity_order(pair.a), self.entity_order(pair.b)));

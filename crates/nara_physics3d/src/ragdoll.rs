@@ -18,8 +18,8 @@ use nara_app::{
 };
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
-    Component, Disabled, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState,
-    Resource, SystemSet, World,
+    Component, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState, Resource,
+    SystemSet, World,
     bevy_ecs::entity::{EntityHashMap, EntityHashSet},
     error::BevyError,
 };
@@ -349,8 +349,10 @@ fn rebase_ragdoll(world: &mut World, mut hierarchy: Local<Hierarchy>) {
             if let Some(saved) = &mut proxy.saved
                 && root.is_none()
             {
-                saved.base.translation -= delta;
-                saved.output.translation -= delta;
+                saved.base.translation =
+                    poses.translate_position(bone, saved.base.translation, -delta);
+                saved.output.translation =
+                    poses.translate_position(bone, saved.output.translation, -delta);
             }
         }
     });
@@ -590,6 +592,17 @@ struct BodyWork {
 type ActiveBones = QueryState<(Entity, &'static PhysicalBone3d, &'static Transform)>;
 type ActiveOwners = QueryState<&'static Ragdoll3d>;
 
+fn disabled(world: &World, entity: Entity) -> bool {
+    world.get_entity(entity).is_err()
+        || world
+            .get_resource::<nara_ecs::bevy_ecs::entity_disabling::DefaultQueryFilters>()
+            .is_some_and(|filters| {
+                filters
+                    .disabling_ids()
+                    .any(|id| world.entity(entity).contains_id(id))
+            })
+}
+
 fn prepare_bodies(
     world: &mut World,
     query: &mut ActiveBones,
@@ -603,7 +616,8 @@ fn prepare_bodies(
         let Ok(owner) = owners.get(spec.ragdoll) else {
             continue;
         };
-        if !spec.enabled || !owner.enabled {
+        if !spec.enabled || !owner.enabled || disabled(world, spec.ragdoll) || disabled(world, bone)
+        {
             continue;
         }
         if work.hierarchy.collect(world, bone).is_none() {
@@ -629,7 +643,7 @@ fn prepare_bodies(
                 (world.get::<CharacterMotor3d>(entity).is_some()
                     || world.get::<CharacterController3d>(entity).is_some())
                     && world.get::<ChildOf>(entity).is_none()
-                    && world.get::<Disabled>(entity).is_none()
+                    && !disabled(world, entity)
             })
             .unwrap_or(spec.ragdoll);
         let discontinuity = discontinuity_stamp(world, lineage);
@@ -746,16 +760,17 @@ fn apply_pose(
             let Some(&spec) = world.get::<PhysicalBone3d>(bone) else {
                 continue;
             };
-            if proxy.kinematic_velocity.is_some()
-                || proxy.owner != spec.ragdoll
-                || world.get::<Disabled>(bone).is_some()
-            {
+            if proxy.kinematic_velocity.is_some() || proxy.owner != spec.ragdoll {
                 continue;
             }
             let Ok(owner) = owners.get(spec.ragdoll) else {
                 continue;
             };
-            if !spec.enabled || !owner.enabled {
+            if !spec.enabled
+                || !owner.enabled
+                || disabled(world, spec.ragdoll)
+                || disabled(world, bone)
+            {
                 continue;
             }
             let weight = owner.mode.weight();
@@ -922,7 +937,6 @@ struct ParentFrame {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/ragdoll_rebase.rs"]
 mod rebase_tests;
 
 impl ParentFrame {

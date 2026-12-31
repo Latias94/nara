@@ -251,6 +251,7 @@ impl StaticCollisionScene {
         match &self.inner {
             #[cfg(feature = "rapier")]
             StaticSceneInner3d::Rapier(scene) => {
+                crate::collider::validate_shape_pose(shape.rapier_shape(), &pose.native()?)?;
                 scene.overlaps_shape(shape.rapier_shape().as_ref(), pose, filter)
             }
             #[cfg(feature = "baryx")]
@@ -341,7 +342,7 @@ impl RapierStaticScene3d {
                     include(self.ids[handle]) && (0.0..=max_distance).contains(&hit.time_of_impact)
                 })
                 .try_fold(None, |nearest, (handle, collider, hit)| {
-                    let hit = self.ray_hit(handle, collider, &ray, hit)?;
+                    let hit = self.ray_hit(handle, collider, &ray, hit, solid)?;
                     Ok(Some(
                         nearest
                             .filter(|prior| !StaticRayHit::compare(prior, &hit).is_gt())
@@ -364,7 +365,7 @@ impl RapierStaticScene3d {
             query
                 .intersect_ray(ray, max_toi, false)
                 .filter(|(_, _, hit)| (0.0..=max_distance).contains(&hit.time_of_impact))
-                .map(|(handle, collider, hit)| self.ray_hit(handle, collider, &ray, hit))
+                .map(|(handle, collider, hit)| self.ray_hit(handle, collider, &ray, hit, false))
                 .collect::<Result<Vec<_>, _>>()
         })?;
         hits.sort_unstable_by(StaticRayHit::compare);
@@ -442,12 +443,17 @@ impl RapierStaticScene3d {
         collider: &Collider,
         ray: &Ray,
         hit: RayIntersection,
+        solid: bool,
     ) -> Result<StaticRayHit<Vec3>, CollisionError> {
         let id = self.ids[&handle];
         let point = ray.point_at(hit.time_of_impact);
-        let normal = surface_normal(collider, ray, hit)
-            .filter(|_| point.is_finite())
-            .ok_or(CollisionError::InvalidRayHit(id))?;
+        let normal = if solid && hit.time_of_impact == 0.0 {
+            Some(-ray.dir)
+        } else {
+            surface_normal(collider, ray, hit)
+        }
+        .filter(|_| point.is_finite())
+        .ok_or(CollisionError::InvalidRayHit(id))?;
         Ok(StaticRayHit {
             id,
             distance: hit.time_of_impact + 0.0,

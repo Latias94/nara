@@ -261,6 +261,10 @@ fn prepare_model(
         return PrepareOutcome::Pending;
     };
 
+    let nodes = model.nodes();
+    if super::hierarchy_order(nodes.len(), |i| nodes.get(i)?.parent.map(|p| p as usize)).is_none() {
+        return PrepareOutcome::Failed(format!("invalid node hierarchy in model {model_ref}"));
+    }
     let unique_meshes: BTreeSet<AssetProductRef> = model
         .nodes()
         .iter()

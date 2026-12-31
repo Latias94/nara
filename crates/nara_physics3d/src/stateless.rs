@@ -80,13 +80,7 @@ enum StaticShapeSource3d {
 #[derive(Clone, Debug)]
 pub struct StaticShape3d {
     source: StaticShapeSource3d,
-    #[cfg(feature = "rapier")]
-    rapier: rapier3d::prelude::SharedShape,
-    #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-    baryx: Vec<(baryx_3d::Transform3, baryx_3d::Shape3d)>,
-    #[cfg(all(feature = "baryx", feature = "rapier"))]
-    baryx:
-        std::sync::OnceLock<Result<Vec<(baryx_3d::Transform3, baryx_3d::Shape3d)>, PhysicsError3d>>,
+    pair: crate::backend::StaticShapePair,
 }
 
 impl StaticShape3d {
@@ -101,29 +95,29 @@ impl StaticShape3d {
         };
         Ok(Self {
             source: StaticShapeSource3d::Primitive(shape.clone()),
-            #[cfg(feature = "rapier")]
-            rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-            baryx,
-            #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
+            pair: crate::backend::StaticShapePair::new(
+                #[cfg(feature = "rapier")]
+                rapier,
+                #[cfg(not(feature = "rapier"))]
+                baryx,
+            ),
         })
     }
 
     /// Builds a stateless query shape from a validated [`CompoundCollider3d`].
     pub fn from_compound(shape: &CompoundCollider3d) -> Result<Self, CollisionError> {
         #[cfg(feature = "rapier")]
-        let rapier = shape.inner.rapier.clone();
+        let rapier = shape.inner.0.rapier.clone();
         #[cfg(all(feature = "baryx", not(feature = "rapier")))]
         let baryx = shape.inner.baryx_compound(shape.parts())?.parts.clone();
         Ok(Self {
             source: StaticShapeSource3d::Compound(shape.clone()),
-            #[cfg(feature = "rapier")]
-            rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-            baryx,
-            #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
+            pair: crate::backend::StaticShapePair::new(
+                #[cfg(feature = "rapier")]
+                rapier,
+                #[cfg(not(feature = "rapier"))]
+                baryx,
+            ),
         })
     }
 
@@ -143,7 +137,7 @@ impl StaticShape3d {
         #[cfg(feature = "rapier")]
         {
             let native = pose.native().unwrap_or(rapier3d::math::Pose::IDENTITY);
-            let aabb = self.rapier.compute_aabb(&native);
+            let aabb = self.pair.rapier.compute_aabb(&native);
             StaticAabb3d {
                 mins: scene_vector(aabb.mins),
                 maxs: scene_vector(aabb.maxs),
@@ -151,41 +145,32 @@ impl StaticShape3d {
         }
         #[cfg(all(feature = "baryx", not(feature = "rapier")))]
         {
-            crate::backend::baryx::compute_static_aabb_3d(&self.baryx, pose)
+            crate::backend::baryx::compute_static_aabb_3d(&self.pair.baryx, pose)
         }
     }
 
     #[cfg(feature = "rapier")]
     pub(crate) fn rapier_shape(&self) -> &rapier3d::prelude::SharedShape {
-        &self.rapier
+        &self.pair.rapier
     }
 
     #[cfg(feature = "baryx")]
     pub(crate) fn baryx_parts(
         &self,
     ) -> Result<&[(baryx_3d::Transform3, baryx_3d::Shape3d)], PhysicsError3d> {
-        #[cfg(not(feature = "rapier"))]
-        {
-            Ok(&self.baryx)
-        }
-        #[cfg(feature = "rapier")]
-        {
-            self.baryx
-                .get_or_init(|| match &self.source {
-                    StaticShapeSource3d::Primitive(shape) => {
-                        let bx =
-                            crate::backend::baryx::BaryxShape3d::from_collider_for_static(shape)?;
-                        Ok(vec![(bx.local_offset, bx.shape)])
-                    }
-                    StaticShapeSource3d::Compound(compound) => Ok(compound
-                        .inner
-                        .baryx_compound(compound.parts())?
-                        .parts
-                        .clone()),
-                })
-                .as_deref()
-                .map_err(|&error| error)
-        }
+        self.pair
+            .baryx(|| match &self.source {
+                StaticShapeSource3d::Primitive(shape) => {
+                    let bx = crate::backend::baryx::BaryxShape3d::from_collider_for_static(shape)?;
+                    Ok(vec![(bx.local_offset, bx.shape)])
+                }
+                StaticShapeSource3d::Compound(compound) => Ok(compound
+                    .inner
+                    .baryx_compound(compound.parts())?
+                    .parts
+                    .clone()),
+            })
+            .map(Vec::as_slice)
     }
 }
 
@@ -261,7 +246,7 @@ impl StaticCollider3d {
     pub(crate) fn to_rapier_collider(&self) -> Result<rapier3d::prelude::Collider, CollisionError> {
         let native_pose = self.pose.native()?;
         Ok(
-            rapier3d::prelude::ColliderBuilder::new(self.shape.rapier.clone())
+            rapier3d::prelude::ColliderBuilder::new(self.shape.pair.rapier.clone())
                 .position(native_pose)
                 .sensor(self.sensor)
                 .enabled(self.enabled)
@@ -315,7 +300,7 @@ fn build_collider(
     #[cfg(feature = "rapier")]
     {
         let native_pose = pose.native()?;
-        validate_shape_pose(&shape.rapier, &native_pose)?;
+        validate_shape_pose(&shape.pair.rapier, &native_pose)?;
     }
     #[cfg(all(feature = "baryx", not(feature = "rapier")))]
     {

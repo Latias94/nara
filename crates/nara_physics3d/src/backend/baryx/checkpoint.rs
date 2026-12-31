@@ -144,6 +144,18 @@ impl BaryxWorld3d {
                 return;
             }
         };
+        let mut wakes: Vec<_> = self
+            .state
+            .pending_wakes
+            .iter()
+            .copied()
+            .filter(|&e| out.order(e) != u64::MAX)
+            .collect();
+        wakes.sort_unstable_by_key(|&e| out.order(e));
+        out.len_prefix(wakes.len());
+        for e in wakes {
+            out.entity(e);
+        }
         self.encode_components(entities, out, Some(native_caches));
     }
 
@@ -224,8 +236,10 @@ impl BaryxWorld3d {
         }
 
         self.state.areas.overlaps.encode_tracked(out);
+        self.state.areas.effects.encode(out);
         for &e in entities {
             out.option(self.state.joints.get(&e), |out, j| {
+                out.f32(j.revolute_angle);
                 if !include_native {
                     // Network v1 encodes the complete spec in encode_topology.
                     out.entity(j.spec.first);
@@ -403,6 +417,14 @@ impl BaryxWorld3d {
                 let kb = (ob, self.shape_part_index(eb, pair.shapes[1]));
                 let flip = ka > kb;
                 let key = if flip { (kb, ka) } else { (ka, kb) };
+                let point_key = |p: &([f32; 3], [f32; 3], u32, f32)| {
+                    (
+                        p.2,
+                        p.0.map(nara_physics::canon_f32_bits),
+                        p.1.map(nara_physics::canon_f32_bits),
+                        nara_physics::canon_f32_bits(p.3),
+                    )
+                };
                 let mut warms: Vec<CanonWarm> = pair
                     .warms
                     .into_iter()
@@ -427,14 +449,7 @@ impl BaryxWorld3d {
                         let mut pts: Vec<([f32; 3], [f32; 3], u32, f32)> = (0..w.count.min(4))
                             .map(|i| (w.anchors[i][0], w.anchors[i][1], w.ids[i], w.lambda[i]))
                             .collect();
-                        pts.sort_unstable_by_key(|p| {
-                            (
-                                p.2,
-                                p.0.map(nara_physics::canon_f32_bits),
-                                p.1.map(nara_physics::canon_f32_bits),
-                                nara_physics::canon_f32_bits(p.3),
-                            )
-                        });
+                        pts.sort_unstable_by_key(point_key);
                         let n_key = w.normal.map(nara_physics::canon_f32_bits);
                         let s_key = w.slide.map(nara_physics::canon_f32_bits);
                         let r_key = w.roll.map(nara_physics::canon_f32_bits);
@@ -454,7 +469,12 @@ impl BaryxWorld3d {
                         )
                     })
                     .collect();
-                warms.sort_unstable_by_key(|a| (a.0, a.1, a.2, a.3, a.4, a.5));
+                let warm_key = |a: &CanonWarm| (a.0, a.1, a.2, a.3, a.4, a.5);
+                warms.sort_unstable_by(|a, b| {
+                    warm_key(a)
+                        .cmp(&warm_key(b))
+                        .then_with(|| a.6.iter().map(point_key).cmp(b.6.iter().map(point_key)))
+                });
                 canonical_contacts.push((key, pair.touching, pair.is_sensor, warms));
             }
             canonical_contacts.sort_unstable_by_key(|a| (a.0, a.1, a.2));

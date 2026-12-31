@@ -386,7 +386,13 @@ pub(crate) fn collider_from_mesh_pose(
             let mut triangles = Vec::with_capacity(mesh.indices().len() / 3);
             while let (Some(a), Some(b), Some(c)) = (indices.next(), indices.next(), indices.next())
             {
-                let [va, vb, vc] = [a, b, c].map(|index| vertices[index as usize]);
+                let vertex = |index: u32| {
+                    vertices
+                        .get(index as usize)
+                        .copied()
+                        .ok_or(PhysicsError3d::InvalidCollider)
+                };
+                let (va, vb, vc) = (vertex(a)?, vertex(b)?, vertex(c)?);
                 let area_squared = (vb - va).cross(vc - va).length_squared();
                 if !area_squared.is_finite() {
                     return Err(PhysicsError3d::InvalidCollider);

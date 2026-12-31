@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct BaryxJointEntry {
+    pub(super) revolute_angle: f32,
     pub(super) joint_id: JointId,
     pub(super) order: EntityOrderKey,
     pub(super) spec: Joint3d,
@@ -39,6 +40,7 @@ impl BaryxWorld3d {
         anchor_b: BxVec3,
         rot_b: BxQuat,
         m: JointMotor3d,
+        angle: &mut f32,
     ) -> JointDrive3d {
         let pa_tf = self
             .storage
@@ -67,13 +69,13 @@ impl BaryxWorld3d {
         match spec.kind {
             JointKind3d::Revolute { .. } => {
                 let current_vel = (from_bx_vec3(ang_b) - from_bx_vec3(ang_a)).dot(axis);
+                // Quaternions represent a principal angle. Unwrap the measurement
+                // across ticks, leaving the authored multi-turn target intact.
+                let rel = qa.conjugate() * qb;
+                let measured = 2.0 * rel.x.atan2(rel.w);
+                *angle += (measured - *angle + PI).rem_euclid(TAU) - PI;
                 if m.stiffness > 0.0 {
-                    let rel = qa.conjugate() * qb;
-                    let current = 2.0 * rel.x.atan2(rel.w);
-                    let err = ((f64::from(m.target_pos) - f64::from(current)
-                        + std::f64::consts::PI)
-                        .rem_euclid(std::f64::consts::TAU)
-                        - std::f64::consts::PI) as f32;
+                    let err = m.target_pos - *angle;
                     let speed = m.target_vel + err * (m.stiffness / m.damping.max(1.0)).min(60.0);
                     JointDrive3d {
                         speed,
@@ -141,31 +143,35 @@ impl BaryxWorld3d {
         if self.state.joints.is_empty() && joints.is_empty() {
             return;
         }
-        let mut to_remove: Vec<Entity> = self
-            .state
-            .joints
-            .keys()
-            .copied()
-            .filter(|&owner| !joints.contains(owner))
-            .collect();
+        let mut to_remove = std::mem::take(&mut self.scratch.retired_joints);
+        to_remove.extend(
+            self.state
+                .joints
+                .keys()
+                .copied()
+                .filter(|&owner| !joints.contains(owner)),
+        );
         to_remove.sort_unstable_by_key(|owner| registration_order(self.state.joints[owner].order));
-        for owner in to_remove {
+        for owner in to_remove.drain(..) {
             if let Some(entry) = self.state.joints.remove(&owner) {
                 checked_native!(self, self.storage.world_mut().destroy_joint(entry.joint_id));
             }
         }
 
-        let mut ordered: Vec<(EntityOrderKey, Entity)> = joints
-            .iter()
-            .map(|(owner, _, _, id)| (EntityOrderKey::new(owner, id), owner))
-            .collect();
+        self.scratch.retired_joints = to_remove;
+        let mut ordered = std::mem::take(&mut self.scratch.ordered_joints);
+        ordered.extend(
+            joints
+                .iter()
+                .map(|(owner, _, _, id)| (EntityOrderKey::new(owner, id), owner)),
+        );
         #[cfg(feature = "reelback")]
         for (order, owner) in &mut ordered {
             *order = self.network.order(*owner, *order);
         }
-        ordered.sort_unstable_by_key(|&(order, _)| registration_order(order));
+        ordered.sort_unstable_by_key(|&(order, e)| (registration_order(order), e));
 
-        for (order, owner) in ordered {
+        for (order, owner) in ordered.drain(..) {
             let Ok((_, &joint, motor, _)) = joints.get(owner) else {
                 continue;
             };
@@ -176,7 +182,7 @@ impl BaryxWorld3d {
                 {
                     continue;
                 }
-                if !self.network.keys.contains_key(&owner) {
+                if self.network.require_key(owner).is_err() {
                     self.failure.get_or_insert(PhysicsError3d::NetworkIdentity);
                     return;
                 }
@@ -188,6 +194,11 @@ impl BaryxWorld3d {
                 .get(&joint.first)
                 .zip(self.state.bodies.get(&joint.second))
                 .map(|(a, b)| ((a.body_id, b.body_id), (a.mass_version, b.mass_version)));
+            let mut angle = self
+                .state
+                .joints
+                .get(&owner)
+                .map_or(0., |j| j.revolute_angle);
             let mut update_spring: Option<(JointId, f32, f32, (u64, u64))> = None;
             let mut update_drive: Option<(JointId, JointDrive3d)> = None;
             let needs_recreate = if let (Some(entry), Some((endpoint_bodies, mass_versions))) =
@@ -224,6 +235,7 @@ impl BaryxWorld3d {
                             desc.frame.local_anchor_b,
                             desc.frame.local_rot_b,
                             m,
+                            &mut angle,
                         );
                         let current_drive = match desc.kind {
                             BxJointKind3d::Revolute(_, d) | BxJointKind3d::Prismatic(_, d) => d,
@@ -242,6 +254,7 @@ impl BaryxWorld3d {
             };
             if !needs_recreate {
                 if let Some(entry) = self.state.joints.get_mut(&owner) {
+                    entry.revolute_angle = angle;
                     entry.order = order;
                     if entry.spec.contacts_enabled != joint.contacts_enabled {
                         let result = self
@@ -278,9 +291,14 @@ impl BaryxWorld3d {
                 continue;
             }
             if let Some(old) = self.state.joints.remove(&owner) {
+                if old.spec != joint
+                    || current_endpoints.is_none_or(|(ids, _)| ids != old.endpoint_bodies)
+                {
+                    angle = 0.;
+                }
                 checked_native!(self, self.storage.world_mut().destroy_joint(old.joint_id));
             }
-            match self.insert_joint(joint, motor, order) {
+            match self.insert_joint(joint, motor, order, angle) {
                 Ok(entry) => {
                     self.state.joints.insert(owner, entry);
                 }
@@ -289,6 +307,8 @@ impl BaryxWorld3d {
                 }
             }
         }
+        self.scratch.ordered_joints = ordered;
+        self.state.index_disabled_contacts();
     }
 
     fn insert_joint(
@@ -296,6 +316,7 @@ impl BaryxWorld3d {
         spec: Joint3d,
         motor: Option<JointMotor3d>,
         order: EntityOrderKey,
+        mut angle: f32,
     ) -> Result<BaryxJointEntry, PhysicsError3d> {
         if spec.first == spec.second {
             return Err(PhysicsError3d::JointSameBody);
@@ -358,17 +379,11 @@ impl BaryxWorld3d {
                     let mut st = SwingTwistJoint3d::new(cone, cone, -PI, PI);
                     if let Some(m) = motor {
                         let target_q = to_bx_quat(Quat::from_rotation_x(m.target_pos));
-                        let freq = if m.stiffness > 0.0 {
-                            (m.stiffness.sqrt() / TAU).clamp(0.01, 60.0)
-                        } else {
-                            0.0
-                        };
-                        let zeta = if m.stiffness > 0.0 {
-                            (m.damping / (2.0 * m.stiffness.sqrt())).clamp(0.0, 10.0)
-                        } else {
-                            1.0
-                        };
-                        let twist_spring = AngularMotorSpring3d::new(freq, zeta, m.max_force);
+                        let twist_spring = AngularMotorSpring3d::stiffness_damping(
+                            m.stiffness,
+                            m.damping,
+                            m.max_force,
+                        );
                         st = st.with_motor(AngularMotor3d::position_and_velocity(
                             target_q,
                             BxVec3::new(m.target_vel, 0.0, 0.0),
@@ -393,7 +408,7 @@ impl BaryxWorld3d {
                 };
                 let drive = motor.map(|m| {
                     self.compute_axis_motor_drive(
-                        spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m,
+                        spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m, &mut angle,
                     )
                 });
                 BxJointKind3d::Revolute(lim, drive)
@@ -410,7 +425,7 @@ impl BaryxWorld3d {
                 };
                 let drive = motor.map(|m| {
                     self.compute_axis_motor_drive(
-                        spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m,
+                        spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m, &mut angle,
                     )
                 });
                 BxJointKind3d::Prismatic(lim, drive)
@@ -454,6 +469,7 @@ impl BaryxWorld3d {
             .create_joint(desc)
             .map_err(|_| PhysicsError3d::InvalidJoint)?;
         Ok(BaryxJointEntry {
+            revolute_angle: angle,
             joint_id,
             order,
             spec,
@@ -507,5 +523,17 @@ impl BaryxJointEntry {
                 m.max_force,
             ])
         });
+    }
+}
+
+impl BaryxWorldState3d {
+    pub(super) fn index_disabled_contacts(&mut self) {
+        self.disabled_contact_joint_count.clear();
+        for j in self.joints.values().filter(|j| !j.spec.contacts_enabled) {
+            *self
+                .disabled_contact_joint_count
+                .entry(canonical_entity_pair(j.spec.first, j.spec.second))
+                .or_default() += 1;
+        }
     }
 }
