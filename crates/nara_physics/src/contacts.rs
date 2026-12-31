@@ -132,6 +132,23 @@ pub fn canonical_entity_pair(a: Entity, b: Entity) -> (Entity, Entity) {
     (a.min(b), a.max(b))
 }
 
+/// Prefer deeper contacts, then the lexicographically first world point. Compound
+/// part iteration and native manifold visitation can both change across peers.
+#[must_use]
+pub fn prefer_contact<const N: usize>(
+    (depth, point): (f32, [f32; N]),
+    (previous_depth, previous_point): (f32, [f32; N]),
+) -> bool {
+    depth > previous_depth
+        || (depth == previous_depth
+            && point
+                .iter()
+                .zip(previous_point)
+                .map(|(a, b)| a.total_cmp(&b))
+                .find(|order| !order.is_eq())
+                .is_some_and(|order| order.is_lt()))
+}
+
 impl<V: std::ops::Neg<Output = V>> ContactPair<V> {
     /// Preserve the point and direct the normal from the first authored identity to the second.
     #[must_use]

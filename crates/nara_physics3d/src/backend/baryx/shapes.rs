@@ -666,3 +666,85 @@ impl ColliderBounds {
         Vec3::from_array(lo).cmple(max).all() && Vec3::from_array(hi).cmpge(min).all()
     }
 }
+
+impl ColliderSpec {
+    pub(super) fn encode_geometry(&self, out: &mut FixedBytes<'_>) {
+        match self {
+            ColliderSpec::Primitive(shape) => {
+                out.tag(0);
+                shape.encode_geometry(out);
+            }
+            ColliderSpec::Compound(parts) => {
+                out.tag(1);
+                out.len_prefix(parts.parts().len());
+                for (pose, shape) in parts.parts() {
+                    joints::encode_pose(out, *pose);
+                    shape.encode_geometry(out);
+                }
+            }
+        }
+    }
+}
+
+impl Collider3d {
+    fn encode_geometry(&self, out: &mut FixedBytes<'_>) {
+        match self {
+            Self::Cuboid { half_extents } => {
+                out.tag(0);
+                out.floats(half_extents.to_array());
+            }
+            Self::Sphere { radius } => {
+                out.tag(1);
+                out.f32(*radius);
+            }
+            Self::CapsuleY {
+                half_height,
+                radius,
+            }
+            | Self::CylinderY {
+                half_height,
+                radius,
+            } => {
+                out.tag(if matches!(self, Self::CapsuleY { .. }) {
+                    2
+                } else {
+                    3
+                });
+                out.floats([*half_height, *radius]);
+            }
+            Self::ConvexHull { points } => {
+                out.tag(4);
+                out.len_prefix(points.len());
+                for v in points.iter() {
+                    out.floats(v.to_array());
+                }
+            }
+            Self::TriMesh { vertices, indices } => {
+                out.tag(5);
+                out.len_prefix(vertices.len());
+                for v in vertices.iter() {
+                    out.floats(v.to_array());
+                }
+                out.len_prefix(indices.len());
+                for &i in indices.iter().flatten() {
+                    out.u64(i.into());
+                }
+            }
+            Self::Heightfield {
+                rows,
+                columns,
+                heights,
+                scale,
+            } => {
+                out.tag(6);
+                out.u64(*rows as u64);
+                out.u64(*columns as u64);
+                out.floats(scale.to_array());
+                out.len_prefix(heights.len());
+                for &v in heights.iter() {
+                    out.f32(v);
+                }
+            }
+        }
+    }
+}

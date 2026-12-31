@@ -36,6 +36,76 @@ fn baryx_app() -> App {
 }
 
 #[test]
+fn compound_contact_geometry_survives_reversed_spawn_and_restore() {
+    use nara_physics2d::ContactEvent2d;
+    let run = |reverse: bool, authored: bool, coincident: bool| {
+        let mut app = baryx_app();
+        let world = app.world_mut().unwrap();
+        let mut spawn = |upper: bool| {
+            let xs = if upper { [2., -2.] } else { [-2., 2.] };
+            let offset = if upper && coincident {
+                Vec2::Y
+            } else {
+                Vec2::ZERO
+            };
+            let parts = xs.map(|x| {
+                part(
+                    PhysicsPose2d::new(Vec2::X * x + offset, 0.),
+                    Collider2d::circle(0.75),
+                )
+            });
+            let mut body = world.spawn((
+                RigidBody2d::KinematicPosition,
+                CompoundCollider2d::from_parts(parts).unwrap(),
+                Transform::from_xyz(0., if upper && !coincident { 1. } else { 0. }, 0.),
+            ));
+            if authored {
+                body.insert(entity_id(if upper { 2 } else { 1 }));
+            }
+            body.id()
+        };
+        let mut ids = [spawn(reverse), spawn(!reverse)];
+        if reverse {
+            ids.reverse();
+        }
+        let [a, b] = ids;
+        app.step_fixed(STEP).unwrap();
+        let events = app.world().resource::<Messages<ContactEvent2d>>();
+        assert_eq!(events.len(), 1);
+        let event = *events.get_cursor().read(events).next().unwrap();
+        assert!(event.started);
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        let active = physics.contacts_with(a);
+        assert_eq!(active.len(), 1);
+        let pair = active[0];
+        assert_eq!((event.a, event.b), (pair.a, pair.b));
+        assert_eq!(
+            (event.point, event.normal, event.penetration),
+            (pair.point, pair.normal, pair.penetration)
+        );
+        let checkpoint = physics.capture_checkpoint();
+        let mut restored = PhysicsWorld2d::new_baryx();
+        restored.try_restore_checkpoint(&checkpoint).unwrap();
+        let restored_contacts = restored.contacts_with(a);
+        assert_eq!(restored_contacts, active);
+        let ordered = restored_contacts[0].ordered_by(|e| e == b);
+        assert_eq!((ordered.a, ordered.b), (a, b));
+        assert_eq!(ordered.normal, Vec2::Y);
+        assert_eq!(ordered.penetration, 0.5);
+        (
+            ordered.point.to_array().map(f32::to_bits),
+            ordered.normal.to_array().map(f32::to_bits),
+            ordered.penetration.to_bits(),
+        )
+    };
+    for (authored, coincident) in [(false, false), (false, true), (true, false), (true, true)] {
+        let forward = run(false, authored, coincident);
+        assert_eq!(forward, run(true, authored, coincident));
+        assert_eq!(forward.0[0], (-2.0_f32).to_bits());
+    }
+}
+
+#[test]
 fn baryx_2d_provenance_and_backend_selection() {
     let mut app = baryx_app();
     app.step_fixed(STEP).unwrap();

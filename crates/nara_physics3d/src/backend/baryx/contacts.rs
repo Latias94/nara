@@ -1,4 +1,5 @@
 use super::*;
+use nara_physics::prefer_contact;
 pub(super) type OverlapMap =
     HashMap<(Entity, Entity), (ContactPair<Vec3>, Vec<(ShapeId, ShapeId)>)>;
 type Pair = (Entity, Entity);
@@ -7,14 +8,22 @@ type PairGeometry = (Vec3, Vec3, f32, Vec<(ShapeId, ShapeId)>);
 pub(super) struct ContactScratch {
     pub(super) retiring: EntityHashSet,
     manifold_geom: Vec<ManifoldSample>,
+    by_shape: HashMap<(ShapeId, ShapeId), ShapeTelemetry>,
+    ordered_shapes: Vec<ShapeTelemetry>,
     telemetry: HashMap<Pair, PairTelemetry3d>,
     active_forces: Vec<(Pair, PairTelemetry3d)>,
     ordered_kin: Vec<Pair>,
     ended_kin: Vec<ContactPair<Vec3>>,
 }
-struct ManifoldSample {
+struct ShapeTelemetry {
     pair: Pair,
     parts: (u32, u32),
+    data: PairTelemetry3d,
+}
+
+struct ManifoldSample {
+    pair: Pair,
+    shapes: (ShapeId, ShapeId),
     normal: Vec3,
     best_point: Vec3,
     deepest_point: Vec3,
@@ -43,21 +52,82 @@ struct PairTelemetry3d {
 
 impl PairTelemetry3d {
     fn accumulate(&mut self, sample: ManifoldSample) {
-        if self.deepest.is_none() || sample.m_max_n > self.max_n {
-            self.best_point = sample.best_point;
-            self.best_normal = sample.normal;
-            self.max_n = sample.m_max_n;
-        }
-        if self
-            .deepest
-            .is_none_or(|(_, _, depth)| sample.best_pen > depth)
-        {
-            self.deepest = Some((sample.deepest_point, sample.normal, sample.best_pen));
-        }
-        self.total_n += sample.m_total_n;
-        self.vec_n += sample.normal * sample.m_total_n;
-        self.total_t += sample.m_total_t;
+        self.merge(Self {
+            best_point: sample.best_point,
+            best_normal: sample.normal,
+            deepest: Some((sample.deepest_point, sample.normal, sample.best_pen)),
+            total_n: sample.m_total_n,
+            max_n: sample.m_max_n,
+            vec_n: sample.normal * sample.m_total_n,
+            total_t: sample.m_total_t,
+            hit_peak_n: 0.,
+        });
     }
+
+    fn merge(&mut self, other: Self) {
+        if other.max_n > self.max_n || (self.deepest.is_none() && self.max_n == 0.) {
+            self.best_point = other.best_point;
+            self.best_normal = other.best_normal;
+            self.max_n = other.max_n;
+        }
+        if let Some((point, _, depth)) = other.deepest
+            && self.deepest.is_none_or(|(pt, _, prev)| {
+                prefer_contact((depth, point.to_array()), (prev, pt.to_array()))
+            })
+        {
+            self.deepest = other.deepest;
+        }
+        self.total_n += other.total_n;
+        self.vec_n += other.vec_n;
+        self.total_t += other.total_t;
+        self.hit_peak_n = self.hit_peak_n.max(other.hit_peak_n);
+    }
+
+    // A Hit is a substep peak. Only the matching fixture's final manifolds
+    // can already account for that impulse, including multiple contact patches.
+    fn resolve_hit(&mut self) {
+        let impulse = self.hit_peak_n;
+        if impulse > self.total_n {
+            if self.total_n > 0. {
+                self.max_n = impulse * (self.max_n / self.total_n);
+                self.vec_n = (self.vec_n / self.total_n) * impulse;
+            } else {
+                self.max_n = impulse;
+                self.vec_n = self.best_normal * impulse;
+            }
+            self.total_n = impulse;
+        }
+    }
+}
+
+// Baryx can use its first argument as the numerical origin. Keep the lookup
+// key independent from this order, even for bodies without authored IDs.
+fn reverse_query(a: &BaryxBodyEntry, ta: Transform3, b: &BaryxBodyEntry, tb: Transform3) -> bool {
+    let pose_key = |tf: Transform3| {
+        (
+            from_bx_vec3(tf.p).to_array().map(f32::to_bits),
+            from_bx_quat(tf.q).to_array().map(f32::to_bits),
+        )
+    };
+    let authored = |entry: &BaryxBodyEntry| match entry.order {
+        EntityOrderKey::Authored(id) => Some(id),
+        EntityOrderKey::Runtime(_) => None,
+    };
+    // Only coincident, otherwise indistinguishable bodies need the geometry bytes.
+    let geometry = |entry: &BaryxBodyEntry| {
+        let mut out = FixedBytes::new(&|_| None);
+        if let Some(col) = &entry.collider {
+            joints::encode_pose(&mut out, from_bx_tf3(col.offset));
+            col.spec.encode_geometry(&mut out);
+        }
+        out.finish()
+    };
+    authored(a)
+        .cmp(&authored(b))
+        .then_with(|| pose_key(ta).cmp(&pose_key(tb)))
+        .then_with(|| (a.motion as u8).cmp(&(b.motion as u8)))
+        .then_with(|| geometry(a).cmp(&geometry(b)))
+        .is_gt()
 }
 
 impl BaryxWorld3d {
@@ -472,8 +542,7 @@ impl BaryxWorld3d {
 
     fn collect_manifold_telemetry(&self, scratch: &mut ContactScratch) {
         let pre_step_awake = &self.scratch.pre_step_awake;
-        let pair_telemetry = &mut scratch.telemetry;
-        pair_telemetry.clear();
+        scratch.by_shape.clear();
         self.storage.world().visit_contact_manifolds(|sa, sb, m| {
             let (Some(&ea), Some(&eb)) = (
                 self.state.shape_entities.get(&sa),
@@ -520,7 +589,12 @@ impl BaryxWorld3d {
                     0.0
                 };
                 m_total_n += imp;
-                if best_point.is_none() || pen > best_pen {
+                if best_point.is_none()
+                    || prefer_contact(
+                        (pen, from_bx_vec3(p.point).to_array()),
+                        (best_pen, deepest_point.to_array()),
+                    )
+                {
                     best_pen = pen;
                     deepest_point = from_bx_vec3(p.point);
                 }
@@ -537,14 +611,9 @@ impl BaryxWorld3d {
             } else {
                 0.0
             };
-            let parts = if ea == a {
-                (self.shape_part_index(a, sa), self.shape_part_index(b, sb))
-            } else {
-                (self.shape_part_index(a, sb), self.shape_part_index(b, sa))
-            };
             scratch.manifold_geom.push(ManifoldSample {
                 pair: (a, b),
-                parts,
+                shapes: if ea == a { (sa, sb) } else { (sb, sa) },
                 normal,
                 best_point,
                 deepest_point,
@@ -554,17 +623,16 @@ impl BaryxWorld3d {
                 m_total_t,
             });
         });
-        // Accumulate in part order so tied peaks and floating-point sums agree across native layouts.
+        // Sort patches within each shape pair before floating-point addition.
         scratch.manifold_geom.sort_by_key(|m| {
             let (a, b) = m.pair;
-            let (parts, normal) = if self.entity_order(a) <= self.entity_order(b) {
-                (m.parts, m.normal)
+            let normal = if self.entity_order(a) <= self.entity_order(b) {
+                m.normal
             } else {
-                ((m.parts.1, m.parts.0), -m.normal)
+                -m.normal
             };
             (
-                m.pair,
-                parts,
+                m.shapes,
                 normal.to_array().map(nara_physics::canon_f32_bits),
                 m.best_point.to_array().map(nara_physics::canon_f32_bits),
                 m.m_max_n.to_bits(),
@@ -575,9 +643,15 @@ impl BaryxWorld3d {
             )
         });
         for sample in scratch.manifold_geom.drain(..) {
-            pair_telemetry
-                .entry(sample.pair)
-                .or_default()
+            let (sa, sb) = sample.shapes;
+            scratch
+                .by_shape
+                .entry(canonical_shape_pair(sa, sb))
+                .or_insert_with(|| {
+                    self.state
+                        .shape_telemetry(self.storage.world(), sample.pair, sample.shapes)
+                })
+                .data
                 .accumulate(sample);
         }
     }
@@ -610,21 +684,7 @@ impl BaryxWorld3d {
             }));
             force_pairs.sort_by_key(|&((a, b), _)| (self.entity_order(a), self.entity_order(b)));
             for ((a, b), t) in force_pairs.drain(..) {
-                let (total_n, max_n, total_impulse_vec) = if t.hit_peak_n > t.total_n {
-                    let vec_n = if t.total_n > 0.0 {
-                        t.vec_n * (t.hit_peak_n / t.total_n)
-                    } else {
-                        t.best_normal * t.hit_peak_n
-                    };
-                    let peak_max = if t.total_n > 0.0 && (t.total_n - t.max_n).abs() > 1.0e-6 {
-                        t.max_n * (t.hit_peak_n / t.total_n)
-                    } else {
-                        t.hit_peak_n
-                    };
-                    (t.hit_peak_n, peak_max, vec_n)
-                } else {
-                    (t.total_n, t.max_n, t.vec_n)
-                };
+                let (total_n, max_n, total_impulse_vec) = (t.total_n, t.max_n, t.vec_n);
                 if max_n > 0.0 {
                     messages.impacts.write(ImpactEvent3d {
                         a,
@@ -673,8 +733,8 @@ impl BaryxWorldState3d {
         b: Entity,
         (pose_a, pose_b): (BodyPose3d, BodyPose3d),
     ) -> Option<PairGeometry> {
-        let col_a = self.bodies.get(&a)?.collider.as_ref()?;
-        let col_b = self.bodies.get(&b)?.collider.as_ref()?;
+        let (ea, eb) = (self.bodies.get(&a)?, self.bodies.get(&b)?);
+        let (col_a, col_b) = (ea.collider.as_ref()?, eb.collider.as_ref()?);
         let tf_body_a = Transform3 {
             p: pose_a.p,
             q: pose_a.q,
@@ -682,6 +742,12 @@ impl BaryxWorldState3d {
         let tf_body_b = Transform3 {
             p: pose_b.p,
             q: pose_b.q,
+        };
+        let reverse = reverse_query(ea, tf_body_a, eb, tf_body_b);
+        let (col_a, tf_body_a, col_b, tf_body_b) = if reverse {
+            (col_b, tf_body_b, col_a, tf_body_a)
+        } else {
+            (col_a, tf_body_a, col_b, tf_body_b)
         };
         let mut best: Option<(Vec3, Vec3, f32)> = None;
         let mut overlapping_shapes = Vec::new();
@@ -710,7 +776,9 @@ impl BaryxWorldState3d {
                         pair_hit = true;
                         let pen = (-p.separation).max(0.0);
                         let pt = from_bx_vec3(p.point);
-                        if best.is_none_or(|(_, _, prev_pen)| pen > prev_pen) {
+                        if best.is_none_or(|(prev, _, prev_pen)| {
+                            prefer_contact((pen, pt.to_array()), (prev_pen, prev.to_array()))
+                        }) {
                             best = Some((pt, normal, pen));
                         }
                     }
@@ -720,7 +788,7 @@ impl BaryxWorldState3d {
                 }
             }
         }
-        best.map(|(pt, n, pen)| (pt, n, pen, overlapping_shapes))
+        best.map(|(pt, n, pen)| (pt, if reverse { -n } else { n }, pen, overlapping_shapes))
     }
 
     // A bounce can finish within a substep, leaving no final manifold. Query
@@ -737,16 +805,24 @@ impl BaryxWorldState3d {
             compose_tf3(Transform3 { p: p.p, q: p.q }, s.local_transform)
         };
         if let (Some(pa), Some(pb), Some(da), Some(db)) = (pa, pb, world.shape(sa), world.shape(sb))
-            && let Some(w) = baryx_3d::geom::closest_points_3d(
-                &da.shape,
-                shape_pose(pa, da),
-                &db.shape,
-                shape_pose(pb, db),
-                SimdMode::Auto,
-            )
-            && let Some(normal) = from_bx_vec3(w.point_b - w.point_a).try_normalize()
         {
-            return (from_bx_vec3(w.point_a * 0.5 + w.point_b * 0.5), normal, 0.0);
+            let (ta, tb) = (shape_pose(pa, da), shape_pose(pb, db));
+            let reverse = reverse_query(&self.bodies[&a], ta, &self.bodies[&b], tb);
+            let (da, ta, db, tb) = if reverse {
+                (db, tb, da, ta)
+            } else {
+                (da, ta, db, tb)
+            };
+            if let Some(w) =
+                baryx_3d::geom::closest_points_3d(&da.shape, ta, &db.shape, tb, SimdMode::Auto)
+                && let Some(normal) = from_bx_vec3(w.point_b - w.point_a).try_normalize()
+            {
+                return (
+                    from_bx_vec3(w.point_a * 0.5 + w.point_b * 0.5),
+                    if reverse { -normal } else { normal },
+                    0.0,
+                );
+            }
         }
         let a = pa.map_or(Vec3::ZERO, |p| from_bx_vec3(p.p));
         let b = pb.map_or(Vec3::ZERO, |p| from_bx_vec3(p.p));
@@ -757,9 +833,97 @@ impl BaryxWorldState3d {
         )
     }
 
+    fn shape_telemetry(
+        &self,
+        world: &World3d,
+        pair: Pair,
+        (sa, sb): (ShapeId, ShapeId),
+    ) -> ShapeTelemetry {
+        let (a, b) = pair;
+        let mut parts = (self.shape_part_index(a, sa), self.shape_part_index(b, sb));
+        let (ea, eb) = (&self.bodies[&a], &self.bodies[&b]);
+        if parts.0 != parts.1
+            && let (Some(ta), Some(tb)) = (
+                world.body_transform(ea.body_id),
+                world.body_transform(eb.body_id),
+            )
+            && reverse_query(ea, ta.into(), eb, tb.into())
+        {
+            parts = (parts.1, parts.0);
+        }
+        ShapeTelemetry {
+            pair,
+            parts,
+            data: PairTelemetry3d::default(),
+        }
+    }
+
+    fn reduce_telemetry(
+        &self,
+        world: &World3d,
+        scratch: &mut ContactScratch,
+        hits: impl Iterator<Item = (ShapeId, ShapeId, f32)>,
+    ) {
+        for (sa, sb, impulse) in hits {
+            if !impulse.is_finite() || impulse <= 0. {
+                continue;
+            }
+            let key = canonical_shape_pair(sa, sb);
+            let entry = match scratch.by_shape.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let (Some(&ea), Some(&eb)) =
+                        (self.shape_entities.get(&sa), self.shape_entities.get(&sb))
+                    else {
+                        continue;
+                    };
+                    if ea == eb {
+                        continue;
+                    }
+                    let pair = canonical_entity_pair(ea, eb);
+                    let shapes = if pair.0 == ea { (sa, sb) } else { (sb, sa) };
+                    let mut sample = self.shape_telemetry(world, pair, shapes);
+                    let (point, normal, _) = self.separated_hit_geometry(world, pair, shapes);
+                    sample.data.best_point = point;
+                    sample.data.best_normal = normal;
+                    entry.insert(sample)
+                }
+            };
+            entry.data.hit_peak_n = entry.data.hit_peak_n.max(impulse);
+        }
+        scratch.telemetry.clear();
+        scratch
+            .ordered_shapes
+            .extend(scratch.by_shape.drain().map(|(_, sample)| sample));
+        scratch
+            .ordered_shapes
+            .sort_unstable_by_key(|s| (s.pair, s.parts));
+        for mut sample in scratch.ordered_shapes.drain(..) {
+            sample.data.resolve_hit();
+            scratch
+                .telemetry
+                .entry(sample.pair)
+                .or_default()
+                .merge(sample.data);
+        }
+    }
+
     fn process_native_contact_events(&mut self, world: &World3d, scratch: &mut ContactScratch) {
-        let pair_telemetry = &mut scratch.telemetry;
+        let hits = world
+            .events()
+            .contacts
+            .iter()
+            .filter_map(|event| match event.kind {
+                ContactEventKind::Hit { normal_impulse, .. } => {
+                    Some((event.shape_a, event.shape_b, normal_impulse))
+                }
+                _ => None,
+            });
+        self.reduce_telemetry(world, scratch, hits);
         for ev in &world.events().contacts {
+            if matches!(ev.kind, ContactEventKind::Hit { .. }) {
+                continue;
+            }
             let (Some(&ea), Some(&eb)) = (
                 self.body_entities.get(&ev.body_a),
                 self.body_entities.get(&ev.body_b),
@@ -771,7 +935,8 @@ impl BaryxWorldState3d {
             }
             let (a, b) = canonical_entity_pair(ea, eb);
             let shape_pair = canonical_shape_pair(ev.shape_a, ev.shape_b);
-            let (point, normal, penetration) = pair_telemetry
+            let (point, normal, penetration) = scratch
+                .telemetry
                 .get(&(a, b))
                 .and_then(|t| t.deepest)
                 .or_else(|| {
@@ -815,16 +980,7 @@ impl BaryxWorldState3d {
                             .extend(self.active_contacts.transition(pair, false));
                     }
                 }
-                ContactEventKind::Hit { normal_impulse, .. } => {
-                    if normal_impulse > 0.0 {
-                        let entry = pair_telemetry.entry((a, b)).or_insert(PairTelemetry3d {
-                            best_point: point,
-                            best_normal: normal,
-                            ..Default::default()
-                        });
-                        entry.hit_peak_n = entry.hit_peak_n.max(normal_impulse);
-                    }
-                }
+                ContactEventKind::Hit { .. } => {} // Already merged per shape pair.
             }
         }
     }
@@ -941,7 +1097,7 @@ fn secondary_manifold_controls_depth_without_replacing_peak_impulse() {
     for (normal, depth, impulse) in [(Vec3::X, 0.1, 5.), (Vec3::Y, 0.4, 1.)] {
         t.accumulate(ManifoldSample {
             pair: (Entity::PLACEHOLDER, Entity::PLACEHOLDER),
-            parts: (0, 0),
+            shapes: (ShapeId::default(), ShapeId::default()),
             normal,
             best_point: normal,
             deepest_point: normal * 2.,
@@ -955,6 +1111,180 @@ fn secondary_manifold_controls_depth_without_replacing_peak_impulse() {
     assert_eq!(
         (t.best_point, t.best_normal, t.max_n, t.total_n),
         (Vec3::X, Vec3::X, 5., 6.)
+    );
+}
+
+#[test]
+fn compound_bounce_publishes_both_native_impulses_with_and_without_manifolds() {
+    use super::unit_tests::{STEP, baryx_app, baryx_mut};
+    use nara_scene::spatial::Transform;
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    let elastic = PhysicsMaterial::new(0., 1.);
+    w.spawn((
+        RigidBody3d::Static,
+        Collider3d::cuboid_half(Vec3::new(5., 0.5, 5.)),
+        Transform::from_xyz(0., -0.5, 0.),
+        elastic,
+    ));
+    let parts = [-2., 2.].map(|x| {
+        (
+            PhysicsPose3d::new(Vec3::X * x, Quat::IDENTITY),
+            Collider3d::sphere(0.5),
+        )
+    });
+    w.spawn((
+        RigidBody3d::Dynamic,
+        crate::CompoundCollider3d::new(parts).unwrap(),
+        Transform::from_xyz(0., 0.51, 0.),
+        elastic,
+        Velocity3d {
+            linear: Vec3::NEG_Y * 60.,
+            ..Default::default()
+        },
+    ));
+    app.step_fixed(STEP).unwrap();
+    let w = app.world_mut().unwrap();
+    let mut peaks = BTreeMap::new();
+    {
+        let mut physics = w.resource_mut::<crate::PhysicsWorld3d>();
+        let backend = baryx_mut(&mut physics);
+        let world = backend.storage.world();
+        for event in &world.events().contacts {
+            if let ContactEventKind::Hit { normal_impulse, .. } = event.kind {
+                let key = canonical_shape_pair(event.shape_a, event.shape_b);
+                let peak = peaks.entry(key).or_insert(0.0_f32);
+                *peak = peak.max(normal_impulse);
+            }
+        }
+        assert_eq!(peaks.len(), 2);
+        assert!(peaks.values().all(|&impulse| impulse > 0.));
+        // Replay only the native hits, as if both manifolds had expired.
+        let mut scratch = ContactScratch::default();
+        backend
+            .state
+            .process_native_contact_events(world, &mut scratch);
+        assert_eq!(scratch.telemetry.len(), 1);
+        let hits = scratch.telemetry.values().next().unwrap();
+        assert_eq!(hits.total_n, peaks.values().sum::<f32>());
+        assert_eq!(hits.max_n, peaks.values().copied().fold(0., f32::max));
+
+        // Each sphere has one contact point. Its full-step impulse may exceed
+        // the reported substep peak even after it has bounced off the floor.
+        world.visit_contact_manifolds(|sa, sb, m| {
+            assert_eq!(m.points().len(), 1);
+            let peak = peaks.get_mut(&canonical_shape_pair(sa, sb)).unwrap();
+            *peak = peak.max(m.points()[0].normal_impulse);
+        });
+    }
+    let impacts = w.resource::<nara_ecs::Messages<ImpactEvent3d>>();
+    assert_eq!(impacts.len(), 1);
+    let impact = *impacts.get_cursor().read(impacts).next().unwrap();
+    assert_eq!(impact.total_normal_impulse, peaks.values().sum::<f32>());
+    assert_eq!(
+        impact.max_normal_impulse,
+        peaks.values().copied().fold(0., f32::max)
+    );
+    assert!(!impact.tangent_impulse_is_accumulated);
+    let forces = w.resource::<nara_ecs::Messages<ContactForceEvent3d>>();
+    assert_eq!(forces.len(), 1);
+    let force = *forces.get_cursor().read(forces).next().unwrap();
+    assert_eq!(
+        force.total_force_magnitude,
+        impact.total_normal_impulse / STEP.as_secs_f32()
+    );
+}
+
+#[test]
+fn compound_hits_merge_only_with_the_struck_shape_pair() {
+    use super::unit_tests::{STEP, baryx_app, baryx_mut};
+    use nara_scene::spatial::Transform;
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<crate::PhysicsWorld3d>()
+        .set_gravity(Vec3::ZERO)
+        .unwrap();
+    let targets = [Vec3::X, Vec3::Y].map(|axis| {
+        (
+            PhysicsPose3d::new(axis * 2., Quat::IDENTITY),
+            Collider3d::sphere(0.5),
+        )
+    });
+    let compound = w
+        .spawn((
+            RigidBody3d::Static,
+            crate::CompoundCollider3d::new(targets).unwrap(),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let ball = w
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::IDENTITY,
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let mut physics = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<crate::PhysicsWorld3d>();
+    let backend = baryx_mut(&mut physics);
+    let state = &backend.state;
+    let world = backend.storage.world();
+    let parts = &state.bodies[&compound].collider.as_ref().unwrap().shapes;
+    let (x, y) = (parts[0], parts[1]);
+    let sphere = state.bodies[&ball].collider.as_ref().unwrap().shapes[0];
+    let pair = canonical_entity_pair(ball, compound);
+    let sign = if pair.0 == ball { 1. } else { -1. };
+    let mut scratch = ContactScratch::default();
+    // Two hit-only fixtures, with repeated callbacks in both orientations.
+    let hits = [
+        (y, sphere, 6.),
+        (sphere, x, 10.),
+        (x, sphere, 7.),
+        (sphere, y, 10.),
+    ];
+    state.reduce_telemetry(world, &mut scratch, hits.into_iter());
+    let result = scratch.telemetry[&pair];
+    assert_eq!((result.total_n, result.max_n), (20., 10.));
+    assert_eq!(result.vec_n, Vec3::new(10., 10., 0.) * sign);
+
+    // Two retained patches on X already cover its smaller Hit. The transient
+    // Y impact must leave both the resting X load and its friction unchanged.
+    let shapes = if pair.0 == ball {
+        (sphere, x)
+    } else {
+        (x, sphere)
+    };
+    let mut retained = state.shape_telemetry(world, pair, shapes);
+    for impulse in [2., 3.] {
+        retained.data.accumulate(ManifoldSample {
+            pair,
+            shapes,
+            normal: Vec3::X * sign,
+            best_point: Vec3::X,
+            deepest_point: Vec3::X,
+            best_pen: 0.1,
+            m_max_n: impulse,
+            m_total_n: impulse,
+            m_total_t: 0.5,
+        });
+    }
+    scratch
+        .by_shape
+        .insert(canonical_shape_pair(x, sphere), retained);
+    let hits = [(sphere, x, 4.), (sphere, y, 10.)];
+    state.reduce_telemetry(world, &mut scratch, hits.into_iter());
+    let result = scratch.telemetry[&pair];
+    assert_eq!(
+        (result.total_n, result.max_n, result.total_t),
+        (15., 10., 1.)
+    );
+    assert_eq!(result.vec_n, Vec3::new(5., 10., 0.) * sign);
+    assert_eq!(
+        (result.best_point, result.best_normal),
+        (Vec3::Y, Vec3::Y * sign)
     );
 }
 

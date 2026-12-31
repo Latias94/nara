@@ -311,20 +311,7 @@ impl BaryxWorld3d {
             .or_else(|| self.network.parked.get(&e));
         out.option(body.and_then(|b| b.collider.as_ref()), |out, c| {
             encode_pose(out, from_bx_pose3(c.offset.into()));
-            match &c.spec {
-                ColliderSpec::Primitive(shape) => {
-                    out.tag(0);
-                    shape.encode_geometry(out);
-                }
-                ColliderSpec::Compound(parts) => {
-                    out.tag(1);
-                    out.len_prefix(parts.parts().len());
-                    for (pose, shape) in parts.parts() {
-                        encode_pose(out, *pose);
-                        shape.encode_geometry(out);
-                    }
-                }
-            }
+            c.spec.encode_geometry(out);
             out.len_prefix(c.shapes.len());
             for sh in &c.shapes {
                 let id = *sh;
@@ -775,68 +762,5 @@ impl BaryxWorld3d {
             return Err(Invalid);
         }
         digest.try_into().map_err(|_| Invalid)
-    }
-}
-
-impl Collider3d {
-    fn encode_geometry(&self, out: &mut FixedBytes<'_>) {
-        match self {
-            Self::Cuboid { half_extents } => {
-                out.tag(0);
-                out.floats(half_extents.to_array());
-            }
-            Self::Sphere { radius } => {
-                out.tag(1);
-                out.f32(*radius);
-            }
-            Self::CapsuleY {
-                half_height,
-                radius,
-            }
-            | Self::CylinderY {
-                half_height,
-                radius,
-            } => {
-                out.tag(if matches!(self, Self::CapsuleY { .. }) {
-                    2
-                } else {
-                    3
-                });
-                out.floats([*half_height, *radius]);
-            }
-            Self::ConvexHull { points } => {
-                out.tag(4);
-                out.len_prefix(points.len());
-                for v in points.iter() {
-                    out.floats(v.to_array());
-                }
-            }
-            Self::TriMesh { vertices, indices } => {
-                out.tag(5);
-                out.len_prefix(vertices.len());
-                for v in vertices.iter() {
-                    out.floats(v.to_array());
-                }
-                out.len_prefix(indices.len());
-                for &i in indices.iter().flatten() {
-                    out.u64(i.into());
-                }
-            }
-            Self::Heightfield {
-                rows,
-                columns,
-                heights,
-                scale,
-            } => {
-                out.tag(6);
-                out.u64(*rows as u64);
-                out.u64(*columns as u64);
-                out.floats(scale.to_array());
-                out.len_prefix(heights.len());
-                for &v in heights.iter() {
-                    out.f32(v);
-                }
-            }
-        }
     }
 }
