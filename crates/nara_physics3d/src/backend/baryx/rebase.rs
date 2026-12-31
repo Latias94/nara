@@ -12,9 +12,10 @@ impl BaryxWorld3d {
                 .unwrap_or(EntityOrderKey::Runtime(e))
         };
         // Stable sort preserves per-(a, b, is_sensor) chronological enter/exit sequence.
-        self.state
-            .pending_rebase_contacts
-            .sort_by_key(|(pair, _)| (order(pair.a), order(pair.b), pair.is_sensor));
+        self.state.pending_rebase_contacts.sort_by_key(|(pair, _)| {
+            let (a, b) = (order(pair.a), order(pair.b));
+            (a.min(b), a.max(b), pair.is_sensor)
+        });
     }
 
     fn refresh_rebase_contacts(&mut self, rebased: &WorldOriginRebasePoses3d, delta: Vec3) {
@@ -75,7 +76,7 @@ impl BaryxWorld3d {
             .copied()
             .filter(|pair| {
                 if pair.is_sensor {
-                    !current_sensors.contains_key(&(pair.a, pair.b))
+                    !current_sensors.contains_key(&canonical_entity_pair(pair.a, pair.b))
                 } else {
                     let a_dyn = self
                         .state
@@ -88,7 +89,7 @@ impl BaryxWorld3d {
                         .get(&pair.b)
                         .is_some_and(|e| e.motion == RigidBodyMode::Dynamic);
                     ((!a_dyn && !b_dyn) || exempt.contains(&pair.a) != exempt.contains(&pair.b))
-                        && !current_kinematic.contains_key(&(pair.a, pair.b))
+                        && !current_kinematic.contains_key(&canonical_entity_pair(pair.a, pair.b))
                 }
             })
             .collect();

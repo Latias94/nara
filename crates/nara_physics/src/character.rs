@@ -85,7 +85,7 @@ impl CharacterPosture {
             && standing_height > crouched_height
             && crouched_height > 0.
             && speed.is_none_or(|s| s.is_finite() && s > 0.)
-            && half_remainder.abs() <= f64::from(f32::MAX) * f64::from(f32::EPSILON)
+            && half_remainder.abs() <= f64::from(standing_height) * 0.5 * f64::from(f32::EPSILON)
             && (!stand_blocked || half_remainder == 0.))
             .then_some(Self {
                 standing_height,
@@ -101,7 +101,10 @@ impl CharacterPosture {
     pub fn adjustment(self, half: f32, radius: f32, seconds: f32) -> Option<PostureAdjustment> {
         let minimum = 2.0 * radius;
         let current = 2.0 * (half + radius);
-        if !(self.standing_height.is_finite()
+        if !(half > 0.
+            && radius >= 0.
+            && self.half_remainder.abs() <= f64::from(half) * f64::from(f32::EPSILON)
+            && self.standing_height.is_finite()
             && self.standing_height > self.crouched_height
             && self.crouched_height > 0.0
             && self.crouched_height > minimum
@@ -118,6 +121,9 @@ impl CharacterPosture {
             self.standing_height
         };
         let goal = target * 0.5 - radius;
+        if goal <= 0. {
+            return None;
+        }
         let delta = f64::from(goal) - f64::from(half);
         let pending = match self.speed {
             None => delta,
@@ -130,7 +136,13 @@ impl CharacterPosture {
         // Keep the residual separate from the absolute height until rounding. Even
         // increments below the precision of an f64 sum at this height accumulate.
         let change = pending.clamp(delta.min(0.), delta.max(0.));
-        let next_half = (f64::from(half) + change) as f32;
+        // A completed descent can span more than 53 bits of dynamic range.
+        // Adding the rounded delta back to the half-height could erase the goal.
+        let next_half = if change == delta {
+            goal
+        } else {
+            (f64::from(half) + change) as f32
+        };
         Some(PostureAdjustment {
             target_height: target,
             next_half,
@@ -191,8 +203,11 @@ impl CharacterPush {
         {
             return 0.0;
         }
-        let reduced = mass / (1.0 + mass / self.character_mass);
-        let impulse = reduced * closing_speed * self.push_impulse_scale.clamp(0.0, 1.0);
+        let mass = f64::from(mass);
+        let reduced = mass / (1.0 + mass / f64::from(self.character_mass));
+        let impulse = (reduced
+            * f64::from(closing_speed)
+            * f64::from(self.push_impulse_scale.clamp(0.0, 1.0))) as f32;
         if impulse.is_finite() { impulse } else { 0.0 }
     }
 }
@@ -200,7 +215,7 @@ impl CharacterPush {
 impl FixedCheckpoint for CharacterPosture {
     const KEY: &'static str = "nara.character-posture.v2";
     fn same_fixed_state(&self, saved: &Self) -> bool {
-        self == saved
+        self == saved && self.half_remainder.to_bits() == saved.half_remainder.to_bits()
     }
     fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
         out.floats([self.standing_height, self.crouched_height]);
@@ -241,36 +256,43 @@ pub struct PendingCharacterPush<V> {
     pub push: CharacterPush,
 }
 
+impl<V: Copy> PendingCharacterPush<V> {
+    /// Execution and checkpoints must agree on the order of noncommuting impulses.
+    pub fn sort_key<K: Ord, const N: usize>(
+        self,
+        order: K,
+        to_array: impl Fn(V) -> [f32; N],
+    ) -> impl Ord {
+        let bits = |v| to_array(v).map(crate::canon_f32_bits);
+        (
+            order,
+            bits(self.local_point),
+            bits(self.direction),
+            bits(self.velocity),
+            self.push.push_dynamic_bodies,
+            crate::canon_f32_bits(self.push.character_mass),
+            self.push.max_push_mass.map(crate::canon_f32_bits),
+            crate::canon_f32_bits(self.push.push_impulse_scale),
+        )
+    }
+}
+
 /// Encodes deferred character pushes (filtered to tracked targets and canonically sorted).
 pub fn encode_pending_pushes<V: Copy, const N: usize>(
     pushes: &[PendingCharacterPush<V>],
     out: &mut FixedBytes<'_>,
     to_array: impl Fn(V) -> [f32; N],
 ) {
-    let canon_vec = |v: V| to_array(v).map(crate::canon_f32_bits);
     let mut tracked: Vec<_> = pushes
         .iter()
         .filter_map(|p| {
             let ord = out.order(p.target_entity);
-            (ord != u64::MAX).then_some((
-                (
-                    ord,
-                    canon_vec(p.local_point),
-                    canon_vec(p.direction),
-                    canon_vec(p.velocity),
-                    p.push.push_dynamic_bodies,
-                    crate::canon_f32_bits(p.push.character_mass),
-                    p.push.max_push_mass.map(crate::canon_f32_bits),
-                    crate::canon_f32_bits(p.push.push_impulse_scale),
-                ),
-                ord,
-                p,
-            ))
+            (ord != u64::MAX).then_some((ord, p))
         })
         .collect();
-    tracked.sort_unstable_by_key(|(key, ..)| *key);
+    tracked.sort_unstable_by_key(|&(ord, p)| p.sort_key(ord, &to_array));
     out.len_prefix(tracked.len());
-    for (_, ord, pending) in tracked {
+    for (ord, pending) in tracked {
         out.u64(ord);
         out.floats(to_array(pending.local_point));
         out.floats(to_array(pending.direction));
@@ -304,6 +326,32 @@ mod tests {
         state.2 = Some(-1.);
         assert!(CharacterPosture::from_snapshot(state).is_none());
     }
+    #[test]
+    fn residual_bits_and_collider_scale_gate_restore() {
+        let original = CharacterPosture::new(2., 1.);
+        assert_eq!(original.adjustment(1e30, 0., 1.).unwrap().next_half, 1.);
+        let mut state = original.snapshot().unwrap();
+        state.5 = (-0.0_f64).to_bits();
+        let other = CharacterPosture::from_snapshot(state).unwrap();
+        assert!(!original.same_fixed_state(&other));
+        let mut world = World::new();
+        let id = world.spawn_empty().id();
+        let encode = |p: CharacterPosture| {
+            let mut bytes = FixedBytes::new(&|_| None);
+            p.encode(&world, id, &mut bytes);
+            bytes.try_finish().unwrap()
+        };
+        assert_ne!(encode(original), encode(other));
+        state.5 = 1.0_f64.to_bits();
+        assert!(CharacterPosture::from_snapshot(state).is_none());
+        state.5 = 1e-7_f64.to_bits();
+        let posture = CharacterPosture::from_snapshot(state).unwrap();
+        assert!(posture.adjustment(0.1, 0.4, 0.1).is_none());
+        for (half, radius) in [(0., 0.1), (-0.1, 0.2), (1., -0.1), (f32::NAN, 0.)] {
+            assert!(original.adjustment(half, radius, 0.1).is_none());
+        }
+    }
+
     #[test]
     fn pending_writers_preempt_lower_priority_sources() {
         use PoseSource::*;
@@ -341,6 +389,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(push.impulse(1.0, 4.0), 2.0);
+        assert_eq!(
+            CharacterPush {
+                character_mass: 0.5,
+                ..push
+            }
+            .impulse(f32::MAX, 2.),
+            1.
+        );
         for invalid in [0.0, -1.0, f32::INFINITY, f32::NAN] {
             assert_eq!(push.impulse(invalid, 1.0), 0.0);
             assert_eq!(push.impulse(1.0, invalid), 0.0);

@@ -24,8 +24,9 @@ pub use character::{
 pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
 pub use contacts::{
     ActiveShapePairs, ContactForceEvent, ContactLifecycle, ContactManifold, ContactPoint, HitRank,
-    canonical_entity_pair, drain_contact_transitions, encode_active_contacts,
+    TrackedPair, canonical_entity_pair, drain_contact_transitions, encode_active_contacts,
     encode_contact_transitions, merge_contacts, nearest_hit, normalize_forces,
+    tracked_contact_pairs,
 };
 pub use interpolation::{collect_writeback_candidates, commit_pose, interpolation_weight};
 pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};
@@ -56,7 +57,7 @@ pub fn baryx_equivalent_damping(damping: f32, dt: f32, substeps: u32) -> f32 {
     let n = f64::from(substeps);
     let dt64 = f64::from(dt);
     let d64 = f64::from(damping);
-    let per_substep = (n / dt64) * ((1.0 + d64 * dt64).powf(1.0 / n) - 1.0);
+    let per_substep = (n / dt64) * ((d64 * dt64).ln_1p() / n).exp_m1();
     if per_substep.is_finite() && per_substep >= 0.0 {
         per_substep as f32
     } else {
@@ -128,6 +129,36 @@ pub fn has_finite_squared_length<const N: usize>(components: [f32; N]) -> bool {
         .is_finite()
 }
 
+// Directed rounding for one projected endpoint. The fused residual has the
+// sign of the product error unless it underflows. Enclose tiny products even
+// when that residual rounds to zero. Unit axes and zero products are exact.
+fn project_up(base: f64, scale: f64, endpoint: f32) -> f64 {
+    let x = f64::from(endpoint);
+    let mut term = scale * x;
+    if scale.abs() != 1.
+        && x != 0.
+        && scale != 0.
+        && (!term.is_finite()
+            || term.abs() < f64::MIN_POSITIVE / f64::EPSILON
+            || scale.mul_add(x, -term) > 0.)
+    {
+        term = term.next_up();
+    }
+    // FastTwoSum recovers the exact addition error for finite sums when the
+    // larger operand comes first. Only an underestimate needs widening.
+    let (large, small) = if base.abs() >= term.abs() {
+        (base, term)
+    } else {
+        (term, base)
+    };
+    let sum = large + small;
+    if !sum.is_finite() || small > sum - large {
+        sum.next_up()
+    } else {
+        sum
+    }
+}
+
 /// Transforms local bounds by the supplied world basis columns and rounds each
 /// endpoint outward. Projecting endpoints avoids cancellation in center ± half-size.
 #[must_use]
@@ -141,10 +172,12 @@ pub fn transformed_aabb<const N: usize>(
     let mut upper = lower;
     for ((column, min), max) in basis.into_iter().zip(mins).zip(maxs) {
         for (axis, scale) in column.into_iter().enumerate() {
-            let a = scale * f64::from(min);
-            let b = scale * f64::from(max);
-            lower[axis] += a.min(b);
-            upper[axis] += a.max(b);
+            if scale == 0.0 {
+                continue;
+            }
+            let (lo, hi) = if scale < 0.0 { (max, min) } else { (min, max) };
+            lower[axis] = -project_up(-lower[axis], -scale, lo);
+            upper[axis] = project_up(upper[axis], scale, hi);
         }
     }
     let round_up = |x: f64| {
@@ -295,4 +328,50 @@ mod param_hygiene {
         let _builder = PBuilder(nara_ecs::bevy_ecs::system::ParamBuilder);
         let _read = |p: P<'_, u32>| *p.0;
     }
+}
+
+#[test]
+fn tiny_damping_survives_subdivision() {
+    assert_eq!(baryx_equivalent_damping(1e-14, 1.0 / 60.0, 4), 1e-14);
+    assert_eq!(baryx_equivalent_damping(-1., 0.1, 4), -1.);
+    assert_eq!(baryx_equivalent_damping(2., 0., 4), 2.);
+}
+
+#[test]
+fn projected_bounds_enclose_exact_integer_corners_after_cancellation() {
+    // Integer arithmetic keeps every low bit that a binary64 partial sum loses.
+    for h in [1_i128 << 54, 1 << 60, 1 << 100] {
+        let basis = [[1, -1, 3], [-h, h, -h], [0, 0, -2]];
+        let (lo, hi) = transformed_aabb(
+            [1., 1., -3.],
+            [2., 1., 4.],
+            [h as f32, -h as f32, h as f32],
+            basis.map(|col| col.map(|x| x as f64)),
+        );
+        for x in [1, 2] {
+            for z in [-3, 4] {
+                let mut exact = [h, -h, h];
+                for (col, value) in basis.into_iter().zip([x, 1, z]) {
+                    for i in 0..3 {
+                        exact[i] += col[i] * value;
+                    }
+                }
+                for i in 0..3 {
+                    assert!(lo[i] <= exact[i] as f32 && hi[i] >= exact[i] as f32);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_axis_projection_does_not_admit_the_next_float() {
+    let bounds = transformed_aabb([-0.1, -1.], [1., 1.], [0., 2.], [[1., 0.], [0., -1.]]);
+    assert_eq!(bounds, ([-0.1, 1.], [1., 3.]));
+    // A low product bit lost in binary64 must survive cancellation.
+    let base = -(1.0_f64.next_up() + f64::from(f32::EPSILON));
+    let up = project_up(base, 1.0_f64.next_up(), 1.0_f32.next_up());
+    assert!(up >= f64::EPSILON * f64::from(f32::EPSILON));
+    let tiny = project_up(0., f64::from_bits(1), 0.25);
+    assert!(tiny > 0.);
 }

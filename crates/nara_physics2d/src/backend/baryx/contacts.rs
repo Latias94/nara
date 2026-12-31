@@ -1,5 +1,6 @@
 use super::one_way::OneWayShape;
 use super::*;
+use nara_physics::canonical_entity_pair;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContactSource {
@@ -110,6 +111,7 @@ impl ManifoldSample {
 
 #[derive(Default)]
 pub(super) struct ContactScratch {
+    pub(super) retiring: EntityHashSet,
     samples: Vec<ManifoldSample>,
     sample_by_shape: HashMap<ShapePairKey2d, usize>,
     force_pairs: Vec<((Entity, Entity), PairForceAccum2d)>,
@@ -118,6 +120,16 @@ pub(super) struct ContactScratch {
 }
 
 impl BaryxWorld2d {
+    pub(super) fn flush_contact_retirements(&mut self) {
+        let retiring = &mut self.scratch.contacts.retiring;
+        self.state.active_contacts.retire_entities(
+            retiring,
+            &mut self.state.active_shape_pairs,
+            &mut self.state.pending_rebase_contacts,
+        );
+        retiring.clear();
+    }
+
     pub(super) fn is_sensor_entity(&self, e: Entity) -> bool {
         self.state.is_sensor_entity(e)
     }
@@ -224,7 +236,7 @@ impl BaryxWorld2d {
         contacts.clear();
         for pair in self.state.active_contacts.values() {
             if pair.a == entity || pair.b == entity {
-                contacts.push(*pair);
+                contacts.push(pair.ordered_by(|e| self.body_order_key(e)));
             }
         }
         contacts.sort_unstable_by_key(|pair| {
@@ -234,10 +246,6 @@ impl BaryxWorld2d {
                 pair.is_sensor,
             )
         });
-    }
-
-    pub(super) fn close_contacts_for(&mut self, entity: Entity) {
-        self.close_contacts_matching(entity, |_, _| true);
     }
 
     pub(super) fn close_contacts_matching(
@@ -378,11 +386,8 @@ impl BaryxWorldState2d {
             {
                 return;
             }
-            let (a, b, sign) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb, 1.0)
-            } else {
-                (eb, ea, -1.0)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
+            let sign = if a == ea { 1.0 } else { -1.0 };
             let normal = from_bx_vec2(m.normal) * sign;
             let Some(mut sample) = ManifoldSample::from_manifold(
                 (a, b),
@@ -430,10 +435,11 @@ impl BaryxWorldState2d {
             {
                 continue;
             }
-            let (a, b, sa, sb) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb, shape_a, shape_b)
+            let (a, b) = canonical_entity_pair(ea, eb);
+            let (sa, sb) = if ea == a {
+                (shape_a, shape_b)
             } else {
-                (eb, ea, shape_b, shape_a)
+                (shape_b, shape_a)
             };
             let Some((point, normal)) = self.separated_hit_geometry(world, (a, b), (sa, sb)) else {
                 continue;
@@ -452,7 +458,15 @@ impl BaryxWorldState2d {
             });
         }
         // Stable part order resolves equal penetration and peak impulses, and fixes floating-point addition order.
-        samples.sort_unstable_by_key(|s| (s.pair, s.parts));
+        samples.sort_by_key(|s| {
+            let (a, b) = s.pair;
+            let parts = if self.body_order_key(a) <= self.body_order_key(b) {
+                s.parts
+            } else {
+                (s.parts.1, s.parts.0)
+            };
+            (s.pair, parts)
+        });
         for &ManifoldSample {
             pair: (a, b),
             point: best_point,
@@ -514,11 +528,7 @@ impl BaryxWorldState2d {
             if ea == eb {
                 continue;
             }
-            let (a, b) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb)
-            } else {
-                (eb, ea)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
             let shape_pair = canonical_shape_pair_2d(ev.shape_a, ev.shape_b);
             let (point, normal, penetration) =
                 manifold_geom.get(&(a, b)).copied().unwrap_or_else(|| {
@@ -589,11 +599,7 @@ impl BaryxWorldState2d {
             if ea == eb {
                 continue;
             }
-            let (a, b) = if self.body_order_key(ea) <= self.body_order_key(eb) {
-                (ea, eb)
-            } else {
-                (eb, ea)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
             let shape_pair = canonical_shape_pair_2d(ev.sensor_shape, ev.visitor_shape);
             if ev.entered {
                 if !self.active_shape_pairs.begin_pair(a, b, true, shape_pair) {
@@ -681,10 +687,17 @@ impl BaryxWorldState2d {
         if dt > 0.0 {
             let force_pairs = &mut scratch.force_pairs;
             force_pairs.clear();
-            force_pairs.extend(scratch.active_forces.drain());
-            force_pairs.sort_unstable_by_key(|&((a, b), _)| {
-                (self.body_order_key(a), self.body_order_key(b), a, b)
-            });
+            force_pairs.extend(scratch.active_forces.drain().map(|((a, b), mut sample)| {
+                if self.body_order_key(a) > self.body_order_key(b) {
+                    sample.strongest_normal = -sample.strongest_normal;
+                    sample.force_vec = -sample.force_vec;
+                    ((b, a), sample)
+                } else {
+                    ((a, b), sample)
+                }
+            }));
+            force_pairs
+                .sort_by_key(|&((a, b), _)| (self.body_order_key(a), self.body_order_key(b), a, b));
             for ((a, b), accum) in force_pairs.drain(..) {
                 if accum.max_n > 0.0 {
                     messages.impacts.write(ImpactEvent2d {

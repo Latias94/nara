@@ -35,6 +35,7 @@ impl BaryxWorld3d {
         self.scratch.area_events.clear();
         let mut advance = || {
             self.sync_dirty_bodies(settings, bodies, dirty, ancestors, joints, visited);
+            self.flush_contact_retirements();
             #[cfg(feature = "reelback")]
             if self.failure.is_some() {
                 return Ok(());

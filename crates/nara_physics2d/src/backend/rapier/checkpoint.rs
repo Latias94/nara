@@ -75,16 +75,16 @@ impl RapierWorld2d {
         out.flag(self.custom_gravity);
         out.floats(self.gravity().to_array());
         out.f32(self.pixels_per_meter());
-        let transitions: Vec<_> = self
-            .pending_rebase_contacts
-            .iter()
-            .map(|&(pair, started)| (pair.ordered_by(|e| out.order(e)), started))
-            .collect();
-        nara_physics::encode_contact_transitions(&transitions, out, |v| v.to_array());
+        nara_physics::encode_contact_transitions(&self.pending_rebase_contacts, out, |v| {
+            v.to_array()
+        });
         nara_physics::encode_active_contacts(&self.active_contacts, out, |v| v.to_array());
         self.one_way.encode(&self.native.colliders, out);
         self.areas.encode(out);
         for &e in entities {
+            if out.order(e) == u64::MAX {
+                continue;
+            }
             let joint = self.joints.get(&e);
             out.option(
                 joint.and_then(|entry| self.native.impulse_joints.get(entry.handle)),
@@ -159,24 +159,26 @@ impl RapierWorld2d {
                 });
             });
         }
-        let id = |handle| {
-            self.collider_entities
-                .get(&handle)
-                .map(|&e| out.order(e))
-                .unwrap_or(u64::MAX)
-        };
-        let mut pairs: Vec<_> = self
-            .native
-            .narrow_phase
-            .contact_pairs()
-            .filter_map(|pair| {
-                let (a, b) = (id(pair.collider1), id(pair.collider2));
-                (a != u64::MAX && b != u64::MAX).then_some(((a.min(b), a.max(b)), a > b, pair))
-            })
-            .collect();
-        pairs.sort_unstable_by_key(|p| p.0);
+        let pairs = nara_physics::tracked_contact_pairs(
+            out,
+            self.native.narrow_phase.contact_pairs().filter_map(|pair| {
+                Some((
+                    self.collider_entity(pair.collider1)?,
+                    self.collider_entity(pair.collider2)?,
+                    false,
+                    pair,
+                ))
+            }),
+        );
         out.len_prefix(pairs.len());
-        for ((a, b), flipped, pair) in pairs {
+        for nara_physics::TrackedPair {
+            lo: a,
+            hi: b,
+            flipped,
+            value: pair,
+            ..
+        } in pairs
+        {
             out.u64(a);
             out.u64(b);
             for manifolds in [pair.manifolds(), pair.solver_manifolds()] {
