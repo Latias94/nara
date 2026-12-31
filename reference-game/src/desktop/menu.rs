@@ -77,6 +77,7 @@ pub(super) struct MenuFlow {
     note: String,
     volume_previews: [Option<(TransactionId, f32)>; 2],
     save_warnings: super::storage::SaveWarnings,
+    projected_settings: Option<Settings>,
     sync_view: bool,
     clock: FlightClock,
     resume_layer: Option<InputContextToken>,
@@ -113,6 +114,7 @@ impl MenuFlow {
             note: String::new(),
             volume_previews: [None; 2],
             save_warnings: Default::default(),
+            projected_settings: None,
             sync_view: false,
             clock: FlightClock::default(),
             resume_layer: None,
@@ -306,7 +308,10 @@ impl MenuFlow {
             InputCaptureResult::Captured(input) => {
                 let result = world.resource_mut::<Settings>().rebind(slot, input);
                 match result {
-                    Ok(()) => self.set_note("Binding updated."),
+                    Ok(()) => {
+                        settings::record_edits(world);
+                        self.set_note("Binding updated.");
+                    }
                     Err(error) => self.set_note(error.to_string()),
                 }
             }
@@ -341,6 +346,7 @@ impl MenuFlow {
                         && let Some(canonical) =
                             control.apply(&mut world.resource_mut::<Settings>(), value)
                     {
+                        settings::record_edits(world);
                         view.accept_write(world, &event.action, action, canonical);
                         self.sync_view = true;
                     }
@@ -430,6 +436,7 @@ impl MenuFlow {
             }
             (Screen::Settings(_), "reset-defaults") => {
                 world.resource_mut::<Settings>().reset_bindings();
+                settings::record_edits(world);
                 self.set_note("Default bindings restored.");
             }
             (Screen::Settings(_), binding) if self.capture.is_none() => {
@@ -488,12 +495,18 @@ impl MenuFlow {
                 );
             }
         }
+        if matches!(self.screen, Screen::Settings(_))
+            && self.projected_settings.as_ref() != Some(world.resource::<Settings>())
+        {
+            self.sync_view = true;
+        }
         if std::mem::take(&mut self.sync_view)
             && let Some(view) = &self.view
         {
             let settings = world.resource::<Settings>().clone();
             let note = self.note.as_str();
             view.sync(world, &settings, note, self.capture)?;
+            self.projected_settings = Some(settings);
         }
         Ok(())
     }

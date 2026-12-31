@@ -57,12 +57,29 @@ fn glyph_budget(budget: RenderMemoryBudget) -> u64 {
     (budget.resolved_sampled_image_budget_bytes() / 32).min(32 << 20)
 }
 
+#[derive(Resource)]
+struct GlyphBudget(u64);
+
+// Adapter selection and device recovery can both change the effective budget.
+// The store has a fixed limit. Wait for the last submission to retire before
+// replacing it, so a store switch never cancels a live encoder lease.
+pub(super) fn sync_budget(world: &mut World) {
+    let bytes = glyph_budget(RenderMemoryBudget::effective(world));
+    if world
+        .get_resource::<GlyphBudget>()
+        .is_some_and(|old| old.0 == bytes)
+        || world
+            .get_resource::<GlyphResidencyCache>()
+            .is_some_and(|cache| cache.metrics().active_submissions != 0)
+    {
+        return;
+    }
+    world.insert_resource(GlyphResidencyCache::new(bytes));
+    world.insert_resource(GlyphBudget(bytes));
+}
+
 pub(super) fn install_world_text(world: &mut World) -> Result<(), Box<dyn Error>> {
-    let budget = world
-        .get_resource::<RenderMemoryBudget>()
-        .copied()
-        .unwrap_or_default();
-    world.insert_resource(GlyphResidencyCache::new(glyph_budget(budget)));
+    sync_budget(world);
     let metrics = parse_bmfont(include_bytes!("gate.fnt"))?;
     let mut pages = Vec::new();
     for rows in SIGN_PAGES {

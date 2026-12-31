@@ -1,3 +1,4 @@
+mod recovery;
 use std::{fs, time::Duration};
 
 use nara::{
@@ -12,6 +13,12 @@ use nara::{
 
 use super::*;
 use crate::{audio::ARRIVAL_BUS, campaign::SaveSnapshot};
+
+fn checkpoint_edits(edited: &Settings, saved: &Settings) -> SettingsSnapshot {
+    let mut edits = Edits::default();
+    edits.record(saved, edited, 1);
+    SettingsSnapshot::checkpoint(edited, edits)
+}
 
 fn key_slot(action: ControlAction) -> BindingSlot {
     BindingSlot {
@@ -183,8 +190,9 @@ fn settings_remain_unsaved_until_the_matching_operation_receipt() {
             .as_ref()
             .unwrap()
             .master,
-        0.25
+        world.resource::<SettingsStorage>().dirty.master
     );
+    assert_ne!(world.resource::<SettingsStorage>().dirty.master, 0);
 
     // Saving was requested for master only. Later live edits remain dirty after acknowledgement.
     world.resource_mut::<Settings>().sfx = 0.5;
@@ -475,7 +483,7 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
         .save(SAVE_SLOT, &SettingsSnapshot::from(&remote))
         .unwrap();
 
-    slot.checkpoint_blocking(SettingsSnapshot::checkpoint(&edited, &saved, None))
+    slot.checkpoint_blocking(checkpoint_edits(&edited, &saved))
         .unwrap();
     let edited = slot.snapshot().unwrap().clone().into_settings();
     assert_eq!(edited.master, 0.25);
@@ -577,7 +585,7 @@ fn damaged_entry_keeps_sparse_swap_and_accessibility_settings() {
             InputBinding::Key(KeyCode::KeyF),
         )
         .unwrap();
-    let checkpoint = SettingsSnapshot::checkpoint(&edited, &Settings::default(), None);
+    let checkpoint = checkpoint_edits(&edited, &Settings::default());
     assert_eq!(
         SettingsSnapshot::merge(&checkpoint, &SettingsSnapshot::from(&remote)).into_settings(),
         edited
@@ -676,10 +684,73 @@ fn quality_round_trips_independently_of_confirm_and_merges_live_edits() {
         ..baseline.clone()
     };
     let merged = SettingsSnapshot::merge(
-        &SettingsSnapshot::checkpoint(&edited, &baseline, None),
+        &checkpoint_edits(&edited, &baseline),
         &SettingsSnapshot::from(&remote),
     )
     .into_settings();
     assert!(merged.muted);
     assert_eq!(merged.quality, edited.quality);
+}
+
+#[test]
+fn quality_budgets_arena_shadows_independently_of_bloom() {
+    use crate::arena::{Actor, SceneActor};
+    use nara::{prelude::Visibility, render2d::lighting::LightShadow2d};
+    let mut world = World::new();
+    let camera = world.spawn(super::super::world::ArenaCamera).id();
+    for role in [Actor::Pilot, Actor::Gate, Actor::Cell(0), Actor::Drone(0)] {
+        world.spawn((
+            SceneActor {
+                role,
+                rotation: 0.,
+                visibility: Visibility::Inherited,
+            },
+            LightShadow2d::default(),
+        ));
+    }
+    install(&mut world, None).unwrap();
+    for bloom in [true, false] {
+        for (count, tier) in RenderQualityTier::ALL.into_iter().enumerate() {
+            let mut settings = world.resource_mut::<Settings>();
+            settings.quality = tier;
+            settings.bloom = bloom;
+            apply(&mut world).unwrap();
+            assert_eq!(world.get::<BloomSettings>(camera).is_some(), bloom);
+            assert_eq!(
+                world
+                    .query::<&LightShadow2d>()
+                    .iter(&world)
+                    .filter(|s| s.casts_shadows)
+                    .count(),
+                count
+            );
+        }
+    }
+}
+
+#[test]
+fn verified_identical_checkpoint_releases_only_the_submitted_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SaveStore::in_dir(directory.path());
+    store
+        .save(SAVE_SLOT, &SettingsSnapshot::from(&Settings::default()))
+        .unwrap();
+    let mut world = World::new();
+    install(&mut world, Some(store)).unwrap();
+    world.resource_mut::<Settings>().quality = RenderQualityTier::Low;
+    apply(&mut world).unwrap();
+    world.resource_mut::<Settings>().quality = RenderQualityTier::High;
+    save(&mut world).unwrap();
+    world.resource_mut::<Settings>().muted = true;
+    flush_settings_save(&mut world);
+    let storage = world.resource::<SettingsStorage>();
+    assert_eq!(storage.dirty.quality, 0);
+    assert_ne!(storage.dirty.muted, 0);
+    assert!(storage.submitted.is_none());
+    assert!(
+        world
+            .resource::<ManagedSaveSlot<SettingsSnapshot>>()
+            .last_receipt()
+            .is_none()
+    );
 }

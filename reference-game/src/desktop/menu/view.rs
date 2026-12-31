@@ -296,6 +296,21 @@ impl View {
         let Some(mut document) = ui.document_mut(self.id) else {
             return Ok(());
         };
+        if !retry
+            && document
+                .tree()
+                .focused()
+                .is_some_and(|node| document.tree().key(node) == Some("retry-save"))
+        {
+            let fallback = match self.page {
+                Page::Title => "new-run",
+                Page::Settings => "back",
+                Page::Paused => "resume",
+                Page::Result { .. } => "title",
+            };
+            let target = document.tree().find_by_key(document.root(), fallback);
+            document.set_focus(target);
+        }
         let data = document.data_mut();
         set(data, "menu.note", UiValue::Str(note.into()));
         set(data, "menu.save_notice", UiValue::Str(message.into()));

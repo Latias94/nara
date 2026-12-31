@@ -203,6 +203,16 @@ fn settle_immediate_writes(
                     .take(CALLSIGN_MAX_CHARS)
                     .collect::<String>();
                 (None, UiValue::Str(text.into()))
+            } else if control == SettingControl::Quality {
+                let UiValue::I64(index) = value else {
+                    return None;
+                };
+                let tier =
+                    nara::render_data::RenderQualityTier::ALL.get(usize::try_from(*index).ok()?)?;
+                (
+                    Some(controls.edit_key_for_action(action)?),
+                    UiValue::I64(*tier as i64),
+                )
             } else {
                 if control != SettingControl::Intensity {
                     control.volume()?;

@@ -1,7 +1,7 @@
 use super::{
-    RenderQualityTier, Settings,
+    Edits, RenderQualityTier, Settings,
     controls::{BUTTONS, BindingSlot, Bindings, CONTROL_COUNT, KEYS, menu_control},
-    merge_settings_edits, unit_gain,
+    unit_gain,
 };
 use nara::{
     input::*,
@@ -207,9 +207,7 @@ pub(in crate::desktop) struct SettingsSnapshot {
     preferences: u8,
     input_override_records: Vec<OverrideRecord>,
     #[schema(skip)]
-    baseline: Option<Settings>,
-    #[schema(skip)]
-    previous: Option<Settings>,
+    pub(super) edits: Option<Edits>,
 }
 impl From<&Settings> for SettingsSnapshot {
     fn from(s: &Settings) -> Self {
@@ -234,36 +232,25 @@ impl From<&Settings> for SettingsSnapshot {
             input_override_records: BindingSlot::all()
                 .filter_map(|slot| OverrideRecord::new(slot, s.binding(slot)))
                 .collect(),
-            baseline: None,
-            previous: None,
+            edits: None,
         }
     }
 }
 impl SettingsSnapshot {
-    pub(super) fn checkpoint(
-        edited: &Settings,
-        baseline: &Settings,
-        previous: Option<&Settings>,
-    ) -> Self {
+    pub(super) fn checkpoint(edited: &Settings, edits: Edits) -> Self {
         Self {
-            baseline: Some(baseline.clone()),
-            previous: previous.cloned(),
+            edits: Some(edits),
             ..Self::from(edited)
         }
     }
 
     pub(super) fn merge(local: &Self, remote: &Self) -> Self {
-        let Some(baseline) = &local.baseline else {
+        let Some(edits) = local.edits else {
             return local.clone();
         };
         let mut edited = local.clone().into_settings();
-        merge_settings_edits(
-            &mut edited,
-            baseline,
-            local.previous.as_ref(),
-            &remote.clone().into_settings(),
-        );
-        Self::from(&edited)
+        edits.absorb(&mut edited, &remote.clone().into_settings());
+        Self::checkpoint(&edited, edits)
     }
 
     pub(in crate::desktop) fn into_settings(self) -> Settings {

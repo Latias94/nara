@@ -55,8 +55,12 @@ pub(super) fn restore_saves(app: &mut App) -> Result<(), Box<dyn std::error::Err
 pub(super) fn retry_access<T: nara::reflect::Schema>(slot: &mut ManagedSaveSlot<T>) {
     use std::task::{Context, Poll, Waker};
     let mut retry = std::pin::pin!(slot.retry_access());
-    if let Poll::Ready(Err(error)) = retry.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        eprintln!("Night Relay could not restore storage access: {error}");
+    match retry.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        // Repeated input can coalesce a newer checkpoint behind the active probe.
+        Poll::Pending | Poll::Ready(Ok(()) | Err(SaveError::SlotBusy)) => {}
+        Poll::Ready(Err(error)) => {
+            eprintln!("Night Relay could not restore storage access: {error}");
+        }
     }
 }
 

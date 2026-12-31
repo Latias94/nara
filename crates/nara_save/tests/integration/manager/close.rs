@@ -211,6 +211,67 @@ fn polling_does_not_hide_rejection_from_flush_or_close() {
 }
 
 #[test]
+fn acknowledging_quota_requires_a_successful_replacement_for_clean_close() {
+    for retry in [false, true] {
+        let backend = MemorySaveBackend::default();
+        let mut slot = DesktopSaveSlot::with_store_blocking(
+            config(),
+            SaveStore::with_backend(backend.clone()),
+        );
+        backend
+            .fail_next_commit(MemorySaveFault::QuotaExceeded)
+            .unwrap();
+        slot.checkpoint(Progress::new(1, 0)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while slot.has_pending_write() {
+            slot.poll(Duration::ZERO);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(slot.acknowledge_quota_rejection());
+        assert!(!slot.acknowledge_quota_rejection());
+        assert!(matches!(
+            slot.request_state(),
+            SaveRequestState::Rejected(_)
+        ));
+        if retry {
+            slot.checkpoint(Progress::new(2, 1)).unwrap();
+        }
+        let mut app = App::new();
+        app.register_save_slot_close(|slot: &mut DesktopSaveSlot<Progress, MemorySaveBackend>| {
+            Some(slot)
+        })
+        .unwrap();
+        app.insert_resource(slot).unwrap();
+        let result = RuntimeInstance::start(app).unwrap().finish();
+        if retry {
+            result.unwrap();
+            assert_eq!(
+                SaveStore::with_backend(backend)
+                    .load::<Progress>("progress")
+                    .unwrap(),
+                Progress::new(2, 1)
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .close_evidence()
+                    .causes()
+                    .iter()
+                    .any(|cause| matches!(
+                        cause,
+                        RuntimeCloseCause::ParticipantError {
+                            code: "save-rejected",
+                            ..
+                        }
+                    ))
+            );
+        }
+    }
+}
+
+#[test]
 fn indeterminate_import_is_reported_without_blind_retry() {
     let backend = MemorySaveBackend::default();
     let mut slot =

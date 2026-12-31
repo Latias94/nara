@@ -29,6 +29,50 @@ use nara_cook::{
 use super::*;
 
 #[test]
+fn late_adapter_budget_and_recovery_wait_for_active_glyph_leases() {
+    let mut world = World::new();
+    sync_budget(&mut world);
+    let initial = world.resource::<GlyphResidencyCache>().clone();
+    let mut adapter = nara::render_core::gpu::ResolvedRenderConfig::for_world(&world);
+    adapter.memory = RenderMemoryBudget::wasm_standard();
+    world.insert_resource(adapter);
+    sync_budget(&mut world);
+    let balanced = world.resource::<GlyphResidencyCache>().clone();
+    assert!(!initial.same_store(&balanced));
+    assert_eq!(world.resource::<GlyphBudget>().0, 6 << 20);
+    let ticket = GlyphSubmissionId {
+        epoch: 1,
+        serial: 1,
+    };
+    let key = GlyphCacheKey::new([3; 32].into(), 1, GlyphRasterLane::BitmapFont, 7., 0).unwrap();
+    let page = balanced
+        .lock()
+        .insert_dynamic_page(&[key], 4 << 20)
+        .unwrap();
+    balanced.pin_page_for_submission(page, ticket).unwrap();
+    adapter.memory = RenderMemoryBudget::wasm_constrained();
+    world.insert_resource(adapter);
+    sync_budget(&mut world);
+    assert!(
+        world
+            .resource::<GlyphResidencyCache>()
+            .same_store(&balanced)
+    );
+    assert_eq!(balanced.metrics().pinned_bytes, 4 << 20);
+    balanced.retire_submission(ticket);
+    balanced.invalidate_for_device_recovery();
+    sync_budget(&mut world);
+    let compact = world.resource::<GlyphResidencyCache>().clone();
+    assert!(!compact.same_store(&balanced));
+    assert_eq!(
+        compact.lock().insert_dynamic_page(&[key], 4 << 20),
+        Err(GlyphResidencyError::Budget)
+    );
+    sync_budget(&mut world);
+    assert!(world.resource::<GlyphResidencyCache>().same_store(&compact));
+}
+
+#[test]
 fn gate_sign_uses_both_bitmap_pages_and_retires_in_flight_glyphs() {
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
@@ -312,6 +356,69 @@ fn callsign_shards_are_deferred_and_fit_both_web_budgets() {
         block_on(tight.request_segment(shard, &cancel)),
         Err(SegmentError::Budget { .. })
     ));
+}
+
+#[cfg(all(feature = "source", feature = "schema"))]
+#[test]
+fn shipped_campaign_boot_loads_both_primary_faces_under_each_web_budget() {
+    let project = stage_campaign().unwrap();
+    assert_eq!(
+        fs::read(project.path().join("nara.toml")).unwrap(),
+        include_bytes!("../../../nara.toml")
+    );
+    let report = cook_project_with_importers(
+        project.path(),
+        ProjectTrust::Untrusted,
+        DeliveryImporters::from(default_importers().unwrap()),
+        || false,
+        |_| {},
+    )
+    .unwrap()
+    .segmented
+    .unwrap();
+    let manifest = AssetBuildManifest::decode(&fs::read(&report.manifest).unwrap()).unwrap();
+    let fonts =
+        [NOTO_SANS_SC, NOTO_SANS_JP].map(|id| AssetProductRef::primary(id.parse().unwrap()));
+    let entry = AssetProductRef::primary(crate::campaign::Sector::One.asset().unwrap());
+    for product in [entry, fonts[0], fonts[1]] {
+        assert_eq!(manifest.index()[&product].segment, SegmentId::BOOT);
+    }
+    for budget in [
+        SegmentBudgetConfig::wasm_standard(),
+        SegmentBudgetConfig::wasm_constrained(),
+    ] {
+        let loader = SegmentedAssetBackend::new(
+            manifest.clone(),
+            LocalPacks {
+                root: report.manifest.parent().unwrap().to_owned(),
+                corrupt: None,
+            },
+            budget,
+        );
+        block_on(loader.request_segment(SegmentId::BOOT, &SegmentCancellation::default())).unwrap();
+        for (product, record) in manifest.index() {
+            if record.segment == SegmentId::BOOT {
+                assert!(
+                    loader
+                        .read_product_shared(*product, None)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+        let bytes = loader.budget_used(SegmentMemory::ResidentOutput);
+        assert!(bytes > 0 && bytes <= budget.resident_output_bytes);
+        let faces = fonts.map(|font| {
+            let bytes = loader
+                .read_resident(font, Some(NpakEntryKind::Font))
+                .unwrap()
+                .bytes;
+            FontFace::from_bytes(bytes, 0).unwrap()
+        });
+        for (face, text) in faces.iter().zip(["夜间中继", "ひらがなカタカナ𠮷"]) {
+            super::tests::assert_callsign_glyphs(&faces, text, face.bytes.as_slice());
+        }
+    }
 }
 
 #[cfg(all(feature = "source", feature = "schema"))]

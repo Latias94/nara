@@ -407,6 +407,7 @@ fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(
             .chain()
             .in_set(SpatialSet::StartupReady),
     )?
+    .add_systems(First, fonts::sync_budget)?
     .add_systems(FrameIntent, controls)?
     .add_systems(Update, world::update_fade)?
     .add_systems(

@@ -1070,3 +1070,169 @@ fn retry_save_click_persists_both_live_snapshots_and_clears_only_settled_warning
             .is_none()
     );
 }
+
+#[test]
+fn same_batch_quality_steps_read_back_each_committed_index() {
+    use NavDirection::{Left, Right};
+    use nara::render_data::RenderQualityTier;
+    for pad in [false, true] {
+        for (second, expected) in [
+            (Left, RenderQualityTier::Low),
+            (Right, RenderQualityTier::High),
+        ] {
+            let (mut app, id, mut schedule) = settings_menu();
+            let world = app.world_mut().unwrap();
+            let commits = publish_input_batch(world, id, |doc| {
+                doc.set_focus(Some(node(doc, "quality")));
+                if pad {
+                    vec![
+                        gamepad_confirm(SeatId::PRIMARY),
+                        gamepad_navigate(SeatId::PRIMARY, Left),
+                        gamepad_navigate(SeatId::PRIMARY, second),
+                        gamepad_cancel(SeatId::PRIMARY),
+                    ]
+                } else {
+                    vec![
+                        key_down(KeyCode::Arrow(Left)),
+                        key_down(KeyCode::Arrow(second)),
+                    ]
+                }
+            });
+            assert_eq!(commits, [UiValue::I64(1), UiValue::I64(expected as i64)]);
+            schedule.run(world);
+            assert_eq!(world.resource::<Settings>().quality, expected);
+            assert_eq!(*world.resource::<RenderQualityTier>(), expected);
+        }
+    }
+}
+
+#[test]
+fn remote_quality_refreshes_the_mounted_picker_without_input() {
+    use nara::{render_data::RenderQualityTier, save::prelude::*};
+    let (mut app, id, mut schedule) = settings_menu();
+    let world = app.world_mut().unwrap();
+    schedule.run(world);
+    let offset = {
+        let mut ui = world.non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(id).unwrap();
+        prepare(&mut doc);
+        scroll_settings(&mut doc, 1500.0);
+        prepare(&mut doc);
+        click(&mut doc, "callsign", 0.5);
+        doc.dispatch(InputEvent::ImePreedit {
+            text: "relay".into(),
+            selection_utf16: Some(Utf16Range::new(5, 5)),
+        });
+        prepare(&mut doc);
+        assert!(
+            doc.tree()
+                .marked_range_utf16(node(&doc, "callsign"))
+                .is_some()
+        );
+        assert_eq!(
+            value(doc.data(), "settings.quality"),
+            Some(&UiValue::I64(2))
+        );
+        doc.tree().scroll_offset(node(&doc, "settings-scroll"))
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let store = SaveStore::in_dir(directory.path());
+    let mut remote = world.resource::<Settings>().clone();
+    remote.quality = RenderQualityTier::Ultra;
+    store
+        .save(
+            game_settings::SAVE_SLOT,
+            &game_settings::SettingsSnapshot::from(&remote),
+        )
+        .unwrap();
+    world.insert_resource(ManagedSaveSlot::with_store(
+        game_settings::save_config().unwrap(),
+        store,
+    ));
+    world.init_resource::<nara::prelude::RealTime>();
+    let start = std::time::Instant::now();
+    while world.resource::<Settings>().quality != remote.quality {
+        game_settings::poll_save(world).unwrap();
+        assert!(start.elapsed().as_secs() < 5);
+        std::thread::yield_now();
+    }
+    schedule.run(world);
+    assert_eq!(world.resource::<Settings>().master, 0.5);
+    let mut ui = world.non_send_mut::<Ui>();
+    let mut doc = ui.document_mut(id).unwrap();
+    prepare(&mut doc);
+    assert_eq!(
+        value(doc.data(), "settings.quality"),
+        Some(&UiValue::I64(3))
+    );
+    assert_eq!(doc.tree().focused(), Some(node(&doc, "callsign")));
+    assert!(
+        doc.tree()
+            .marked_range_utf16(node(&doc, "callsign"))
+            .is_some()
+    );
+    assert_eq!(
+        doc.tree().scroll_offset(node(&doc, "settings-scroll")),
+        offset
+    );
+}
+
+#[test]
+fn short_windows_keep_retry_visible_navigable_and_restore_focus() {
+    use crate::desktop::storage::SaveWarnings;
+    for extent in [[640., 420.], [800., 480.]] {
+        for (page, start) in [(Page::Title, "new-run"), (Page::Settings, "back")] {
+            let mut world = World::new();
+            world.insert_non_send(Ui::default());
+            let settings = Settings::default();
+            let view = View::mount(&mut world, page, &settings, false, 0, "").unwrap();
+            let warnings = SaveWarnings::dual_quota();
+            assert_eq!(warnings.message().lines().count(), 5);
+            world.insert_resource(warnings);
+            view.sync(&mut world, &settings, "", None).unwrap();
+            {
+                let mut ui = world.non_send_mut::<Ui>();
+                let mut doc = ui.document_mut(view.id()).unwrap();
+                doc.prepare(ViewportMetrics::new(extent), 1., 0.).unwrap();
+                let retry = node(&doc, "retry-save");
+                let bounds = doc.tree().visual_bounds(retry).unwrap();
+                assert!(
+                    bounds.x >= 0.
+                        && bounds.y >= 0.
+                        && bounds.x + bounds.width <= extent[0]
+                        && bounds.y + bounds.height <= extent[1]
+                        && bounds.height >= 36.,
+                    "{page:?} {extent:?}: {bounds:?}"
+                );
+                for event in [
+                    key_down(KeyCode::Tab),
+                    gamepad_navigate(SeatId::PRIMARY, NavDirection::Down),
+                ] {
+                    let from = node(&doc, start);
+                    doc.set_focus(Some(from));
+                    doc.dispatch(event);
+                    assert_eq!(doc.tree().focused(), Some(retry), "{page:?} {extent:?}");
+                    assert!(
+                        doc.tree()
+                            .pseudo_state(retry)
+                            .contains(PseudoState::FOCUS_VISIBLE)
+                    );
+                }
+                doc.prepare(ViewportMetrics::new(extent), 1., 0.).unwrap();
+                assert!(doc.draw_list().commands().iter().any(|cmd| matches!(cmd,
+                    nara::ui::render::DrawCmd::SdfQuad { bounds: quad, border_width, .. }
+                        if *quad == bounds && border_width.0 == [3.; 4]
+                )));
+                doc.dispatch(gamepad_confirm(SeatId::PRIMARY));
+                assert!(has_trigger(&mut doc, "retry-save"));
+            }
+            world.insert_resource(SaveWarnings::default());
+            view.sync(&mut world, &settings, "", None).unwrap();
+            let mut ui = world.non_send_mut::<Ui>();
+            let mut doc = ui.document_mut(view.id()).unwrap();
+            doc.prepare(ViewportMetrics::new(extent), 1., 0.).unwrap();
+            assert_eq!(doc.tree().focused(), Some(node(&doc, start)));
+            assert!(doc.tree().find_by_key(doc.root(), "retry-save").is_none());
+        }
+    }
+}

@@ -21,6 +21,11 @@ use nara::{
 };
 
 use crate::audio::ARRIVAL_BUS;
+#[cfg(not(target_arch = "wasm32"))]
+use nara::save::FileSaveBackend as SettingsBackend;
+#[cfg(target_arch = "wasm32")]
+use nara::save::ResilientWebSaveBackend as SettingsBackend;
+use nara::save::manager::ManagedBackend;
 
 mod controls;
 #[cfg(all(test, feature = "source", not(target_arch = "wasm32")))]
@@ -108,8 +113,10 @@ struct SettingsStorage {
     saved: Settings,
     decoded_snapshot: Option<Arc<SettingsSnapshot>>,
     applied: Option<Settings>,
-    // The last explicit edit submitted to the slot. Later UI edits stay live when it settles.
-    submitted: Option<Settings>,
+    observed: Settings,
+    generation: u64,
+    dirty: Edits,
+    submitted: Option<Edits>,
 }
 
 pub(super) fn save_config() -> Result<SaveManagerConfig<SettingsSnapshot>, SaveError> {
@@ -136,38 +143,52 @@ pub(super) fn install(
     apply(world)
 }
 
-fn merge_settings_edits(
-    edited: &mut Settings,
-    baseline: &Settings,
-    previous: Option<&Settings>,
-    latest: &Settings,
-) {
-    macro_rules! merge {
-        ($($field:ident $(.$member:ident)?),+ $(,)?) => {
-            $(if edited.$field$(.$member)? == baseline.$field$(.$member)?
-                && previous.is_none_or(|prior| edited.$field$(.$member)? == prior.$field$(.$member)?)
-            {
-                edited.$field$(.$member)?.clone_from(&latest.$field$(.$member)?);
-            })+
-        };
+// Zero means clean. Only a receipt carrying the same edit generation can retire a
+// field. Returning to the original value is itself a new edit.
+macro_rules! edit_fields {
+    ($($name:ident $(=> $group:ident)?),+ $(,)?) => {
+        #[derive(Clone, Copy, Default, PartialEq, Eq)]
+        struct Edits { $($name: u64,)+ }
+
+        impl Edits {
+            fn record(&mut self, before: &Settings, after: &Settings, generation: u64) {
+                $(if before.$($group.)?$name != after.$($group.)?$name {
+                    self.$name = generation;
+                })+
+            }
+
+            fn confirm(&mut self, committed: Self) {
+                $(if self.$name == committed.$name { self.$name = 0; })+
+            }
+
+            fn absorb(self, live: &mut Settings, remote: &Settings) {
+                $(if self.$name == 0 {
+                    live.$($group.)?$name.clone_from(&remote.$($group.)?$name);
+                })+
+            }
+        }
+    };
+}
+
+// A rebind can swap buttons. Keep each device's bindings together.
+edit_fields!(master, sfx, muted, borderless, quality, bloom, shake, rumble,
+    rumble_intensity, reduce_motion, confirm_convention, callsign,
+    keyboard => bindings, gamepad => bindings);
+
+impl SettingsStorage {
+    fn record(&mut self, current: &Settings) {
+        if self.observed != *current {
+            self.generation += 1;
+            self.dirty.record(&self.observed, current, self.generation);
+            self.observed.clone_from(current);
+        }
     }
-    // A rebind can swap buttons. Keep each device's bindings together.
-    merge!(
-        master,
-        sfx,
-        muted,
-        borderless,
-        quality,
-        bloom,
-        shake,
-        rumble,
-        rumble_intensity,
-        reduce_motion,
-        confirm_convention,
-        callsign,
-        bindings.keyboard,
-        bindings.gamepad
-    );
+}
+
+pub(super) fn record_edits(world: &mut World) {
+    world.resource_scope(|world, mut storage: nara::ecs::Mut<SettingsStorage>| {
+        storage.record(world.resource::<Settings>());
+    });
 }
 
 pub(super) fn apply(world: &mut World) -> SystemResult {
@@ -253,6 +274,8 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
 
     if world.get_resource::<RenderQualityTier>() != Some(&settings.quality) {
         world.insert_resource(settings.quality);
+        #[cfg(feature = "desktop")]
+        super::world::apply_quality(world, settings.quality);
     }
     #[cfg(feature = "desktop")]
     apply_camera_settings(world, &settings);
@@ -273,6 +296,7 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
     if world.resource::<Settings>() != &settings {
         world.insert_resource(settings.clone());
     }
+    record_edits(world);
     world.resource_mut::<SettingsStorage>().applied = Some(settings);
     Ok(())
 }
@@ -304,45 +328,42 @@ fn apply_camera_settings(world: &mut World, settings: &Settings) {
 }
 
 pub(super) fn save(world: &mut World) -> SystemResult {
-    submit(world, false)
+    submit_to::<SettingsBackend>(world, false);
+    Ok(())
 }
 
 #[cfg(feature = "desktop")]
 pub(super) fn retry_save(world: &mut World) -> SystemResult {
-    submit(world, true)
+    submit_to::<SettingsBackend>(world, true);
+    Ok(())
 }
 
-fn submit(world: &mut World, retry: bool) -> SystemResult {
-    let slot = world.get_resource::<ManagedSaveSlot<SettingsSnapshot>>();
-    #[cfg(not(target_arch = "wasm32"))]
-    if slot.is_none() {
-        return Ok(());
-    }
-    let storage = world.resource::<SettingsStorage>();
+fn submit_to<B: ManagedBackend>(world: &mut World, retry: bool) {
+    let Some(slot) = world.get_resource::<ManagedSaveSlot<SettingsSnapshot, B>>() else {
+        return;
+    };
+    let failed = matches!(
+        slot.status(),
+        SaveSlotStatus::Error(_) | SaveSlotStatus::ReadOnly(_)
+    );
     let mut edited = world.resource::<Settings>().clone();
+    let mut storage = world.resource_mut::<SettingsStorage>();
     edited.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
-    if !retry
-        && storage.submitted.as_ref().unwrap_or(&storage.saved) == &edited
-        && slot.is_none_or(|slot| {
-            !matches!(
-                slot.status(),
-                SaveSlotStatus::Error(_) | SaveSlotStatus::ReadOnly(_)
-            )
-        })
-    {
-        return Ok(());
+    storage.record(&edited);
+    if !retry && !failed && storage.dirty == storage.submitted.unwrap_or_default() {
+        return;
     }
-    let snapshot =
-        SettingsSnapshot::checkpoint(&edited, &storage.saved, storage.submitted.as_ref());
-    world.resource_mut::<SettingsStorage>().submitted = Some(edited.clone());
+    let snapshot = SettingsSnapshot::checkpoint(&edited, storage.dirty);
+    storage.submitted = Some(storage.dirty);
     world.insert_resource(edited);
-    if let Some(mut slot) = world.get_resource_mut::<ManagedSaveSlot<SettingsSnapshot>>() {
-        if let Err(error) = slot.checkpoint(snapshot) {
-            eprintln!("Night Relay could not save settings: {error}");
-        }
-        settle_save(world);
+    if let Err(error) = world
+        .resource_mut::<ManagedSaveSlot<SettingsSnapshot, B>>()
+        .checkpoint(snapshot)
+    {
+        world.resource_mut::<SettingsStorage>().submitted = None;
+        eprintln!("Night Relay could not save settings: {error}");
     }
-    Ok(())
+    settle_slot::<B>(world);
 }
 
 #[cfg(feature = "desktop")]
@@ -358,52 +379,47 @@ pub(super) fn poll_save(world: &mut World) -> SystemResult {
 }
 
 fn settle_save(world: &mut World) -> bool {
-    let slot = world.resource::<ManagedSaveSlot<SettingsSnapshot>>();
-    if matches!(
-        slot.status(),
-        SaveSlotStatus::Loading | SaveSlotStatus::Saving
-    ) {
-        return false;
-    }
-    // A successful Web access probe can publish a baseline before the edit is committed.
-    let ready = matches!(slot.status(), SaveSlotStatus::Ready)
-        && !slot.has_pending_write()
-        && !matches!(slot.request_state(), SaveRequestState::Rejected(_));
+    settle_slot::<SettingsBackend>(world)
+}
+
+fn settle_slot<B: ManagedBackend>(world: &mut World) -> bool {
+    let slot = world.resource::<ManagedSaveSlot<SettingsSnapshot, B>>();
+    // A queued successor may already be Saving when the previous receipt arrives.
     let Some(snapshot) = slot.shared_snapshot() else {
         return false;
     };
     let storage = world.resource::<SettingsStorage>();
-    let unchanged = storage
-        .decoded_snapshot
-        .as_ref()
-        .is_some_and(|previous| Arc::ptr_eq(previous, &snapshot));
-    if unchanged && (!ready || storage.submitted.is_none()) {
+    // The manager verifies identical bytes by reloading and returns Idle without
+    // minting a new receipt. Only a settled, accepted request qualifies.
+    let verified = matches!(slot.status(), SaveSlotStatus::Ready)
+        && !slot.has_pending_write()
+        && matches!(
+            slot.request_state(),
+            SaveRequestState::Idle | SaveRequestState::Committed(_)
+        );
+    let confirmed = if verified { storage.submitted } else { None };
+    if confirmed.is_none()
+        && storage
+            .decoded_snapshot
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, &snapshot))
+    {
         return false;
     }
-    let latest = if unchanged {
-        storage.saved.clone()
-    } else {
-        (*snapshot).clone().into_settings()
-    };
     let mut live = world.resource::<Settings>().clone();
     let mut storage = world.resource_mut::<SettingsStorage>();
-    if ready {
-        let submitted = storage.submitted.take();
-        merge_settings_edits(
-            &mut live,
-            submitted.as_ref().unwrap_or(&storage.saved),
-            None,
-            &latest,
-        );
-    } else {
-        merge_settings_edits(
-            &mut live,
-            &storage.saved,
-            storage.submitted.as_ref(),
-            &latest,
-        );
+    storage.record(&live);
+    // Only locally committed snapshots carry edits. Reloads and Web access probes
+    // decode fresh baselines without this transient metadata.
+    if let Some(committed) = confirmed.or(snapshot.edits) {
+        storage.dirty.confirm(committed);
+        if storage.submitted == Some(committed) {
+            storage.submitted = None;
+        }
     }
-    storage.saved = latest;
+    storage.saved = (*snapshot).clone().into_settings();
+    storage.dirty.absorb(&mut live, &storage.saved);
+    storage.observed.clone_from(&live);
     storage.decoded_snapshot = Some(snapshot);
     if world.resource::<Settings>() == &live {
         return false;
