@@ -59,17 +59,21 @@ impl PageCapacity {
         let mut scale = 1u64 << page_count.min(max_scale.ilog2() as usize);
         let mut slab = loop {
             let candidate = Self {
-                vertices: self
-                    .vertices
-                    .min((PAGE_VERTEX_BYTES * scale / VERTEX_STRIDE) as u32),
-                indices: self
-                    .indices
-                    .min((PAGE_INDEX_BYTES * scale / INDEX_STRIDE) as u32),
+                vertices: self.vertices.min(
+                    (PAGE_VERTEX_BYTES.saturating_mul(scale) / VERTEX_STRIDE)
+                        .min(u64::from(u32::MAX)) as u32,
+                ),
+                indices: self.indices.min(
+                    (PAGE_INDEX_BYTES.saturating_mul(scale) / INDEX_STRIDE).min(u64::from(u32::MAX))
+                        as u32,
+                ),
             };
-            if candidate.vertices >= required.vertices && candidate.indices >= required.indices {
+            if (candidate.vertices >= required.vertices && candidate.indices >= required.indices)
+                || candidate == self
+            {
                 break candidate;
             }
-            scale *= 2;
+            scale = scale.saturating_mul(2);
         };
         if slab.bytes() > remaining {
             let vertex_min = u64::from(required.vertices) * VERTEX_STRIDE;

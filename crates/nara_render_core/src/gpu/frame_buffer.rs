@@ -426,6 +426,11 @@ impl FrameRingBuffer {
             #[cfg(feature = "gpu-resource-stats")]
             {
                 work.created_buffer_calls += 2;
+                super::trace_gpu_alloc(
+                    "frame_upload_pair",
+                    Some(label),
+                    format_args!("size={size} usage={usage:?}"),
+                );
             }
             Upload {
                 staging,

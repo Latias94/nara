@@ -151,7 +151,7 @@ pub fn spawn_terrain_and_river(
 ) -> DemoResult<()> {
     let quality = *world.resource::<crate::ShowcaseQuality>();
     let land = valley(quality.tier)?;
-    let terrain = world.spawn((land, ShadowMobility3d::Static)).id();
+    let terrain = world.spawn(land).id();
     let ribbon = river();
     // Seed queries before the first fixed tick. World3dSimulationPlugin subsequently owns
     // field rebuilds, WaterPhase3d advection and flow attenuation from temperature and frost.

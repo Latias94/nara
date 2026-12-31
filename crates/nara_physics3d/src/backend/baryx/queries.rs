@@ -33,18 +33,13 @@ impl ExclusionLists {
     }
 
     pub(super) fn clear(&mut self) {
-        let mut page = self;
-        loop {
-            for slot in &mut page.lists {
-                if slot.take().is_none() {
-                    return;
-                }
+        for slot in &mut self.lists {
+            if slot.take().is_none() {
+                break;
             }
-            let Some(next) = page.next.get_mut() else {
-                return;
-            };
-            page = next;
         }
+        // Release overflow pages so peak multi-body spikes do not stay pinned on the heap.
+        self.next.take();
     }
 }
 

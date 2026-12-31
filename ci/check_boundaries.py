@@ -2768,8 +2768,8 @@ def check_gameplay_sources(root=Path(".")):
         if path.is_file():
             digest.update(path.relative_to(root).as_posix().encode() + b"\0")
             digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    # Wave 0 admits nara_gridmap_3d_bridge facade wiring and freezes root src again.
-    if digest.hexdigest() != "52949cc7fc6a686892a575374aa06b6db71ae8571bc4c4e138f391bcd3542581":
+    # Admits video/video_render re-exports and DefaultPlugins::with_baryx_3d and freezes root src again.
+    if digest.hexdigest() != "9b3adacfa72a63087520b6935e60b612c0eb00c495eb004e147d38a60eab2482":
         raise SystemExit("G6 frozen root src changed")
 
 

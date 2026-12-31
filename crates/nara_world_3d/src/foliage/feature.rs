@@ -716,7 +716,11 @@ impl FoliageFeature3d {
         }
         let shadow_proj =
             shadow.then_some((view.raster_relative_world_to_clip, view.raster_origin()));
+        // Deduplicate interactor selection per frame on CPU, while keying persistent GPU
+        // interactor buffers by dense per-view slot index so continuous margin/height
+        // animation (e.g. seasonal growth) never allocates new GPU buffers or bind groups.
         let mut selections = HashMap::new();
+        let mut selection_ranges = Vec::new();
         let mut offsets = Vec::with_capacity(self.pending.len());
         let uniform_len = std::mem::size_of_val(self.uniforms.as_slice());
         self.upload_bytes.clear();
@@ -731,7 +735,7 @@ impl FoliageFeature3d {
             let margin = uniform.interactor_margin();
             let field = &self.fields[index];
             let key = (*live, layers, margin.to_bits(), field.surface.entity);
-            let (count, _) = selections.entry(key).or_insert_with(|| {
+            let (slot_index, count) = *selections.entry(key).or_insert_with(|| {
                 let selection = self.footprints.select_mode(
                     view.view,
                     layers,
@@ -743,13 +747,12 @@ impl FoliageFeature3d {
                 let start = self.upload_bytes.len() as u64;
                 self.upload_bytes
                     .extend_from_slice(bytemuck::cast_slice(selection.rows()));
-                (
-                    selection.rows().len() as u32,
-                    start..self.upload_bytes.len() as u64,
-                )
+                let slot_index = selection_ranges.len();
+                selection_ranges.push(start..self.upload_bytes.len() as u64);
+                (slot_index, selection.rows().len() as u32)
             });
-            uniform.set_interactor_count(*count);
-            offsets.push(key);
+            uniform.set_interactor_count(count);
+            offsets.push(slot_index);
         }
         let uniforms = bytemuck::cast_slice(&self.uniforms);
         self.upload_bytes[..uniform_len].copy_from_slice(uniforms);
@@ -769,8 +772,8 @@ impl FoliageFeature3d {
             )?);
         }
         let state = self.gpu.as_mut().expect("initialized foliage");
-        for (&key, (_, range)) in &selections {
-            state.prepare_motion_buffers(gpu, (view.view.id, shadow, key), &upload, range.clone());
+        for (slot_index, range) in selection_ranges.into_iter().enumerate() {
+            state.prepare_motion_buffers(gpu, (view.view.id, shadow, slot_index), &upload, range);
         }
         for (ordinal, ((&index, uniform), (_, trail_binding))) in self
             .pending

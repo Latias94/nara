@@ -245,8 +245,9 @@ pub(in crate::gpu::gpu_driven) fn validate_profiles() {
                 let shadow = &driven.shadow_scratch;
                 assert_eq!(shadow.layers.len(), if warm { 2 } else { 3 });
                 let native = mdi && !tier1;
+                let shadow_entry = &driven.shadow_views[&(view.target, view.id)];
                 assert_eq!(entry.buffers.as_ref().unwrap().runs.is_some(), native);
-                assert_eq!(entry.csm_shadow.as_ref().unwrap().runs.is_some(), native);
+                assert_eq!(shadow_entry.csm.as_ref().unwrap().runs.is_some(), native);
                 let run_count = if tier1 {
                     batches
                 } else if controls {
@@ -447,7 +448,7 @@ pub(in crate::gpu::gpu_driven) fn validate_matrix() {
             assert_eq!(entry.instance_count, if id == 3 { 4096 } else { 256 });
             assert_eq!(entry.runs.len(), if bindless { 1 } else { batches });
             if id == 3 {
-                assert!(entry.csm_shadow.is_some());
+                assert!(driven.shadow_views[&(view.target, view.id)].csm.is_some());
             }
         }
     }

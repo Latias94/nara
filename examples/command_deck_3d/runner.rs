@@ -182,7 +182,12 @@ pub fn verify(dir: Option<&Path>) -> DemoResult {
         let checksum = radar.iter().fold(0_u64, |hash, &v| {
             hash.rotate_left(7).wrapping_mul(31) ^ u64::from(v)
         });
-        let bright = radar.chunks_exact(4).filter(|p| p[1] > 150).count();
+        let bright = radar
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] > 150)
+            .count();
         println!(
             "radar commits={} pixels={bright} checksum={checksum:016x}",
             texture.stats().commits

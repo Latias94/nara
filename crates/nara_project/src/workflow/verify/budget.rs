@@ -391,6 +391,9 @@ pub(super) fn resolve_limits(
         .and_then(|manifest| manifest.verify.as_ref())
         .and_then(|verify| verify.budget.clone())
         .unwrap_or_default();
+    defaults
+        .validate()
+        .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?;
     let limits = match path {
         Some(path) => defaults
             .try_override_with(&read_limits(path)?)

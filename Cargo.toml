@@ -551,7 +551,7 @@ required-features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debu
 [[example]]
 name = "rollback_arena_2d"
 path = "examples/rollback_arena_2d/main.rs"
-required-features = ["desktop-winit", "render-2d", "physics-2d", "net-rollback", "net-simnet", "debug-hud"]
+required-features = ["desktop-winit", "render-2d", "net-baryx-2d", "net-simnet", "debug-hud"]
 
 [[example]]
 name = "lantern_citadel_3d"

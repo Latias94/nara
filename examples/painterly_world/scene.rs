@@ -404,11 +404,7 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) -> DemoRe
     terrain.settings.lod_rings = 5;
     terrain.settings.ring_grid_resolution = 96;
     let terrain = world
-        .spawn((
-            Name::new("Terraced heightfield"),
-            terrain,
-            ShadowMobility3d::Static,
-        ))
+        .spawn((Name::new("Terraced heightfield"), terrain))
         .id();
 
     let mut grass = FoliageField3d::new(field.clone()).with_terrain(terrain);

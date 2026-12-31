@@ -475,6 +475,7 @@ impl ViewDraws {
                 .filter(|_| resolution >= crate::ShadowConfig3d::MIN_CASCADE_RESOLUTION);
             let mut demand = ShadowDemand {
                 resolution,
+                local_enabled: policy.local_enabled(),
                 publish: publish(view),
                 ..Default::default()
             };
@@ -764,6 +765,7 @@ pub(super) struct ViewBatches {
 #[derive(Default, PartialEq)]
 struct ShadowDemand {
     resolution: u32,
+    local_enabled: bool,
     publish: bool,
     flags: FeatureFlags,
     conditional: FeatureFlags,

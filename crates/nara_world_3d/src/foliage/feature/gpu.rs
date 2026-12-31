@@ -45,7 +45,8 @@ const _: () = assert!(
     FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE[0] == FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE[0]
 );
 const _: () = assert!(FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE[0] == CULL_LANES);
-const RESIZE_DELAY: u64 = 60;
+// Keep idle foliage slot buffers warm across ~3 seconds of camera cuts/pans at 60 FPS.
+const RESIZE_DELAY: u64 = 180;
 const INDIRECT_INITIAL: [u32; 4] = [7, 0, 0, 0];
 
 fn device_limits(limits: &wgpu::Limits) -> FoliageLimits {
@@ -824,7 +825,7 @@ struct CullScratch {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MotionGroupKey {
-    selection: SelectionKey,
+    selection: usize,
     trail_residency: GpuAllocationId,
 }
 
@@ -834,8 +835,7 @@ struct MotionBindings {
     last_used: u64,
 }
 
-type SelectionKey = (bool, nara_render_data::RenderLayers, u32, Entity);
-type MotionKey = (RenderViewId, bool, SelectionKey);
+type MotionKey = (RenderViewId, bool, usize);
 struct ViewMotion {
     interactors: wgpu::Buffer,
     bindings: HashMap<MotionGroupKey, MotionBindings>,

@@ -443,7 +443,7 @@ fn interactive_audio_starts_silent_and_toggles_with_its_indicator() {
 #[test]
 fn idle_frames_never_start_a_voice() -> DemoResult {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::offscreen())?;
+    app.add_plugins(DefaultPlugins::offscreen().with_baryx_3d())?;
     let arena = crate::setup(&mut app, RenderTarget::PrimaryWindow, false)?;
     for _ in 0..60 {
         app.update_with_delta(crate::STEP)?;

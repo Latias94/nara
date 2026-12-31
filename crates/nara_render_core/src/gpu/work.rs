@@ -185,6 +185,26 @@ pub(super) fn observe_bind_group(_: &wgpu::Device, _: BindGroupKind) {}
 #[inline(always)]
 pub(super) fn observe_work(_: &wgpu::Device, _: impl FnOnce(&mut WgpuNativeWorkStats)) {}
 
+/// Logs a GPU resource allocation when `NARA_TRACE_GPU_ALLOCS=1` is set on native builds
+/// with `gpu-resource-stats`. Compiles to a no-op otherwise.
+#[inline]
+pub fn trace_gpu_alloc(kind: &str, label: Option<&str>, detail: std::fmt::Arguments<'_>) {
+    #[cfg(all(feature = "gpu-resource-stats", not(target_family = "wasm")))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED
+            .get_or_init(|| std::env::var_os("NARA_TRACE_GPU_ALLOCS").is_some_and(|v| v == "1"))
+        {
+            eprintln!(
+                "[nara_gpu_alloc] kind={kind} label={} {detail}",
+                label.unwrap_or("<unnamed>")
+            );
+        }
+    }
+    #[cfg(not(all(feature = "gpu-resource-stats", not(target_family = "wasm"))))]
+    let _ = (kind, label, detail);
+}
+
 /// Creates a compute pipeline and records the call during a Nara render submission.
 pub fn create_compute_pipeline(
     device: &wgpu::Device,

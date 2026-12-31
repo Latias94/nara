@@ -73,15 +73,14 @@ fn extract(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>) -> Vec<Ite
     query
         .iter(world)
         .filter_map(|(mesh, material, global, visibility, inherited, layers)| {
-            // SSR queries all eight bits. Default content remains visible to every ray.
-            // A zero mask cannot be submitted to the TLAS, so omit high-only layers.
-            let mask = match layers.copied().unwrap_or_default() {
-                RenderLayers::DEFAULT => 0xff,
-                layers => (layers.bits() & 0xff) as u8,
-            };
-            if mask == 0 {
+            let layers = layers.copied().unwrap_or_default();
+            if layers.is_empty() {
                 return None;
             }
+            // Hardware RT instances expose an 8-bit visibility mask; preserve exact bits
+            // for layers 0..8 and keep high-only layers (8..64) visible to 0xff queries.
+            let low = (layers.bits() & 0xff) as u8;
+            let mask = if low == 0 { 0xff } else { low };
             if visibility == Some(&Visibility::Hidden) || inherited.is_some_and(|v| !v.get()) {
                 return None;
             }
@@ -703,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn rt_layers_preserve_defaults_and_exclude_zero_masks() {
+    fn rt_layers_preserve_low_bits_keep_high_layers_visible_and_exclude_none() {
         let mut world = World::new();
         world.spawn(cube());
         for layers in [
@@ -720,7 +719,7 @@ mod tests {
             .map(|i| i.mask)
             .collect();
         masks.sort_unstable();
-        assert_eq!(masks, [9, 128, 255, 255]);
+        assert_eq!(masks, [1, 1, 9, 128, 255]);
     }
 
     #[test]

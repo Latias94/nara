@@ -602,6 +602,11 @@ fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset, cpu_device: bool)
             TimeOfDay::Noon,
             CameraShotKind::IntimateCloseup,
         ),
+        Preset::new(
+            SeasonId::Summer,
+            TimeOfDay::Noon,
+            CameraShotKind::HeroPanorama,
+        ),
         Preset {
             raw: true,
             ..Preset::new(
@@ -610,8 +615,8 @@ fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset, cpu_device: bool)
                 CameraShotKind::HeroPanorama,
             )
         },
-        // Warm the transition shot last to keep its foliage slots within the
-        // 60-submission retention window through the four seasonal captures.
+        // Warm the transition shot last so every camera shot and peak summer blade tier
+        // stay resident inside the retention window through all seasonal captures.
         Preset::new(
             SeasonId::Autumn,
             TimeOfDay::GoldenHour,

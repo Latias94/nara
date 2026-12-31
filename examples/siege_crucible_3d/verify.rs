@@ -168,11 +168,11 @@ pub fn verify(dir: Option<&Path>) -> DemoResult {
         w.non_send_mut::<Match>().lag_ms = 0;
         w.resource_mut::<View>().map = true;
     })?;
-    runner.warm_up_again(1);
-    runner.step_frames(1, Duration::ZERO)?;
     for _ in 0..15 {
         runner.runtime_mut().drive(step)?;
     }
+    runner.warm_up_again(2);
+    runner.step_frames(2, Duration::ZERO)?;
     shot(&mut runner, "siege_overview_tactical.png", step)?;
     let duel = runner.runtime().world().non_send::<Match>();
     assert_eq!(duel.in_flight(), 0);

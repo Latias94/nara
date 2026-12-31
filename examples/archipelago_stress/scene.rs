@@ -1635,6 +1635,7 @@ fn spawn_boats(
         MooringLine(skiff),
         Mesh3d::from_mesh(Arc::clone(&props.post)),
         matte([0.58, 0.45, 0.26], 0.95),
+        ShadowMobility3d::Dynamic,
         Transform::IDENTITY,
     ));
     Ok((sailboat, skiff))

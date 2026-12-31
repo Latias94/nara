@@ -62,9 +62,10 @@ fn compact_pose_replication_stays_within_the_udp_budget_and_preserves_local_z_an
             encode_sim_f32, q_abs_from_f64, q_abs_to_f64,
         },
         reelback_core::{
-            CompletedTick, DecodedRecordAction, EntityKey, MtuStateDatagramPacker, PeerId,
-            PeerReplicationState, PriorityAccumulator, PriorityCandidate, RecordApplyOutcome,
-            ShadowTable, StateBatchDecodeScratch, StateBatchSink, decode_state_batch_datagram,
+            DecodedRecord, DecodedRecordAction, EntityKey, MtuStateDatagramPacker, PackRequest,
+            PeerId, PeerReplicationState, PriorityAccumulator, PriorityCandidate,
+            RecordApplyOutcome, SendPolicy, ShadowTable, StateBatchDecodeScratch, StateBatchSink,
+            decode_compact_state_batch_datagram,
         },
         timeline::nara_tick_as_completed_tick,
     };
@@ -79,28 +80,21 @@ fn compact_pose_replication_stays_within_the_udp_budget_and_preserves_local_z_an
         ) -> bool {
             false
         }
-        fn on_record(
-            &mut self,
-            _: u32,
-            entity: EntityKey,
-            spawn_gen: u64,
-            _: ComponentId,
-            _: u64,
-            view: ViewMask,
-            tick: CompletedTick,
-            action: DecodedRecordAction,
-            words: &[u32],
-        ) -> RecordApplyOutcome {
-            assert_eq!(action, DecodedRecordAction::Applied(StateEncoding::Full));
-            assert_eq!(tick, nara_tick_as_completed_tick(113).unwrap());
-            assert_eq!(spawn_gen, 1);
-            assert_eq!(view, ViewMask::PUBLIC);
+        fn on_record(&mut self, record: DecodedRecord<'_>) -> RecordApplyOutcome {
+            assert_eq!(
+                record.action,
+                DecodedRecordAction::Applied(StateEncoding::Full)
+            );
+            assert_eq!(record.tick, nara_tick_as_completed_tick(113).unwrap());
+            assert_eq!(record.spawn_gen, 1);
+            assert_eq!(record.view, ViewMask::PUBLIC);
+            let words = record.decoded_words;
             let axis = |i: usize| {
                 let q = i64::from(words[i]) | (i64::from(words[i + 1]) << 32);
-                q_abs_to_f64(q, AXIS.frac_bits) as f32
+                q_abs_to_f64(q, AXIS.frac_bits).unwrap() as f32
             };
             self.0.push((
-                entity,
+                record.entity,
                 NetPose2d {
                     translation: Vec2::new(axis(0), axis(2)),
                     angle: decode_sim_f32(words[4]).unwrap(),
@@ -146,27 +140,35 @@ fn compact_pose_replication_stays_within_the_udp_budget_and_preserves_local_z_an
         });
     }
     let mut packet = [0; 1200];
-    let batch = MtuStateDatagramPacker::new()
-        .pack_for_peer(
-            &shadow,
-            &table,
-            &mut PeerReplicationState::new(PeerId(1)),
-            &mut PriorityAccumulator::new(),
-            &candidates,
-            tick,
-            packet.len(),
+    let mut packer = MtuStateDatagramPacker::new();
+    let peer = PeerReplicationState::new(PeerId(1));
+    let priority = PriorityAccumulator::new();
+    let batch = packer
+        .prepare(
+            PackRequest {
+                shadow: &shadow,
+                schemas: &table,
+                peer: &peer,
+                priority: &priority,
+                candidates: &candidates,
+                tick,
+                scoped: None,
+                policy: &|_, _| SendPolicy::default(),
+                pack_budget_bytes: packet.len(),
+                mtu: packet.len(),
+            },
             &mut packet,
-            |_, _, _| {},
         )
         .unwrap();
     assert_eq!(batch.record_count, 2);
     assert!(batch.bytes_written <= 1200);
     let mut poses = Poses(vec![]);
-    let (header, applied) = decode_state_batch_datagram(
+    let (header, applied) = decode_compact_state_batch_datagram(
         &table,
         &packet[..batch.bytes_written],
         &mut BudgetTracker::new(DecodeBudget::default()),
         &mut StateBatchDecodeScratch::with_capacity(5),
+        |_| None,
         &mut poses,
     )
     .unwrap();

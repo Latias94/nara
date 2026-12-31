@@ -187,7 +187,7 @@ pub use work::retire_on_worker_with;
 pub use work::{
     DeviceLifecycle, DeviceLifecycleState, GpuBoundary, GpuCallbackHub, GpuEpoch, GpuMap,
     GpuSubmission, GpuWorkStatus, SubmissionTicket, SurfaceImageLease, WgpuNativeWorkStats,
-    create_compute_pipeline,
+    create_compute_pipeline, trace_gpu_alloc,
 };
 
 use std::time::Duration;

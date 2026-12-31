@@ -244,7 +244,7 @@ pub fn choreograph(
         state.recoil = 0.65;
     }
     gaze.target = state.view().translation;
-    if state.leap && state.warp == 0. {
+    if state.leap && state.warp == 0. && player.current_state() == Some("parade") {
         player.trigger_param("vault")?;
         state.warp = 0.75;
         hero.landing = 0.59 - hero.landing;

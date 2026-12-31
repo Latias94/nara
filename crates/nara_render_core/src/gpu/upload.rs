@@ -161,6 +161,11 @@ impl PassUploads<'_> {
         let buffer = self.allocate(desc.size, budget, |device| device.create_buffer(desc))?;
         if cfg!(feature = "gpu-resource-stats") {
             self.work.created_buffer_calls += 1;
+            super::trace_gpu_alloc(
+                "upload_buffer",
+                desc.label,
+                format_args!("size={} usage={:?}", desc.size, desc.usage),
+            );
         }
         Ok(buffer)
     }
@@ -176,6 +181,14 @@ impl PassUploads<'_> {
         let texture = self.allocate(bytes, budget, |device| device.create_texture(desc))?;
         if cfg!(feature = "gpu-resource-stats") {
             self.work.created_texture_calls += 1;
+            super::trace_gpu_alloc(
+                "upload_texture",
+                desc.label,
+                format_args!(
+                    "size={}x{}x{} fmt={:?}",
+                    desc.size.width, desc.size.height, desc.size.depth_or_array_layers, desc.format
+                ),
+            );
         }
         Ok(texture)
     }

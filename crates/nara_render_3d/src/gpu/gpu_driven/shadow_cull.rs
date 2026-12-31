@@ -137,6 +137,7 @@ pub(in crate::gpu) struct ShadowCullScratch {
     pub(in crate::gpu) groups: Vec<ShadowHostGroup>,
     pub(in crate::gpu) templates: Vec<ShadowDrawTemplate>,
     pub(in crate::gpu) slots_per_layer: u32,
+    pub(in crate::gpu) capacity_layers: u32,
 }
 
 impl ShadowCullScratch {
@@ -284,13 +285,16 @@ impl ShadowCullBuffers {
         let count =
             |n: usize, label| u32::try_from(n).map_err(|_| WgpuRenderError::Capacity(label));
         let layers = count(scratch.layers.len(), "3D shadow cull layers")?;
+        // Reserve capacity for the full shadow pass layer count so cascade cadence
+        // ticks (e.g. far cascades refreshing on later frames) never reallocate in steady state.
+        let capacity_layers = layers.max(scratch.capacity_layers);
         let instances = count(scratch.bounds.len(), "3D shadow cull instances")?;
         let groups = count(scratch.groups.len(), "3D shadow cull groups")?;
         let templates = count(scratch.templates.len(), "3D shadow cull templates")?;
-        let flat_commands = layers
+        let flat_commands = capacity_layers
             .checked_mul(templates)
             .ok_or(WgpuRenderError::Capacity("3D shadow cull commands"))?;
-        let total_slots = layers
+        let total_slots = capacity_layers
             .checked_mul(scratch.slots_per_layer)
             .ok_or(WgpuRenderError::Capacity("3D shadow cull slots"))?;
 
@@ -298,7 +302,7 @@ impl ShadowCullBuffers {
             .as_ref()
             .map_or(ShadowCapacities::default(), |b| b.capacities);
         let counts = [
-            layers,
+            capacity_layers,
             instances,
             groups,
             templates,

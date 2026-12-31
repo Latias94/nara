@@ -29,6 +29,9 @@ use nara_render_3d::{
 
 const LABEL: &str = "nara_3d_decals";
 const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D decal upload");
+// Keep idle decal texture-array pages warm across ~3 seconds at 60 FPS so moving
+// cameras and transient decals do not thrash Texture2DArray allocations.
+const IDLE_PAGE_FRAMES: u64 = 180;
 
 type DecalQuery = (
     Entity,
@@ -329,9 +332,10 @@ impl DecalDiagnostics {
     }
 }
 struct Page {
+    extent: [u32; 2],
     hashes: Vec<ImageContentHash>,
     view: wgpu::TextureView,
-    used: bool,
+    last_used: u64,
 }
 fn page_layers(backend: wgpu::Backend, [width, height]: [u32; 2], count: usize) -> u32 {
     nara_render_core::gpu::gl_safe_d2_array_layers(backend, width, height, count.max(1) as u32)
@@ -429,10 +433,8 @@ impl GpuDecals {
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.abort_frame();
-        self.pages.retain(|p| p.used);
-        for p in &mut self.pages {
-            p.used = false;
-        }
+        self.pages
+            .retain(|p| frame.saturating_sub(p.last_used) <= IDLE_PAGE_FRAMES);
         self.groups.entries.retain(|(_, ids), _| live(ids));
         self.groups.begin_frame(frame);
     }
@@ -529,12 +531,16 @@ impl GpuDecals {
         for run in &self.runs {
             let sources = &self.sources[run.sources.clone()];
             let hashes = || sources.iter().filter_map(|&i| scene.items[i].image_hash());
-            let image = if let Some(page) = self
+            let image = if let Some(page_index) = run.cached_page {
+                let page = &mut self.pages[page_index];
+                page.last_used = frame;
+                page.view.clone()
+            } else if let Some(page) = self
                 .pages
                 .iter_mut()
-                .find(|p| p.hashes.iter().copied().eq(hashes()))
+                .find(|p| p.extent == run.extent && p.hashes.iter().copied().eq(hashes()))
             {
-                page.used = true;
+                page.last_used = frame;
                 page.view.clone()
             } else {
                 let size = wgpu::Extent3d {
@@ -576,9 +582,10 @@ impl GpuDecals {
                     ..Default::default()
                 });
                 self.pages.push(Page {
+                    extent: run.extent,
                     hashes: hashes().collect(),
                     view: view.clone(),
-                    used: true,
+                    last_used: frame,
                 });
                 view
             };
@@ -779,10 +786,44 @@ impl GpuDecals {
             {
                 return Err(CAPACITY);
             }
+            // Reuse any cached page whose extent covers this run and already contains
+            // every needed texture (order-independent superset match) so decals entering
+            // or leaving the frustum never thrash Texture2DArray allocations.
+            let run_sources = &self.sources[page..];
+            let cached_page = if run_sources.is_empty() {
+                self.pages.iter().position(|p| p.hashes.is_empty())
+            } else {
+                self.pages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.extent[0] >= extent[0]
+                            && p.extent[1] >= extent[1]
+                            && run_sources.iter().all(|&src| {
+                                scene.items[src]
+                                    .image_hash()
+                                    .is_some_and(|h| p.hashes.contains(&h))
+                            })
+                    })
+                    .min_by_key(|(_, p)| (p.extent != extent, p.hashes.len()))
+                    .map(|(index, _)| index)
+            };
+            let resolved_extent = cached_page.map_or(extent, |index| self.pages[index].extent);
             for record in &mut data[first..] {
                 if record.flags != 0 {
+                    if let Some(page_index) = cached_page {
+                        let hash = scene.items[run_sources[record.layer as usize]]
+                            .image_hash()
+                            .expect("textured decal source carries an image hash");
+                        let mapped = self.pages[page_index]
+                            .hashes
+                            .iter()
+                            .position(|&h| h == hash)
+                            .expect("matched superset page contains every run hash");
+                        record.layer = mapped as u32;
+                    }
                     for (i, v) in record.uv_rect.iter_mut().enumerate() {
-                        *v /= extent[i % 2] as f32;
+                        *v /= resolved_extent[i % 2] as f32;
                     }
                 }
             }
@@ -797,7 +838,8 @@ impl GpuDecals {
             self.runs.push(DecalRun {
                 scissor,
                 sources: page..self.sources.len(),
-                extent,
+                extent: resolved_extent,
+                cached_page,
                 clusters,
             });
         }
@@ -831,6 +873,7 @@ struct DecalRun {
     scissor: nara_render_core::ViewportRect,
     sources: Range<usize>,
     extent: [u32; 2],
+    cached_page: Option<usize>,
     clusters: Range<usize>,
 }
 

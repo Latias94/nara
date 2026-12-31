@@ -163,14 +163,25 @@ pub fn play(time: Res<VirtualTime>, mut feed: NonSendMut<Briefing>) -> SystemRes
 }
 
 impl Briefing {
+    fn rebind_at(&mut self, position: MediaTime, seek: bool) -> Result<(), VideoError> {
+        let generation = if seek {
+            self.player.seek(position)?
+        } else {
+            self.player.generation()
+        };
+        self.player.play()?;
+        self.texture.reset(generation)?;
+        self.clock = MediaClock::new(MediaClockMode::GameScaled, generation, 0, position);
+        self.next = (position.0 / FRAME_US) as usize;
+        Ok(())
+    }
+
     fn next_frame(&mut self, now: Duration) -> Result<Option<DecodedVideoFrame>, VideoError> {
         if self.clock.position.0 >= PERIOD {
             let position = MediaTime(self.clock.position.0 % PERIOD);
-            let generation = self.player.seek(position)?;
-            self.player.play()?;
-            self.texture.reset(generation)?;
-            self.clock = MediaClock::new(MediaClockMode::GameScaled, generation, 0, position);
-            self.next = (position.0 / FRAME_US) as usize;
+            self.rebind_at(position, true)?;
+        } else if self.player.generation() != self.clock.generation() {
+            self.rebind_at(self.clock.position, false)?;
         }
         while self.next < FRAMES && self.player.packet_room().0 > 0 {
             let packet = EncodedVideoPacket {
@@ -191,7 +202,11 @@ impl Briefing {
             }
         }
         self.player.pump()?;
-        self.player.present(&mut self.clock, now)
+        let frame = self.player.present(&mut self.clock, now)?;
+        if self.player.generation() != self.clock.generation() {
+            self.rebind_at(self.clock.position, false)?;
+        }
+        Ok(frame)
     }
 }
 

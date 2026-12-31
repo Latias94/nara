@@ -153,8 +153,8 @@ fn check_shadow_groups(probe: &mut Probe, view: ExtractedView, shared: bool, rea
         assert_eq!(command.base_vertex, mesh.base_vertex());
     }
     if readback && !shadow.layers.is_empty() {
-        let buffers = driven.views[&(view.target, view.id)]
-            .csm_shadow
+        let buffers = driven.shadow_views[&(view.target, view.id)]
+            .csm
             .as_ref()
             .unwrap();
         let size = (shadow.layers.len() * 64 * size_of::<DrawIndexedIndirectArgs>()) as u64;
