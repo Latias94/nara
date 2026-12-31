@@ -19,6 +19,8 @@ pub(super) struct Resolution {
     controller: DynamicResolutionController,
     source: ResolutionTimingSource,
     applied: Option<Applied>,
+    last_presented_canvas: Option<WorldCanvas>,
+    last_extracted_canvas: Option<Extent2d>,
     config: HostDynamicResolutionPolicy,
     declaration: Option<nara_ecs::Entity>,
 }
@@ -67,6 +69,7 @@ impl Resolution {
         } else {
             None
         };
+        self.last_extracted_canvas = canvas;
         self.applied = Some(Applied {
             window,
             native,
@@ -91,6 +94,23 @@ impl Resolution {
         }
     }
 }
+fn automatic_canvas(canvas: WorldCanvas) -> bool {
+    let Some(explicit) = WorldCanvas::from_pixel_art(preset(canvas.extent())) else {
+        return false;
+    };
+    canvas.scale() == explicit.scale()
+        && canvas.sampling() == explicit.sampling()
+        && canvas.bar_color() == explicit.bar_color()
+        && canvas != explicit
+}
+fn fullscreen(views: &[nara_render_core::ExtractedView], id: WindowId, raster: Extent2d) -> bool {
+    views.iter().all(|view| {
+        view.target.window_id(Some(id)) != Some(id)
+            || (view.viewport.physical_x == 0
+                && view.viewport.physical_y == 0
+                && view.viewport.extent() == raster)
+    })
+}
 /// Use the previous frozen raster to exclude sub-viewports. Only the shared
 /// resolver creates automatic canvases. An identical explicit canvas compares
 /// unequal because the automatic flag participates in WorldCanvas equality.
@@ -108,7 +128,8 @@ pub(super) fn collect(
         *state = Resolution::default();
         return;
     };
-    let previous = state.applied.take();
+    state.applied = None;
+    let extracted = state.last_extracted_canvas.take();
     let Ok((entity, window)) = windows.single() else {
         return;
     };
@@ -123,26 +144,26 @@ pub(super) fn collect(
         width: window.resolution.physical_width,
         height: window.resolution.physical_height,
     };
-    let raster = if let Some(current) = canvas {
-        if previous.and_then(|a| a.canvas) != Some(current.extent())
-            || views.as_deref().and_then(ExtractedViews::world_canvas) != Some(*current)
-            || Some(*current) == WorldCanvas::from_pixel_art(preset(current.extent()))
+    // WorldCanvas follows presentation, while the frozen views can already
+    // be one extraction ahead. Validate the two rasters independently.
+    let presented = state.last_presented_canvas;
+    let owned = |c: WorldCanvas| {
+        Some(c) == presented || (Some(c.extent()) == extracted && automatic_canvas(c))
+    };
+    if canvas.as_deref().is_some_and(|c| !owned(*c)) {
+        return;
+    }
+    if let Some(views) = views {
+        let frozen = views.world_canvas();
+        if frozen.is_some_and(|c| !owned(c))
+            || !fullscreen(
+                views.as_slice(),
+                window.id,
+                frozen.map_or(native, WorldCanvas::extent),
+            )
         {
             return;
         }
-        current.extent()
-    } else {
-        native
-    };
-    if views.as_deref().is_some_and(|v| {
-        v.as_slice().iter().any(|view| {
-            view.target.window_id(Some(window.id)) == Some(window.id)
-                && (view.viewport.physical_x != 0
-                    || view.viewport.physical_y != 0
-                    || view.viewport.extent() != raster)
-        })
-    }) {
-        return;
     }
     state.config = *policy;
     if let Some(preset) = state.apply(window.id, native) {
@@ -220,6 +241,7 @@ impl Feedback {
     }
     pub fn presented(
         &mut self,
+        world: &mut World,
         ticket: &GpuSubmission,
         packet: &RenderFramePacket,
         id: WindowId,
@@ -235,15 +257,31 @@ impl Feedback {
             || applied.window != id
             || applied.native != extent
             || packet.world_canvas().map(|c| c.extent()) != applied.canvas
+            || packet
+                .world_canvas()
+                .is_some_and(|c| !automatic_canvas(c.canvas()))
         {
+            return;
+        }
+        if let Some(mut state) = world.get_resource_mut::<Resolution>() {
+            state.last_presented_canvas = packet.world_canvas().map(|c| c.canvas());
+        }
+        if !fullscreen(packet.views(), id, applied.canvas.unwrap_or(extent)) {
             return;
         }
         let generation = extraction.identity.1;
         if !self.admit(ticket.ticket(), id, generation) {
             return;
         }
-        self.samples.rotate_left(1);
-        self.samples[7] = Some((ticket.clone(), extraction));
+        self.queue_sample(ticket.clone(), extraction);
+    }
+    fn queue_sample(&mut self, ticket: GpuSubmission, extraction: Extraction) {
+        let slot = self
+            .samples
+            .iter_mut()
+            .min_by_key(|s| s.as_ref().map(|(t, _)| t.ticket().serial))
+            .unwrap();
+        *slot = Some((ticket, extraction));
     }
     fn admit(
         &mut self,
@@ -284,10 +322,10 @@ impl Feedback {
         }
         self.depth() < before
     }
-    pub fn publish(&self, world: &mut World) {
+    pub fn publish(&self, world: &mut World, worker_in_flight: bool) {
         let resolution = world.get_resource::<Resolution>();
         world.insert_resource(DesktopGpuHealth {
-            frames_in_flight: self.depth(),
+            frames_in_flight: self.depth() + u32::from(worker_in_flight),
             frame_limit: pacing(world).effective_limit(),
             drs_scale: resolution.and_then(|s| s.applied.map(|a| a.scale)),
             timing_source: resolution
@@ -494,6 +532,180 @@ mod tests {
         gpu.retire().unwrap();
         assert!(f.poll(&mut World::new(), &r));
         assert_eq!(f.depth(), 0);
+    }
+    #[test]
+    fn pipeline_tracks_extraction_ahead_of_presentation() {
+        use nara_render_core::{
+            ExtractedView, RenderPlugin, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+        };
+        use nara_window::{WindowPlugin, WindowResolution};
+        let mut app = App::new();
+        app.add_plugins((
+            WindowPlugin {
+                primary_window: Some(Window::new("primary", WindowResolution::new(1920, 1080))),
+            },
+            RenderPlugin::default(),
+            DesktopPresentationPlugin,
+        ))
+        .unwrap();
+        app.insert_resource(active().config).unwrap();
+        app.insert_resource(active()).unwrap();
+        let mut runtime = RuntimeInstance::start(app).unwrap();
+        let mut presented = None;
+        for scale in [0.95, 0.90] {
+            runtime
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|w| {
+                        let mut r = w.resource_mut::<Resolution>();
+                        sample(&mut r, 35);
+                        r.last_presented_canvas = presented;
+                        if let Some(c) = presented {
+                            w.insert_resource(c);
+                        }
+                    })
+                })
+                .unwrap();
+            for _ in 0..2 {
+                runtime.drive(Duration::from_millis(16)).unwrap();
+                runtime
+                    .with_driver_scope(|scope| {
+                        scope.with_world_mut(|w| {
+                            let applied = w.resource::<Resolution>().applied.unwrap();
+                            assert!((applied.scale - scale).abs() < 0.001);
+                            let mut views = w.resource_mut::<ExtractedViews>();
+                            let canvas = views.world_canvas().unwrap();
+                            assert_eq!(Some(canvas.extent()), applied.canvas);
+                            presented = Some(canvas);
+                            let viewport = ViewportRect::from_extent(canvas.extent()).unwrap();
+                            views.push(ExtractedView {
+                                view_layers: Default::default(),
+                                id: RenderViewId::try_acquire().unwrap(),
+                                camera_entity: nara_ecs::Entity::PLACEHOLDER,
+                                target: RenderTarget::PrimaryWindow,
+                                viewport,
+                                mapping: ViewMapping2d::orthographic(
+                                    nara_core::Mat3::IDENTITY,
+                                    2.,
+                                    viewport,
+                                )
+                                .unwrap()
+                                .into(),
+                                order: 0,
+                                load: ViewLoadOp::Clear(nara_core::Color::BLACK),
+                            });
+                        })
+                    })
+                    .unwrap();
+            }
+        }
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|w| {
+                    let canvas = presented.unwrap();
+                    w.insert_resource(
+                        WorldCanvas::from_pixel_art(preset(canvas.extent())).unwrap(),
+                    );
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::from_millis(16)).unwrap();
+        assert!(runtime.world().resource::<Resolution>().applied.is_none());
+    }
+
+    #[test]
+    fn submitted_subviewport_does_not_enter_feedback() {
+        use nara_render_core::{
+            ExtractedView, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+        };
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::NOOP;
+        desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+        let mut world = World::new();
+        let window = Window::new("primary", nara_window::WindowResolution::new(1920, 1080));
+        let native = Extent2d::new(1920, 1080).unwrap();
+        let mut r = active();
+        r.apply(window.id, native);
+        world.insert_resource(r);
+        for width in [960, 1920] {
+            let viewport = ViewportRect::new(0, 0, width, 1080).unwrap();
+            let mut views = ExtractedViews::default();
+            views.push(ExtractedView {
+                view_layers: Default::default(),
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity: nara_ecs::Entity::PLACEHOLDER,
+                target: RenderTarget::Window(window.id),
+                viewport,
+                mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2., viewport)
+                    .unwrap()
+                    .into(),
+                order: 0,
+                load: ViewLoadOp::Clear(nara_core::Color::BLACK),
+            });
+            world.insert_resource(views);
+            let frame = capture_desktop_frame(&world, runtime.generation(), 1, [&window], None)
+                .unwrap()
+                .unwrap();
+            let packet = frame.packet(RenderTarget::Window(window.id)).unwrap();
+            let mut feedback = Feedback::default();
+            feedback.extract(&mut world, &frame, true);
+            feedback.presented(
+                &mut world,
+                &gpu.submit([], &[]).unwrap(),
+                packet,
+                window.id,
+                native,
+            );
+            assert_eq!(
+                feedback.samples.iter().flatten().count(),
+                usize::from(width == 1920)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_sample_survives_reuse_and_worker_counts_until_reply() {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::NOOP;
+        desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+        let mut f = Feedback::default();
+        let mut world = World::new();
+        f.publish(&mut world, true);
+        assert_eq!(world.resource::<DesktopGpuHealth>().frames_in_flight, 1);
+        let first = gpu.submit([], &[]).unwrap();
+        f.submitted(&first);
+        f.publish(&mut world, false);
+        assert_eq!(world.resource::<DesktopGpuHealth>().frames_in_flight, 1);
+        f.publish(&mut world, true);
+        assert_eq!(world.resource::<DesktopGpuHealth>().frames_in_flight, 2);
+        let mut r = active();
+        sample(&mut r, 17);
+        let e = Extraction {
+            applied: r.applied.unwrap(),
+            identity: (RuntimeInstance::start(App::new()).unwrap().generation(), 1),
+            overrides: 0,
+        };
+        f.queue_sample(first.clone(), e);
+        for _ in 0..10 {
+            let next = gpu.submit([], &[]).unwrap();
+            f.queue_sample(next.clone(), e);
+            for slot in &mut f.samples {
+                if slot
+                    .as_ref()
+                    .is_some_and(|(t, _)| t.ticket() == next.ticket())
+                {
+                    *slot = None;
+                }
+            }
+            assert!(
+                f.samples
+                    .iter()
+                    .flatten()
+                    .any(|(t, _)| t.ticket() == first.ticket())
+            );
+        }
     }
     #[test]
     fn d18_d19_pacing_limits() {

@@ -22,34 +22,29 @@ impl OffscreenRunner {
     /// Run only at submission boundaries, after the previous frame has been
     /// committed or discarded. No device is replaced under a pending frame.
     pub(super) fn recover_window(&mut self) -> Result<(), OffscreenRunnerError> {
-        self.recover_window_at(std::time::Instant::now(), |requirements, passes| {
+        self.recover_window_at(std::time::Instant::now, |requirements, passes| {
             Self::request_gpu_for_passes(None, Some(requirements), passes)
         })
     }
     fn recover_window_at(
         &mut self,
-        now: std::time::Instant,
+        mut clock: impl FnMut() -> std::time::Instant,
         request: impl FnOnce(
             super::GpuDeviceRequirements,
             &super::RenderPassRegistry,
         ) -> Result<super::GpuContext, WgpuRenderError>,
     ) -> Result<(), OffscreenRunnerError> {
-        let Some(window) = self
-            .window
-            .as_ref()
-            .and_then(|b| b.window.as_ref())
-            .map(|w| w.id)
-        else {
-            return Ok(());
-        };
-        let machine = self.runtime.world().resource::<Lifecycle>();
-        machine.advance_clock(now);
+        let now = clock();
+        let machine = self.runtime.world().get_resource::<Lifecycle>();
+        if let Some(machine) = machine {
+            machine.advance_clock(now);
+        }
         let before = self.gpu_recovery();
-        self.transition.history.tick(
-            now,
-            machine.gpu().phase == Phase::Available
-                && machine.application() == nara_window::ApplicationPhase::Active,
-        );
+        let active = machine.is_none_or(|m| {
+            m.gpu().phase == Phase::Available
+                && m.application() == nara_window::ApplicationPhase::Active
+        });
+        self.transition.history.tick(now, active);
         if before != self.gpu_recovery() {
             let outcome = self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
@@ -63,6 +58,22 @@ impl OffscreenRunner {
                 return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
             }
         }
+        if self
+            .runtime
+            .world()
+            .get_resource::<Lifecycle>()
+            .is_some_and(|m| m.gpu().phase == Phase::WaitingForRetirement)
+        {
+            self.record_device_loss(now)?;
+        }
+        let Some(window) = self
+            .window
+            .as_ref()
+            .and_then(|b| b.window.as_ref())
+            .map(|w| w.id)
+        else {
+            return Ok(());
+        };
         let machine = self.runtime.world().resource::<Lifecycle>();
         let Some(state) = machine.window(window) else {
             return Err(OffscreenRunnerError::WindowSuspended);
@@ -77,16 +88,10 @@ impl OffscreenRunner {
         {
             let device = machine.gpu().phase == Phase::WaitingForRetirement;
 
-            if device {
-                self.transition
-                    .history
-                    .lose(self.renderer.context().epoch().nonzero().get(), now);
-            }
             let outcome = self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
                     self.renderer.on_surface_invalidated(world, window);
                     if device {
-                        world.insert_resource(self.transition.history.stats);
                         self.transition.retire(world, &mut self.renderer)?;
                     }
                     clear_presented_window_frame(world, window);
@@ -119,30 +124,36 @@ impl OffscreenRunner {
                 .get_resource::<super::GpuDeviceRequirements>()
                 .cloned()
                 .unwrap_or_default();
-            let requirements = self.transition.history.requirements(requirements)?;
-            let result = request(
-                requirements,
-                self.transition.passes().unwrap_or(self.renderer.passes()),
-            );
-            let gpu = match result {
-                Ok(gpu) if !gpu.is_lost() => gpu,
-                Err(WgpuRenderError::DeviceRequirements(_))
-                    if self.transition.history.stats.breaker
-                        == crate::GpuBreakerState::Degraded =>
-                {
-                    machine.record(Event::RecoveryFinished {
-                        ticket,
-                        result: RecoveryResult::Failed,
-                    })?;
-                    return Err(self.transition.history.incompatible().into());
+            let gpu = match self.transition.history.requirements(requirements) {
+                Ok(req) => match request(
+                    req,
+                    self.transition.passes().unwrap_or(self.renderer.passes()),
+                ) {
+                    Ok(gpu) if !gpu.is_lost() => Some(gpu),
+                    Err(WgpuRenderError::DeviceRequirements(_))
+                        if self.gpu_recovery().breaker == crate::GpuBreakerState::Degraded =>
+                    {
+                        self.transition.history.incompatible();
+                        None
+                    }
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let Some(gpu) = gpu else {
+                let outcome = self.runtime.with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        self.transition.history.fail_request(world, Some(ticket))
+                    })
+                })?;
+                outcome.output?;
+                if let Some(fault) = outcome.post_operation_fault {
+                    return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
                 }
-                _ => {
-                    machine.record(Event::RecoveryFinished {
-                        ticket,
-                        result: RecoveryResult::Failed,
-                    })?;
-                    return Err(OffscreenRunnerError::WindowSuspended);
-                }
+                return Err(self
+                    .gpu_recovery()
+                    .fault
+                    .map_or(OffscreenRunnerError::WindowSuspended, Into::into));
             };
             let epoch = gpu.epoch().nonzero();
             if machine.record(Event::RecoveryFinished {
@@ -159,7 +170,7 @@ impl OffscreenRunner {
                 return Err(OffscreenRunnerError::WindowSuspended);
             }
 
-            self.transition.history.install(epoch.get(), now);
+            self.transition.history.install(epoch.get(), clock());
             self.readback = Default::default();
 
             let outcome = self.runtime.with_driver_scope(|scope| {
@@ -562,17 +573,57 @@ fn offscreen_submission_rejects_unobserved_a_b_a_and_resume() {
     assert!(!backing.confirm(&runtime, fresh, epoch, stamp(fresh)));
 }
 
+#[cfg(test)]
+fn noop() -> super::GpuContext {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+    super::GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
+}
+
+#[test]
+fn image_only_records_loss_without_window_or_lifecycle() {
+    let mut app = nara_app::App::new();
+    app.add_plugins(nara_render_core::RenderPlugin::default())
+        .unwrap();
+    use std::sync::{Arc, OnceLock, Weak};
+    #[derive(Default)]
+    struct Loss(OnceLock<Weak<dyn Fn() + Send + Sync>>);
+    impl nara_render_core::gpu::GpuDeviceErrors for Loss {
+        fn observe_error(&self, _: &mut u64) -> Option<String> {
+            None
+        }
+        fn on_device_lost(&self, observer: &Arc<dyn Fn() + Send + Sync>) {
+            self.0.set(Arc::downgrade(observer)).unwrap();
+        }
+    }
+    let loss = Arc::new(Loss::default());
+    let owner = noop();
+    let gpu = super::GpuContext::from_shared(
+        owner.instance().clone(),
+        owner.adapter().clone(),
+        owner.device().clone(),
+        owner.queue().clone(),
+        loss.clone(),
+    );
+    let mut runner = OffscreenRunner::new(gpu, app, None, Default::default()).unwrap();
+    assert!(runner.window.is_none());
+    let notify = loss.0.get().unwrap().upgrade().unwrap();
+    notify();
+    runner.refresh_window().unwrap();
+    runner.refresh_window().unwrap();
+    assert_eq!(runner.gpu_recovery().device_losses, 1);
+    assert_eq!(runner.gpu_recovery().recent_device_losses, 1);
+    assert_eq!(
+        *runner.runtime.world().resource::<crate::GpuRecoveryStats>(),
+        runner.gpu_recovery()
+    );
+}
+
 #[test]
 fn g13_offscreen_retires_three_epochs_and_stops_requesting() {
     use crate::{GpuBreakerState, GpuRecoveryFault, GpuRecoveryStats};
-    use nara_render_core::gpu::GpuContext;
-    fn noop() -> GpuContext {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::NOOP;
-        descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
-        descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
-        GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
-    }
     let mut app = nara_app::App::new();
     app.add_plugin(nara_window::WindowPlugin::default())
         .unwrap();
@@ -588,7 +639,7 @@ fn g13_offscreen_retires_three_epochs_and_stops_requesting() {
             .resource::<Lifecycle>()
             .record(Event::DeviceLost { epoch })
             .unwrap();
-        let result = runner.recover_window_at(now, |_, _| panic!("request before retirement"));
+        let result = runner.recover_window_at(|| now, |_, _| panic!("request before retirement"));
         let stats = runner.gpu_recovery();
         assert_eq!(stats.device_losses, loss);
         assert_eq!(stats.device_recoveries, loss - 1);
@@ -605,21 +656,105 @@ fn g13_offscreen_retires_three_epochs_and_stops_requesting() {
             );
             assert!(
                 runner
-                    .recover_window_at(now, |_, _| panic!("request after breaker opened"))
+                    .recover_window_at(|| now, |_, _| panic!("request after breaker opened"))
                     .is_err()
             );
         } else {
             assert!(matches!(result, Err(OffscreenRunnerError::WindowSuspended)));
             runner
-                .recover_window_at(now, |req, _| {
-                    if loss == 2 {
-                        assert!(req.optional_features.is_empty());
-                        assert!(!req.experimental_ray_query);
-                    }
-                    Ok(noop())
-                })
+                .recover_window_at(
+                    || now,
+                    |req, _| {
+                        if loss == 2 {
+                            assert!(req.optional_features.is_empty());
+                            assert!(!req.experimental_ray_query);
+                        }
+                        Ok(noop())
+                    },
+                )
                 .unwrap();
             assert_ne!(runner.renderer.context().epoch().nonzero(), epoch);
+        }
+    }
+}
+
+#[test]
+fn degraded_request_settles_failures_and_starts_health_at_install() {
+    use std::time::{Duration, Instant};
+    for case in 0..3 {
+        let mut app = nara_app::App::new();
+        app.add_plugin(nara_window::WindowPlugin::default())
+            .unwrap();
+        app.add_plugins(nara_render_core::RenderPlugin::default())
+            .unwrap();
+        if case == 0 {
+            app.world_mut()
+                .unwrap()
+                .insert_resource(super::GpuDeviceRequirements {
+                    required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                    ..Default::default()
+                });
+        }
+        let mut runner = OffscreenRunner::new_window(noop(), app, Default::default()).unwrap();
+        let start = Instant::now();
+        let epoch = runner.renderer.context().epoch().nonzero();
+        runner
+            .runtime
+            .world()
+            .resource::<Lifecycle>()
+            .record(Event::DeviceLost { epoch })
+            .unwrap();
+        assert!(matches!(
+            runner.recover_window_at(|| start, |_, _| unreachable!()),
+            Err(OffscreenRunnerError::WindowSuspended)
+        ));
+        runner.transition.history.stats.breaker = crate::GpuBreakerState::Degraded;
+        let request = start + Duration::from_secs(1);
+        let installed = request + Duration::from_secs(45);
+        let mut times = [request, installed].into_iter();
+        let result = runner.recover_window_at(
+            || times.next().unwrap(),
+            |_, _| match case {
+                0 => panic!("mandatory query must fail before request"),
+                1 => Err(WgpuRenderError::DeviceRequirements("limits".into())),
+                _ => Ok(noop()),
+            },
+        );
+        let world = runner.runtime.world();
+        assert!(world.resource::<Lifecycle>().gpu().in_flight.is_none());
+        assert_eq!(
+            *world.resource::<crate::GpuRecoveryStats>(),
+            runner.gpu_recovery()
+        );
+        if case < 2 {
+            assert!(matches!(
+                result,
+                Err(OffscreenRunnerError::Recovery(
+                    crate::GpuRecoveryFault::IncompatibleRequirements
+                ))
+            ));
+            assert_eq!(
+                runner.gpu_recovery().fault,
+                Some(crate::GpuRecoveryFault::IncompatibleRequirements)
+            );
+        } else {
+            result.unwrap();
+            runner
+                .transition
+                .history
+                .tick(request + Duration::from_secs(60), true);
+            assert_eq!(
+                runner.gpu_recovery().breaker,
+                crate::GpuBreakerState::Degraded
+            );
+            runner
+                .transition
+                .history
+                .tick(installed + Duration::from_secs(60), true);
+            assert_eq!(
+                runner.gpu_recovery().breaker,
+                crate::GpuBreakerState::Healthy
+            );
         }
     }
 }

@@ -815,7 +815,13 @@ impl AudioMixer {
     pub(crate) fn has_active_bgm(&self) -> bool {
         self.bgm
             .as_ref()
-            .is_some_and(|track| track.state() != PlaybackState::Stopped)
+            // An audible stop fade remains active until the transport retires.
+            .is_some_and(|track| {
+                matches!(
+                    track.state(),
+                    PlaybackState::Playing | PlaybackState::Paused
+                )
+            })
     }
     /// Cancel a yielded crossfade without stopping the active song.
     pub fn cancel_bgm_preparation(&mut self) {
@@ -1120,6 +1126,49 @@ fn renderer_audits_native_cooperative_starvation_and_recovery() {
             pump.fill();
             assert!(cycle());
             assert!(handle.position() > stalled);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn critical_crossfade_only_blocks_playing_or_paused_tracks() {
+    use PlaybackState::{Failed, Finished, Paused, Playing, Stopped};
+    let next = AudioStream::from_bytes(test_ogg::fixture()).unwrap();
+    for expected in [Finished, Failed, Stopped, Paused, Playing] {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let prior = if expected == Failed {
+            AudioStream::from_bytes(test_ogg::corrupt_middle_page()).unwrap()
+        } else {
+            next.clone()
+        };
+        mixer
+            .crossfade_bgm(&prior, Default::default(), Duration::ZERO)
+            .unwrap();
+        match expected {
+            Finished | Failed => {
+                for _ in 0..400 {
+                    mixer.advance_mock(Duration::from_millis(10));
+                    if mixer.bgm_playback().unwrap().state() == expected {
+                        break;
+                    }
+                }
+            }
+            Stopped => mixer.bgm_playback_mut().unwrap().stop(Duration::ZERO),
+            Paused => mixer.bgm_playback_mut().unwrap().pause(),
+            _ => {}
+        }
+        assert_eq!(mixer.bgm_playback().unwrap().state(), expected);
+        mixer
+            .pump
+            .pressure
+            .set(nara_core::MemoryPressureLevel::Critical);
+        let result = mixer.crossfade_bgm(&next, Default::default(), Duration::ZERO);
+        if matches!(expected, Playing | Paused) {
+            assert!(matches!(result, Err(AudioError::PrefetchCancelled)));
+        } else {
+            result.unwrap();
+            assert_eq!(mixer.bgm_playback().unwrap().state(), Playing);
         }
     }
 }

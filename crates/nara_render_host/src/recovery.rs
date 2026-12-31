@@ -104,16 +104,36 @@ impl DeviceLossHistory {
         }
         if self.stats.breaker == GpuBreakerState::Degraded {
             if req.contract == GpuShaderContract::Native {
-                if req.strict_contract {
-                    return Err(self.incompatible());
-                }
                 req.contract = GpuShaderContract::PortableWebGpu;
             }
+            if req
+                .required_features
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+            {
+                return Err(self.incompatible());
+            }
+            req.allow_auto_optional_features = false;
             req.experimental_ray_query = false;
             req.optional_features = wgpu::Features::empty();
             req.optional_immediate_size = 0;
         }
         Ok(req)
+    }
+    pub fn fail_request(
+        &self,
+        world: &mut nara_ecs::World,
+        ticket: Option<nara_window::RecoveryTicket>,
+    ) -> Result<(), nara_window::LifecycleError> {
+        use nara_window::{LifecycleEvent as Event, LifecycleStateMachine, RecoveryResult};
+        let event = ticket.map_or(Event::DeviceRequestFailed, |ticket| {
+            Event::RecoveryFinished {
+                ticket,
+                result: RecoveryResult::Failed,
+            }
+        });
+        world.insert_resource(self.stats);
+        world.resource::<LifecycleStateMachine>().record(event)?;
+        Ok(())
     }
     pub fn incompatible(&mut self) -> GpuRecoveryFault {
         let fault = GpuRecoveryFault::IncompatibleRequirements;
@@ -227,14 +247,28 @@ mod tests {
         assert_eq!(r.contract, GpuShaderContract::PortableWebGpu);
         assert!(!r.experimental_ray_query && r.optional_features.is_empty());
         assert_eq!(r.optional_immediate_size, 0);
+        assert!(!r.allow_auto_optional_features);
     }
     #[test]
     fn g09_strict() {
         let (mut h, _) = losses(&[0, 1]);
-        assert_eq!(
-            h.requirements(GpuDeviceRequirements {
+        let r = h
+            .requirements(GpuDeviceRequirements {
                 strict_contract: true,
                 contract: GpuShaderContract::Native,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(r.strict_contract);
+        assert_eq!(r.contract, GpuShaderContract::PortableWebGpu);
+    }
+    #[test]
+    fn degraded_rejects_mandatory_ray_queries() {
+        let (mut h, _) = losses(&[0, 1]);
+        assert_eq!(
+            h.requirements(GpuDeviceRequirements {
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                experimental_ray_query: true,
                 ..Default::default()
             })
             .unwrap_err(),

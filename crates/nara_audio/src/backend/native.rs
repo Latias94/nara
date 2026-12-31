@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::*},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -41,6 +41,14 @@ impl Monitor {
         let _ = self
             .silent_ns
             .try_update(Release, Relaxed, |v| Some(v.saturating_add(nanos)));
+    }
+    fn take_silent_slice(&self) -> Duration {
+        const SLICE_NS: u64 = 250_000_000;
+        let before = self
+            .silent_ns
+            .try_update(AcqRel, Acquire, |v| Some(v.saturating_sub(SLICE_NS)))
+            .unwrap();
+        Duration::from_nanos(before.min(SLICE_NS))
     }
     pub fn error(&self) -> Option<&'static str> {
         (!self.running.load(Acquire) && self.failures.load(Relaxed) > 0)
@@ -148,11 +156,20 @@ impl Lease<Renderer> {
 }
 #[derive(Default)]
 struct Signals {
+    started: AtomicBool,
+    callbacks: AtomicU64,
+    backend_errors: AtomicU64,
+    dropped_errors: AtomicU64,
     lost: AtomicBool,
     rerouted: AtomicBool,
     xruns: AtomicU64,
 }
 impl Signals {
+    fn data_callback(&self) {
+        if self.callbacks.fetch_add(1, Relaxed) == 0 {
+            self.started.store(true, Release);
+        }
+    }
     fn notify(&self, kind: ErrorKind) {
         match kind {
             ErrorKind::Xrun => increment(&self.xruns),
@@ -160,7 +177,13 @@ impl Signals {
             ErrorKind::DeviceNotAvailable
             | ErrorKind::StreamInvalidated
             | ErrorKind::HostUnavailable => self.lost.store(true, Release),
-            _ => {}
+            _ => {
+                increment(&self.backend_errors);
+                // WASAPI can reject Start after play() has returned success.
+                if !self.started.load(Acquire) {
+                    self.lost.store(true, Release);
+                }
+            }
         }
     }
     fn drain(&self, monitor: &Monitor) {
@@ -172,14 +195,73 @@ impl Signals {
         }
     }
 }
+const ERROR_CAPACITY: usize = 256;
+const START_TIMEOUT: Duration = Duration::from_secs(2);
+fn error_callback(
+    signals: Arc<Signals>,
+) -> (
+    impl FnMut(cpal::Error) + Send + 'static,
+    rtrb::Consumer<cpal::Error>,
+) {
+    let (mut tx, errors) = rtrb::RingBuffer::new(ERROR_CAPACITY);
+    let control = thread::current();
+    (
+        move |error: cpal::Error| {
+            signals.notify(error.kind());
+            // CPAL hands us an owned diagnostic, potentially with a heap string.
+            // Normally the control thread drops it. Beyond 256 outstanding errors
+            // the rejected value must drop here to keep memory and work bounded.
+            if tx.push(error).is_err() {
+                increment(&signals.dropped_errors);
+            }
+            control.unpark();
+        },
+        errors,
+    )
+}
+fn drain_errors(errors: &mut rtrb::Consumer<cpal::Error>) -> usize {
+    for count in 0..ERROR_CAPACITY {
+        if errors.pop().is_err() {
+            return count;
+        }
+    }
+    ERROR_CAPACITY
+}
+
+// Require a burst without a single data callback. A paused device, isolated
+// errors and an arbitrarily long interval of silence are all harmless.
+struct Progress {
+    callbacks: u64,
+    errors: u64,
+    since: Instant,
+}
+impl Progress {
+    fn snapshot(signals: &Signals) -> Self {
+        Self {
+            callbacks: signals.callbacks.load(Acquire),
+            errors: signals.backend_errors.load(Acquire),
+            since: Instant::now(),
+        }
+    }
+    fn check(&mut self, signals: &Signals) {
+        let now = Self::snapshot(signals);
+        if now.callbacks != self.callbacks
+            || now.since.duration_since(self.since) >= Duration::from_secs(1)
+        {
+            *self = now;
+        } else if now.errors.saturating_sub(self.errors) >= 8 {
+            signals.lost.store(true, Release);
+        }
+    }
+}
+struct Starting<S> {
+    stream: S,
+    start: rtrb::Producer<Lease<Renderer>>,
+    rate: u32,
+}
 trait Output {
     type Stream;
-    fn open(
-        &mut self,
-        lease: Lease<Renderer>,
-        signals: Arc<Signals>,
-        rate: &mut u32,
-    ) -> Option<Self::Stream>;
+    fn open(&mut self, signals: Arc<Signals>) -> Option<Starting<Self::Stream>>;
     fn drain(&self, _stream: &mut Self::Stream) {}
     fn changed(&self, stream: &mut Self::Stream, rerouted: bool) -> bool;
     fn wait(&mut self, delay: Duration) {
@@ -195,12 +277,7 @@ struct Live {
 }
 impl Output for SystemOutput {
     type Stream = Live;
-    fn open(
-        &mut self,
-        mut lease: Lease<Renderer>,
-        signals: Arc<Signals>,
-        rate: &mut u32,
-    ) -> Option<Live> {
+    fn open(&mut self, signals: Arc<Signals>) -> Option<Starting<Live>> {
         let device = cpal::default_host().default_output_device()?;
         let supported = device.default_output_config().ok()?;
         let config = supported.config();
@@ -208,15 +285,8 @@ impl Output for SystemOutput {
         if channels == 0 || config.sample_rate == 0 {
             return None;
         }
-        let (mut tx, errors) = rtrb::RingBuffer::new(128);
-        let on_error = move |error: cpal::Error| {
-            signals.notify(error.kind());
-            // Move CPAL-owned diagnostics off the driver thread.
-            let _ = tx.push(error);
-        };
-        // Do not invalidate scheduled events when a candidate device refuses
-        // build/play. Publish the renderer only after committing the new rate.
-        let (mut start, mut pending) = rtrb::RingBuffer::<Lease<Renderer>>::new(1);
+        let (on_error, errors) = error_callback(signals.clone());
+        let (start, mut pending) = rtrb::RingBuffer::<Lease<Renderer>>::new(1);
         let mut active = None;
         macro_rules! build {
             ($sample:ty) => {
@@ -224,6 +294,7 @@ impl Output for SystemOutput {
                     .build_output_stream(
                         config,
                         move |out: &mut [$sample], _| {
+                            signals.data_callback();
                             if active.is_none() {
                                 active = pending.pop().ok();
                             }
@@ -251,17 +322,19 @@ impl Output for SystemOutput {
             _ => return None,
         };
         stream.play().ok()?;
-        lease.change_rate(rate, next)?;
-        start.push(lease).ok()?;
-        Some(Live {
-            _stream: stream,
-            id: device.id().ok(),
-            rate: *rate,
-            errors,
+        Some(Starting {
+            stream: Live {
+                _stream: stream,
+                id: device.id().ok(),
+                rate: next,
+                errors,
+            },
+            start,
+            rate: next,
         })
     }
     fn drain(&self, stream: &mut Live) {
-        while stream.errors.pop().is_ok() {}
+        drain_errors(&mut stream.errors);
     }
     fn changed(&self, stream: &mut Live, rerouted: bool) -> bool {
         // DeviceChanged denotes an automatically rerouted live stream. On hosts
@@ -291,6 +364,36 @@ impl Retry {
         delay
     }
 }
+fn confirm<O: Output>(
+    output: &mut O,
+    monitor: &Monitor,
+    signals: Arc<Signals>,
+    mut lease: Lease<Renderer>,
+    rate: &mut u32,
+) -> Option<O::Stream> {
+    let mut candidate = output.open(signals.clone())?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    while !monitor.stop.load(Acquire) && !signals.lost.load(Acquire) {
+        if signals.started.load(Acquire) {
+            if signals.lost.load(Acquire)
+                || monitor.stop.load(Acquire)
+                || candidate.start.is_abandoned()
+            {
+                return None;
+            }
+            lease.change_rate(rate, candidate.rate)?;
+            candidate.start.push(lease).ok()?;
+            return Some(candidate.stream);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        output.drain(&mut candidate.stream);
+        signals.drain(monitor);
+        output.wait(Duration::from_millis(2));
+    }
+    None
+}
 fn run(mut renderer: Renderer, monitor: &Monitor, mut output: impl Output) {
     let mut rate = MOCK_SAMPLE_RATE;
     let mut silent = super::SilentClock::default();
@@ -301,7 +404,7 @@ fn run(mut renderer: Renderer, monitor: &Monitor, mut output: impl Output) {
         let (lease, mut returned) = Lease::new(renderer);
         let signals = Arc::new(Signals::default());
         let stream = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            output.open(lease, signals.clone(), &mut rate)
+            confirm(&mut output, monitor, signals.clone(), lease, &mut rate)
         }))
         .ok()
         .flatten();
@@ -312,19 +415,28 @@ fn run(mut renderer: Renderer, monitor: &Monitor, mut output: impl Output) {
             first = false;
             monitor.connected_once.store(true, Release);
             monitor.running.store(true, Release);
-            let mut polls = 0u32;
+            let mut progress = Progress::snapshot(&signals);
+            let mut probe = Instant::now();
             while !monitor.stop.load(Acquire) && !signals.lost.load(Acquire) && returned.is_empty()
             {
-                output.wait(Duration::from_millis(50));
-                signals.drain(monitor);
+                progress.check(&signals);
+                if signals.lost.load(Acquire) || monitor.stop.load(Acquire) {
+                    break;
+                }
                 output.drain(&mut stream);
-                polls = polls.wrapping_add(1);
+                signals.drain(monitor);
                 let rerouted = signals.rerouted.swap(false, AcqRel);
-                if polls.is_multiple_of(20) {
+                // Error wakes must not accelerate expensive device probes.
+                let due = probe.elapsed() >= Duration::from_secs(1);
+                if due {
+                    probe = Instant::now();
                     retry = Retry::default();
                 }
-                if (rerouted || polls.is_multiple_of(20)) && output.changed(&mut stream, rerouted) {
+                if (rerouted || due) && output.changed(&mut stream, rerouted) {
                     break;
+                }
+                if !signals.lost.load(Acquire) && !monitor.stop.load(Acquire) {
+                    output.wait(Duration::from_millis(50));
                 }
             }
             monitor.running.store(false, Release);
@@ -362,8 +474,7 @@ fn run(mut renderer: Renderer, monitor: &Monitor, mut output: impl Output) {
                     let slice = remaining.min(Duration::from_millis(20));
                     output.wait(slice);
                     remaining -= slice;
-                    let elapsed = Duration::from_nanos(monitor.silent_ns.swap(0, Acquire));
-                    silent.advance(&mut renderer, rate, elapsed.min(Duration::from_millis(250)));
+                    silent.advance(&mut renderer, rate, monitor.take_silent_slice());
                 }
             } else {
                 output.wait(delay);
@@ -400,33 +511,45 @@ mod tests {
         route: ErrorKind,
     }
     impl Output for Script<'_> {
-        type Stream = Lease<Renderer>;
-        fn open(
-            &mut self,
-            mut lease: Self::Stream,
-            signals: Arc<Signals>,
-            rate: &mut u32,
-        ) -> Option<Self::Stream> {
+        type Stream = (
+            rtrb::Consumer<Lease<Renderer>>,
+            Arc<Signals>,
+            Option<Lease<Renderer>>,
+        );
+        fn open(&mut self, signals: Arc<Signals>) -> Option<Starting<Self::Stream>> {
             self.attempts += 1;
             if self.attempts <= self.failures {
                 return None;
             }
-            let next = if self.attempts.is_multiple_of(2) {
+            let rate = if self.attempts.is_multiple_of(2) {
                 44100
             } else {
                 48000
             };
-            let mut pcm = [0f32; 256];
-            assert_eq!(
-                measure_callback(|| {
-                    lease.change_rate(rate, next);
-                    lease.render(&mut pcm, 2);
-                }),
-                CallbackCounts::default()
-            );
-            signals.notify(self.route);
-            signals.notify(ErrorKind::Xrun);
-            Some(lease)
+            let (start, pending) = rtrb::RingBuffer::new(1);
+            signals.data_callback();
+            Some(Starting {
+                stream: (pending, signals, None),
+                rate,
+                start,
+            })
+        }
+        fn drain(&self, (pending, signals, active): &mut Self::Stream) {
+            if active.is_none() {
+                let mut lease = pending.pop().unwrap();
+                let mut pcm = [0f32; 256];
+                assert_eq!(
+                    measure_callback(|| lease.render(&mut pcm, 2)),
+                    CallbackCounts::default()
+                );
+                *active = Some(lease);
+                signals.notify(ErrorKind::Xrun);
+            }
+            if self.route == ErrorKind::BackendError && self.attempts > 1 {
+                signals.data_callback();
+            } else {
+                signals.notify(self.route);
+            }
         }
         fn changed(&self, _: &mut Self::Stream, _: bool) -> bool {
             false
@@ -526,5 +649,134 @@ mod tests {
         assert_eq!(s.reopens.load(Relaxed), 99);
         assert_eq!(s.xruns.load(Relaxed), 100);
         assert_eq!(s.failures.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn stalled_backend_reopens_and_recovers() {
+        let (mixer, m) = simulate(0, 2, ErrorKind::BackendError);
+        assert_eq!(m.reopens.load(Acquire), 1);
+        assert_eq!(m.failures.load(Acquire), 0);
+        assert_eq!(mixer.backend_diagnostics().sample_rate, 44100);
+        assert_eq!(m.xruns.load(Acquire), 2);
+        let s = Signals::default();
+        s.data_callback();
+        let mut progress = Progress::snapshot(&s);
+        for _ in 0..100 {
+            s.notify(ErrorKind::BackendError);
+            s.data_callback();
+            progress.check(&s);
+        }
+        assert!(!s.lost.load(Acquire));
+    }
+    #[test]
+    fn asynchronous_start_failure_keeps_mock_clock_and_rate() {
+        struct FailedStart<'a>(&'a Monitor);
+        impl Output for FailedStart<'_> {
+            type Stream = (rtrb::Consumer<Lease<Renderer>>, Arc<Signals>);
+            fn open(&mut self, signals: Arc<Signals>) -> Option<Starting<Self::Stream>> {
+                let (start, rx) = rtrb::RingBuffer::new(1);
+                // play() accepted, but the driver has not started yet.
+                Some(Starting {
+                    stream: (rx, signals),
+                    start,
+                    rate: 44100,
+                })
+            }
+            fn drain(&self, stream: &mut Self::Stream) {
+                stream.1.notify(ErrorKind::BackendError);
+            }
+            fn changed(&self, _: &mut Self::Stream, _: bool) -> bool {
+                unreachable!()
+            }
+            fn wait(&mut self, _: Duration) {
+                if self.0.startup_mock() && self.0.silent_ns.load(Acquire) == 0 {
+                    self.0.stop.store(true, Release);
+                }
+            }
+        }
+        let m = Monitor::default();
+        m.advance_mock(Duration::from_secs(1));
+        let mut mixer = AudioMixer::mock().unwrap();
+        let clip = crate::AudioClip::from_mono_f32(48000, &vec![0.5; 96000]).unwrap();
+        let voice = mixer.play_one_shot(&clip, &crate::AudioBusId::SFX).unwrap();
+        run(detach(&mut mixer), &m, FailedStart(&m));
+        assert!(m.startup_mock());
+        assert!(!m.connected_once.load(Acquire));
+        assert_eq!(m.reopens.load(Acquire), 0);
+        assert_eq!(m.failures.load(Acquire), 1);
+        assert_eq!(mixer.backend_diagnostics().sample_rate, MOCK_SAMPLE_RATE);
+        assert_eq!(m.silent_ns.load(Acquire), 0);
+        assert!(voice.position() >= Duration::from_millis(990));
+    }
+    #[test]
+    fn silent_debt_is_consumed_in_bounded_slices() {
+        let m = Monitor::default();
+        m.advance_mock(Duration::from_millis(1050));
+        for ms in [250, 250, 250, 250, 50, 0] {
+            assert_eq!(m.take_silent_slice(), Duration::from_millis(ms));
+        }
+    }
+    #[test]
+    fn error_burst_counts_overflow_and_bounds_each_drain() {
+        let signals = Arc::new(Signals::default());
+        let (mut send, mut rx) = error_callback(signals.clone());
+        for _ in 0..ERROR_CAPACITY + 7 {
+            send(cpal::Error::with_message(
+                ErrorKind::Xrun,
+                String::from("underrun"),
+            ));
+        }
+        assert_eq!(signals.dropped_errors.load(Acquire), 7);
+        assert_eq!(signals.xruns.load(Acquire), ERROR_CAPACITY as u64 + 7);
+        assert_eq!(drain_errors(&mut rx), ERROR_CAPACITY);
+        assert_eq!(drain_errors(&mut rx), 0);
+    }
+    #[test]
+    fn shutdown_completes_while_driver_keeps_sending_errors() {
+        struct Storm(std::sync::mpsc::Sender<Box<dyn FnMut(cpal::Error) + Send>>);
+        impl Output for Storm {
+            type Stream = (rtrb::Consumer<Lease<Renderer>>, rtrb::Consumer<cpal::Error>);
+            fn open(&mut self, signals: Arc<Signals>) -> Option<Starting<Self::Stream>> {
+                let (start, pending) = rtrb::RingBuffer::new(1);
+                let (send, errors) = error_callback(signals.clone());
+                signals.data_callback();
+                self.0.send(Box::new(send)).unwrap();
+                Some(Starting {
+                    stream: (pending, errors),
+                    start,
+                    rate: MOCK_SAMPLE_RATE,
+                })
+            }
+            fn drain(&self, stream: &mut Self::Stream) {
+                drain_errors(&mut stream.1);
+            }
+            fn changed(&self, _: &mut Self::Stream, _: bool) -> bool {
+                false
+            }
+        }
+        let mut mixer = AudioMixer::mock().unwrap();
+        let renderer = detach(&mut mixer);
+        let m = Arc::new(Monitor::default());
+        let worker = m.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done, completed) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            run(renderer, &worker, Storm(tx));
+            done.send(()).unwrap();
+        });
+        let mut send = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            send(cpal::Error::new(ErrorKind::Xrun));
+            if m.xruns.load(Acquire) >= 512 {
+                m.stop.store(true, Release);
+            }
+            if completed.try_recv().is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+        handle.join().unwrap();
+        assert!(!m.running.load(Acquire));
     }
 }

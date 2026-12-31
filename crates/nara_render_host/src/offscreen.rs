@@ -1116,7 +1116,7 @@ impl OffscreenRunner {
         frame: &OffscreenFrame,
         error: WgpuRenderError,
     ) -> Result<T, OffscreenRunnerError> {
-        self.observe_device_loss();
+        self.observe_device_loss()?;
         if let (Some(backing), Some(permit)) = (&mut self.window, frame.1) {
             backing.discard(&self.runtime, permit);
         }
@@ -1133,7 +1133,7 @@ impl OffscreenRunner {
         completion: Result<(), WgpuRenderError>,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let index = self.frame_index;
-        self.observe_device_loss();
+        self.observe_device_loss()?;
         let mut validated = (|| {
             completion?;
             frame.validate(&output)?;
@@ -1222,24 +1222,36 @@ impl OffscreenRunner {
         Ok(output)
     }
 
-    fn observe_device_loss(&self) {
-        let context = self.renderer.context();
-        if context.is_lost()
-            && let Some(machine) = self
-                .runtime
-                .world()
-                .get_resource::<nara_window::LifecycleStateMachine>()
-        {
-            if machine.gpu().phase != nara_window::RecoveryPhase::Available {
-                return;
-            }
-            let _ = machine.record(nara_window::LifecycleEvent::DeviceLost {
-                epoch: context.epoch().nonzero(),
-            });
+    fn observe_device_loss(&mut self) -> Result<(), OffscreenRunnerError> {
+        if self.renderer.context().is_lost() {
+            self.record_device_loss(std::time::Instant::now())?;
         }
+        Ok(())
+    }
+    fn record_device_loss(&mut self, now: std::time::Instant) -> Result<(), OffscreenRunnerError> {
+        let epoch = self.renderer.context().epoch().nonzero();
+        let before = self.gpu_recovery();
+        self.transition.history.lose(epoch.get(), now);
+        if before != self.gpu_recovery() {
+            let outcome = self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| world.insert_resource(self.transition.history.stats))
+            })?;
+            if let Some(fault) = outcome.post_operation_fault {
+                return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+            }
+        }
+        if let Some(machine) = self
+            .runtime
+            .world()
+            .get_resource::<nara_window::LifecycleStateMachine>()
+            && machine.gpu().phase == nara_window::RecoveryPhase::Available
+        {
+            machine.record(nara_window::LifecycleEvent::DeviceLost { epoch })?;
+        }
+        Ok(())
     }
     fn refresh_window(&mut self) -> Result<(), OffscreenRunnerError> {
-        self.observe_device_loss();
+        self.observe_device_loss()?;
         if let Some(backing) = &mut self.window {
             backing.refresh(&mut self.runtime, &mut self.renderer)?;
         }
@@ -1396,7 +1408,7 @@ impl OffscreenRunner {
         self.flush_and_sync()?;
         self.worker.get_mut().take();
         let gpu = self.renderer.check_errors();
-        self.observe_device_loss();
+        self.observe_device_loss()?;
         if let Some(machine) = self
             .runtime
             .world()

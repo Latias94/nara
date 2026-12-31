@@ -824,6 +824,7 @@ impl DesktopPresentationDriver {
         if let Ok(output) = &reply.output {
             self.feedback.submitted(&output.report.ticket);
         }
+        self.feedback.publish(world, false);
         if let Ok(output) = &mut reply.output
             && let Err(error) = self
                 .renderer
@@ -1036,7 +1037,11 @@ impl DesktopPresentationDriver {
         } else if let Some(renderer) = &self.renderer {
             renderer.publish_telemetry(world);
         }
-        self.feedback.publish(world);
+        #[cfg(not(target_family = "wasm"))]
+        let worker_in_flight = self.pending.is_some();
+        #[cfg(target_family = "wasm")]
+        let worker_in_flight = false;
+        self.feedback.publish(world, worker_in_flight);
         // An overdue but temporarily ineligible target must not hide a sibling timer.
         let next_wake = self.retry_deadlines().filter(|at| *at > now).min();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1834,7 +1839,7 @@ impl DesktopPresentationDriver {
                             .contains(&RenderTarget::Window(id))
                     {
                         self.feedback
-                            .presented(&output.report.ticket, packet, id, extent);
+                            .presented(world, &output.report.ticket, packet, id, extent);
                     }
                     publish_ime(world, handles, stamp);
                     publish_managed_world_frame(
@@ -2011,14 +2016,16 @@ impl DesktopPresentationDriver {
             .get_resource::<GpuDeviceRequirements>()
             .cloned()
             .unwrap_or_default();
-        let requirements = self
-            .transition
-            .history
-            .requirements(requirements)
-            .map_err(|fault| {
-                world.insert_resource(self.transition.history.stats);
-                desktop_error(fault)
-            })?;
+        let requirements = match self.transition.history.requirements(requirements) {
+            Ok(req) => req,
+            Err(fault) => {
+                self.transition
+                    .history
+                    .fail_request(world, ticket)
+                    .map_err(desktop_error)?;
+                return Err(desktop_error(fault));
+            }
+        };
         if let Some(startup) = world.get_resource::<StartupTimeline>() {
             self.startup = startup.clone();
         }
@@ -2112,6 +2119,13 @@ impl DesktopPresentationDriver {
         if let Some(epoch) = self.device.pending_request() {
             self.device.cancel_request(epoch);
         }
+        let history = &mut self.transition.history;
+        if history.stats.breaker == crate::GpuBreakerState::Degraded
+            && matches!(error, WgpuRenderError::DeviceRequirements(_))
+        {
+            history.incompatible();
+        }
+        history.fail_request(world, ticket).map_err(desktop_error)?;
         // A subsequent adapter request creates a fresh instance. Never carry its
         // predecessor's native surfaces into that request.
         for (&id, slot) in &mut self.surfaces {
@@ -2119,21 +2133,7 @@ impl DesktopPresentationDriver {
                 release_surface(world, id, surface)?;
             }
         }
-        let event = ticket.map_or(Event::DeviceRequestFailed, |ticket| {
-            Event::RecoveryFinished {
-                ticket,
-                result: RecoveryResult::Failed,
-            }
-        });
-        world
-            .resource::<Lifecycle>()
-            .record(event)
-            .map_err(desktop_error)?;
-        if self.transition.history.stats.breaker == crate::GpuBreakerState::Degraded
-            && matches!(error, WgpuRenderError::DeviceRequirements(_))
-        {
-            let fault = self.transition.history.incompatible();
-            world.insert_resource(self.transition.history.stats);
+        if let Some(fault) = history.stats.fault {
             return Err(desktop_error(fault));
         }
         Ok(false)
@@ -2381,7 +2381,7 @@ impl DesktopPresentationDriver {
             .map_err(desktop_error)?;
         self.feedback = Default::default();
         feedback::Resolution::retire(world);
-        self.feedback.publish(world);
+        self.feedback.publish(world, false);
         self.device.lose(epoch);
         self.transition
             .history
@@ -3050,4 +3050,39 @@ fn prewarm_bootstrap_publishes_only_validated_keys_and_waits_for_gpu_completion(
     assert_eq!(timeline.latest().unwrap().phase, StartupPhase::FirstFrame);
     first.observe(None, |_| GpuWorkStatus::Complete, &timeline);
     assert_eq!(timeline.latest().unwrap().phase, StartupPhase::Interactive);
+}
+
+#[test]
+fn degraded_desktop_requirements_settle_the_dispatched_ticket() {
+    let mut driver = DesktopPresentationDriver::default();
+    driver.transition.history.stats.breaker = crate::GpuBreakerState::Degraded;
+    let mut world = World::new();
+    let machine = Lifecycle::default();
+    machine.record(Event::ApplicationResumed).unwrap();
+    machine.record(Event::DeviceRequestFailed).unwrap();
+    let (deadline, ticket) = machine.next_retry().unwrap();
+    machine
+        .record_at(Event::RetryDue { ticket }, deadline)
+        .unwrap();
+    assert_eq!(machine.gpu().in_flight, Some(ticket));
+    world.insert_resource(machine);
+    world.insert_resource(GpuDeviceRequirements {
+        required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+        ..Default::default()
+    });
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    assert!(
+        driver
+            .ensure_renderer(&mut world, wgpu::Instance::new(desc), None)
+            .is_err()
+    );
+    assert!(world.resource::<Lifecycle>().gpu().in_flight.is_none());
+    let stats = world.resource::<crate::GpuRecoveryStats>();
+    assert_eq!(
+        stats.fault,
+        Some(crate::GpuRecoveryFault::IncompatibleRequirements)
+    );
+    assert_eq!(*stats, driver.transition.history.stats);
 }
