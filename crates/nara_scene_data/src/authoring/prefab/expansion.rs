@@ -1,5 +1,6 @@
 #[path = "edit_layer.rs"]
 pub(super) mod edit_layer;
+use super::budget;
 use edit_layer::{LayerContext, MountContext, SparseEditLayerRef};
 use std::{
     cell::Cell,
@@ -33,8 +34,8 @@ use super::{
     PrefabOverrideError, PrefabOverridePath, PrefabProvenance, PrefabProvenanceTable,
     PrefabResolverCache,
     address::{
-        decode_keyed_list_patch, find_schema, nested_shape, paths_overlap, resolve_set_path,
-        split_target,
+        decode_budgeted_patch, find_schema, keyed_list::KeyedListDescriptor, nested_shape,
+        paths_overlap, resolve_set_path, split_target,
     },
     child_id, derive_path,
     variant::{ResolvedPrefabVariant, VariantMountLayer},
@@ -105,6 +106,8 @@ pub(super) fn expand<E: Display>(
             SceneDocumentError::UnresolvedVariant,
         ));
     }
+    let budget = cache.budget();
+    budget.charge(budget::document(source))?;
     validate_source(source)?;
     #[cfg(feature = "cook")]
     let standalone = mount_bindings.is_some();
@@ -135,8 +138,9 @@ pub(super) fn expand<E: Display>(
         #[cfg(feature = "cook")]
         mount_bindings,
     };
-    expansion.collect_hints(source);
+    expansion.collect_hints(source)?;
     let outer = Scope {
+        budget,
         document: source.id,
         asset: None,
         schemas,
@@ -210,6 +214,7 @@ pub(super) fn expand_variant<E: Display>(
     mut on_dependency: impl FnMut(AssetId),
 ) -> Result<ExpandedScene, PrefabError> {
     if source.variant.is_none() {
+        cache.begin_request();
         return expand(
             source,
             schemas,
@@ -222,15 +227,7 @@ pub(super) fn expand_variant<E: Display>(
             on_dependency,
         );
     }
-    // Always invalidate the live open variant so unsaved in-memory edits are never shadowed.
-    cache.invalidate(variant_asset);
-    let mut wrapped_load = |asset: AssetId| {
-        if asset == variant_asset {
-            Ok(source.clone())
-        } else {
-            load(asset)
-        }
-    };
+    let cache = &mut cache.overlay(variant_asset, source, schemas)?;
     let mut initial_deps = BTreeSet::new();
     let mut wrapped_dep = |asset: AssetId| {
         if asset != variant_asset {
@@ -241,18 +238,19 @@ pub(super) fn expand_variant<E: Display>(
     let resolved = cache.resolve(
         variant_asset,
         schemas,
-        mode,
-        options,
+        (mode, options),
         &PrefabGraphStack::default(),
-        &mut wrapped_load,
+        &mut load,
         &mut wrapped_dep,
     )?;
 
+    let budget = cache.budget();
+    budget.charge(budget::assets(&resolved.document.assets))?;
     let mut stack = PrefabGraphStack::default();
     stack.push_root(variant_asset);
     let mut expansion = Expansion {
         schemas,
-        load: &mut wrapped_load,
+        load: &mut load,
         on_dependency: &mut wrapped_dep,
         cache,
         mode,
@@ -275,8 +273,9 @@ pub(super) fn expand_variant<E: Display>(
         #[cfg(feature = "cook")]
         mount_bindings: None,
     };
-    expansion.collect_hints(&resolved.document);
+    expansion.collect_hints(&resolved.document)?;
     let outer = Scope {
+        budget,
         document: resolved.document.id,
         asset: Some(variant_asset),
         schemas,
@@ -355,392 +354,18 @@ pub(super) fn expand_variant<E: Display>(
     })
 }
 
+#[path = "bindings.rs"]
+mod bindings;
+use bindings::*;
 #[cfg(feature = "cook")]
-type FieldBindings = BTreeMap<ComponentFieldPath, TemplateEntityBinding>;
-
-#[cfg(feature = "cook")]
-pub enum TemplateEntityBinding {
-    MountFallback(EntityUuid),
-    Unresolved(EntityUuid),
-}
-
-#[cfg(feature = "cook")]
-#[derive(Default)]
-pub struct TemplateMountBindings {
-    fields: BTreeMap<EntityUuid, BTreeMap<ComponentTypeId, FieldBindings>>,
-    animation: BTreeSet<EntityUuid>,
-    path_bytes: usize,
-}
-
-#[cfg(feature = "cook")]
-impl TemplateMountBindings {
-    pub fn entity_fields(
-        &self,
-        entity: EntityUuid,
-    ) -> impl Iterator<
-        Item = (
-            &ComponentTypeId,
-            &BTreeMap<ComponentFieldPath, TemplateEntityBinding>,
-        ),
-    > {
-        self.fields.get(&entity).into_iter().flatten()
-    }
-
-    pub fn has_animation_fallback(&self, entity: EntityUuid) -> bool {
-        self.animation.contains(&entity)
-    }
-
-    fn trace(&mut self, entity: EntityUuid, component: &ComponentTypeId) -> BindingTrace<'_> {
-        let fields = self
-            .fields
-            .entry(entity)
-            .or_default()
-            .entry(component.clone())
-            .or_default();
-        BindingTrace {
-            fields,
-            path_bytes: &mut self.path_bytes,
-        }
-    }
-
-    fn canonicalize_sets(
-        &mut self,
-        document: DocumentId,
-        entities: &[SceneEntity],
-        schemas: &ComponentSchemaCatalog,
-    ) -> Result<(), PrefabError> {
-        for entity in entities {
-            let Some(components) = self.fields.get_mut(&entity.id) else {
-                continue;
-            };
-            for (id, fields) in components
-                .iter_mut()
-                .filter(|(_, fields)| !fields.is_empty())
-            {
-                if let Some(schema) = find_schema(schemas, id)
-                    && let Some(value) = entity.components.get(id).and_then(SceneComponent::value)
-                {
-                    canonicalize_set_paths(fields, schema, value).map_err(|source| {
-                        PrefabError::invalid_document(
-                            document,
-                            SceneDocumentError::InvalidComponentValue {
-                                entity: entity.id,
-                                component: id.clone(),
-                                source: source.into(),
-                            },
-                        )
-                    })?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(feature = "cook")]
-struct BindingTrace<'a> {
-    fields: &'a mut FieldBindings,
-    path_bytes: &'a mut usize,
-}
-
-#[cfg(feature = "cook")]
-impl BindingTrace<'_> {
-    fn record(
-        &mut self,
-        segments: &[ComponentFieldPathSegment],
-        binding: TemplateEntityBinding,
-    ) -> Result<(), PrefabError> {
-        let path = ComponentFieldPath::new(segments.iter().cloned());
-        // A set's canonical wire index can have more digits than its authored index.
-        let index_growth = 10
-            * usize::from(matches!(
-                segments.last(),
-                Some(ComponentFieldPathSegment::Index(_))
-            ));
-        let bytes = path.to_string().len() + index_growth;
-        if bytes > MAX_BINDING_PATH_BYTES - *self.path_bytes {
-            return Err(PrefabError::BindingPathByteLimit {
-                limit: MAX_BINDING_PATH_BYTES,
-            });
-        }
-        *self.path_bytes += bytes;
-        self.fields.insert(path, binding);
-        Ok(())
-    }
-}
-
-#[cfg(feature = "cook")]
-fn canonicalize_set_paths(
-    fields: &mut FieldBindings,
-    schema: &ComponentSchema,
-    value: &ComponentValue,
-) -> Result<(), ComponentCodecError> {
-    let mut set_indices = BTreeMap::new();
-    for (mut path, binding) in std::mem::take(fields) {
-        if let Some((ComponentFieldPathSegment::Index(index), parent)) =
-            path.segments().split_last()
-            && is_entity_set(schema, parent)
-        {
-            let parent = ComponentFieldPath::new(parent.iter().cloned());
-            let indices = match set_indices.entry(parent) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let list = value.get_path(entry.key())?;
-                    entry.insert(entity_set_wire_indices(list)?)
-                }
-            };
-            let &wire_index = indices.get(*index as usize).ok_or_else(|| {
-                ComponentCodecError::invalid_field(path.to_string(), "an existing set member")
-            })?;
-            let mut segments = path.into_segments();
-            segments.pop();
-            segments.push(ComponentFieldPathSegment::index(wire_index));
-            path = ComponentFieldPath::new(segments);
-        }
-        fields.insert(path, binding);
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cook")]
-fn entity_set_wire_indices(list: &ComponentValue) -> Result<Vec<u32>, ComponentCodecError> {
-    let invalid = || ComponentCodecError::invalid_field("NPRF binding", "a set of entity UUIDs");
-    let ComponentValue::List(items) = list else {
-        return Err(invalid());
-    };
-    let mut sorted = items
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let ComponentValue::EntityReference(id) = value else {
-                return Err(invalid());
-            };
-            Ok((*id, index))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // Entity sets use UUID ordering in both the native BTreeSet and dynamic Postcard codec.
-    sorted.sort_unstable_by_key(|&(uuid, _)| uuid);
-    let mut positions = vec![0; sorted.len()];
-    for (wire_index, (_, original_index)) in (0..).zip(sorted) {
-        positions[original_index] = wire_index;
-    }
-    Ok(positions)
-}
-
+pub use bindings::{TemplateEntityBinding, TemplateMountBindings};
+#[path = "scope.rs"]
+mod scope;
+use scope::Scope;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     Strict,
     Editor,
-}
-
-struct Scope<'a> {
-    document: DocumentId,
-    asset: Option<AssetId>,
-    schemas: &'a ComponentSchemaCatalog,
-    ids: EntityIds,
-    parent: Option<&'a Scope<'a>>,
-    assets: &'a BTreeMap<String, SceneAssetRecord>,
-    animation_index: Cell<Option<u32>>,
-}
-
-impl Scope<'_> {
-    fn resolve(&self, id: EntityUuid) -> Option<EntityUuid> {
-        let mut scope = Some(self);
-        while let Some(current) = scope {
-            if let Some(final_id) = current.ids.get(&id) {
-                return Some(*final_id);
-            }
-            scope = current.parent;
-        }
-        None
-    }
-
-    fn asset_chain(&self) -> Vec<AssetId> {
-        let mut chain = Vec::new();
-        let mut scope = Some(self);
-        while let Some(current) = scope {
-            if let Some(asset) = current.asset {
-                chain.push(asset);
-            }
-            scope = current.parent;
-        }
-        chain
-    }
-
-    fn remap(
-        &self,
-        value: &mut ComponentValue,
-        fallback: Option<&Scope<'_>>,
-        #[cfg(feature = "cook")] trace: Option<(BindingTrace<'_>, &ComponentFieldPath)>,
-    ) -> Result<(), PrefabError> {
-        #[cfg(feature = "cook")]
-        if let Some((mut trace, prefix)) = trace {
-            // Enum variants are one-key maps in ComponentValue. Use the concrete key so
-            // a sparse variant edit can replace bindings recorded for that subtree.
-            let mut path: Vec<_> = prefix
-                .segments()
-                .iter()
-                .map(|segment| match segment {
-                    ComponentFieldPathSegment::Variant(variant) => {
-                        ComponentFieldPathSegment::field(variant)
-                    }
-                    segment => segment.clone(),
-                })
-                .collect();
-            trace
-                .fields
-                .retain(|key, _| !key.segments().starts_with(&path));
-            return remap_with_paths(value, &mut path, &mut |id, path| {
-                if let Some(target) = self.resolve(*id) {
-                    *id = target;
-                } else if let Some(&target) = fallback.and_then(|scope| scope.ids.get(id)) {
-                    trace.record(path, TemplateEntityBinding::MountFallback(*id))?;
-                    *id = target;
-                } else {
-                    trace.record(path, TemplateEntityBinding::Unresolved(*id))?;
-                }
-                Ok(())
-            });
-        }
-        visit_entity_references_mut(value, |id| {
-            if let Some(final_id) = self
-                .resolve(*id)
-                .or_else(|| fallback.and_then(|scope| scope.ids.get(id).copied()))
-            {
-                *id = final_id;
-            }
-        });
-        Ok(())
-    }
-
-    fn component(
-        &self,
-        entity: EntityUuid,
-        id: &ComponentTypeId,
-        source: &SceneComponent,
-        fallback: Option<&Scope<'_>>,
-        #[cfg(feature = "cook")] trace: Option<BindingTrace<'_>>,
-    ) -> Result<SceneComponent, PrefabError> {
-        let SceneComponent::Known { version, value } = source else {
-            return Ok(source.clone());
-        };
-        let mut value = value.clone();
-        if let Some(schema) =
-            find_schema(self.schemas, id).filter(|schema| schema.version() == *version)
-        {
-            value = schema.with_defaults(value).map_err(|source| {
-                PrefabError::invalid_document(
-                    self.document,
-                    SceneDocumentError::InvalidComponentValue {
-                        entity,
-                        component: id.clone(),
-                        source: source.into(),
-                    },
-                )
-            })?;
-        }
-        #[cfg(feature = "cook")]
-        let root = ComponentFieldPath::empty();
-        self.remap(
-            &mut value,
-            fallback,
-            #[cfg(feature = "cook")]
-            trace.map(|trace| (trace, &root)),
-        )?;
-        Ok(SceneComponent::known(*version, value))
-    }
-
-    fn bind_animation(
-        &self,
-        targets: &mut AnimationTargetBindings,
-        entity: EntityUuid,
-        fallback: Option<&Scope<'_>>,
-    ) {
-        if self.parent.is_none() && fallback.is_none() {
-            return;
-        }
-        let order = std::iter::successors(Some(self), |scope| scope.parent)
-            // A final scene UUID already resolves to itself. Keep the scene map when its IDs
-            // must take precedence over a mounted prefab's fallback map.
-            .filter(|scope| scope.parent.is_some() || fallback.is_some())
-            .chain(fallback)
-            .filter(|scope| !scope.ids.is_empty())
-            .map(|scope| {
-                if let Some(index) = scope.animation_index.get() {
-                    return index;
-                }
-                let index = targets.scopes.len() as u32;
-                targets.scopes.push(scope.ids.clone());
-                scope.animation_index.set(Some(index));
-                index
-            })
-            .collect();
-        targets.players.insert(entity, order);
-    }
-}
-
-#[cfg(feature = "cook")]
-fn remap_with_paths(
-    value: &mut ComponentValue,
-    path: &mut Vec<ComponentFieldPathSegment>,
-    remap: &mut impl FnMut(&mut EntityUuid, &[ComponentFieldPathSegment]) -> Result<(), PrefabError>,
-) -> Result<(), PrefabError> {
-    match value {
-        ComponentValue::EntityReference(id) => remap(id, path)?,
-        ComponentValue::List(items) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                path.push(ComponentFieldPathSegment::index(index as u32));
-                remap_with_paths(item, path, remap)?;
-                path.pop();
-            }
-        }
-        ComponentValue::Map(fields) => {
-            for (key, value) in fields {
-                path.push(ComponentFieldPathSegment::field(key));
-                remap_with_paths(value, path, remap)?;
-                path.pop();
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cook")]
-fn collect_relative_bindings(
-    value: &mut ComponentValue,
-    scope: &Scope<'_>,
-    fallback: Option<&Scope<'_>>,
-    path: &mut Vec<ComponentFieldPathSegment>,
-    out: &mut Vec<(Vec<ComponentFieldPathSegment>, TemplateEntityBinding)>,
-) {
-    match value {
-        ComponentValue::EntityReference(id) => {
-            if let Some(target) = scope.resolve(*id) {
-                *id = target;
-            } else if let Some(&target) = fallback.and_then(|s| s.ids.get(id)) {
-                out.push((path.clone(), TemplateEntityBinding::MountFallback(*id)));
-                *id = target;
-            } else {
-                out.push((path.clone(), TemplateEntityBinding::Unresolved(*id)));
-            }
-        }
-        ComponentValue::List(items) => {
-            for (index, item) in items.iter_mut().enumerate() {
-                path.push(ComponentFieldPathSegment::index(index as u32));
-                collect_relative_bindings(item, scope, fallback, path, out);
-                path.pop();
-            }
-        }
-        ComponentValue::Map(fields) => {
-            for (key, value) in fields {
-                path.push(ComponentFieldPathSegment::field(key));
-                collect_relative_bindings(value, scope, fallback, path, out);
-                path.pop();
-            }
-        }
-        _ => {}
-    }
 }
 
 struct Mount {
@@ -781,12 +406,14 @@ where
     F: FnMut(AssetId) -> Result<SceneDocument, E>,
     D: FnMut(AssetId),
 {
-    fn collect_hints(&mut self, document: &SceneDocument) {
+    fn collect_hints(&mut self, document: &SceneDocument) -> Result<(), PrefabError> {
         for asset in document.assets.values() {
-            self.asset_hints
-                .entry(asset.id)
-                .or_insert_with(|| asset.hint.clone());
+            if let Entry::Vacant(slot) = self.asset_hints.entry(asset.id) {
+                self.cache.budget().charge(64 + asset.hint.as_str().len())?;
+                slot.insert(asset.hint.clone());
+            }
         }
+        Ok(())
     }
 
     fn resolve_prefab(
@@ -798,8 +425,7 @@ where
         let resolved = self.cache.resolve(
             asset,
             self.schemas,
-            self.mode,
-            self.options,
+            (self.mode, self.options),
             &self.stack,
             self.load,
             &mut |dep| {
@@ -811,7 +437,7 @@ where
             deps_out.insert(dep);
             (self.on_dependency)(dep);
         }
-        self.collect_hints(&resolved.document);
+        self.collect_hints(&resolved.document)?;
         Ok(resolved)
     }
 
@@ -827,6 +453,7 @@ where
         extra_mount_layers: Option<&[VariantMountLayer]>,
         deps_out: &mut BTreeSet<AssetId>,
     ) -> Result<(), PrefabError> {
+        scope.budget.charge(budget::row(entity) + 256)?;
         if let Some(instance) = &entity.prefab {
             let mount = Mount {
                 id,
@@ -881,7 +508,7 @@ where
                     &mut child_deps,
                 )?;
                 self.cache
-                    .record_transitive_dependencies(instance.asset, &child_deps);
+                    .record_transitive_dependencies(instance.asset, &child_deps)?;
                 deps_out.extend(child_deps);
                 Ok(())
             })();
@@ -907,10 +534,7 @@ where
                 let trace = self
                     .mount_bindings
                     .as_deref_mut()
-                    .map(|bindings| BindingTrace {
-                        fields: &mut fields,
-                        path_bytes: &mut bindings.path_bytes,
-                    });
+                    .map(|bindings| bindings.component_trace(&mut fields));
                 let record = scope.component(
                     entity.id,
                     component,
@@ -920,14 +544,8 @@ where
                     trace,
                 )?;
                 #[cfg(feature = "cook")]
-                if let Some(bindings) = self.mount_bindings.as_deref_mut()
-                    && !fields.is_empty()
-                {
-                    bindings
-                        .fields
-                        .entry(id)
-                        .or_default()
-                        .insert(component.clone(), fields);
+                if let Some(bindings) = self.mount_bindings.as_deref_mut() {
+                    bindings.replace(id, component, fields);
                 }
                 Ok((component.clone(), record))
             })
@@ -937,7 +555,7 @@ where
             .keys()
             .any(|component| component.as_str() == AnimationSource::COMPONENT_ID)
         {
-            scope.bind_animation(&mut self.animation_targets, id, None);
+            scope.bind_animation(&mut self.animation_targets, id, None)?;
         }
         self.entities.push(SceneEntity {
             id,
@@ -947,6 +565,12 @@ where
             prefab: None,
         });
         if provenance.is_some() || declaring_source.is_some() {
+            let chain_len =
+                self.stack.edges.len() + declaring_source.map_or(0, |src| src.variant_edges.len());
+            scope.budget.charge(
+                chain_len * size_of::<PrefabGraphEdge>() * 2
+                    + self.mount_depth * size_of::<AssetId>(),
+            )?;
             let mut full_edges = self.stack.edges.clone();
             let declaring_asset = declaring_source
                 .and_then(|src| src.declaring_assets.get(&entity.id).copied())
@@ -965,6 +589,7 @@ where
                 if self.options.include_field_provenance
                     && let Some(comp_layers) = src.variant_field_layers.get(&entity.id)
                 {
+                    scope.budget.charge(budget::provenance(comp_layers))?;
                     let entity_prov = self.field_provenance.entry(id).or_default();
                     for (comp_id, fields) in comp_layers {
                         let comp_prov = entity_prov.entry(comp_id.clone()).or_default();
@@ -1021,6 +646,10 @@ where
         extra_mount_layers: &[VariantMountLayer],
         deps_out: &mut BTreeSet<AssetId>,
     ) -> Result<(), PrefabError> {
+        enclosing.budget.charge(
+            source.document.entities.len()
+                * (64 + mount.provenance.child_path.len() * size_of::<EntityUuid>()),
+        )?;
         let mut ids = BTreeMap::new();
         for row in &source.document.entities {
             let instance_id = if row.id == source.root {
@@ -1034,6 +663,7 @@ where
             ids.insert(row.id, instance_id);
         }
         let scope = Scope {
+            budget: enclosing.budget.clone(),
             document: source.document.id,
             asset: Some(instance.asset),
             schemas: self.schemas,
@@ -1065,6 +695,9 @@ where
         }
         for deferred in &source.deferred_overrides {
             if let Some(&target_id) = scope.ids.get(&deferred.local_target) {
+                scope
+                    .budget
+                    .charge(96 + deferred.address.len() + deferred.component.as_str().len())?;
                 self.deferred_overrides.push(DeferredPrefabOverride {
                     instance: mount.id,
                     target: target_id,
@@ -1081,10 +714,8 @@ where
         for component in &instance.removed_components {
             root.components.remove(component);
             #[cfg(feature = "cook")]
-            if let Some(bindings) = self.mount_bindings.as_deref_mut()
-                && let Some(fields) = bindings.fields.get_mut(&mount.id)
-            {
-                fields.remove(component);
+            if let Some(bindings) = self.mount_bindings.as_deref_mut() {
+                bindings.remove_component(mount.id, component);
             }
             if component.as_str() == AnimationSource::COMPONENT_ID {
                 self.animation_targets.players.remove(&mount.id);
@@ -1121,7 +752,7 @@ where
                 trace,
             )?);
             if component.as_str() == AnimationSource::COMPONENT_ID {
-                enclosing.bind_animation(&mut self.animation_targets, mount.id, Some(&scope));
+                enclosing.bind_animation(&mut self.animation_targets, mount.id, Some(&scope))?;
                 #[cfg(feature = "cook")]
                 if let Some(bindings) = self.mount_bindings.as_deref_mut() {
                     bindings.animation.insert(mount.id);
@@ -1173,6 +804,7 @@ where
         enclosing: &Scope<'_>,
         prefab: &Scope<'_>,
     ) -> Result<(), PrefabError> {
+        enclosing.budget.charge(budget::layer(layer))?;
         let groups = layer.group(|address, _| {
             let invalid = |source| override_error(instance_id, address, source);
             let (ids, tail) = split_target(address).map_err(invalid)?;
@@ -1209,6 +841,7 @@ where
                 continue;
             }
             let context = LayerContext {
+                budget: &enclosing.budget,
                 schemas: self.schemas,
                 assets: declaring_assets,
                 asset: layer_asset,
@@ -1241,7 +874,7 @@ where
             )?;
             *self.override_counts.entry(target_id).or_default() += count;
             if component.as_str() == AnimationSource::COMPONENT_ID {
-                enclosing.bind_animation(&mut self.animation_targets, target_id, Some(prefab));
+                enclosing.bind_animation(&mut self.animation_targets, target_id, Some(prefab))?;
                 #[cfg(feature = "cook")]
                 if let Some(bindings) = self.mount_bindings.as_deref_mut() {
                     bindings.animation.insert(target_id);
@@ -1250,289 +883,6 @@ where
         }
         Ok(())
     }
-}
-
-#[cfg(feature = "cook")]
-type RelativeEntityBinding = (Vec<ComponentFieldPathSegment>, TemplateEntityBinding);
-#[cfg(feature = "cook")]
-type KeyedInsertBindings = (
-    nara_reflect::ComponentPropertyKey,
-    Vec<RelativeEntityBinding>,
-);
-#[cfg(feature = "cook")]
-type KeyedPatchBindings = (
-    nara_reflect::ComponentPropertyKey,
-    ComponentFieldPath,
-    Vec<RelativeEntityBinding>,
-);
-
-#[allow(clippy::too_many_arguments)]
-fn remap_keyed_list_patch(
-    patch: &mut KeyedListPatch,
-    list_shape: &ComponentValueShape,
-    enclosing: &Scope<'_>,
-    fallback: Option<&Scope<'_>>,
-    #[cfg(feature = "cook")] trace_bindings: bool,
-    #[cfg(feature = "cook")] insert_bindings: &mut Vec<KeyedInsertBindings>,
-    #[cfg(feature = "cook")] patch_bindings: &mut Vec<KeyedPatchBindings>,
-) {
-    #[cfg(feature = "cook")]
-    let key_member_name = match list_shape {
-        ComponentValueShape::KeyedList { item, key } => {
-            if let ComponentValueShape::Record { members } = item.as_ref() {
-                members
-                    .iter()
-                    .find(|m| m.id.as_ref() == Some(key))
-                    .map(|m| m.name.as_str())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    #[cfg(not(feature = "cook"))]
-    let _ = list_shape;
-
-    for ins in &mut patch.insert {
-        #[cfg(feature = "cook")]
-        if trace_bindings {
-            let mut collected = Vec::new();
-            let mut path = Vec::new();
-            collect_relative_bindings(
-                &mut ins.value,
-                enclosing,
-                fallback,
-                &mut path,
-                &mut collected,
-            );
-            if !collected.is_empty()
-                && let Some(member) = key_member_name
-                && let Some(key) = ins
-                    .value
-                    .get(member)
-                    .and_then(|v| nara_reflect::ComponentPropertyKey::from_value(v.into()))
-            {
-                insert_bindings.push((key, collected));
-            }
-            continue;
-        }
-        visit_entity_references_mut(&mut ins.value, |id| {
-            if let Some(final_id) = enclosing
-                .resolve(*id)
-                .or_else(|| fallback.and_then(|scope| scope.ids.get(id).copied()))
-            {
-                *id = final_id;
-            }
-        });
-    }
-    for (item_key, fields) in &mut patch.patch {
-        for (rel_path, value) in fields {
-            #[cfg(feature = "cook")]
-            if trace_bindings {
-                let mut collected = Vec::new();
-                let mut path = Vec::new();
-                collect_relative_bindings(value, enclosing, fallback, &mut path, &mut collected);
-                if !collected.is_empty() {
-                    patch_bindings.push((item_key.clone(), rel_path.clone(), collected));
-                }
-                continue;
-            }
-            let _ = (item_key, rel_path);
-            visit_entity_references_mut(value, |id| {
-                if let Some(final_id) = enclosing
-                    .resolve(*id)
-                    .or_else(|| fallback.and_then(|scope| scope.ids.get(id).copied()))
-                {
-                    *id = final_id;
-                }
-            });
-        }
-    }
-}
-
-#[cfg(feature = "cook")]
-#[allow(clippy::too_many_arguments)]
-fn record_keyed_list_bindings(
-    trace: &mut BindingTrace<'_>,
-    list_path: &ComponentFieldPath,
-    list_shape: &ComponentValueShape,
-    current_list: &ComponentValue,
-    patched_list: &ComponentValue,
-    decoded: &KeyedListPatch,
-    insert_bindings: &[KeyedInsertBindings],
-    patch_bindings: &[KeyedPatchBindings],
-) -> Result<(), PrefabError> {
-    let ComponentValue::List(patched_items) = patched_list else {
-        return Ok(());
-    };
-    let mut unwrapped = list_shape;
-    while let ComponentValueShape::Optional { value } = unwrapped {
-        unwrapped = value;
-    }
-    let ComponentValueShape::KeyedList { item, key } = unwrapped else {
-        return Ok(());
-    };
-    let ComponentValueShape::Record { members } = item.as_ref() else {
-        return Ok(());
-    };
-    let Some(member) = members.iter().find(|m| m.id.as_ref() == Some(key)) else {
-        return Ok(());
-    };
-    let key_of = |val: &ComponentValue| {
-        val.get(&member.name)
-            .and_then(|v| nara_reflect::ComponentPropertyKey::from_value(v.into()))
-    };
-    let base: Vec<_> = list_path
-        .segments()
-        .iter()
-        .map(|segment| match segment {
-            ComponentFieldPathSegment::Variant(variant) => {
-                ComponentFieldPathSegment::field(variant)
-            }
-            segment => segment.clone(),
-        })
-        .collect();
-
-    // 1. Drain any existing bindings under `base` and key-track them against `current_list`.
-    let old_keys: Vec<Option<nara_reflect::ComponentPropertyKey>> = match current_list {
-        ComponentValue::List(items) => items.iter().map(key_of).collect(),
-        _ => Vec::new(),
-    };
-    let mut kept = FieldBindings::new();
-    let mut surviving_by_key: Vec<(
-        nara_reflect::ComponentPropertyKey,
-        Vec<ComponentFieldPathSegment>,
-        TemplateEntityBinding,
-    )> = Vec::new();
-    for (old_path, binding) in std::mem::take(trace.fields) {
-        if let Some(after_base) = old_path.segments().strip_prefix(base.as_slice()) {
-            *trace.path_bytes = trace.path_bytes.saturating_sub(old_path.to_string().len());
-            if let Some((ComponentFieldPathSegment::Index(old_idx), sub_tail)) =
-                after_base.split_first()
-                && let Some(Some(old_key)) = old_keys.get(*old_idx as usize)
-            {
-                surviving_by_key.push((old_key.clone(), sub_tail.to_vec(), binding));
-            }
-        } else {
-            kept.insert(old_path, binding);
-        }
-    }
-    *trace.fields = kept;
-
-    // 2. Index surviving/inserted items in `patched_list` by key.
-    let new_items_by_key: BTreeMap<nara_reflect::ComponentPropertyKey, (u32, &ComponentValue)> =
-        patched_items
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, val)| Some((key_of(val)?, (idx as u32, val))))
-            .collect();
-
-    // 3. Resolve every `decoded.patch` relative field against the patched item shape so nested
-    //    `Key(...)` segments never leak into cooked `PrefabRootField.path` and overwritten
-    //    subtrees are pruned accurately even when `patch_bindings` is empty.
-    let mut resolved_patch_paths: BTreeMap<
-        (nara_reflect::ComponentPropertyKey, ComponentFieldPath),
-        Vec<ComponentFieldPathSegment>,
-    > = BTreeMap::new();
-    let mut patched_prefixes: BTreeMap<
-        nara_reflect::ComponentPropertyKey,
-        Vec<Vec<ComponentFieldPathSegment>>,
-    > = BTreeMap::new();
-    for (item_key, rel_fields) in &decoded.patch {
-        let Some(&(_, patched_item)) = new_items_by_key.get(item_key) else {
-            continue;
-        };
-        for rel_field in rel_fields.keys() {
-            let resolved = patched_item
-                .resolve_path_with_shape(rel_field, item)
-                .unwrap_or_else(|_| rel_field.clone());
-            let concrete: Vec<ComponentFieldPathSegment> = resolved
-                .segments()
-                .iter()
-                .map(|s| match s {
-                    ComponentFieldPathSegment::Variant(v) => ComponentFieldPathSegment::field(v),
-                    s => s.clone(),
-                })
-                .collect();
-            patched_prefixes
-                .entry(item_key.clone())
-                .or_default()
-                .push(concrete.clone());
-            resolved_patch_paths.insert((item_key.clone(), rel_field.clone()), concrete);
-        }
-    }
-
-    // 4. Re-index surviving bindings that were neither removed nor overwritten by `decoded.patch`.
-    for (old_key, sub_tail, binding) in surviving_by_key {
-        let Some(&(new_idx, _)) = new_items_by_key.get(&old_key) else {
-            continue;
-        };
-        if patched_prefixes
-            .get(&old_key)
-            .is_some_and(|prefixes| prefixes.iter().any(|prefix| sub_tail.starts_with(prefix)))
-        {
-            continue;
-        }
-        let mut full = base.clone();
-        full.push(ComponentFieldPathSegment::index(new_idx));
-        full.extend(sub_tail);
-        trace.record(&full, binding)?;
-    }
-
-    // 5. Record bindings from newly inserted items.
-    for (item_key, bindings) in insert_bindings {
-        let Some(&(idx, _)) = new_items_by_key.get(item_key) else {
-            continue;
-        };
-        for (rel, binding) in bindings {
-            let mut full = base.clone();
-            full.push(ComponentFieldPathSegment::index(idx));
-            full.extend(rel.iter().cloned());
-            let cloned = match binding {
-                TemplateEntityBinding::MountFallback(id) => {
-                    TemplateEntityBinding::MountFallback(*id)
-                }
-                TemplateEntityBinding::Unresolved(id) => TemplateEntityBinding::Unresolved(*id),
-            };
-            trace.record(&full, cloned)?;
-        }
-    }
-
-    // 6. Record bindings from patched fields using concrete resolved `rel_field` paths.
-    for (item_key, rel_field, bindings) in patch_bindings {
-        let Some(&(idx, _)) = new_items_by_key.get(item_key) else {
-            continue;
-        };
-        let concrete_rel = resolved_patch_paths
-            .get(&(item_key.clone(), rel_field.clone()))
-            .cloned()
-            .unwrap_or_else(|| {
-                rel_field
-                    .segments()
-                    .iter()
-                    .map(|s| match s {
-                        ComponentFieldPathSegment::Variant(v) => {
-                            ComponentFieldPathSegment::field(v)
-                        }
-                        s => s.clone(),
-                    })
-                    .collect()
-            });
-        for (rel, binding) in bindings {
-            let mut full = base.clone();
-            full.push(ComponentFieldPathSegment::index(idx));
-            full.extend(concrete_rel.iter().cloned());
-            full.extend(rel.iter().cloned());
-            let cloned = match binding {
-                TemplateEntityBinding::MountFallback(id) => {
-                    TemplateEntityBinding::MountFallback(*id)
-                }
-                TemplateEntityBinding::Unresolved(id) => TemplateEntityBinding::Unresolved(*id),
-            };
-            trace.record(&full, cloned)?;
-        }
-    }
-    Ok(())
 }
 
 fn override_error(instance: EntityUuid, address: &str, source: PrefabOverrideError) -> PrefabError {

@@ -81,6 +81,23 @@ impl ComponentMigration {
         }
     }
 
+    pub(super) fn remap_sparse(
+        &self,
+        id: &ComponentTypeId,
+        path: &mut ComponentFieldPath,
+    ) -> Result<(), MigrationError> {
+        if self.remaps.iter().any(|rule| {
+            (rule.transform.is_some() && path.segments().starts_with(rule.old_path.segments()))
+                || (rule.old_path != *path && rule.old_path.segments().starts_with(path.segments()))
+        }) {
+            return Err(MigrationError::UnmappedField {
+                type_id: id.clone(),
+                path: path.clone(),
+            });
+        }
+        self.remap(id, path, None)
+    }
+
     pub(super) fn remap(
         &self,
         id: &ComponentTypeId,

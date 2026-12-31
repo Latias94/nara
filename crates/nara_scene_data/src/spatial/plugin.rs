@@ -168,6 +168,11 @@ impl Plugin for SpatialPlugin {
         register_schemas(app)?;
         install_publication(app)?;
         super::origin::install(app)?;
+        app.register_plugin_resource_checkpoint::<super::WorldOriginOffset3d>(SPATIAL_PLUGIN_ID)?
+            .register_plugin_resource_checkpoint::<super::WindPhase3d>(SPATIAL_PLUGIN_ID)?
+            .register_plugin_resource_checkpoint::<super::EnvironmentHistory3d>(
+                SPATIAL_PLUGIN_ID,
+            )?;
         use SpatialTaskSet::*;
         app.configure_sets(
             CoreStage::TaskUpdate,

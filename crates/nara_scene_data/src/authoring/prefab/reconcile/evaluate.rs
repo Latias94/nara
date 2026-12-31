@@ -217,66 +217,27 @@ fn evaluate_override(
     let component = path.component().clone();
     let field_path = (!path.field().is_empty()).then(|| path.field().clone());
 
-    let Some(record) = target.components.get(&component) else {
-        return EvaluatedOverride {
-            address: address.to_owned(),
-            path: Some(path),
-            outcome: PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                identity: None,
-                kind: EditKind::Scalar,
-                entity,
-                component,
-                path: field_path,
-                old_base: None,
-                new_base: None,
-                override_value: None,
-                reason: PrefabConflictReason::ComponentRemovedInBase,
-            }),
-            new_baseline: None,
-        };
+    let (value, schema) = match view.resolve_component_target(&path, schemas) {
+        Ok(bound) => bound,
+        Err(reason) => {
+            return EvaluatedOverride {
+                address: address.to_owned(),
+                path: Some(path),
+                outcome: PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
+                    identity: None,
+                    kind: EditKind::Scalar,
+                    entity,
+                    component,
+                    path: field_path,
+                    old_base: None,
+                    new_base: None,
+                    override_value: None,
+                    reason,
+                }),
+                new_baseline: None,
+            };
+        }
     };
-
-    let (SceneComponent::Known { version, value }, Some(schema)) =
-        (record, find_schema(schemas, &component))
-    else {
-        // Codex P1-6: opaque component or missing schema emits UnknownBase.
-        return EvaluatedOverride {
-            address: address.to_owned(),
-            path: Some(path),
-            outcome: PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                identity: None,
-                kind: EditKind::Scalar,
-                entity,
-                component,
-                path: field_path,
-                old_base: None,
-                new_base: None,
-                override_value: None,
-                reason: PrefabConflictReason::UnknownBase,
-            }),
-            new_baseline: None,
-        };
-    };
-
-    if *version != schema.version() {
-        return EvaluatedOverride {
-            address: address.to_owned(),
-            path: Some(path),
-            outcome: PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                identity: None,
-                kind: EditKind::Scalar,
-                entity,
-                component,
-                path: field_path,
-                old_base: None,
-                new_base: None,
-                override_value: None,
-                reason: PrefabConflictReason::UnknownBase,
-            }),
-            new_baseline: None,
-        };
-    }
-
     let Ok(override_val) = path.decode_replacement(raw, schemas, declaring_assets) else {
         return EvaluatedOverride {
             address: address.to_owned(),
@@ -582,69 +543,29 @@ fn evaluate_list_patch(
     };
 
     let component = path.component().clone();
-    let Some(record) = target.components.get(&component) else {
-        return EvaluatedListPatch {
-            address: address.to_owned(),
-            path: Some(path.clone()),
-            outcomes: vec![PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                identity: None,
-                kind: EditKind::List,
-                entity,
-                component,
-                path: Some(path.field().clone()),
-                old_base: None,
-                new_base: None,
-                override_value: None,
-                reason: PrefabConflictReason::ComponentRemovedInBase,
-            })],
-            merged_patch: None,
-            list_shape: None,
-            new_baseline: None,
-        };
+    let (value, schema) = match view.resolve_component_target(&path, schemas) {
+        Ok(bound) => bound,
+        Err(reason) => {
+            return EvaluatedListPatch {
+                address: address.to_owned(),
+                path: Some(path.clone()),
+                outcomes: vec![PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
+                    identity: None,
+                    kind: EditKind::List,
+                    entity,
+                    component,
+                    path: Some(path.field().clone()),
+                    old_base: None,
+                    new_base: None,
+                    override_value: None,
+                    reason,
+                })],
+                merged_patch: None,
+                list_shape: None,
+                new_baseline: None,
+            };
+        }
     };
-    let (SceneComponent::Known { version, value }, Some(schema)) =
-        (record, find_schema(schemas, &component))
-    else {
-        return EvaluatedListPatch {
-            address: address.to_owned(),
-            path: Some(path.clone()),
-            outcomes: vec![PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                identity: None,
-                kind: EditKind::List,
-                entity,
-                component,
-                path: Some(path.field().clone()),
-                old_base: None,
-                new_base: None,
-                override_value: None,
-                reason: PrefabConflictReason::UnknownBase,
-            })],
-            merged_patch: None,
-            list_shape: None,
-            new_baseline: None,
-        };
-    };
-    if *version != schema.version() {
-        return EvaluatedListPatch {
-            address: address.to_owned(),
-            path: Some(path.clone()),
-            outcomes: vec![PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
-                identity: None,
-                kind: EditKind::List,
-                entity,
-                component,
-                path: Some(path.field().clone()),
-                old_base: None,
-                new_base: None,
-                override_value: None,
-                reason: PrefabConflictReason::UnknownBase,
-            })],
-            merged_patch: None,
-            list_shape: None,
-            new_baseline: None,
-        };
-    }
-
     let Ok((list_shape, decoded_patch)) =
         decode_keyed_list_patch(&path, address, raw_patch, schemas, declaring_assets)
     else {
@@ -699,10 +620,9 @@ fn evaluate_list_patch(
 
     if baseline.is_some_and(|b| b.schema_version == schema.version() && b.removed) {
         let mut outcomes = Vec::new();
-        let ComponentValueShape::KeyedList { item, .. } = &list_shape else {
-            unreachable!("decoded keyed list")
-        };
-        let key_member = extract_key_member(&list_shape).expect("decoded keyed list");
+        let descriptor = KeyedListDescriptor::new(&list_shape).expect("decoded keyed list");
+        let item = descriptor.item;
+        let key_member = descriptor.key.name.as_str();
         let current = index_keyed_list(&new_list, key_member).unwrap_or_default();
         emit_patch_conflicts_with_reason(
             entity,

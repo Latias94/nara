@@ -1,4 +1,8 @@
 use glam::DVec2;
+use nara_app::{
+    FixedBytes, FixedCapturedResource, FixedCheckpointError, FixedResourceCheckpoint,
+    FixedRestorePhase,
+};
 use nara_core::Vec2;
 use nara_ecs::{Component, Entity, Resource, World};
 #[cfg(feature = "schema")]
@@ -11,6 +15,7 @@ use std::f32::consts::TAU;
     derive(Schema),
     schema(
         id = "nara.WorldWind3d",
+        validate = Self::validate,
         version = 1,
         group = "World",
         default,
@@ -27,6 +32,24 @@ pub struct WorldWind3d {
     /// World-space meters per noise tile.
     pub noise_scale: f32,
     pub turbulence: f32,
+}
+
+#[cfg(feature = "schema")]
+impl WorldWind3d {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if self.direction.try_normalize().is_none()
+            || (Self {
+                direction: self.direction,
+                ..self.sanitized()
+            }) != *self
+        {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "direction",
+                "a nonzero direction and finite wind parameters in range",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for WorldWind3d {
@@ -462,4 +485,72 @@ pub fn texel(x: i32, y: i32) -> [u8; 4] {
         -(2.0 * curl_a + curl_b) / 3.0,
     ]
     .map(|v| ((v * 0.5 + 0.5) * 255.0).round() as u8)
+}
+
+fn capture_environment<T: Resource + Copy + PartialEq>(saved: T) -> FixedCapturedResource {
+    FixedCapturedResource {
+        preflight: None,
+        restore: Box::new(move |world, phase| {
+            if phase == FixedRestorePhase::Write && world.get_resource::<T>() != Some(&saved) {
+                world.insert_resource(saved);
+            }
+            Ok(())
+        }),
+    }
+}
+impl FixedResourceCheckpoint for WindPhase3d {
+    const KEY: &'static str = "nara.wind-phase-3d.v1";
+    fn optional() -> bool {
+        true
+    }
+    fn capture(&self, _: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+        Ok(capture_environment(*self))
+    }
+    fn encode(&self, _: &World, out: &mut FixedBytes<'_>) {
+        for v in [
+            self.advection.x,
+            self.advection.y,
+            self.gust_phase,
+            self.wave_phase,
+            self.virtual_seconds,
+        ] {
+            out.f64(v);
+        }
+    }
+}
+impl FixedResourceCheckpoint for EnvironmentHistory3d {
+    const KEY: &'static str = "nara.environment-history-3d.v1";
+    fn optional() -> bool {
+        true
+    }
+    fn capture(&self, _: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+        Ok(capture_environment(*self))
+    }
+    fn encode(&self, world: &World, out: &mut FixedBytes<'_>) {
+        for frame in [self.previous, self.current] {
+            let w = frame.wind;
+            let t = frame.surface_targets;
+            out.floats([
+                w.direction.x,
+                w.direction.y,
+                w.speed,
+                w.gust_strength,
+                w.gust_frequency,
+                w.noise_scale,
+                w.turbulence,
+            ]);
+            frame.wind_phase.encode(world, out);
+            out.floats(frame.climate_weights);
+            out.floats([
+                frame.cyclic_phase,
+                frame.temperature_c,
+                frame.moisture,
+                frame.precipitation,
+                t.snow,
+                t.wetness,
+                t.litter,
+                t.frost,
+            ]);
+        }
+    }
 }

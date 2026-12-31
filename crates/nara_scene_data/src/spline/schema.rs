@@ -221,7 +221,7 @@ mod wire {
 macro_rules! spline_schema {
     ($spline:ident, $core_definition:ty, $definition:ty, $codec:ident, $id:literal, $alias:literal) => {
         #[derive(Schema)]
-        #[schema(id = $id, version = 1, alias = $alias, group = "Spatial", default, authoring_initial, validate = Self::validate)]
+        #[schema(id = $id, version = 1, alias = $alias, group = "Spatial", default, authoring_initial)]
         struct $codec {
             definition: $definition,
         }
@@ -235,14 +235,6 @@ macro_rules! spline_schema {
         }
 
         impl $codec {
-            fn validate(&self) -> Result<(), ComponentCodecError> {
-                Self {
-                    definition: self.definition.clone(),
-                }
-                .into_spline()
-                .map(|_| ())
-            }
-
             fn into_spline(self) -> Result<$spline, ComponentCodecError> {
                 let definition: $core_definition = self.definition.into();
                 $spline::try_from(definition)
@@ -254,7 +246,10 @@ macro_rules! spline_schema {
             const COMPONENT_ID: &'static str = $id;
 
             fn type_schema() -> Result<TypeSchema, ComponentCodecError> {
-                $codec::type_schema()
+                // Dynamic callers validate construction here. Typed decode builds the spline once.
+                Ok($codec::type_schema()?.with_value_validator(|_, value| {
+                    Self::decode_component(value).map(drop)
+                }))
             }
 
             fn decode_component(value: ComponentValueRef<'_>) -> Result<Self, ComponentCodecError> {

@@ -77,6 +77,7 @@ impl Default for Sprite3dOccludedSilhouetteSource {
 #[schema(
     crate = "nara_reflect",
     id = "nara.Sprite3dSource",
+    validate = Self::validate,
     version = 1,
     default,
     alias = "Sprite 3D",
@@ -208,15 +209,7 @@ impl Sprite3dSource {
                 "finite pivot and trim offset",
             ));
         }
-        if self.uv_rect.is_some_and(|r| {
-            !r.is_finite()
-                || r.x < 0.0
-                || r.y < 0.0
-                || r.z <= 0.0
-                || r.w <= 0.0
-                || r.x + r.z > 1.0
-                || r.y + r.w > 1.0
-        }) {
+        if self.uv_rect.is_some_and(|r| !super::valid_uv_rect(r)) {
             return Err(ComponentCodecError::invalid_field(
                 "uv_rect",
                 "a positive UV rectangle within [0, 1]",
