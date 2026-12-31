@@ -462,3 +462,92 @@ fn hex_tiles_cover_translated_negative_axial_chunks() {
         assert_eq!(grid.tile_count(), 0);
     }
 }
+
+fn external_change(change: impl FnOnce(&mut nara_ecs::World), conflict: bool) {
+    let mut app = App::new();
+    app.insert_resource(config().create_grid().unwrap())
+        .unwrap();
+    app.add_plugins((
+        GridMap3dPlugin,
+        TiledNavMesh3dPlugin::default(),
+        GridMap3dNavBridgePlugin,
+    ))
+    .unwrap();
+    let entity = app.world_mut().unwrap().spawn((river(), config())).id();
+    let step = |app: &mut App| {
+        app.step_fixed(nara_app::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap()
+    };
+    step(&mut app);
+    step(&mut app);
+    let world = app.world_mut().unwrap();
+    world.clear_trackers();
+    change(world);
+    step(&mut app);
+    let state = app.world().get::<GridMapTacticalState>(entity).unwrap();
+    assert_eq!(app.world().resource::<TiledNavMesh3d>().tile_count(), 2);
+    if conflict {
+        assert!(matches!(
+            state.last_error,
+            Some(GridMapNavError::TileConflict(_))
+        ));
+        assert_eq!(state.generation, 1);
+    } else {
+        assert!(state.last_error.is_none());
+        assert_eq!(state.generation, 2);
+    }
+}
+#[test]
+fn removed_owned_tile_rebuilds_without_map_edit() {
+    external_change(
+        |w| {
+            w.resource_mut::<TiledNavMesh3d>()
+                .remove_tile(NavTileCoord::default())
+                .unwrap();
+        },
+        false,
+    );
+}
+#[test]
+fn replaced_grid_rebuilds_without_map_edit() {
+    external_change(
+        |w| w.insert_resource(config().create_grid().unwrap()),
+        false,
+    );
+}
+#[test]
+fn external_replacement_conflicts_without_map_edit() {
+    external_change(
+        |w| {
+            let mut grid = w.resource_mut::<TiledNavMesh3d>();
+            let coord = NavTileCoord::default();
+            let tile = grid.tile(coord).unwrap().clone();
+            grid.insert_tile(coord, tile).unwrap();
+        },
+        true,
+    );
+}
+
+#[test]
+fn cumulative_sparse_ranges_reject_before_publication() {
+    let mut state = GridMapTacticalState::default();
+    let mut grid = config().create_grid().unwrap();
+    let mut map = river();
+    publish(&mut state, &mut map, &mut grid, config());
+    let owner = grid.view().tile_owner(NavTileCoord::default().into());
+    let mut sparse = fixture(48., GridTopology::Cube);
+    for x in [0, 48] {
+        cell(&mut sparse, P::new(x, 0, 0), 1);
+    }
+    assert!(matches!(
+        state.prepare(&sparse, config(), Vec3::ZERO, Default::default(), &mut grid),
+        Err(GridMapNavError::Tile(nara_nav::NavTileError::TooLarge))
+    ));
+    assert_eq!(state.generation, 1);
+    assert_eq!(grid.tile_count(), 2);
+    assert_eq!(
+        grid.view().tile_owner(NavTileCoord::default().into()),
+        owner
+    );
+    assert!(grid.provisional_view().is_none());
+}
