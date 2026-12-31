@@ -334,13 +334,19 @@ fn rebases_retain_only_pending_origin_boundaries() {
 fn particle_limits_reject_missing_capabilities_before_gpu_creation() {
     use super::super::ParticleLimits;
     use wgpu::DownlevelFlags as F;
-    let flags = F::VERTEX_STORAGE | F::INDIRECT_EXECUTION;
+    let flags = F::VERTEX_STORAGE | F::INDIRECT_EXECUTION | F::COMPUTE_SHADERS;
     let mut limits = wgpu::Limits::default();
-    let check =
-        |compute, flags, limits: &wgpu::Limits| ParticleLimits::admit(compute, flags, limits, 512);
+    let check = |compute, flags, limits: &wgpu::Limits| {
+        ParticleLimits::admit(compute, flags, wgpu::Features::empty(), limits)
+            .and_then(|caps| caps.capacity(512))
+    };
     assert!(check(true, flags, &limits).is_ok());
     assert!(check(false, flags, &limits).is_err());
-    for partial in [F::VERTEX_STORAGE, F::INDIRECT_EXECUTION] {
+    for partial in [
+        flags - F::VERTEX_STORAGE,
+        flags - F::INDIRECT_EXECUTION,
+        flags - F::COMPUTE_SHADERS,
+    ] {
         assert!(check(true, partial, &limits).is_err());
     }
     limits.max_storage_buffers_per_shader_stage = 3;

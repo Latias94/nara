@@ -63,6 +63,18 @@ mod view_msaa;
 mod view_pass;
 mod view_uniform;
 
+pub(super) fn forward_requirements(
+    tier: LightingTier,
+) -> nara_render_core::gpu::PipelineRequirements {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    PipelineRequirements::from_bind_group_layouts(&[
+        &textures::sprite_entries(),
+        &[],
+        &Projection::MultiMesh.view_entries(false),
+        &super::lighting::normal_entries(tier),
+    ])
+}
+
 pub(crate) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u32;
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -166,6 +178,11 @@ impl SpriteTilePass {
         registry.register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, Self::default())
     }
 
+    /// Device or capacity constraint that skipped GPU particles during the latest extraction.
+    pub fn gpu_particle_skip(&self) -> Option<WgpuRenderError> {
+        self.particle_device.prepared()?.skip.clone()
+    }
+
     /// Effective settings for a view recorded in the latest submission.
     pub fn view_raster_diagnostics(
         &self,
@@ -225,7 +242,7 @@ struct ViewLighting {
     has_advanced_lighting: bool,
     snapshot: Option<LightingSnapshot2d>,
     canvas: bool,
-    stencil: bool,
+    stencil: Option<wgpu::TextureFormat>,
     tier: LightingTier,
     hdr: bool,
     msaa: ViewMsaa,

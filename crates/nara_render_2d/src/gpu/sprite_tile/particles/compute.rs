@@ -28,6 +28,94 @@ const _: () = {
 pub(super) const PARTICLE_BYTES: u64 = 32;
 pub(super) const LABEL: &str = "nara_gpu_particles_2d";
 
+/// Evaluate immutable shader limits once per device epoch, before scheduling any GPU jobs.
+pub(in crate::gpu::sprite_tile) struct ParticleLimits {
+    storage: u64,
+    dispatch: u32,
+}
+
+impl ParticleLimits {
+    pub(in crate::gpu::sprite_tile) fn admit(
+        compute: bool,
+        flags: wgpu::DownlevelFlags,
+        features: wgpu::Features,
+        limits: &wgpu::Limits,
+    ) -> Result<Self, WgpuRenderError> {
+        use super::super::{Projection, textures::sprite_entries};
+        use nara_render_core::ComputeBindingKind as Kind;
+        use nara_render_core::gpu::{LayoutEntries as L, device_capability_limits};
+        let mut caps = device_capability_limits(limits, flags, features);
+        caps.compute &= compute;
+        let check = |req: nara_render_core::gpu::PipelineRequirements| {
+            req.check(&caps)
+                .map_err(|violation| WgpuRenderError::PipelineRequirements {
+                    label: LABEL,
+                    violation,
+                })
+        };
+        if !flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION) {
+            return Err(WgpuRenderError::Device(
+                "2D particles require indirect execution".into(),
+            ));
+        }
+        let uniform =
+            size_of::<SimulationParams>().max(size_of::<super::ParticleViewUniform>()) as u64;
+        if uniform
+            > limits
+                .max_uniform_buffer_binding_size
+                .min(limits.max_buffer_size)
+        {
+            return Err(WgpuRenderError::Capacity("2D particle uniforms"));
+        }
+        let groups = [
+            &sprite_entries()[..],
+            &super::draw_entries(),
+            &Projection::Particles.view_entries(false),
+        ];
+        // The selected color and stencil formats are checked by the draw pipeline.
+        check(crate::gpu::admission::raster(&[], None, 1).requirements(&groups))?;
+        let mut entries = Vec::new();
+        for entry in [
+            GPU_PARTICLES_2D_CS_ADVANCE_REFLECTION,
+            GPU_PARTICLES_2D_CS_PLAN_REFLECTION,
+            GPU_PARTICLES_2D_CS_COMPACT_REFLECTION,
+        ] {
+            entries.clear();
+            for binding in entry.bindings {
+                let ty = match (binding.group, binding.kind) {
+                    (0, Kind::UniformBuffer { .. }) => L::uniform::<()>(false),
+                    (0, Kind::StorageBuffer { read_only, .. }) => {
+                        L::storage::<()>(read_only, false)
+                    }
+                    _ => {
+                        return Err(WgpuRenderError::Validation(
+                            "unexpected particle resource".into(),
+                        ));
+                    }
+                };
+                entries.push(L(wgpu::ShaderStages::COMPUTE).at(binding.binding, ty));
+            }
+            check(crate::gpu::admission::compute(&entries, &entry))?;
+        }
+        Ok(Self {
+            storage: limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size),
+            dispatch: limits.max_compute_workgroups_per_dimension,
+        })
+    }
+
+    pub(super) fn capacity(&self, capacity: u32) -> Result<(), WgpuRenderError> {
+        if u64::from(capacity) * PARTICLE_BYTES > self.storage {
+            return Err(WgpuRenderError::Capacity("2D particle storage buffers"));
+        }
+        if capacity.div_ceil(GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE[0]) > self.dispatch {
+            return Err(WgpuRenderError::Capacity("2D particle dispatch"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn compile(gpu: GpuContext) -> Result<Arc<[ComputeShader; 3]>, WgpuRenderError> {
     let compile = async |reflection: &ComputeEntryReflection| {
         ComputePipelineSpec {

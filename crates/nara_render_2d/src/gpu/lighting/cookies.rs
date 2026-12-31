@@ -422,17 +422,28 @@ fn completed_upload<T>(upload: Result<T, WgpuRenderError>) -> Result<Option<T>, 
     }
 }
 
+fn cookie_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([LayoutEntries::sampled(
+        wgpu::TextureSampleType::Float { filterable: false },
+        wgpu::TextureViewDimension::D2,
+        false,
+    )])
+}
+
 pub(super) fn atlas_format(gpu: &nara_render_core::gpu::GpuContext) -> Option<wgpu::TextureFormat> {
+    use crate::gpu::admission::{formats, raster};
     [
         wgpu::TextureFormat::Rgba16Float,
         wgpu::TextureFormat::Rgba8Unorm,
     ]
     .into_iter()
     .find(|&format| {
-        gpu.adapter()
-            .get_texture_format_features(format)
+        formats(gpu, format)
             .allowed_usages
-            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            && raster(&[format], None, 1)
+                .admit(gpu, LABEL, &[&cookie_entries()])
+                .is_ok()
     })
 }
 
@@ -479,13 +490,7 @@ impl CookiePipelines {
                 raster.cache = pipeline_cache;
                 let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some(LABEL),
-                    entries: &LayoutEntries(wgpu::ShaderStages::FRAGMENT).sequential([
-                        LayoutEntries::sampled(
-                            wgpu::TextureSampleType::Float { filterable: false },
-                            wgpu::TextureViewDimension::D2,
-                            false,
-                        ),
-                    ]),
+                    entries: &cookie_entries(),
                 });
                 let pipeline_layout =
                     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

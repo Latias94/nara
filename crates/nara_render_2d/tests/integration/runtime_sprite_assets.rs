@@ -546,18 +546,63 @@ mod hydration {
             .is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }))
     }
 
+    fn publish_material(
+        world: &mut World,
+        handle: nara_asset::Handle<Material2dBindingAsset>,
+        red: f32,
+    ) {
+        let value =
+            Material2dBindingAsset(material(red).bind_cooked_shader(COOKED_SHADER).unwrap());
+        world.resource_scope(
+            |world, mut assets: nara_ecs::Mut<Assets<Material2dBindingAsset>>| {
+                world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+                    assets
+                        .commit_loaded(
+                            handle,
+                            value,
+                            &mut states,
+                            &mut world.resource_mut::<nara_asset::AssetEvents>(),
+                        )
+                        .unwrap();
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn hydration_rejects_unpublished_replacements_at_cached_handles() {
+        let mut app = headless_app();
+        let world = app.world_mut().unwrap();
+        let texture = load_asset_sync::<ImageAsset>(world, id(1)).unwrap();
+        let binding = load_asset_sync::<Material2dBindingAsset>(world, id(3)).unwrap();
+        let entity = world.spawn(source()).id();
+        tick(&mut app);
+        assert_eq!(bound_red(app.world(), entity), Some(0.25));
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<Assets<ImageAsset>>()
+            .insert(texture, image(91));
+        world
+            .resource_mut::<Assets<Material2dBindingAsset>>()
+            .insert(
+                binding,
+                Material2dBindingAsset(material(0.75).bind_cooked_shader(COOKED_SHADER).unwrap()),
+            );
+        tick(&mut app);
+        assert_ne!(image_red(app.world(), entity), Some(91));
+        assert_ne!(bound_red(app.world(), entity), Some(0.75));
+        drive_until(&mut app, |world| {
+            image_red(world, entity) == Some(17) && bound_red(world, entity) == Some(0.25)
+        });
+    }
+
     #[test]
     fn evicted_sprite_image_and_material_reload_from_the_same_mount() {
         let mut app = headless_app();
         let world = app.world_mut().unwrap();
         let image = load_asset_sync::<ImageAsset>(world, id(1)).unwrap();
         let material_handle = load_asset_sync::<Material2dBindingAsset>(world, id(3)).unwrap();
-        world
-            .resource_mut::<Assets<Material2dBindingAsset>>()
-            .insert(
-                material_handle,
-                Material2dBindingAsset(material(0.75).bind_cooked_shader(COOKED_SHADER).unwrap()),
-            );
+        publish_material(world, material_handle, 0.75);
         let entity = world.spawn(source()).id();
         tick(&mut app);
         assert_eq!(image_red(app.world(), entity), Some(17));
@@ -638,11 +683,7 @@ mod hydration {
 
         let world = app.world_mut().unwrap();
         let handle = world.resource_mut::<AssetServer>().load_id(id(4)).unwrap();
-        let updated =
-            Material2dBindingAsset(material(0.75).bind_cooked_shader(COOKED_SHADER).unwrap());
-        world
-            .resource_mut::<Assets<Material2dBindingAsset>>()
-            .insert(handle, updated);
+        publish_material(world, handle, 0.75);
         tick(&mut app);
         assert_eq!(bound_red(app.world(), entity), Some(0.75));
 

@@ -13,9 +13,9 @@ use crate::lighting::{
     MAX_LIGHTS_2D, MAX_RASTER_DIRECTIONAL_LIGHTS_2D, MAX_RASTER_LIGHTS_2D, ViewLightingStats2d,
 };
 
+use super::admission;
 use super::{RenderPassContext, RenderTargetView, WgpuRenderError};
-use pipelines::Pipelines;
-#[cfg(test)]
+pub(in crate::gpu) use pipelines::Pipelines;
 pub(super) use pipelines::normal_entries;
 pub(super) use pipelines::normal_lighting_layout;
 pub(super) use resources::ShadowGrid;
@@ -43,55 +43,49 @@ pub(in crate::gpu) enum LightingTier {
 
 impl LightingTier {
     pub(in crate::gpu) fn for_gpu(gpu: &nara_render_core::gpu::GpuContext) -> Self {
-        use wgpu::{TextureFormat, TextureUsages};
-        let caps = gpu.capabilities();
-        let limits = gpu.device().limits();
-        if !Self::supports_forward(&limits) || cookies::atlas_format(gpu).is_none() {
+        if cookies::atlas_format(gpu).is_none() {
             return Self::Unlit;
         }
-        let format = |format: TextureFormat| gpu.adapter().get_texture_format_features(format);
-        if caps.compute_shaders
-            && caps.storage_textures
-            && limits.max_storage_buffers_per_shader_stage >= 3
-            && limits.max_storage_buffer_binding_size >= 128
-            && limits.max_storage_textures_per_shader_stage >= 1
-            && resources::supports_workgroups(&limits)
-            && limits.max_sampled_textures_per_shader_stage >= 14
-            && [TextureFormat::R32Float, TextureFormat::Rgba32Float]
-                .into_iter()
-                .all(|ty| {
-                    format(ty)
-                        .allowed_usages
-                        .contains(TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING)
-                })
+        let limits = gpu.device().limits();
+        let caps = admission::limits(gpu);
+        Self::select(&limits, &caps, |f| admission::formats(gpu, f))
+    }
+
+    fn select(
+        limits: &wgpu::Limits,
+        caps: &nara_render_core::gpu::DeviceCapabilityLimits,
+        formats: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
+    ) -> Self {
+        if limits
+            .max_uniform_buffer_binding_size
+            .min(limits.max_buffer_size)
+            < u64::from(crate::material::__STOCK_VIEW_UNIFORM_BYTES)
+        {
+            return Self::Unlit;
+        }
+        if limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            >= resources::LIGHT_BYTES
+            && pipelines::forward_supported(Self::Tiled, caps)
+            && pipelines::tiled_supported(caps, &formats)
         {
             Self::Tiled
-        } else if Self::supports_raster(gpu, &limits) {
+        } else if Self::supports_raster(limits, caps, formats) {
             Self::Raster
         } else {
             Self::Unlit
         }
     }
 
-    fn supports_forward(limits: &wgpu::Limits) -> bool {
-        let uniform = u64::from(crate::material::__STOCK_VIEW_UNIFORM_BYTES);
-        limits.max_bind_groups >= 4
-            && limits.max_bindings_per_bind_group >= 13
-            && limits.max_dynamic_uniform_buffers_per_pipeline_layout >= 2
-            && limits.max_uniform_buffers_per_shader_stage >= 4
-            && limits.max_samplers_per_shader_stage >= 1
-            && limits
-                .max_uniform_buffer_binding_size
-                .min(limits.max_buffer_size)
-                >= uniform
-    }
-
-    fn supports_raster(gpu: &nara_render_core::gpu::GpuContext, limits: &wgpu::Limits) -> bool {
-        limits.max_sampled_textures_per_shader_stage >= 15
+    fn supports_raster(
+        limits: &wgpu::Limits,
+        caps: &nara_render_core::gpu::DeviceCapabilityLimits,
+        formats: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
+    ) -> bool {
+        pipelines::forward_supported(Self::Raster, caps)
             && limits.max_texture_dimension_2d >= resources::GEOMETRY_RECORD_WIDTH
-            && gpu
-                .adapter()
-                .get_texture_format_features(wgpu::TextureFormat::Rgba32Uint)
+            && formats(wgpu::TextureFormat::Rgba32Uint)
                 .allowed_usages
                 .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)
     }
@@ -103,7 +97,9 @@ impl LightingTier {
     ) -> Self {
         let limits = gpu.device().limits();
         Self::for_gpu(gpu).with_view_limits(&limits, view, lighting, || {
-            Self::supports_raster(gpu, &limits)
+            Self::supports_raster(&limits, &admission::limits(gpu), |f| {
+                admission::formats(gpu, f)
+            })
         })
     }
 
@@ -301,11 +297,18 @@ impl LightPass2d {
         let tier = LightingTier::for_view(context.gpu_context(), view, lighting);
         validate_layers(context.target, view, &layers, tier)?;
         if tier == LightingTier::Unlit {
+            pipelines::UnlitComposite::admit(context.gpu_context(), context.target.format)?;
             return self
                 .unlit
                 .get_or_insert_with(|| pipelines::UnlitComposite::new(context.device))
                 .draw(context, view, &layers, self.frame);
         }
+        Pipelines::admit_composite(
+            context.gpu_context(),
+            context.target.format,
+            tier,
+            layers.separate_alpha,
+        )?;
         let prepared = self.prepare_view(context, view, lighting, layers.shadow.take())?;
         self.composite_prepared(context, view, &layers, &prepared)
     }
