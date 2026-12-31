@@ -19,6 +19,8 @@ pub const MAX_STEM_EXTENSION_BYTES: usize = 64;
 /// The registered files and unique stem resolutions observed during an import.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DependencyManifest {
+    /// A catalogue enumeration also observes absence (e.g. optional texture names).
+    pub catalogue: Option<blake3::Hash>,
     pub files: BTreeMap<AssetSourcePath, DependencyFingerprint>,
     pub stem_resolutions: BTreeMap<StemProbe, AssetSourcePath>,
 }
@@ -39,7 +41,7 @@ impl DependencyManifest {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.stem_resolutions.is_empty()
+        self.catalogue.is_none() && self.files.is_empty() && self.stem_resolutions.is_empty()
     }
 }
 
@@ -148,7 +150,34 @@ impl ImportDependencyIo {
 
     /// Iterates the registered project-relative paths in this scoped catalogue.
     pub fn catalog_paths(&self) -> impl Iterator<Item = &AssetSourcePath> {
+        if let Some(recorder) = &self.recorder {
+            recorder
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .manifest
+                .catalogue = Some(self.catalogue_fingerprint());
+        }
         self.source.database.records().map(AssetRecord::path)
+    }
+
+    fn catalogue_fingerprint(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        for record in self.source.database.records() {
+            hash.update(record.path().as_str().as_bytes())
+                .update(&[0])
+                .update(record.stable_id().as_uuid().as_bytes());
+        }
+        hash.finalize()
+    }
+
+    /// Checks registration without turning an absent optional input into a failed read.
+    pub fn is_registered(&self, path: &str) -> io::Result<bool> {
+        let path = self
+            .source
+            .path(path)
+            .inspect_err(|_| self.invalidate_observations())?;
+        Ok(self.catalog_paths().any(|candidate| *candidate == path))
     }
 
     /// Reads a registered source at a normalized asset-root-relative path. This accepts paths
@@ -329,15 +358,19 @@ impl ImportDependencyIo {
     }
 
     pub fn matches(&self, manifest: &DependencyManifest) -> bool {
-        manifest.stem_resolutions.iter().all(|(probe, expected)| {
-            self.source
-                .resolve_stem(&probe.stem, &probe.extensions)
-                .is_ok_and(|(record, _)| record.path() == expected)
-        }) && manifest.files().iter().all(|(path, fingerprint)| {
-            self.source
-                .matches_input(path, *fingerprint)
-                .is_ok_and(|matches| matches)
-        })
+        manifest
+            .catalogue
+            .is_none_or(|hash| hash == self.catalogue_fingerprint())
+            && manifest.stem_resolutions.iter().all(|(probe, expected)| {
+                self.source
+                    .resolve_stem(&probe.stem, &probe.extensions)
+                    .is_ok_and(|(record, _)| record.path() == expected)
+            })
+            && manifest.files().iter().all(|(path, fingerprint)| {
+                self.source
+                    .matches_input(path, *fingerprint)
+                    .is_ok_and(|matches| matches)
+            })
     }
 }
 

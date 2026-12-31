@@ -97,6 +97,29 @@ pub enum AssetError {
     },
 }
 
+// Copy handles can reach typed stores without a server borrow. Track live claims only,
+// releasing them at retirement or when the last catalogue snapshot drops.
+type LiveClaims = std::collections::HashSet<AssetHandleId>;
+fn live_claims() -> std::sync::MutexGuard<'static, LiveClaims> {
+    static LIVE: std::sync::LazyLock<std::sync::Mutex<LiveClaims>> =
+        std::sync::LazyLock::new(Default::default);
+    LIVE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn is_live(id: AssetHandleId) -> bool {
+    !id.is_server_anonymous() || live_claims().contains(&id)
+}
+
+#[derive(Debug)]
+struct AnonymousClaim(AssetHandleId);
+
+impl Drop for AnonymousClaim {
+    fn drop(&mut self) {
+        live_claims().remove(&self.0);
+    }
+}
+
 /// Weak runtime identities and type claims for complete products, source paths and anonymous assets.
 ///
 /// Source paths alias only their source's primary product. Concrete content owners may reserve
@@ -109,6 +132,7 @@ pub struct AssetServer {
     reverse_paths: HashMap<AssetHandleId, AssetSourcePath>,
     products: HashMap<AssetProductRef, AssetHandleId>,
     reverse_products: HashMap<AssetHandleId, AssetProductRef>,
+    anonymous: HashMap<AssetHandleId, std::sync::Arc<AnonymousClaim>>,
     type_claims: HashMap<AssetHandleId, (TypeId, &'static str)>,
     dependencies: AssetDependencyGraph,
     leases: AssetLeaseRegistry,
@@ -169,6 +193,7 @@ impl AssetServer {
             reverse_paths: HashMap::new(),
             products: HashMap::new(),
             reverse_products: HashMap::new(),
+            anonymous: HashMap::new(),
             type_claims: HashMap::new(),
             dependencies: AssetDependencyGraph::default(),
             leases: AssetLeaseRegistry::default(),
@@ -380,10 +405,15 @@ impl AssetServer {
     pub(crate) fn release_anonymous(&mut self, id: AssetHandleId) {
         debug_assert!(self.product(id).is_none() && self.path(id).is_none());
         self.type_claims.remove(&id);
+        live_claims().remove(&id);
+        self.anonymous.remove(&id);
     }
 
     pub fn reserve_anonymous<T: 'static>(&mut self) -> Result<Handle<T>, AssetError> {
-        let id = AssetHandleId::allocate_anonymous()?;
+        let id = AssetHandleId::allocate_managed()?;
+        self.anonymous
+            .insert(id, std::sync::Arc::new(AnonymousClaim(id)));
+        live_claims().insert(id);
         self.type_claims
             .insert(id, (TypeId::of::<T>(), std::any::type_name::<T>()));
         Ok(Handle::new(id))
@@ -410,6 +440,7 @@ impl AssetServer {
     pub fn get_handle<T: 'static>(&self, id: AssetHandleId) -> Option<Handle<T>> {
         self.type_claims
             .get(&id)
+            .filter(|_| is_live(id))
             .filter(|(asset_type, _)| *asset_type == TypeId::of::<T>())
             .map(|_| Handle::new(id))
     }
@@ -471,7 +502,7 @@ impl AssetServer {
         let known = self.reverse_paths.contains_key(&id)
             || self.reverse_products.contains_key(&id)
             || self.type_claims.contains_key(&id);
-        if !known {
+        if !known || !is_live(id) {
             return Err(AssetError::UnknownAssetHandleId(id));
         }
         if let Some((existing, existing_name)) = self.type_claims.get(&id)

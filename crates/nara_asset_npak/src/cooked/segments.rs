@@ -564,7 +564,10 @@ impl SegmentSink {
             });
             (flight, result)
         };
-        for waiter in flight.waiters {
+        let waiters = flight.waiters;
+        drop(flight.state);
+        drop(flight.transport);
+        for waiter in waiters {
             waiter.finish(result.clone());
         }
     }
@@ -1194,6 +1197,26 @@ impl SegmentedArchive {
         if self.0.storage().flight(&sink).is_none() {
             return;
         }
+        struct Startup<'a> {
+            sink: &'a SegmentSink,
+            inner: &'a Inner,
+            armed: bool,
+        }
+        impl Drop for Startup<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.sink.finish_verification(
+                        self.inner,
+                        Err(SegmentError::Transport("transport startup panicked".into())),
+                    );
+                }
+            }
+        }
+        let mut guard = Startup {
+            sink: &sink,
+            inner: &self.0,
+            armed: true,
+        };
         match self.0.transport.get(request, sink.clone()) {
             Ok(handle) => {
                 let mut storage = self.0.storage();
@@ -1203,8 +1226,9 @@ impl SegmentedArchive {
                     flight.transport = Some(handle);
                 }
             }
-            Err(error) => sink.complete(Err(error)),
+            Err(error) => sink.finish_verification(&self.0, Err(error)),
         }
+        guard.armed = false;
     }
 
     pub fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {

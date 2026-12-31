@@ -156,6 +156,8 @@ impl AssetState {
 /// Committing consumes the ticket and checks that the previous version still matches.
 pub struct AssetCommit<T> {
     table: NonZeroU64,
+    #[cfg(feature = "runtime")]
+    source_generation: u64,
     handle: Handle<T>,
     previous: Option<AssetVersion>,
     version: AssetVersion,
@@ -293,8 +295,6 @@ impl<E> AssetStateTable<E> {
         #[cfg(feature = "runtime")]
         self.failures.remove(&id);
         self.states.remove(&id);
-        // A preflight from before retirement must not see a new empty slot as its predecessor.
-        self.identity = allocate_revision_id();
     }
 
     pub fn next_version(&self, id: AssetHandleId) -> Result<AssetVersion, AssetStateError> {
@@ -313,8 +313,13 @@ impl<E> AssetStateTable<E> {
     ) -> Result<AssetCommit<T>, AssetStateError> {
         self.check_asset_type(handle)?;
         let id = handle.id();
+        if !crate::server::is_live(id) {
+            return Err(AssetStateError::UnknownAsset { id });
+        }
         Ok(AssetCommit {
             table: self.identity,
+            #[cfg(feature = "runtime")]
+            source_generation: self.source_generation,
             handle,
             previous: self.version(id),
             version: self.next_version(id)?,
@@ -323,7 +328,14 @@ impl<E> AssetStateTable<E> {
 
     pub fn validate_commit<T>(&self, ticket: &AssetCommit<T>) -> Result<(), AssetStateError> {
         let id = ticket.handle.id();
-        if ticket.table != self.identity || ticket.previous != self.version(id) {
+        #[cfg(feature = "runtime")]
+        if ticket.source_generation != self.source_generation {
+            return Err(AssetStateError::StaleCommit { id });
+        }
+        if ticket.table != self.identity
+            || ticket.previous != self.version(id)
+            || !crate::server::is_live(id)
+        {
             return Err(AssetStateError::StaleCommit { id });
         }
         Ok(())
@@ -392,6 +404,17 @@ impl<E> AssetStateTable<E> {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.dependencies = dependencies;
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    pub fn abandon_unpublished(&mut self, id: AssetHandleId) {
+        if let Some(state) = self.states.get_mut(&id) {
+            state.clear_publication();
+            state.set_load_state(LoadState::Removed);
+            if state.version == AssetVersion::ZERO && state.removed_at == 0 {
+                self.states.remove(&id);
+            }
         }
     }
 

@@ -220,20 +220,6 @@ impl ProjectImportWatchPlugin {
             .as_ref()
             .map(|paths| source.project_inputs_at(paths));
         source.advance_project_inputs(changed.as_ref());
-        let (mut targets, overrides) = ProjectReload::sync_targets(world, source, changed.as_ref());
-        if let Some(validation) = world.get_resource::<ProjectReloadValidation>() {
-            for consumer in reload_consumers(world) {
-                for source in &consumer.sources {
-                    if let Some(target) = targets.get_mut(source) {
-                        for &product in target.products.keys() {
-                            if validation.subscribes(world, &consumer, product) {
-                                target.consumers.insert((consumer.id, product));
-                            }
-                        }
-                    }
-                }
-            }
-        }
         // Native notifications already in the debounce window and the explicit scan
         // form one batch. Invalidating inputs above also fences already running workers.
         watcher.record_change(
@@ -243,9 +229,12 @@ impl ProjectImportWatchPlugin {
                 paths,
             },
         );
+        let source = source.clone();
         let mut coordinator = world.resource_mut::<ReloadSyncCoordinator>();
-        coordinator.watch_targets(targets, overrides);
+        coordinator.watch_inputs(changed);
         let generation = coordinator.input_generation();
+        // Keep the initial versions and subscriptions for eviction/unsubscribe diagnostics.
+        ProjectImportWatch::collect_sync_targets(world, &source, generation);
         world
             .resource_mut::<ProjectImportWatch>()
             .pending_generation = Some(generation);
@@ -406,6 +395,45 @@ impl ProjectImportWatch {
         }));
     }
 
+    fn collect_sync_targets(world: &mut World, source: &RuntimeAssetSource, generation: u64) {
+        let Some(inputs) = world
+            .resource::<ReloadSyncCoordinator>()
+            .requested_inputs(generation)
+        else {
+            return;
+        };
+        // Resolve explicit paths in both snapshots. Debounced unrelated edits must not
+        // enlarge the request or freeze versions before the new UUID mapping exists.
+        let changed = inputs.clone().map(|mut inputs| {
+            let paths = inputs
+                .iter()
+                .filter_map(|input| match input {
+                    ProjectInput::Path(path) => Some(path.clone()),
+                    ProjectInput::Source(_) => None,
+                })
+                .collect();
+            inputs.extend(source.project_inputs_at(&paths));
+            inputs
+        });
+        let (mut targets, overrides) = ProjectReload::sync_targets(world, source, changed.as_ref());
+        if let Some(validation) = world.get_resource::<ProjectReloadValidation>() {
+            for consumer in reload_consumers(world) {
+                for source in &consumer.sources {
+                    if let Some(target) = targets.get_mut(source) {
+                        for &product in target.products.keys() {
+                            if validation.subscribes(world, &consumer, product) {
+                                target.consumers.insert((consumer.id, product));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        world
+            .resource_mut::<ReloadSyncCoordinator>()
+            .watch_targets(targets, overrides);
+    }
+
     fn refresh_catalogue(
         &mut self,
         world: &mut World,
@@ -437,10 +465,13 @@ impl ProjectImportWatch {
         match result {
             Ok(update) => {
                 self.finish_catalogue();
-                if let Some(update) = update {
-                    self.queue_sources(world, update.changed.as_ref(), now, generation);
+                let changed = update.and_then(|update| {
+                    let changed = update.changed.clone();
                     source.publish_project_catalogue(update);
-                }
+                    changed
+                });
+                Self::collect_sync_targets(world, source, generation);
+                self.queue_sources(world, changed.as_ref(), now, generation);
                 Ok(())
             }
             Err(error) => {
@@ -448,15 +479,11 @@ impl ProjectImportWatch {
                     refresh.retry = next;
                     Ok(())
                 } else {
-                    let changed = refresh
-                        .paths
-                        .as_ref()
-                        .map(|paths| source.project_inputs_at(paths));
                     self.finish_catalogue();
-                    self.queue_sources(world, changed.as_ref(), now, generation);
+                    Self::collect_sync_targets(world, source, generation);
                     let mut coordinator = world.resource_mut::<ReloadSyncCoordinator>();
                     if coordinator.input_generation() == generation {
-                        coordinator.fail_watch(ReloadSyncReason::ConsumerRejected);
+                        coordinator.fail_catalogue(error.to_string());
                     }
                     Err(BevyError::warning(error))
                 }

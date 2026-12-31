@@ -2,7 +2,7 @@ use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
 };
 use nara_asset_core::{AssetCommit, AssetRemovalEpoch};
-use nara_ecs::{Mut, ResMut, SystemParam, World};
+use nara_ecs::{ResMut, SystemParam, World};
 
 use crate::{
     Asset, AssetError, AssetEvents, AssetServer, AssetStateError, AssetStates, Assets, Handle,
@@ -77,13 +77,9 @@ impl<T: Asset> AssetStore<'_, T> {
     pub fn insert(&mut self, handle: Handle<T>, value: T) -> Result<Option<T>, AddAssetError> {
         self.server.claim::<T>(handle.id())?;
         let ticket = self.states.prepare_commit(handle)?;
-        let previous =
-            self.assets
-                .commit_prepared(ticket, value, &mut self.states, &mut self.events)?;
-        if let Some(owner) = self.server.product(handle.id()) {
-            self.server.set_dependencies(owner, Vec::new());
-        }
-        Ok(previous)
+        Ok(self
+            .publication()
+            .replace(ticket, value, Default::default())?)
     }
 
     /// Permanently releases an anonymous procedural asset. Use `remove` to retain its
@@ -99,23 +95,88 @@ impl<T: Asset> AssetStore<'_, T> {
         if !self.assets.contains_id(handle.id()) {
             return Ok(None);
         }
-        let Some(product) = self.server.product(handle.id()) else {
-            return Ok(self.assets.remove_with_state(
-                handle,
-                &mut self.states,
-                &mut self.events,
-            )?);
-        };
-        let leases = self.server.leases().clone();
         let ticket = self.states.prepare_commit(handle)?;
-        let epoch = AssetStates::reserve_removal_epoch()?;
-        let Some(removed) = leases.take_unleased(product, &mut self.assets, handle) else {
-            return Ok(None);
-        };
-        self.states
-            .commit_removal(ticket, epoch, &mut self.events)?;
-        self.server.dependency_graph_mut().remove_owner(product);
-        Ok(Some(removed))
+        Ok(self
+            .publication()
+            .revoke(ticket, AssetStates::reserve_removal_epoch()?, false)?)
+    }
+
+    fn publication(&mut self) -> Publication<'_, T> {
+        Publication {
+            server: Some(&mut self.server),
+            assets: Some(&mut self.assets),
+            states: &mut self.states,
+            events: &mut self.events,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Dependencies {
+    pub products: Vec<crate::AssetProductRef>,
+    pub edges: Vec<crate::AssetDependencyEdge>,
+}
+
+pub(crate) struct Publication<'a, T: Asset> {
+    server: Option<&'a mut AssetServer>,
+    assets: Option<&'a mut Assets<T>>,
+    states: &'a mut AssetStates,
+    events: &'a mut AssetEvents,
+}
+
+impl<T: Asset> Publication<'_, T> {
+    pub(crate) fn replace(
+        self,
+        ticket: AssetCommit<T>,
+        value: T,
+        deps: Dependencies,
+    ) -> Result<Option<T>, AssetStateError> {
+        let id = ticket.handle().id();
+        let previous = self.assets.expect("initialized store").commit_prepared(
+            ticket,
+            value,
+            self.states,
+            self.events,
+        )?;
+        self.states.set_dependencies(id, deps.products);
+        if let Some(server) = self.server
+            && let Some(owner) = server.product(id)
+        {
+            server.set_dependencies(owner, deps.edges);
+        }
+        Ok(previous)
+    }
+
+    fn revoke(
+        self,
+        ticket: AssetCommit<T>,
+        epoch: AssetRemovalEpoch,
+        explicit: bool,
+    ) -> Result<Option<T>, AssetStateError> {
+        self.states.validate_commit(&ticket)?;
+        let handle = ticket.handle();
+        let owner = self
+            .server
+            .as_deref()
+            .and_then(|server| server.product(handle.id()));
+        let removed =
+            if !explicit && let (Some(server), Some(owner)) = (self.server.as_deref(), owner) {
+                let Some(value) = server.leases().take_unleased(
+                    owner,
+                    self.assets.expect("resident store"),
+                    handle,
+                ) else {
+                    return Ok(None);
+                };
+                Some(value)
+            } else {
+                self.assets.and_then(|assets| assets.remove(handle))
+            };
+        self.states.commit_removal(ticket, epoch, self.events)?;
+        if let (Some(server), Some(owner)) = (self.server, owner) {
+            server.dependency_graph_mut().remove_owner(owner);
+        }
+        Ok(removed)
     }
 }
 
@@ -150,24 +211,16 @@ impl AssetBatch {
                     .map(|_| init_asset_store::<T> as fn(&mut World)),
                 prepare: Box::new(move |states| {
                     let ticket = states.prepare_commit(handle)?;
-                    Ok(Box::new(move |world, epoch| match value {
-                        Some(value) => {
-                            commit_resident_asset(world, ticket, value).map(|previous| {
-                                previous.map(|value| Box::new(value) as Box<dyn Asset>)
-                            })
-                        }
-                        None => {
-                            let (mut states, mut events) = publication_resources(world);
-                            states.commit_removal(
+                    Ok(Box::new(move |world, epoch| {
+                        let previous = with_publication(world, None, |publication| match value {
+                            Some(value) => publication.replace(ticket, value, Default::default()),
+                            None => publication.revoke(
                                 ticket,
                                 epoch.expect("batch has a removal"),
-                                &mut events,
-                            )?;
-                            Ok(world
-                                .get_resource_mut::<Assets<T>>()
-                                .and_then(|mut assets| assets.remove(handle))
-                                .map(|value| Box::new(value) as Box<dyn Asset>))
-                        }
+                                true,
+                            ),
+                        })?;
+                        Ok(previous.map(|value| Box::new(value) as Box<dyn Asset>))
                     }))
                 }),
             },
@@ -190,6 +243,10 @@ impl AssetBatch {
             if let Some(initialize) = edit.initialize {
                 initialize(world);
             }
+        }
+        world.flush();
+        for &id in self.edits.keys() {
+            check_claim(world, id)?;
         }
         let states = world.resource::<AssetStates>();
         let edits = self
@@ -236,42 +293,90 @@ pub(crate) fn publish_asset<T: Asset>(
 ) -> Result<(), AssetStateError> {
     let ticket = world.resource::<AssetStates>().prepare_commit(handle)?;
     world.init_resource::<Assets<T>>();
-    match commit_resident_asset(world, ticket, value) {
-        Ok(_) | Err(AssetStateError::StaleCommit { .. }) => Ok(()),
+    world.flush();
+    if superseded(world, &ticket)? {
+        return Ok(());
+    }
+    with_publication(world, None, |publication| {
+        publication.replace(ticket, value, Default::default())
+    })?;
+    Ok(())
+}
+
+fn check_claim(world: &World, id: crate::AssetHandleId) -> Result<(), AssetStateError> {
+    if id.is_server_anonymous()
+        && world
+            .get_resource::<AssetServer>()
+            .and_then(|server| server.claimed_type(id))
+            .is_none()
+    {
+        return Err(AssetStateError::UnknownAsset { id });
+    }
+    Ok(())
+}
+
+pub(crate) fn superseded<T>(
+    world: &World,
+    ticket: &AssetCommit<T>,
+) -> Result<bool, AssetStateError> {
+    let states = world.resource::<AssetStates>();
+    let id = ticket.handle().id();
+    check_claim(world, id)?;
+    match states.validate_commit(ticket) {
+        Ok(()) => Ok(false),
+        Err(AssetStateError::StaleCommit { .. })
+            if states
+                .published_version_in(world, id)
+                .is_some_and(|version| version >= ticket.version()) =>
+        {
+            Ok(true)
+        }
         Err(error) => Err(error),
     }
 }
 
-/// Borrows publication resources in place, without flushing commands or running lifecycle hooks.
-pub(crate) fn publication_resources(
+// Keep the store detached only for callers whose lifecycle hooks require reinsertion.
+pub(crate) fn with_publication<T: Asset, R>(
     world: &mut World,
-) -> (Mut<'_, AssetStates>, Mut<'_, AssetEvents>) {
-    let entities = [
-        world.resource_entity::<AssetStates>().unwrap(),
-        world.resource_entity::<AssetEvents>().unwrap(),
+    detached: Option<&mut Assets<T>>,
+    apply: impl FnOnce(Publication<'_, T>) -> R,
+) -> R {
+    // A resource entity survives resource_scope even while its value is detached.
+    let server = world
+        .resource_entity::<AssetServer>()
+        .filter(|_| world.contains_resource::<AssetServer>());
+    let assets = world
+        .resource_entity::<Assets<T>>()
+        .filter(|_| detached.is_none() && world.contains_resource::<Assets<T>>());
+    let ids = [
+        world.resource_entity::<AssetStates>(),
+        world.resource_entity::<AssetEvents>(),
+        server,
+        assets,
     ];
-    let [states, events] = world.get_entity_mut(entities).unwrap();
-    (
-        states.into_mut::<AssetStates>().unwrap(),
-        events.into_mut::<AssetEvents>().unwrap(),
-    )
+    let ids = ids.into_iter().flatten().collect::<Vec<_>>();
+    let mut entities = world.get_entity_mut(ids.as_slice()).unwrap().into_iter();
+    let mut states = entities.next().unwrap().into_mut::<AssetStates>().unwrap();
+    let mut events = entities.next().unwrap().into_mut::<AssetEvents>().unwrap();
+    let mut server = server.map(|_| entities.next().unwrap().into_mut::<AssetServer>().unwrap());
+    let mut assets = assets.map(|_| entities.next().unwrap().into_mut::<Assets<T>>().unwrap());
+    apply(Publication {
+        server: server.as_deref_mut(),
+        assets: detached.or(assets.as_deref_mut()),
+        states: &mut states,
+        events: &mut events,
+    })
 }
 
-pub(crate) fn commit_resident_asset<T: Asset>(
+pub(crate) fn evict<T: Asset>(
     world: &mut World,
-    ticket: AssetCommit<T>,
-    value: T,
+    handle: Handle<T>,
 ) -> Result<Option<T>, AssetStateError> {
-    let entities = [
-        world.resource_entity::<Assets<T>>().unwrap(),
-        world.resource_entity::<AssetStates>().unwrap(),
-        world.resource_entity::<AssetEvents>().unwrap(),
-    ];
-    let [assets, states, events] = world.get_entity_mut(entities).unwrap();
-    let mut assets = assets.into_mut::<Assets<T>>().unwrap();
-    let mut states = states.into_mut::<AssetStates>().unwrap();
-    let mut events = events.into_mut::<AssetEvents>().unwrap();
-    assets.commit_prepared(ticket, value, &mut states, &mut events)
+    let ticket = world.resource::<AssetStates>().prepare_commit(handle)?;
+    let epoch = AssetStates::reserve_removal_epoch()?;
+    with_publication(world, None, |publication| {
+        publication.revoke(ticket, epoch, false)
+    })
 }
 
 #[cfg(test)]

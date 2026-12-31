@@ -127,15 +127,12 @@ impl RenameEvidence {
         let Ok(importer) = registry.resolve(context.meta()) else {
             return false;
         };
-        let Ok(settings) = importer.cache_settings_fingerprint(context) else {
+        let Ok(identity) = crate::importer::ImportIdentity::resolve(importer, context) else {
             return false;
         };
         let base =
             ImportCacheKey::from_prefix(prefix.clone(), meta, importer.version(), context.target());
-        self.keys.contains(&base)
-            || self
-                .keys
-                .contains(&base.contextual(importer.uses_source_path(), settings, context))
+        self.keys.contains(&base) || self.keys.contains(&base.contextual(&identity, context))
     }
 }
 
@@ -327,31 +324,15 @@ impl ImportCacheKey {
         Self(hash.finalize())
     }
 
-    fn for_import(
-        source: &[u8],
-        importer_version: &str,
-        uses_source_path: bool,
-        settings_fingerprint: Option<u64>,
-        context: &ImportContext<'_>,
-    ) -> Self {
-        let base = Self::new(
-            source,
-            context.meta().as_ron().as_bytes(),
-            importer_version,
-            context.target(),
-        );
-        base.contextual(uses_source_path, settings_fingerprint, context)
-    }
     fn contextual(
         self,
-        uses_source_path: bool,
-        settings_fingerprint: Option<u64>,
+        identity: &crate::importer::ImportIdentity,
         context: &ImportContext<'_>,
     ) -> Self {
         let mut hash = blake3::Hasher::new();
         hash.update(b"nara.import-cache.context-key.v1\0");
         hash.update(self.0.as_bytes());
-        if uses_source_path {
+        if identity.uses_source_path {
             let path = context.source_path().map_or("", AssetSourcePath::as_str);
             hash_field(&mut hash, path.as_bytes());
             if let Some(project) = context.dependency_io() {
@@ -359,7 +340,7 @@ impl ImportCacheKey {
                 hash_field(&mut hash, project.entry_path().as_bytes());
             }
         }
-        if let Some(fingerprint) = settings_fingerprint {
+        if let Some(fingerprint) = identity.settings {
             hash_field(&mut hash, b"importer-settings");
             hash_field(&mut hash, &fingerprint.to_le_bytes());
         }
@@ -829,15 +810,28 @@ impl ImportCache {
             options.last_hit_tier = Some(CacheHitTier::Miss);
             return Ok((bundle, None, false));
         }
-        let key = ImportCacheKey::for_import(
+        let identity = crate::importer::ImportIdentity::resolve(importer, context)
+            .map_err(ImportCacheError::Produce)?;
+        self.import_identified(registry, bytes, context, &identity, after_publish, options)
+    }
+
+    pub(crate) fn import_identified(
+        &self,
+        registry: &ImporterRegistry,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+        identity: &crate::importer::ImportIdentity,
+        after_publish: impl FnOnce(),
+        options: &mut ImportCacheOptions<'_>,
+    ) -> Result<(ImportedBundle, Option<DependencyManifest>, bool), ImportCacheError<ImportError>>
+    {
+        let key = ImportCacheKey::new(
             bytes,
-            importer.version(),
-            importer.uses_source_path(),
-            importer
-                .cache_settings_fingerprint(context)
-                .map_err(ImportCacheError::Produce)?,
-            context,
-        );
+            context.meta().as_ron().as_bytes(),
+            &identity.version,
+            context.target(),
+        )
+        .contextual(identity, context);
         let shared_ddc = self.effective_shared_ddc(options);
         let publish = match self.lookup_for_import(
             options,
@@ -1246,6 +1240,24 @@ fn shared_lock(
     Ok(lock)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOCK_CLOCK:std::cell::Cell<Option<std::time::Instant>>=const {std::cell::Cell::new(None)};
+}
+
+#[cfg(test)]
+pub(crate) fn advance_lock_clock(elapsed: Duration) {
+    LOCK_CLOCK.set(Some(lock_now() + elapsed));
+}
+
+fn lock_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(now) = LOCK_CLOCK.get() {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
 fn lock_with_stop(
     mut try_lock: impl FnMut() -> Result<(), TryLockError>,
     options: &mut ImportCacheOptions<'_>,
@@ -1259,13 +1271,20 @@ fn lock_with_stop(
     }
     let deadline = options
         .lock_timeout
-        .and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        .and_then(|timeout| lock_now().checked_add(timeout));
     let mut first = true;
     let mut cancelled = None;
     let acquired = nara_core::vfs::wait_for_lock(try_lock, || {
         cancelled = options.check_stop().err();
         // Always allow the initial non-blocking attempt, before checking elapsed time.
-        let expired = !first && deadline.is_some_and(|end| std::time::Instant::now() >= end);
+        #[cfg(test)]
+        if !first
+            && LOCK_CLOCK.get().is_some()
+            && let Some(timeout) = options.lock_timeout
+        {
+            advance_lock_clock(timeout);
+        }
+        let expired = !first && deadline.is_some_and(|end| lock_now() >= end);
         first = false;
         cancelled.is_some() || expired
     })?;

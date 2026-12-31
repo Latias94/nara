@@ -681,3 +681,37 @@ fn legacy_ron_with_unmasked_modes_recovers_commit_and_interrupted_overwrite() {
         assert!(tx_entries(tmp.path()).is_empty());
     }
 }
+
+#[test]
+fn equal_length_edit_with_preserved_timestamp_survives_publish_and_delete() {
+    for delete in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = root.join("item");
+        fs::write(&path, b"prior").unwrap();
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut tx = AuthoringTransaction::new(root).unwrap();
+        tx.push(if delete {
+            TxOp::DeleteFile {
+                rel_path: "item".into(),
+            }
+        } else {
+            TxOp::WriteFile {
+                rel_path: "item".into(),
+                bytes: b"ours".to_vec(),
+                overwrite: true,
+            }
+        });
+        let result = tx.commit_with_hooks(&mut |_| Ok(()), &mut || {
+            fs::write(&path, b"other")?;
+            fs::File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(time)?;
+            assert_eq!(fs::metadata(&path)?.modified()?, time);
+            Ok(())
+        });
+        assert!(matches!(result, Err(TxError::Conflict(_))), "{result:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+    }
+}

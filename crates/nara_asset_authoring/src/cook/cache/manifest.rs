@@ -1,4 +1,6 @@
 //! NIC1 prefixes product records with file fingerprints and unique stem resolutions.
+//! An enumerated catalogue sets the high bit of the file count and prefixes the rows
+//! with the registration digest. Old readers reject that count as out of bounds.
 //! Both sections start with a little-endian `u32` row count and are written in key order.
 //! Paths and extensions are UTF-8 with little-endian `u16` lengths. File rows store a path,
 //! source UUID, sidecar hash, and a flag followed by optional content length and hash.
@@ -29,11 +31,16 @@ const MAX_FILE_ROW_BYTES: u64 =
 const MAX_STEM_ROW_BYTES: u64 = 2 * (2 + MAX_DEPENDENCY_PATH_BYTES as u64)
     + 2
     + MAX_STEM_EXTENSIONS as u64 * (2 + MAX_STEM_EXTENSION_BYTES as u64);
-pub(super) const MAX_MANIFEST_BYTES: u64 =
-    8 + MAX_DEPENDENCIES as u64 * (MAX_FILE_ROW_BYTES + MAX_STEM_ROW_BYTES);
+pub(super) const MAX_MANIFEST_BYTES: u64 = 8
+    + blake3::OUT_LEN as u64
+    + MAX_DEPENDENCIES as u64 * (MAX_FILE_ROW_BYTES + MAX_STEM_ROW_BYTES);
 
 pub(super) fn write(output: &mut dyn Write, manifest: &DependencyManifest) -> io::Result<()> {
-    output.write_all(&(manifest.files.len() as u32).to_le_bytes())?;
+    let flags = u32::from(manifest.catalogue.is_some()) << 31;
+    output.write_all(&(manifest.files.len() as u32 | flags).to_le_bytes())?;
+    if let Some(hash) = manifest.catalogue {
+        output.write_all(hash.as_bytes())?;
+    }
     for (path, fingerprint) in &manifest.files {
         write_text(output, path.as_str())?;
         output.write_all(fingerprint.id.as_uuid().as_bytes())?;
@@ -64,8 +71,12 @@ fn write_text(output: &mut dyn Write, text: &str) -> io::Result<()> {
 }
 
 pub(super) fn read(input: &mut PayloadReader) -> io::Result<DependencyManifest> {
-    let count = read_count(input, MIN_FILE_ROW_BYTES)?;
+    let header = u32::from_le_bytes(read_array(input)?);
     let mut manifest = DependencyManifest::default();
+    if header >> 31 != 0 {
+        manifest.catalogue = Some(blake3::Hash::from_bytes(read_array(input)?));
+    }
+    let count = checked_count(input, header & 0x7fff_ffff, MIN_FILE_ROW_BYTES)?;
     for _ in 0..count {
         let path = read_path(input)?;
         if manifest
@@ -124,7 +135,11 @@ pub(super) fn read(input: &mut PayloadReader) -> io::Result<DependencyManifest> 
 }
 
 fn read_count(input: &mut PayloadReader, min_row_bytes: u64) -> io::Result<usize> {
-    let count = u32::from_le_bytes(read_array(input)?) as usize;
+    let count = u32::from_le_bytes(read_array(input)?);
+    checked_count(input, count, min_row_bytes)
+}
+fn checked_count(input: &PayloadReader, count: u32, min_row_bytes: u64) -> io::Result<usize> {
+    let count = count as usize;
     if count > MAX_DEPENDENCIES || count as u64 * min_row_bytes > input.remaining() {
         return Err(invalid("invalid import input count"));
     }

@@ -94,6 +94,12 @@ impl<T> Hash for Handle<T> {
 pub struct AssetSlotRevision(RevisionIdentity);
 
 impl AssetSlotRevision {
+    /// Whether the snapshot captured a value, including snapshots of empty slots.
+    #[must_use]
+    pub fn is_resident(&self) -> bool {
+        self.0.is_resident()
+    }
+
     /// Whether the value has been replaced or mutably accessed in this slot generation.
     #[must_use]
     pub fn was_modified(&self) -> bool {

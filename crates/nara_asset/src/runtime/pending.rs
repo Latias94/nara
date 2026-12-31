@@ -103,7 +103,10 @@ impl AssetServer {
         retry_failed: bool,
     ) -> Result<Handle<T>, AssetError> {
         match self.product_request_status(reference, assets, states, retry_failed) {
-            Ok(handle) => Ok(handle),
+            Ok(handle) => {
+                self.retain_standalone(handle.id());
+                Ok(handle)
+            }
             Err(mode) => self.enqueue_product(reference, check_kind, mode),
         }
     }
@@ -267,8 +270,38 @@ impl AssetServer {
         reference: AssetProductRef,
         mode: RequestMode,
     ) -> Result<Handle<T>, AssetError> {
+        self.enqueue_attempt(reference, mode, false)
+    }
+
+    pub(crate) fn retain_standalone(&mut self, id: AssetHandleId) {
+        self.runtime.managed_only.remove(&id);
+    }
+
+    pub(super) fn enqueue_managed<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+        check: bool,
+        joining: bool,
+    ) -> Result<Handle<T>, AssetError> {
+        if check {
+            self.check_product_loader(reference, true, TypeId::of::<T>(), type_name::<T>())?;
+        }
+        self.enqueue_attempt(reference, RequestMode::RetryInitial, !joining)
+    }
+
+    fn enqueue_attempt<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+        mode: RequestMode,
+        managed: bool,
+    ) -> Result<Handle<T>, AssetError> {
         let handle = self.reserve_product(reference)?;
         let id = handle.id();
+        if !managed {
+            self.runtime.managed_only.remove(&id);
+        } else if !self.runtime.requests.contains_key(&id) {
+            self.runtime.managed_only.insert(id, reference);
+        }
         let requests = &mut self.runtime.requests;
         let mode = requests
             .get(&id)
@@ -280,6 +313,7 @@ impl AssetServer {
                 handle: id,
                 asset_type: TypeId::of::<T>(),
                 requested_at: AssetStates::removal_epoch(),
+                source_generation: self.runtime.source_generation,
                 mode,
             },
         );
@@ -364,7 +398,18 @@ pub(super) fn load_sync<T>(
         (result, request, source, loader, registry)
     };
     let handle = request.handle;
-    if !refresh && already_settled(world, request, &loader)? {
+    let request = if refresh {
+        Request {
+            mode: RequestMode::Refresh,
+            ..request
+        }
+    } else {
+        request
+    };
+    if !request.current_or_requeue(world) {
+        return Err(crate::AssetStateError::StaleCommit { id: handle }.into());
+    }
+    if already_settled(world, request, &loader)? {
         return Ok(result);
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
@@ -386,7 +431,7 @@ pub(super) fn load_sync<T>(
         .unwrap_or_else(|| loader.0.read(request, &source, &registry));
     #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
     let outcome = loader.0.read(request, &source, &registry);
-    finish(world, handle, outcome)?;
+    finish(world, request, outcome)?;
     Ok(result)
 }
 
@@ -442,18 +487,30 @@ pub(super) struct PendingLoads {
 struct PendingLoad {
     request: Request,
     version: AssetVersion,
+    slot: Option<crate::AssetSlotRevision>,
     task: Job,
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 impl PendingLoad {
-    fn is_current(&self, world: &World) -> bool {
-        world
+    fn is_current(&self, world: &mut World) -> bool {
+        let current = world
             .resource::<AssetStates>()
             .state(self.request.handle)
             .is_some_and(|state| {
                 state.version() == self.version && matches!(state.load_state(), LoadState::Loading)
-            })
+            });
+        if current
+            && super::loader_for_handle(world, self.request.handle)
+                .and_then(|loader| loader.0.slot_snapshot(world, self.request.handle))
+                != self.slot
+        {
+            world
+                .resource_mut::<AssetStates>()
+                .abandon_unpublished(self.request.handle);
+            return false;
+        }
+        current
     }
 }
 
@@ -466,19 +523,26 @@ pub(super) fn contains(world: &World, handle: AssetHandleId) -> bool {
 pub(super) fn take_current(world: &mut World, handle: AssetHandleId) -> Option<Job> {
     let mut pending = world.get_resource_mut::<PendingLoads>()?;
     let load = pending.loads.remove(&handle)?;
-    load.is_current(world).then_some(load.task)
+    (load.is_current(world)
+        && load.request.source_generation
+            == world.resource::<AssetServer>().runtime_source_generation())
+    .then_some(load.task)
 }
 
-#[cfg(any(
-    all(feature = "tasks", not(target_arch = "wasm32")),
-    all(feature = "authoring", feature = "hot-reload", any(unix, windows)),
-))]
-pub(super) fn requeue(world: &mut World, request: Request) {
-    world
-        .resource_mut::<AssetServer>()
+pub(super) fn requeue(world: &mut World, mut request: Request) {
+    if !world
+        .resource::<AssetStates>()
+        .request_is_current(request.handle, request.requested_at)
+    {
+        return;
+    }
+    let mut server = world.resource_mut::<AssetServer>();
+    request.source_generation = server.runtime_source_generation();
+    server
         .runtime
         .requests
         .entry(request.handle)
+        .and_modify(|queued| queued.mode = queued.mode.max(request.mode))
         .or_insert(request);
 }
 
@@ -507,6 +571,7 @@ pub(super) fn spawn(
         .resource::<AssetStates>()
         .version(request.handle)
         .unwrap_or(AssetVersion::ZERO);
+    let slot = loader.0.slot_snapshot(world, request.handle);
     let task = io_pool().spawn(async move { loader.0.read(request, &source, &registry) });
     let mut pending = world.resource_mut::<PendingLoads>();
     pending.loads.insert(
@@ -514,6 +579,7 @@ pub(super) fn spawn(
         PendingLoad {
             request,
             version,
+            slot,
             task,
         },
     );
@@ -524,7 +590,7 @@ pub(super) fn publish_ready(world: &mut World) {
     if world.resource::<PendingLoads>().loads.is_empty() {
         return;
     }
-    let generation = world.resource::<AssetServer>().runtime_source_generation();
+    world.flush();
     let completed = world.resource_scope(|world, mut pending: Mut<PendingLoads>| {
         pending
             .loads
@@ -533,12 +599,9 @@ pub(super) fn publish_ready(world: &mut World) {
             })
             .collect::<Vec<_>>()
     });
-    for (handle, load) in completed {
-        if !load.is_current(world) {
-            continue;
-        }
-        if generation != world.resource::<AssetServer>().runtime_source_generation() {
-            requeue(world, load.request);
+    for (_, load) in completed {
+        world.flush();
+        if !load.is_current(world) || !load.request.current_or_requeue(world) {
             continue;
         }
         let outcome = block_on(load.task);
@@ -551,7 +614,7 @@ pub(super) fn publish_ready(world: &mut World) {
             requeue(world, load.request);
             continue;
         }
-        super::finish_async(world, handle, outcome);
+        super::finish_async(world, load.request, outcome);
     }
 }
 

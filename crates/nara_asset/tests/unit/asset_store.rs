@@ -63,3 +63,45 @@ fn asset_batch_commits_mixed_store_edits_at_one_boundary() {
     assert_eq!(world.resource::<Assets<u64>>().get(last), Some(&43));
     assert_eq!(world.resource::<AssetEvents>().sequence(), events + 2);
 }
+
+#[test]
+fn retirement_during_flush_only_invalidates_its_own_tickets() {
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<AssetStates>();
+    world.init_resource::<AssetEvents>();
+    world.init_resource::<Assets<u64>>();
+    let retired = world
+        .resource_mut::<AssetServer>()
+        .reserve_anonymous::<u64>()
+        .unwrap();
+    let stale = world
+        .resource::<AssetStates>()
+        .prepare_commit(retired)
+        .unwrap();
+    world.commands().queue(move |world: &mut World| {
+        let mut system = SystemState::<AssetStore<u64>>::new(world);
+        system.get_mut(world).unwrap().retire(retired).unwrap();
+    });
+    let live = add_asset(&mut world, 42u32).unwrap();
+    assert_eq!(world.resource::<Assets<u32>>().get(live), Some(&42));
+    assert!(
+        world
+            .resource::<AssetStates>()
+            .validate_commit(&stale)
+            .is_err()
+    );
+    let sequence = world.resource::<AssetEvents>().sequence();
+    let mut batch = AssetBatch::default();
+    batch.stage(live, Some(0));
+    batch.stage(retired, Some(5));
+    assert!(batch.commit(&mut world).is_err());
+    assert!(
+        crate::PreparedAsset::from_value(1)
+            .publish(&mut world, retired)
+            .is_err()
+    );
+    assert_eq!(world.resource::<AssetEvents>().sequence(), sequence);
+    assert_eq!(world.resource::<Assets<u32>>().get(live), Some(&42));
+    assert!(!world.resource::<Assets<u64>>().contains(retired));
+}

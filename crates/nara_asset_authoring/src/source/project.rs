@@ -40,7 +40,11 @@ impl<'a> std::ops::Deref for ProjectAssetSource<'a> {
 
 impl AssetSource for ProjectAssetSource<'_> {
     fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>> {
-        self.0.read_bytes(path)
+        let id = nara_asset_core::source::lookup_id(path, Some)?;
+        nara_core::vfs::read_bounded(
+            &mut self.open_verified_asset(id)?,
+            crate::importer::DEFAULT_SOURCE_LIMIT,
+        )
     }
 
     fn exists(&self, path: &VfsPath) -> bool {

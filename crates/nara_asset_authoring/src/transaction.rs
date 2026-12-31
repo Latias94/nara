@@ -618,6 +618,7 @@ impl Entry {
         restore: bool,
         check: &mut TxBeforePublishHook<'_>,
     ) -> Result<(), TxError> {
+        check()?;
         let expected = self.expected(restore);
         let identity = FileIdentity::of(target)?;
         let entry = dir.file_entry(name)?;
@@ -626,7 +627,6 @@ impl Entry {
         {
             return Err(changed(&self.path));
         }
-        check()?;
         let Some(named) = optional_not_found(dir.open_file(name))? else {
             return Err(changed(&self.path));
         };
@@ -676,10 +676,10 @@ impl Entry {
                         .ok_or_else(|| changed(&self.path))?;
                     self.check_target(dest, name, &mut prior, restore, check)?;
                 } else {
+                    check()?;
                     if optional_not_found(dest.open_file(name))?.is_some() {
                         return Err(changed(&self.path));
                     }
-                    check()?;
                 }
                 Ok(dest.publish_staging(&file, &temp, name, current.is_some())?)
             });

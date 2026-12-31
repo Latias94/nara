@@ -193,43 +193,14 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
 #[test]
 fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
     use super::super::AssetChange;
-    use crate::{
-        AssetAppExt, AssetLoadContext, AssetLoader, AssetPlugin, Assets, NpakEntryKind,
-        load_asset_sync,
-    };
+    use crate::{AssetAppExt, AssetPlugin, Assets, load_asset_sync};
+    use delayed::Blocking;
     use std::{
         fs,
         sync::{Mutex, mpsc},
         thread,
         time::Duration,
     };
-
-    struct Blocking {
-        started: mpsc::Sender<()>,
-        release: Mutex<mpsc::Receiver<()>>,
-        test_thread: thread::Thread,
-    }
-    impl AssetLoader for Blocking {
-        type Asset = Vec<u8>;
-        type Error = io::Error;
-
-        fn cooked_kind(&self) -> Option<NpakEntryKind> {
-            Some(NpakEntryKind::Raw)
-        }
-
-        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
-            if bytes == b"new" {
-                self.started.send(()).unwrap();
-                self.release
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
-                    .map_err(io::Error::other)?;
-                self.test_thread.unpark();
-            }
-            Ok(bytes.to_vec())
-        }
-    }
 
     let directory = tempfile::tempdir().unwrap();
     let assets = directory.path().join("assets");
@@ -550,4 +521,128 @@ fn observed_timeout_does_not_claim_application_before_task_update() {
     assert_eq!(receipt.reason, Some(ReloadSyncReason::Timeout));
     assert_eq!(receipt.reached_stage, Some(ReloadSyncStage::Observed));
     assert!(!is_sync_idle(world));
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+mod delayed {
+    use super::*;
+    use crate::{AssetLoadContext, AssetLoader, NpakEntryKind};
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
+    pub(super) struct Blocking {
+        pub(super) started: mpsc::Sender<()>,
+        pub(super) release: Mutex<mpsc::Receiver<()>>,
+        pub(super) test_thread: thread::Thread,
+    }
+    impl AssetLoader for Blocking {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::Raw)
+        }
+
+        fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
+            if bytes == b"new" {
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(io::Error::other)?;
+                self.test_thread.unpark();
+            }
+            Ok(bytes.to_vec())
+        }
+    }
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn explicit_new_path_waits_for_renamed_products_decode() {
+    use crate::{AssetAppExt, AssetPlugin, Assets, load_asset_sync, sync::*};
+    use std::{
+        fs,
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    fs::write(assets.join("old.bin"), b"old").unwrap();
+    fs::write(
+        assets.join("old.bin.meta"),
+        format!(r#"(id: "{id}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_project_dir(root.path(), "assets").unwrap())
+        .unwrap();
+    let (started, waiting) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    app.register_asset_loader(delayed::Blocking {
+        started,
+        release: Mutex::new(release),
+        test_thread: thread::current(),
+    })
+    .unwrap();
+    app.init_resource::<PublishedProjectImports>().unwrap();
+    let handle = load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), id).unwrap();
+    for suffix in ["bin", "bin.meta"] {
+        fs::rename(
+            assets.join(format!("old.{suffix}")),
+            assets.join(format!("new.{suffix}")),
+        )
+        .unwrap();
+    }
+    fs::write(assets.join("new.bin"), b"new").unwrap();
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let request = begin_sync(
+        world,
+        ReloadSyncStage::Applied,
+        vec!["new.bin".into()],
+        Duration::from_secs(10),
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        poll_import_changes(world).unwrap();
+        refresh_imports(world);
+        assert!(matches!(
+            poll_sync(world, request, Default::default()),
+            ReloadSyncPoll::Pending { .. }
+        ));
+        if waiting.try_recv().is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"old"
+    );
+    resume.send(()).unwrap();
+    loop {
+        refresh_imports(world);
+        if let ReloadSyncPoll::Complete(receipt) = poll_sync(world, request, Default::default()) {
+            assert_eq!(receipt.status, ReloadSyncStatus::Ok);
+            assert_eq!(receipt.products.len(), 1);
+            assert_eq!(receipt.products[0].source_id, id);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"new"
+    );
 }

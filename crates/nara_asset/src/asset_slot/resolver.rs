@@ -103,7 +103,10 @@ impl<T: Asset> AssetResolver<T> {
                 requests
                     .into_iter()
                     .map(|(reference, status)| match status {
-                        Ok(handle) => Ok(handle),
+                        Ok(handle) => {
+                            server.retain_standalone(handle.id());
+                            Ok(handle)
+                        }
                         Err(retry) => server
                             .enqueue_validated_product::<T>(reference, retry)
                             .map_err(|error| (reference, error)),

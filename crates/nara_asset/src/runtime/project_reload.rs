@@ -199,7 +199,11 @@ impl ProjectImportObservations {
                             .files()
                             .values()
                             .any(|dependency| dependency.id == *id),
-                        ProjectInput::Path(path) => observes_path(manifest, path),
+                        ProjectInput::Path(path) => {
+                            manifest.catalogue.is_some()
+                                || inputs.observes_settings()
+                                || observes_path(manifest, path)
+                        }
                     })
             })
     }
@@ -369,13 +373,17 @@ impl<T: Asset> ReloadAsset for ReloadValue<T> {
         let prepared = self.prepared.map(Option::unwrap);
         // Keep this commit free of resource hooks and observer callbacks. All values in the batch
         // must be in place before the watcher notifies consumers.
-        let previous = crate::plugin::commit_resident_asset(world, self.ticket, prepared.value)?;
-        world
-            .resource_mut::<AssetStates>()
-            .set_dependencies(event.handle, prepared.dependencies);
-        world
-            .resource_mut::<AssetServer>()
-            .set_dependencies(event.reference, prepared.dependency_edges);
+        let ticket = self.ticket;
+        let previous = crate::plugin::with_publication(world, None, |publication| {
+            publication.replace(
+                ticket,
+                prepared.value,
+                crate::plugin::Dependencies {
+                    products: prepared.dependencies,
+                    edges: prepared.dependency_edges,
+                },
+            )
+        })?;
         record_project_import_observations(world, event.handle, prepared.project, false);
         Ok(previous.map(|value| Box::new(value) as Box<dyn Asset>))
     }

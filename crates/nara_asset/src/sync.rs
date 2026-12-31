@@ -107,6 +107,8 @@ struct ActiveSyncRequest {
     applied: Option<ReloadPresentationState>,
     observed: bool,
     watched: bool,
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    requested_inputs: Option<BTreeSet<crate::source::ProjectInput>>,
     targets: BTreeMap<AssetId, SourceTargets>,
     published: Vec<PublishedProduct>,
 }
@@ -303,6 +305,8 @@ impl ReloadSyncCoordinator {
             applied: None,
             observed: true,
             watched: false,
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            requested_inputs: None,
             targets: Default::default(),
             published: Vec::new(),
         });
@@ -523,16 +527,48 @@ pub fn note_input_generation(world: &mut World, generation: u64) {
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 impl ReloadSyncCoordinator {
+    pub(crate) fn watch_inputs(&mut self, inputs: Option<BTreeSet<crate::source::ProjectInput>>) {
+        if let Some(active) = &mut self.active {
+            active.watched = true;
+            active.observed = false;
+            active.requested_inputs = inputs;
+        }
+    }
+
+    pub(crate) fn requested_inputs(
+        &self,
+        generation: u64,
+    ) -> Option<&Option<BTreeSet<crate::source::ProjectInput>>> {
+        self.active
+            .as_ref()
+            .filter(|a| a.watched && !a.observed && a.receipt.input_generation == generation)
+            .map(|a| &a.requested_inputs)
+    }
+
     pub(crate) fn watch_targets(
         &mut self,
         targets: BTreeMap<AssetId, SourceTargets>,
         overrides: Vec<AssetProductRef>,
     ) {
         if let Some(active) = &mut self.active {
-            active.targets = targets;
+            for (id, new) in targets {
+                let target = active.targets.entry(id).or_default();
+                for (product, version) in new.products {
+                    target.products.entry(product).or_insert(version);
+                }
+                target.consumers.extend(new.consumers);
+            }
             active.observed = false;
             active.watched = true;
             for reference in overrides {
+                if active
+                    .receipt
+                    .products
+                    .iter()
+                    .any(|proof| proof.product_ref == reference.to_string())
+                {
+                    continue;
+                }
                 active.receipt.products.push(ReloadProductProof {
                     source_id: reference.source_id(),
                     product_ref: reference.to_string(),
@@ -616,6 +652,24 @@ impl ReloadSyncCoordinator {
                     detail: Some("Product no longer resident at catalogue refresh".into()),
                 },
             );
+        }
+    }
+
+    pub(crate) fn fail_catalogue(&mut self, detail: String) {
+        self.fail_watch(ReloadSyncReason::ConsumerRejected);
+        if let Some(active) = &mut self.active {
+            for target in active.targets.values() {
+                for product in target.products.keys() {
+                    active.receipt.products.push(ReloadProductProof {
+                        source_id: product.source_id(),
+                        product_ref: product.to_string(),
+                        published_version: None,
+                        status: ReloadSyncStatus::Rejected,
+                        reason: Some(ReloadSyncReason::ConsumerRejected),
+                        detail: Some(detail.clone()),
+                    });
+                }
+            }
         }
     }
 

@@ -49,6 +49,7 @@ pub struct ProjectImport {
 pub struct ProjectImportInputs {
     #[cfg(feature = "hot-reload")]
     pub mount: crate::revision::RevisionIdentity,
+    identity: Option<crate::importer::ImportIdentity>,
     pub content: blake3::Hash,
     pub sidecar: blake3::Hash,
     pub source_path: Option<crate::AssetSourcePath>,
@@ -57,6 +58,12 @@ pub struct ProjectImportInputs {
 
 #[cfg(feature = "hot-reload")]
 impl ProjectImportInputs {
+    pub fn observes_settings(&self) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|identity| identity.settings.is_some())
+    }
+
     pub fn matches(&self, current: &Self) -> bool {
         current.dependencies.is_some() && (std::ptr::eq(self, current) || self == current)
     }
@@ -185,20 +192,21 @@ impl ProjectImports {
         reference: AssetProductRef,
         bytes: &[u8],
         context: &ImportContext<'_>,
-        #[cfg(feature = "cook")] cache_root: Option<&Path>,
+        #[cfg(feature = "cook")] cache: Option<(&Path, &crate::importer::ImportIdentity)>,
     ) -> Result<(ImportedBundle, Option<DependencyManifest>), ProjectImportError> {
         #[cfg(feature = "cook")]
-        if let Some((root, disk)) = cache_root.zip(self.disk.as_ref())
+        if let Some(((root, identity), disk)) = cache.zip(self.disk.as_ref())
             && let Some(cache) = disk.open(root)
         {
             const DEV_CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
             let mut stop = || false;
             let mut options = ImportCacheOptions::new(&mut stop);
             options.lock_timeout = Some(DEV_CACHE_LOCK_TIMEOUT);
-            match cache.get_or_import_bundle_observed_with_options(
+            match cache.import_identified(
                 &self.registry,
                 bytes,
                 context,
+                identity,
                 || disk.gc.request(&cache),
                 &mut options,
             ) {
@@ -320,11 +328,16 @@ impl ProjectMount {
             let context = ImportContext::new(&meta, &imports.target)
                 .with_source(&source)
                 .with_project_source(&source, self.scope.clone());
+            let identity = cache_outputs
+                .then(|| crate::importer::ImportIdentity::resolve(importer, &context))
+                .transpose()
+                .map_err(|source| ProjectImportError::ImportProduct { reference, source })?;
             let source_path = importer.uses_source_path().then(|| record.path().clone());
             if cache_outputs
                 && let Some(cached) = cached.as_ref().filter(|cached| {
                     let inputs = &cached.inputs;
-                    inputs.content == content
+                    inputs.identity == identity
+                        && inputs.content == content
                         && inputs.sidecar == sidecar
                         && inputs.source_path == source_path
                         && inputs
@@ -342,7 +355,7 @@ impl ProjectMount {
                 &bytes,
                 &context,
                 #[cfg(feature = "cook")]
-                cache_outputs.then_some(self.directory.root()),
+                identity.as_ref().map(|key| (self.directory.root(), key)),
             )?;
             let mut dependency_edges = BTreeMap::new();
             for product in bundle.products() {
@@ -359,6 +372,7 @@ impl ProjectMount {
                 inputs: Arc::new(ProjectImportInputs {
                     #[cfg(feature = "hot-reload")]
                     mount: imports.mount,
+                    identity,
                     content,
                     sidecar,
                     source_path,

@@ -80,6 +80,15 @@ fn nic1_stem_resolutions_round_trip_and_require_a_fingerprinted_match() {
     assert_eq!(manifest::read(&mut input).unwrap(), manifest);
     assert_eq!(input.remaining(), 0);
 
+    manifest.catalogue = Some(blake3::hash(
+        b"registered paths including optional companions",
+    ));
+    bytes.clear();
+    manifest::write(&mut bytes, &manifest).unwrap();
+    let mut encoded = bytes.as_slice();
+    let mut input = PayloadReader::new(&mut encoded, bytes.len() as u64);
+    assert_eq!(manifest::read(&mut input).unwrap(), manifest);
+    assert_eq!(input.remaining(), 0);
     manifest.files.clear();
     bytes.clear();
     manifest::write(&mut bytes, &manifest).unwrap();

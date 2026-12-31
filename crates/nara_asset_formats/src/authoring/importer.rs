@@ -23,7 +23,7 @@ use project_dependencies::DependencyManifest;
 #[cfg(all(feature = "project-import", any(unix, windows)))]
 pub use project_dependencies::{ImportDependencyIo, ProjectImportSource};
 
-pub const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
+pub use nara_asset_core::source::DEFAULT_SOURCE_LIMIT;
 
 /// Converts a source asset into the products it publishes for one target.
 /// The concrete implementation identity is available through [`std::any::Any`]
@@ -244,7 +244,7 @@ impl<'a> ImportContext<'a> {
                 #[cfg(all(feature = "project-import", any(unix, windows)))]
                 if let Some(project) = &self.project {
                     return project
-                        .read_id(id, usize::MAX)
+                        .read_id(id, DEFAULT_SOURCE_LIMIT)
                         .map_err(|source| ImportError::ReadDependency { id, source });
                 }
                 return Err(ImportError::NoDependencySource(id));
@@ -280,11 +280,7 @@ impl ImporterRegistry {
     /// Adds an importer under its ID. A duplicate leaves the first registration in place.
     pub fn register(&mut self, importer: impl AssetImporter) -> Result<(), ImportError> {
         let id = importer.id();
-        if id.is_empty()
-            || id
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control())
-        {
+        if AssetMeta::validate_importer(id).is_err() {
             return Err(ImportError::InvalidImporterId(id.to_owned()));
         }
         if importer.version().is_empty() {

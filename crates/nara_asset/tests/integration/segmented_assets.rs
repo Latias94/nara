@@ -889,6 +889,78 @@ mod managed {
         assert!(ticket.cancel());
     }
 
+    #[test]
+    fn cancelled_or_dropped_last_consumer_does_not_restart_on_remount() {
+        for cancel in [false, true] {
+            let (mut app, manual, _) = fixture();
+            let ticket = app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<AssetRequests>()
+                .request_product::<Vec<u8>>(secondary());
+            advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+            if cancel {
+                assert!(ticket.cancel());
+                app.update().unwrap();
+                assert!(nara_asset::runtime_assets_ready(app.world()));
+            }
+            drop(ticket);
+            let (_, next, backend) = fixture();
+            nara_asset::set_runtime_asset_source(
+                app.world_mut().unwrap(),
+                RuntimeAssetSource::new(backend),
+            )
+            .unwrap();
+            app.update().unwrap();
+            assert!(nara_asset::runtime_assets_ready(app.world()));
+            assert!(next.gets.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn surviving_managed_and_standalone_demand_keep_the_attempt() {
+        let (mut app, manual, _) = fixture();
+        let mut requests = app.world_mut().unwrap().resource_mut::<AssetRequests>();
+        let first = requests.request_product::<Vec<u8>>(secondary());
+        let survivor = requests.request_product::<Vec<u8>>(secondary());
+        advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+        assert!(first.cancel());
+        app.update().unwrap();
+        assert!(!nara_asset::runtime_assets_ready(app.world()));
+        feed(
+            &manual,
+            &pack(secondary(), LATER_BYTES),
+            SegmentHttpResponse::Full,
+        );
+        advance(&mut app, || {
+            matches!(survivor.status(), AssetRequestStatus::Ready(_))
+        });
+        let (mut app, manual, _) = fixture();
+        let ticket = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetRequests>()
+            .request_product::<Vec<u8>>(secondary());
+        advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+        let handle = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<AssetServer>()
+            .load_product::<Vec<u8>>(secondary())
+            .unwrap();
+        assert!(ticket.cancel());
+        app.update().unwrap();
+        assert!(matches!(
+            app.world()
+                .resource::<AssetStates>()
+                .state(handle.id())
+                .unwrap()
+                .load_state(),
+            LoadState::NotResident { .. }
+        ));
+        assert!(!nara_asset::runtime_assets_ready(app.world()));
+    }
+
     struct PanicOnce(AtomicBool, Manual);
     impl SegmentTransport for PanicOnce {
         fn get(
@@ -1218,4 +1290,54 @@ fn cancel_after_last_transfer_wins_before_pin_handoff() {
         poll(request.as_mut()),
         Poll::Ready(Err(AssetLoadError::Segment(SegmentError::Cancelled)))
     ));
+}
+
+#[test]
+fn shared_startup_panic_finishes_joined_waiter_and_releases_budget() {
+    use std::sync::Barrier;
+    struct BlockOnce(Arc<Barrier>, AtomicBool, Manual);
+    impl SegmentTransport for BlockOnce {
+        fn get(
+            &self,
+            request: SegmentGet,
+            sink: SegmentSink,
+        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            if self.1.swap(false, Ordering::SeqCst) {
+                self.0.wait();
+                self.0.wait();
+                panic!("startup failed");
+            }
+            self.2.get(request, sink)
+        }
+    }
+    let barrier = Arc::new(Barrier::new(2));
+    let manual = Manual::default();
+    let later = pack(key(2), LATER_BYTES);
+    let backend = SegmentedAssetBackend::new(
+        manifest(&pack(key(1), BOOT_BYTES), &later),
+        BlockOnce(barrier.clone(), AtomicBool::new(true), manual.clone()),
+        Default::default(),
+    );
+    let leader = backend.clone();
+    let thread = std::thread::spawn(move || {
+        let token = SegmentCancellation::default();
+        poll(Box::pin(leader.request_segment(LATER, &token)).as_mut())
+    });
+    barrier.wait();
+    let token = SegmentCancellation::default();
+    let mut joined = Box::pin(backend.request_segment(LATER, &token));
+    assert!(poll(joined.as_mut()).is_pending());
+    barrier.wait();
+    assert!(thread.join().is_err());
+    assert!(matches!(
+        poll(joined.as_mut()),
+        Poll::Ready(Err(SegmentError::Transport(_)))
+    ));
+    for budget in [SegmentMemory::Transfer, SegmentMemory::InputDecode] {
+        assert_eq!(backend.budget_used(budget), 0);
+    }
+    let mut retry = Box::pin(backend.request_segment(LATER, &token));
+    assert!(poll(retry.as_mut()).is_pending());
+    feed(&manual, &later, SegmentHttpResponse::Full);
+    assert_eq!(poll(retry.as_mut()), Poll::Ready(Ok(())));
 }

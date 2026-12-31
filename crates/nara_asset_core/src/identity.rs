@@ -26,13 +26,22 @@ impl AssetHandleId {
         let sequence = Self::allocate_from(&NEXT_RUNTIME_ASSET_ID)?;
         sequence
             .0
-            .checked_mul(2)
+            .checked_mul(4)
             .map(Self)
             .ok_or(crate::AssetError::IdSpaceExhausted)
     }
 
     pub(crate) fn allocate_anonymous() -> Result<Self, crate::AssetError> {
         Self::allocate().map(|id| Self(id.0 | 1))
+    }
+
+    pub(crate) fn allocate_managed() -> Result<Self, crate::AssetError> {
+        Self::allocate().map(|id| Self(id.0 | 3))
+    }
+
+    #[must_use]
+    pub const fn is_server_anonymous(self) -> bool {
+        self.0 & 3 == 3
     }
 
     #[must_use]
