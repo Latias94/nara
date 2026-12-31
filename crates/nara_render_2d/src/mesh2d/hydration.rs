@@ -178,7 +178,7 @@ pub(crate) fn ready_product<T: Asset>(
     {
         if let Some(handle) = previous
             .handle
-            .filter(|&handle| assets.get(handle).is_some())
+            .filter(|&handle| crate::published_asset(assets, Some(states), handle).is_some())
         {
             return Some(handle);
         }
@@ -218,5 +218,5 @@ pub(crate) fn ready_product<T: Asset>(
         handle,
         generation,
     });
-    handle.filter(|&handle| assets.get(handle).is_some())
+    handle.filter(|&handle| crate::published_asset(assets, Some(states), handle).is_some())
 }

@@ -740,17 +740,11 @@ fn stock_pipeline_513_is_created_once_per_submission() {
                                 projection,
                                 false,
                             );
-                            key.stencil = stencil;
+                            key.stencil = stencil.then_some(crate::msaa_plan::STENCIL_FORMAT);
                             key.premultiplied_texture = premultiplied;
                             native
                                 .pipelines
-                                .stock(
-                                    native.gpu.device(),
-                                    native.gpu.pipeline_cache(),
-                                    &native.textures.layout,
-                                    key,
-                                    native.frame + 1,
-                                )
+                                .stock(&native.gpu, &native.textures.layout, key, native.frame + 1)
                                 .unwrap();
                         }
                     }

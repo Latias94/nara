@@ -258,7 +258,7 @@ fn hydrate_tilemaps(
             || tracked.intent_revision != intent.as_ref().map(|plane| plane.last_changed());
 
         if let Some((handle, revision)) = asset.and_then(|asset| asset.ready(&source, &tilesets))
-            && let Some(tileset) = tilesets.get(handle)
+            && let Some(tileset) = crate::published_asset(&tilesets, Some(&states), handle)
         {
             let revision = *revision;
             let candidate = match &mut tracked.candidate {
@@ -302,14 +302,6 @@ fn hydrate_tilemaps(
             });
 
             let resolved = match (albedo, normal_map, specular_roughness_map, mask_map) {
-                (Some(albedo), Some(Some(n)), Some(Some(s)), Some(Some(m))) => {
-                    Some(ResolvedVisualImages {
-                        albedo,
-                        normal_map: Some(n),
-                        specular_roughness_map: Some(s),
-                        mask_map: Some(m),
-                    })
-                }
                 (Some(albedo), n, s, m)
                     if !matches!(n, Some(None))
                         && !matches!(s, Some(None))
@@ -398,7 +390,8 @@ fn apply_hydration(
     {
         return Ok(());
     }
-    let Some(tileset) = tilesets.get(handle) else {
+    let states = entity.world().resource::<AssetStates>();
+    let Some(tileset) = crate::published_asset(tilesets, Some(states), handle) else {
         return Ok(());
     };
     // Prevent a late-arriving stale hydration command from publishing outdated or evicted images.
@@ -407,7 +400,6 @@ fn apply_hydration(
     }
     {
         let images = entity.world().resource::<Assets<ImageAsset>>();
-        let states = entity.world().resource::<AssetStates>();
         if resolved.iter().any(|img| {
             !is_image_resident(img.handle, states, images)
                 || images.slot_revision(img.handle) != img.revision
@@ -630,12 +622,7 @@ fn is_image_resident(
     states: &AssetStates,
     images: &Assets<ImageAsset>,
 ) -> bool {
-    if images.get(handle).is_none() {
-        return false;
-    }
-    states
-        .state(handle.id())
-        .is_none_or(|state| state.usable_version().is_some())
+    crate::published_asset(images, Some(states), handle).is_some()
 }
 
 fn request_image(

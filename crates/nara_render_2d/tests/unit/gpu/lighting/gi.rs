@@ -34,3 +34,45 @@ fn webgpu_core_gi_checks_every_level_and_peak_bytes() {
     gi.budget.bytes_per_view = area(field) * 64;
     assert!(!fits(&core, field, base, &gi));
 }
+
+#[test]
+fn adr_022_gi_requires_reflected_compute_and_storage_access() {
+    use wgpu::{DownlevelFlags, Features};
+    let formats = |f: TextureFormat| f.guaranteed_format_features(Features::empty());
+    for (name, limits) in crate::gpu::binding_budget::adapters() {
+        let mut caps = nara_render_core::gpu::device_capability_limits(
+            &limits,
+            DownlevelFlags::all(),
+            Features::empty(),
+        );
+        // The solver alone needs two buffers. Its forward receiver also needs tiled lighting.
+        assert_eq!(
+            admit(&caps, formats).is_ok(),
+            limits.max_storage_buffers_per_shader_stage >= 2,
+            "{name}"
+        );
+        caps.per_stage.storage_textures = 0;
+        assert_eq!(admit(&caps, formats), Err(Reason::NoCompute));
+        caps.per_stage.storage_textures = 1;
+        caps.workgroup_invocations = 1;
+        assert_eq!(admit(&caps, formats), Err(Reason::NoCompute));
+    }
+    let caps = nara_render_core::gpu::device_capability_limits(
+        &wgpu::Limits::default(),
+        DownlevelFlags::all(),
+        Features::empty(),
+    );
+    for usage in [
+        TextureUsages::STORAGE_BINDING,
+        TextureUsages::TEXTURE_BINDING,
+    ] {
+        assert_eq!(
+            admit(&caps, |f| {
+                let mut c = formats(f);
+                c.allowed_usages.remove(usage);
+                c
+            }),
+            Err(Reason::FormatUnsupported)
+        );
+    }
+}

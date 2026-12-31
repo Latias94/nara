@@ -49,21 +49,6 @@ fn tile_mask_bytes(viewport: ViewportRect, has_locals: bool) -> u64 {
     u64::from(columns) * u64::from(rows) * u64::from(TILE_WORDS) * 4
 }
 
-pub(super) fn supports_workgroups(limits: &wgpu::Limits) -> bool {
-    let maximum = [
-        limits.max_compute_workgroup_size_x,
-        limits.max_compute_workgroup_size_y,
-        limits.max_compute_workgroup_size_z,
-    ];
-    JFA_WORKGROUPS
-        .into_iter()
-        .chain([TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE])
-        .all(|size| {
-            size.into_iter().zip(maximum).all(|(used, max)| used <= max)
-                && size.into_iter().product::<u32>() <= limits.max_compute_invocations_per_workgroup
-        })
-}
-
 pub(super) fn tiled_view_fits(
     limits: &wgpu::Limits,
     viewport: ViewportRect,
@@ -82,7 +67,7 @@ pub(super) fn tiled_view_fits(
     };
     let has_locals = local_count != 0;
     let [columns, rows] = tile_grid(viewport);
-    let light_bytes = ((local_count + directional_count).max(1) * size_of::<GpuLight>()) as u64;
+    let light_bytes = (local_count + directional_count).max(1) as u64 * LIGHT_BYTES;
     if [
         light_bytes,
         tile_mask_bytes(viewport, has_locals),
@@ -140,8 +125,12 @@ impl ShadowGrid {
         let max_axis =
             crate::lighting::default_max_field_axis(limits.map(|l| l.max_texture_dimension_2d));
         let mapping = view.mapping_2d()?;
-        Self::new_with_max_axis(mapping, view.viewport.extent(), max_axis)
-            .map(|grid| grid.align_gi(mapping, lighting.gi().settings, max_axis))
+        let grid = Self::new_with_max_axis(mapping, view.viewport.extent(), max_axis)?;
+        Some(if lighting.gi().requests_field() {
+            grid.align_gi(mapping, lighting.gi().settings, max_axis)
+        } else {
+            grid
+        })
     }
 
     pub(in crate::gpu) fn descriptors(extent: Extent2d) -> [PooledTextureDescriptor; 3] {
@@ -197,7 +186,8 @@ struct GpuLight {
     cookie_basis: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<GpuLight>() == 8 * 16);
+pub(super) const LIGHT_BYTES: u64 = size_of::<GpuLight>() as u64;
+const _: () = assert!(LIGHT_BYTES == 8 * 16);
 
 impl GpuLight {
     fn apply_influence(&mut self, influence: nara_render_data::LightInfluence2d, use_field: bool) {
@@ -512,7 +502,7 @@ impl GpuView {
         self.shadow_valid &= same_field;
         if data.gi.is_none() {
             self.gi = None;
-            if data.uniform.field_extent == [0; 2] && old.is_some_and(|old| old.gi.is_some()) {
+            if data.uniform.field_extent == [0; 2] {
                 self.distance = None;
                 self.standalone_seeds = None;
                 self.seeds = ViewBuffer::default();
@@ -552,6 +542,16 @@ impl GpuView {
             ready.as_ref()
         };
         let same_tier = old.is_some_and(|old| old.tier == data.tier);
+        if !same_tier {
+            if data.tier == LightingTier::Raster {
+                self.lights = ViewBuffer::default();
+                self.tiles = ViewBuffer::default();
+                self.geometry = ViewBuffer::default();
+            } else {
+                self.light_records = RecordTexture::default();
+                self.geometry_records = RecordTexture::default();
+            }
+        }
         let previous_lights = same_tier.then(|| bytemuck::cast_slice(&self.uploaded_lights));
         let geometry_changed = !same_tier || old.is_none_or(|old| old.casters != data.casters);
         if data.tier == LightingTier::Tiled {

@@ -49,7 +49,8 @@ fn fits(limits: &wgpu::Limits, field: [u32; 2], base: [u32; 2], gi: &GiCapture) 
     // At most one branch per pair of leaves, plus the minimum dummy binding.
     let count = gi.emitters.len() as u64;
     let emitters = (count + count / 2).max(1) * size_of::<EmitterNode>() as u64;
-    if limits.max_sampled_textures_per_shader_stage < 15
+    if limits.max_texture_array_layers < 3
+        || limits.max_sampled_textures_per_shader_stage < 15
         || emitters > max
         || area(field) * 16 > max
         || field
@@ -74,6 +75,33 @@ fn fits(limits: &wgpu::Limits, field: [u32; 2], base: [u32; 2], gi: &GiCapture) 
     bytes <= gi.budget.bytes_per_view
 }
 
+fn admit(
+    caps: &nara_render_core::gpu::DeviceCapabilityLimits,
+    formats: impl Fn(TextureFormat) -> wgpu::TextureFormatFeatures,
+) -> Result<(), Reason> {
+    use crate::gpu::admission::{compute, storage};
+    use crate::shader::builtin::{
+        GI_2D_CASCADES_CASCADE_REFLECTION, GI_2D_CASCADES_RESOLVE_REFLECTION,
+        GI_2D_RADIANCE_RADIANCE_REFLECTION,
+    };
+    for (entries, entry) in [
+        (
+            radiance_entries().as_slice(),
+            GI_2D_RADIANCE_RADIANCE_REFLECTION,
+        ),
+        (&cascade_entries(5), GI_2D_CASCADES_CASCADE_REFLECTION),
+        (&cascade_entries(6), GI_2D_CASCADES_RESOLVE_REFLECTION),
+    ] {
+        compute(entries, &entry)
+            .check(caps)
+            .map_err(|_| Reason::NoCompute)?;
+        if !storage(entries, &formats) {
+            return Err(Reason::FormatUnsupported);
+        }
+    }
+    Ok(())
+}
+
 impl LightPass2d {
     pub(in crate::gpu) fn configure_gi(
         gpu: &GpuContext,
@@ -93,13 +121,10 @@ impl LightPass2d {
             Some(Reason::Disabled)
         } else if LightingTier::for_gpu(gpu) != LightingTier::Tiled {
             Some(Reason::NoCompute)
-        } else if !gpu
-            .adapter()
-            .get_texture_format_features(FORMAT)
-            .allowed_usages
-            .contains(USAGE)
-        {
-            Some(Reason::FormatUnsupported)
+        } else if let Err(reason) = admit(&crate::gpu::admission::limits(gpu), |f| {
+            crate::gpu::admission::formats(gpu, f)
+        }) {
+            Some(reason)
         } else if let Some(grid) = grid {
             let field = [grid.extent.width, grid.extent.height];
             let base = match gi.settings.resolution_scale {
@@ -168,23 +193,27 @@ impl LightPass2d {
         else {
             return Ok(());
         };
-        let capture = &mut self
+        let capture = self
             .views
             .get_mut(&prepared.key)
-            .expect("prepared lighting")[prepared.slot];
+            .and_then(|v| v.get_mut(prepared.slot))
+            .ok_or(WgpuRenderError::InvalidTarget("missing GI view"))?;
         let field = [grid.extent.width, grid.extent.height];
         let shape = (field, gi.outcome);
         if capture.gi.as_ref().is_none_or(|cache| cache.shape != shape) {
             capture.gi = Some(Box::new(Cache::new(ctx, shape)?));
         }
-        let cache = capture.gi.as_mut().expect("GI working set");
+        let cache = capture
+            .gi
+            .as_mut()
+            .ok_or(WgpuRenderError::InvalidTarget("missing GI working set"))?;
         if cache.valid {
             return Ok(());
         }
         let kernels = self
             .pipelines
             .get_mut(&prepared.tier)
-            .expect("prepared pipelines")
+            .ok_or(WgpuRenderError::InvalidTarget("missing GI pipelines"))?
             .gi
             .get_or_insert_with(|| Kernels::new(ctx));
         let sdf = prepared
