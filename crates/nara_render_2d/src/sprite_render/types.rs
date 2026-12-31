@@ -20,6 +20,7 @@ use super::tile_chunks::ExtractedTilemap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractedSpriteKind {
+    PixelCrispGlyph,
     Sprite,
     TilemapCell { coord: TileCoord, tile: TileIndex },
     Trail,
@@ -36,7 +37,7 @@ impl SpriteBatchKind {
     #[must_use]
     pub const fn from_extracted(kind: ExtractedSpriteKind) -> Self {
         match kind {
-            ExtractedSpriteKind::Sprite => Self::Sprite,
+            ExtractedSpriteKind::Sprite | ExtractedSpriteKind::PixelCrispGlyph => Self::Sprite,
             ExtractedSpriteKind::TilemapCell { .. } => Self::Tilemap,
             ExtractedSpriteKind::Trail => Self::Trail,
         }

@@ -2083,3 +2083,125 @@ fn split_screen_pipelined_2d_keeps_each_cameras_grading_and_overlay() {
     runner.finish().unwrap();
     assert_eq!(draws.load(Ordering::Relaxed), 18);
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn packed_bmfont_pages_render_exact_coverage_in_all_lanes() {
+    use nara_asset::image::SamplerDescriptor;
+    use nara_render_data::{
+        FontAtlas2d, GlyphChannelMask as Mask, GlyphMetrics2d, GlyphRasterLane::*, Text2d,
+    };
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(
+        camera(packet, Color::BLACK)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.,
+                near: 0.1,
+                far: 1000.,
+            })
+            .unwrap(),
+    );
+    // R/G on page zero, B/A on page one. All four share identical UVs.
+    let rows = [
+        [30, 17, 17, 30, 20, 18, 17],
+        [14, 17, 16, 23, 17, 17, 14],
+        [30, 17, 17, 30, 17, 17, 30],
+        [14, 17, 17, 31, 17, 17, 17],
+    ];
+    let ink = |glyph: usize, x: u32, y: u32| rows[glyph][y as usize] & (16 >> x) != 0;
+    let pages = [0, 1].map(|page| {
+        let mut pixels = Vec::new();
+        for y in 0..7 {
+            for x in 0..5 {
+                for g in 0..4 {
+                    pixels.push(if g / 2 == page && ink(g, x, y) {
+                        255
+                    } else {
+                        0
+                    });
+                }
+            }
+        }
+        add_asset(
+            world,
+            ImageAsset::new(
+                ImageExtent::new(5, 7),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                pixels,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    });
+    let mut font = FontAtlas2d::new(pages[0], 8., 8., 7.);
+    font.pages = pages.to_vec();
+    for (i, (ch, mask)) in "RGBA"
+        .chars()
+        .zip([Mask::RED, Mask::GREEN, Mask::BLUE, Mask::ALPHA])
+        .enumerate()
+    {
+        font.glyphs.insert(
+            ch,
+            GlyphMetrics2d {
+                page: (i / 2) as u8,
+                channel_mask: mask,
+                region: TextureRegion::new(Vec2::ZERO, Vec2::ONE),
+                size: Vec2::new(5., 7.),
+                advance: 7.,
+                bearing: Vec2::new(0., 7.),
+            },
+        );
+    }
+    for (i, lane) in [
+        PixelCrisp,
+        BitmapFont,
+        HintedCoverage,
+        SignedDistanceField {
+            distance_range_px: 4.,
+            padding_px: 0.,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut atlas = font.clone().with_raster_lane(lane);
+        if lane != PixelCrisp {
+            atlas.sampler = SamplerDescriptor::NEAREST_CLAMP;
+        }
+        let handle = add_asset(world, atlas).unwrap();
+        let dx = if i == 0 { 0.41 } else { 0. };
+        world.spawn((
+            Text2d {
+                font: Some(handle),
+                font_size: 40.,
+                ..Text2d::new("RGBA")
+            },
+            Transform::from_xy(-65. + dx, 51. - 46. * i as f32),
+        ));
+    }
+    let mut runner = start(app, packet);
+    let frame = runner.step_frames(5, STEP).unwrap();
+    capture(&runner, &frame, "packed-glyphs.png");
+    let pixels = runner.readback_primary(&frame).unwrap();
+    for row in 0..4 {
+        for g in 0..4 {
+            for y in 0..35 {
+                for x in 0..30 {
+                    let expected = if x < 25 && ink(g, x / 5, y / 5) {
+                        255
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        pixel(&pixels, 63 + 35 * g as u32 + x, 10 + 46 * row + y),
+                        [expected, expected, expected, 255],
+                        "row {row}, glyph {g}, ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -262,6 +262,13 @@ fn moving_text_reuses_local_quads_and_invalidates_on_content_and_atlas_changes()
         quads[1].material.texture,
         Some(nara_asset::TextureRef::handle(fallback_image))
     );
+    let images = &mut *app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Assets<ImageAsset>>();
+    let reloaded = images.get(fallback_image).unwrap().clone();
+    images.insert(fallback_image, reloaded);
+    assert_eq!(step(&mut app), (0, 1));
     for i in 1..=10 {
         app.world_mut()
             .unwrap()
@@ -297,4 +304,68 @@ fn moving_text_reuses_local_quads_and_invalidates_on_content_and_atlas_changes()
         .unwrap()
         .font = Some(handle);
     assert_eq!(step(&mut app), (0, 1));
+}
+
+#[test]
+fn layout_cache_tracks_residency_generation_and_trims_under_pressure() {
+    use nara_render_data::GlyphResidencyCache;
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(GlyphResidencyCache::new(64));
+    world.spawn(camera());
+    world.spawn(Text2d::new("first"));
+    world.spawn(Text2d::new("second"));
+    let step = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let stats = app.world().resource::<SpriteRenderStats>().text_layout;
+        (stats.cache_hits, stats.cache_misses)
+    };
+    assert_eq!(step(&mut app), (0, 2));
+    assert_eq!(step(&mut app), (2, 0));
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<GlyphResidencyCache>()
+        .invalidate_for_device_recovery();
+    assert_eq!(step(&mut app), (0, 2));
+    #[cfg(feature = "wgpu")]
+    {
+        use nara_core::MemoryPressureLevel::*;
+        use nara_render_core::gpu::RenderMemoryPressure;
+        app.world_mut()
+            .unwrap()
+            .insert_resource(RenderMemoryPressure(Elevated));
+        assert_eq!(step(&mut app), (2, 0));
+        assert_eq!(step(&mut app), (1, 1));
+        app.world_mut()
+            .unwrap()
+            .insert_resource(RenderMemoryPressure(Critical));
+        assert_eq!(step(&mut app), (1, 1));
+        assert_eq!(step(&mut app), (0, 2));
+    }
+}
+
+#[test]
+fn pixel_crisp_snaps_projected_edges_and_preserves_odd_pixel_centers() {
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera());
+    world.spawn((
+        Text2d {
+            font_size: 8.,
+            ..Text2d::new("A")
+        },
+        Transform::from_xy(0.35, -0.75),
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let item = &app.world().resource::<QueuedSpriteItems>().as_slice()[0];
+    assert_eq!(
+        item.material.sampler,
+        nara_asset::image::SamplerDescriptor::NEAREST_CLAMP
+    );
+    let quad = item.instance;
+    assert_eq!(quad.center * 64., Vec2::splat(2.5));
+    assert_eq!(
+        (quad.center - quad.x_axis + quad.y_axis) * 64.,
+        Vec2::new(0., 6.)
+    );
 }

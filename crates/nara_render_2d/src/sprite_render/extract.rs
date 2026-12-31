@@ -47,6 +47,7 @@ pub(crate) struct ExtractedSpriteScratch {
     pending: Vec<Entity>,
     tile_chunks: TileChunkCache,
     layouts: Text2dLayoutCache,
+    coverage: text::CoveragePages,
 }
 
 #[derive(QueryData)]
@@ -220,6 +221,10 @@ pub(crate) struct SpriteAssets<'w> {
     server: Option<Res<'w, AssetServer>>,
     fonts: Option<Res<'w, Assets<FontAtlas2d>>>,
     bitmap: Option<Res<'w, BitmapFont>>,
+    residency: Option<Res<'w, nara_render_data::GlyphResidencyCache>>,
+    ledger: Option<Res<'w, nara_asset::MemoryLedgerResource>>,
+    #[cfg(feature = "wgpu")]
+    pressure: Option<Res<'w, nara_render_core::gpu::RenderMemoryPressure>>,
     clock: Option<Res<'w, crate::tilemap::TileAnimationClock>>,
     tilesets: Option<Res<'w, Assets<TileSet>>>,
     states: Option<Res<'w, AssetStates>>,
@@ -287,8 +292,22 @@ pub(crate) fn extract_sprites(
         *stats = SpriteRenderStats::default();
         scratch.tile_chunks = TileChunkCache::default();
         scratch.layouts.clear();
+        scratch.coverage = Default::default();
         return Ok(());
     }
+    let pressure = assets
+        .ledger
+        .as_ref()
+        .map_or(nara_core::MemoryPressureLevel::Nominal, |ledger| {
+            ledger.0.pressure(nara_core::MemoryDomainClass::CpuLinear)
+        });
+    #[cfg(feature = "wgpu")]
+    let pressure = pressure.max(
+        assets
+            .pressure
+            .as_ref()
+            .map_or(nara_core::MemoryPressureLevel::Nominal, |p| p.0),
+    );
     // With only roots, entity index alone defines extraction order. Avoid building
     // a branch set and looking up parents and children for every independent quad.
     let roots_only = parented.is_empty();
@@ -422,8 +441,13 @@ pub(crate) fn extract_sprites(
                     &mut scratch.stats.text_layout,
                 );
                 for glyph in &layout.glyphs {
-                    scratch.sprites.pin_image(glyph.image, capture_image);
+                    let page = scratch.sprites.pin_image(glyph.image, capture_image);
                     let mut sprite = Sprite::from_image(glyph.image, glyph.size);
+                    if let Some(page) = page
+                        && let Some(coverage) = scratch.coverage.resolve(page, glyph)?
+                    {
+                        sprite.material.texture = Some(TextureRef::inline(coverage));
+                    }
                     sprite.material.tint = text.color;
                     sprite.material.sampler = glyph.sampler;
                     sprite.layer = text.layer;
@@ -438,6 +462,9 @@ pub(crate) fn extract_sprites(
                     ) else {
                         continue;
                     };
+                    if glyph.lane == nara_render_data::GlyphRasterLane::PixelCrisp {
+                        quad.kind = ExtractedSpriteKind::PixelCrispGlyph;
+                    }
                     quad.pickable = pickable;
                     scratch.sprites.push(quad);
                     scratch.stats.extracted_sprites =
@@ -573,6 +600,8 @@ pub(crate) fn extract_sprites(
             .get(entity)
             .is_ok_and(|source| source.text.is_some())
     });
+    scratch.layouts.apply_memory_pressure(pressure);
+    scratch.coverage.finish_frame(pressure);
     scratch.tile_chunks.retain(|entity, instance, revision| {
         sources.get(entity).is_ok_and(|source| {
             source.tilemap.is_some_and(|map| {

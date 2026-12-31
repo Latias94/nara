@@ -1,5 +1,5 @@
 use super::{FontFace, FontFaceError};
-use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor};
+use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 use nara_core::Vec2;
 use nara_render_data::{FontAtlas2d, GlyphMetrics2d, TextureRegion};
 use skrifa::{
@@ -29,14 +29,12 @@ pub fn build_font_atlas_2d(
     let glyphs = font.glyph_metrics(size, loc);
     let map = font.charmap();
     let outlines = font.outline_glyphs();
-    let mut atlas = FontAtlas2d {
-        image: nara_asset::allocate_anonymous_handle().map_err(|_| FontFaceError::AtlasHandle)?,
+    let mut atlas = FontAtlas2d::new(
+        nara_asset::allocate_anonymous_handle().map_err(|_| FontFaceError::AtlasHandle)?,
         px_size,
-        ascent: metrics.ascent,
-        line_height: (metrics.ascent - metrics.descent + metrics.leading).max(1.),
-        sampler: SamplerDescriptor::LINEAR_CLAMP,
-        glyphs: Default::default(),
-    };
+        (metrics.ascent - metrics.descent + metrics.leading).max(1.),
+        metrics.ascent,
+    );
     let mut pixels = Vec::new();
     let (mut x, mut y, mut bottom) = (1, 1, 1);
     let stride = (px_size.ceil() as usize * 16)
@@ -102,6 +100,8 @@ pub fn build_font_atlas_2d(
         atlas.glyphs.insert(
             ch,
             GlyphMetrics2d {
+                page: 0,
+                channel_mask: nara_render_data::GlyphChannelMask::RGBA,
                 advance: glyphs.advance_width(id).ok_or(Malformed)?,
                 bearing: Vec2::new(min.x, max.y),
                 size: extent,
@@ -215,6 +215,13 @@ fn rasterizes_embedded_face_with_coverage_and_padding() {
     let face =
         FontFace::from_bytes(include_bytes!("../assets/FiraSans-Regular.ttf").to_vec(), 0).unwrap();
     let (atlas, image) = build_font_atlas_2d(&face, 24., "Hello O".chars()).unwrap();
+    let instance = nara_asset_formats::font::FontInstance::new(face.clone(), []).unwrap();
+    let key: nara_render_data::GlyphFontInstanceKey = instance.id().into();
+    assert_eq!(key.0, *instance.id().as_bytes());
+    assert_eq!(
+        atlas.lane,
+        nara_render_data::GlyphRasterLane::HintedCoverage
+    );
     let h = atlas.glyphs[&'H'];
     assert!(h.advance > 0. && h.size.y > 10. && h.region.is_valid_uv());
     assert!(atlas.glyphs[&' '].advance > 0.);
@@ -242,4 +249,131 @@ fn rasterizes_cff_outlines_and_reuses_missing_glyph() {
     assert_ne!(font.glyphs[&'航'].region, font.glyphs[&'路'].region);
     assert!(image.pixels().as_chunks::<4>().0.iter().any(|p| p[3] > 128));
     assert_eq!(font.glyph('🦀'), font.glyph('�'));
+}
+
+#[cfg(test)]
+mod bitmap_tests {
+    use super::*;
+    use nara_asset::image::SamplerDescriptor;
+    use nara_asset_formats::bmfont::parse_bmfont;
+    use nara_render_data::{
+        BitmapFontAdapterError, GlyphChannelMask as Mask, GlyphRasterLane, Text2d, layout_text_2d,
+        layout_text_2d_with_fallbacks,
+    };
+
+    fn descriptors() -> [Vec<u8>; 3] {
+        let mut text = String::from(
+            r#"info face="Test" size=16 unicode=1
+common lineHeight=20 base=15 scaleW=64 scaleH=32 pages=2 packed=1 alphaChnl=0 redChnl=0 greenChnl=0 blueChnl=0
+page id=0 file="a.png"
+page id=1 file="b.png"
+chars count=5
+"#,
+        );
+        let mut xml = String::from(
+            r#"<font><info face="Test" size="16" unicode="1"/>
+<common lineHeight="20" base="15" scaleW="64" scaleH="32" pages="2" packed="1" alphaChnl="0" redChnl="0" greenChnl="0" blueChnl="0"/>
+<pages><page id="0" file="a.png"/><page id="1" file="b.png"/></pages><chars count="5">"#,
+        );
+        let mut binary = b"BMF\x03".to_vec();
+        let mut block = |kind: u8, data: &[u8]| {
+            binary.push(kind);
+            binary.extend((data.len() as u32).to_le_bytes());
+            binary.extend(data);
+        };
+        let mut info = [0; 14].to_vec();
+        info[0] = 16;
+        info[2] = 4;
+        info.extend(b"Test\0");
+        block(1, &info);
+        block(2, &[20, 0, 15, 0, 64, 0, 32, 0, 2, 0, 128, 0, 0, 0, 0]);
+        block(3, b"a.png\0b.png\0");
+        let mut records = Vec::new();
+        for (id, page, mask) in [
+            (65i32, 0, 4),
+            (86, 1, 2),
+            (66, 0, 1),
+            (67, 1, 8),
+            (-1, 1, 4),
+        ] {
+            text.push_str(&format!("char id={id} x=8 y=4 width=8 height=8 xoffset=-2 yoffset=3 xadvance=12 page={page} chnl={mask}\n"));
+            xml.push_str(&format!(r#"<char id="{id}" x="8" y="4" width="8" height="8" xoffset="-2" yoffset="3" xadvance="12" page="{page}" chnl="{mask}"/>"#));
+            records.extend(id.to_le_bytes());
+            records.extend([8, 0, 4, 0, 8, 0, 8, 0, 254, 255, 3, 0, 12, 0, page, mask]);
+        }
+        block(4, &records);
+        block(5, &[65, 0, 0, 0, 86, 0, 0, 0, 253, 255]);
+        text.push_str("kernings count=1\nkerning first=65 second=86 amount=-3\n");
+        xml.push_str(r#"</chars><kernings count="1"><kerning first="65" second="86" amount="-3"/></kernings></font>"#);
+        [text.into_bytes(), xml.into_bytes(), binary]
+    }
+
+    #[test]
+    fn bitmap_font_fidelity_across_text_xml_and_binary_v3() {
+        let pages = [(); 2].map(|_| nara_asset::allocate_anonymous_handle().unwrap());
+        let sampler = SamplerDescriptor::LINEAR_CLAMP;
+        let atlases = descriptors().map(|bytes| {
+            let mut metrics = parse_bmfont(&bytes).unwrap();
+            let atlas = FontAtlas2d::from_bmfont(&metrics, &pages, sampler).unwrap();
+            assert!(matches!(
+                FontAtlas2d::from_bmfont(&metrics, &pages[..1], sampler),
+                Err(BitmapFontAdapterError::PageCount { .. })
+            ));
+            metrics.missing_glyph.as_mut().unwrap().page = 2;
+            assert!(matches!(
+                FontAtlas2d::from_bmfont(&metrics, &pages, sampler),
+                Err(BitmapFontAdapterError::Page { id: None, .. })
+            ));
+            metrics.missing_glyph = None;
+            metrics.glyphs.get_mut(&65).unwrap().page = 2;
+            assert!(matches!(
+                FontAtlas2d::from_bmfont(&metrics, &pages, sampler),
+                Err(BitmapFontAdapterError::Page { id: Some(65), .. })
+            ));
+            metrics.glyphs.get_mut(&65).unwrap().page = 0;
+            metrics.scale_w = 0;
+            assert!(matches!(
+                FontAtlas2d::from_bmfont(&metrics, &pages, sampler),
+                Err(BitmapFontAdapterError::Glyph(_))
+            ));
+            atlas
+        });
+        assert_eq!(atlases[0], atlases[1]);
+        assert_eq!(atlases[1], atlases[2]);
+        let font = &atlases[0];
+        assert_eq!(font.pages, pages);
+        assert_eq!(font.kernings[&('A', 'V')], -3.);
+        assert_eq!(font.glyphs[&'A'].bearing, Vec2::new(-2., 12.));
+        let layout = layout_text_2d(&Text2d::new("AVBC!"), font);
+        for (i, (mask, page, x)) in [
+            (Mask::RED, 0, 2.),
+            (Mask::GREEN, 1, 11.),
+            (Mask::BLUE, 0, 23.),
+            (Mask::ALPHA, 1, 35.),
+            (Mask::RED, 1, 47.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let g = layout.glyphs[i];
+            assert_eq!(g.image, pages[page]);
+            assert_eq!(g.channel_mask, mask);
+            assert_eq!(g.center, Vec2::new(x, 8.));
+            assert_eq!(g.lane, GlyphRasterLane::BitmapFont);
+            assert_eq!(
+                g.region,
+                TextureRegion::new(Vec2::splat(0.125), Vec2::new(0.125, 0.25))
+            );
+        }
+        let (fallback, _) = FontAtlas2d::bitmap_ascii().unwrap();
+        assert_eq!(
+            layout_text_2d_with_fallbacks(&Text2d::new("!"), font, &[&fallback]).glyphs[0].image,
+            fallback.image
+        );
+        let crisp = font.clone().with_raster_lane(GlyphRasterLane::PixelCrisp);
+        assert_eq!(
+            layout_text_2d(&Text2d::new("A"), &crisp).glyphs[0].sampler,
+            SamplerDescriptor::NEAREST_CLAMP
+        );
+    }
 }

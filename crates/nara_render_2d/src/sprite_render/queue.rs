@@ -307,7 +307,20 @@ fn queue_item(
     world_sort_y: f32,
 ) -> Option<QueuedSpriteItem> {
     let mapping = view.mapping;
-    let instance = project_sprite(mapping, sprite, placement, view.parallax);
+    let mut instance = project_sprite(mapping, sprite, placement, view.parallax);
+    if sprite.kind == super::ExtractedSpriteKind::PixelCrispGlyph
+        && instance.x_axis.y == 0.
+        && instance.y_axis.x == 0.
+    {
+        // Snap the projected corner, preserving half-pixel centers for odd sizes.
+        let viewport = view.view.viewport;
+        let half = Vec2::new(
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+        ) * 0.5;
+        let corner = (instance.center - instance.x_axis + instance.y_axis + Vec2::ONE) * half;
+        instance.center = (corner.round() - half) / half + instance.x_axis - instance.y_axis;
+    }
     if !clip_quad_may_intersect(&instance, Vec2::ZERO) {
         return None;
     }

@@ -147,6 +147,43 @@ impl BitmapFontMetrics {
     }
 }
 
+/// Borrowed atlas input for consumers that only depend on the asset facade.
+/// Each record carries the scalar (None for -1), page, channels, UV corners,
+/// Y-up bearing, pixel extent and advance. Neither table is copied.
+pub type BitmapGlyphRecord = (Option<u32>, u8, u8, [f32; 4], [f32; 2], [u16; 2], i16);
+pub type BitmapAtlasInput<'a> = (
+    usize,
+    [u16; 3],
+    Box<dyn Iterator<Item = BitmapGlyphRecord> + 'a>,
+    &'a BTreeMap<(u32, u32), i16>,
+);
+impl<'a> From<&'a BitmapFontMetrics> for BitmapAtlasInput<'a> {
+    fn from(metrics: &'a BitmapFontMetrics) -> Self {
+        let records = metrics
+            .glyphs
+            .iter()
+            .map(|(&id, g)| (Some(id), g))
+            .chain(metrics.missing_glyph.iter().map(|g| (None, g)))
+            .map(|(id, g)| {
+                (
+                    id,
+                    g.page,
+                    g.chnl,
+                    metrics.uv_rect(g),
+                    metrics.glyph_bearing_y_up(g),
+                    [g.width, g.height],
+                    g.xadvance,
+                )
+            });
+        (
+            metrics.pages.len(),
+            [metrics.nominal_size, metrics.line_height, metrics.baseline],
+            Box::new(records),
+            &metrics.kernings,
+        )
+    }
+}
+
 struct Header<'a> {
     face: &'a str,
     size: i16,
