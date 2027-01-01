@@ -134,8 +134,7 @@ fn initial_on_enter_and_host_messages_commit_again_after_rewinding_to_tick_zero(
             Ok(())
         })
         .unwrap();
-    let mut session = crate::scenario::Scenario::start(config(), runner).unwrap();
-    session.sim.register_message::<Move>(1, "move").unwrap();
+    let mut session = move_session(runner);
     session.sim.queue_fixed_message(Move(4)).unwrap();
     for tick in 1..=2 {
         submit_neutral(&mut session, tick);
@@ -448,9 +447,8 @@ struct UnhandledSolver;
 fn duplicate_confirmation_cannot_consume_an_identical_new_message() {
     let mut app = app_with_input();
     app.add_rollback_message::<Move>().unwrap();
-    let mut session = session(app);
+    let mut session = move_session(RollbackWorldRunner::new(app).unwrap());
     let sim = &mut session.sim;
-    sim.register_message::<Move>(1, "move").unwrap();
     let frame = reelback_core::BeforeFrame(0);
     sim.queue_fixed_message(Move(7)).unwrap();
     let first = sim.local_frame(Default::default()).unwrap();
@@ -483,9 +481,8 @@ fn gate_rejecting_published_messages_restores_the_buffer_before_retry() {
     app.add_fixed_tick_gate(|w| {
         !w.contains_resource::<Closed>() || w.resource::<nara_ecs::Messages<Move>>().is_empty()
     });
-    let mut session = session(app);
+    let mut session = move_session(RollbackWorldRunner::new(app).unwrap());
     let sim = &mut session.sim;
-    sim.register_message::<Move>(1, "move").unwrap();
     sim.queue_fixed_message(Move(7)).unwrap();
     let inputs = [sim.local_frame(Default::default()).unwrap()];
     let frame = reelback_core::BeforeFrame(0);
@@ -513,14 +510,13 @@ fn gate_rejecting_published_messages_restores_the_buffer_before_retry() {
 }
 
 #[test]
-fn rejected_override_preserves_message_generations_order_and_ids() {
+fn rejected_override_restores_both_generations_with_monotonic_ids() {
     use nara_ecs::Messages;
     let mut app = app_with_input();
     app.add_rollback_message::<Move>().unwrap();
     app.add_fixed_tick_gate(|w| !w.contains_resource::<nara_input::FixedInputOverride>());
-    let mut session = session(app);
+    let mut session = move_session(RollbackWorldRunner::new(app).unwrap());
     let sim = &mut session.sim;
-    sim.register_message::<Move>(1, "move").unwrap();
     let mut messages = sim
         .runner_mut()
         .app_mut()
@@ -541,7 +537,8 @@ fn rejected_override_preserves_message_generations_order_and_ids() {
         Err(NetError::FixedTickBlocked)
     ));
     let messages = sim.runner().app().world().resource::<Messages<Move>>();
-    assert_eq!(messages.oldest_message_count(), 1);
+    // Neither the original IDs (1..=3) nor the aborted writes (4..=5) may be reused.
+    assert_eq!(messages.oldest_message_count(), 6);
     assert_eq!(
         messages
             .get_cursor()
@@ -557,16 +554,27 @@ fn rejected_override_preserves_message_generations_order_and_ids() {
             .collect::<Vec<_>>(),
         [2, 3]
     );
+    assert_eq!(
+        cursor.read(messages).map(|m| m.0).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
     assert_eq!(cursor.read(messages).count(), 0);
+    let messages = &mut *sim
+        .runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Messages<Move>>();
+    messages.write(Move(9));
+    assert_eq!(cursor.read(messages).map(|m| m.0).collect::<Vec<_>>(), [9]);
 }
 
 #[test]
 fn failed_checkpoint_admission_does_not_publish_fixed_messages_before_retry() {
     let mut app = app_with_input();
     app.add_rollback_message::<Move>().unwrap();
-    let mut session = session(app);
+    let mut session = move_session(RollbackWorldRunner::new(app).unwrap());
     let sim = &mut session.sim;
-    sim.register_message::<Move>(1, "move").unwrap();
     sim.queue_fixed_message(Move(7)).unwrap();
     let inputs = [sim.local_frame(Default::default()).unwrap()];
     let frame = reelback_core::BeforeFrame(0);
@@ -1198,4 +1206,121 @@ fn explicit_frame_shares_reset_with_sample_and_rejects_unfrozen_credentials() {
             .unwrap()
             .replay_buffer_clear
     );
+}
+
+#[test]
+fn persistent_message_cursor_receives_each_committed_host_batch_even_after_restore() {
+    use nara_ecs::Messages;
+    use reelback_core::BeforeFrame;
+    let mut app = app_with_input();
+    app.add_rollback_message::<Move>().unwrap();
+    let mut session = move_session(RollbackWorldRunner::new(app).unwrap());
+    let sim = &mut session.sim;
+    let mut queue = sim
+        .runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Messages<Move>>();
+    queue.write_batch((0..10).map(Move));
+    let mut cursor = queue.get_cursor();
+    assert_eq!(cursor.read(&queue).count(), 10);
+    queue.clear();
+    let checkpoint = sim.runner_mut().capture_checkpoint().unwrap();
+    for (frame, value) in [(0, 11), (1, 12), (0, 13)] {
+        if value == 13 {
+            sim.runner_mut().restore_checkpoint(&checkpoint).unwrap();
+        }
+        sim.queue_fixed_message(Move(value)).unwrap();
+        let input = sim.local_frame(Default::default()).unwrap();
+        sim.step_standalone(BeforeFrame(frame), std::slice::from_ref(&input))
+            .unwrap();
+        sim.commit_local(&input).unwrap();
+        let messages = sim.runner().app().world().resource::<Messages<Move>>();
+        assert_eq!(
+            cursor.read(messages).map(|m| m.0).collect::<Vec<_>>(),
+            [value]
+        );
+    }
+}
+
+#[test]
+fn local_bundles_commit_independently_and_publish_one_host_prefix() {
+    use reelback_core::BeforeFrame;
+    for first in [LOCAL, REMOTE] {
+        let mut app = app_with_input();
+        app.add_rollback_message::<Move>()
+            .unwrap()
+            .add_plugins(FixedInputReplayPlugin)
+            .unwrap();
+        stop_replay(&mut app);
+        let mut session = move_session(RollbackWorldRunner::new(app).unwrap());
+        let sim = &mut session.sim;
+        sim.queue_fixed_message(Move(7)).unwrap();
+        let a = sim.sample_local(0, &[LOCAL, LOCAL]).unwrap();
+        assert_eq!(sim.sample_local(0, &[LOCAL]).unwrap(), a);
+        let b = sim.sample_local(0, &[REMOTE]).unwrap();
+        assert_eq!(a.buffer_discards, [LOCAL.get()]);
+        assert_eq!(b.buffer_discards, [REMOTE.get()]);
+        assert_eq!(a.host_messages.len(), 1);
+        assert!(b.host_messages.is_empty());
+        sim.queue_fixed_message(Move(8)).unwrap();
+        let inputs = [a, b];
+        sim.step_standalone(BeforeFrame(0), &inputs).unwrap();
+        for seat in [first, if first == LOCAL { REMOTE } else { LOCAL }] {
+            sim.commit_local_at(&inputs[seat.get() as usize], seat, BeforeFrame(0))
+                .unwrap();
+        }
+        assert!(matches!(
+            sim.runner()
+                .app()
+                .world()
+                .resource::<FixedEventLog<Move>>()
+                .at(1),
+            [Move(7)]
+        ));
+        let next = sim.sample_local(0, &[LOCAL]).unwrap();
+        assert_eq!(next.host_messages.len(), 1);
+        sim.step_standalone(BeforeFrame(1), &[next]).unwrap();
+        assert!(matches!(
+            sim.runner()
+                .app()
+                .world()
+                .resource::<FixedEventLog<Move>>()
+                .at(2),
+            [Move(8)]
+        ));
+    }
+}
+
+#[test]
+fn retained_entity_cannot_become_host_local_during_prediction() {
+    use nara_net::rollback::RollbackLocal;
+    let mut runner = RollbackWorldRunner::new(app_with_input()).unwrap();
+    runner.register_component::<Score>().unwrap();
+    let entity = runner
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .spawn(Score { value: 1 })
+        .id();
+    let snapshot = runner.capture_checkpoint().unwrap();
+    runner
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert((Score { value: 2 }, RollbackLocal));
+    assert!(
+        matches!(runner.restore_checkpoint(&snapshot), Err(NetError::ComponentRestoreMismatch{entity:e,component}) if e==entity && component == std::any::type_name::<RollbackLocal>())
+    );
+    assert!(!runner.is_tainted());
+    runner
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<RollbackLocal>();
+    runner.restore_checkpoint(&snapshot).unwrap();
+    assert_eq!(runner.app().world().get::<Score>(entity).unwrap().value, 1);
 }

@@ -215,16 +215,15 @@ impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
             .ok_or_else(|| invalid("not in game"))
     }
     pub fn prediction_state(&self) -> PredictionState {
-        if self.connection_changed() && self.connected {
-            return PredictionState::NeedsBaseline;
-        }
-        if self.state == PredictionState::Normal
-            && (self.prediction.status() == SessionStatus::Poisoned
-                || self.simulation.is_checkpoint_tainted())
+        let broken = self.prediction.status() == SessionStatus::Poisoned
+            || self.simulation.is_checkpoint_tainted();
+        if broken
+            && (self.state != PredictionState::NeedsBaseline
+                || !matches!(self.prefix_delivered(), Ok(true)))
         {
             return PredictionState::Unrecoverable;
         }
-        if self.queue.needs_resync() {
+        if (self.connection_changed() && self.connected) || self.queue.needs_resync() {
             return PredictionState::NeedsBaseline;
         }
         self.state
@@ -535,7 +534,18 @@ impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
         input: S::Input,
         predictor: &impl InputPredictor<S::Input>,
     ) -> Result<AdvanceOutcome, NetError> {
-        self.reconcile(predictor)?;
+        self.advance_with(input, predictor, |_, _| {
+            Err(invalid("missing replica reactivation"))
+        })
+    }
+    /// Reconcile and advance, reactivating replicas whose quarantined exits were rewound.
+    pub fn advance_with(
+        &mut self,
+        input: S::Input,
+        predictor: &impl InputPredictor<S::Input>,
+        enable: impl FnMut(&mut S, EntityKey) -> Result<(), NetError>,
+    ) -> Result<AdvanceOutcome, NetError> {
+        self.reconcile_with(predictor, enable)?;
         let s = &mut self.prediction;
         let target = s
             .current_frame()
@@ -588,5 +598,167 @@ impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Replica {
+        tick: u64,
+        tainted: bool,
+        fail_restore: bool,
+    }
+    impl RollbackBackend for Replica {
+        type Snapshot = u64;
+        type Input = u32;
+        type Effect = SettledHostEffect;
+        type Error = NetError;
+        fn tick(&self) -> Result<BeforeFrame, NetError> {
+            Ok(BeforeFrame(self.tick))
+        }
+        fn capture(&mut self, slot: &mut Option<u64>) -> Result<(), NetError> {
+            *slot = Some(self.tick);
+            Ok(())
+        }
+        fn restore(&mut self, tick: &u64) -> Result<(), NetError> {
+            if self.fail_restore {
+                return Err(invalid("restore failed"));
+            }
+            self.tick = *tick;
+            Ok(())
+        }
+        fn step(
+            &mut self,
+            _: BeforeFrame,
+            _: &[u32],
+            _: &mut StepContext<'_, Self::Effect>,
+        ) -> Result<(), NetError> {
+            self.tick += 1;
+            Ok(())
+        }
+        fn state_digest(&self) -> Result<[u8; 32], NetError> {
+            Ok([0; 32])
+        }
+    }
+    impl AuthoritySimulation for Replica {
+        fn is_checkpoint_tainted(&self) -> bool {
+            self.tainted
+        }
+        fn needs_correction(&self, _: BeforeFrame, _: &[AuthorityCutV1]) -> Result<bool, NetError> {
+            Ok(false)
+        }
+        fn apply_projection(&mut self, _: &[AuthorityCutV1]) -> Result<(), NetError> {
+            unreachable!()
+        }
+    }
+
+    type Host = AuthorityClientHost<Replica, InMemoryClientDriver>;
+    fn client() -> (Host, ServerRoom) {
+        let driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let table = wire::SchemaTable::new();
+        let room = ClientRoom::new(
+            driver.connect_local_client(vec![]),
+            table.clone(),
+            Default::default(),
+        );
+        let mut server = ServerRoom::new(table, Default::default());
+        server.mount_driver(driver);
+        let host = Host::new(
+            room,
+            Replica::default(),
+            RollbackConfig::new(2, 0, 6, 0),
+            5,
+            0,
+            &[ScopeId::DEFAULT],
+        )
+        .unwrap();
+        (host, server)
+    }
+    #[test]
+    fn advance_reactivates_quarantined_replicas_on_remote_correction() {
+        let (mut host, _server) = client();
+        host.offline = true;
+        host.state = PredictionState::Normal;
+        let predictor = RepeatLastInputPredictor;
+        host.advance(0, &predictor).unwrap();
+        let key = EntityKey::try_from_raw(9, 1).unwrap();
+        host.quarantine_exit(key, CompletedTick(0), |_, _| Ok(()))
+            .unwrap();
+        host.receive_remote(1, BeforeFrame(0), 7).unwrap();
+        let mut enabled = vec![];
+        host.advance_with(0, &predictor, |_, e| {
+            enabled.push(e);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(enabled, [key]);
+        assert!(!host.quarantine.is_quarantined(key));
+        assert_eq!(host.simulation().unwrap().tick, 2);
+    }
+    #[test]
+    fn taint_during_manifest_handshake_blocks_readmission() {
+        let (mut host, mut server) = client();
+        for i in 1..=10 {
+            let now = Timestamp::from_millis(i * 16);
+            let _ = server.poll(now, Default::default(), &mut vec![]);
+            let mut events = vec![];
+            let _ = host.room.poll(now, Default::default(), &mut events);
+            for event in events {
+                if matches!(event, ClientRoomEvent::Connected { .. }) {
+                    host.room.signal_in_game().unwrap();
+                }
+            }
+            if host.room.stage() == PeerStage::InGame {
+                break;
+            }
+        }
+        host.sync_session().unwrap();
+        let mut manifest = crate::schema::manifest::fixture();
+        manifest.mode = crate::schema::NetMode::Authoritative;
+        manifest.schema_fingerprint = host.room.schemas().fingerprint();
+        host.check_manifest(&manifest).unwrap();
+        assert_eq!(host.prediction_state(), PredictionState::Readmitting);
+        host.simulation.tainted = true;
+        assert_eq!(host.prediction_state(), PredictionState::Unrecoverable);
+        assert!(
+            host.receive_control(&manifest, &manifest.encode().unwrap())
+                .is_err()
+        );
+        assert!(!host.admitted);
+        assert_eq!(host.state, PredictionState::Readmitting);
+    }
+    #[test]
+    fn broken_baseline_can_only_be_replaced_after_prefix_delivery() {
+        let (mut host, _server) = client();
+        host.offline = true;
+        host.state = PredictionState::Normal;
+        let predictor = RepeatLastInputPredictor;
+        host.advance(0, &predictor).unwrap();
+        host.receive_cut(AuthorityCutV1 {
+            required_structural_epoch: 0,
+            expected_parts: 1,
+            ..super::super::tests::cut(0)
+        })
+        .unwrap();
+        host.reconcile(&predictor).unwrap();
+        assert!(!host.prefix_delivered().unwrap());
+        host.advance(0, &predictor).unwrap();
+        host.receive_remote(1, BeforeFrame(1), 7).unwrap();
+        host.simulation.fail_restore = true;
+        assert!(host.reconcile(&predictor).is_err());
+        assert_eq!(host.prediction.status(), SessionStatus::Poisoned);
+        for state in [
+            PredictionState::Normal,
+            PredictionState::Readmitting,
+            PredictionState::NeedsBaseline,
+        ] {
+            host.state = state;
+            assert_eq!(host.prediction_state(), PredictionState::Unrecoverable);
+        }
+        host.settlement.install_watermark(1);
+        assert_eq!(host.prediction_state(), PredictionState::NeedsBaseline);
     }
 }

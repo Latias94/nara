@@ -102,6 +102,7 @@ fn invalid() -> NetError {
 }
 impl<I: NetworkInput> NaraSimulation<I> {
     pub fn enable_portable(&mut self, setup: PortableSetup) -> Result<(), NetError> {
+        self.runner.ensure_mutable_registration()?;
         self.runner.require_coverage(true)?;
         setup.state.validate_mode(&setup.manifest)?;
         self.validate_manifest(&setup.manifest)?;

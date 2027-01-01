@@ -540,8 +540,7 @@ fn queued_host_messages_survive_replay_at_past_and_current_boundaries() {
             Ok(())
         })
         .unwrap();
-    let mut session = crate::scenario::Scenario::start(config(), runner).unwrap();
-    session.sim.register_message::<Move>(1, "move").unwrap();
+    let mut session = move_session(runner);
     let events = |session: &crate::scenario::Scenario, tick| {
         session
             .app()

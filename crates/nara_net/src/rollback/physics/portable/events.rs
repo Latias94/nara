@@ -20,18 +20,19 @@ use nara_scene_data::EntityIdentity;
 pub(in crate::rollback::physics) trait EventWire:
     EventPair + Message + Copy
 {
-    fn write_payload(&self, out: &mut Vec<u8>);
+    fn write_payload(&self, out: &mut Vec<u8>) -> Result<(), NetError>;
     fn read_payload(pair: [Entity; 2], input: &mut Reader<'_>) -> Result<Self, NetError>;
 }
 
 pub(in crate::rollback::physics) trait PayloadField: Sized {
-    fn append_to(self, out: &mut Vec<u8>);
+    fn append_to(self, out: &mut Vec<u8>) -> Result<(), NetError>;
     fn read_from(input: &mut Reader<'_>) -> Result<Self, NetError>;
 }
 
 impl PayloadField for bool {
-    fn append_to(self, out: &mut Vec<u8>) {
+    fn append_to(self, out: &mut Vec<u8>) -> Result<(), NetError> {
         out.push(u8::from(self));
+        Ok(())
     }
     fn read_from(input: &mut Reader<'_>) -> Result<Self, NetError> {
         match input.u8()? {
@@ -43,8 +44,12 @@ impl PayloadField for bool {
 }
 
 impl PayloadField for f32 {
-    fn append_to(self, out: &mut Vec<u8>) {
+    fn append_to(self, out: &mut Vec<u8>) -> Result<(), NetError> {
+        if !self.is_finite() {
+            return Err(NetError::NonFinite);
+        }
         out.extend(self.to_le_bytes());
+        Ok(())
     }
     fn read_from(input: &mut Reader<'_>) -> Result<Self, NetError> {
         let value = Self::from_le_bytes(input.array()?);
@@ -58,10 +63,11 @@ impl PayloadField for f32 {
 macro_rules! vector {
     ($vector:ty, $size:literal) => {
         impl PayloadField for $vector {
-            fn append_to(self, out: &mut Vec<u8>) {
+            fn append_to(self, out: &mut Vec<u8>) -> Result<(), NetError> {
                 for value in self.to_array() {
-                    value.append_to(out);
+                    value.append_to(out)?;
                 }
+                Ok(())
             }
             fn read_from(input: &mut Reader<'_>) -> Result<Self, NetError> {
                 let mut values = [0.; $size];
@@ -99,6 +105,9 @@ fn candidate_identities(world: &World) -> Result<Identities, NetError> {
     Ok(table)
 }
 
+/// Both endpoints must remain addressable through the checkpoint window, including
+/// Stopped and Exited events. Despawning on the event tick loses the portable identity.
+/// Reject the export instead of dropping an event that participates in the digest.
 fn write_stream<'a, M: EventWire>(
     world: &World,
     out: &mut Vec<u8>,
@@ -115,7 +124,7 @@ fn write_stream<'a, M: EventWire>(
             }
             out.extend(identity(world, entity)?);
         }
-        event.write_payload(out);
+        event.write_payload(out)?;
     }
     Ok(())
 }
@@ -215,3 +224,85 @@ section!(
     nara_physics3d::ContactForceEvent3d,
     nara_physics3d::ImpactEvent3d,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rollback::RollbackIdentity;
+    use reelback_core::EntityKey;
+
+    #[test]
+    fn non_finite_payloads_fail_in_both_directions() {
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(v.append_to(&mut vec![]), Err(NetError::NonFinite)));
+            assert!(matches!(
+                nara_core::Vec3::new(1., v, 2.).append_to(&mut vec![]),
+                Err(NetError::NonFinite)
+            ));
+            assert!(matches!(
+                f32::read_from(&mut Reader(&v.to_le_bytes())),
+                Err(NetError::NonFinite)
+            ));
+        }
+    }
+
+    #[test]
+    fn terminal_events_require_retained_endpoints() {
+        let mut world = World::new();
+        let [a, b] = [1, 2].map(|id| {
+            world
+                .spawn(RollbackIdentity(EntityKey::try_from_raw(id, 1).unwrap()))
+                .id()
+        });
+        let check = |w: &World, live: bool| {
+            let result = |r: Result<(), NetError>| {
+                if live {
+                    r.unwrap()
+                } else {
+                    assert!(matches!(r, Err(NetError::PortableCheckpoint(_))))
+                }
+            };
+            #[cfg(feature = "baryx-2d")]
+            {
+                use nara_physics2d::{CollisionEvent2d, PhysicsAreaEvent2d, SensorEvent2d};
+                result(write_stream(
+                    w,
+                    &mut vec![],
+                    [CollisionEvent2d::Stopped { a, b }].iter(),
+                ));
+                result(write_stream(
+                    w,
+                    &mut vec![],
+                    [SensorEvent2d::Exited { a, b }].iter(),
+                ));
+                result(write_stream(
+                    w,
+                    &mut vec![],
+                    [PhysicsAreaEvent2d::Exited { area: a, body: b }].iter(),
+                ));
+            }
+            #[cfg(feature = "baryx-3d")]
+            {
+                use nara_physics3d::{CollisionEvent3d, PhysicsAreaEvent3d, SensorEvent3d};
+                result(write_stream(
+                    w,
+                    &mut vec![],
+                    [CollisionEvent3d::Stopped { a, b }].iter(),
+                ));
+                result(write_stream(
+                    w,
+                    &mut vec![],
+                    [SensorEvent3d::Exited { a, b }].iter(),
+                ));
+                result(write_stream(
+                    w,
+                    &mut vec![],
+                    [PhysicsAreaEvent3d::Exited { area: a, body: b }].iter(),
+                ));
+            }
+        };
+        check(&world, true);
+        world.despawn(b);
+        check(&world, false);
+    }
+}
