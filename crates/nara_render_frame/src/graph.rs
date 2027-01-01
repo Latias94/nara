@@ -350,10 +350,23 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             steps[index] = Some(step);
         }
         let mut predecessors = vec![Vec::new(); order.len()];
+        // Contract paths through dead passes. A culled version writer must still
+        // order the previous writer and its readers before the next write.
+        let mut pending = Vec::new();
+        let mut visited = vec![None; self.passes.len()];
         for (step, &index) in order.iter().enumerate() {
-            for &successor in &successors[index] {
-                if let Some(to) = steps[successor] {
-                    predecessors[to].push(step);
+            pending.push(index);
+            while let Some(from) = pending.pop() {
+                for &successor in &successors[from] {
+                    if visited[successor] == Some(step) {
+                        continue;
+                    }
+                    visited[successor] = Some(step);
+                    if let Some(to) = steps[successor] {
+                        predecessors[to].push(step);
+                    } else {
+                        pending.push(successor);
+                    }
                 }
             }
         }

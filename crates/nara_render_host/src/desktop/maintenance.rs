@@ -119,6 +119,10 @@ impl DesktopPresentationDriver {
             let before_serial = renderer.context().callbacks().completed_serial();
             match renderer.poll_gpu() {
                 Ok(_) | Err(WgpuRenderError::GpuBoundaryBusy) => {}
+                Err(error) if crate::device::is_device_lost(&error, renderer.context()) => {
+                    self.recover_device(world, handles)?;
+                    return Ok(Default::default());
+                }
                 Err(error) => return Err(desktop_error(error)),
             }
             let callbacks = renderer.context().callbacks();

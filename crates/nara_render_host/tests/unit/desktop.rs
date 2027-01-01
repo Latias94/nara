@@ -2082,3 +2082,147 @@ fn degraded_desktop_requirements_settle_the_dispatched_ticket() {
     );
     assert_eq!(*stats, driver.transition.history.stats);
 }
+
+#[test]
+fn synchronous_device_loss_before_callback_retires_the_draw() {
+    use nara_render_core::gpu::{RenderPass, RenderPassContext};
+    struct LoseDevice;
+    impl RenderPass for LoseDevice {
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Err(WgpuRenderError::DeviceLost)
+        }
+    }
+
+    // A registered image exercises desktop submission without a native swapchain.
+    let mut runtime = desktop_runtime(None, false);
+    let mut driver = DesktopPresentationDriver::default();
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.resource_mut::<RenderImageTargets>().insert(
+                    RenderImagePacket::new(
+                        RenderImage2d::allocate_handle().unwrap(),
+                        Extent2d::new(8, 8).unwrap(),
+                    )
+                    .unwrap(),
+                );
+                assert!(
+                    driver
+                        .ensure_renderer(world, noop_instance(), None)
+                        .unwrap()
+                );
+                let renderer = driver.renderer.as_mut().unwrap();
+                assert!(!renderer.context().is_lost());
+                renderer
+                    .passes_mut()
+                    .register_overlay(nara_render_core::graph::PassId("loss"), LoseDevice)
+                    .unwrap();
+            })
+        })
+        .unwrap();
+    runtime.drive(Duration::from_millis(16)).unwrap();
+    driver
+        .maintain(
+            &mut runtime,
+            &BackendWindowHandles::default(),
+            Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(runtime.state(), RuntimeState::Running);
+    let world = runtime.world();
+    assert!(driver.renderer.is_none());
+    assert_eq!(driver.device.state(), DeviceLifecycleState::Starting);
+    assert_eq!(world.resource::<crate::GpuRecoveryStats>().device_losses, 1);
+    assert!(world.resource::<DesktopPresentation>().is_device_lost());
+    assert!(matches!(
+        world.resource::<Lifecycle>().gpu().phase,
+        Phase::Backoff | Phase::WaitingForRetirement
+    ));
+}
+
+#[test]
+fn closed_secondary_is_pruned_and_subsequent_draws_do_not_invalidate_it() {
+    use nara_render_core::gpu::{RenderPass, RenderPassContext, RenderPresentationHook};
+    use nara_window::backend::WindowHandleProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counter(WindowId, Arc<AtomicUsize>);
+    impl RenderPass for Counter {
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+        fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+            Some(self)
+        }
+    }
+    impl RenderPresentationHook for Counter {
+        fn on_presented(
+            &mut self,
+            _: &mut World,
+            _: &RenderFramePacket,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+        fn on_surface_invalidated(&mut self, _: &mut World, id: WindowId) {
+            if id == self.0 {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let mut runtime = desktop_runtime(None, false);
+    runtime.drive(Duration::ZERO).unwrap();
+    let generation = runtime.generation();
+    let handles = BackendWindowHandles::default();
+    let id = WindowId::new(42);
+    let count = Arc::new(AtomicUsize::default());
+    let mut renderer = test_renderer();
+    renderer
+        .passes_mut()
+        .register_overlay(
+            nara_render_core::graph::PassId("counter"),
+            Counter(id, count.clone()),
+        )
+        .unwrap();
+    let mut driver = DesktopPresentationDriver {
+        renderer: Some(renderer),
+        ..Default::default()
+    };
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let secondary = world
+                    .spawn(Window {
+                        id,
+                        ..Window::default()
+                    })
+                    .id();
+                driver.surfaces.entry(id).or_default();
+                let unregistered = WindowId::new(43);
+                driver.surfaces.entry(unregistered).or_default();
+                driver.sync_surfaces(world, &handles).unwrap();
+                assert!(!driver.surfaces.contains_key(&unregistered));
+                assert!(driver.surfaces.contains_key(&id));
+                handles
+                    .insert(id, WindowHandleProvider::new(Arc::new(FakeNative)))
+                    .unwrap();
+                world.despawn(secondary);
+                driver.sync_surfaces(world, &handles).unwrap();
+                assert!(driver.surfaces.contains_key(&id));
+                driver.surfaces.get_mut(&id).unwrap().surface =
+                    Some(DesktopSurface::probe(&handles, id));
+                handles.request_retirement(id).unwrap();
+                driver.sync_surfaces(world, &handles).unwrap();
+                handles.release_provider(id).unwrap();
+                handles.mark_native_destroyed(id).unwrap();
+                driver.sync_surfaces(world, &handles).unwrap();
+                assert!(!driver.surfaces.contains_key(&id));
+                for index in 2..5 {
+                    let redraw = driver.sync_surfaces(world, &handles).unwrap();
+                    driver
+                        .draw_frame(world, &handles, generation, index, Instant::now(), &redraw)
+                        .unwrap();
+                }
+                assert_eq!(count.load(Ordering::Relaxed), 0);
+            })
+        })
+        .unwrap();
+}

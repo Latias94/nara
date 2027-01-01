@@ -72,7 +72,7 @@ impl DesktopPresentationDriver {
                                         self.surfaces.entry(window).or_default().surface =
                                             Some(drawable.discard());
                                     }
-                                    return Err(desktop_error(error));
+                                    return Err(error);
                                 }
                                 Unavailable::Error(error) => {
                                     errors.push(error);
@@ -82,9 +82,16 @@ impl DesktopPresentationDriver {
                         }
                     }
                 }
-                Ok::<_, AppRunError>(acquired)
+                Ok(acquired)
             },
-        )?;
+        );
+        let submission = match submission {
+            Ok(submission) => submission,
+            Err(error) if crate::device::is_device_lost(&error, &context) => {
+                return self.recover_draw(world, handles, &state.frame);
+            }
+            Err(error) => return Err(desktop_error(error)),
+        };
         for error in errors {
             record_surface_error(world, &error);
         }

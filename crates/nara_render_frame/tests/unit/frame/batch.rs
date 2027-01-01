@@ -298,3 +298,31 @@ fn packet_index_tracks_skipped_targets_and_reactivation() {
         }
     }
 }
+
+#[test]
+fn dormant_image_is_required_only_by_an_active_window() {
+    let producer = RenderImage2d::allocate_handle().unwrap();
+    let mut targets = RenderImageTargets::default();
+    targets.insert(RenderImagePacket::new(producer, Extent2d::new(16, 16).unwrap()).unwrap());
+    targets.set_state(producer, ImageTargetState::Dormant);
+    let views = ExtractedViews::default();
+    let build = |size| {
+        let window = Window::new("consumer", WindowResolution::new(size, size));
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_window(&window, true);
+        builder.add_image_targets(&targets);
+        builder.add_dependency(RenderTargetDependency {
+            producer,
+            consumer: RenderTarget::Window(window.id),
+        });
+        builder.build()
+    };
+    assert!(build(0).unwrap().packets().is_empty());
+    assert!(
+        matches!(build(16), Err(RenderFramePacketError::MissingTarget { target: RenderTarget::Image(id) }) if id == producer)
+    );
+}
