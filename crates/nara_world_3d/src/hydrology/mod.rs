@@ -90,6 +90,16 @@ pub(crate) fn exclusion_distance_sq(
     }
 }
 
+fn rebase_exclusion(inverse: &mut Affine3A, origin_offset: [f64; 3]) {
+    let mut offset = Vec3::ZERO.as_dvec3();
+    for axis in 0..3 {
+        offset[axis] = origin_offset[axis];
+    }
+    inverse.translation = (inverse.matrix3.as_dmat3() * offset + inverse.translation.as_dvec3())
+        .as_vec3()
+        .into();
+}
+
 impl Exclusions {
     /// Captures all valid, visible exclusions without truncating so per-view renderers can
     /// filter by render layers and prioritize exclusions nearest the camera.
@@ -310,14 +320,7 @@ impl HydrologyInputs<'_, '_> {
                     // The field accepts one shared rebased basis. Convert absolute
                     // exclusion inverses to that basis before publishing them.
                     if self.roots.is_exempt(entity) {
-                        let mut offset = Vec3::ZERO.as_dvec3();
-                        for i in 0..3 {
-                            offset[i] = origin_offset[i];
-                        }
-                        inverse.translation = (inverse.matrix3.as_dmat3() * offset
-                            + inverse.translation.as_dvec3())
-                        .as_vec3()
-                        .into();
+                        rebase_exclusion(&mut inverse, origin_offset);
                     }
                     (volume, inverse)
                 }),

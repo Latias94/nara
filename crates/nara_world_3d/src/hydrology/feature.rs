@@ -76,6 +76,8 @@ pub struct HydrologyFeature3d {
     world: Option<WorldId>,
     rivers: Option<QueryState<(Entity, &'static River3d)>>,
     waters: Option<QueryState<Bodies>>,
+    volumes: nara_ecs::CachedQuery<super::ExclusionQuery<'static>>,
+    exclusions: super::Exclusions,
     dormant: crate::gpu::retention::DormantScopes<HydrologyScope>,
     pipelines: Option<DevicePipelines>,
     scopes: BTreeMap<WorldFieldScope, HydrologyScope>,
@@ -86,19 +88,26 @@ struct HydrologyScope {
     scope: WorldFieldScope,
     consumers: Vec<HydrologyView>,
     field: HydrologyField3d,
+    exclusions: Vec<(crate::WaterExclusion3d, nara_core::Affine3A)>,
     content: Option<FieldContent>,
+    texels: Vec<[f32; 4]>,
+    device: HydrologyDeviceState,
+}
+
+#[derive(Default)]
+struct HydrologyDeviceState {
     confirmed: Option<FieldVersion>,
     submitted: Option<FieldVersion>,
     recorded: Option<FieldVersion>,
-    texels: Vec<[f32; 4]>,
     gpu: Option<Producer>,
 }
 
 impl HydrologyScope {
     fn reuses_committed(&self, fingerprint: TextureContent) -> bool {
-        self.confirmed.is_some_and(|version| {
+        self.device.confirmed.is_some_and(|version| {
             version.fingerprint == fingerprint && version.allocation.is_live()
         }) && self
+            .device
             .submitted
             .is_none_or(|version| version.fingerprint == fingerprint)
     }
@@ -172,7 +181,18 @@ impl RenderFeature3d for HydrologyFeature3d {
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
-        let environment = EnvironmentSnapshot3d::capture(world).current(0.0);
+        let environment = EnvironmentSnapshot3d::capture(world)
+            .current(crate::gpu::virtual_elapsed(world, frames));
+        self.exclusions.capture(
+            self.volumes.iter(world),
+            world.get_resource::<nara_render_data::CameraPresentationPoses>(),
+        );
+        self.exclusions.active.sort_unstable_by_key(|row| row.0);
+        for (entity, _, inverse, _) in &mut self.exclusions.active {
+            if nara_scene::spatial::is_origin_exempt(world, *entity) {
+                super::rebase_exclusion(inverse, origin.accumulated_offset);
+            }
+        }
         let mut rivers: Vec<_> = self
             .rivers
             .iter()
@@ -212,6 +232,13 @@ impl RenderFeature3d for HydrologyFeature3d {
                         .iter()
                         .filter(|(e, w, ..)| sees(*e, w.render_layers))
                         .map(|(e, ..)| *e),
+                )
+                .chain(
+                    self.exclusions
+                        .active
+                        .iter()
+                        .filter(|(e, v, ..)| sees(*e, v.render_layers))
+                        .map(|row| row.0),
                 );
             let scope = WorldFieldScope::new(sources, RenderLayers::NONE);
             let field = self.scopes.entry(scope).or_insert_with(|| {
@@ -245,6 +272,14 @@ impl RenderFeature3d for HydrologyFeature3d {
                     )
                 })
                 .collect();
+            field.exclusions.clear();
+            field.exclusions.extend(
+                self.exclusions
+                    .active
+                    .iter()
+                    .filter(|(e, v, ..)| visibility.sees(*e, v.render_layers))
+                    .map(|(_, volume, inverse, _)| (*volume, *inverse)),
+            );
             field.rebuild(rivers, waters, environment, origin);
         }
     }
@@ -288,7 +323,9 @@ impl RenderFeature3d for HydrologyFeature3d {
     fn clear_caches(&mut self) {
         self.pipelines = None;
         self.dormant = Default::default();
-        self.scopes.clear();
+        for scope in self.scopes.values_mut() {
+            scope.device = HydrologyDeviceState::default();
+        }
     }
 }
 
@@ -303,6 +340,19 @@ impl HydrologyScope {
         let last_content = self.content.take();
         let mut hash = DefaultHasher::new();
         hash_environment(&mut hash, environment);
+        self.exclusions.len().hash(&mut hash);
+        if !self.exclusions.is_empty() {
+            origin.accumulated_offset.map(f64::to_bits).hash(&mut hash);
+            for (volume, inverse) in &self.exclusions {
+                std::mem::discriminant(&volume.shape).hash(&mut hash);
+                volume
+                    .half_extents()
+                    .map(|v| v.to_array().map(f32::to_bits))
+                    .hash(&mut hash);
+                volume.render_layers.bits().hash(&mut hash);
+                inverse.to_cols_array().map(f32::to_bits).hash(&mut hash);
+            }
+        }
         rivers.len().hash(&mut hash);
         for (_, river) in &rivers {
             river.render_layers.bits().hash(&mut hash);
@@ -393,12 +443,15 @@ impl HydrologyScope {
             self.content = last_content;
             return;
         }
-        let flat_ocean = rivers.is_empty()
+        let flat_ocean = self.exclusions.is_empty()
+            && rivers.is_empty()
             && matches!(bodies.as_slice(), [body]
             if body.water.infinite_ocean
                 && body.world_from_local.matrix3 == nara_core::Affine3A::IDENTITY.matrix3);
         self.field
             .rebuild(rivers.iter().map(|(_, river)| *river), bodies, environment);
+        self.field
+            .set_exclusions(origin.accumulated_offset, self.exclusions.iter().copied());
         if let Some([[min_x, min_z], [max_x, max_z]]) = self.field.river_bounds() {
             let y = rivers
                 .iter()
@@ -473,13 +526,14 @@ impl HydrologyScope {
         }
         let previous = pass.previous(self.scope.key(KEY))?;
         let previous_id = previous.and_then(|field| field.texture.allocation_id);
-        self.confirmed = [self.submitted.take(), self.confirmed]
+        self.device.confirmed = [self.device.submitted.take(), self.device.confirmed]
             .into_iter()
             .flatten()
             .find(|version| Some(version.allocation) == previous_id);
         let dst = pass.write(self.scope.key(KEY))?;
         let allocation = dst.allocation_id.ok_or(WgpuRenderError::DeviceLost)?;
         let copy = self
+            .device
             .confirmed
             .is_some_and(|version| version.fingerprint == content.fingerprint);
         if copy {
@@ -499,7 +553,7 @@ impl HydrologyScope {
             self.update_texture(pass, content, pipelines)?;
         }
         pass.publish_write(self.scope.key(KEY), &[0])?;
-        self.recorded = Some(FieldVersion {
+        self.device.recorded = Some(FieldVersion {
             fingerprint: content.fingerprint,
             allocation,
         });
@@ -507,8 +561,8 @@ impl HydrologyScope {
     }
 
     fn finish(&mut self, submitted: bool) {
-        if let Some(recorded) = self.recorded.take().filter(|_| submitted) {
-            self.submitted = Some(recorded);
+        if let Some(recorded) = self.device.recorded.take().filter(|_| submitted) {
+            self.device.submitted = Some(recorded);
         }
     }
 
@@ -569,10 +623,10 @@ impl HydrologyScope {
             *pipelines = Some(DevicePipelines::new(pass, epoch));
         }
         let pipelines = pipelines.as_ref().unwrap();
-        if self.gpu.as_ref().is_none_or(|p| p.epoch != epoch) {
-            self.gpu = Some(Producer::new(pass, epoch)?);
+        if self.device.gpu.as_ref().is_none_or(|p| p.epoch != epoch) {
+            self.device.gpu = Some(Producer::new(pass, epoch)?);
         }
-        let state = self.gpu.as_mut().unwrap();
+        let state = self.device.gpu.as_mut().unwrap();
         let source = pass.upload_buffer(
             LABEL,
             wgpu::BufferUsages::COPY_SRC,

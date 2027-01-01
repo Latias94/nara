@@ -19,9 +19,7 @@ impl DetailLayer3d {
     /// Canonical representation for material caching and surface packing.
     #[must_use]
     pub fn procedural_key(&self) -> [u32; 6] {
-        fn positive(x: f32) -> f32 {
-            if x.is_finite() && x > 0.0 { x } else { 0.0 }
-        }
+        use crate::sanitize::nonneg_finite as positive;
         let mut fields = [0.0; 6];
         let strengths = [
             self.detail_albedo_strength,

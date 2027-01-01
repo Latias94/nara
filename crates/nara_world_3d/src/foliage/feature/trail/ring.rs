@@ -384,8 +384,8 @@ pub(super) fn plan_ring_step(
             curr_cell[1].saturating_sub(prev.committed_cell[1]),
         ]
     };
-    let shift_out_of_range = raw_shift[0].abs() >= i64::from(TRAIL_RESOLUTION)
-        || raw_shift[1].abs() >= i64::from(TRAIL_RESOLUTION);
+    let shift_out_of_range = raw_shift[0].saturating_abs() >= i64::from(TRAIL_RESOLUTION)
+        || raw_shift[1].saturating_abs() >= i64::from(TRAIL_RESOLUTION);
     let effective_reset = base_reset || shift_out_of_range;
     let shift = if effective_reset {
         [0, 0]

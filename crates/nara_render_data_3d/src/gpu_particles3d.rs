@@ -248,6 +248,7 @@ impl GpuParticleEmitter3d {
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
         use crate::validation::{color, require, unit};
         unit("collision_friction", self.collision_friction)?;
+        unit("restitution", self.restitution)?;
         require(
             "lifetime_range",
             self.lifetime_range.is_finite()
@@ -309,7 +310,6 @@ impl GpuParticleEmitter3d {
             ("drag", self.drag),
             ("start_size", self.start_size),
             ("end_size", self.end_size),
-            ("restitution", self.restitution),
             ("soft_depth", self.soft_depth),
             ("aerodynamic_drag", self.aerodynamic_drag),
             ("flutter_lift", self.flutter_lift),
@@ -609,5 +609,19 @@ mod tests {
         let mut playback = world.get_mut::<GpuParticlePlayback>(entity).unwrap();
         assert_eq!(playback.take_burst(TwoD), 4);
         assert_eq!(playback.take_burst(ThreeD), 4);
+    }
+}
+
+#[test]
+fn restitution_matches_the_normalized_collision_response() {
+    for restitution in [-0.1, 1.01, f32::NAN] {
+        assert!(
+            GpuParticleEmitter3d {
+                restitution,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

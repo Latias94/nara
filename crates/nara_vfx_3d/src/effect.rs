@@ -567,8 +567,7 @@ pub(crate) fn sync(
                             columns: def.atlas_grid[0],
                             rows: def.atlas_grid[1],
                             random_frame: false,
-                            frame_rate: (def.atlas_grid[0] * def.atlas_grid[1]) as f32
-                                / def.lifetime[1],
+                            frame_rate: crate::atlas::atlas_rate(def.atlas_grid, def.lifetime[1]),
                         },
                         _ => GpuParticleRenderer3d::Billboard,
                     };

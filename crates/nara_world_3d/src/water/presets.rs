@@ -274,6 +274,7 @@ struct CompiledRiverChannel {
 #[derive(Clone, Debug)]
 pub struct WaterSurfaceSampler3d {
     water: Option<Water3d>,
+    evaluator: Option<nara_render_data_3d::WaterSurfaceEvaluator>,
     transform: Affine3A,
     tide_offset: f32,
     current_velocity: Vec3,
@@ -288,11 +289,20 @@ impl Default for WaterSurfaceSampler3d {
 }
 
 impl WaterSurfaceSampler3d {
+    fn refresh_surface(&mut self) {
+        let transform = Affine3A::from_translation(Vec3::Y * self.tide_offset) * self.transform;
+        self.evaluator = self
+            .water
+            .as_ref()
+            .and_then(|water| water.prepare_surface(transform, self.wind));
+    }
+
     /// Creates a sampler backed by a [`Water3d`] surface placed at the world origin.
     #[must_use]
     pub fn from_water(water: Water3d) -> Self {
         Self {
             water: Some(water),
+            evaluator: water.prepare_surface(Affine3A::IDENTITY, None),
             transform: Affine3A::IDENTITY,
             tide_offset: 0.0,
             current_velocity: Vec3::ZERO,
@@ -312,6 +322,7 @@ impl WaterSurfaceSampler3d {
     pub fn from_river(river: River3d) -> Self {
         Self {
             water: None,
+            evaluator: None,
             transform: Affine3A::IDENTITY,
             tide_offset: 0.0,
             current_velocity: Vec3::ZERO,
@@ -324,8 +335,9 @@ impl WaterSurfaceSampler3d {
     /// Sets the world-from-local affine transform of the primary [`Water3d`] body.
     #[must_use]
     pub fn with_transform(mut self, transform: Affine3A) -> Self {
-        if transform.is_finite() {
+        if transform.is_finite() && self.transform != transform {
             self.transform = transform;
+            self.refresh_surface();
         }
         self
     }
@@ -333,10 +345,11 @@ impl WaterSurfaceSampler3d {
     /// Sets the base Y elevation of the primary [`Water3d`] body without altering rotation or scale.
     #[must_use]
     pub fn with_base_height(mut self, base_height: f32) -> Self {
-        if base_height.is_finite() {
+        if base_height.is_finite() && self.transform.translation.y != base_height {
             let translation = Vec3::from(self.transform.translation);
             self.transform.translation =
                 Vec3::new(translation.x, base_height, translation.z).into();
+            self.refresh_surface();
         }
         self
     }
@@ -344,11 +357,11 @@ impl WaterSurfaceSampler3d {
     /// Applies an additive vertical tide surge offset in world units.
     #[must_use]
     pub fn with_tide_offset(mut self, tide_offset: f32) -> Self {
-        self.tide_offset = if tide_offset.is_finite() {
-            tide_offset
-        } else {
-            0.0
-        };
+        let tide_offset = crate::sanitize::finite(tide_offset, 0.);
+        if self.tide_offset != tide_offset {
+            self.tide_offset = tide_offset;
+            self.refresh_surface();
+        }
         self
     }
 
@@ -366,7 +379,10 @@ impl WaterSurfaceSampler3d {
     /// Supplies [`WorldWind3d`] so FFT spectrum queries match the rendered ocean wind.
     #[must_use]
     pub fn with_wind(mut self, wind: WorldWind3d) -> Self {
-        self.wind = Some(wind);
+        if self.wind != Some(wind) {
+            self.wind = Some(wind);
+            self.refresh_surface();
+        }
         self
     }
 
@@ -414,6 +430,7 @@ impl WaterSurfaceSampler3d {
                 let config = config.sanitized();
                 let wind_speed = if water.use_world_wind {
                     self.wind
+                        .filter(|wind| wind.speed.is_finite())
                         .map_or(config.wind_speed, |wind| wind.speed.clamp(0.0, 80.0))
                 } else {
                     config.wind_speed
@@ -466,7 +483,7 @@ impl WaterSurfaceSampler3d {
             return sample;
         }
         let height = Vec3::from(self.transform.translation).y + self.tide_offset;
-        let query_y = if point.y.is_finite() { point.y } else { height };
+        let query_y = crate::sanitize::finite(point.y, height);
         let submerged = query_y <= height;
         WaterSurfaceSample3d {
             height,
@@ -548,14 +565,10 @@ impl WaterSurfaceSampler3d {
         if !water.has_surface() {
             return None;
         }
-        let effective_transform =
-            Affine3A::from_translation(Vec3::Y * self.tide_offset) * self.transform;
-        let (local_xz, sample) = water.evaluate_surface(
-            effective_transform,
-            Vec2::new(x, z),
-            f64::from(time),
-            self.wind,
-        )?;
+        let (local_xz, sample) = self
+            .evaluator
+            .as_ref()?
+            .evaluate(Vec2::new(x, z), f64::from(time))?;
         if !water.infinite_ocean {
             let half = water.size * 0.5;
             if !local_xz.abs().cmple(half).all() {
@@ -768,5 +781,50 @@ mod tests {
         assert!(ocean_sample.height.is_finite());
         assert!(ocean_sample.normal.is_normalized() && ocean_sample.normal.y > 0.0);
         assert!(ocean_sample.submerged);
+    }
+}
+
+#[test]
+fn ocean_crest_ignores_invalid_wind() {
+    let mut water = WaterPreset3d::OpenOcean.water();
+    water.use_world_wind = true;
+    let sampler = WaterSurfaceSampler3d::from_water(water);
+    let expected = sampler.max_crest_height();
+    assert!(expected > 0.);
+    assert_eq!(
+        sampler
+            .with_wind(WorldWind3d {
+                speed: f32::NAN,
+                ..Default::default()
+            })
+            .max_crest_height(),
+        expected
+    );
+}
+
+#[test]
+fn fft_sampler_refreshes_when_placement_or_wind_changes() {
+    let water = WaterPreset3d::OpenOcean.water();
+    let wind = WorldWind3d {
+        speed: 7.,
+        ..Default::default()
+    };
+    let sampler = WaterSurfaceSampler3d::from_water(water)
+        .with_transform(Affine3A::from_translation(Vec3::X * -8192.))
+        .with_base_height(3.)
+        .with_tide_offset(0.5)
+        .with_wind(wind);
+    let reference = water
+        .prepare_surface(
+            Affine3A::from_translation(Vec3::new(-8192., 3.5, 0.)),
+            Some(wind),
+        )
+        .unwrap();
+    for i in 0..20 {
+        let xz = Vec2::new(i as f32 * 0.03, -1.25);
+        let sample = sampler.sample(xz.x, 0., xz.y, 1.5).unwrap();
+        let expected = reference.evaluate(xz, 1.5).unwrap().1;
+        assert_eq!(sample.height, expected.height);
+        assert!(sample.normal.distance(expected.normal) < 1e-6);
     }
 }

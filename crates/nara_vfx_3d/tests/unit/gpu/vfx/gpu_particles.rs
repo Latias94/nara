@@ -1322,7 +1322,7 @@ fn particle_prewarm_uses_one_physical_pipeline_per_cold_dispatch() {
             ));
         }
     }
-    let state = particles.gpu.as_ref().unwrap();
+    let state = particles.device.gpu.as_ref().unwrap();
     assert_eq!(state.draws.len(), 20);
     assert!(state.emitters.is_empty() && state.events.is_empty());
     assert_eq!(particles.capture, 0);
@@ -2990,8 +2990,8 @@ fn visible_set_rejection_leaves_base_fields_and_budget_untouched() {
                 particles.emitters[particles.admission[1].index].entity,
                 scene.through
             );
-            assert!(particles.draws.is_empty());
-            assert!(particles.gpu.is_none());
+            assert!(particles.device.draws.is_empty());
+            assert!(particles.device.gpu.is_none());
             assert!(particles.saved_budget.is_none());
         }
         renderer.check_errors().unwrap();
@@ -3007,7 +3007,7 @@ fn visible_set_rejection_leaves_base_fields_and_budget_untouched() {
             .render_frame(scene.app.world(), &frame, &[])
             .unwrap();
         let particles = probe.0.lock().unwrap();
-        let state = particles.gpu.as_ref().unwrap();
+        let state = particles.device.gpu.as_ref().unwrap();
         assert!(state.fields.is_some());
         assert_eq!(state.emitters.len(), 2);
     }
@@ -3058,7 +3058,7 @@ impl Harness {
         self.renderer
             .render_frame(scene.app.world(), &frame, &[])
             .unwrap();
-        self.probe.0.lock().unwrap().draws.len()
+        self.probe.0.lock().unwrap().device.draws.len()
     }
     fn drain(&mut self) {
         self.gpu
@@ -3068,7 +3068,7 @@ impl Harness {
         self.renderer.poll_gpu().unwrap();
     }
     fn inspect<T>(&self, read: impl FnOnce(&DeviceParticles) -> T) -> T {
-        read(self.probe.0.lock().unwrap().gpu.as_ref().unwrap())
+        read(self.probe.0.lock().unwrap().device.gpu.as_ref().unwrap())
     }
 }
 
@@ -3105,8 +3105,17 @@ mod noop_budget {
     fn particle_mask_demand_tracks_reactive_layers_without_suppressing_color() {
         let mut scene = small_scene();
         let mut replay = crate::gpu::vfx::ReactiveReplay::default();
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .insert_resource(StaticSdfVolume3d {
+                dimensions: [1; 3],
+                samples: vec![0].into(),
+                world_to_uv: nara_core::Mat4::IDENTITY,
+            });
         let mut particles = GpuParticles::with_replay(&replay);
-        assert!(Arc::ptr_eq(&particles.masks, &replay.particles));
+        assert!(Arc::ptr_eq(&particles.masks, &replay.device.particles));
         assert!(
             !particles
                 .descriptor()
@@ -3130,6 +3139,8 @@ mod noop_budget {
             let frames: Vec<_> = batch.packets().iter().collect();
             replay.extract(scene.app.world(), &frames);
             particles.extract(scene.app.world(), &frames);
+            particles.clear_caches();
+            assert!(particles.interactions.sdf.is_some());
             let views = scene.views.as_slice();
             assert!(particles.is_active_for_view(&views[0]));
             assert_eq!(replay.is_active_for_view(&views[0]), reactive);
@@ -3244,7 +3255,7 @@ mod noop_budget {
             assert_eq!(harness.draw(&mut scene, cap), 1);
             harness.drain();
             let state = harness.probe.0.lock().unwrap();
-            let gpu = state.gpu.as_ref().unwrap();
+            let gpu = state.device.gpu.as_ref().unwrap();
             assert_eq!(gpu.budget.used(), cap);
             assert!(gpu.emitters[&scene.bounce].trail.is_none());
             assert_eq!(state.masks.len(), 2);
@@ -3278,7 +3289,7 @@ mod noop_budget {
             for view in scene.views.as_slice() {
                 assert_eq!(state.masks.count(&view.id), 1);
             }
-            let gpu = state.gpu.as_ref().unwrap();
+            let gpu = state.device.gpu.as_ref().unwrap();
             assert!(gpu.budget.used() <= cap);
             assert!(
                 gpu.emitters[&scene.bounce]
@@ -3487,7 +3498,7 @@ mod gpu_particles_budget {
         assert_eq!(harness.draw(&mut scene, 1 << 20), 1);
         {
             let state = harness.probe.0.lock().unwrap();
-            assert!(state.draws[0].mesh.is_none());
+            assert!(state.device.draws[0].mesh.is_none());
             assert!(state.degraded.contains(&scene.bounce));
         }
         harness.inspect(|gpu| {
@@ -3495,7 +3506,11 @@ mod gpu_particles_budget {
             assert!(gpu.budget.used() <= 1 << 20);
         });
         assert_eq!(harness.draw(&mut scene, 2 << 20), 1);
-        assert!(harness.probe.0.lock().unwrap().draws[0].mesh.is_some());
+        assert!(
+            harness.probe.0.lock().unwrap().device.draws[0]
+                .mesh
+                .is_some()
+        );
         harness.inspect(|gpu| {
             assert_eq!(gpu.compact_indices.len(), 1);
             assert!((1_200_000..=2 << 20).contains(&gpu.budget.used()));

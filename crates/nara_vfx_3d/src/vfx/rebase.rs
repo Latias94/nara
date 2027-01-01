@@ -92,7 +92,7 @@ fn rebase_interactions(
     }
 }
 #[cfg(feature = "wgpu")]
-pub(crate) use gpu::ParticleOrigin;
+pub(crate) use gpu::{ParticleOrigin, SdfBasis};
 #[cfg(feature = "wgpu")]
 mod gpu {
     use nara_app::{App, PluginError};
@@ -117,6 +117,7 @@ mod gpu {
 
     pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<ParticleOrigins>()?
+            .init_resource::<SdfRebase>()?
             .add_systems(
                 nara_app::CoreStage::PostUpdate,
                 prune_removed
@@ -196,13 +197,72 @@ mod gpu {
             }
         }
     }
+    // Keep the public matrix in the current local frame, but never feed its rounded
+    // translation back into a subsequent rebase or a relative GPU transform.
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct SdfBasis {
+        original: nara_core::Mat4,
+        offset: [f64; 3],
+    }
+    impl SdfBasis {
+        pub(crate) fn capture(world: &World, volume: &crate::StaticSdfVolume3d) -> Self {
+            world
+                .get_resource::<SdfRebase>()
+                .map_or_else(|| Self::new(volume), |state| state.basis_for(volume))
+        }
+        fn new(volume: &crate::StaticSdfVolume3d) -> Self {
+            Self {
+                original: volume.world_to_uv,
+                offset: [0.; 3],
+            }
+        }
+        pub(crate) fn relative(self, origin: nara_core::Vec3) -> nara_core::Mat4 {
+            let mut translation = origin.as_dvec3();
+            for i in 0..3 {
+                translation[i] += self.offset[i];
+            }
+            let mut matrix = self.original.as_dmat4();
+            matrix.w_axis = matrix * translation.extend(1.);
+            matrix.as_mat4()
+        }
+    }
+
+    #[derive(Resource, Default)]
+    struct SdfRebase {
+        basis: SdfBasis,
+        published: Option<(std::sync::Weak<[u16]>, nara_core::Mat4)>,
+    }
+    impl SdfRebase {
+        fn basis_for(&self, volume: &crate::StaticSdfVolume3d) -> SdfBasis {
+            if self.published.as_ref().is_some_and(|(samples, matrix)| {
+                *matrix == volume.world_to_uv
+                    && samples.ptr_eq(&std::sync::Arc::downgrade(&volume.samples))
+            }) {
+                self.basis
+            } else {
+                SdfBasis::new(volume)
+            }
+        }
+    }
     fn rebase_sdf(
         event: Res<WorldOriginRebaseEvent>,
         sdf: Option<ResMut<crate::StaticSdfVolume3d>>,
+        mut state: ResMut<SdfRebase>,
     ) {
-        if let Some(mut volume) = sdf {
-            volume.world_to_uv *= nara_core::Mat4::from_translation(event.delta);
+        let Some(mut volume) = sdf else {
+            state.published = None;
+            return;
+        };
+        let mut basis = state.basis_for(&volume);
+        for (axis, delta) in basis.offset.iter_mut().zip(event.delta.to_array()) {
+            *axis += f64::from(delta);
         }
+        volume.world_to_uv = basis.relative(nara_core::Vec3::ZERO);
+        state.basis = basis;
+        state.published = Some((
+            std::sync::Arc::downgrade(&volume.samples),
+            volume.world_to_uv,
+        ));
     }
     #[cfg(test)]
     mod tests {
@@ -215,6 +275,41 @@ mod gpu {
         };
 
         use super::*;
+
+        #[test]
+        fn sdf_survives_twenty_large_origin_round_trips() {
+            let mut app = App::new();
+            app.add_plugin(SpatialPlugin).unwrap();
+            crate::vfx::install(&mut app).unwrap();
+            let world = app.world_mut().unwrap();
+            let anchor = world.spawn(FloatingOrigin3d).id();
+            let uv = Vec3::new(0.375, 0.25, 0.5);
+            world.insert_resource(crate::StaticSdfVolume3d {
+                dimensions: [1; 3],
+                samples: vec![0].into(),
+                world_to_uv: nara_core::Mat4::from_translation(uv),
+            });
+            for _ in 0..20 {
+                for shift in [16_777_216., -16_777_216.] {
+                    app.world_mut()
+                        .unwrap()
+                        .get_mut::<Transform>(anchor)
+                        .unwrap()
+                        .translation = Vec3::X * shift;
+                    app.update_with_delta(Duration::from_millis(50)).unwrap();
+                    let volume = app.world().resource::<crate::StaticSdfVolume3d>();
+                    let local = if shift > 0. { -shift } else { 0. };
+                    let relative = SdfBasis::capture(app.world(), volume).relative(Vec3::X * local);
+                    assert!(relative.transform_point3(Vec3::ZERO).distance(uv) < 1e-6);
+                }
+                let actual = app
+                    .world()
+                    .resource::<crate::StaticSdfVolume3d>()
+                    .world_to_uv
+                    .transform_point3(Vec3::ZERO);
+                assert!(actual.distance(uv) < 1e-6);
+            }
+        }
 
         #[test]
         fn particle_basis_accumulates_observed_rebases_and_survives_domain_changes() {

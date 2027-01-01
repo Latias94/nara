@@ -525,12 +525,12 @@ impl EventQueue {
 impl GpuParticles {
     pub(super) fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
         if target.is_none() && !submitted {
-            self.draws.clear();
-            self.dispatches.clear();
+            self.device.draws.clear();
+            self.device.dispatches.clear();
             self.masks.clear();
         }
         let matches = |candidate| target.is_none_or(|target| candidate == target);
-        if let Some(gpu) = &mut self.gpu {
+        if let Some(gpu) = &mut self.device.gpu {
             if !submitted {
                 gpu.scratch.remaining_base = None;
             }
