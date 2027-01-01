@@ -204,15 +204,41 @@ fn malformed_trimesh_sources_are_component_errors_not_unsupported_shapes() {
         vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Z],
         ..Default::default()
     };
-    source.indices.0.extend([0, 1, 2, 0]);
+    use nara_reflect::{ComponentValue, SchemaValue};
+    source.indices.0.extend([0, 1, 2]);
     let mut bad_indices = row(1);
+    let mut extraneous_mesh = row(2);
     bad_indices.set(&source).unwrap();
+    extraneous_mesh.set(&source).unwrap();
+    // The typed setter rejects malformed geometry. Corrupt the persisted fields
+    // directly to exercise the independent scene reader as well.
+    let corrupt = |entity: &mut SceneEntity, field: &str, value| {
+        let id = ComponentTypeId::new(Collider3dSource::COMPONENT_ID);
+        let Some(ComponentValue::Map(fields)) = entity.components.get_mut(&id).unwrap().value_mut()
+        else {
+            panic!("expected collider fields")
+        };
+        fields.insert(field.into(), value);
+    };
+    source.indices.0.push(0);
+    assert!(matches!(
+        bad_indices.set(&source),
+        Err(SceneComponentError::Codec(_))
+    ));
+    corrupt(
+        &mut bad_indices,
+        "indices",
+        source.indices.encode().unwrap(),
+    );
     source.indices.0.pop();
     source.mesh = Some(AssetProductRef::primary(
         "0193f300-657f-7000-8000-000000000042".parse().unwrap(),
     ));
-    let mut extraneous_mesh = row(2);
-    extraneous_mesh.set(&source).unwrap();
+    assert!(matches!(
+        extraneous_mesh.set(&source),
+        Err(SceneComponentError::Codec(_))
+    ));
+    corrupt(&mut extraneous_mesh, "mesh", source.mesh.encode().unwrap());
 
     for invalid in [bad_indices, extraneous_mesh] {
         let invalid_id = invalid.id;
@@ -748,4 +774,37 @@ fn missing_model_obstacle_dependency_fails_with_source_path_and_rolls_back() {
     );
     assert_eq!(geometry.vertices, before.vertices);
     assert_eq!(geometry.indices, before.indices);
+}
+
+#[test]
+fn empty_and_line_only_models_add_no_compound_geometry() {
+    use nara_asset::model::{Indices, MeshTopology};
+    let (_, model, mesh, _, mut resolver) = wall_model_fixture();
+    resolver.hulls.clear();
+    let lines = MeshAsset::from_streams(
+        vec![Vec3::ZERO, Vec3::X],
+        Indices::U32(vec![0, 1]),
+        MeshAttributes::default(),
+        MeshTopology::LineList,
+        vec![],
+    )
+    .unwrap();
+    resolver.meshes.insert(mesh, Arc::new(lines));
+    let document = scene([model_entity(2, model, "convex_hull_set")]);
+    for empty in [false, true] {
+        if empty {
+            let mut node = resolver.models[&model].nodes()[0].clone();
+            node.primitives.clear();
+            resolver
+                .models
+                .insert(model, Arc::new(ModelAsset::new(vec![node]).unwrap()));
+        }
+        let mut geometry = super::obstacle();
+        let before = geometry.clone();
+        geometry
+            .extend_scene_document_with(&document, &mut resolver)
+            .unwrap();
+        assert_eq!(geometry.vertices, before.vertices);
+        assert_eq!(geometry.indices, before.indices);
+    }
 }

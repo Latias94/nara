@@ -42,16 +42,22 @@ struct State {
     corrupt: bool,
     edit: bool,
     stale: bool,
-    unlocks: BTreeSet<AchievementKey>,
+    unlocks: BTreeSet<(u64, AchievementKey)>,
     attempts: u64,
     cloud: BTreeMap<(u64, String), RemoteObject>,
     presence: BTreeMap<String, String>,
 }
 impl State {
+    fn next_callback_key(&mut self) -> (u64, u64) {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .expect("mock callback sequence exhausted");
+        (self.now.saturating_add(self.delay), self.sequence)
+    }
     fn schedule(&mut self, event: Callback) {
-        self.sequence += 1;
-        self.events
-            .insert((self.now.saturating_add(self.delay), self.sequence), event);
+        let key = self.next_callback_key();
+        self.events.insert(key, event);
     }
     fn reply(
         &mut self,
@@ -101,7 +107,8 @@ impl MockPlatformAdapter {
         self.state.borrow().attempts
     }
     pub fn logical_unlocks(&self, key: &AchievementKey) -> u64 {
-        u64::from(self.state.borrow().unlocks.contains(key))
+        let state = self.state.borrow();
+        u64::from(state.unlocks.contains(&(state.generation, key.clone())))
     }
     pub fn latest_presence(&self, user: &str) -> Option<String> {
         self.state.borrow().presence.get(user).cloned()
@@ -124,8 +131,7 @@ impl MockPlatformAdapter {
             OverlayOpened => s.schedule(Callback::Overlay(g, true)),
             OverlayClosed => s.schedule(Callback::Overlay(g, false)),
             InviteReceived(r) => {
-                s.sequence += 1;
-                let index = (s.now.saturating_add(s.delay), s.sequence);
+                let index = s.next_callback_key();
                 s.invites.insert(index, (g, r));
             }
         }
@@ -140,22 +146,27 @@ impl PlatformEventSource for MockPlatformAdapter {
         let mut state = self.state.borrow_mut();
         // Preserve due order within each queue without charging blocked invites.
         while sink.remaining() > 0
-            && state
-                .events
-                .first_key_value()
-                .is_some_and(|((due, _), _)| *due <= state.now)
+            && let Some(((due, _), callback)) = state.events.first_key_value()
+            && *due <= state.now
         {
-            match state.events.pop_first().expect("due callback").1 {
-                Callback::Complete(id, r) => sink.complete(id, r)?,
-                Callback::Overlay(g, open) => sink.overlay(g, "player".into(), open)?,
+            let result = match callback {
+                Callback::Complete(id, r) => sink.complete(id.clone(), r.clone()),
+                Callback::Overlay(g, open) => sink.overlay(*g, "player".into(), *open),
+            };
+            if result != Err(PlatformError::QueueFull) {
+                state.events.pop_first();
             }
+            result?;
         }
-        while let Some(((due, _), (generation, _))) = state.invites.first_key_value()
+        while let Some(((due, _), (generation, request))) = state.invites.first_key_value()
             && *due <= state.now
             && sink.can_accept_join(*generation)
         {
-            let (_, (g, r)) = state.invites.pop_first().expect("due invite");
-            sink.join(g, r)?;
+            let result = sink.join(*generation, request.clone());
+            if result != Err(PlatformError::QueueFull) {
+                state.invites.pop_first();
+            }
+            result?;
         }
         Ok(())
     }
@@ -206,14 +217,14 @@ impl UserIdentityService for MockPlatformAdapter {
 impl AchievementService for MockPlatformAdapter {
     fn unlock(&mut self, id: PlatformRequestId, key: AchievementKey) -> Result<(), PlatformError> {
         let mut s = self.state.borrow_mut();
-        s.attempts += 1;
-        s.unlocks.insert(key);
+        s.attempts = s.attempts.saturating_add(1);
+        s.unlocks.insert((id.account_generation, key));
         s.reply(id, Ok(PlatformResponse::Unlocked(true)));
         Ok(())
     }
     fn query(&mut self, id: PlatformRequestId, key: AchievementKey) -> Result<(), PlatformError> {
         let mut s = self.state.borrow_mut();
-        let unlocked = s.unlocks.contains(&key);
+        let unlocked = s.unlocks.contains(&(id.account_generation, key));
         s.reply(id, Ok(PlatformResponse::Unlocked(unlocked)));
         Ok(())
     }
@@ -250,8 +261,8 @@ impl CloudStorageService for MockPlatformAdapter {
                     .get(&(generation, slot))
                     .map(|(v, b)| (Some(v.to_string()), b.clone()))
                     .unwrap_or_default();
-                if std::mem::take(&mut s.corrupt)
-                    && let Some(b) = &mut bytes
+                if let Some(b) = &mut bytes
+                    && std::mem::take(&mut s.corrupt)
                 {
                     b.push(0xff)
                 }
@@ -265,14 +276,17 @@ impl CloudStorageService for MockPlatformAdapter {
                 let key = (generation, slot);
                 if std::mem::take(&mut s.edit) {
                     let v = s.cloud.entry(key.clone()).or_default();
-                    v.0 += 1;
+                    v.0 = v.0.checked_add(1).ok_or(PlatformError::SequenceExhausted)?;
                     v.1 = Some(b"remote edit".to_vec())
                 }
                 let current = s.cloud.get(&key).map(|(v, _)| *v);
                 if current.map(|v| v.to_string()) != expected_etag {
                     Err(PlatformError::Conflict)
                 } else {
-                    let v = current.unwrap_or_default() + 1;
+                    let v = current
+                        .unwrap_or_default()
+                        .checked_add(1)
+                        .ok_or(PlatformError::SequenceExhausted)?;
                     s.cloud.insert(key, (v, bytes));
                     Ok(PlatformResponse::Cloud {
                         etag: Some(v.to_string()),
@@ -283,5 +297,34 @@ impl CloudStorageService for MockPlatformAdapter {
         };
         s.reply(id, reply);
         Ok(())
+    }
+}
+
+#[test]
+fn exhausted_cloud_versions_cannot_wrap_or_replace_the_payload() {
+    let mut mock = MockPlatformAdapter::new("store");
+    let key = (0, "save".to_owned());
+    let object = (u64::MAX, Some(vec![1]));
+    mock.state
+        .borrow_mut()
+        .cloud
+        .insert(key.clone(), object.clone());
+    for edit in [false, true] {
+        if edit {
+            mock.inject(MockFault::ConcurrentCloudEdit);
+        }
+        let request = CloudRequest::Put {
+            slot: key.1.clone(),
+            expected_etag: Some(u64::MAX.to_string()),
+            bytes: Some(vec![2]),
+        };
+        let id = PlatformCommands::default()
+            .try_push("store", 0, PlatformCommand::Cloud(request.clone()))
+            .unwrap();
+        assert_eq!(
+            mock.submit(id, request),
+            Err(PlatformError::SequenceExhausted)
+        );
+        assert_eq!(mock.state.borrow().cloud[&key], object);
     }
 }

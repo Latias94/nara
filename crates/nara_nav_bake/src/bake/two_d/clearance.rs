@@ -253,6 +253,18 @@ pub(super) fn validate_contours(
     contours: &[Contour],
     edges: &RTree<Edge>,
 ) -> Result<(), NavBake2dError> {
+    validate_boundaries(contours, edges, &[], |_, _| {})
+}
+
+/// Before union, rectangles may overlap each other. All other boundaries must
+/// already be simple and alternate between walkable domains and holes.
+pub(super) fn validate_boundaries(
+    contours: &[Contour],
+    edges: &RTree<Edge>,
+    rectangles: &[bool],
+    mut assign: impl FnMut(usize, usize),
+) -> Result<(), NavBake2dError> {
+    let rectangle = |index: usize| rectangles.get(index).copied().unwrap_or(false);
     for contour in contours {
         let origin = contour.vertices[0];
         let baseline = contour.vertices[1];
@@ -264,7 +276,9 @@ pub(super) fn validate_contours(
             return Err(NavBake2dError::DegenerateContour(contour.id));
         }
     }
-    for edge in edges.iter() {
+    // A rectangle is simple by construction. Query only from fixed edges so
+    // dense groups of overlapping rectangles never compare every pair.
+    for edge in edges.iter().filter(|e| !rectangle(e.contour)) {
         let contour = &contours[edge.contour];
         let count = contour.vertices.len();
         let next_side = (edge.side + 1) % count;
@@ -273,7 +287,8 @@ pub(super) fn validate_contours(
             return Err(NavBake2dError::SelfIntersectingContour(contour.id));
         }
         for other in edges.locate_in_envelope_intersecting(edge.envelope()) {
-            if (edge.contour, edge.side) >= (other.contour, other.side) {
+            if !rectangle(other.contour) && (edge.contour, edge.side) >= (other.contour, other.side)
+            {
                 continue;
             }
             let other_id = contours[other.contour].id;
@@ -294,6 +309,15 @@ pub(super) fn validate_contours(
         }
     }
 
+    let fixed = (!rectangles.is_empty()).then(|| {
+        RTree::bulk_load(
+            edges
+                .iter()
+                .filter(|e| !rectangle(e.contour))
+                .copied()
+                .collect(),
+        )
+    });
     let mut inside = BTreeSet::new();
     for (index, contour) in contours.iter().enumerate() {
         if contour.winding() == 0.0 {
@@ -302,31 +326,35 @@ pub(super) fn validate_contours(
         if !contour.id.is_boundary() {
             continue;
         }
+        // Once crossings and shared edges are excluded, the entire ring is
+        // in the same domain as the interior of any one of its sides.
+        let boundary = if rectangle(index) {
+            fixed.as_ref().unwrap_or(edges)
+        } else {
+            edges
+        };
         containing_contours(
-            edges,
+            boundary,
             contour.vertices[0].midpoint(contour.vertices[1]),
             &mut inside,
         );
         inside.remove(&index);
-        let enclosing = |walkable| {
-            inside.iter().copied().filter(move |&other| {
-                let id = contours[other].id;
-                id.is_boundary() && matches!(id, NavBake2dContour::Walkable(_)) == walkable
-            })
-        };
-        let walkable = enclosing(true).count();
-        let holes = enclosing(false).count();
-        if let NavBake2dContour::Hole(hole) = contour.id
-            && walkable == 0
-        {
-            return Err(NavBake2dError::InvalidHole(hole));
-        }
-        if walkable != holes + usize::from(matches!(contour.id, NavBake2dContour::Hole(_))) {
-            let other = enclosing(walkable > holes).next().unwrap();
-            return Err(NavBake2dError::OverlappingBoundaries {
-                first: contour.id,
-                second: contours[other].id,
-            });
+        let parent = inside
+            .iter()
+            .copied()
+            .filter(|&i| contours[i].id.is_boundary())
+            .min_by(|&a, &b| contours[a].area_size().total_cmp(&contours[b].area_size()));
+        use NavBake2dContour::{Hole, Walkable};
+        match (contour.id, parent.map(|i| contours[i].id)) {
+            (Hole(hole), None) => return Err(NavBake2dError::InvalidHole(hole)),
+            (Hole(hole), Some(Walkable(domain))) => assign(hole, domain),
+            (Hole(_), Some(other @ Hole(_))) | (Walkable(_), Some(other @ Walkable(_))) => {
+                return Err(NavBake2dError::OverlappingBoundaries {
+                    first: contour.id,
+                    second: other,
+                });
+            }
+            _ => {}
         }
     }
     Ok(())

@@ -446,6 +446,8 @@ fn zero_radius_keeps_physical_walls_and_zero_climb_stays_zero_in_voxels() {
     };
     let mesh = bake_nav_mesh_from_heightfield(&field, Transform::IDENTITY, settings).unwrap();
     assert_eq!(mesh.agent_profile().max_climb() as f32, 0.);
+    assert_eq!(mesh.agent_profile().max_climb(), 0.0);
+    assert!(mesh.agent_profile().max_climb().is_sign_positive());
     assert_eq!(
         mesh.wall_clearance(),
         WallClearanceConvention::SolidBoundary

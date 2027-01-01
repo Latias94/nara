@@ -895,3 +895,5 @@ fn dispatch_binds_after_service_lookup() {
         assert_eq!(adapter.0.logical_unlocks(&key()), 0);
     }
 }
+
+mod contracts;

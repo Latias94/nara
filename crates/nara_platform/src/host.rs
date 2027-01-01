@@ -1,5 +1,10 @@
 use crate::*;
-use std::{collections::BTreeMap, marker::PhantomData, rc::Rc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
+    rc::Rc,
+    time::Duration,
+};
 #[derive(Clone, Copy, Debug)]
 pub struct PlatformPollBudget {
     pub max_events: usize,
@@ -25,19 +30,30 @@ pub struct PlatformStats {
 #[derive(PartialEq, Eq)]
 enum FlightKind {
     Other,
-    CloudGet,
+    CloudGet(String),
     CloudPut(String),
+}
+impl FlightKind {
+    fn slot(&self) -> Option<&str> {
+        match self {
+            Self::CloudGet(slot) | Self::CloudPut(slot) => Some(slot),
+            Self::Other => None,
+        }
+    }
 }
 #[derive(Default)]
 pub(crate) struct Queues {
     capacity: usize,
-    // Each accepted request owns a future completion slot. Cloud writes additionally own a slot lock.
+    // Each accepted request owns a future completion slot. Cloud requests additionally own a slot lock.
     flights: BTreeMap<PlatformRequestId, FlightKind>,
     pub(crate) accounts: BTreeMap<String, std::sync::Arc<crate::lobby::Account>>,
     pub(crate) ingress: PlatformIngress,
     pub(crate) stats: PlatformStats,
 }
 impl Queues {
+    pub(crate) fn has_flight(&self, id: &PlatformRequestId) -> bool {
+        self.flights.contains_key(id)
+    }
     pub(crate) fn full(&self) -> bool {
         self.flights.len() + self.ingress.depth() >= self.capacity
     }
@@ -119,7 +135,7 @@ impl PlatformHost {
     }
     pub fn register(&mut self, mut adapter: Box<dyn PlatformAdapter>) -> Result<(), PlatformError> {
         let p = adapter.provider();
-        if p.is_empty() || p.len() > 256 {
+        if !valid_identifier(&p) {
             return Err(PlatformError::InvalidAdapter);
         }
         if self.adapters.contains_key(&p) {
@@ -156,18 +172,17 @@ impl PlatformHost {
     /// Move completions only into empty ECS capacity. Overlay state is always projected.
     pub fn stage_ingress(&mut self, into: &mut PlatformIngress) {
         for (provider, adapter) in &self.adapters {
+            let Some(snapshot) = self.snapshot.0.get_mut(provider) else {
+                continue;
+            };
             let generation = adapter.account_generation();
             self.queues
                 .synchronize(provider, generation, adapter.as_ref());
-            if self.snapshot.get(provider).account_generation != generation {
-                // No capabilities from the previous account survive projection.
-                self.snapshot.0.insert(
-                    provider.clone(),
-                    ProviderCapabilities {
-                        account_generation: generation,
-                        ..Default::default()
-                    },
-                );
+            if snapshot.account_generation != generation {
+                *snapshot = ProviderCapabilities {
+                    account_generation: generation,
+                    ..Default::default()
+                };
             }
         }
         self.queues.ingress.validate();
@@ -182,51 +197,70 @@ impl PlatformHost {
             .extend(self.queues.ingress.events.drain(..count));
     }
     pub fn dispatch_commands(&mut self, commands: &mut PlatformCommands, limit: usize) -> usize {
+        let mut blocked_cloud_slots: BTreeSet<_> = self
+            .queues
+            .flights
+            .iter()
+            .filter_map(|(id, kind)| {
+                kind.slot()
+                    .map(|slot| (id.provider_id.clone(), slot.to_owned()))
+            })
+            .collect();
+        let mut cloud_count = blocked_cloud_slots.len();
         let mut dispatched = 0;
-        for _ in 0..commands.depth().min(limit) {
+        let mut cursor = 0;
+        while dispatched < limit && cursor < commands.depth() {
             if self.queues.full() {
                 self.queues.stats.backpressure += 1;
                 break;
             }
-            let (id, command) = commands.pending.pop_front().expect("bounded by depth");
+            let (id, command) = &commands.pending[cursor];
+            let snapshot = self.snapshot.0.get(&id.provider_id);
+            let slot = match command {
+                PlatformCommand::Cloud(request) if snapshot.is_some() => {
+                    let key = (id.provider_id.clone(), request.slot().to_owned());
+                    // A skipped operation keeps its position and blocks later
+                    // reads and writes, even when the global cap caused the skip.
+                    if cloud_count >= 4 || blocked_cloud_slots.contains(&key) {
+                        blocked_cloud_slots.insert(key);
+                        self.queues.stats.backpressure += 1;
+                        cursor += 1;
+                        continue;
+                    }
+                    Some(key)
+                }
+                _ => None,
+            };
+            let (id, command) = commands
+                .pending
+                .remove(cursor)
+                .expect("cursor within queue");
             let kind = match &command {
                 PlatformCommand::Cloud(CloudRequest::Put { slot, .. }) => {
                     FlightKind::CloudPut(slot.clone())
                 }
-                PlatformCommand::Cloud(CloudRequest::Get { .. }) => FlightKind::CloudGet,
+                PlatformCommand::Cloud(CloudRequest::Get { slot }) => {
+                    FlightKind::CloudGet(slot.clone())
+                }
                 _ => FlightKind::Other,
             };
-            if kind != FlightKind::Other
-                && (self
-                    .queues
-                    .flights
-                    .values()
-                    .filter(|k| **k != FlightKind::Other)
-                    .count()
-                    >= 4
-                    || matches!(kind, FlightKind::CloudPut(_))
-                        && self.queues.flights.iter().any(|(other, flight)| {
-                            other.provider_id == id.provider_id && flight == &kind
-                        }))
-            {
-                commands.pending.push_back((id, command));
-                continue;
-            }
             self.queues.flights.insert(id.clone(), kind);
             dispatched += 1;
-            let result = match self.adapters.get_mut(&id.provider_id) {
-                None => Err(PlatformError::Capability(CapabilityStatus::Unavailable)),
-                Some(a)
+            let result = match (snapshot, self.adapters.get_mut(&id.provider_id)) {
+                (Some(c), Some(a))
                     if a.account_generation() != id.account_generation
-                        || self.snapshot.get(&id.provider_id).account_generation
-                            != id.account_generation =>
+                        || c.account_generation != id.account_generation =>
                 {
                     Err(PlatformError::StaleAccount)
                 }
-                Some(a) => command.dispatch(id.clone(), a.as_mut()),
+                (Some(_), Some(a)) => command.dispatch(id.clone(), a.as_mut()),
+                _ => Err(PlatformError::InvalidAdapter),
             };
             if let Err(error) = result {
-                self.queues.finish(id, Err(error))
+                self.queues.finish(id, Err(error));
+            } else if let Some(key) = slot {
+                blocked_cloud_slots.insert(key);
+                cloud_count += 1;
             }
         }
         dispatched
@@ -244,6 +278,11 @@ impl PlatformHost {
     ) -> Result<(), PlatformError> {
         let start = now();
         let mut result = Ok(());
+        let mut record_error = |error| {
+            if result.is_ok() || error == PlatformError::InvalidAdapter {
+                result = Err(error);
+            }
+        };
         let count = self.adapters.len();
         let mut providers: Vec<_> = self.adapters.iter_mut().collect();
         providers.rotate_left(self.cursor);
@@ -257,7 +296,7 @@ impl PlatformHost {
                 queues: &mut self.queues,
             };
             if let Err(error) = a.poll(budget, &mut sink) {
-                result = Err(error)
+                record_error(error);
             }
             budget.max_events = sink.remaining();
             match adapter::validate(a.as_mut()) {
@@ -266,10 +305,9 @@ impl PlatformHost {
                     self.snapshot.0.insert(p.clone(), c);
                 }
                 Err(e) => {
-                    self.queues
-                        .synchronize(p, a.account_generation(), a.as_ref());
+                    self.queues.switch(p);
                     self.snapshot.0.remove(p);
-                    result = Err(e)
+                    record_error(e);
                 }
             }
         }
