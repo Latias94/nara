@@ -21,5 +21,37 @@ fn halton_samples_are_centered_bounded_and_cyclic() {
     assert!(MotionVectors3d::default().enabled);
 }
 
-#[cfg(not(target_family = "wasm"))]
-mod vulkan;
+#[test]
+fn taa_required_components_preserve_explicit_camera_overrides() {
+    use nara_ecs::World;
+    use nara_render_3d::{Camera, MotionBlurSettings, TaaSettings};
+    use nara_render_core::prelude::{HdrSettings, ToneMapping};
+
+    let mut world = World::new();
+    let required = world.spawn((Camera::pbr_3d(), TaaSettings::default()));
+    let jitter = required.get::<TemporalJitter3d>().unwrap();
+    assert!(jitter.enabled && jitter.taa_only);
+    assert_eq!(jitter.sample_count, 8);
+    assert!(required.get::<MotionVectors3d>().is_none());
+    assert_eq!(
+        required.get::<HdrSettings>().unwrap().tone_mapping,
+        ToneMapping::Auto
+    );
+
+    let explicit = world.spawn((
+        TaaSettings::default(),
+        MotionBlurSettings::default(),
+        HdrSettings::linear(),
+        TemporalJitter3d {
+            enabled: false,
+            ..Default::default()
+        },
+        MotionVectors3d { enabled: false },
+    ));
+    assert!(!explicit.get::<TemporalJitter3d>().unwrap().enabled);
+    assert!(!explicit.get::<MotionVectors3d>().unwrap().enabled);
+    assert_eq!(
+        *explicit.get::<HdrSettings>().unwrap(),
+        HdrSettings::linear()
+    );
+}

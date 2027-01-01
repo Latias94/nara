@@ -23,10 +23,9 @@ use nara_scene::{
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use crate::{
-    Camera, CameraProjection, DirectionalLight, FeatureDescriptor, FeatureFlags, Gpu3dPass, Mesh3d,
-    MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
-    RenderFeature3d, RenderFeature3dStage, RenderLayers, ShadowConfig3d, SpotLight,
-    StandardMaterial, geometry,
+    Camera, CameraProjection, DirectionalLight, FeatureDescriptor, Gpu3dPass, Mesh3d, MsaaSamples,
+    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, RenderFeature3d,
+    RenderFeature3dStage, RenderLayers, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
 };
 
@@ -41,14 +40,8 @@ pub(super) mod mega_indirect;
 #[path = "shared_stream.rs"]
 pub(super) mod shared_stream;
 
-const PROJECTION: CameraProjection = CameraProjection::Orthographic {
-    zoom: 1.0,
-    height: 6.0,
-    near: 0.1,
-    far: 50.0,
-};
+include!("../../../common/driven_scene.rs");
 const RED: [u8; 3] = [255, 0, 0];
-const GREEN: [u8; 3] = [0, 255, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
 const OCCLUDER: Vec3 = Vec3::new(0.0, 0.0, -1.5);
 const REAR_LEFT: Vec3 = Vec3::new(-0.24, 0.45, -17.0);
@@ -478,95 +471,6 @@ fn gpu_driven_one_shot_rtt_leases_bound_view_residency() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn gpu_driven_dynamic_lighting_updates_shadow_plan_and_image_order_in_both_directions() {
-    #[derive(nara_ecs::Resource)]
-    struct LightingEnabled(bool);
-
-    #[derive(Default)]
-    struct Receiver(bool);
-
-    impl RenderFeature3d for Receiver {
-        fn descriptor(&self) -> FeatureDescriptor {
-            FeatureDescriptor {
-                flags: FeatureFlags::SCENE_LIGHTING,
-                ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
-            }
-        }
-
-        fn extract(&mut self, world: &World, _: &[&nara_render_core::RenderFramePacket]) {
-            self.0 = world.resource::<LightingEnabled>().0;
-        }
-
-        fn is_active_for_view(&self, _: &ExtractedView) -> bool {
-            self.0
-        }
-    }
-
-    let mut probe = Probe::new();
-    probe
-        .renderer
-        .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
-        .unwrap()
-        .register_feature(Receiver::default());
-    let mut world = World::new();
-    let image = image_target(32, 32);
-    let mask = image_target(8, 8);
-    let mut views = ExtractedViews::default();
-    views.push(spawn_view(&mut world, image));
-    world.spawn((
-        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-        Transform::from_translation(Vec3::new(5., 0., -4.)),
-        unlit([255; 3])
-            .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
-            .unwrap()
-            .base_color_texture(nara_asset::TextureRef::render_target(mask.image())),
-    ));
-    world.spawn((
-        SpotLight {
-            shadows_enabled: true,
-            range: 12.,
-            ..Default::default()
-        },
-        Transform::from_translation(Vec3::X * 5.),
-    ));
-    propagate_scene(&mut world);
-    let target = RenderFrameTarget::Image(image);
-    let mut observed = Vec::new();
-    for (index, enabled) in [false, true, false].into_iter().enumerate() {
-        world.insert_resource(LightingEnabled(enabled));
-        let mut builder = RenderFrameBuilder::new(probe.generation, index as u64, &views);
-        builder.add_image(image);
-        builder.add_image(mask);
-        let output = probe
-            .renderer
-            .render_frame(&world, &builder.build().unwrap(), &[])
-            .unwrap();
-        let packet = output.report.presented_packet(target).unwrap();
-        let shadowed = output
-            .report
-            .pass_ids(target)
-            .iter()
-            .any(|pass| pass.0 == "3d.shadow_atlas");
-        observed.push((
-            shadowed,
-            packet.image_inputs().to_vec(),
-            output.images[0].0.image(),
-        ));
-        probe.finish(output);
-    }
-    assert_eq!(
-        observed,
-        [
-            (false, vec![], image.image()),
-            (true, vec![mask.image()], mask.image()),
-            (false, vec![], image.image()),
-        ]
-    );
-}
-
-#[test]
-#[ignore = "requires a native WGPU adapter"]
 fn gpu_driven_off_frustum_pbr_does_not_create_rtt_shadow_feedback() {
     let mut probe = Probe::new();
     for mode in [GpuDrivenMode::Auto, GpuDrivenMode::Indirect] {
@@ -950,87 +854,6 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
     );
 }
 
-#[test]
-#[ignore = "requires native Vulkan WGPU"]
-fn small_feature_and_shadow_texel_culling_match_between_cpu_direct_and_indirect() {
-    let mut probe = Probe::new();
-    let image = image_target(128, 128);
-    let readback = ImageReadback::new(&probe.gpu, image.extent());
-    let mut world = World::new();
-    world.insert_resource(ShadowConfig3d {
-        cascade_resolution: 256,
-        shadow_distance: 25.0,
-        ..Default::default()
-    });
-    let matte = StandardMaterial::from_asset(Arc::new(
-        Material3dAsset::new(Material3dDescriptor {
-            base_color: Color::from_srgb_u8(210, 210, 210, 255),
-            roughness: 0.9,
-            ..Default::default()
-        })
-        .unwrap(),
-    ));
-    // Receiver plane on the left half; dark background on the right where tiny green quad sits.
-    world.spawn((
-        Mesh3d::from_mesh(geometry::quad(Vec2::new(3.6, 5.0)).unwrap()),
-        Transform::from_translation(Vec3::new(-1.1, 0.0, -10.0)),
-        matte.clone(),
-    ));
-    // Large caster (~1.0 world => >20px screen & >16 shadow texels): must survive culling.
-    world.spawn((
-        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.9)).unwrap()),
-        Transform::from_translation(Vec3::new(-1.2, 0.0, -5.0)),
-        matte,
-    ));
-    // Tiny green unlit quad (0.12 world => ~3.6px projected diameter on 128px / 6.0 ortho):
-    // visible at threshold=0.0, culled at min_screen_pixels=18.0!
-    let tiny_pos = Vec3::new(1.8, 0.0, -4.0);
-    spawn_quad(&mut world, Vec2::splat(0.12), tiny_pos, GREEN);
-    world.spawn((
-        DirectionalLight {
-            color: Color::WHITE,
-            intensity: 3.0,
-            shadows_enabled: true,
-        },
-        Transform {
-            rotation: Quat::from_rotation_x(-0.15) * Quat::from_rotation_y(0.12),
-            ..Default::default()
-        },
-    ));
-    let view = spawn_view(&mut world, image);
-    propagate_scene(&mut world);
-
-    // Baseline: small-feature culling disabled -> tiny green quad is visible.
-    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
-    let unculled = probe.render_pixels(&world, image, view, &readback);
-    assert_pixel(&unculled, view, tiny_pos, GREEN);
-
-    // Threshold enabled: tiny quad culled in BOTH CpuDirect and Indirect, matching pixel-for-pixel.
-    let culled_cpu_cfg = GpuDrivenConfig::new(GpuDrivenMode::CpuDirect)
-        .with_min_screen_pixels(18.0)
-        .with_shadow_min_texels(12.0);
-    world.insert_resource(culled_cpu_cfg);
-    let culled_cpu = probe.render_pixels(&world, image, view, &readback);
-    assert_pixel(&culled_cpu, view, tiny_pos, [0, 0, 0]);
-
-    let culled_gpu_cfg = GpuDrivenConfig::new(GpuDrivenMode::Indirect)
-        .with_min_screen_pixels(18.0)
-        .with_shadow_min_texels(12.0)
-        .with_shadow_indirect(true);
-    world.insert_resource(culled_gpu_cfg);
-    for _ in 0..3 {
-        let output = probe.render(&world, [(image, view)]);
-        probe.finish(output);
-    }
-    let culled_gpu = probe.render_pixels(&world, image, view, &readback);
-    assert_pixel(&culled_gpu, view, tiny_pos, [0, 0, 0]);
-    assert_pixel_parity(
-        &culled_cpu,
-        &culled_gpu,
-        "small-feature + shadow-texel culling parity between CpuDirect and Indirect",
-    );
-}
-
 fn shared_gpu(backends: Option<wgpu::Backends>) -> GpuContext {
     static DEFAULT: std::sync::OnceLock<GpuContext> = std::sync::OnceLock::new();
     let open = || {
@@ -1160,70 +983,11 @@ fn solid_cubes_preserve_per_instance_colors_and_submission_counts() {
     }
 }
 
-fn image_target(width: u32, height: u32) -> RenderImagePacket {
-    RenderImagePacket::new(
-        RenderImage2d::allocate_handle().unwrap(),
-        Extent2d::new(width, height).unwrap(),
-    )
-    .unwrap()
-    .with_post_process_mode(PostProcessMode::Disabled)
-}
-
-fn spawn_view(world: &mut World, image: RenderImagePacket) -> ExtractedView {
-    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
-    let target = RenderTarget::Image(image.image());
-    let camera = world
-        .spawn(Camera {
-            target,
-            projection: PROJECTION,
-            ..Camera::pbr_3d()
-        })
-        .id();
-    ExtractedView::from_camera(
-        RenderViewId::try_acquire().unwrap(),
-        camera,
-        nara_render_core::RenderLayerMask::DEFAULT,
-        target,
-        viewport,
-        PROJECTION.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
-        0,
-        Some(Color::BLACK),
-    )
-}
-
-fn propagate_scene(world: &mut World) {
-    register_spatial(world);
-    let mut schedule = Schedule::default();
-    schedule.add_systems(propagate_spatial);
-    schedule.run(world);
-}
-
 fn spawn_occlusion_scene(world: &mut World) -> Entity {
     let occluder = spawn_quad(world, Vec2::new(2.7, 3.2), OCCLUDER, RED);
     spawn_quad(world, Vec2::new(0.40, 0.50), REAR_LEFT, GREEN);
     spawn_quad(world, Vec2::new(0.35, 0.45), REAR_RIGHT, BLUE);
     occluder
-}
-
-fn spawn_quad(world: &mut World, size: Vec2, position: Vec3, color: [u8; 3]) -> Entity {
-    world
-        .spawn((
-            Mesh3d::from_mesh(geometry::quad(size).unwrap()),
-            Transform::from_translation(position),
-            unlit(color),
-        ))
-        .id()
-}
-
-fn unlit([red, green, blue]: [u8; 3]) -> StandardMaterial {
-    StandardMaterial::from_asset(Arc::new(
-        Material3dAsset::new(Material3dDescriptor {
-            base_color: Color::from_srgb_u8(red, green, blue, 255),
-            shading_model: ShadingModel3d::Unlit,
-            ..Default::default()
-        })
-        .unwrap(),
-    ))
 }
 
 fn half_mask(world: &mut World) -> TextureBinding3d {
@@ -1250,41 +1014,6 @@ fn half_mask(world: &mut World) -> TextureBinding3d {
     }
 }
 
-#[track_caller]
-fn assert_pixel(pixels: &[[u8; 4]], view: ExtractedView, point: Vec3, [red, green, blue]: [u8; 3]) {
-    let projected = view.world_to_viewport_3d(point).unwrap();
-    let extent = view.viewport.extent();
-    assert!(
-        (0.0..extent.width as f32).contains(&projected.x)
-            && (0.0..extent.height as f32).contains(&projected.y)
-            && (0.0..=1.0).contains(&projected.z),
-        "{point:?} projects outside the view: {projected:?}"
-    );
-    let index = (projected.y as u32 * extent.width + projected.x as u32) as usize;
-    assert_eq!(pixels[index], [red, green, blue, 255], "at {point:?}");
-}
-
-#[track_caller]
-fn assert_pixel_parity(direct: &[[u8; 4]], indirect: &[[u8; 4]], label: &str) {
-    assert_eq!(direct.len(), indirect.len(), "{label}");
-    for (index, (direct, indirect)) in direct.iter().zip(indirect).enumerate() {
-        assert!(
-            direct
-                .iter()
-                .zip(indirect)
-                .all(|(expected, actual)| expected.abs_diff(*actual) <= 1),
-            "{label}: pixel {index}: CPU direct {direct:?}, indirect {indirect:?}"
-        );
-    }
-}
-
-struct Probe {
-    gpu: GpuContext,
-    renderer: Renderer,
-    generation: RenderFrameSourceGeneration,
-    frame: u64,
-}
-
 struct CullReadback {
     final_args: Vec<DrawIndexedIndirectArgs>,
     recover_args: Vec<DrawIndexedIndirectArgs>,
@@ -1294,6 +1023,15 @@ struct CullReadback {
 }
 
 impl Probe {
+    fn stats(&mut self, view: ExtractedView) -> GpuDrivenStats {
+        self.renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .gpu_driven_stats(view.target, view.id)
+            .expect("view has GPU-driven stats")
+    }
+
     fn new() -> Self {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
@@ -1303,83 +1041,6 @@ impl Probe {
         Self::with_gpu(gpu)
     }
 
-    fn with_gpu(gpu: GpuContext) -> Self {
-        let adapter = gpu.adapter().get_info();
-        println!(
-            "GPU-driven 3D readback on {:?} ({})",
-            adapter.backend, adapter.name
-        );
-        let mut renderer = Renderer::new(gpu.clone());
-        renderer
-            .passes_mut()
-            .register_view_pass(
-                nara_render_core::ViewPipelineId::RENDER_3D,
-                Gpu3dPass::default(),
-            )
-            .unwrap();
-        Self {
-            gpu,
-            renderer,
-            generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
-            frame: 0,
-        }
-    }
-
-    fn render<const TARGETS: usize>(
-        &mut self,
-        world: &World,
-        targets: [(RenderImagePacket, ExtractedView); TARGETS],
-    ) -> RenderFrameOutput {
-        self.frame += 1;
-        let mut views = ExtractedViews::default();
-        for &(_, view) in &targets {
-            views.push(view);
-        }
-        if let Some(origin) = world.get_resource::<WorldOriginOffset3d>() {
-            views.set_world_origin_offset(origin.accumulated_offset);
-        }
-        let mut builder = RenderFrameBuilder::new(self.generation, self.frame, &views);
-        for (image, _) in targets {
-            builder.add_image(image);
-        }
-        self.renderer
-            .render_frame(world, &builder.build().unwrap(), &[])
-            .unwrap()
-    }
-
-    fn finish(&mut self, output: RenderFrameOutput) {
-        drop(output.images);
-        wait_for_submission(&self.gpu, output.report.submission);
-        self.renderer.check_errors().unwrap();
-    }
-
-    fn render_pixels(
-        &mut self,
-        world: &World,
-        image: RenderImagePacket,
-        view: ExtractedView,
-        readback: &ImageReadback,
-    ) -> Vec<[u8; 4]> {
-        let output = self.render(world, [(image, view)]);
-        self.pixels(readback, &output, image)
-    }
-
-    fn pixels(
-        &mut self,
-        readback: &ImageReadback,
-        output: &RenderFrameOutput,
-        image: RenderImagePacket,
-    ) -> Vec<[u8; 4]> {
-        let (_, rendered) = output
-            .images
-            .iter()
-            .find(|(packet, _)| *packet == image)
-            .expect("rendered image target");
-        let pixels = readback.read(&self.gpu, rendered);
-        self.renderer.check_errors().unwrap();
-        pixels
-    }
-
     fn driven(&mut self) -> &super::GpuDriven {
         &self
             .renderer
@@ -1387,15 +1048,6 @@ impl Probe {
             .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .driven
-    }
-
-    fn stats(&mut self, view: ExtractedView) -> GpuDrivenStats {
-        self.renderer
-            .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
-            .unwrap()
-            .gpu_driven_stats(view.target, view.id)
-            .expect("view has GPU-driven stats")
     }
 
     #[track_caller]
@@ -1608,59 +1260,6 @@ fn mesh_pool_tracks_world_budget_and_restores_indirect_draws() {
     let restored = probe.render_pixels(&world, image, view, &readback);
     assert!(probe.driven().pool.stats().0 > 0);
     assert_pixel_parity(&reference, &restored, "pool restored");
-}
-
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-fn pso_off_frustum_masked_caster_is_warmed_for_the_local_shadow_atlas() {
-    let mut probe = Probe::new();
-    probe
-        .renderer
-        .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
-        .unwrap()
-        .set_pso_manifest_with_shaders(nara_pbr_shader::PsoManifest::new([]).unwrap(), []);
-    let image = image_target(32, 32);
-    let mut world = World::new();
-    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
-    let view = spawn_view(&mut world, image);
-    world.spawn((
-        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-        Transform::from_translation(Vec3::NEG_Z * 3.),
-        StandardMaterial::default(),
-    ));
-    world.spawn((
-        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-        Transform::from_translation(Vec3::new(5., 0., -4.)),
-        unlit([255; 3])
-            .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
-            .unwrap(),
-    ));
-    world.spawn((
-        SpotLight {
-            shadows_enabled: true,
-            range: 12.,
-            ..Default::default()
-        },
-        Transform::from_translation(Vec3::X * 5.),
-    ));
-    propagate_scene(&mut world);
-    let output = probe.render(&world, [(image, view)]);
-    let renderer = &mut probe.renderer;
-    let pass = renderer
-        .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
-        .unwrap();
-    let stats = pass.frame_pso_stats();
-    assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
-    assert_eq!(
-        stats.stock_draw_misses + stats.custom_missing_keys + stats.unexpected_fallback_draws,
-        0
-    );
-    assert!(pass.startup_prewarm_report().unwrap().resident > 0);
-    assert!(stats.prewarm_creations_by_pass["shadow"] >= 2);
-    assert_eq!(stats.prewarm_creations_by_pass["mesh"], 1);
-    probe.finish(output);
 }
 
 #[test]

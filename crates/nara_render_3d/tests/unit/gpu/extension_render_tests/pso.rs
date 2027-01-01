@@ -1,48 +1,15 @@
 use std::{
-    fs,
     future::poll_fn,
-    path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
 };
 
-struct TestTempDir(PathBuf);
-
-impl TestTempDir {
-    fn new(prefix: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("nara-{prefix}-{}-{id}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("could not create a PSO scratch directory: {error}"),
-            }
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-use nara_asset::{AssetProductRef, Assets, allocate_anonymous_handle, model::MeshTopology};
+use nara_asset::{Assets, allocate_anonymous_handle};
 #[cfg(feature = "shader-reflect")]
 use nara_pbr_shader::compile_material_3d;
-use nara_pbr_shader::{
-    PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
-};
 use nara_render_core::gpu::{PersistentPipelineCache, PsoPrewarmReport, RenderViewPass};
 
 use crate::{
@@ -51,23 +18,6 @@ use crate::{
 };
 
 use super::*;
-
-pub(super) fn stock() -> PsoManifestEntry {
-    PsoManifestEntry {
-        tier: MaterialLayoutTier::FullPbr,
-        alpha: PsoAlphaMode::Opaque,
-        topology: MeshTopology::TriangleList,
-        double_sided: false,
-        uses_scene_color: false,
-        custom_shader: None,
-        shader_digest: None,
-        passes: PsoPassMask::MESH
-            | PsoPassMask::DEPTH
-            | PsoPassMask::SHADOW
-            | PsoPassMask::OUTLINE
-            | PsoPassMask::WIREFRAME,
-    }
-}
 
 fn targets() -> PsoPrewarmTarget {
     PsoPrewarmTarget {
@@ -135,52 +85,6 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
         );
         renderer.check_errors().unwrap();
     }
-}
-
-#[cfg(feature = "shader-reflect")]
-fn custom_inventory() -> (PsoManifest, Shader3dAsset) {
-    let shader = Shader3dAsset::from_compiled(
-        compile_material_3d(
-            "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
-            None,
-            Material3dOptions::default(),
-        )
-        .unwrap(),
-    );
-    let reference =
-        AssetProductRef::primary("77777777-0000-4000-a000-000000000001".parse().unwrap());
-    let manifest = PsoManifest::new([PsoManifestEntry {
-        custom_shader: Some(reference),
-        shader_digest: Some(shader.compiled().digest()),
-        passes: PsoPassMask::MESH,
-        ..stock()
-    }])
-    .unwrap();
-    (manifest, shader)
-}
-
-#[test]
-fn cook_state_requires_a_lock_before_reading_an_archive_but_exports_do_not() {
-    let temp = TestTempDir::new("pso-delivery");
-    let state = nara_core::ProjectWorkspaceLayout::new(temp.path()).cook_dir();
-    fs::create_dir_all(&state).unwrap();
-    let manifest = PsoManifest::new([stock()]).unwrap();
-    let cooked = manifest.encode_cooked();
-    let pack = nara_asset::cooked::encode_npak(&[]).unwrap();
-    for directory in [temp.path(), state.as_path()] {
-        fs::write(directory.join("game.npak"), &pack).unwrap();
-        fs::write(directory.join(PSO_MANIFEST_COOKED), &cooked).unwrap();
-    }
-    let read = |directory: &Path| {
-        nara_scene::cooked::boot::open_scene_archive_with(
-            &directory.join("game.npak"),
-            crate::read_pso_manifest,
-        )
-    };
-    assert_eq!(read(temp.path()).unwrap().1, Some(manifest.clone()));
-    assert!(matches!(read(&state), Err(error) if error.kind() == std::io::ErrorKind::NotFound));
-    fs::write(state.join("cook.lock"), []).unwrap();
-    assert_eq!(read(&state).unwrap().1, Some(manifest));
 }
 
 #[test]
@@ -703,7 +607,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     let pixels = ImageReadback::new(&gpu, image.extent()).read(&gpu, &output);
     assert!(pixels.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 10));
     assert!(pixels.iter().any(|pixel| pixel[1] > 100 && pixel[2] < 100));
-    super::super::readback::capture_pixels(
+    common::capture_pixels(
         "pso-rejected-unlit",
         MsaaSamples::Off,
         image.extent(),
@@ -881,7 +785,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             3,
         );
         assert_srgb(raster_pixel(&pixels, image.extent(), 4, 16), Vec3::X, 3);
-        super::super::readback::capture_pixels("pso-prewarmed", samples, image.extent(), &pixels);
+        common::capture_pixels("pso-prewarmed", samples, image.extent(), &pixels);
         renderer.check_errors().unwrap();
     }
     let after_draws = renderer
@@ -988,115 +892,6 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
     assert_eq!(&restored[..8], b"NPLC\x01\0\0\0");
     assert_ne!(restored, persisted);
     Renderer::new(next).check_errors().unwrap();
-}
-
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-#[cfg(feature = "shader-reflect")]
-fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
-    use nara_render_core::gpu::GpuDeviceRequirements;
-
-    let gpu = GpuContext::request_with_requirements(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-        GpuDeviceRequirements {
-            required_limits: wgpu::Limits {
-                max_sampled_textures_per_shader_stage: 14,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        gpu.device().limits().max_sampled_textures_per_shader_stage,
-        14
-    );
-    let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
-    let readback = ImageReadback::new(&gpu, image.extent());
-    let mut startup = Gpu3dPass::default();
-    startup.set_pso_manifest_with_shaders(PsoManifest::new([]).unwrap(), []);
-    let mut renderer = renderer(&gpu, startup);
-    let mut world = World::new();
-    let camera = world.spawn(Camera::pbr_3d()).id();
-    let entity = spawn_quad(
-        &mut world,
-        Vec2::splat(0.6),
-        Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, AlphaMode::Mask { cutoff: 0.5 }),
-    );
-    propagate_scene(&mut world);
-    let valid = |color: [f32; 4]| {
-        let mut material = ShaderMaterial3d::from_wgsl_with_options(
-            "struct MaterialParameters { color: vec4f };\n\
-             @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;\n\
-             fn lighting_custom(input: LightingCustomInput) -> vec3f { return material_parameters.color.xyz; }",
-            Material3dOptions { tier: MaterialLayoutTier::UnlitCustom, ..Default::default() },
-        ).unwrap();
-        material
-            .set_uniform_bytes(bytemuck::bytes_of(&color))
-            .unwrap();
-        material
-    };
-    let bad = ShaderMaterial3d::from_wgsl(
-        "@group(3) @binding(4) var extra_image: texture_2d<f32>;\n\
-         fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {\n\
-             return VertexDisplacement(vec3f(1.0, 0.0, 0.0), input.world_normal, input.world_tangent);\n\
-         }\n\
-         fn lighting_custom(input: LightingCustomInput) -> vec3f {
-             return textureLoad(extra_image, vec2i(0), 0).xyz * textureLoad(cloud_shadow_map, vec2i(0), 0).r;
-         }",
-    ).unwrap();
-    // The depth layout fits the limit. The hook forces the cloudy color layout, which exceeds it.
-    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
-    for (material, expected, rejected, samples) in [
-        (bad.clone(), Vec3::ONE, true, MsaaSamples::Off),
-        (
-            valid([1.0, 0.0, 0.0, 1.0]),
-            Vec3::X,
-            false,
-            MsaaSamples::Off,
-        ),
-        (bad, Vec3::X, true, MsaaSamples::X4),
-        (valid([0.0, 1.0, 0.0, 1.0]), Vec3::Y, false, MsaaSamples::X4),
-    ] {
-        world
-            .get_mut::<Camera>(camera)
-            .unwrap()
-            .pbr_mut()
-            .unwrap()
-            .msaa = samples;
-        world.entity_mut(entity).insert(material);
-        let input = RenderInput::capture(&world, packet.clone());
-        for _ in 0..2 {
-            let (output, _) = renderer.render_to_image(&world, &input).unwrap();
-            let pixels = readback.read(&gpu, &output);
-            assert_srgb(raster_pixel(&pixels, image.extent(), 16, 16), expected, 3);
-            let pass = renderer
-                .passes_mut()
-                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
-                .unwrap();
-            if rejected && samples == MsaaSamples::Off {
-                let report = pass.startup_prewarm_report().unwrap();
-                assert!(
-                    report.unsupported > 0 && report.resident > 0 && report.failed == 0,
-                    "{report:?}"
-                );
-                let stats = pass.frame_pso_stats();
-                assert_eq!(stats.stock_draw_misses, 0);
-                assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
-            }
-            let error = pass.material_pipeline_error(entity);
-            assert_eq!(error.is_some(), rejected, "{error:?}");
-            if rejected {
-                assert!(
-                    matches!(error, Some(WgpuRenderError::Device(message)) if message.contains("14")),
-                    "{error:?}"
-                );
-            }
-            renderer.check_errors().unwrap();
-        }
-    }
 }
 
 #[test]
@@ -1269,81 +1064,6 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
             render(&mut renderer, &world, frame, expected),
             initial_count + if frame == 1 { 1 } else { 2 }
         );
-    }
-}
-
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-#[cfg(feature = "shader-reflect")]
-fn new_live_material_entities_wait_for_reloaded_pass_variants() {
-    use std::time::{Duration, Instant};
-
-    let gpu = request_gpu();
-    let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
-    let readback = ImageReadback::new(&gpu, image.extent());
-    let mut renderer = renderer(&gpu, Gpu3dPass::default());
-    let mut world = World::new();
-    let camera = world.spawn(Camera::pbr_3d()).id();
-    let handle = allocate_anonymous_handle().unwrap();
-    let shader = |color| {
-        Shader3dAsset::from_compiled(
-            compile_material_3d(
-                &format!(
-                    "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return {color}; }}"
-                ),
-                None,
-                Material3dOptions {
-                    tier: MaterialLayoutTier::UnlitCustom,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        )
-    };
-    let mut assets = Assets::default();
-    for color in ["vec3f(1.0, 0.0, 0.0)", "vec3f(0.0, 0.0, 1.0)"] {
-        assets.insert(handle, shader(color));
-    }
-    let after = ShaderMaterial3d::from_live_asset(handle, &assets).unwrap();
-    world.insert_resource(assets);
-    for (translation, scale) in [(-0.5, 1.0), (0.5, -1.0)] {
-        let entity = spawn_quad(
-            &mut world,
-            Vec2::splat(0.3),
-            Vec3::new(translation, 0.0, -3.0),
-            unlit(Color::WHITE, AlphaMode::Opaque),
-        );
-        world.entity_mut(entity).insert(after.clone());
-        world.get_mut::<Transform>(entity).unwrap().scale.x = scale;
-    }
-    propagate_scene(&mut world);
-    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
-    let draw = |renderer: &mut Renderer| {
-        let (output, _) = renderer
-            .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
-            .unwrap();
-        let pixels = readback.read(&gpu, &output);
-        renderer.check_errors().unwrap();
-        [8, 24].map(|x| raster_pixel(&pixels, image.extent(), x, 16))
-    };
-    let fallback = draw(&mut renderer);
-    for pixel in fallback {
-        assert_srgb(pixel, Vec3::ONE, 2);
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let pixels = draw(&mut renderer);
-        if pixels.iter().all(|pixel| pixel[2] > 250 && pixel[0] < 3) {
-            for pixel in pixels {
-                assert_srgb(pixel, Vec3::Z, 2);
-            }
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "reloaded pass variants did not promote"
-        );
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1917,37 +1637,6 @@ fn step_startup_prewarm_slices_queue_and_skips_cache_hits() {
         (total, total, 0)
     );
     assert_eq!(pass.gpu.as_ref().unwrap().pipelines.creations.get(), before);
-}
-
-#[test]
-#[cfg(feature = "shader-reflect")]
-fn set_pso_manifest_with_shaders_resolves_matching_digest_only() {
-    let (manifest, shader) = custom_inventory();
-    let custom_ref = manifest.entries()[0].custom_shader.unwrap();
-    let unknown_ref = nara_asset::AssetProductRef::named(
-        "ca6d2c60-9337-4da3-9fec-e65bb7c43824".parse().unwrap(),
-        "other",
-    )
-    .unwrap();
-    let mut mismatched = manifest.entries()[0];
-    mismatched.shader_digest = Some([0xAB; 32]);
-    let mismatched_manifest = PsoManifest::new([mismatched]).unwrap();
-
-    let mut pass = Gpu3dPass::default();
-    pass.set_pso_manifest_with_shaders(
-        manifest,
-        [(custom_ref, shader.clone()), (unknown_ref, shader.clone())],
-    );
-    assert_eq!(
-        pass.startup_prewarm.as_ref().unwrap().shader_counts(),
-        (1, 0)
-    );
-
-    pass.set_pso_manifest_with_shaders(mismatched_manifest, [(custom_ref, shader)]);
-    assert_eq!(
-        pass.startup_prewarm.as_ref().unwrap().shader_counts(),
-        (0, 0)
-    );
 }
 
 #[test]

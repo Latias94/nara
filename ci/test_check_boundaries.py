@@ -700,6 +700,49 @@ class PackagingEscapeTests(unittest.TestCase):
         configure("/^gpu::mixed::(first|second)$/")
         check_boundaries.check_nextest_gpu_coverage(self.root)
 
+    @patch.object(check_boundaries, "CAMERA_GPU_TESTS", {})
+    def test_gpu_conventions_cover_new_binaries_and_exact_module_segments(self):
+        cfg = self.root / ".config/nextest.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(Path(".config/nextest.toml").read_text(encoding="utf-8"), encoding="utf-8")
+        tests = self.root / "crates/demo/tests"
+        native = tests / "future_gpu/main.rs"
+        native.parent.mkdir(parents=True)
+        gpu = '#[test] #[ignore = "requires Vulkan"] fn pixels() {}'
+        native.write_text(gpu, encoding="utf-8")
+        mixed = tests / "future_gpu_cpu.rs"
+        mixed.write_text(
+            f'mod gpu_native {{ {gpu} }} mod outer {{ mod gpu_native {{ {gpu} }} }}'
+            'mod other_gpu_native { #[test] fn cpu() {} }'
+            'mod gpu_native_extra { #[test] fn cpu() {} } #[test] fn gpu_native() {}',
+            encoding="utf-8",
+        )
+        check_boundaries.check_nextest_gpu_coverage(self.root)
+        for file, source, name in (
+            (native, "#[test] fn cpu() {}", "future_gpu cpu"),
+            (native, '#[test] #[ignore = "slow"] fn slow_cpu() {}', "future_gpu slow_cpu"),
+            (mixed, 'mod gpu_native { #[test] fn cpu() {} }', "future_gpu_cpu gpu_native::cpu"),
+            (mixed, f'mod other_gpu_native {{ {gpu} }}', "future_gpu_cpu other_gpu_native::pixels"),
+        ):
+            with self.subTest(name=name):
+                previous = file.read_text(encoding="utf-8")
+                file.write_text(source, encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, name) as failure:
+                    check_boundaries.check_nextest_gpu_coverage(self.root)
+                for group in ("gpu", "gpu-sw"):
+                    self.assertIn(f"test-group '{group}'", str(failure.exception))
+                file.write_text(previous, encoding="utf-8")
+
+    def test_gpu_rules_cannot_be_platform_restricted(self):
+        cfg = self.root / ".config/nextest.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        source = Path(".config/nextest.toml").read_text(encoding="utf-8")
+        for group in ("gpu", "gpu-sw"):
+            selector = f'test-group = "{group}"'
+            cfg.write_text(source.replace(selector, selector + '\nplatform = "cfg(windows)"'), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, f"{group} must apply on every platform"):
+                check_boundaries.check_nextest_gpu_coverage(self.root)
+
 
 class NextestMemoryHeavyTests(unittest.TestCase):
     def setUp(self):
@@ -744,6 +787,13 @@ class NextestMemoryHeavyTests(unittest.TestCase):
         self.overrides.insert(0, competing)
         with self.assertRaisesRegex(SystemExit, "default.*preempt memory-heavy"):
             check_boundaries.check_nextest_memory_heavy(self.data)
+
+    def test_gpu_conventions_cannot_preempt_memory_heavy(self):
+        rule = {"test-group": "gpu", "filter": "binary_id(/_gpu$/)\n| test(/(^|::)gpu_native::/)"}
+        profiles = {"child": {"overrides": [rule]}}
+        for binary, case in (("demo::mesh_gpu", "large"), ("demo", "outer::gpu_native::large")):
+            with self.subTest(binary=binary), self.assertRaisesRegex(SystemExit, "preempt memory-heavy"):
+                check_boundaries.check_memory_group_priority(profiles, self.rule, {binary: {case}})
 
     def test_child_overrides_cannot_preempt_inherited_group(self):
         for profile, expression in (

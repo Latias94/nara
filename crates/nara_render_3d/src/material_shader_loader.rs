@@ -23,7 +23,3 @@ impl nara_asset::AssetLoader for Shader3dLoader {
         Shader3dAsset::from_cooked(bytes)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/material_shader_loader.rs"]
-mod tests;

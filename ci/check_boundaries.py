@@ -1837,9 +1837,17 @@ def gpu_rule_body(line):
     return rule
 
 
-def gpu_selector_ids(selector):
-    # nextest rejects references to binaries absent from the checkout. Accept
-    # only finite, anchored alternatives for staged cross-track targets.
+GPU_BINARY_SELECTOR = "binary_id(/_gpu$/)"
+GPU_MODULE_SELECTOR = "test(/(^|::)gpu_native::/)"
+
+
+def gpu_selector_ids(selector, binaries=()):
+    # Resolve conventions against the same inventory used for coverage or
+    # memory-heavy priority. Keep all other selectors finite and anchored.
+    if selector == GPU_BINARY_SELECTOR:
+        return tuple(binary for binary in binaries if binary.endswith("_gpu"))
+    if selector == GPU_MODULE_SELECTOR:
+        return binaries
     if match := re.fullmatch(r"binary_id\(=([\w:/-]+)\)", selector):
         return (match[1],)
     if match := re.fullmatch(r"binary_id\(/\^\(([\w:-]+(?:\|[\w:-]+)+)\)\$/\)", selector):
@@ -1847,18 +1855,22 @@ def gpu_selector_ids(selector):
     raise SystemExit(f"unsupported nextest GPU selector: {selector}")
 
 
-def nextest_rule_binaries(line):
+def nextest_rule_binaries(line, binaries=()):
     selector, separator, predicate = gpu_rule_body(line).partition(" & ")
-    if separator and not re.fullmatch(r"test\((?:=[\w:]+|/[^/]+/)\)", predicate):
+    if separator and (
+        selector == GPU_MODULE_SELECTOR or not re.fullmatch(r"test\((?:=[\w:]+|/[^/]+/)\)", predicate)
+    ):
         raise SystemExit(f"unsupported nextest GPU selector: {line}")
-    return gpu_selector_ids(selector)
+    return gpu_selector_ids(selector, binaries)
 
 
 def gpu_rule_matches(line, binary, test):
     """Match one positive disjunct in the repository's line-oriented nextest filters."""
     selector, _, predicate = gpu_rule_body(line).partition(" & ")
-    if binary not in gpu_selector_ids(selector):
+    if binary not in gpu_selector_ids(selector, (binary,)):
         return False
+    if selector == GPU_MODULE_SELECTOR:
+        predicate = selector
     if not predicate or predicate == f"test(={test})":
         return True
     pattern = re.fullmatch(r"test\(/(.+)/\)", predicate)
@@ -1976,7 +1988,7 @@ def check_memory_group_priority(profiles, memory_rule, cases):
                 if not line.strip():
                     continue
                 try:
-                    binaries = nextest_rule_binaries(line)
+                    binaries = nextest_rule_binaries(line, cases)
                 except SystemExit:
                     raise SystemExit(reason) from None
                 for binary in binaries:
@@ -2018,12 +2030,10 @@ def check_nextest_gpu_coverage(root=Path(".")):
     group_filters = {}
     for profile_name, group_name in (("default", "gpu"), ("ci-sw-gpu", "gpu-sw")):
         overrides = data.get("profile", {}).get(profile_name, {}).get("overrides", [])
-        combined = "\n".join(
-            entry.get("filter", "")
-            for entry in overrides
-            if entry.get("test-group") == group_name
-        )
-        group_filters[group_name] = combined
+        entries = [entry for entry in overrides if entry.get("test-group") == group_name]
+        if any("platform" in entry for entry in entries):
+            raise SystemExit(f"nextest {group_name} must apply on every platform")
+        group_filters[group_name] = "\n".join(entry.get("filter", "") for entry in entries)
 
     if group_filters["gpu"].strip() != group_filters["gpu-sw"].strip():
         raise SystemExit("nextest gpu and gpu-sw must cover the same tests")
@@ -2043,21 +2053,23 @@ def check_nextest_gpu_coverage(root=Path(".")):
             if sum(bool(GPU_REASON.search(reason)) for reason in reasons) > discovered[path]:
                 errors.append(f"{path.relative_to(root)} has GPU #[ignore] tests outside the nextest inventory")
 
+    binaries = {binary for binary, *_ in cases} | set(CAMERA_GPU_TESTS)
     for group, flt in group_filters.items():
         rules = defaultdict(list)
         for line in flt.splitlines():
             if not line.strip():
                 continue
-            for binary in nextest_rule_binaries(line):
+            for binary in nextest_rule_binaries(line, binaries):
                 rules[binary].append(line)
         for binary, test in sorted(required):
             if not any(gpu_rule_matches(line, binary, test) for line in rules[binary]):
                 errors.append(f"{binary} {test} missing from nextest test-group '{group}'")
         for binary, test, ignored, _, _ in cases:
-            if not ignored and (binary, test) not in required and any(
+            if (binary, test) not in required and any(
                 gpu_rule_matches(line, binary, test) for line in rules[binary]
             ):
-                errors.append(f"{binary} {test} is non-ignored but trapped in nextest test-group '{group}'")
+                kind = "ignored non-GPU" if ignored else "non-ignored"
+                errors.append(f"{binary} {test} is {kind} but trapped in nextest test-group '{group}'")
 
     if errors:
         raise SystemExit("\n".join(sorted(errors)))
