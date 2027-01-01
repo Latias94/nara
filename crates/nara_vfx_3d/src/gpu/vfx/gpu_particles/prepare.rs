@@ -132,13 +132,11 @@ impl GpuParticles {
         }
         let mut draws = 0;
         // Give nearer visible pools first choice of any spare trail capacity.
+        let origin = view.raster_origin().as_dvec3();
         self.admission.sort_unstable_by(|a, b| {
             let (a, b) = (&self.emitters[a.index], &self.emitters[b.index]);
-            let distance = |e: &Emitter| {
-                e.transform
-                    .translation()
-                    .distance_squared(view.eye.truncate())
-            };
+            let distance =
+                |e: &Emitter| (e.transform.translation().as_dvec3() - origin).length_squared();
             distance(a)
                 .total_cmp(&distance(b))
                 .then(a.entity.to_bits().cmp(&b.entity.to_bits()))

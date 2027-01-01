@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn late_worker_signal_on_non_newest_racing_attempt_is_drained_immediately() {
         let page = BrowserVisibility::default();
-        let mut servers = [0, 1]
+        let servers = [0, 1]
             .map(|_| InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default()));
         let observed = [0, 1].map(|_| Rc::new(Cell::new(None)));
         let pending = [0, 1].map(|_| Rc::new(Cell::new(false)));

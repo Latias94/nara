@@ -470,7 +470,7 @@ fn attraction(relative: vec3f) -> vec3f {
         let item = interactors[i];
         if item.kind.x < 4u { continue; }
         if item.kind.x == 5u { force += item.a.xyz * item.b.w; continue; }
-        let delta = (item.a.xyz - p.emitter_minus_anchor.xyz) - relative;
+        let delta = relative_translation(item.a.xyz, p.emitter_minus_anchor.xyz, -relative);
         let weight = max(0.0, 1.0 - length(delta) / max(item.a.w, 1e-6));
         let axis = select(delta, cross(item.b.xyz, -delta), item.kind.x == 6u);
         force += axis * inverseSqrt(max(dot(axis,axis), 1e-12)) * (weight * item.b.w);
@@ -485,14 +485,33 @@ fn analytic_contact(relative: vec3f, velocity: vec3f) -> Contact {
     for (var i = 0u; i < p.interaction.x; i++) {
         let item = interactors[i];
         if item.kind.x >= 4u { continue; }
-        var delta = relative - (item.a.xyz - p.emitter_minus_anchor.xyz);
+        var delta = relative_translation(p.emitter_minus_anchor.xyz, item.a.xyz, relative);
         if item.kind.x == 3u {
             let line = item.b.xyz - item.a.xyz;
             delta -= line * clamp(dot(delta,line) / max(dot(line,line), 1e-12), 0.0, 1.0);
         }
         var d = length(delta) - item.a.w;
         var n = safe_direction(delta);
-        if item.kind.x == 1u { n = item.a.xyz; d = dot(n, relative) - (item.a.w - dot(n, p.emitter_minus_anchor.xyz)); }
+        if item.kind.x == 1u {
+            n = item.a.xyz;
+            let e = p.emitter_minus_anchor.xyz;
+            if all(abs(e) < vec3f(4194304.0)) && abs(item.a.w) < 4194304.0 {
+                let e_mod = modf(e);
+                let e_whole = vec3i(e_mod.whole);
+                let e_hi_k = e_whole / vec3i(1024);
+                let e_mid_i = e_whole - e_hi_k * vec3i(1024);
+                let n_hi_q = vec3i(round(item.b.xyz * 4096.0));
+                let s_hi_q = i32(round(item.a.w * 4.0));
+                let q_diff = n_hi_q.x * e_hi_k.x + n_hi_q.y * e_hi_k.y + n_hi_q.z * e_hi_k.z - s_hi_q;
+                let e_hi = vec3f(e_hi_k) * 1024.0;
+                let e_mid = vec3f(e_mid_i);
+                d = f32(q_diff) * 0.25
+                    + (dot(item.b.xyz, e_mid) + dot(item.c.xyz, e_hi) + dot(item.c.xyz, e_mid) + dot(n, e_mod.fract) - item.b.w)
+                    + dot(n, relative);
+            } else {
+                d = dot(n, relative) - (item.a.w + item.b.w - dot(n, e));
+            }
+        }
         if item.kind.x == 2u {
             let q = abs(delta) - item.b.xyz;
             let outside = max(q, vec3f(0.0));

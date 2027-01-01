@@ -98,8 +98,8 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
         }
         let proxy = layer.source_layer == 2u && group.proxy_command != 0u;
         let padding = vec3f(select(0.0, group.proxy_padding, proxy));
-        let rel_min = (aabb.minimum - padding) - layer.origin;
-        let rel_max = (aabb.maximum + padding) - layer.origin;
+        let rel_min = (aabb.minimum - layer.origin) - padding;
+        let rel_max = (aabb.maximum - layer.origin) + padding;
         if outside_frustum(rel_min, rel_max, layer.clip)
             || too_small_on_screen(rel_min, rel_max, layer.clip, layer.resolution, layer.min_texels)
         {

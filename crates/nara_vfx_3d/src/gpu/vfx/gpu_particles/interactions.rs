@@ -45,9 +45,22 @@ impl Interactor {
         };
         match self.kind[0] {
             1 => {
-                let normal = Vec3::from_slice(&self.a);
-                self.a[3] =
-                    (f64::from(self.a[3]) - normal.as_dvec3().dot(anchor.as_dvec3())) as f32;
+                // Keep exact quarter-meter high/low normal and offset splits inside the
+                // existing 64-byte record so oblique planes cancel cleanly in i32 on GPU.
+                const EXACT_PLANE_LIMIT: f64 = 4_194_304.0;
+                let normal = Vec3::from_slice(&self.a).as_dvec3();
+                let offset = f64::from(self.a[3]) - normal.dot(anchor.as_dvec3());
+                let n_hi = (normal * 4096.0).round() / 4096.0;
+                let n_lo = (normal - n_hi).as_vec3();
+                let s_hi = if offset.abs() < EXACT_PLANE_LIMIT {
+                    (offset * 4.0).round() * 0.25
+                } else {
+                    f64::from(offset as f32)
+                };
+                let s_lo = (offset - s_hi) as f32;
+                self.a[3] = s_hi as f32;
+                self.b = [n_hi.x as f32, n_hi.y as f32, n_hi.z as f32, s_lo];
+                self.c = [n_lo.x, n_lo.y, n_lo.z, 0.0];
             }
             5 => {}
             3 => {
@@ -628,5 +641,62 @@ mod tests {
             }
             previous = Some(bytes.to_vec());
         }
+    }
+
+    #[test]
+    fn multi_emitter_oblique_plane_preserves_precision_at_one_thousand_kilometers() {
+        let mut world = World::new();
+        let anchor = Vec3::ZERO;
+        let far_emitter = Vec3::new(1_000_000.0, 250_000.0, -500_000.0);
+        let normal = Vec3::ONE.normalize();
+        // Plane passes 0.25m below the far emitter along `normal`.
+        let plane_point = far_emitter.as_dvec3() - normal.as_dvec3() * 0.25;
+        let distance = normal.as_dvec3().dot(plane_point) as f32;
+        world.spawn(ParticleInteractions3d {
+            colliders: vec![Collider::Plane { normal, distance }],
+            ..Default::default()
+        });
+        let mut snapshot = Snapshot::default();
+        assert_eq!(snapshot.capture(&world, anchor).applied, 1);
+        let item = snapshot.records[0];
+        let stored_normal = Vec3::from_slice(&item.a);
+        let e = snapshot.emitter_offset(far_emitter);
+        // Mirror GPU exact quarter-meter i32 reduction in `gpu_particles.wesl`.
+        let relative = Vec3::new(0.0, 0.0, 0.0);
+        let e_whole = [e.x.trunc() as i32, e.y.trunc() as i32, e.z.trunc() as i32];
+        let e_hi_k = e_whole.map(|v| v / 1024);
+        let e_mid_i = [
+            e_whole[0] - e_hi_k[0] * 1024,
+            e_whole[1] - e_hi_k[1] * 1024,
+            e_whole[2] - e_hi_k[2] * 1024,
+        ];
+        let e_frac = Vec3::new(e.x.fract(), e.y.fract(), e.z.fract());
+        let n_hi = Vec3::from_slice(&item.b);
+        let n_lo = Vec3::from_slice(&item.c);
+        let n_hi_q = [
+            (n_hi.x * 4096.0).round() as i32,
+            (n_hi.y * 4096.0).round() as i32,
+            (n_hi.z * 4096.0).round() as i32,
+        ];
+        let s_hi_q = (item.a[3] * 4.0).round() as i32;
+        let q_diff = n_hi_q[0] * e_hi_k[0] + n_hi_q[1] * e_hi_k[1] + n_hi_q[2] * e_hi_k[2] - s_hi_q;
+        let e_hi = Vec3::new(
+            e_hi_k[0] as f32 * 1024.0,
+            e_hi_k[1] as f32 * 1024.0,
+            e_hi_k[2] as f32 * 1024.0,
+        );
+        let e_mid = Vec3::new(e_mid_i[0] as f32, e_mid_i[1] as f32, e_mid_i[2] as f32);
+        let gpu_dist = (q_diff as f32) * 0.25
+            + (n_hi.dot(e_mid) + n_lo.dot(e_hi) + n_lo.dot(e_mid) + stored_normal.dot(e_frac)
+                - item.b[3])
+            + stored_normal.dot(relative);
+        let exact_dist = (stored_normal
+            .as_dvec3()
+            .dot(far_emitter.as_dvec3() + relative.as_dvec3())
+            - f64::from(distance)) as f32;
+        assert!(
+            (gpu_dist - exact_dist).abs() < 1e-5,
+            "gpu_dist={gpu_dist} vs exact_dist={exact_dist}"
+        );
     }
 }

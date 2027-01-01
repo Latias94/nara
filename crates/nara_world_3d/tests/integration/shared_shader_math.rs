@@ -75,7 +75,7 @@ fn shared_shader_math_matches_scalar_references() {
     let buffer = ComputeBuffer::new(
         &gpu,
         "shared shader math results",
-        ((2 * LANES + 7) * size_of::<[u32; 4]>()) as u64,
+        ((2 * LANES + 9) * size_of::<[u32; 4]>()) as u64,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     )
     .unwrap();
@@ -145,6 +145,11 @@ fn shared_shader_math_matches_scalar_references() {
     assert_eq!(
         rows[2 * LANES + 6].map(f32::from_bits),
         [0.0625 + residual, -0.25 + residual, residual, 0.0]
+    );
+    assert_eq!(rows[2 * LANES + 7].map(f32::from_bits), [0.0; 4]);
+    assert_eq!(
+        rows[2 * LANES + 8].map(f32::from_bits),
+        [2_147_483_648.0, -2_147_483_648.0, 4_294_967_296.0, 0.0]
     );
     let [x, y, z, _] = rows[2 * LANES].map(f32::from_bits);
     let expected = nara_core::Vec3::new(1.75, 0.5, -0.125).normalize();

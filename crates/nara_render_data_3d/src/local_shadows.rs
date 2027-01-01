@@ -62,6 +62,7 @@ impl LocalShadows {
     pub fn new(
         lights: &ViewLights,
         eye: Vec3,
+        frustum_origin: Vec3,
         frustum: &Frustum,
         config: ShadowConfig3d,
         max_dimension: u32,
@@ -79,7 +80,8 @@ impl LocalShadows {
             .iter()
             .filter(|&&(index, _)| {
                 let (center, radius) = lights.data()[index].sphere();
-                nara_core::BoundingSphere::new(center, radius)
+                let relative = (center.as_dvec3() - frustum_origin.as_dvec3()).as_vec3();
+                nara_core::BoundingSphere::new(relative, radius)
                     .is_some_and(|sphere| frustum.intersects_sphere(sphere))
             })
             .map(|&(index, entity)| {

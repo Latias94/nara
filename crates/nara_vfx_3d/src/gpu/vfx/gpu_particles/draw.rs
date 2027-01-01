@@ -15,11 +15,12 @@ impl DrawOrder {
         is_particle: bool,
     ) -> Self {
         let center = e.transform.translation();
+        let origin = view.raster_origin().as_dvec3();
         Self {
             extraction,
             is_particle,
             alpha: e.settings.blend == VfxBlendMode::Alpha,
-            depth: (center - view.eye.truncate()).dot(view.forward),
+            depth: (center.as_dvec3() - origin).dot(view.forward.as_dvec3()) as f32,
             entity: e.entity.to_bits(),
         }
     }

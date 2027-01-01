@@ -1119,3 +1119,37 @@ fn oversized_decal_preserves_tint_and_uploads_camera_relative_center() {
     assert_eq!(gpu.data[0].center, [0.25, 0., -2., 1.]);
     assert_eq!(gpu.data[0].color, scene.items[0].data.color);
 }
+
+#[test]
+fn orthographic_decal_upload_matches_origin_at_one_thousand_kilometers() {
+    let prepare_at = |x: f32| {
+        let view = orthographic_view_at(x);
+        let decal = Decal::new(
+            Entity::PLACEHOLDER,
+            Decal3d::default(),
+            Mat4::from_translation(Vec3::X * (x + 0.25)),
+            RenderLayers::DEFAULT,
+        )
+        .unwrap();
+        let scene = DecalScene {
+            items: vec![decal],
+            ..Default::default()
+        };
+        let mut gpu = GpuDecals::default();
+        gpu.prepare(
+            &scene,
+            (&view, &RenderLayers::DEFAULT.into(), Default::default()),
+            ViewFog::default(),
+            false,
+            wgpu::Backend::Vulkan,
+            &wgpu::Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
+        gpu.bytes
+    };
+    let origin = prepare_at(0.0);
+    for x in [100_000.0_f32, 1_000_000.0_f32] {
+        assert_eq!(prepare_at(x), origin, "orthographic decal upload at x={x}");
+    }
+}

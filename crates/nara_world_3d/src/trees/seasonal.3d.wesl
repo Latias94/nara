@@ -96,7 +96,8 @@ fn tree_foliage_alpha(camera_relative: vec3f, uv0: vec2f, uv1: vec2f, base_alpha
     }
     // Blend fine UV micro-erosion near the camera into screen-space IGN on distant cards,
     // using analytical camera distance so depth, color, motion, and shadow coverage stay identical.
-    let dist = length(camera_relative);
+    let eye_offset = select(vec3f(0.0), relative_eye(view.clip_to_world).xyz, view.eye.w != 0.0);
+    let dist = length(camera_relative - eye_offset);
     let far = smoothstep(26.0, 92.0, dist);
     let uv_micro = tree_noise(floor(uv0 * 88.0) + cluster * 29.0);
     let ign = tree_screen_ign(camera_relative);

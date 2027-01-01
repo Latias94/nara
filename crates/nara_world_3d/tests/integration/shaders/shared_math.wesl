@@ -74,5 +74,16 @@ fn main(@builtin(local_invocation_index) lane: u32) {
         let delta = relative_translation(vec3f(1000000.0, -100000.125, 4294967296.0),
             vec3f(999999.9375, -99999.875, 4294967296.0), vec3f(0.000244140625));
         results[2u * PARTICLE_GROUP_SIZE + 6u] = bitcast<vec4u>(vec4f(delta, 0.0));
+        // Orthographic inverse projection has eye.w == 0.0 -> vec4f(0.0).
+        let ortho_inverse = mat4x4f(vec4f(1,0,0,0), vec4f(0,1,0,0),
+            vec4f(0.0, 0.0, -10.0, 0.0), vec4f(0,0,0,1));
+        results[2u * PARTICLE_GROUP_SIZE + 7u] = bitcast<vec4u>(relative_eye(ortho_inverse));
+        // Opposite-sign inputs at >= 2^30 must shift to prevent signed i32 cell overflow.
+        let wide = relative_translation(
+            vec3f(1073741824.0, -1073741824.0, 2147483648.0),
+            vec3f(-1073741824.0, 1073741824.0, -2147483648.0),
+            vec3f(0.0),
+        );
+        results[2u * PARTICLE_GROUP_SIZE + 8u] = bitcast<vec4u>(vec4f(wide, 0.0));
     }
 }

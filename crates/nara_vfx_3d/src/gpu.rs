@@ -13,7 +13,6 @@ use nara_render_core::{
     },
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::Frustum;
 
 use crate::vfx::{VfxQueries, VfxScene};
 
@@ -325,15 +324,14 @@ impl RenderEffects3d for Effects {
         let fallback =
             nara_render_3d::ViewVisibility::from(RenderLayers::from_mask(view.view_layers));
         let visibility = capture.visibility.get(&view.id).unwrap_or(&fallback);
-        let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix());
+        let frustum = DecalFrustum3d::from_mapping(mapping, None);
         scene.items.iter().any(|item| {
             let style = &scene.styles[item.style];
             style.lit
-                && visibility.sees_sphere(
-                    style.entity,
-                    style.layers,
-                    frustum.as_ref().zip(item.bounds),
-                )
+                && visibility.sees(style.entity, style.layers)
+                && frustum
+                    .zip(item.bounds)
+                    .is_none_or(|(frustum, bounds)| frustum.intersects_sphere(bounds))
         })
     }
 
@@ -459,13 +457,18 @@ fn inspect_cpu_view(
         return false;
     };
     let visibility = nara_render_3d::ViewVisibility::capture(world, view);
-    let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix());
+    let frustum = DecalFrustum3d::from_mapping(mapping, None);
     scene.capture_eligible(
         world,
         visibility.layers(),
         queries,
         crate::MAX_VFX_INSTANCES_PER_FRAME,
-        &|e, layers, bounds| visibility.sees_sphere(e, layers, frustum.as_ref().zip(bounds)),
+        &|e, layers, bounds| {
+            visibility.sees(e, layers)
+                && frustum
+                    .zip(bounds)
+                    .is_none_or(|(frustum, bounds)| frustum.intersects_sphere(bounds))
+        },
     );
     scene
         .items

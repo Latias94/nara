@@ -16,6 +16,16 @@ pub struct DecalFrustum3d {
 }
 
 impl DecalFrustum3d {
+    pub fn from_mapping(
+        mapping: nara_core::ViewMapping3d,
+        camera_position: Option<nara_core::Vec3>,
+    ) -> Option<Self> {
+        let camera = nara_render_data_3d::view_geometry::CameraGeometry3d::new(mapping)?;
+        let origin = camera.relative_origin(camera_position);
+        let frustum = Frustum::from_clip_matrix(camera.relative_clip(origin))?;
+        Some(Self { origin, frustum })
+    }
+
     pub fn intersects_sphere(&self, bounds: nara_core::BoundingSphere) -> bool {
         let center = (bounds.center().as_dvec3() - self.origin.as_dvec3()).as_vec3();
         nara_core::BoundingSphere::new(center, bounds.radius())
@@ -96,6 +106,7 @@ pub struct EffectView3d<'a> {
     pub scene_lighting_group: Option<&'a wgpu::BindGroup>,
     pub view: &'a ExtractedView,
     pub visibility: &'a crate::ViewVisibility,
+    pub raster_origin: nara_core::Vec3,
     pub jitter: ViewJitter3d,
     pub fog: ViewFog,
     pub frame: u64,

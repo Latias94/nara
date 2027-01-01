@@ -416,6 +416,7 @@ impl GpuDecals {
         let EffectView3d {
             view,
             visibility,
+            raster_origin,
             jitter,
             fog,
             frame,
@@ -442,9 +443,9 @@ impl GpuDecals {
             self.clear_caches();
         }
         let target = context.frame.target().logical_id();
-        let layout = self.prepare(
+        let layout = self.prepare_with_origin(
             scene,
-            (view, visibility, jitter),
+            (view, Some(raster_origin), visibility, jitter),
             fog,
             excluded.is_some(),
             backend,
@@ -557,11 +558,36 @@ impl GpuDecals {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare(
         &mut self,
         scene: &DecalScene,
         (view, visibility, jitter): (
             &ExtractedView,
+            &nara_render_3d::ViewVisibility,
+            ViewJitter3d,
+        ),
+        fog: ViewFog,
+        has_excluded_depth: bool,
+        backend: wgpu::Backend,
+        limits: &wgpu::Limits,
+    ) -> Result<Option<UploadLayout>, WgpuRenderError> {
+        self.prepare_with_origin(
+            scene,
+            (view, None, visibility, jitter),
+            fog,
+            has_excluded_depth,
+            backend,
+            limits,
+        )
+    }
+
+    fn prepare_with_origin(
+        &mut self,
+        scene: &DecalScene,
+        (view, raster_origin, visibility, jitter): (
+            &ExtractedView,
+            Option<Vec3>,
             &nara_render_3d::ViewVisibility,
             ViewJitter3d,
         ),
@@ -588,7 +614,7 @@ impl GpuDecals {
                     "3D decals require a valid 3D camera",
                 ))?;
         let viewport = view.viewport;
-        let origin = camera.relative_origin(None);
+        let origin = raster_origin.unwrap_or_else(|| camera.relative_origin(None));
         const INVALID: WgpuRenderError =
             WgpuRenderError::InvalidTarget("3D decals require a valid relative projection");
         let relative_mapping = ViewMapping3d::new(camera.relative_clip(origin)).ok_or(INVALID)?;
