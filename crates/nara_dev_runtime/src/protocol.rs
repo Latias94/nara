@@ -303,6 +303,12 @@ impl DevRuntimeHost {
             self.disconnect = Some(cleanup);
         }
     }
+    fn connected_channel(&self) -> io::Result<&DevChannelClient> {
+        self.channel
+            .as_ref()
+            .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
     fn poll_connected(&mut self, runtime: &mut impl DevRuntimeDriver) -> io::Result<()> {
         // Queue final outcomes even under backpressure. A stopped runner only flushes
         // after this poll, and a later release cannot invalidate an applied ticket.
@@ -320,7 +326,7 @@ impl DevRuntimeHost {
                 .push_back((0, DevControlEvent::Readiness(self.readiness)));
         }
         for _ in 0..8 {
-            let Some(frame) = self.channel.as_ref().unwrap().try_recv_control()? else {
+            let Some(frame) = self.connected_channel()?.try_recv_control()? else {
                 break;
             };
             if frame.kind == DevFrameKind::Request {
@@ -607,6 +613,13 @@ impl DevRuntimeHost {
             }
         }
     }
+}
+
+// Only isolate read-only observation callbacks. A failed mutation may have changed
+// the world and must follow the runtime's fault and retirement path.
+fn observe_safely<T>(observe: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(observe))
+        .map_err(|_| "observation provider panicked".to_owned())?
 }
 
 fn rejection(reason: impl Into<String>) -> DevControlEvent {

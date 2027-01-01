@@ -64,10 +64,14 @@ pub(super) fn declare_views(
     let mut submission_textures = Vec::new();
     let mut history = Vec::new();
     let output = if encode_srgb {
-        graph.transient(
-            "presentation.color",
-            PooledTextureDescriptor::target(packet.target().extent(), target_format),
-        )
+        let mut presentation =
+            PooledTextureDescriptor::target(packet.target().extent(), target_format);
+        // Screen overlays run before the transfer and may copy scratch pixels into
+        // their destination. Keep the intermediate aliasable when there are none.
+        if passes.has_overlays() {
+            presentation.usage |= wgpu::TextureUsages::COPY_DST;
+        }
+        graph.transient("presentation.color", presentation)
     } else {
         graph.import("target.color")
     };

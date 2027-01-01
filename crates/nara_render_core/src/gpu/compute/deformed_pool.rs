@@ -89,14 +89,16 @@ impl DeformedVertexPool {
             return Err(invalid("deformation arena alignment mismatch"));
         }
         ComputeBuffer::validate(self.budget, Self::usage(), &limits)?;
-        self.buffer.get_or_insert_with(|| ComputeBuffer {
-            epoch: self.epoch,
-            raw: context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_deformed_vertices"),
-                size: self.budget,
-                usage: Self::usage(),
-                mapped_at_creation: false,
-            }),
+        self.buffer.get_or_insert_with(|| {
+            ComputeBuffer::from_validated(
+                context.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nara_deformed_vertices"),
+                    size: self.budget,
+                    usage: Self::usage(),
+                    mapped_at_creation: false,
+                }),
+                self.epoch,
+            )
         });
         Ok(())
     }

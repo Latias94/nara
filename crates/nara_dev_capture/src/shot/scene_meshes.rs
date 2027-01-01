@@ -215,31 +215,43 @@ impl SceneMeshes {
             } else {
                 continue;
             };
-            match reason {
-                CaptureMissingMaterialReason::Unassigned => report.unassigned_meshes += 1,
-                CaptureMissingMaterialReason::MissingResource => {
-                    report.missing_resource_meshes += 1
-                }
-                CaptureMissingMaterialReason::InvalidResource => {
-                    report.invalid_resource_meshes += 1
-                }
-                CaptureMissingMaterialReason::PipelineRejected => {
-                    report.rejected_pipeline_meshes += 1
-                }
-                CaptureMissingMaterialReason::OtherRejection
-                | CaptureMissingMaterialReason::LodUnobserved => report.unresolved_meshes += 1,
-            }
-            if report.findings.len() < MAX_MATERIAL_FINDINGS {
-                report.findings.push(CaptureMissingMaterial {
-                    entity_uuid: mesh.uuid.map(|uuid| uuid.to_string()),
-                    reason,
-                });
-            } else {
-                report.truncated = true;
-            }
+            record_finding(&mut report, mesh.uuid, reason);
         }
         report
     }
+}
+
+fn record_finding(
+    report: &mut CaptureMissingMatProbe,
+    uuid: Option<EntityUuid>,
+    reason: CaptureMissingMaterialReason,
+) {
+    match reason {
+        CaptureMissingMaterialReason::Unassigned => report.unassigned_meshes += 1,
+        CaptureMissingMaterialReason::MissingResource => report.missing_resource_meshes += 1,
+        CaptureMissingMaterialReason::InvalidResource => report.invalid_resource_meshes += 1,
+        CaptureMissingMaterialReason::PipelineRejected => report.rejected_pipeline_meshes += 1,
+        CaptureMissingMaterialReason::OtherRejection
+        | CaptureMissingMaterialReason::LodUnobserved => report.unresolved_meshes += 1,
+    }
+    if report.findings.len() < MAX_MATERIAL_FINDINGS {
+        report.findings.push(CaptureMissingMaterial {
+            entity_uuid: uuid.map(|uuid| uuid.to_string()),
+            reason,
+        });
+    } else {
+        report.truncated = true;
+    }
+}
+
+// Every failing mesh contributes to exactly one counter, including those beyond the detail cap.
+pub(super) fn omitted_findings(report: &CaptureMissingMatProbe) -> u64 {
+    let total = report.unassigned_meshes
+        + report.missing_resource_meshes
+        + report.invalid_resource_meshes
+        + report.rejected_pipeline_meshes
+        + report.unresolved_meshes;
+    total - report.findings.len() as u64
 }
 
 struct RecordedTargetProbe {
@@ -531,6 +543,36 @@ fn draw_ranges(mesh: &MeshAsset) -> impl Iterator<Item = Range<u32>> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_material_details_preserve_counts_across_all_failure_reasons() {
+        use CaptureMissingMaterialReason::*;
+        let mut report = CaptureMissingMatProbe::default();
+        for _ in 0..MAX_MATERIAL_FINDINGS {
+            record_finding(&mut report, None, Unassigned);
+        }
+        assert!(!report.truncated);
+        assert_eq!(omitted_findings(&report), 0);
+        for reason in [
+            MissingResource,
+            InvalidResource,
+            PipelineRejected,
+            OtherRejection,
+            LodUnobserved,
+        ] {
+            record_finding(&mut report, None, reason);
+        }
+        assert!(report.truncated);
+        assert_eq!(report.findings.len(), MAX_MATERIAL_FINDINGS);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| matches!(finding.reason, Unassigned))
+        );
+        assert_eq!(report.unresolved_meshes, 2);
+        assert_eq!(omitted_findings(&report), 5);
+    }
 
     #[test]
     fn descriptor_only_shader_marks_geometry_unsupported_and_reports_waiting() {

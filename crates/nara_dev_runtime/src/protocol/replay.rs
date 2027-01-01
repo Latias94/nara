@@ -223,7 +223,7 @@ impl StepInput {
             .get_resource::<DevRuntimeProviders>()
             .and_then(|p| p.replay_observer)
             .ok_or("missing observer")?;
-        let (digest, events) = observer(w)?;
+        let (digest, events) = observe_safely(|| observer(w))?;
         let mut value = json!({"digest":digest,"events":events,"delta":time.delta()});
         let events_match = self
             .expected

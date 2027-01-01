@@ -140,3 +140,74 @@ fn ray_query_preserves_wesl_directive_and_validates_without_wgsl_round_trip() {
         );
     }
 }
+
+#[test]
+fn stock_diagnostics_are_bounded_and_identify_the_shader() {
+    let source = format!(
+        "fn main() {{ {} }}",
+        "x".repeat(wgsl::MAX_DIAGNOSTIC_BYTES * 2)
+    );
+    let message = validate_wgsl("STOCK", &source, Capabilities::empty())
+        .unwrap_err()
+        .to_string();
+    assert!(message.starts_with("STOCK: "));
+    assert!(message.len() <= wgsl::MAX_DIAGNOSTIC_BYTES);
+}
+
+#[test]
+fn module_segments_cannot_replace_the_mounted_root() {
+    let resolver = MultiRootResolver::new([]);
+    for segment in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        r"a\b",
+        "C:drive",
+        "stream:alias",
+        "a\0b",
+    ] {
+        let mut path: ModulePath = "package::valid".parse().unwrap();
+        path.components[0] = segment.into();
+        assert!(
+            matches!(resolver.fs_path(&path), Err(ResolveError::ModuleNotFound(_, reason)) if reason.contains("invalid shader module segment"))
+        );
+    }
+}
+
+#[test]
+fn shader_mount_preserves_native_identity_and_uses_portable_diagnostics() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/unit");
+    let resolver = MultiRootResolver::new([root.join("absent"), root.clone()]);
+    let path = "package::ray_query".parse().unwrap();
+    let file = root.join("ray_query.wesl").canonicalize().unwrap();
+    assert_eq!(resolver.fs_path(&path).unwrap(), file);
+    assert_eq!(
+        resolver.resolve_source(&path).unwrap(),
+        include_str!("ray_query.wesl")
+    );
+    assert_eq!(
+        resolver.display_name(&path).unwrap(),
+        nara_core::vfs::strip_verbatim_prefix(&file)
+            .display()
+            .to_string()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_outside_the_first_mount_cannot_fall_through_to_another_mount() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/unit");
+    let mount = std::env::temp_dir().join(format!("nara-shader-mount-{}", std::process::id()));
+    fs::create_dir(&mount).unwrap();
+    let file = mount.join("ray_query.wesl");
+    std::os::unix::fs::symlink(root.join("ray_query.wesl"), &file).unwrap();
+    let resolver = MultiRootResolver::new([mount.clone(), root]);
+    let path = "package::ray_query".parse().unwrap();
+    let result = resolver.resolve_source(&path);
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(mount).unwrap();
+    assert!(
+        matches!(result, Err(ResolveError::ModuleNotFound(_, reason)) if reason.contains("escapes mounted root"))
+    );
+}

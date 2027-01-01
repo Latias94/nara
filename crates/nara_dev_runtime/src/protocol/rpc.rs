@@ -147,7 +147,7 @@ impl DevRuntimeHost {
                 if !self.perf.detail_available() {
                     break;
                 }
-                let Some(frame) = self.channel.as_ref().unwrap().try_recv_rpc()? else {
+                let Some(frame) = self.connected_channel()?.try_recv_rpc()? else {
                     break;
                 };
                 use nara_dev_protocol::dev_channel::{
@@ -461,7 +461,7 @@ impl DevRuntimeHost {
                     if query.mode == CausalMode::History {
                         request.filter.limit.get_or_insert(8);
                     }
-                    match handler(w, &request, stamp) {
+                    match observe_safely(|| handler(w, &request, stamp)) {
                         Ok(r) => r,
                         Err(_) => return error("observe_failed", "causal provider failed"),
                     }
@@ -542,7 +542,7 @@ impl DevRuntimeHost {
             ObserveView::Snapshot => {
                 r.data = json!({"entity_count":w.entities().len()});
                 if let Some(observer) = p.and_then(|p| p.replay_observer) {
-                    match observer(w) {
+                    match observe_safely(|| observer(w)) {
                         Ok((digest, _)) => r.data["state_digest"] = json!(digest),
                         Err(_) => return error("observe_failed", "observation failed"),
                     }
@@ -558,7 +558,7 @@ impl DevRuntimeHost {
                         request.view = view;
                         // Snapshot only embeds the Perf summary, even when other views sample rows.
                         request.filter.limit = (view != ObserveView::Perf).then_some(3);
-                        if let Ok(sample) = f(w, &request, stamp) {
+                        if let Ok(sample) = observe_safely(|| f(w, &request, stamp)) {
                             r.data[key] = match view {
                                 ObserveView::Perf => {
                                     let mut data = sample.data;
@@ -581,7 +581,7 @@ impl DevRuntimeHost {
                         Err(e) => return *e,
                     }
                 } else if let Some(f) = p.and_then(|p| p.observe_views.get(&q.view)) {
-                    f(w, q, stamp)
+                    observe_safely(|| f(w, q, stamp))
                 } else {
                     return error("unsupported_view", format!("{:?}", q.view));
                 };
@@ -894,4 +894,33 @@ fn bounded(r: ObserveResponse, limit: usize, #[cfg(feature = "net")] world: &Wor
         }
     }
     response
+}
+
+#[test]
+fn a_panicking_observer_does_not_end_the_session_or_expose_its_payload() {
+    let mut app = nara_app::App::new();
+    let mut providers = DevRuntimeProviders::default();
+    providers.register_observe_view(
+        ObserveView::Camera,
+        std::sync::Arc::new(|_, _, _| panic!("private detail")),
+    );
+    app.world_mut().unwrap().insert_resource(providers);
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let host = DevRuntimeHost::new(DevLaunchMode::Headless, None);
+    let mut request = ObserveRequest {
+        view: ObserveView::Camera,
+        filter: Default::default(),
+        fence: None,
+        max_bytes: None,
+    };
+    assert!(
+        matches!(host.observe_rpc(&mut runtime, &request), Response::Error { code, message }
+        if code == "observe_failed" && message == "observation provider panicked")
+    );
+    request.view = ObserveView::Status;
+    assert!(matches!(
+        host.observe_rpc(&mut runtime, &request),
+        Response::Observe(_)
+    ));
+    runtime.finish().unwrap();
 }

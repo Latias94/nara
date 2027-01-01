@@ -971,64 +971,71 @@ fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
         }
     }
 
-    let mut renderer = gpu();
-    let extent = Extent2d::new(2, 1).unwrap();
-    let world = World::new();
-    let input = RenderInput::capture(&world, window_packet(extent, None, Color::BLACK));
-    let red = [255, 0, 0, 255];
-    let green = [0, 255, 0, 255];
-    for (id, overlay) in [
-        (PassId("test.red"), UploadScratch { x: 0, pixel: red }),
-        (PassId("test.green"), UploadScratch { x: 1, pixel: green }),
+    // Direct sRGB needs two scratch textures. UNORM also needs the presentation
+    // intermediate that receives both copies before the final transfer.
+    for (format, allocations) in [
+        (wgpu::TextureFormat::Rgba8UnormSrgb, 2),
+        (wgpu::TextureFormat::Rgba8Unorm, 3),
     ] {
-        renderer.passes_mut().register_overlay(id, overlay).unwrap();
+        let mut renderer = gpu();
+        let extent = Extent2d::new(2, 1).unwrap();
+        let world = World::new();
+        let input = RenderInput::capture(&world, window_packet(extent, None, Color::BLACK));
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        for (id, overlay) in [
+            (PassId("test.red"), UploadScratch { x: 0, pixel: red }),
+            (PassId("test.green"), UploadScratch { x: 1, pixel: green }),
+        ] {
+            renderer.passes_mut().register_overlay(id, overlay).unwrap();
+        }
+        let gpu = renderer.context().clone();
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("overlay upload readback"),
+            size: size(extent),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let report = renderer
+            .render_to_view(
+                &world,
+                &input,
+                RenderTargetView {
+                    view: &view,
+                    extent,
+                    format: texture.format(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            read(gpu.device(), gpu.queue(), &texture, extent),
+            [red, green]
+        );
+        assert_eq!(report.work.created_texture_calls, allocations);
+        let warm = renderer
+            .render_to_view(
+                &world,
+                &input,
+                RenderTargetView {
+                    view: &view,
+                    extent,
+                    format: texture.format(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            read(gpu.device(), gpu.queue(), &texture, extent),
+            [red, green]
+        );
+        assert_eq!(warm.work.created_texture_calls, 0);
     }
-    let gpu = renderer.context().clone();
-    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("overlay upload readback"),
-        size: size(extent),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let report = renderer
-        .render_to_view(
-            &world,
-            &input,
-            RenderTargetView {
-                view: &view,
-                extent,
-                format: texture.format(),
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        read(gpu.device(), gpu.queue(), &texture, extent),
-        [red, green]
-    );
-    assert_eq!(report.work.created_texture_calls, 2);
-    let warm = renderer
-        .render_to_view(
-            &world,
-            &input,
-            RenderTargetView {
-                view: &view,
-                extent,
-                format: texture.format(),
-            },
-        )
-        .unwrap();
-    assert_eq!(
-        read(gpu.device(), gpu.queue(), &texture, extent),
-        [red, green]
-    );
-    assert_eq!(warm.work.created_texture_calls, 0);
 }
 
 #[test]

@@ -191,7 +191,7 @@ impl RenderMemoryBudget {
                 ..Self::wasm_standard()
             },
             RenderBudgetPreset::Desktop => Self {
-                idle_texture_budget_bytes: 512 * MIB,
+                idle_texture_budget_bytes: Self::DEFAULT_IDLE_BUDGET_BYTES,
                 sampled_image_budget_bytes: Some(768 * MIB),
                 frame_ring_budget_bytes: Some(128 * MIB),
                 scalar_atlas_budget_bytes: Some(32 * MIB),

@@ -1,0 +1,134 @@
+use super::{ComputeBuffer, GpuContext, WgpuRenderError, check_epoch, validated_creation};
+use crate::gpu::{GpuMap, GpuWorkStatus};
+use std::{
+    future::poll_fn,
+    sync::{Arc, Mutex},
+    task::{Poll, Waker},
+};
+
+/// Copies and maps a native compute buffer, waiting at most `timeout` for GPU completion.
+#[cfg(not(target_family = "wasm"))]
+pub fn readback_compute_buffer(
+    gpu: &GpuContext,
+    buffer: &ComputeBuffer,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, WgpuRenderError> {
+    let start = std::time::Instant::now();
+    pollster::block_on(readback(gpu, buffer, |submission| {
+        crate::gpu::poll_gpu(
+            gpu,
+            Some(submission),
+            timeout.saturating_sub(start.elapsed()),
+        )
+    }))
+}
+
+/// Copies and maps a buffer with `COPY_SRC`. The browser drives the completion callback.
+/// On native, drive [`GpuContext::poll`] on the owner thread between polls of this future.
+pub async fn readback_compute_buffer_async(
+    gpu: &GpuContext,
+    buffer: &ComputeBuffer,
+) -> Result<Vec<u8>, WgpuRenderError> {
+    readback(gpu, buffer, |_| Ok(())).await
+}
+
+async fn readback(
+    gpu: &GpuContext,
+    buffer: &ComputeBuffer,
+    drive: impl FnOnce(wgpu::SubmissionIndex) -> Result<(), WgpuRenderError>,
+) -> Result<Vec<u8>, WgpuRenderError> {
+    check_epoch(gpu, buffer.epoch())?;
+    buffer.require_usage(wgpu::BufferUsages::COPY_SRC)?;
+    let staging = validated_creation(gpu, || {
+        gpu.create_map_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_compute_readback"),
+            size: buffer.buffer().size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    })
+    .await?;
+    let completion = Arc::new(Mutex::new(ReadbackCompletion::default()));
+    let (map, submission) = {
+        let owner = gpu.owner()?;
+        gpu.collect(&owner)?;
+        let mut encoder = gpu.create_command_encoder("nara_compute_readback");
+        encoder.copy_buffer_to_buffer(
+            buffer.buffer(),
+            0,
+            staging.buffer(),
+            0,
+            buffer.buffer().size(),
+        );
+        let (ticket, submission) = gpu.submit_owned(&owner, [encoder.finish()], Vec::new())?;
+        let map = gpu.map_buffer_owned(&owner, &ticket, &staging, wgpu::MapMode::Read)?;
+        // The map and managed proof callbacks are delivered before this notification.
+        let wake = Arc::downgrade(&completion);
+        gpu.queue().on_submitted_work_done(move || {
+            if let Some(completion) = wake.upgrade() {
+                let waker = {
+                    let mut completion = completion
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    completion.done = true;
+                    completion.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        });
+        (map, submission)
+    };
+    drive(submission)?;
+    poll_fn(|context| {
+        gpu.callbacks().check_live()?;
+        let mut completion = completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if completion.done {
+            Poll::Ready(Ok::<(), WgpuRenderError>(()))
+        } else {
+            completion.waker = Some(context.waker().clone());
+            Poll::Pending
+        }
+    })
+    .await?;
+    gpu.collect(&gpu.owner()?)?;
+    readback_bytes(gpu, staging.buffer(), map)
+}
+
+#[derive(Default)]
+struct ReadbackCompletion {
+    done: bool,
+    waker: Option<Waker>,
+}
+
+fn readback_bytes(
+    gpu: &GpuContext,
+    buffer: &wgpu::Buffer,
+    map: GpuMap,
+) -> Result<Vec<u8>, WgpuRenderError> {
+    match map.status(gpu.epoch()) {
+        GpuWorkStatus::Complete => (),
+        GpuWorkStatus::Cancelled => return Err(WgpuRenderError::StaleSubmission),
+        GpuWorkStatus::Pending | GpuWorkStatus::Failed => {
+            return Err(WgpuRenderError::Device(
+                "compute readback map did not complete".into(),
+            ));
+        }
+    }
+    let bytes = (|| {
+        let mapped = buffer
+            .get_mapped_range(..)
+            .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(mapped.len())
+            .map_err(|_| WgpuRenderError::Capacity("compute readback bytes"))?;
+        bytes.extend_from_slice(&mapped);
+        Ok(bytes)
+    })();
+    buffer.unmap();
+    bytes
+}

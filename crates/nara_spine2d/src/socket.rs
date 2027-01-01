@@ -55,19 +55,20 @@ pub struct SpineBonePose2d {
 }
 impl SpineBonePose2d {
     pub fn from_affine(affine: Affine2) -> Self {
-        let x = affine.matrix2.x_axis;
-        let y = affine.matrix2.y_axis;
+        // Products of finite f32 axes can overflow or underflow before normalization.
+        let x = affine.matrix2.x_axis.as_dvec2();
+        let y = affine.matrix2.y_axis.as_dvec2();
         let (sx, sy) = (x.length(), y.length());
         let axis = x
             .try_normalize()
             .or_else(|| (-y.perp()).try_normalize())
-            .unwrap_or(Vec2::X);
-        const EPS: f32 = 1e-5;
+            .unwrap_or(Vec2::X.as_dvec2());
+        const EPS: f64 = 1e-5;
         Self {
             affine,
             translation: affine.translation,
-            rotation_radians: axis.to_angle(),
-            scale: Vec2::new(sx, axis.perp_dot(y)),
+            rotation_radians: axis.to_angle() as f32,
+            scale: Vec2::new(sx as f32, axis.perp_dot(y) as f32),
             has_shear: x.dot(y).abs() > EPS * sx * sy,
             non_uniform_scale: (sx - sy).abs() > EPS * sx.max(sy),
             singular: x.perp_dot(y).abs() <= EPS * sx * sy,

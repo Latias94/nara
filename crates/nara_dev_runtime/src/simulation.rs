@@ -72,9 +72,31 @@ impl SimulationRunner {
             if let Some(exit) = frame.frame().and_then(|frame| frame.exit) {
                 return Ok(exit);
             }
-            if !self.host.stepping_fixed() {
-                thread::sleep(Duration::from_millis(4));
+            // The command lanes are nonblocking. Pace idle polls without adding a full
+            // delay to a busy frame or throttling an explicit fixed-step run.
+            let wait = poll_delay(self.host.stepping_fixed(), now.elapsed());
+            if !wait.is_zero() {
+                thread::sleep(wait);
             }
         }
     }
+}
+
+fn poll_delay(stepping_fixed: bool, elapsed: Duration) -> Duration {
+    if stepping_fixed {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(4).saturating_sub(elapsed)
+    }
+}
+
+#[test]
+fn fixed_steps_and_busy_frames_do_not_wait_for_another_poll_interval() {
+    assert_eq!(poll_delay(true, Duration::ZERO), Duration::ZERO);
+    assert_eq!(
+        poll_delay(false, Duration::from_millis(1)),
+        Duration::from_millis(3)
+    );
+    assert_eq!(poll_delay(false, Duration::from_millis(4)), Duration::ZERO);
+    assert_eq!(poll_delay(false, Duration::MAX), Duration::ZERO);
 }

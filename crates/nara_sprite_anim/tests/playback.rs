@@ -335,3 +335,32 @@ fn fixed_marker_budget_is_stable_across_spawn_order_and_checkpoint_replay() {
 
     assert_eq!(run(1..7), run((1..7).rev()));
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+fn fixed_sampling_breaks_equal_identity_ties_in_local_entity_order() {
+    use nara_scene::EntityIdentity;
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, SpriteAnimationPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = Clip::new(PlaybackMode::Loop, [sample_frame()]).unwrap();
+    let handle = nara_asset::add_asset(
+        world,
+        SpriteAnimationSet::new([("walk".into(), clip)]).unwrap(),
+    )
+    .unwrap();
+    let identity = EntityIdentity("41000000-0000-4000-8000-000000000001".parse().unwrap());
+    let animator = || SpriteAnimator::new(handle, "walk").with_clock(SpriteAnimationClock::Fixed);
+    let runtime = world.spawn(animator()).id();
+    let mut authored = [
+        world.spawn((animator(), identity)).id(),
+        world.spawn((animator(), identity)).id(),
+    ];
+    authored.sort_unstable();
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    assert_eq!(
+        app.world().resource::<SampledSpriteFrames>().entities(),
+        &[authored[0], authored[1], runtime]
+    );
+}

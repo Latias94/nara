@@ -55,6 +55,19 @@ fn socket_reflection_and_degenerate_axes() {
     assert!(SpineBonePose2d::from_affine(Affine2::from_scale(Vec2::Y)).singular);
 }
 #[test]
+fn socket_classification_is_invariant_under_extreme_uniform_scales() {
+    for scale in [1e-30, 1e30] {
+        let m = Affine2::from_cols(Vec2::Y * scale, Vec2::X * scale, Vec2::ZERO);
+        let pose = SpineBonePose2d::from_affine(m);
+        assert!(!pose.singular && !pose.has_shear && !pose.non_uniform_scale);
+        assert_eq!(pose.scale, Vec2::new(scale, -scale));
+        near(pose.rotation_radians, std::f32::consts::FRAC_PI_2);
+        let sheared = Affine2::from_cols(Vec2::X * scale, Vec2::ONE * scale, Vec2::ZERO);
+        assert!(SpineBonePose2d::from_affine(sheared).has_shear);
+    }
+}
+
+#[test]
 fn clock_domains_drive_distinct_schedules() {
     let mut app = App::new();
     app.add_plugins(Spine2dPlugin).unwrap();
