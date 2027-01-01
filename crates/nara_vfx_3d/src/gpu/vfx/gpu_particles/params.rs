@@ -20,7 +20,7 @@ pub(super) struct Params {
     pub(super) time_wind: [f32; 4],
     pub(super) counts: [u32; 4],
     pub(super) control: [u32; 4],
-    pub(super) froxel_range: [f32; 4],
+    pub(super) atmosphere: nara_render_3d::AtmosphereLut,
     pub(super) depth_axis: [f32; 4],
     pub(super) camera_high: [f32; 4],
     pub(super) camera_low: [f32; 4],
@@ -57,7 +57,7 @@ impl Params {
         emitter: &Emitter,
         time: VirtualTime,
         sim_dt: f32,
-        froxel_range: [f32; 4],
+        atmosphere: nara_render_3d::AtmosphereLut,
         ParticleCamera {
             clip,
             viewport: vp,
@@ -181,7 +181,7 @@ impl Params {
                 )[0],
                 u32::from(settings.blend == VfxBlendMode::Additive),
             ],
-            froxel_range,
+            atmosphere,
             camera_high,
             camera_low,
             emitter_low,
@@ -239,12 +239,14 @@ impl Params {
                 .extend(emitter.options.family.map_or(0., |f| f.radius))
                 .to_array(),
             atlas,
-            depth_axis: (view.raster_relative_world_to_clip.row(3)
-                - view.raster_relative_world_to_clip.row(2))
-            .truncate()
-            .normalize_or_zero()
-            .extend(0.0)
-            .to_array(),
+            depth_axis: view
+                .view
+                .mapping_3d()
+                .and_then(|mapping| mapping.world_to_view_normal_matrix())
+                .map_or(view.forward, |basis| -basis.transpose().z_axis)
+                .normalize_or_zero()
+                .extend(0.0)
+                .to_array(),
         }
     }
 

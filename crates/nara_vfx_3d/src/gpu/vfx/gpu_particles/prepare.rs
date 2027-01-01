@@ -111,9 +111,11 @@ impl GpuParticles {
         let fog = board.optional_read(nara_render_3d::AtmosphereLut::TEXTURE)?;
 
         let wind = board.get::<WindField3d>();
-        let range = board
+        let atmosphere = board
             .get::<nara_render_3d::AtmosphereLut>()
-            .map_or([0.0; 4], |lut| lut.range);
+            .filter(|_| fog.is_some())
+            .copied()
+            .unwrap_or_default();
         let camera = ParticleCamera::new(view);
         let global_origin = view.temporal.world_origin_offset;
 
@@ -401,7 +403,7 @@ impl GpuParticles {
                     emitter,
                     self.time,
                     sim_dt,
-                    range,
+                    atmosphere,
                     camera,
                     field_origin,
                 );

@@ -1,6 +1,7 @@
 import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
 import package::core::scattering::henyey_greenstein;
 import package::pbr::froxel_lut::{
+    nara_surface_Atmosphere, nara_surface_aerial_extend,
     nara_surface_froxel_coords, nara_surface_froxel_combine, nara_surface_skip_froxel,
 };
 import package::pbr::relative_space::{relative_eye, relative_translation};
@@ -46,6 +47,17 @@ fn main(@builtin(local_invocation_index) lane: u32) {
         bitcast<u32>(reflection_probe_weight(water_local, 0.0)),
         probe.array_layer.x,
     );
+    // Evaluate the actual surface helper on both sides of the last froxel.
+    if lane < 4u {
+        let depth = array<f32, 4>(159.5, 160.0, 160.5, 600.0)[lane];
+        let range = vec4f(0.25, 160.0, 1.5, log(640.0));
+        let medium = nara_surface_Atmosphere(range, vec4f(0.0005, 0.001, 0.002, 0.0005),
+            vec4f(0.0, 1.0, 0.0, 1.0), vec4f(0.0));
+        let coords = nara_surface_froxel_coords(vec3u(32, 18, 16), vec2f(0.5), depth, range);
+        let path = nara_surface_aerial_extend(medium, depth, coords, vec4f(0.0), vec4f(0.0),
+            vec4f(0.5, 0.75, 1.0, 1.25), false);
+        results[2u * PARTICLE_GROUP_SIZE + 9u + lane] = bitcast<vec4u>(vec4f(path.transmission, path.scatter.b));
+    }
     if lane < 3u {
         let range = vec4f(1.0, 5.0, 1.0, log(5.0));
         let depth = array<f32, 3>(1.0, 3.0, 8.0)[lane];

@@ -259,9 +259,15 @@ struct ViewBindings {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct SurfaceView {
     world_to_view_normal: [[f32; 4]; 3],
-    fog_range: [f32; 4],
+    atmosphere: crate::AtmosphereLut,
     viewport: [f32; 4],
 }
+
+const _: () = {
+    assert!(size_of::<SurfaceView>() == 128);
+    assert!(std::mem::offset_of!(SurfaceView, atmosphere) == 48);
+    assert!(std::mem::offset_of!(SurfaceView, viewport) == 112);
+};
 
 pub(super) const SURFACE_VIEW_BINDING: u32 = 22;
 
@@ -415,9 +421,10 @@ impl FrameData {
                     .world_to_view_normal()
                     .to_cols_array_2d()
                     .map(|axis| Vec3::from_array(axis).extend(0.0).to_array()),
-                fog_range: extensions(view)
+                atmosphere: extensions(view)
                     .and_then(|board| board.get::<crate::AtmosphereLut>())
-                    .map_or([0.0; 4], |lut| lut.range),
+                    .copied()
+                    .unwrap_or_default(),
                 viewport: [
                     view.viewport.physical_x as f32,
                     view.viewport.physical_y as f32,

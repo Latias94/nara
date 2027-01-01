@@ -6,10 +6,12 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World};
-use nara_render_3d::TemporalJitter3d;
+use nara_render_3d::{AtmosphereLut, TemporalJitter3d};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_render_data::RenderLayers;
+use nara_render_data_3d::{HydrologyWaterBody3d, WaterSurfaceQuery};
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
+use nara_scene::{WorldOriginOffset3d, spatial::wind3d::EnvironmentSnapshot3d};
 
 use nara_render_data_3d::{FogNoiseSpace3d, FogVolumeNoise3d, WorldBudgetCount3d};
 
@@ -27,6 +29,9 @@ pub(super) struct FogExtraction {
         &'static InheritedVisibility,
     )>,
     surfaces: SurfaceExtraction<FogVolume3d>,
+    waters: SurfaceExtraction<crate::Water3d, WaterColumn>,
+    exclusion_query: nara_ecs::CachedQuery<crate::hydrology::ExclusionQuery<'static>>,
+    exclusions: crate::hydrology::Exclusions,
     pub views: HashMap<RenderViewId, FogView>,
     volume_candidates: Vec<Candidate>,
     warned_overlap: bool,
@@ -34,6 +39,7 @@ pub(super) struct FogExtraction {
 }
 
 pub(super) struct FogView {
+    pub medium: AtmosphereLut,
     pub sky: Option<nara_render_data_3d::atmosphere3d::AtmosphereParams>,
     pub environment_intensity: f32,
     pub has_image_skybox: bool,
@@ -118,6 +124,137 @@ impl GpuNoise {
     }
 }
 
+// Select dominant swell modes once per capture and reuse them across cameras.
+struct WaterColumn {
+    water: crate::Water3d,
+    prepared: Option<nara_render_data_3d::PreparedHydrologyWaterBody3d>,
+}
+
+fn submerged_water(
+    world: &World,
+    view: &ExtractedView,
+    eye: Vec3,
+    waters: &mut [Surface<WaterColumn>],
+    exclusions: &crate::hydrology::Exclusions,
+    visibility: &nara_render_3d::ViewVisibility,
+    time: (EnvironmentSnapshot3d, f64),
+) -> Option<(crate::Water3d, f32)> {
+    // A virtual reflected eye never travels through the water column.
+    if world
+        .get::<crate::PlanarReflectionGuard>(view.camera_entity)
+        .is_some()
+    {
+        return None;
+    }
+    let global = world
+        .get_resource::<WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default();
+    let origin = crate::gpu::camera_origin(world, view, global);
+    let point = origin.local_to_world_f64(eye);
+    let field = world.get_resource::<crate::HydrologyField3d>();
+    let excluded =
+        exclusions
+            .active
+            .iter()
+            .fold(RenderLayers::NONE, |layers, (_, volume, inverse, _)| {
+                if volume.contains_world_point(eye, *inverse) {
+                    layers.union(volume.render_layers)
+                } else {
+                    layers
+                }
+            });
+    let body = waters
+        .iter_mut()
+        .filter_map(|surface| {
+            let water = surface.component.water;
+            if !water.has_surface()
+                || !visibility.sees(surface.entity, water.render_layers)
+                || water.render_layers.intersects(excluded)
+            {
+                return None;
+            }
+            if surface.component.prepared.is_none() {
+                let (seconds, wind) = water.environment_inputs(time.0, time.1);
+                surface.component.prepared = HydrologyWaterBody3d {
+                    water,
+                    world_from_local: surface.world_from_local,
+                    origin_offset: crate::coordinates::WorldCoordResolver::new(
+                        global.accumulated_offset,
+                        surface.origin_exempt,
+                    )
+                    .offset,
+                    seconds,
+                    wind,
+                }
+                .prepare();
+            }
+            let sample = surface.component.prepared.as_ref()?.sample_water(point)?;
+            Some((water, sample.surface_y))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    // Hydrology-only channels have no material. Use the river preset and never
+    // reintroduce a hidden Water3d through the field's layer-agnostic query.
+    let channel = field
+        .and_then(|field| {
+            if waters.is_empty() && field.river_bounds().is_none() {
+                field.sample(point)
+            } else if field.river_render_layers().intersects(visibility.layers()) {
+                field.sample_river(point)
+            } else {
+                None
+            }
+        })
+        .map(|sample| {
+            (
+                crate::WaterPreset3d::MountainRiver.water(),
+                sample.surface_y,
+            )
+        });
+    let (water, height) = body
+        .into_iter()
+        .chain(channel)
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let depth = (height - point[1]) as f32;
+    (depth.is_finite() && depth > 0.0).then_some((water, depth))
+}
+
+fn medium(
+    settings: VolumetricFog3d,
+    range: [f32; 4],
+    submerged: Option<(crate::Water3d, f32)>,
+) -> AtmosphereLut {
+    let mut lut = AtmosphereLut {
+        range,
+        ..Default::default()
+    };
+    if let Some((water, depth)) = submerged {
+        let sigma = water
+            .absorption
+            .map(|x| crate::gpu::finite(x, 0.).clamp(0., 65504.));
+        let shallow = crate::gpu::rgb(water.shallow_color).min(Vec3::ONE);
+        let deep = crate::gpu::rgb(water.deep_color).min(Vec3::ONE);
+        let tint = deep + (shallow - deep) * (-sigma * depth).exp();
+        lut.extinction = sigma.extend(0.).to_array();
+        lut.water = tint.extend(depth).to_array();
+        lut.horizon = [0., 1., 0., 1.];
+    } else if settings.aerial_perspective.enabled {
+        let a = settings.aerial_perspective;
+        lut.extinction = a
+            .rayleigh_extinction_per_meter
+            .to_vec3()
+            .extend(a.mie_extinction_per_meter)
+            .to_array();
+        lut.horizon = [
+            a.horizon_blend_start,
+            a.horizon_blend_end,
+            a.horizon_blend_strength,
+            1.,
+        ];
+    }
+    lut
+}
+
 impl FogExtraction {
     pub(super) fn has_demand(&mut self, world: &World) -> bool {
         let has_layers = |entity| world.get::<RenderLayers>(entity) != Some(&RenderLayers::NONE);
@@ -134,6 +271,8 @@ impl FogExtraction {
                     .is_none_or(|v| v.get())
         });
         global
+            || !self.waters.surfaces.is_empty()
+            || world.contains_resource::<crate::HydrologyField3d>()
             || self
                 .local
                 .iter(world)
@@ -159,6 +298,17 @@ impl FogExtraction {
     pub fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.volume_stats = WorldBudgetCount3d::default();
         self.surfaces.capture(world, frames);
+        self.waters
+            .capture_with(world, frames, |_, water| WaterColumn {
+                water: *water,
+                prepared: None,
+            });
+        self.exclusions.capture_all(
+            self.exclusion_query.iter(world),
+            world.get_resource::<nara_render_data::CameraPresentationPoses>(),
+        );
+        let environment = EnvironmentSnapshot3d::capture(world);
+        let elapsed = crate::gpu::virtual_elapsed(world, frames);
         self.views
             .retain(|id, _| self.surfaces.view_layers.contains_key(id));
 
@@ -239,7 +389,23 @@ impl FogExtraction {
                             .iter()
                             .any(|channel| *channel > 0.0))
             });
-            if !has_global_fog && !has_local_fog && !settings.aerial_perspective.enabled {
+            let submerged = submerged_water(
+                world,
+                view,
+                bounds.origin,
+                &mut self.waters.surfaces,
+                &self.exclusions,
+                visibility,
+                (environment, elapsed),
+            );
+            if submerged.is_some() {
+                settings.aerial_perspective.enabled = false;
+            }
+            if submerged.is_none()
+                && !has_global_fog
+                && !has_local_fog
+                && !settings.aerial_perspective.enabled
+            {
                 self.views.remove(&view.id);
                 continue;
             }
@@ -261,6 +427,7 @@ impl FogExtraction {
                 });
             }
             let captured = self.views.entry(view.id).or_insert_with(|| FogView {
+                medium: AtmosphereLut::default(),
                 sky: None,
                 environment_intensity: 1.0,
                 has_image_skybox: false,
@@ -293,7 +460,8 @@ impl FogExtraction {
             captured.volumes.clear();
             captured.volumes.append(&mut self.volume_candidates);
             captured.noise_revision = noise_revision(&captured.volumes);
-            captured.elapsed = crate::gpu::virtual_elapsed(world, frames);
+            captured.medium = medium(settings, captured.range(), submerged);
+            captured.elapsed = elapsed;
         }
     }
 }
@@ -508,6 +676,102 @@ mod tests {
         }
     }
     #[test]
+    fn underwater_demand_tracks_visible_water_and_excludes_virtual_eyes() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let mirror = world.spawn(crate::PlanarReflectionGuard).id();
+        let water = crate::Water3d {
+            wave_amplitude: 0.,
+            absorption: Vec3::new(0.8, 0.3, 0.14),
+            ..Default::default()
+        };
+        let entity = world
+            .spawn((
+                water,
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let mapping = |x, y| {
+            CameraProjection::default()
+                .view_mapping(
+                    Mat4::from_translation(Vec3::new(x, y, 0.)),
+                    ViewportRect::new(0, 0, 32, 32).unwrap(),
+                )
+                .unwrap()
+        };
+        let below = mapping(0., -2.);
+        let frame = crate::gpu::test_frame(&world, [(camera, below), (mirror, below)]);
+        let mut extraction = FogExtraction::default();
+        extraction.capture(&world, &[&frame]);
+        assert_eq!(extraction.views.len(), 1);
+        let medium = extraction.views[&frame.views()[0].id].medium;
+        assert_eq!(medium.water[3], 2.);
+        assert_eq!(medium.extinction, [0.8, 0.3, 0.14, 0.]);
+        assert!(medium.water[0] > water.deep_color.r && medium.water[0] < water.shallow_color.r);
+        let pocket = world
+            .spawn((
+                crate::WaterExclusion3d {
+                    render_layers: RenderLayers::layer(2),
+                    ..Default::default()
+                },
+                GlobalTransform::from(nara_scene::spatial::Transform::from_xyz(0., -2., 0.)),
+                InheritedVisibility::VISIBLE,
+                nara_scene::spatial::Visibility::Visible,
+            ))
+            .id();
+        extraction.capture(&world, &[&frame]);
+        assert_eq!(extraction.views.len(), 1);
+        world
+            .get_mut::<crate::WaterExclusion3d>(pocket)
+            .unwrap()
+            .render_layers = RenderLayers::ALL;
+        extraction.capture(&world, &[&frame]);
+        assert!(extraction.views.is_empty());
+        world.despawn(pocket);
+        for dry in [mapping(0., 1.), mapping(100., -2.)] {
+            let frame = crate::gpu::test_frame(&world, [(camera, dry)]);
+            extraction.capture(&world, &[&frame]);
+            assert!(extraction.views.is_empty());
+        }
+        world
+            .get_mut::<crate::Water3d>(entity)
+            .unwrap()
+            .render_layers = RenderLayers::NONE;
+        extraction.capture(&world, &[&frame]);
+        assert!(extraction.views.is_empty());
+    }
+
+    #[test]
+    fn hydrology_only_river_activates_medium_inside_the_channel() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let river = crate::WaterPreset3d::MountainRiver.river([Vec3::NEG_Z * 5., Vec3::Z * 5.]);
+        let mut field = crate::HydrologyField3d::default();
+        field.rebuild([&river], [], Default::default());
+        world.insert_resource(field);
+        let mapping = CameraProjection::default()
+            .view_mapping(
+                Mat4::from_translation(-Vec3::Y * 0.2),
+                ViewportRect::new(0, 0, 32, 32).unwrap(),
+            )
+            .unwrap();
+        let frame = crate::gpu::test_frame(&world, [(camera, mapping)]);
+        let mut extraction = FogExtraction::default();
+        extraction.capture(&world, &[&frame]);
+        let medium = extraction.views[&frame.views()[0].id].medium;
+        assert!((medium.water[3] - 0.2).abs() < 1e-4);
+        assert_eq!(
+            medium.extinction,
+            crate::WaterPreset3d::MountainRiver
+                .water()
+                .absorption
+                .extend(0.)
+                .to_array()
+        );
+    }
+
+    #[test]
     fn aerial_only_demand_resolves_camera_sky_and_warns_once() {
         let mut world = World::new();
         let sky = nara_render_3d::AtmosphericSky3d::CLEAR;
@@ -527,6 +791,16 @@ mod tests {
         assert!(extraction.has_demand(&world));
         extraction.capture(&world, &[&frame]);
         assert!(extraction.warned_overlap);
+        let lut = extraction.views[&frame.views()[0].id].medium;
+        assert_eq!(lut.range[1], 160.);
+        assert_eq!(
+            lut.extinction[..3],
+            fog.aerial_perspective
+                .rayleigh_extinction_per_meter
+                .to_vec3()
+                .to_array()
+        );
+        assert!(lut.extinction[2] > lut.extinction[0]);
         assert!(extraction.views[&frame.views()[0].id].sky.is_some());
         world
             .entity_mut(camera)
