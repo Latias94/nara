@@ -163,7 +163,7 @@ impl AttributeValue {
         match self {
             Self::Bool(value) => quote!(#support::ComponentValue::Bool(#value)),
             Self::String(value) => {
-                quote!(#support::ComponentValue::String(::std::string::String::from(#value)))
+                quote!(#support::ComponentValue::String(<::std::string::String as ::core::convert::From<_>>::from(#value)))
             }
             Self::I64(value) => quote!(#support::ComponentValue::I64(#value)),
             Self::U64(value) => quote!(#support::ComponentValue::U64(#value)),
@@ -266,7 +266,7 @@ impl FieldMetadata {
         let step = self
             .step
             .as_ref()
-            .map(|step| quote!(.with_step(#support::ComponentFloat::new((#step) as f64)?)));
+            .map(|step| quote!(.with_step(#support::ComponentFloat::new((#step) as ::core::primitive::f64)?)));
         let unit = self.unit.as_ref().map(|unit| quote!(.with_unit(#unit)));
         let tooltip = self
             .tooltip

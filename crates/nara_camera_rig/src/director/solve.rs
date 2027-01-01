@@ -205,7 +205,7 @@ impl CameraBrain {
     // monotonically without leaking host time into fixed sampling. A changed
     // tick, source, occurrence, destination or curve starts fresh.
     pub(crate) fn presentation_delta(&mut self, delta: f64, starting: bool) -> f64 {
-        let delta = if delta.is_finite() { delta.max(0.) } else { 0. };
+        let delta = crate::elapsed_step(delta);
         let Some(id) = self.state.fixed_blend else {
             self.presented.blend = None;
             return if starting { 0. } else { delta };

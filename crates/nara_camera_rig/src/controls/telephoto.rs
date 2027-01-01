@@ -155,6 +155,7 @@ impl TelephotoState {
         position: Vec3,
         seconds: f32,
     ) -> ArmGoal {
+        let seconds = crate::finite_nonnegative(seconds);
         let rotation = super::runtime::view_rotation(rig.yaw, rig.pitch);
         let goal = position.as_dvec3() + rig.pivot_offset.as_dvec3();
         let mut pivot = goal;
@@ -237,4 +238,20 @@ fn large_coordinate_eye_is_step_invariant_and_keeps_subgrid_motion_after_rebase(
     for hz in [30, 60] {
         assert!(sample(hz).abs_diff_eq(reference, 1e-4));
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn invalid_steps_preserve_telephoto_phase_and_pivot() {
+    let mut state = TelephotoState::default();
+    let rig = TelephotoRig::default();
+    let target = Entity::PLACEHOLDER;
+    state.advance(&rig, target, Vec3::ZERO, 0.);
+    let eye = state.eye();
+    for dt in [f32::NAN, -1., f32::INFINITY] {
+        state.advance(&rig, target, Vec3::splat(100.), dt);
+        assert_eq!(state.eye(), eye);
+    }
+    state.advance(&rig, target, Vec3::splat(100.), f32::MAX);
+    assert!(state.eye().is_finite());
 }

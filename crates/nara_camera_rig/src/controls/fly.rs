@@ -294,11 +294,15 @@ impl FlyCamera3d {
         let displacement = if damping > 0.0 {
             // Exact closed-form integral of v(t) = v_target + (v0 - v_target) * exp(-k * t)
             // over [0, dt], guaranteeing frame-rate-independent displacement across any partition.
-            let decay = (-damping * delta_seconds).exp();
-            let one_minus_decay = -(-damping * delta_seconds).exp_m1();
-            let delta_v = self.velocity - target_velocity;
-            let disp = target_velocity * delta_seconds + delta_v * (one_minus_decay / damping);
-            self.velocity = target_velocity + delta_v * decay;
+            // Opposite finite velocities can overflow their f32 difference. Keep
+            // the integral wide until both contributions have been combined.
+            let dt = f64::from(delta_seconds);
+            let k = f64::from(damping);
+            let weight = -(-k * dt).exp_m1();
+            let target = target_velocity.as_dvec3();
+            let initial = self.velocity.as_dvec3();
+            let disp = (target * dt + (initial - target) * (weight / k)).as_vec3();
+            self.velocity = initial.lerp(target, weight).as_vec3();
             if target_velocity == Vec3::ZERO && self.velocity.length_squared() < 1e-8 {
                 self.velocity = Vec3::ZERO;
             }
@@ -324,7 +328,12 @@ impl FlyCamera3d {
         } else {
             1.0
         };
-        direction * (self.speed.max(0.0) * boost)
+        let velocity = direction * (self.speed.max(0.0) * boost);
+        if velocity.is_finite() {
+            velocity
+        } else {
+            Vec3::ZERO
+        }
     }
 
     pub(super) fn sample_controls(
@@ -358,4 +367,30 @@ fn extract_yaw_pitch(rotation: Quat) -> (f32, f32) {
     };
     let pitch = forward.y.atan2(horizontal);
     (yaw, pitch)
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn extreme_boost_and_velocity_reversal_do_not_poison_motion() {
+    let mut fly = FlyCamera3d::default()
+        .with_speed(f32::MAX)
+        .with_move_damping(1.);
+    let mut pose = Transform::default();
+    for (movement, boost) in [(Vec3::X, true), (Vec3::X, false), (-Vec3::X, false)] {
+        fly.advance(
+            &mut pose,
+            FlyCameraCommand3d {
+                movement,
+                boost,
+                ..Default::default()
+            },
+            0.,
+            1.,
+        );
+        assert!(fly.velocity.is_finite() && pose.translation.is_finite());
+    }
+    assert!(fly.velocity.x < 0.);
+    fly.speed = 1.;
+    fly.advance(&mut pose, Default::default(), 0., f32::MAX);
+    assert_eq!(fly.velocity, Vec3::ZERO);
 }

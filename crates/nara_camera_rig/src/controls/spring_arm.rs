@@ -44,7 +44,12 @@ pub(super) struct ArmGoal {
 
 impl ArmGoal {
     pub(super) fn aim(target: Entity, pivot: Vec3, offset: Vec3) -> Self {
-        let yaw = offset.x.atan2(offset.z);
+        // At the vertical pole yaw is unconstrained, including for signed zero.
+        let yaw = if offset.x == 0. && offset.z == 0. {
+            0.
+        } else {
+            offset.x.atan2(offset.z)
+        };
         let pitch = offset.y.atan2(offset.x.hypot(offset.z));
         Self {
             target,
@@ -389,5 +394,15 @@ impl EyeSolver<'_, '_> {
     pub fn resolve(&mut self, entity: Entity, eye: Vec3) -> Vec3 {
         let result = self.solve(entity, eye, None, 0.);
         self.commit(entity, result)
+    }
+}
+
+#[test]
+fn vertical_arm_has_a_unique_yaw_even_with_signed_zero() {
+    for y in [-1., 1.] {
+        let aim = |x, z| ArmGoal::aim(Entity::PLACEHOLDER, Vec3::ZERO, Vec3::new(x, y, z)).rotation;
+        let rotation = aim(0., 0.);
+        assert_eq!(rotation, aim(-0., -0.));
+        assert!((rotation * Vec3::Z).abs_diff_eq(Vec3::Y * y, 1e-6));
     }
 }

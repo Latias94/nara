@@ -38,6 +38,20 @@ pub struct PresentationOwner {
     last: Option<WindowPresentationStamp>,
 }
 impl PresentationOwner {
+    // Consumption advances the ordering floor even if the physical handoff is
+    // later withdrawn. Invalidating a binding only revokes outstanding work.
+    pub(crate) fn is_newer(&self, stamp: WindowPresentationStamp) -> bool {
+        let key =
+            |s: WindowPresentationStamp| (s.gpu_epoch, s.frame_index, s.presentation_sequence);
+        self.last.is_none_or(|last| key(stamp) > key(last))
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.last
+            .map_or(1, |stamp| stamp.presentation_sequence.saturating_add(1))
+    }
+
     pub fn acquire(
         &mut self,
         generation: WindowGeneration,
@@ -113,12 +127,7 @@ impl PresentationOwner {
         if self.active != Some(permit) {
             return Err(Discarded);
         }
-        if self.last.is_some_and(|last| {
-            stamp.gpu_epoch < last.gpu_epoch
-                || (stamp.gpu_epoch == last.gpu_epoch
-                    && (stamp.frame_index, stamp.presentation_sequence)
-                        <= (last.frame_index, last.presentation_sequence))
-        }) {
+        if !self.is_newer(stamp) {
             return Err(Order);
         }
         self.active = None;

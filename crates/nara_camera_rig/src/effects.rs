@@ -1,3 +1,4 @@
+use crate::finite_nonnegative;
 use std::borrow::Cow;
 
 use nara_animation::timeline::{TimelineCameraCutEvent, TimelineTarget};
@@ -202,14 +203,6 @@ impl CameraTrauma {
         self.set(self.value - finite_nonnegative(decay) * delta);
         self.frame_strength = Some(strength);
         strength
-    }
-}
-
-pub fn finite_nonnegative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
     }
 }
 

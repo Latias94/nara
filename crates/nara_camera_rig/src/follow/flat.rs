@@ -32,6 +32,20 @@ pub(crate) struct CameraControls {
     log_zoom: f32,
 }
 
+impl CameraControls {
+    fn integrate(&mut self, motion: Option<Vec2>, wheel: f32) {
+        if let Some(pan) = motion
+            .map(|motion| self.pan - motion)
+            .filter(|pan| pan.is_finite())
+        {
+            self.pan = pan;
+        }
+        if wheel.is_finite() {
+            self.log_zoom = (self.log_zoom + 0.12 * wheel).clamp(-4.0, 4.0);
+        }
+    }
+}
+
 fn reset_removed_input(
     event: On<Remove<CameraInputTarget>>,
     mut controls: Query<&mut CameraControls>,
@@ -100,17 +114,16 @@ fn advance_controls(mut frame: ControlFrame, delta: std::time::Duration) {
         if delta.is_zero() || route.is_none() {
             continue;
         }
-        if controls.pan != Vec2::ZERO
-            && let Some(view) = identity.id()
-            && let Some(motion) =
+        let motion = identity
+            .id()
+            .filter(|_| controls.pan != Vec2::ZERO)
+            .and_then(|view| {
                 frame
                     .input
                     .views
                     .world_delta_2d(target.window_id(), view, controls.pan)
-        {
-            state.pan -= motion;
-        }
-        state.log_zoom = (state.log_zoom + 0.12 * controls.wheel).clamp(-4.0, 4.0);
+            });
+        state.integrate(motion, controls.wheel);
     }
 }
 
@@ -331,4 +344,13 @@ pub(crate) fn prepare_flat(
             }
         }
     }
+}
+
+#[test]
+fn malformed_input_does_not_poison_pan_or_zoom() {
+    let mut controls = CameraControls::default();
+    controls.integrate(Some(Vec2::splat(f32::NAN)), f32::NAN);
+    controls.integrate(Some(Vec2::ONE), 1.);
+    assert_eq!(controls.pan, -Vec2::ONE);
+    assert_eq!(controls.log_zoom, 0.12);
 }

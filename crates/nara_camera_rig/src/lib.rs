@@ -1,6 +1,19 @@
 //! Unified camera direction, presentation effects and spatial constraints.
 #![cfg(any(feature = "runtime", feature = "schema-2d", feature = "schema-3d"))]
 
+fn finite_nonnegative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn elapsed_step(delta: f64) -> f64 {
+    if delta.is_finite() { delta.max(0.) } else { 0. }
+}
+
 macro_rules! collect_schemas {
     ($($component:ty),+;) => {{
         use nara_reflect::Schema as _;

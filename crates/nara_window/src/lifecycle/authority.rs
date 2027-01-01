@@ -53,18 +53,24 @@ impl Clone for LifecycleStateMachine {
 #[derive(Default)]
 pub struct LifecycleInputPort(Weak<Mutex<Reducer>>);
 
+fn lock_reducer(state: &Mutex<Reducer>) -> Result<MutexGuard<'_, Reducer>, LifecycleError> {
+    state.lock().map_err(|_| LifecycleError::Poisoned)
+}
+
 impl LifecycleInputPort {
+    /// Reads fail closed for both an expired owner and a poisoned transition.
+    /// Writes distinguish the latter so the host can report the fault.
     pub fn application(&self) -> ApplicationPhase {
-        self.0
-            .upgrade()
-            .and_then(|r| r.lock().ok().map(|state| state.application))
-            .unwrap_or(ApplicationPhase::Closed)
+        let Some(state) = self.0.upgrade() else {
+            return ApplicationPhase::Closed;
+        };
+        lock_reducer(&state).map_or(ApplicationPhase::Closed, |state| state.application)
     }
     pub fn send(&self, event: LifecycleEvent) -> Result<TransitionOutcome, LifecycleError> {
         let Some(r) = self.0.upgrade() else {
             return Ok(TransitionOutcome::Rejected);
         };
-        let mut state = r.lock().map_err(|_| LifecycleError::Poisoned)?;
+        let mut state = lock_reducer(&r)?;
         if !matches!(
             event,
             LifecycleEvent::FocusChanged { .. } | LifecycleEvent::ViewportChanged { .. }
@@ -127,7 +133,7 @@ impl Reducer {
 }
 impl LifecycleStateMachine {
     fn lock(&self) -> Result<MutexGuard<'_, Reducer>, LifecycleError> {
-        self.state.lock().map_err(|_| LifecycleError::Poisoned)
+        lock_reducer(&self.state)
     }
     // A poisoned authority is permanently closed. Never inspect a partial
     // transition, expose old permits or run recovery against a torn epoch.
@@ -601,4 +607,8 @@ fn poisoned_authority_quarantines_permits_and_pending_effects() {
     assert!(sink.0.is_empty());
     drop(machine);
     assert_eq!(port.application(), ApplicationPhase::Closed);
+    assert_eq!(
+        port.send(LifecycleEvent::ApplicationResumed),
+        Ok(TransitionOutcome::Rejected)
+    );
 }
