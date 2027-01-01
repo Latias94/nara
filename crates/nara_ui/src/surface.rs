@@ -1,5 +1,5 @@
 #[cfg(feature = "wgpu")]
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -225,11 +225,38 @@ impl UiFlag {
 
 type SurfaceMap = BTreeMap<UiId, Surface>;
 #[derive(Default)]
-pub(crate) struct SurfaceStore(RwLock<SurfaceMap>);
+pub(crate) struct SurfaceStore {
+    mounts: RwLock<SurfaceMap>,
+    #[cfg(feature = "wgpu")]
+    retired_routes: std::sync::Mutex<BTreeSet<WindowId>>,
+}
 impl SurfaceStore {
+    #[cfg(feature = "wgpu")]
+    fn retired_routes(&self) -> std::sync::MutexGuard<'_, BTreeSet<WindowId>> {
+        self.retired_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn drain_retired_routes(&self, detached: &mut BTreeSet<WindowId>) {
+        detached.append(&mut self.retired_routes());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _writer = self.borrow_mut();
+                panic!("injected document failure");
+            }))
+            .is_err()
+        );
+    }
+
     pub(crate) fn borrow(&self) -> RwLockReadGuard<'_, SurfaceMap> {
         loop {
-            match self.0.read() {
+            match self.mounts.read() {
                 Ok(surfaces) => return surfaces,
                 Err(error) => drop(error),
             }
@@ -239,14 +266,22 @@ impl SurfaceStore {
     }
     pub(crate) fn borrow_mut(&self) -> RwLockWriteGuard<'_, SurfaceMap> {
         loop {
-            match self.0.write() {
+            match self.mounts.write() {
                 Ok(surfaces) => return surfaces,
                 Err(error) => {
                     // A writer may have unwound in arbitrary document code. No
                     // partially updated input geometry can be served afterwards.
                     let mut guard = error.into_inner();
                     let retired = std::mem::take(&mut *guard);
-                    self.0.clear_poison();
+                    // Publish detached owners before another thread sees the empty map.
+                    // Routing consumes only window IDs, never retired documents.
+                    #[cfg(feature = "wgpu")]
+                    self.retired_routes().extend(
+                        retired
+                            .values()
+                            .filter_map(|s| s.route_owner.map(|(window, _)| window)),
+                    );
+                    self.mounts.clear_poison();
                     drop(guard);
                     tracing::error!(
                         count = retired.len(),
@@ -271,19 +306,13 @@ fn poisoned_surface_store_retires_partial_mounts_and_accepts_fresh_documents() {
     };
     for read_first in [true, false] {
         let id = ui.mount_overlay(doc());
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _writer = ui.surfaces.borrow_mut();
-                panic!("injected document failure");
-            }))
-            .is_err()
-        );
+        ui.surfaces.poison();
         if read_first {
             assert!(ui.document(id).is_none());
         } else {
             assert!(ui.document_mut(id).is_none());
         }
-        assert!(!ui.surfaces.0.is_poisoned());
+        assert!(!ui.surfaces.mounts.is_poisoned());
         let fresh = ui.mount_overlay(doc());
         assert!(ui.unmount(fresh).is_some());
     }
@@ -333,7 +362,7 @@ pub struct Ui {
     #[cfg(feature = "wgpu")]
     pub(crate) default_text_settings: crate::UiTextRenderSettings,
     #[cfg(feature = "wgpu")]
-    pub(crate) detached_routes: std::cell::RefCell<std::collections::BTreeSet<WindowId>>,
+    pub(crate) detached_routes: std::cell::RefCell<BTreeSet<WindowId>>,
     mount_order: u64,
     #[cfg(feature = "wgpu")]
     pub(crate) gpu_contract_changed: Arc<UiFlag>,

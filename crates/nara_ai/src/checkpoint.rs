@@ -232,7 +232,7 @@ pub(crate) struct Pool {
     free: Vec<Slot>,
 }
 impl Pool {
-    fn check_health(&self) -> Result<(), AiError> {
+    pub(crate) fn check_health(&self) -> Result<(), AiError> {
         if self.step.is_poisoned() || self.returns.is_poisoned() {
             return Err(AiError::CheckpointPoisoned);
         }
@@ -649,17 +649,45 @@ impl Slot {
     }
 }
 
+#[cfg(test)]
+fn poison<T>(lock: &Mutex<T>) {
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("injected checkpoint failure");
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn poisoned_pool_blocks_fixed_pre_step_even_with_a_prior_fault() {
+    use nara_app::{App, FixedPreStep, FixedTime};
+    let mut rt = crate::tests::simple();
+    poison(&rt.pool.returns);
+    rt.fault = Some(AiError::DeferredCapacity);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut app = App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    app.add_systems(FixedPreStep, move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    })
+    .unwrap();
+    app.insert_resource(rt).unwrap();
+    let before = *app.world().resource::<FixedTime>();
+    let _ = app.step_fixed(FixedTime::DEFAULT_TIMESTEP);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(*app.world().resource::<FixedTime>(), before);
+    let reporter = app.world().resource::<nara_app::RuntimeFaultReporter>();
+    assert_eq!(
+        reporter.fault().unwrap().source(),
+        "nara.ai.checkpoint.poisoned"
+    );
+}
+
 #[test]
 fn poison_quarantines_both_checkpoint_queues_even_during_final_release() {
-    fn poison<T>(lock: &Mutex<T>) {
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _guard = lock.lock().unwrap();
-                panic!("injected checkpoint failure");
-            }))
-            .is_err()
-        );
-    }
     for step in [true, false] {
         let mut rt = crate::tests::simple();
         let reporter = nara_app::RuntimeFaultReporter::new();

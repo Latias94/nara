@@ -705,6 +705,7 @@ pub(super) fn route_world_ui(
 
     let mut state = UiPointerState::default();
     let mut detached = ui.detached_routes.borrow_mut();
+    ui.surfaces.drain_retired_routes(&mut detached);
     for (window, mut hint, mut ime, mut client) in &mut windows {
         let window_id = window.id;
         let focused = !retired.contains(&window_id)

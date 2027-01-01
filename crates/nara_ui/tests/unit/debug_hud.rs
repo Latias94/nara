@@ -2,6 +2,7 @@ use fret_core::{ActionId, ChangeSource, PointerId, SeatId, layout::ViewportMetri
 use nara_asset::{AssetPlugin, AssetStates, Assets, Handle, add_asset};
 use nara_ecs::bevy_ecs::message::Messages;
 use nara_input::{InputEdge, InputPlugin, InputSeatId};
+use nara_render_core::RenderTarget;
 use nara_window::{CursorIcon, Window, WindowCursorHint};
 
 use crate::{UiFrameWork, UiPlugin, UiPresentation};
@@ -640,4 +641,73 @@ fn render_health_panel() {
     if let Some(path) = std::env::var_os("NARA_UI_HEALTH_PNG") {
         nara_render_host::write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
     }
+}
+
+#[test]
+fn poisoned_store_allows_both_debug_panels_to_reopen() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    let toggle = |app: &mut App| {
+        for key in [KeyCode::F3, KeyCode::F12] {
+            send(
+                app,
+                [
+                    ButtonTransitionPhase::Pressed,
+                    ButtonTransitionPhase::Released,
+                ]
+                .map(|phase| InputEdgeKind::Key { key, phase }),
+            );
+        }
+    };
+    let ids = |app: &App| {
+        let hud = app.world().non_send::<DebugHud>();
+        [hud.metrics.mounted.unwrap(), hud.inspector.mounted.unwrap()]
+    };
+    toggle(&mut app);
+    let old = ids(&app);
+    app.world().non_send::<Ui>().surfaces.poison();
+    toggle(&mut app);
+    let fresh = ids(&app);
+    let ui = app.world().non_send::<Ui>();
+    for (old, fresh) in old.into_iter().zip(fresh) {
+        assert!(ui.document(old).is_none());
+        assert!(ui.document(fresh).is_some());
+    }
+    toggle(&mut app);
+    assert!(app.world().non_send::<Ui>().surface_ids().is_empty());
+}
+
+#[test]
+fn poisoned_store_resets_screen_cursor_without_pointer_input() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    let window = app.world_mut().unwrap().spawn(Window::default()).id();
+    send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
+    let (id, position) = present_metrics(&mut app);
+    send(
+        &mut app,
+        [InputEdgeKind::PointerMoved {
+            pointer: nara_input::InputPointerId::PRIMARY,
+            position,
+        }],
+    );
+    let cursor = |app: &App| *app.world().get::<WindowCursorHint>(window).unwrap();
+    assert_eq!(
+        cursor(&app),
+        WindowCursorHint::Fallback(CursorIcon::Pointer)
+    );
+    let ui = app.world().non_send::<Ui>();
+    ui.surfaces.poison();
+    assert!(ui.document(id).is_none());
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(cursor(&app), WindowCursorHint::Inherit);
+    assert!(
+        app.world()
+            .non_send::<Ui>()
+            .detached_routes
+            .borrow()
+            .is_empty()
+    );
 }

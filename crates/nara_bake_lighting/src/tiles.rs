@@ -1,6 +1,9 @@
 use super::BakeError;
 use std::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -27,42 +30,21 @@ where
         if stop() {
             return Err(BakeError::Interrupted);
         }
-        // The three bakers hand us disjoint mutable output ranges. Moving the range
-        // out once avoids duplicating the atlas or serializing every claim on a lock.
-        struct Tiles<T> {
-            next: AtomicUsize,
-            slots: Vec<std::cell::Cell<Option<T>>>,
-        }
-
-        // SAFETY: The only shared access to slots is claim(). Each caller gets a
-        // distinct cell, transfers ownership of T, and never exposes a reference to
-        // the cell. Unclaimed ranges are dropped after scoped workers have joined.
-        unsafe impl<T: Send> Sync for Tiles<T> {}
-
-        impl<T> Tiles<T> {
-            fn claim(&self) -> Option<(usize, T)> {
-                // Each worker stops on its first miss. The vector holds at most
-                // isize::MAX nonempty Option<T> slots, so the additional 32
-                // terminal claims cannot wrap. Thread spawn publishes the data;
-                // only the uniqueness of each index requires atomicity.
-                let id = self.next.fetch_add(1, Ordering::Relaxed);
-                self.slots.get(id)?.take().map(|tile| (id, tile))
-            }
-        }
-
-        let queue = Tiles {
-            next: AtomicUsize::new(0),
-            slots: tiles.map(|tile| std::cell::Cell::new(Some(tile))).collect(),
-        };
+        // Scoped spawn publishes the disjoint output ranges. Only the index needs
+        // atomicity, so each slot has a single uncontended ownership transfer.
+        let next = AtomicUsize::new(0);
+        let slots: Vec<_> = tiles.map(|tile| Mutex::new(Some(tile))).collect();
         let cancelled = AtomicBool::new(false);
         let stopped = || cancelled.load(Ordering::Relaxed);
         thread::scope(|scope| {
             let (done, receiver) = std::sync::mpsc::channel();
             let worker = || -> Result<(), BakeError> {
                 while !stopped() {
-                    let Some((id, tile)) = queue.claim() else {
+                    let id = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = slots.get(id) else {
                         break;
                     };
+                    let tile = slot.lock().unwrap().take().expect("unique tile index");
                     if stopped() {
                         break;
                     }

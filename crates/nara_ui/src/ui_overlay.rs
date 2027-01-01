@@ -42,6 +42,8 @@ pub enum UiOverlayStatus {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum UiOverlayError {
+    #[error("the mounted UI document was retired and has no reloadable source")]
+    DocumentRetired,
     #[error("could not request the UI document: {0}")]
     Request(#[source] AssetError),
     #[error("could not load the UI document: {message}")]
@@ -57,7 +59,7 @@ pub enum UiOverlayError {
 }
 
 #[derive(Debug)]
-enum PendingDocument {
+enum OverlaySource {
     Ready(UiDocument),
     Asset {
         slot: AssetSlot<UiDocumentAsset>,
@@ -155,7 +157,7 @@ impl Drop for OverlayPrefetch {
 #[derive(Debug, Component)]
 pub struct UiOverlay {
     id: UiId,
-    pending: Option<PendingDocument>,
+    source: Option<OverlaySource>,
     status: UiOverlayStatus,
     pub target: RenderTarget,
     pub visible: bool,
@@ -166,7 +168,7 @@ pub struct UiOverlay {
 impl UiOverlay {
     #[must_use]
     pub fn new(document: UiDocument) -> Self {
-        Self::pending(PendingDocument::Ready(document))
+        Self::pending(OverlaySource::Ready(document))
     }
 
     /// Mounts the named public template once the document handle is resident.
@@ -185,7 +187,7 @@ impl UiOverlay {
     }
 
     fn from_slot(slot: AssetSlot<UiDocumentAsset>, template: String) -> Self {
-        Self::pending(PendingDocument::Asset {
+        Self::pending(OverlaySource::Asset {
             slot,
             template,
             failed: None,
@@ -193,10 +195,10 @@ impl UiOverlay {
         })
     }
 
-    fn pending(source: PendingDocument) -> Self {
+    fn pending(source: OverlaySource) -> Self {
         Self {
             id: UiId::allocate(),
-            pending: Some(source),
+            source: Some(source),
             status: UiOverlayStatus::Pending,
             target: RenderTarget::PrimaryWindow,
             visible: true,
@@ -213,15 +215,15 @@ impl UiOverlay {
         states: &AssetStates,
         now: Duration,
     ) -> bool {
-        let Some(pending) = self.pending.take() else {
+        let Some(pending) = self.source.take() else {
             return false;
         };
         match pending {
-            PendingDocument::Ready(document) => {
+            OverlaySource::Ready(document) => {
                 ui.mount_at(self.id, document, mode, None);
                 self.status = UiOverlayStatus::Mounted;
             }
-            PendingDocument::Asset {
+            OverlaySource::Asset {
                 slot,
                 template,
                 mut failed,
@@ -244,7 +246,7 @@ impl UiOverlay {
                                 Ok((document, asset)) => {
                                     ui.mount_at(self.id, document, mode, Some(asset));
                                     self.status = UiOverlayStatus::Mounted;
-                                    return true;
+                                    failed = None;
                                 }
                                 Err(error) => {
                                     failed = Some(attempt);
@@ -304,16 +306,15 @@ impl UiOverlay {
                         }
                     }
                 }
-                self.pending = Some(PendingDocument::Asset {
+                self.source = Some(OverlaySource::Asset {
                     slot,
                     template,
                     failed,
                     prefetch,
                 });
-                return false;
             }
         }
-        true
+        matches!(self.status, UiOverlayStatus::Mounted)
     }
 
     fn fail(&mut self, template: &str, error: UiOverlayError) {
@@ -423,12 +424,29 @@ pub(crate) fn sync_overlays(
         let mode = UiSurfaceMode::ScreenOverlay {
             target: overlay.target,
         };
-        if overlay.pending.is_some()
-            && overlay.mount_pending(&mut ui, mode, &mut server, &assets, &states, real.elapsed())
-        {
+        if matches!(overlay.status, UiOverlayStatus::Mounted) && !ui.set_surface(id, mode) {
+            mounts.remove(&entity);
+            overlay.status = if overlay.source.is_some() {
+                UiOverlayStatus::Pending
+            } else {
+                UiOverlayStatus::Failed(UiOverlayError::DocumentRetired)
+            };
+        }
+        if !matches!(overlay.status, UiOverlayStatus::Mounted) {
+            if overlay.source.is_none()
+                || !overlay.mount_pending(
+                    &mut ui,
+                    mode,
+                    &mut server,
+                    &assets,
+                    &states,
+                    real.elapsed(),
+                )
+            {
+                continue;
+            }
             mounts.insert(entity, id);
         }
-        ui.set_surface(id, mode);
         if let Some(surface) = ui.surfaces.borrow_mut().get_mut(&id) {
             surface.overlay_z_order = overlay.order;
             surface.world.visible = overlay.visible && !disabled;

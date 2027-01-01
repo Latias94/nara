@@ -121,7 +121,7 @@ fn cooked_asset_and_reserved_handle_mount_independent_overlays() {
     let (handle_ui, asset_ui) = (by_handle.id(), by_id.id());
     let entity = world.spawn(by_handle).id();
     let bad_entity = world.spawn(bad_template).id();
-    world.spawn(by_id);
+    let asset_entity = world.spawn(by_id).id();
     assert!(world.non_send::<Ui>().document(handle_ui).is_none());
     assert!(world.non_send::<Ui>().document(asset_ui).is_none());
 
@@ -151,9 +151,44 @@ fn cooked_asset_and_reserved_handle_mount_independent_overlays() {
         Some(UiOverlayError::Mount(UiAssetError::UnknownTemplate(name))) if name == "Missing"
     ));
 
+    ui.surfaces.poison();
+    assert!(ui.surface_ids().is_empty());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    for (owner, id) in [(entity, handle_ui), (asset_entity, asset_ui)] {
+        assert!(matches!(
+            app.world().get::<UiOverlay>(owner).unwrap().status(),
+            UiOverlayStatus::Mounted
+        ));
+        assert_eq!(ui.overlay_mounts.get(&owner), Some(&id));
+        assert!(ui.surfaces.borrow()[&id].asset.is_some());
+    }
+    assert_eq!(ui.overlay_z_order(asset_ui), 7);
     app.world_mut().unwrap().despawn(entity);
     app.update_with_delta(Duration::ZERO).unwrap();
     let ui = app.world().non_send::<Ui>();
     assert!(ui.document(handle_ui).is_none());
     assert!(ui.document(asset_ui).is_some());
+}
+
+#[test]
+fn retired_direct_overlay_fails_and_releases_entity_mapping() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    let overlay = UiOverlay::new(document());
+    let id = overlay.id();
+    let entity = app.world_mut().unwrap().spawn(overlay).id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    assert!(ui.document(id).is_some());
+    ui.surfaces.poison();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    assert!(ui.document(id).is_none());
+    assert!(!ui.overlay_mounts.contains_key(&entity));
+    assert!(matches!(
+        app.world().get::<UiOverlay>(entity).unwrap().mount_error(),
+        Some(UiOverlayError::DocumentRetired)
+    ));
 }

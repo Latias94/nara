@@ -88,14 +88,19 @@ impl Plugin for AiPlugin {
         app.add_fixed_tick_gate(|world| {
             world.get_resource::<AiRuntime>().is_none_or(|rt| {
                 let reporter = world.resource::<nara_app::RuntimeFaultReporter>();
-                rt.fault().is_some()
-                    || match rt.admit_step(reporter) {
-                        Err(AiError::CheckpointPoisoned) => {
-                            report_checkpoint_fault(reporter);
-                            false
-                        }
-                        result => result.is_ok(),
+                let admission = rt.pool.check_health().and_then(|()| {
+                    if rt.fault().is_some() {
+                        return Ok(());
                     }
+                    rt.admit_step(reporter)
+                });
+                match admission {
+                    Err(AiError::CheckpointPoisoned) => {
+                        report_checkpoint_fault(reporter);
+                        false
+                    }
+                    result => result.is_ok(),
+                }
             })
         });
         #[cfg(feature = "debug-draw")]

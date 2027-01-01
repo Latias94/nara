@@ -490,7 +490,27 @@ fn validate_quest_semantics(
             }
         }
     }
-    if let Some(cycle_idx) = indegree.iter().position(|&deg| deg > 0) {
+    if let Some(mut node) = indegree.iter().position(|&deg| deg > 0) {
+        // Blocked quests can precede the cycle. Follow residual prerequisites
+        // until the repeated node identifies the start of the cyclic suffix.
+        let mut visited = vec![None; quests.len()];
+        let mut path = Vec::new();
+        let start = loop {
+            if let Some(start) = visited[node] {
+                break start;
+            }
+            visited[node] = Some(path.len());
+            path.push(node);
+            node = quests[node]
+                .prerequisites
+                .iter()
+                .map(|id| quest_index[id])
+                .filter(|&idx| indegree[idx] > 0)
+                .min()
+                .expect("positive indegree requires a remaining prerequisite");
+        };
+        // Both catalog constructors index quests in lexical order.
+        let cycle_idx = *path[start..].iter().min().expect("nonempty cycle");
         return Err(QuestValidationError::PrerequisiteCycle {
             quest_id: quests[cycle_idx].quest_id.clone(),
         });

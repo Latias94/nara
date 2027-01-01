@@ -110,7 +110,8 @@ fn suspend_blocks_redraw_and_presentation_until_resume() {
 fn os_owned_and_retained_loops_share_frame_suspend_and_retirement_transitions() {
     let exercise = |app: &mut WinitApp, os_owned| {
         assert_eq!(app.os_owned, os_owned);
-        let now = Instant::now();
+        // Exercise identical elapsed time regardless of scheduling between the two loops.
+        let now = app.last_frame + FixedTime::DEFAULT_TIMESTEP;
         app.service_boundary_transition(now);
         app.suspend_native(now).unwrap();
         assert_eq!(
@@ -118,13 +119,14 @@ fn os_owned_and_retained_loops_share_frame_suspend_and_retirement_transitions() 
             EventLoopDirective::Wait
         );
         app.set_native_resumed(true);
-        app.service_boundary_transition(Instant::now());
-        let mut directive = app.begin_shutdown_transition(Instant::now());
+        let resumed = app.last_frame + FixedTime::DEFAULT_TIMESTEP;
+        app.service_boundary_transition(resumed);
+        let mut directive = app.begin_shutdown_transition(resumed);
         for _ in 0..8 {
             if directive == EventLoopDirective::Exit {
                 break;
             }
-            directive = app.service_boundary_transition(Instant::now());
+            directive = app.service_boundary_transition(resumed);
         }
         assert_eq!(directive, EventLoopDirective::Exit);
     };
@@ -142,6 +144,8 @@ fn os_owned_and_retained_loops_share_frame_suspend_and_retirement_transitions() 
         assert_eq!(progress, WinitRunProgress::Retired);
         assert_eq!(progress, pumped);
         assert_eq!(counts(&owned).last, 2);
+        // The default Freeze policy makes the resume frame display-only.
+        assert_eq!(counts(&owned).fixed, 1);
         assert_eq!(counts(&owned), counts(&retained));
         assert_eq!(
             owned.into_retired().unwrap().result,

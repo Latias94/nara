@@ -451,7 +451,7 @@ impl MaterialPass {
         if state.active.as_ref().is_some_and(|a| {
             a.key.1 != format
                 || !compatible(view.dimension(), a.scene_inputs)
-                || &a.program.device != device
+                || !a.program.reusable_on(device)
         }) {
             state.clear_shader();
         }
@@ -526,7 +526,7 @@ impl MaterialPass {
                 .filter(|a| a.key == key)
                 .map(|a| &a.program)
                 .or_else(|| compiled.get(&key).map(|entry| &entry.program))
-                .filter(|program| &program.device == device)
+                .filter(|program| program.reusable_on(device))
                 .cloned();
             // A pending validation belongs to its invocation. A failed or pending
             // edit cannot evict a published program, even at full capacity.
@@ -743,10 +743,16 @@ impl PostProcessPass for MaterialPass {
         self.errors.get_mut().clear();
         self.frame = self.frame.saturating_add(1);
         let programs = self.programs.get_mut();
-        self.compiled
-            .get_mut()
-            .retain(|_, p| self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES);
-        programs.retain(|_, p| self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES);
+        self.compiled.get_mut().retain(|_, p| {
+            self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES
+                && !p.program.gpu.is_poisoned()
+        });
+        programs.retain(|_, p| {
+            self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES
+                && p.active
+                    .as_ref()
+                    .is_none_or(|a| !a.program.gpu.is_poisoned())
+        });
         self.last_uniform
             .retain(|key, _| programs.contains_key(key));
     }
@@ -954,6 +960,12 @@ struct CachedProgram {
 struct CompiledProgram {
     device: wgpu::Device,
     gpu: std::sync::Mutex<CustomGpu>,
+}
+
+impl CompiledProgram {
+    fn reusable_on(&self, device: &wgpu::Device) -> bool {
+        &self.device == device && !self.gpu.is_poisoned()
+    }
 }
 
 fn layouts_match(authored: &MaterialParameterLayout, provided: &MaterialParameterLayout) -> bool {

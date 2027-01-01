@@ -22,12 +22,11 @@ const SHADER: &str = r"
 }
 ";
 
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-fn renderer_replacement_releases_frame_registry_and_allows_reentry() {
-    let context = ui_gpu();
+fn renderer_replacement_releases_frame_registry_and_allows_reentry(
+    context: &nara_render_core::gpu::GpuContext,
+) {
     let budget = crate::overlay::FretBudget::for_adapter(context.adapter());
-    let new_gpu = || SurfaceGpu::new(&context, budget, Default::default()).unwrap();
+    let new_gpu = || SurfaceGpu::new(context, budget, Default::default()).unwrap();
     let mut live = new_gpu();
     let target = PassTargetKey::new(wgpu::TextureFormat::Bgra8UnormSrgb);
     let id = frame_texture_id(0).unwrap();
@@ -90,6 +89,7 @@ fn renderer_replacement_releases_frame_registry_and_allows_reentry() {
 #[ignore = "requires a native WGPU adapter"]
 fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
     let context = ui_gpu();
+    renderer_replacement_releases_frame_registry_and_allows_reentry(&context);
     let device = context.device();
     let queue = context.queue();
     let mut gpu = SurfaceGpu::new(
