@@ -3,7 +3,7 @@ use crate::fs::{CanonicalPath, is_link};
 use std::ffi::OsStr;
 use std::{
     borrow::Cow,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use std::{fs, io};
 
@@ -104,80 +104,62 @@ pub fn strip_verbatim_prefix(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
+// On Windows GetFullPathNameW collapses parent steps. Expand only the anchor so
+// every component in the caller's tail survives until filesystem inspection.
+#[cfg(windows)]
+fn absolute_unresolved(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    let mut parts = path.components();
+    let (base, tail) = match parts.next() {
+        Some(anchor @ (Component::Prefix(_) | Component::RootDir)) => (
+            std::path::absolute(Path::new(anchor.as_os_str()))?,
+            parts.as_path(),
+        ),
+        Some(_) => (std::env::current_dir()?, path),
+        None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path")),
+    };
+    // PathBuf::push normalizes parent steps on verbatim bases.
+    let mut absolute = base.into_os_string();
+    if !absolute.as_encoded_bytes().ends_with(b"\\") {
+        absolute.push(r"\");
+    }
+    absolute.push(tail);
+    Ok(absolute.into())
+}
+
+#[cfg(not(windows))]
+fn absolute_unresolved(path: &Path) -> io::Result<PathBuf> {
+    std::path::absolute(path)
+}
+
+#[cfg(windows)]
+fn validate_link_target(target: &Path) -> io::Result<()> {
+    if target.is_relative() && matches!(target.components().next(), Some(Component::Prefix(_))) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "drive-relative link target",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves existing ancestors and intermediate/final links even if the destination is missing.
 /// Fails with [`io::ErrorKind::InvalidInput`] if link resolution exceeds 40 hops.
 pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
-    use std::path::Component;
 
     const MAX_SYMLINK_HOPS: usize = 40;
-
-    if path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "cannot make an empty path absolute",
-        ));
-    }
-
-    // Build an absolute component stream WITHOUT lexically collapsing `..`: on Windows,
-    // `std::path::absolute` delegates to `GetFullPathNameW`, which strips `file\..` and
-    // `link\..` before we can validate that traversed components are directories or links.
     let mut resolved = PathBuf::new();
-    let mut pending: VecDeque<OsString> = VecDeque::new();
-    let push_tail = |base: &Path, resolved: &mut PathBuf, pending: &mut VecDeque<OsString>| {
-        for comp in base.components() {
-            match comp {
-                Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-                Component::RootDir => resolved.push(comp.as_os_str()),
-                Component::CurDir => {}
-                Component::ParentDir => pending.push_back(OsString::from("..")),
-                Component::Normal(part) => pending.push_back(part.to_os_string()),
-            }
-        }
-    };
-
-    #[cfg(not(windows))]
-    {
-        let abs = std::path::absolute(path)?;
-        push_tail(&abs, &mut resolved, &mut pending);
-    }
-
-    #[cfg(windows)]
-    {
-        let mut comps = path.components().peekable();
-        match comps.peek().copied() {
-            Some(Component::Prefix(prefix)) => {
-                comps.next();
-                if matches!(comps.peek(), Some(Component::RootDir)) {
-                    comps.next();
-                    resolved.push(prefix.as_os_str());
-                    resolved.push(std::path::MAIN_SEPARATOR_STR);
-                } else {
-                    // Drive-relative path such as `C:dir\..\file`: resolve the drive's cwd
-                    // without passing the tail through `GetFullPathNameW`.
-                    let drive_cwd = std::path::absolute(Path::new(prefix.as_os_str()))?;
-                    push_tail(&drive_cwd, &mut resolved, &mut pending);
-                }
-            }
-            Some(Component::RootDir) => {
-                comps.next();
-                let root = std::path::absolute(Path::new(std::path::MAIN_SEPARATOR_STR))?;
-                push_tail(&root, &mut resolved, &mut pending);
-            }
-            _ => {
-                let cwd = std::env::current_dir()?;
-                push_tail(&cwd, &mut resolved, &mut pending);
-            }
-        }
-        for comp in comps {
-            match comp {
-                Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-                Component::RootDir => resolved.push(comp.as_os_str()),
-                Component::CurDir => {}
-                Component::ParentDir => pending.push_back(OsString::from("..")),
-                Component::Normal(part) => pending.push_back(part.to_os_string()),
-            }
+    let mut pending = VecDeque::new();
+    for comp in absolute_unresolved(path)?.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => pending.push_back(OsString::from("..")),
+            Component::Normal(part) => pending.push_back(part.to_os_string()),
         }
     }
 
@@ -234,6 +216,8 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
                     ));
                 }
                 let target = fs::read_link(&candidate)?;
+                #[cfg(windows)]
+                validate_link_target(&target)?;
                 let mut target_prefix = None;
                 let mut target_has_root = false;
                 let mut target_parts = Vec::new();
@@ -309,35 +293,22 @@ pub fn same_path(left: &Path, right: &Path) -> bool {
 /// permitted so callers writing beneath `std::env::temp_dir()` are not falsely blocked.
 /// Callers must control the parent directory while preparing and writing the file.
 pub fn reject_link_components(path: &Path) -> io::Result<()> {
-    let path = std::path::absolute(path)?;
-    for component in path.ancestors() {
-        #[cfg(target_os = "macos")]
-        if is_verified_macos_system_symlink(component) {
-            continue;
-        }
-        match fs::symlink_metadata(component) {
-            Ok(meta) if is_link(&meta) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "output path traverses a link",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+    let path = absolute_unresolved(path)?;
+    let mut parts = path.components();
+    let mut root = PathBuf::new();
+    while let Some(anchor @ (Component::Prefix(_) | Component::RootDir)) = parts.clone().next() {
+        root.push(anchor.as_os_str());
+        parts.next();
     }
-    Ok(())
+    check_components(root, parts.as_path(), false)
 }
 
 /// Rejects any existing link component (including dangling links and NTFS junctions) strictly
 /// beneath a trusted `base` directory without flagging trusted ancestors of `base`.
 pub fn reject_link_components_under(base: &Path, target: &Path) -> io::Result<()> {
-    use std::path::Component;
-
-    let base = std::path::absolute(base)?;
-    let target = std::path::absolute(target)?;
-    let (mut current, relative) = if let Some(relative) = strip_prefix_under(&base, &target) {
+    let base = absolute_unresolved(base)?;
+    let target = absolute_unresolved(target)?;
+    let (current, relative) = if let Some(relative) = strip_prefix_under(&base, &target) {
         (base, relative)
     } else if let Some((prefix, relative)) = strip_canonical_base_prefix(&base, &target)? {
         (prefix, relative)
@@ -347,18 +318,23 @@ pub fn reject_link_components_under(base: &Path, target: &Path) -> io::Result<()
             "target path is outside the trusted base directory",
         ));
     };
+    check_components(current, &relative, true)
+}
+
+fn check_components(mut current: PathBuf, relative: &Path, confined: bool) -> io::Result<()> {
     let mut depth = 0usize;
-    for component in relative.components() {
+    let mut parts = relative.components().peekable();
+    while let Some(component) = parts.next() {
         match component {
             Component::CurDir => continue,
             Component::ParentDir => {
-                if depth == 0 {
+                if confined && depth == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "target path is outside the trusted base directory",
                     ));
                 }
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 current.pop();
                 continue;
             }
@@ -373,12 +349,20 @@ pub fn reject_link_components_under(base: &Path, target: &Path) -> io::Result<()
                 ));
             }
         }
+        #[cfg(target_os = "macos")]
+        if !confined && is_verified_macos_system_symlink(&current) {
+            current = CanonicalPath::resolve_existing(&current)?.into_path_buf();
+            continue;
+        }
         match fs::symlink_metadata(&current) {
             Ok(meta) if is_link(&meta) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "output path traverses a link",
                 ));
+            }
+            Ok(meta) if !meta.is_dir() && parts.peek().is_some() => {
+                return Err(io::ErrorKind::NotADirectory.into());
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -643,4 +627,25 @@ fn inaccessible_suffix_never_inherits_an_ancestor_case_policy() {
             io::ErrorKind::NotFound.into()
         )));
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_link_checks_preserve_parent_steps_and_reject_drive_relative_targets() {
+    for path in [
+        r"Z:\root\link\..\file",
+        r"\\?\Z:\root\link\..\file",
+        r"\\server\share\link\..\file",
+    ] {
+        let path = Path::new(path);
+        assert_eq!(absolute_unresolved(path).unwrap(), path);
+        validate_link_target(path).unwrap();
+    }
+    validate_link_target(Path::new(r"\root\file")).unwrap();
+    assert_eq!(
+        validate_link_target(Path::new("Z:file"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
 }

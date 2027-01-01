@@ -333,14 +333,18 @@ impl SettingDescriptor {
             (
                 PlatformCap {
                     max_choice_index: Some(index),
-                    ..
+                    max_int: None,
+                    max_float: None,
+                    reason: _,
                 },
                 SettingValue::Choice(_),
             ) => self.choices().is_some_and(|choices| *index < choices.len()),
             (
                 PlatformCap {
+                    max_choice_index: None,
                     max_int: Some(limit),
-                    ..
+                    max_float: None,
+                    reason: _,
                 },
                 SettingValue::Int(_),
             ) => !self
@@ -349,8 +353,10 @@ impl SettingDescriptor {
                 .any(|item| matches!(item, IntRange { min, .. } if limit < min)),
             (
                 PlatformCap {
+                    max_choice_index: None,
+                    max_int: None,
                     max_float: Some(limit),
-                    ..
+                    reason: _,
                 },
                 SettingValue::Float(_),
             ) => {

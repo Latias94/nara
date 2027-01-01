@@ -4,7 +4,7 @@ use std::{
     future::{Future, poll_fn},
     pin::pin,
     rc::{Rc, Weak},
-    sync::OnceLock,
+    sync::{Arc, Mutex},
     task::{Poll, Waker},
 };
 
@@ -32,18 +32,46 @@ const PROBE_KEY: &str = "@probe";
 const DB_VERSION: u32 = 1;
 const PROBE_TIMEOUT_MS: i32 = 5_000;
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct WebSaveLimits(Arc<Mutex<crate::SaveLimits>>);
+
+impl WebSaveLimits {
+    pub(super) fn get(&self) -> crate::SaveLimits {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn set(&self, limits: crate::SaveLimits) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = limits.bounded();
+    }
+}
+
+// IndexedDB reports no byte counts for quota errors. Stable references let callers
+// retain a borrowed diagnostic even while another handle retries the write probe.
+fn write_failure(error: &SaveError) -> Option<&'static SaveError> {
+    match error {
+        SaveError::PermissionDenied => Some(&SaveError::PermissionDenied),
+        SaveError::UnsupportedDatabaseVersion => Some(&SaveError::UnsupportedDatabaseVersion),
+        SaveError::QuotaExceeded { .. } => Some(&SaveError::QuotaExceeded {
+            required_bytes: None,
+            available_bytes: None,
+        }),
+        _ => None,
+    }
+}
+
 /// Transactional browser storage scoped to an application or project namespace and role.
 ///
+/// Clones share write access and size limits. Each operation snapshots its limits before I/O.
 /// A completed transaction does not prove cross-session persistence. Browsers can give an
 /// embedded game transient or partitioned storage, so the default capability is `Unknown`.
 #[derive(Debug, Clone)]
 pub struct IndexedDbSaveBackend {
-    limits: crate::SaveLimits,
+    pub(super) limits: WebSaveLimits,
     database: String,
     namespace: String,
     role: SaveSlotKey,
     persistence: SavePersistence,
-    write_unavailable: OnceLock<SaveError>,
+    write_unavailable: Arc<Mutex<Option<&'static SaveError>>>,
 }
 
 impl IndexedDbSaveBackend {
@@ -53,12 +81,12 @@ impl IndexedDbSaveBackend {
 
     pub(super) fn for_namespace(namespace: &str, role: &str) -> Result<Self, SaveError> {
         Ok(Self {
-            limits: crate::SaveLimits::default(),
+            limits: WebSaveLimits::default(),
             database: format!("nara.save.{namespace}"),
             namespace: namespace.to_owned(),
             role: SaveSlotKey::new(role)?,
             persistence: SavePersistence::Unknown,
-            write_unavailable: OnceLock::new(),
+            write_unavailable: Arc::default(),
         })
     }
 
@@ -74,7 +102,12 @@ impl IndexedDbSaveBackend {
         random_bytes(&location).map(|bytes| SaveOperationId(u128::from_le_bytes(bytes)))
     }
 
-    pub(super) async fn probe(mut self) -> Result<Self, SaveError> {
+    pub(super) async fn probe(self) -> Result<Self, SaveError> {
+        self.refresh_access().await?;
+        Ok(self)
+    }
+
+    async fn refresh_access(&self) -> Result<(), SaveError> {
         let location = self.location();
         let deadline = ProbeDeadline::start(web_sys::window().ok_or(SaveError::PermissionDenied)?)
             .map_err(|error| js_error(&location, error))?;
@@ -90,37 +123,47 @@ impl IndexedDbSaveBackend {
             })
             .await?
         };
-        self.write_unavailable = reason.map(OnceLock::from).unwrap_or_default();
-        Ok(self)
+        self.update_access(reason.as_ref().and_then(write_failure));
+        Ok(())
     }
 
     pub async fn retry_access(&mut self) -> Result<(), SaveError> {
-        if let Some(reason) = self.write_unavailable.get()
+        if let Some(reason) = self.write_unavailable_reason()
             && !matches!(reason, SaveError::QuotaExceeded { .. })
         {
             return Err(reason.clone());
         }
-        match self.clone().probe().await {
-            Ok(probed) => *self = probed,
-            Err(error) => {
-                if matches!(
-                    error,
-                    SaveError::PermissionDenied | SaveError::UnsupportedDatabaseVersion
-                ) {
-                    self.write_unavailable = OnceLock::from(error.clone());
-                }
-                return Err(error);
-            }
+        self.refresh_access()
+            .await
+            .inspect_err(|error| self.latch_failure(error))?;
+        self.write_unavailable_reason().cloned().map_or(Ok(()), Err)
+    }
+
+    fn latch_failure(&self, error: &SaveError) {
+        if let Some(reason) = write_failure(error) {
+            self.update_access(Some(reason));
         }
-        self.write_unavailable.get().cloned().map_or(Ok(()), Err)
+    }
+
+    fn update_access(&self, failure: Option<&'static SaveError>) {
+        let mut blocked = self
+            .write_unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A concurrent operation may have discovered a permanent failure during the probe.
+        if matches!(*blocked, None | Some(SaveError::QuotaExceeded { .. })) {
+            *blocked = failure;
+        }
     }
 
     async fn probe_access(&self, location: SaveLocation) -> Result<Option<SaveError>, SaveError> {
+        let limits = self.limits.get();
         let database = open_database(&self.database, DB_VERSION, &location).await?;
         self.transact_open(
             database.clone(),
             PROBE_KEY,
             Transaction::Read,
+            limits,
             |_, _, _, _| Ok(()),
         )
         .await?;
@@ -131,6 +174,7 @@ impl IndexedDbSaveBackend {
                 database,
                 PROBE_KEY,
                 Transaction::Probe,
+                limits,
                 move |store, _, _, _| {
                     let key = JsValue::from_str(PROBE_KEY);
                     store
@@ -157,7 +201,10 @@ impl IndexedDbSaveBackend {
     }
 
     pub(super) fn write_unavailable_reason(&self) -> Option<&SaveError> {
-        self.write_unavailable.get()
+        *self
+            .write_unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn location(&self) -> SaveLocation {
@@ -172,6 +219,7 @@ impl IndexedDbSaveBackend {
         &self,
         slot_name: &str,
         mode: Transaction,
+        limits: crate::SaveLimits,
         visit: impl FnOnce(
             &IdbObjectStore,
             Option<SaveSlotRecord>,
@@ -181,7 +229,8 @@ impl IndexedDbSaveBackend {
         + 'static,
     ) -> Result<T, SaveError> {
         let database = open_database(&self.database, DB_VERSION, &self.location()).await?;
-        self.transact_open(database, slot_name, mode, visit).await
+        self.transact_open(database, slot_name, mode, limits, visit)
+            .await
     }
 
     async fn transact_open<T: 'static>(
@@ -189,6 +238,7 @@ impl IndexedDbSaveBackend {
         database: Rc<Database>,
         slot_name: &str,
         mode: Transaction,
+        limits: crate::SaveLimits,
         visit: impl FnOnce(
             &IdbObjectStore,
             Option<SaveSlotRecord>,
@@ -223,7 +273,6 @@ impl IndexedDbSaveBackend {
         let completion = Rc::new(Completion::default());
         let outcome = Rc::new(RefCell::new(None));
         let version_changed = Rc::new(Cell::new(false));
-        let limits = self.limits;
         let slot_location = SaveLocation::Slot(format!("{}/{slot_name}", self.database));
 
         let handlers = [
@@ -322,17 +371,20 @@ impl IndexedDbSaveBackend {
                 return Err(reason.clone());
             }
             let operation = request.operation_id;
-            let prepared = request.prepare_for(self.limits)?;
+            let limits = self.limits.get();
+            let prepared = request.prepare_for(limits)?;
             let slot_name = self.slot_name(prepared.key());
             let slot = JsValue::from_str(&slot_name);
             let location = prepared.key().location();
             let verified = if prepared.may_rotate_primary() {
-                self.transact(&slot_name, Transaction::Read, |_, record, _, _| Ok(record))
-                    .await?
-                    .as_ref()
-                    .map(|record| prepared.verify_previous(record))
-                    .transpose()?
-                    .flatten()
+                self.transact(&slot_name, Transaction::Read, limits, |_, record, _, _| {
+                    Ok(record)
+                })
+                .await?
+                .as_ref()
+                .map(|record| prepared.verify_previous(record))
+                .transpose()?
+                .flatten()
             } else {
                 None
             };
@@ -342,6 +394,7 @@ impl IndexedDbSaveBackend {
                     operation_id: operation,
                     on_commit,
                 },
+                limits,
                 move |store, mut record, incarnation, durability| {
                     let receipt = SaveSlotRecord::apply_verified(
                         &mut record,
@@ -359,16 +412,7 @@ impl IndexedDbSaveBackend {
                 },
             )
             .await
-            .inspect_err(|error| {
-                if matches!(
-                    error,
-                    SaveError::PermissionDenied
-                        | SaveError::QuotaExceeded { .. }
-                        | SaveError::UnsupportedDatabaseVersion
-                ) {
-                    let _ = self.write_unavailable.set(error.clone());
-                }
-            })
+            .inspect_err(|error| self.latch_failure(error))
         })
     }
 }
@@ -417,7 +461,7 @@ impl Drop for ProbeDeadline {
 
 impl SaveBackend for IndexedDbSaveBackend {
     fn set_limits(&mut self, limits: crate::SaveLimits) {
-        self.limits = limits.bounded();
+        self.limits.set(limits);
     }
     fn backend_name(&self) -> &'static str {
         "indexeddb"
@@ -425,7 +469,7 @@ impl SaveBackend for IndexedDbSaveBackend {
 
     fn capabilities(&self) -> SaveCapabilities {
         SaveCapabilities {
-            writable: self.write_unavailable.get().is_none(),
+            writable: self.write_unavailable_reason().is_none(),
             durability: SaveDurability::Unknown,
             cross_session_persistence: self.persistence,
         }
@@ -438,10 +482,11 @@ impl SaveBackend for IndexedDbSaveBackend {
         Box::pin(async move {
             let location = key.location();
             let capabilities = self.capabilities();
-            let limits = self.limits;
+            let limits = self.limits.get();
             self.transact(
                 &self.slot_name(key),
                 Transaction::Read,
+                limits,
                 move |_, record, incarnation, _| {
                     Ok(Some(match record {
                         Some(record) => record
@@ -471,6 +516,7 @@ impl SaveBackend for IndexedDbSaveBackend {
             self.transact(
                 &self.slot_name(key),
                 Transaction::Read,
+                self.limits.get(),
                 move |_, record, _, _| {
                     Ok(record.and_then(|record| record.inspect_operation(operation_id)))
                 },

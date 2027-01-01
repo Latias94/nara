@@ -295,6 +295,67 @@ mod native {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn directory_source_rejects_fifo_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.path().join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let source = DirAssetSource::new(dir.path()).unwrap();
+        assert_eq!(
+            source.read_bytes(&path("pipe")).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn link_checks_inspect_links_before_parent_steps() {
+        use nara_core::vfs::{reject_link_components, reject_link_components_under};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("real")).unwrap();
+        create_dir_link(&root.join("real"), &root.join("link"));
+        for (name, valid) in [("real", true), ("link", false)] {
+            // Preserve the raw traversal even when the temporary root has a verbatim prefix.
+            let mut raw = root.join(name).into_os_string();
+            let sep = std::path::MAIN_SEPARATOR;
+            raw.push(format!("{sep}..{sep}file"));
+            let target = std::path::PathBuf::from(raw);
+            for result in [
+                reject_link_components(&target),
+                reject_link_components_under(root, &target),
+            ] {
+                if valid {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+                }
+            }
+        }
+        #[cfg(feature = "native-fs")]
+        {
+            let entries = nara_core::fs::SafeDir::open_root(root)
+                .unwrap()
+                .read_dir()
+                .unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.name == "real" && entry.is_dir)
+            );
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.name == "link" && !entry.is_dir)
+            );
+        }
+    }
+
     #[test]
     fn canonical_path_resolves_dangling_intermediate_links_and_detects_escape() {
         use nara_core::vfs::{canonical_path, contains_path};

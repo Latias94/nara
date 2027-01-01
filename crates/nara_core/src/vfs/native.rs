@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
@@ -66,7 +66,9 @@ impl DirAssetSource {
 
 impl AssetSource for DirAssetSource {
     fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>> {
-        fs::read(self.resolve_file(path)?)
+        let mut bytes = Vec::new();
+        self.open(path)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 
     fn exists(&self, path: &VfsPath) -> bool {
