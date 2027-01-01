@@ -976,7 +976,9 @@ fn replay_rejects_a_bad_second_delta_before_advancing() {
 }
 
 fn pending_host_frame() -> (Session, u64) {
-    let mut app = App::new();
+    start_host_frame(App::new())
+}
+fn start_host_frame(mut app: App) -> (Session, u64) {
     app.add_plugin(nara_input::InputPlugin).unwrap();
     let mut s = Session::start(app);
     s.mutate(|w| {
@@ -1019,6 +1021,46 @@ fn pending_host_frame() -> (Session, u64) {
         2
     );
     (s, seq)
+}
+#[test]
+fn failed_observer_stops_the_remaining_host_frame_ticks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for unwind in [true, false] {
+        let mut app = App::new();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&ticks);
+        app.add_systems(nara_app::CoreStage::FixedUpdate, move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        let (mut s, seq) = start_host_frame(app);
+        s.mutate(|w| {
+            w.resource_mut::<DevRuntimeProviders>()
+                .set_replay_observer(if unwind {
+                    |_| panic!("replay observer failed")
+                } else {
+                    |_| Err("replay observer failed".into())
+                });
+        });
+        for _ in 0..2 {
+            s.rt.drive_elapsed(Duration::from_millis(16)).unwrap();
+            s.host.poll_commands(&mut s.rt).unwrap();
+        }
+        let response = wire::decode_response(&s.receive(seq)).unwrap();
+        assert!(
+            matches!(response, Response::Error { ref code, .. } if code == "replay_failed"),
+            "{response:?}"
+        );
+        let world = s.rt.world();
+        assert_eq!(world.resource::<FixedTime>().tick(), 1);
+        assert_eq!(world.resource::<FixedTime>().max_steps_per_frame(), 1);
+        assert_eq!(ticks.load(Ordering::Relaxed), 1);
+        assert!(!world.contains_resource::<nara_input::FixedInputOverride>());
+        assert!(!s.host.stepping_fixed());
+        let status = s.observe(ObserveView::Status, Default::default());
+        assert_eq!(status.stamp.fixed_tick, 1);
+        assert!(status.stamp.paused);
+    }
 }
 #[test]
 fn polling_before_resume_preserves_host_frame() {

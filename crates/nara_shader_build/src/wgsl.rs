@@ -280,6 +280,17 @@ pub fn validate_with_capabilities(
 ) -> Result<ModuleInfo, String> {
     let capabilities =
         Capabilities::default() | Capabilities::SHADER_FLOAT16_IN_FLOAT32 | additional;
+    validate_exact(module, source, origin, capabilities)
+}
+
+// Stock shaders can require a stricter profile than authored modules, including
+// an empty capability set. Keep the diagnostic and uniformity paths identical.
+pub(crate) fn validate_exact(
+    module: &naga::Module,
+    source: &str,
+    origin: impl Fn(usize) -> Option<String>,
+    capabilities: Capabilities,
+) -> Result<ModuleInfo, String> {
     let info = Validator::new(ValidationFlags::all(), capabilities)
         .validate(module)
         .map_err(|error| {

@@ -133,6 +133,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     effects[0].scratch.push(scratch);
     effects[1].scratch.push(scratch);
     let mut chain = PostChain {
+        copy_output: false,
         graph: &mut graph,
         extent,
         format: color.format,
@@ -149,7 +150,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
             }),
             ..Default::default()
         },
-        &effects,
+        &mut effects,
         extent,
         None,
         None,
@@ -658,6 +659,13 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
     }
     struct Overlay(bool, wgpu::Device);
     impl RenderPass for Overlay {
+        fn needs_target_copy_dst(&self) -> bool {
+            assert!(
+                self.0,
+                "inactive overlays must not contribute texture usage"
+            );
+            true
+        }
         fn is_active_for_view(
             &self,
             _: &World,
@@ -725,6 +733,42 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
                 Overlay(active, gpu.device().clone()),
             )
             .unwrap();
+        // Plan the view before registering any screen overlays. The disabled
+        // post-process mode keeps the overlay on the scene attachment.
+        for separate in [false, true] {
+            let mut declared = declare_views(
+                &world,
+                &frame,
+                &gpu,
+                (wgpu::TextureFormat::Rgba8UnormSrgb, true),
+                separate,
+                &passes,
+                &[],
+                &[vec![]],
+                (&[], None),
+            )
+            .unwrap();
+            if separate {
+                declared.graph.add_pass(
+                    PassId("test.blit"),
+                    FrameNode::BlitScene,
+                    &[declared.color],
+                    &[declared.output],
+                    declared.last.as_slice(),
+                );
+            }
+            let compiled = declared
+                .graph
+                .compile_with_reuse(PooledTextureDescriptor::can_alias)
+                .unwrap();
+            let copy_dst = |id| {
+                compiled.slot_descriptors()[compiled.slot(id).unwrap()]
+                    .usage
+                    .contains(wgpu::TextureUsages::COPY_DST)
+            };
+            assert_eq!(copy_dst(declared.scene), active);
+            assert_eq!(copy_dst(declared.output), active && !separate);
+        }
         let screen = PassId("test.screen");
         passes
             .register_overlay(screen, Overlay(true, gpu.device().clone()))

@@ -147,6 +147,16 @@ impl ViewWriter<'_> {
                 .contains(&VisualProbe::LumaHist)
                 .then(|| probes::luminance(&rgba)),
         };
+        if let Some(report) = &probes.missing_mat
+            && report.truncated
+        {
+            let omitted = super::scene_meshes::omitted_findings(report);
+            self.diagnostics.push(diagnostic(
+                "nara.shot.material_findings_truncated",
+                CaptureSeverity::Warning,
+                &format!("View {view_index} retained {} material findings and omitted {omitted}. Mesh totals include all findings.", report.findings.len()),
+            ));
+        }
         let depth_png = paths
             .aovs
             .contains_key(&Aov::Depth)

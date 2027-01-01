@@ -181,11 +181,12 @@ impl PostChain<'_> {
         step: PostProcessStep,
         extra: Option<ResourceId>,
         output: Option<ResourceId>,
+        last: bool,
     ) {
-        let target = output.unwrap_or_else(|| {
+        let target = output.filter(|_| last).unwrap_or_else(|| {
             self.graph.transient(
                 id,
-                PooledTextureDescriptor::target(self.extent, self.format),
+                views::color_target(self.extent, self.format, last && self.copy_output),
             )
         });
         let reads = [self.color, extra.unwrap_or(self.color)];
@@ -205,7 +206,7 @@ impl PostChain<'_> {
     pub(super) fn camera(
         &mut self,
         settings: CameraPostProcess,
-        effects: &[PlannedEffect],
+        effects: &mut [PlannedEffect],
         viewport_extent: Extent2d,
         velocity: Option<ResourceId>,
         output: Option<ResourceId>,
@@ -231,13 +232,14 @@ impl PostChain<'_> {
                     PostProcessStep::MergeBloom(mode),
                     Some(texture),
                     None,
+                    false,
                 );
             }
             self.effects(effects, &[AfterBloom]);
         }
         let (mode, texture) = bloom.unzip();
         let mut after = effects
-            .iter()
+            .iter_mut()
             .filter(|effect| effect.stage == AfterToneMapping)
             .peekable();
         let finish = after.peek().is_none();
@@ -248,7 +250,8 @@ impl PostChain<'_> {
                 finish,
             },
             texture,
-            output.filter(|_| finish),
+            output,
+            finish,
         );
         if finish {
             return;
@@ -257,7 +260,15 @@ impl PostChain<'_> {
             .peek()
             .is_some_and(|effect| [COLOR_GRADING_PASS, FXAA_PASS].contains(&effect.id))
         {
-            self.append(after.next().unwrap());
+            let effect = after.next().unwrap();
+            if self.copy_output
+                && after.peek().is_none()
+                && settings.vignette.is_none()
+                && settings.fade.is_none()
+            {
+                effect.output.usage |= wgpu::TextureUsages::COPY_DST;
+            }
+            self.append(effect);
         }
         if settings.vignette.is_some() {
             let direct = after.peek().is_none() && settings.fade.is_none();
@@ -265,14 +276,18 @@ impl PostChain<'_> {
                 "nara.post.vignette",
                 PostProcessStep::Vignette,
                 None,
-                output.filter(|_| direct),
+                output,
+                direct,
             );
         }
-        for effect in after {
+        while let Some(effect) = after.next() {
+            if self.copy_output && after.peek().is_none() && settings.fade.is_none() {
+                effect.output.usage |= wgpu::TextureUsages::COPY_DST;
+            }
             self.append(effect);
         }
         if settings.fade.is_some() {
-            self.pass("nara.post.fade", PostProcessStep::Fade, None, output);
+            self.pass("nara.post.fade", PostProcessStep::Fade, None, output, true);
         }
     }
 }

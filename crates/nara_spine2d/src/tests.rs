@@ -47,13 +47,71 @@ fn page_identity_and_missing_binding() {
 #[test]
 fn socket_reflection_and_degenerate_axes() {
     let m = Affine2::from_scale_angle_translation(Vec2::new(-2., 1.), 0.7, Vec2::X);
-    let pose = SpineBonePose2d::from_affine(m);
+    let pose = SpineBonePose2d::from_affine(m).unwrap();
     assert!(pose.non_uniform_scale && !pose.has_shear && !pose.singular);
+    let trs = pose.trs.unwrap();
     let recovered =
-        Affine2::from_scale_angle_translation(pose.scale, pose.rotation_radians, pose.translation);
+        Affine2::from_scale_angle_translation(trs.scale, trs.rotation_radians, trs.translation);
     assert!(recovered.abs_diff_eq(m, 1e-5));
-    assert!(SpineBonePose2d::from_affine(Affine2::from_scale(Vec2::Y)).singular);
+    assert!(
+        SpineBonePose2d::from_affine(Affine2::from_scale(Vec2::Y))
+            .unwrap()
+            .singular
+    );
 }
+#[test]
+fn socket_rejects_non_finite_affines() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let axis = Vec2::new(invalid, 0.0);
+        for m in [
+            Affine2::from_cols(axis, Vec2::Y, Vec2::ZERO),
+            Affine2::from_cols(Vec2::X, axis, Vec2::ZERO),
+            Affine2::from_translation(axis),
+        ] {
+            assert!(SpineBonePose2d::from_affine(m).is_none());
+        }
+    }
+}
+#[test]
+fn socket_reflection_overflows_trs_without_losing_affine_geometry() {
+    let m = Affine2::from_cols(
+        Vec2::splat(f32::MAX),
+        Vec2::new(f32::MAX, -f32::MAX),
+        Vec2::ZERO,
+    );
+    let pose = SpineBonePose2d::from_affine(m).unwrap();
+    assert_eq!(pose.affine, m);
+    assert!(!pose.singular && !pose.has_shear && !pose.non_uniform_scale);
+    assert!(pose.trs.is_none());
+}
+#[test]
+fn socket_nonzero_reflected_projection_cannot_round_to_negative_zero() {
+    let m = Affine2::from_cols(
+        Vec2::new(3., 1.),
+        Vec2::new(f32::from_bits(1), 0.),
+        Vec2::ZERO,
+    );
+    let pose = SpineBonePose2d::from_affine(m).unwrap();
+    assert_eq!(pose.affine, m);
+    assert!(!pose.singular && pose.has_shear && pose.non_uniform_scale);
+    assert!(pose.trs.is_none());
+}
+#[test]
+fn socket_classification_is_invariant_under_extreme_uniform_scales() {
+    for scale in [1e-30, 1e30] {
+        let m = Affine2::from_cols(Vec2::Y * scale, Vec2::X * scale, Vec2::ZERO);
+        let pose = SpineBonePose2d::from_affine(m).unwrap();
+        assert!(!pose.singular && !pose.has_shear && !pose.non_uniform_scale);
+        assert_eq!(pose.trs.unwrap().scale, Vec2::new(scale, -scale));
+        near(
+            pose.trs.unwrap().rotation_radians,
+            std::f32::consts::FRAC_PI_2,
+        );
+        let sheared = Affine2::from_cols(Vec2::X * scale, Vec2::ONE * scale, Vec2::ZERO);
+        assert!(SpineBonePose2d::from_affine(sheared).unwrap().has_shear);
+    }
+}
+
 #[test]
 fn clock_domains_drive_distinct_schedules() {
     let mut app = App::new();

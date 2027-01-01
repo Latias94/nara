@@ -93,12 +93,30 @@ fn admission(a: RollbackAdmission) -> RollbackAdmissionReport {
             .collect(),
     }
 }
+pub(super) fn paused(w: &World) -> bool {
+    w.get_resource::<RuntimeTimeSettings>()
+        .is_some_and(RuntimeTimeSettings::paused)
+}
 impl DevRuntimeHost {
-    pub(super) fn stamp(&self, w: &World) -> SessionSampleStamp {
-        let paused = w
-            .get_resource::<RuntimeTimeSettings>()
-            .is_some_and(RuntimeTimeSettings::paused);
-        SessionSampleStamp {
+    fn check_presentation(&self) -> Result<(), Box<Response>> {
+        if self.presentation_failed {
+            return Err(Box::new(error(
+                "observe_failed",
+                "presentation sampling failed",
+            )));
+        }
+        Ok(())
+    }
+    pub(super) fn stamp(&self, w: &World) -> Result<SessionSampleStamp, Box<Response>> {
+        self.check_presentation()?;
+        let paused = paused(w);
+        let scene_revision = observe_safely(|| {
+            Ok(w.get_resource::<DevRuntimeProviders>()
+                .and_then(|p| p.scene_revision.as_ref())
+                .map_or(0, |f| f(w)))
+        })
+        .map_err(|_| error("observe_failed", "scene revision sampling failed"))?;
+        Ok(SessionSampleStamp {
             session_epoch: self.session_epoch,
             control_gen: self.control_gen,
             fixed_tick: w.get_resource::<FixedTime>().map_or(0, FixedTime::tick),
@@ -106,17 +124,14 @@ impl DevRuntimeHost {
                 .get_resource::<RuntimeFrameStatus>()
                 .map_or(0, |s| s.frame),
             paused,
-            scene_revision: w
-                .get_resource::<DevRuntimeProviders>()
-                .and_then(|p| p.scene_revision.as_ref())
-                .map_or(0, |f| f(w)),
+            scene_revision,
             sample_phase: Some(if paused {
                 SessionSamplePhase::Paused
             } else {
                 SessionSamplePhase::PostFixed
             }),
             runtime_dropped_events: self.runtime_dropped_events,
-        }
+        })
     }
     pub(super) fn respond(&mut self, seq: u64, r: Response) {
         let frame = wire::encode_response(seq, &r).unwrap_or_else(|_| {
@@ -147,7 +162,7 @@ impl DevRuntimeHost {
                 if !self.perf.detail_available() {
                     break;
                 }
-                let Some(frame) = self.channel.as_ref().unwrap().try_recv_rpc()? else {
+                let Some(frame) = self.connected_channel()?.try_recv_rpc()? else {
                     break;
                 };
                 use nara_dev_protocol::dev_channel::{
@@ -189,15 +204,15 @@ impl DevRuntimeHost {
         self.advance_run(rt);
         if let Some((seq, id)) = self.sync {
             let applicable = self.readiness.output_applicable;
-            let result = scoped(rt, |w| {
-                let p = w.get_resource::<DevRuntimeProviders>()?;
-                let poll = p.sync_poll.clone()?;
-                let output = p.output_status(w);
-                Some(poll(w, id, applicable, output))
+            let result = self.sample_output(rt.world()).and_then(|output| {
+                scoped(rt, |w| {
+                    let poll = w.get_resource::<DevRuntimeProviders>()?.sync_poll.clone()?;
+                    Some(poll(w, id, applicable, output))
+                })
             });
             let reply = match result {
                 Ok(Some(DevSyncPoll::Pending { needs_present })) => {
-                    if needs_present && self.stamp(rt.world()).paused && !self.sync_wake_sent {
+                    if needs_present && paused(rt.world()) && !self.sync_wake_sent {
                         self.sync_wake_sent = true;
                         rt.world()
                             .resource::<DevRuntimeProviders>()
@@ -226,8 +241,9 @@ impl DevRuntimeHost {
                 (all.len(), drains)
             })
             .unwrap_or_default();
-        if !drains.is_empty() {
-            let stamp = self.stamp(rt.world());
+        if !drains.is_empty()
+            && let Ok(stamp) = self.stamp(rt.world())
+        {
             let _ = scoped(rt, |w| {
                 let mut remaining = POLL_BYTES;
                 let mut work = 512usize;
@@ -361,7 +377,10 @@ impl DevRuntimeHost {
         if self.pending.is_some() || self.run.is_some() {
             return Some(error("busy", "control or run pending"));
         }
-        let stamp = self.stamp(rt.world());
+        let stamp = match self.stamp(rt.world()) {
+            Ok(stamp) => stamp,
+            Err(e) => return Some(*e),
+        };
         Some(match req {
             R::Observe(_) => unreachable!(),
             R::Checkpoint(q) => self.checkpoint(rt, &q.op),
@@ -408,7 +427,10 @@ impl DevRuntimeHost {
                         {
                             r.status = PatchOutcomeStatus::Reverted;
                         }
-                        r.stamp = self.stamp(rt.world());
+                        r.stamp = match self.stamp(rt.world()) {
+                            Ok(stamp) => stamp,
+                            Err(e) => return Some(*e),
+                        };
                         Response::Patch(r)
                     }
                     Err(e) => *e,
@@ -424,7 +446,10 @@ impl DevRuntimeHost {
                 let (Some(begin), Some(_)) = (p.sync_begin.clone(), &p.sync_poll) else {
                     return Some(error("unsupported_sync", "missing sync handlers"));
                 };
-                let output = p.output_status(rt.world());
+                let output = match self.sample_output(rt.world()) {
+                    Ok(output) => output,
+                    Err(e) => return Some(*e),
+                };
                 match scoped(rt, |w| begin(w, &q, output)) {
                     Ok(Ok(id)) => {
                         self.sync = Some((seq, id));
@@ -437,6 +462,14 @@ impl DevRuntimeHost {
             }
         })
     }
+    fn sample_output(&self, w: &World) -> Result<crate::DevOutputStatus, Box<Response>> {
+        self.check_presentation()?;
+        let p = w
+            .get_resource::<DevRuntimeProviders>()
+            .ok_or_else(|| error("unsupported_sync", "missing providers"))?;
+        observe_safely(|| Ok(p.output_status(w)))
+            .map_err(|_| Box::new(error("observe_failed", "output sampling failed")))
+    }
     fn observe_rpc(&self, rt: &mut impl DevRuntimeDriver, q: &ObserveRequest) -> Response {
         if let Some(query) = &q.filter.causal
             && !valid_causal(q, query)
@@ -447,7 +480,10 @@ impl DevRuntimeHost {
             );
         }
         let w = rt.world();
-        let stamp = self.stamp(w);
+        let stamp = match self.stamp(w) {
+            Ok(stamp) => stamp,
+            Err(e) => return *e,
+        };
         if let Some(f) = q.fence
             && let Err(field) = f.matches(stamp)
         {
@@ -461,7 +497,7 @@ impl DevRuntimeHost {
                     if query.mode == CausalMode::History {
                         request.filter.limit.get_or_insert(8);
                     }
-                    match handler(w, &request, stamp) {
+                    match observe_safely(|| handler(w, &request, stamp)) {
                         Ok(r) => r,
                         Err(_) => return error("observe_failed", "causal provider failed"),
                     }
@@ -542,7 +578,7 @@ impl DevRuntimeHost {
             ObserveView::Snapshot => {
                 r.data = json!({"entity_count":w.entities().len()});
                 if let Some(observer) = p.and_then(|p| p.replay_observer) {
-                    match observer(w) {
+                    match observe_safely(|| observer(w)) {
                         Ok((digest, _)) => r.data["state_digest"] = json!(digest),
                         Err(_) => return error("observe_failed", "observation failed"),
                     }
@@ -558,7 +594,7 @@ impl DevRuntimeHost {
                         request.view = view;
                         // Snapshot only embeds the Perf summary, even when other views sample rows.
                         request.filter.limit = (view != ObserveView::Perf).then_some(3);
-                        if let Ok(sample) = f(w, &request, stamp) {
+                        if let Ok(sample) = observe_safely(|| f(w, &request, stamp)) {
                             r.data[key] = match view {
                                 ObserveView::Perf => {
                                     let mut data = sample.data;
@@ -581,7 +617,7 @@ impl DevRuntimeHost {
                         Err(e) => return *e,
                     }
                 } else if let Some(f) = p.and_then(|p| p.observe_views.get(&q.view)) {
-                    f(w, q, stamp)
+                    observe_safely(|| f(w, q, stamp))
                 } else {
                     return error("unsupported_view", format!("{:?}", q.view));
                 };
@@ -777,7 +813,10 @@ impl DevRuntimeHost {
         }
         let admission = admission(rt.rollback_admission());
         Response::Checkpoint(CheckpointResponse {
-            stamp: self.stamp(rt.world()),
+            stamp: match self.stamp(rt.world()) {
+                Ok(stamp) => stamp,
+                Err(e) => return *e,
+            },
             status: result.as_ref().copied().unwrap_or(S::Rejected),
             checkpoint_id: id,
             recommend_disposable_session: !admission.admitted || result.is_err(),
@@ -894,4 +933,33 @@ fn bounded(r: ObserveResponse, limit: usize, #[cfg(feature = "net")] world: &Wor
         }
     }
     response
+}
+
+#[test]
+fn a_panicking_observer_does_not_end_the_session_or_expose_its_payload() {
+    let mut app = nara_app::App::new();
+    let mut providers = DevRuntimeProviders::default();
+    providers.register_observe_view(
+        ObserveView::Camera,
+        std::sync::Arc::new(|_, _, _| panic!("private detail")),
+    );
+    app.world_mut().unwrap().insert_resource(providers);
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let host = DevRuntimeHost::new(DevLaunchMode::Headless, None);
+    let mut request = ObserveRequest {
+        view: ObserveView::Camera,
+        filter: Default::default(),
+        fence: None,
+        max_bytes: None,
+    };
+    assert!(
+        matches!(host.observe_rpc(&mut runtime, &request), Response::Error { code, message }
+        if code == "observe_failed" && message == "observation provider panicked")
+    );
+    request.view = ObserveView::Status;
+    assert!(matches!(
+        host.observe_rpc(&mut runtime, &request),
+        Response::Observe(_)
+    ));
+    runtime.finish().unwrap();
 }

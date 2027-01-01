@@ -29,14 +29,16 @@ pub struct OrientationTriadLayout {
 
 impl OrientationTriadLayout {
     pub fn hit_test(self, point: Vec2) -> Option<usize> {
+        if !self.hit_radius.is_finite() || self.hit_radius < 0.0 {
+            return None;
+        }
+        let radius_squared = f64::from(self.hit_radius).powi(2);
         self.endpoints
             .into_iter()
             .enumerate()
-            .filter(|(_, endpoint)| endpoint.distance_squared(point) <= self.hit_radius.powi(2))
-            .min_by(|(_, left), (_, right)| {
-                left.distance_squared(point)
-                    .total_cmp(&right.distance_squared(point))
-            })
+            .map(|(axis, endpoint)| (axis, endpoint.as_dvec2().distance_squared(point.as_dvec2())))
+            .filter(|&(_, distance)| distance <= radius_squared)
+            .min_by(|(_, left), (_, right)| left.total_cmp(right))
             .map(|(axis, _)| axis)
     }
 }
@@ -413,7 +415,7 @@ impl Geometry<'_> {
 
         let colors = [0xE89797, 0xA2D09C, 0x96BAED].map(Color::from_hex);
         let mut axes = [0, 1, 2];
-        axes.sort_by(|&a, &b| forward[b].total_cmp(&forward[a]));
+        axes.sort_unstable_by(|&a, &b| forward[b].total_cmp(&forward[a]).then(a.cmp(&b)));
         for axis in axes {
             self.line_clip(
                 [clip(center), clip(layout.endpoints[axis])],
@@ -687,6 +689,14 @@ mod tests {
     use nara_core::camera::rh::{proj::directx, view::look_at_mat4};
 
     use super::*;
+
+    #[test]
+    fn orientation_hit_testing_does_not_confuse_overflow_with_a_hit() {
+        let layout = orientation_triad_layout(Vec2::splat(1e25), 1e22, Vec3::X, Vec3::Y).unwrap();
+        assert_eq!(layout.hit_test(Vec2::ZERO), None);
+        assert_eq!(layout.hit_test(layout.endpoints[1]), Some(1));
+        assert_eq!(layout.hit_test(Vec2::splat(f32::NAN)), None);
+    }
 
     #[test]
     fn orientation_layout_drives_axis_endpoint_hit_regions() {

@@ -179,6 +179,9 @@ impl From<Vec<DevEventEnvelope>> for EventBatch {
 /// Produce at most the supplied count and bytes, without scanning the unused tail.
 pub type EventDrainHandler = Arc<dyn Fn(&mut World, EventBudget) -> EventBatch + Send + Sync>;
 
+/// The host isolates unwinding panics in read-only observations. Providers remain
+/// responsible for consistency of interior mutable state and recovery from poisoned
+/// locks, including locks shared between observers and revision or output drivers.
 #[derive(Default, Resource)]
 pub struct DevRuntimeProviders {
     pub(crate) observations: Vec<Box<dyn DevRuntimeObservationProvider>>,

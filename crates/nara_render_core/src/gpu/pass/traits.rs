@@ -19,6 +19,13 @@ pub const MIN_GLYPH_ATLAS_BYTES: u64 = 4 * 4 * 4 * 4;
 
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass: Any {
+    /// Opt in when this overlay copies into its color target. The graph adds
+    /// COPY_DST to that intermediate only. Imported targets must already support
+    /// the usage. Declare scratch texture usages separately in scratch_textures.
+    fn needs_target_copy_dst(&self) -> bool {
+        false
+    }
+
     /// Whether a view overlay needs a graph node and retained view depth.
     fn is_active_for_view(
         &self,

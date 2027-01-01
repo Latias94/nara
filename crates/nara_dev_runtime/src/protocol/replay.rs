@@ -223,7 +223,7 @@ impl StepInput {
             .get_resource::<DevRuntimeProviders>()
             .and_then(|p| p.replay_observer)
             .ok_or("missing observer")?;
-        let (digest, events) = observer(w)?;
+        let (digest, events) = observe_safely(|| observer(w))?;
         let mut value = json!({"digest":digest,"events":events,"delta":time.delta()});
         let events_match = self
             .expected
@@ -280,6 +280,12 @@ impl DevRuntimeProviders {
                 nara_app::RuntimeCloseParticipantId::new("nara.dev-runtime.replay"),
                 ReplayClose,
             )?;
+            // The host already budgeted this frame's ticks. A failed commit leaves
+            // no recorded input for the next tick, so veto it before simulation.
+            app.add_fixed_tick_gate(|w| {
+                w.get_resource::<HostFrame>()
+                    .is_none_or(|frame| frame.failure.is_none())
+            });
             app.on_fixed_commit(HostFrame::commit);
         }
         Ok(())

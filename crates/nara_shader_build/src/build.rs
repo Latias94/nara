@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
+use naga::valid::{Capabilities, ModuleInfo};
 use wesl::{
     CompileOptions, Feature, Features, ManglerKind, Resolver,
     error::ResolveError,
@@ -19,24 +19,71 @@ use wesl::{
     syntax::{GlobalDeclaration, ModulePath, Statement, TranslationUnit, TypeExpression},
 };
 
-use crate::{compute, dedup, lowering, uniformity, wgsl::minify_wgsl};
+use crate::{
+    compute, dedup, lowering,
+    wgsl::{self, minify_wgsl},
+};
 
 /// Resolves package modules from mounted shader roots in search order.
 pub struct MultiRootResolver {
-    roots: Vec<(PathBuf, Option<PathBuf>, FileResolver)>,
+    roots: Vec<ShaderRoot>,
+}
+
+struct ShaderRoot {
+    declared: PathBuf,
+    mount: std::io::Result<(PathBuf, FileResolver)>,
+}
+
+// Keep native paths for filesystem access. Cargo and compiler diagnostics use
+// the same human-readable spelling, including on Windows verbatim paths.
+fn display_path(path: &Path) -> String {
+    #[cfg(windows)]
+    let path = nara_core::vfs::strip_verbatim_prefix(path);
+    path.display().to_string()
+}
+
+impl ShaderRoot {
+    fn new(declared: PathBuf) -> Self {
+        let mount = declared.canonicalize().map(|root| {
+            let resolver = FileResolver::new(&root);
+            (root, resolver)
+        });
+        Self { declared, mount }
+    }
+
+    fn resolve(&self, path: &ModulePath) -> Result<PathBuf, ResolveError> {
+        let (root, resolver) = self.mount.as_ref().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ResolveError::FileNotFound(self.declared.clone(), "mounted shader root".into())
+            } else {
+                ResolveError::ModuleNotFound(
+                    path.clone(),
+                    format!(
+                        "cannot resolve mounted shader root {}: {error}",
+                        display_path(&self.declared)
+                    ),
+                )
+            }
+        })?;
+        let candidate = resolver.fs_path(path)?;
+        let canonical = candidate.canonicalize().map_err(ResolveError::Io)?;
+        if !nara_core::vfs::contains_path(root, &canonical) {
+            return Err(ResolveError::ModuleNotFound(
+                path.clone(),
+                format!(
+                    "resolved shader path escapes mounted root: {}",
+                    display_path(&candidate)
+                ),
+            ));
+        }
+        Ok(canonical)
+    }
 }
 
 impl MultiRootResolver {
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
-            roots: roots
-                .into_iter()
-                .map(|path| {
-                    let canonical = fs::canonicalize(&path).ok();
-                    let resolver = FileResolver::new(&path);
-                    (path, canonical, resolver)
-                })
-                .collect(),
+            roots: roots.into_iter().map(ShaderRoot::new).collect(),
         }
     }
 }
@@ -49,9 +96,7 @@ impl Resolver for MultiRootResolver {
     }
 
     fn display_name(&self, path: &ModulePath) -> Option<String> {
-        self.fs_path(path)
-            .ok()
-            .map(|file| file.display().to_string())
+        self.fs_path(path).ok().map(|file| display_path(&file))
     }
 
     fn fs_path(&self, path: &ModulePath) -> Result<PathBuf, ResolveError> {
@@ -59,8 +104,7 @@ impl Resolver for MultiRootResolver {
             if segment.is_empty()
                 || segment == "."
                 || segment == ".."
-                || segment.contains('/')
-                || segment.contains('\\')
+                || segment.contains(['/', '\\', ':', '\0'])
             {
                 return Err(ResolveError::ModuleNotFound(
                     path.clone(),
@@ -68,28 +112,9 @@ impl Resolver for MultiRootResolver {
                 ));
             }
         }
-        for (_, canonical_root, resolver) in &self.roots {
-            match resolver.fs_path(path) {
-                Ok(candidate) => {
-                    let canonical_root = canonical_root.as_ref().ok_or_else(|| {
-                        ResolveError::ModuleNotFound(
-                            path.clone(),
-                            "mounted shader root could not be canonicalized".into(),
-                        )
-                    })?;
-                    let canonical_candidate =
-                        fs::canonicalize(&candidate).map_err(ResolveError::Io)?;
-                    if !nara_core::vfs::contains_path(canonical_root, &canonical_candidate) {
-                        return Err(ResolveError::ModuleNotFound(
-                            path.clone(),
-                            format!(
-                                "resolved shader path escapes mounted root: {}",
-                                candidate.display()
-                            ),
-                        ));
-                    }
-                    return Ok(canonical_candidate);
-                }
+        for root in &self.roots {
+            match root.resolve(path) {
+                Ok(file) => return Ok(file),
                 Err(ResolveError::FileNotFound(..)) => continue,
                 Err(error) => return Err(error),
             }
@@ -334,8 +359,8 @@ fn compile_builtins<'a>(
     compute_types: Option<&str>,
     mut declare_shader: impl FnMut(&mut GeneratedSymbols, usize, &str, &str) -> Result<(), String>,
 ) -> Result<CompiledBuiltins, Box<dyn Error>> {
-    for (root, _, _) in &resolver.roots {
-        println!("cargo:rerun-if-changed={}", root.display());
+    for root in &resolver.roots {
+        println!("cargo:rerun-if-changed={}", display_path(&root.declared));
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
     let mut symbols = GeneratedSymbols::default();
@@ -693,18 +718,9 @@ fn validate_wgsl(
     wgsl: &str,
     capabilities: Capabilities,
 ) -> Result<(naga::Module, ModuleInfo), Box<dyn Error>> {
-    let module = naga::front::wgsl::parse_str(wgsl)
-        .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
-    let info = Validator::new(ValidationFlags::all(), capabilities)
-        .validate(&module)
-        .map_err(|error| format!("{name}: {}", error.emit_to_string(wgsl)))?;
-    uniformity::validate(&module, &info).map_err(|error| {
-        let location = error.span().location(wgsl);
-        format!(
-            "{name}:{}:{}: {error}",
-            location.line_number, location.line_position
-        )
-    })?;
+    let named = |error: String| wgsl::bounded_diagnostic(format!("{name}: {error}"));
+    let module = wgsl::parse_wgsl(wgsl).map_err(named)?;
+    let info = wgsl::validate_exact(&module, wgsl, |_| None, capabilities).map_err(named)?;
     Ok((module, info))
 }
 

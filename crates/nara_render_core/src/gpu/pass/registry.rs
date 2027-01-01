@@ -533,6 +533,7 @@ impl RenderPassRegistry {
         Some(self.view_overlays.remove(index).2)
     }
 
+    /// Whether any screen overlay is registered, independent of view overlays.
     pub fn has_overlays(&self) -> bool {
         !self.overlays.is_empty()
     }

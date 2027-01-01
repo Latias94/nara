@@ -2,6 +2,17 @@ use super::*;
 use wgpu::{TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureViewDimension};
 
 #[test]
+fn cache_idle_budget_matches_the_standard_desktop_preset() {
+    use nara_render_settings::{RenderBudgetPreset, RenderMemoryBudget};
+    let default =
+        RenderMemoryBudget::for_preset(RenderBudgetPreset::Desktop).idle_texture_budget_bytes;
+    assert_eq!(default, RenderMemoryBudget::DEFAULT_IDLE_BUDGET_BYTES);
+    for cache in [TextureCache::default(), TextureCache::with_max_active(2)] {
+        assert_eq!(lock_pool(&cache.0).idle_budget_bytes, default);
+    }
+}
+
+#[test]
 #[cfg(panic = "unwind")]
 fn interrupted_texture_creation_releases_its_active_slot() {
     let cache = TextureCache::default();

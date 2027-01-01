@@ -48,11 +48,14 @@ impl SpriteFrameState {
 
 /// Entities sampled in this stage, including resident sets with a missing clip.
 #[derive(nara_ecs::Resource, Default)]
-pub struct SampledSpriteFrames(Vec<Entity>);
+pub struct SampledSpriteFrames {
+    entities: Vec<Entity>,
+    fixed_order: Vec<(nara_scene::EntityOrderKey, Entity)>,
+}
 
 impl SampledSpriteFrames {
     pub fn entities(&self) -> &[Entity] {
-        &self.0
+        &self.entities
     }
 }
 
@@ -471,7 +474,7 @@ fn resample_animations(
     mut animators: AnimatedFrames,
     mut sampled: ResMut<SampledSpriteFrames>,
 ) {
-    sampled.0.clear();
+    sampled.entities.clear();
     for (entity, mut animator, state, _) in &mut animators {
         // A resident set can remove a clip. An evicted set can still be reloading.
         let Some(set) = assets.get(animator.set) else {
@@ -481,7 +484,7 @@ fn resample_animations(
         sync_clip_state(&mut animator, clip.is_some());
         let frame = clip.map(|clip| (clip, clip.sample(animator.elapsed()).index));
         apply_frame(state, frame);
-        sampled.0.push(entity);
+        sampled.entities.push(entity);
     }
 }
 
@@ -560,31 +563,33 @@ fn advance_animations(
     sampled: &mut SampledSpriteFrames,
     events: &mut impl FnMut(SpriteAnimationEvent),
 ) -> Option<SpriteMarkerOverflow> {
-    sampled.0.clear();
+    sampled.entities.clear();
     let mut budget = MarkerBudget {
         remaining: MAX_STEP_MARKERS,
         truncated: 0,
     };
-    sampled.0.extend(
-        frames
-            .iter()
-            .filter(|(_, animator, _, _)| {
-                animator.clock == clock && assets.get(animator.set).is_some()
-            })
-            .map(|(entity, _, _, _)| entity),
-    );
+    let resident = frames.iter().filter(|(_, animator, _, _)| {
+        animator.clock == clock && assets.get(animator.set).is_some()
+    });
     if clock == SpriteAnimationClock::Fixed {
-        sampled.0.sort_unstable_by_key(|&entity| {
-            let identity = frames
-                .get(entity)
-                .ok()
-                .and_then(|(_, _, _, identity)| identity);
-            nara_scene::EntityOrderKey::new(entity, identity)
-        });
+        // Read identity once per animator. Local entity order breaks ties for repeated UUIDs.
+        sampled.fixed_order.clear();
+        sampled
+            .fixed_order
+            .extend(resident.map(|(entity, _, _, identity)| {
+                (nara_scene::EntityOrderKey::new(entity, identity), entity)
+            }));
+        sampled.fixed_order.sort_unstable();
+        sampled
+            .entities
+            .extend(sampled.fixed_order.iter().map(|&(_, entity)| entity));
     } else {
-        sampled.0.sort_unstable();
+        sampled
+            .entities
+            .extend(resident.map(|(entity, _, _, _)| entity));
+        sampled.entities.sort_unstable();
     }
-    for &entity in &sampled.0 {
+    for &entity in &sampled.entities {
         let Ok((_, mut animator, state, _)) = frames.get_mut(entity) else {
             continue;
         };
