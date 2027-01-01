@@ -213,7 +213,8 @@ pub enum Physics2dSet {
     RestoreTransforms,
     /// Drives characters, steps physics, and publishes results.
     Step,
-    /// Solves character motion against the previous tick's colliders.
+    /// Sweeps against refreshed static colliders and committed moving bodies.
+    /// Networked Baryx uses only the last committed world.
     DriveCharacters,
     /// Synchronizes ECS inputs, steps the active physics solver, and publishes poses, velocities, and messages.
     SimulateBodies,
@@ -291,9 +292,12 @@ fn build_physics2d_plugin(
     nara_physics::install_physics_schedule(app)?;
     #[cfg(feature = "scene-runtime")]
     nara_scene::install_tilemap_resolution(app)?;
-    let hydrate_grids = tilemap::hydrate_live_tilemap_colliders;
-    #[cfg(feature = "scene-runtime")]
-    let hydrate_grids = (hydrate_grids, tilemap::hydrate_scene_tilemap_colliders).chain();
+    let hydrate_grids = || {
+        let hydrate = tilemap::hydrate_live_tilemap_colliders;
+        #[cfg(feature = "scene-runtime")]
+        let hydrate = (hydrate, tilemap::hydrate_scene_tilemap_colliders).chain();
+        hydrate
+    };
     app.init_resource::<Physics2dConfig>()?;
     if let Some(existing) = app.world().get_resource::<PhysicsWorld2d>() {
         if explicit && existing.backend() != backend {
@@ -349,6 +353,22 @@ fn build_physics2d_plugin(
         )?
         .add_systems(
             CoreStage::FixedUpdate,
+            (
+                propagate_physics_spatial,
+                tilemap::reclaim_retired_tilemap_colliders,
+                tilemap::retire_disabled_tilemap_colliders,
+                hydrate_grids(),
+                propagate_physics_spatial,
+                simulation::refresh_membership::<true>,
+                simulation::sync_static_queries,
+            )
+                .chain()
+                .in_set(Physics2dSet::Step)
+                .in_set(FixedSimSet::CharacterMotor)
+                .before(Physics2dSet::DriveCharacters),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
             motor::drive_characters.in_set(Physics2dSet::DriveCharacters),
         )?
         .add_systems(
@@ -357,9 +377,9 @@ fn build_physics2d_plugin(
                 propagate_physics_spatial,
                 tilemap::reclaim_retired_tilemap_colliders,
                 tilemap::retire_disabled_tilemap_colliders,
-                hydrate_grids,
+                hydrate_grids(),
                 propagate_physics_spatial,
-                simulation::refresh_membership,
+                simulation::refresh_membership::<false>,
                 simulation::step_physics,
                 simulation::write_back_dynamic_state,
                 propagate_physics_spatial,

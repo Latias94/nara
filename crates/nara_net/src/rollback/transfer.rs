@@ -88,7 +88,7 @@ impl PortableSetup {
     }
 }
 
-const BUILTIN: &str = "nara.fixed.v1";
+pub(super) const BUILTIN_PORTABLE_SECTION: &str = "nara.fixed.v1";
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FixedSection {
     actions: RecordedActions,
@@ -102,10 +102,11 @@ fn invalid() -> NetError {
 }
 impl<I: NetworkInput> NaraSimulation<I> {
     pub fn enable_portable(&mut self, setup: PortableSetup) -> Result<(), NetError> {
+        self.ensure_mutable_registration()?;
         self.runner.require_coverage(true)?;
         setup.state.validate_mode(&setup.manifest)?;
         self.validate_manifest(&setup.manifest)?;
-        if self.runner.portable.contains_key(BUILTIN) {
+        if self.runner.portable.contains_key(BUILTIN_PORTABLE_SECTION) {
             return Err(invalid());
         }
         self.setup = Some(setup);
@@ -149,7 +150,7 @@ impl<I: NetworkInput> PortableCheckpoint for NaraSimulation<I> {
         let fixed = e
             .sections
             .iter()
-            .find(|(id, _)| id == BUILTIN)
+            .find(|(id, _)| id == BUILTIN_PORTABLE_SECTION)
             .ok_or_else(invalid)?;
         let (f, tail) = postcard::take_from_bytes::<FixedSection>(&fixed.1)?;
         if !tail.is_empty() {
@@ -188,7 +189,7 @@ impl<I: NetworkInput> PortableCheckpoint for NaraSimulation<I> {
         }
         let w = candidate.app.world_mut()?;
         for (id, b) in e.sections {
-            if id != BUILTIN {
+            if id != BUILTIN_PORTABLE_SECTION {
                 let p = candidate.portable.get(id.as_str()).ok_or_else(invalid)?;
                 p.import(w, &b)?
             }
@@ -270,8 +271,10 @@ impl<I: NetworkInput> NaraSimulation<I> {
             next_spawn: bindings.next_spawn,
             topology: super::topology::capture(&self.runner, setup.limits.entities)?,
         };
-        e.sections
-            .push((BUILTIN.into(), postcard::to_stdvec(&fixed)?));
+        e.sections.push((
+            BUILTIN_PORTABLE_SECTION.into(),
+            postcard::to_stdvec(&fixed)?,
+        ));
         e.sections.sort_by(|a, b| a.0.cmp(&b.0));
         let bytes = e.encode(setup.limits)?;
         out.clear();

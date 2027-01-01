@@ -15,7 +15,7 @@ use nara::{
 
 use super::*;
 
-fn cooked_arena(extra: &[u8]) -> GameResult<(RuntimeAssetSource, ReplayMetadata)> {
+pub(super) fn cooked_arena(extra: &[u8]) -> GameResult<(RuntimeAssetSource, ReplayMetadata)> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless())?;
     register_scene_roles(&mut app)?;

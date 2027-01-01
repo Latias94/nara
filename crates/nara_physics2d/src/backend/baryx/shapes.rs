@@ -542,7 +542,11 @@ fn convex_hull_2d(points: &[Vec2]) -> Option<Vec<Vec2>> {
         .iter()
         .map(|p| [f64::from(p.x), f64::from(p.y)])
         .collect();
-    pts.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.sort_unstable_by(|a, b| {
+        (a[0] + 0.0)
+            .total_cmp(&(b[0] + 0.0))
+            .then_with(|| (a[1] + 0.0).total_cmp(&(b[1] + 0.0)))
+    });
     pts.dedup();
     if pts.len() < 3 {
         return None;

@@ -29,7 +29,7 @@ fn record_contact(
 
 pub(crate) struct BaryxStaticScene2d {
     world: World2d,
-    shape_ids: HashMap<ShapeId, StaticColliderId>,
+    shape_ids: HashMap<ShapeId, (StaticColliderId, u32)>,
     fixtures: HashMap<StaticColliderId, StaticFixture>,
 }
 
@@ -57,14 +57,14 @@ impl BaryxStaticScene2d {
                     .map_err(|_| CollisionError::InvalidGeometry("Invalid disabled collider"))?;
             }
 
-            for part in &bx_shape.parts {
+            for (part_index, part) in bx_shape.parts.iter().enumerate() {
                 let mut sdesc = ShapeDesc2d::new(part.clone());
                 sdesc.is_sensor = collider.is_sensor();
                 sdesc.user_data = id as u64;
                 let sid = world.attach_shape(body_id, sdesc).map_err(|_| {
                     CollisionError::InvalidGeometry("Invalid static collider shape")
                 })?;
-                shape_ids.insert(sid, id);
+                shape_ids.insert(sid, (id, part_index as u32));
             }
             fixtures.insert(
                 id,
@@ -176,16 +176,17 @@ impl BaryxStaticScene2d {
         include: impl Fn(StaticColliderId) -> bool,
     ) -> Result<Option<StaticRayHit<Vec2>>, CollisionError> {
         let ray = BaryxWorld2d::validate_ray_2d(origin, direction, max_distance)?;
-        let mut best = None;
-        self.visit_ray_hits(ray, filter, solid, include, |hit| {
-            if best
-                .as_ref()
-                .is_none_or(|prev| StaticRayHit::compare(&hit, prev).is_lt())
-            {
-                best = Some(hit);
+        let mut best: Option<(StaticRayHit<Vec2>, u32)> = None;
+        self.visit_ray_hits(ray, filter, solid, include, |hit, part| {
+            if best.as_ref().is_none_or(|(prev, prev_part)| {
+                StaticRayHit::compare(&hit, prev)
+                    .then_with(|| part.cmp(prev_part))
+                    .is_lt()
+            }) {
+                best = Some((hit, part));
             }
         })?;
-        Ok(best)
+        Ok(best.map(|(hit, _)| hit))
     }
 
     pub(crate) fn cast_ray_all(
@@ -196,25 +197,29 @@ impl BaryxStaticScene2d {
         filter: StaticQueryFilter<'_>,
     ) -> Result<Vec<StaticRayHit<Vec2>>, CollisionError> {
         let ray = BaryxWorld2d::validate_ray_2d(origin, direction, max_distance)?;
-        let mut per_id = HashMap::<StaticColliderId, StaticRayHit<Vec2>>::new();
+        let mut per_id = HashMap::<StaticColliderId, (StaticRayHit<Vec2>, u32)>::new();
         self.visit_ray_hits(
             ray,
             filter,
             false,
             |_| true,
-            |hit| {
+            |hit, part| {
                 let id = hit.id;
                 per_id
                     .entry(id)
-                    .and_modify(|prev| {
-                        if StaticRayHit::compare(prev, &hit).is_gt() {
+                    .and_modify(|(prev, prev_part)| {
+                        if StaticRayHit::compare(prev, &hit)
+                            .then_with(|| (*prev_part).cmp(&part))
+                            .is_gt()
+                        {
                             *prev = hit;
+                            *prev_part = part;
                         }
                     })
-                    .or_insert(hit);
+                    .or_insert((hit, part));
             },
         )?;
-        let mut hits: Vec<_> = per_id.into_values().collect();
+        let mut hits: Vec<_> = per_id.into_values().map(|(hit, _)| hit).collect();
         hits.sort_unstable_by(StaticRayHit::compare);
         Ok(hits)
     }
@@ -225,7 +230,7 @@ impl BaryxStaticScene2d {
         filter: StaticQueryFilter<'_>,
         solid: bool,
         include: impl Fn(StaticColliderId) -> bool,
-        mut visit: impl FnMut(StaticRayHit<Vec2>),
+        mut visit: impl FnMut(StaticRayHit<Vec2>, u32),
     ) -> Result<(), CollisionError> {
         let qf = Self::static_filter(filter);
         let end = ray.origin + ray.dir * ray.max_t;
@@ -239,7 +244,7 @@ impl BaryxStaticScene2d {
             .map_err(|_| CollisionError::InvalidGeometry("invalid query state"))?;
         let mut tested_hulls = BTreeSet::new();
         for sid in candidates {
-            let Some(&id) = self.shape_ids.get(&sid) else {
+            let Some(&(id, part)) = self.shape_ids.get(&sid) else {
                 continue;
             };
             let Some(fixture) = self.fixtures.get(&id) else {
@@ -248,19 +253,22 @@ impl BaryxStaticScene2d {
             if !fixture.included(id, filter) {
                 continue;
             }
-            let hit = if let Some(hull) = &fixture.hull {
+            let (hit, hit_part) = if let Some(hull) = &fixture.hull {
                 if !tested_hulls.insert(id) || !include(id) {
                     continue;
                 }
-                hull_ray_hit(id, hull, fixture.pose, ray, solid)?
+                (hull_ray_hit(id, hull, fixture.pose, ray, solid)?, 0)
             } else {
                 if !include(id) {
                     continue;
                 }
-                self.surface_ray_hit_for_shape(fixture, sid, id, ray, solid)?
+                (
+                    self.surface_ray_hit_for_shape(fixture, sid, id, ray, solid)?,
+                    part,
+                )
             };
             if let Some(hit) = hit {
-                visit(hit);
+                visit(hit, hit_part);
             }
         }
         Ok(())
@@ -296,7 +304,7 @@ impl BaryxStaticScene2d {
                 .collide_shape(part, tf, prediction, qf, &mut raw_hits)
                 .map_err(|_| CollisionError::InvalidClearance)?;
             for hit in &raw_hits {
-                let Some(&id) = self.shape_ids.get(&hit.shape) else {
+                let Some(&(id, _)) = self.shape_ids.get(&hit.shape) else {
                     continue;
                 };
                 if !self
@@ -330,7 +338,7 @@ impl BaryxStaticScene2d {
         let query = queries::AnyHit::new(shape, tf)?;
         Ok(
             query.intersects(&self.world, Self::static_filter(filter), |sid| {
-                self.shape_ids.get(&sid).is_some_and(|&id| {
+                self.shape_ids.get(&sid).is_some_and(|&(id, _)| {
                     self.fixtures
                         .get(&id)
                         .is_some_and(|fixture| fixture.included(id, filter))

@@ -605,7 +605,7 @@ impl BaryxWorld2d {
                 let deepest = initial
                     .points()
                     .iter()
-                    .min_by(|a, b| a.separation.total_cmp(&b.separation));
+                    .min_by(|a, b| (a.separation + 0.0).total_cmp(&(b.separation + 0.0)));
                 if deepest.is_some_and(|point| point.separation < -surf_tol) {
                     candidate = None;
                     break;

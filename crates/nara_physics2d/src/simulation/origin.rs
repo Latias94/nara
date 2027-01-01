@@ -56,6 +56,9 @@ impl<'a> RebaseContext<'a> {
                 self.translate_transform_snapshot_2d(entity, &mut motor.before);
                 self.translate_transform_snapshot_2d(entity, &mut motor.written);
                 motor.target.translation = self.translate(entity, motor.target.translation);
+                if let Some(pose) = &mut motor.posture {
+                    pose.translation = self.translate(entity, pose.translation);
+                }
             }
             if let Some(residual) = residual {
                 let rounding = self
@@ -262,6 +265,7 @@ mod tests {
                 });
                 entry.pose.character_target = Some(MotorTarget {
                     before: accepted,
+                    posture: None,
                     written: previous,
                     target: entry.pose.previous,
                 });

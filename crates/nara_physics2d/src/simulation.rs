@@ -36,13 +36,16 @@ mod events;
 #[cfg(feature = "rapier")]
 pub(crate) use events::RapierEvents;
 
+mod static_queries;
+pub(crate) use static_queries::sync_static_queries;
 mod stepping;
 #[cfg(feature = "rapier")]
 pub(crate) use stepping::BackendStepScratch;
 #[cfg(feature = "baryx")]
-pub(crate) use stepping::{DisabledBodies, DropThroughs};
+pub(crate) use stepping::DropThroughs;
 pub(crate) use stepping::{
-    StepQueries, registration_order, should_park, step_physics, write_back_dynamic_state,
+    DisabledBodies, StepQueries, registration_order, should_park, step_physics,
+    write_back_dynamic_state,
 };
 
 mod interpolation;
@@ -451,21 +454,15 @@ impl PhysicsWorld2d {
         }
     }
 
-    pub(crate) fn record_character_target(
-        &mut self,
-        entity: Entity,
-        before: Transform,
-        target: PhysicsPose2d,
-        written: Transform,
-    ) {
+    pub(crate) fn record_character_target(&mut self, entity: Entity, target: MotorTarget) {
         match &mut self.inner {
             #[cfg(feature = "rapier")]
             WorldInner2d::Rapier(world) => {
-                world.record_character_target(entity, before, target, written);
+                world.record_character_target(entity, target);
             }
             #[cfg(feature = "baryx")]
             WorldInner2d::Baryx(world) => {
-                world.record_character_target(entity, before, target, written);
+                world.record_character_target(entity, target);
             }
         }
     }
@@ -476,19 +473,6 @@ impl PhysicsWorld2d {
             WorldInner2d::Rapier(world) => world.motor_base(entity, local),
             #[cfg(feature = "baryx")]
             WorldInner2d::Baryx(world) => world.motor_base(entity, local),
-        }
-    }
-
-    pub(crate) fn set_character_pose_immediate(
-        &mut self,
-        entity: Entity,
-        pose: PhysicsPose2d,
-    ) -> Result<(), PhysicsError2d> {
-        match &mut self.inner {
-            #[cfg(feature = "rapier")]
-            WorldInner2d::Rapier(world) => world.set_character_pose_immediate(entity, pose),
-            #[cfg(feature = "baryx")]
-            WorldInner2d::Baryx(world) => world.set_character_pose_immediate(entity, pose),
         }
     }
 
@@ -599,8 +583,30 @@ pub(crate) struct TransformWrite {
 #[derive(Clone, Copy)]
 pub(crate) struct MotorTarget {
     pub(crate) before: Transform,
+    pub(crate) posture: Option<PhysicsPose2d>,
     pub(crate) target: PhysicsPose2d,
     pub(crate) written: Transform,
+}
+
+impl MotorTarget {
+    pub(crate) fn chain(previous: Option<Self>, next: Self) -> Self {
+        let Some(prev) = previous.filter(|prev| same_planar_pose(&next.before, &prev.written))
+        else {
+            return next;
+        };
+        // Preserve an uncommitted posture baseline if a failed step rolled the native body
+        // back to `prev.before` before a retry tick moved from `prev.written`.
+        let posture = next.posture.or_else(|| {
+            prev.posture
+                .map(|p| PhysicsPose2d::new(p.translation, next.target.rotation))
+        });
+        Self {
+            before: prev.before,
+            posture,
+            target: next.target,
+            written: next.written,
+        }
+    }
 }
 
 pub(crate) fn reserves_pose_3d(body: Option<&RigidBody3d>) -> bool {

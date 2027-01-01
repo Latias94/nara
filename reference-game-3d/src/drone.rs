@@ -10,7 +10,7 @@ use nara::{
 use crate::{
     GameResult,
     presentation::OutlineGeometry,
-    simulation::{AdvanceRun, Phase, Run, RunRestarted},
+    simulation::{AdvanceRun, Run, RunRestarted},
 };
 
 pub(crate) const VAULT_NAV: &str = "0193f300-657f-7000-8000-000000000006";
@@ -120,7 +120,7 @@ fn patrol(
         }
         return;
     }
-    if run.paused || run.phase == Phase::Won {
+    if !run.simulation_active() {
         return;
     }
     for (mut drone, mut agent, mut pose) in &mut drones {

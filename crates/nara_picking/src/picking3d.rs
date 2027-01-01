@@ -364,7 +364,7 @@ impl RayPickQuery3d<'_, '_> {
             .min_by(|(a, _), (b, _)| {
                 (a.distance + 0.0)
                     .total_cmp(&(b.distance + 0.0))
-                    .then_with(|| b.sort_key.total_cmp(&a.sort_key))
+                    .then_with(|| (b.sort_key + 0.0).total_cmp(&(a.sort_key + 0.0)))
                     .then_with(|| a.entity.cmp(&b.entity))
             })
             .map(|(hit, point)| RayPickHit3d {

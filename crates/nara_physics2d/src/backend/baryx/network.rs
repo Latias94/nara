@@ -276,9 +276,11 @@ impl BaryxWorld2d {
             .update(remaining, |a, b| (a, b), |_, _, _| {});
         self.state.areas.errors.remove(&e);
         self.state.areas.applied.remove(&e);
-        let entry = self
+        let mut entry = self
             .retire_body_metadata(e)
             .ok_or(PhysicsError2d::NetworkIdentity)?;
+        entry.kinematic_vel = (Vec2::ZERO, 0.0);
+        entry.pose.character_target = None;
         self.network.parked.insert(e, entry);
         Ok(())
     }
@@ -796,6 +798,7 @@ impl PhysicsWorld2d {
         entry.pose.visual = None;
         entry.pose.snap = false;
         entry.pose.character_target = None;
+        entry.kinematic_vel = (Vec2::ZERO, 0.0);
         Ok(outcome)
     }
     /// Exact native state, adapter identity/origin and ordered Nara continuation data.

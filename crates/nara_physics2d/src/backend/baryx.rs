@@ -211,6 +211,7 @@ pub(super) struct BaryxStepScratch2d {
     area_events: Vec<PhysicsAreaEvent2d>,
     ordered: Vec<Entity>,
     rollback_snapshot: World2dSnapshot,
+    static_sync_backup: Option<BaryxWorldState2d>,
 }
 
 /// Complete `baryx-2d` simulation world owned by [`crate::PhysicsWorld2d`].
@@ -234,7 +235,12 @@ pub(crate) struct BaryxWorld2d {
 }
 
 impl BaryxWorld2d {
+    pub(crate) fn is_standalone(&self) -> bool {
+        self.storage.standalone().is_some()
+    }
+
     fn capture_standalone_backup(&mut self) -> Option<BaryxWorldState2d> {
+        self.scratch.static_sync_backup = None;
         if let Some(w) = self.storage.standalone() {
             let mut snapshot = std::mem::take(&mut self.scratch.rollback_snapshot);
             let ok = w.capture_snapshot_read_only(&mut snapshot).is_ok();

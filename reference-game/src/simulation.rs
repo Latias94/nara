@@ -2,7 +2,11 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
     audio::AudioBusId,
-    ecs::{Single, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
+    ecs::{
+        Single,
+        bevy_ecs::{self, error::Result as SystemResult, message::Message},
+        schedule::IntoScheduleConfigs,
+    },
     input::replay::ReplayCausalEvent,
     prelude::*,
     scene::{SceneUpdateSet, cooked::PreparedScene},
@@ -65,8 +69,10 @@ pub(crate) fn install_systems(app: &mut App) -> Result<(), PluginError> {
         any(target_os = "linux", target_os = "macos", windows)
     ))]
     crate::replay_probe::register_observer(app).map_err(setup_error)?;
-    app.add_systems(Startup, setup_sounds.in_set(SpatialSet::StartupSetup))?
+    app.add_message::<RunRestarted>()?
+        .add_systems(Startup, setup_sounds.in_set(SpatialSet::StartupSetup))?
         .add_systems(CoreStage::TaskUpdate, resolve_switch.after(SceneUpdateSet))?
+        .configure_sets(FixedUpdate, Physics2dSet::Step.run_if(simulation_active))?
         .add_systems(
             FixedUpdate,
             (advance_round, sync_actors)
@@ -90,6 +96,14 @@ pub(crate) struct GameplayActive(pub bool);
 
 pub(crate) fn gameplay_active(active: Option<Res<GameplayActive>>) -> bool {
     active.is_none_or(|active| active.0)
+}
+
+// Keep the input and restart path live on the result screen, but freeze world clocks.
+pub(crate) fn simulation_active(
+    active: Option<Res<GameplayActive>>,
+    round: Option<Res<Round>>,
+) -> bool {
+    gameplay_active(active) && round.is_none_or(|round| round.status() == RoundStatus::Running)
 }
 
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
@@ -160,6 +174,9 @@ pub enum Failure {
     ShieldDepleted,
 }
 
+#[derive(Message)]
+pub(crate) struct RunRestarted;
+
 #[derive(Clone, Debug, PartialEq, Resource)]
 pub struct Round {
     status: RoundStatus,
@@ -167,6 +184,8 @@ pub struct Round {
     velocity_limit: f32,
     remaining: Duration,
     shields: u32,
+    /// Capacity fixed at launch, even when the next round's rules change.
+    shield_capacity: u32,
     wall_contacts: u32,
     pub(crate) elapsed: Duration,
     pub(crate) cooldown: Duration,
@@ -183,6 +202,7 @@ impl Round {
             velocity_limit: rules.move_speed,
             remaining: Duration::from_secs(u64::from(rules.time_limit_seconds)),
             shields: rules.shield_charges,
+            shield_capacity: rules.shield_charges,
             wall_contacts: 0,
             elapsed: Duration::ZERO,
             cooldown: Duration::ZERO,
@@ -235,6 +255,10 @@ impl Round {
 
     pub fn shields(&self) -> u32 {
         self.shields
+    }
+
+    pub fn shield_capacity(&self) -> u32 {
+        self.shield_capacity
     }
 
     pub fn wall_contacts(&self) -> u32 {
@@ -346,6 +370,7 @@ pub(crate) fn advance_round(
             .is_none_or(|campaign| campaign.pending.is_none())
         {
             *round = Round::new(rules.checked()?, arena.pilot.pose);
+            commands.write_message(RunRestarted);
             ReplayTrace::event(trace.as_deref_mut(), "restart", None, &[]);
         }
         return Ok(());

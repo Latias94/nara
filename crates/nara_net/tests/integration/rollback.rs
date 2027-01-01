@@ -316,9 +316,14 @@ fn session_with_live_input() -> crate::scenario::Scenario {
             Ok(())
         })
         .unwrap();
-    let mut peer = crate::scenario::Scenario::start(config(), runner).unwrap();
-    peer.sim.register_message::<Move>(1, "move").unwrap();
-    peer
+    move_session(runner)
+}
+
+fn move_session(runner: RollbackWorldRunner) -> crate::scenario::Scenario {
+    crate::scenario::Scenario::start_with(config(), runner, |sim| {
+        sim.register_message::<Move>(1, "move")
+    })
+    .unwrap()
 }
 
 #[test]

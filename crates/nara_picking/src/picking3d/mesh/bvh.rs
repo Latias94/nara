@@ -104,8 +104,8 @@ impl MeshBvh {
         };
         let mid = count / 2;
         triangles.select_nth_unstable_by(mid, |a, b| {
-            center(a)
-                .total_cmp(&center(b))
+            (center(a) + 0.0)
+                .total_cmp(&(center(b) + 0.0))
                 .then(a.ordinal.cmp(&b.ordinal))
         });
         let child = self.nodes.len();

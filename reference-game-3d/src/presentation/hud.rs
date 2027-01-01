@@ -7,7 +7,7 @@ use nara::{
     asset::AssetProductRef,
     core::Mat4,
     ecs::{
-        Local, NonSendMut, With,
+        NonSendMut, With,
         bevy_ecs::message::{MessageCursor, Messages},
         schedule::IntoScheduleConfigs,
     },
@@ -32,6 +32,7 @@ pub(crate) const TERMINAL_ACTION: &str = "vault.activate-terminal";
 pub(crate) struct VaultUi {
     pub(crate) hud: Option<UiId>,
     pub(crate) terminal: UiId,
+    last_status: Option<Status>,
 }
 
 pub(crate) fn terminal_surface() -> UiSurfaceMode {
@@ -103,13 +104,18 @@ pub(crate) fn install(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn
             controls.dispatch(tree, data, root, event, Default::default())
         });
     }
-    world.insert_resource(VaultUi { hud, terminal });
+    world.insert_resource(VaultUi {
+        hud,
+        terminal,
+        last_status: None,
+    });
     install_systems(app)
 }
 
 pub(super) fn install_systems(app: &mut App) -> Result<(), Box<dyn Error>> {
     app.init_resource::<MenuEvents>()?
         .init_resource::<touch::Layout>()?
+        // FrameIntent needs current menus for input. Update publishes changes from fixed ticks.
         .add_systems(Update, (update_status, route_menu_actions).chain())?
         .add_systems(
             First,
@@ -132,6 +138,8 @@ pub(super) fn install_systems(app: &mut App) -> Result<(), Box<dyn Error>> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
+    hud: Option<UiId>,
+    terminal: UiId,
     phase: Phase,
     paused: bool,
     pulse_in_flight: bool,
@@ -140,19 +148,20 @@ struct Status {
 fn update_status(
     run: Res<Run>,
     pulses: Query<(), With<Pulse>>,
-    surfaces: Res<VaultUi>,
+    mut surfaces: ResMut<VaultUi>,
     mut ui: NonSendMut<Ui>,
-    mut last: Local<Option<Status>>,
 ) {
     let status = Status {
+        hud: surfaces.hud,
+        terminal: surfaces.terminal,
         phase: run.phase,
         paused: run.paused,
         pulse_in_flight: !pulses.is_empty(),
     };
-    if *last == Some(status) {
+    if surfaces.last_status == Some(status) {
         return;
     }
-    *last = Some(status);
+    surfaces.last_status = Some(status);
     let phase = match status.phase {
         Phase::FindCell => "locked",
         Phase::ChargeGate => "charge",
@@ -188,7 +197,7 @@ pub(crate) fn sync_focus(
 ) -> nara::ecs::bevy_ecs::error::Result {
     let window = WindowId::PRIMARY;
     let seat = InputSeatId::PRIMARY;
-    let overlay = run.paused || run.phase == Phase::Won;
+    let overlay = !run.simulation_active();
     if !overlay {
         menu.close(OVERLAY_SCOPE);
     }
@@ -263,9 +272,7 @@ fn route_menu_actions(
                 TERMINAL
             }
             Some("vault.resume") if Some(event.ui) == surfaces.hud && run.paused => RESUME,
-            Some("vault.restart")
-                if Some(event.ui) == surfaces.hud && (run.paused || run.phase == Phase::Won) =>
-            {
+            Some("vault.restart") if Some(event.ui) == surfaces.hud && !run.simulation_active() => {
                 RESTART
             }
             _ => continue,
