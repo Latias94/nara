@@ -479,6 +479,34 @@ fn recovery_keeps_replaced_and_nonempty_directories() {
 }
 
 #[test]
+fn committed_journal_verification_failure_preserves_published_generation() {
+    let (tmp, tx) = fixture();
+    IO_FAILURE.set(Some(VerifyJournalPublish(TxPhase::Committed)));
+    let TxError::CommittedSyncUncertain { id, source } = tx.commit().unwrap_err() else {
+        panic!("post-rename verification must not trigger rollback");
+    };
+    assert!(matches!(*source, TxError::Io(_)));
+    let path = tmp.path();
+    let records = ProjectWorkspaceLayout::new(path).tx_dir();
+    let root = SafeDir::open_root(path).unwrap();
+    let dir = SafeDir::open_root(&records).unwrap();
+    let journal = Journal::read(&root, &dir, &id).unwrap();
+    assert_eq!(journal.phase, TxPhase::Committed);
+    journal.verify(&root, true).unwrap();
+    assert_eq!(
+        fs::read(records.join(format!("{id}.backups/old-0"))).unwrap(),
+        b"prev"
+    );
+    drop(dir);
+    assert_eq!(
+        recover_pending_transactions(path).unwrap().rolled_forward,
+        1
+    );
+    journal.verify(&root, true).unwrap();
+    assert!(tx_entries(path).is_empty());
+}
+
+#[test]
 fn committed_sync_failure_never_rolls_back_and_mismatch_retains_undo() {
     let (tmp, tx) = fixture();
     IO_FAILURE.set(Some(CommittedSync));

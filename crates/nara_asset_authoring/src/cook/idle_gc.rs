@@ -1,11 +1,11 @@
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::cook::{
@@ -14,12 +14,30 @@ use crate::cook::{
 };
 
 const IDLE_INTERVAL: Duration = Duration::from_secs(1);
+// A final sweep is opportunistic. Check the budget between filesystem operations.
+const DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
 struct Worker {
     sender: Option<SyncSender<()>>,
     latest: Arc<Mutex<ImportCache>>,
     handle: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
+    draining: Arc<OnceLock<Instant>>,
+}
+
+impl Worker {
+    fn drain(&mut self) {
+        self.draining.get_or_init(Instant::now);
+        self.sender.take();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // A mount can disappear during enumeration. Start the same cooperative
+        // deadline as explicit drain without waiting on directory IO or TLS.
+        self.drain();
+    }
 }
 
 #[derive(Default)]
@@ -28,10 +46,16 @@ pub struct IdleCacheGc(Mutex<Option<Worker>>);
 impl IdleCacheGc {
     /// Coalesce bursts into a sweep of the most recently requested cache and policy.
     pub fn request(&self, cache: &ImportCache) {
-        let mut worker = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Cache handles may close files on drop. Retire them after both locks.
+        let _previous;
+        let _retired;
+        let mut worker = self.worker();
         if let Some(active) = worker.as_ref() {
             let Some(sender) = &active.sender else { return };
-            *active.latest.lock().unwrap_or_else(PoisonError::into_inner) = cache.clone();
+            _previous = std::mem::replace(
+                &mut *active.latest.lock().unwrap_or_else(PoisonError::into_inner),
+                cache.clone(),
+            );
             match sender.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) => return,
                 Err(TrySendError::Disconnected(())) => {}
@@ -39,6 +63,8 @@ impl IdleCacheGc {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let draining = Arc::new(OnceLock::<Instant>::new());
+        let deadline = draining.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         let latest = Arc::new(Mutex::new(cache.clone()));
         let pending = latest.clone();
@@ -46,15 +72,19 @@ impl IdleCacheGc {
             .name("nara-import-cache-gc".into())
             .spawn(move || {
                 sweep_when_idle(&pending, receiver, IDLE_INTERVAL, || {
-                    stop.load(Ordering::Relaxed)
+                    stop.load(Ordering::Acquire)
+                        || deadline
+                            .get()
+                            .is_some_and(|since| since.elapsed() >= DRAIN_BUDGET)
                 })
             })
         {
             let _ = sender.try_send(());
-            *worker = Some(Worker {
+            _retired = worker.replace(Worker {
                 sender: Some(sender),
                 latest,
                 handle,
+                draining,
                 cancel,
             });
         }
@@ -63,45 +93,43 @@ impl IdleCacheGc {
     /// Wake the worker for a final bounded sweep, then close. Poll with
     /// [Self::poll_close]. A busy cache is left for the next mount.
     pub fn drain(&self) {
-        if let Some(worker) = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            worker.sender.take();
+        if let Some(worker) = self.worker().as_mut() {
+            worker.drain();
         }
     }
 
     /// Request cancellation without waiting for filesystem I/O. New requests are
     /// ignored until poll_close observes completion.
     pub fn stop(&self) {
-        if let Some(worker) = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
+        if let Some(worker) = self.worker().as_mut() {
             worker.cancel.store(true, Ordering::Release);
-            worker.sender.take();
+            worker.drain();
         }
     }
 
-    /// Reap only a finished thread. Returns false while the worker is still active.
+    fn worker(&self) -> std::sync::MutexGuard<'_, Option<Worker>> {
+        self.0.lock().unwrap_or_else(|error| {
+            // The slot only ever holds a complete worker. Channel disconnection
+            // detects worker failure and the next request can replace it.
+            self.0.clear_poison();
+            error.into_inner()
+        })
+    }
+
+    /// Poll for completion of the sweep. Thread-local teardown may continue
+    /// after is_finished, so joining here could still stall the frame loop.
     pub fn poll_close(&self) -> bool {
-        let mut worker = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut worker = self.worker();
         if worker.as_ref().is_some_and(|w| !w.handle.is_finished()) {
             return false;
         }
-        if let Some(done) = worker.take() {
-            let _ = done.handle.join();
-        }
+        let retired = worker.take();
+        drop(worker);
+        drop(retired);
         true
     }
 }
 
-// Dropping the sender wakes the worker. Dropping JoinHandle detaches it.
-// No lock acquisition, join or filesystem access on the dropping thread.
 fn sweep_when_idle(
     latest: &Mutex<ImportCache>,
     requests: Receiver<()>,
@@ -125,9 +153,14 @@ fn sweep_when_idle(
                 if stop() {
                     return;
                 }
-                match cache.try_prune_idle(&mut cursor, &mut stop) {
-                    Ok(IdleProgress::MoreWorkPending) => continue,
-                    Ok(IdleProgress::Contended) if !closing => continue 'debounce,
+                // A failed sweep abandons its cursor. The receiver stays alive so
+                // a queued request for another mount can still run.
+                let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cache.try_prune_idle(&mut cursor, &mut stop)
+                }));
+                match pass {
+                    Ok(Ok(IdleProgress::MoreWorkPending)) => continue,
+                    Ok(Ok(IdleProgress::Contended)) if !closing => continue 'debounce,
                     _ => {
                         if closing {
                             return;
@@ -144,11 +177,10 @@ fn sweep_when_idle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use std::{fs, path::Path};
 
     #[test]
-    fn shutdown_cancels_an_active_directory_sweep_and_joins() {
+    fn shutdown_cancels_an_active_directory_sweep_and_releases_its_lock() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ImportCache::new(dir.path())
             .unwrap()
@@ -187,6 +219,7 @@ mod tests {
             sender: Some(sender),
             latest,
             handle,
+            draining: Default::default(),
             cancel,
         })));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -201,6 +234,50 @@ mod tests {
         assert!(dropping.elapsed() < Duration::from_secs(1));
         assert!(artifact.exists());
         assert_eq!(cache.prune_configured().unwrap().removed_entries, 1);
+    }
+
+    #[test]
+    fn interrupted_sweep_keeps_the_next_request_and_releases_the_cache_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImportCache::new(dir.path())
+            .unwrap()
+            .with_max_cache_bytes(0);
+        let artifact = nara_core::ProjectWorkspaceLayout::new(dir.path())
+            .import_cache_dir()
+            .join(format!("bundle-{}.bin", "a".repeat(64)));
+        fs::write(&artifact, b"unused").unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(()).unwrap();
+        let mut sender = Some(sender);
+        let mut checks = 0;
+        sweep_when_idle(&Mutex::new(cache.clone()), receiver, Duration::ZERO, || {
+            checks += 1;
+            if checks == 2 {
+                sender.take().unwrap().send(()).unwrap();
+                panic!("interrupt enumeration");
+            }
+            false
+        });
+        assert!(checks > 2);
+        assert!(!artifact.exists());
+        assert!(cache.try_prune(cache.gc_policy()).unwrap().is_some());
+    }
+
+    #[test]
+    fn poisoned_worker_slot_recovers_and_drop_signals_active_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ImportCache::new(dir.path()).unwrap();
+        let gc = IdleCacheGc::default();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gc.0.lock().unwrap();
+            panic!("interrupted request");
+        }));
+        gc.request(&cache);
+        assert!(!gc.0.is_poisoned());
+        let draining = gc.worker().as_ref().unwrap().draining.clone();
+        assert!(draining.get().is_none());
+        drop(gc);
+        assert!(draining.get().is_some());
     }
 
     #[test]
@@ -275,6 +352,7 @@ mod tests {
             sender: None,
             latest,
             handle,
+            draining: Default::default(),
             cancel: cancel.clone(),
         })));
         assert!(!gc.poll_close());

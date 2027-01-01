@@ -105,9 +105,12 @@ impl SafeDir {
         Err(io::ErrorKind::AlreadyExists.into())
     }
 
+    /// Whether successful entry syncs certify directory durability on this platform.
+    pub const CAN_SYNC_ENTRIES: bool = cfg!(unix);
+
     /// Flushes directory entries on platforms that expose directory fsync.
     pub fn sync_entries(&self) -> io::Result<()> {
-        crate::vfs::sync_directory_handle(&self.handle, false)
+        super::base::sync_directory_handle(&self.handle)
     }
 
     /// Opens an existing file with publish/remove rights relative to this directory.
@@ -331,6 +334,7 @@ mod tests {
                 Err(io::ErrorKind::StorageFull.into())
             })
             .unwrap_err();
+        assert!(staged.is_published());
         assert_eq!(verify.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(sync.kind(), io::ErrorKind::StorageFull);
         for error in [verify, sync] {

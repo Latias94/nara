@@ -1,11 +1,10 @@
 //! Confined native directory handles, atomic staged publication, and journaled commits.
 
-use crate::vfs::{self, VfsPath};
+use crate::vfs::VfsPath;
 use std::{
-    borrow::Cow,
     ffi::OsString,
     fmt, fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -54,57 +53,9 @@ impl PublishGate {
     }
 }
 
-/// A native absolute path with existing ancestors resolved. Keep this spelling for I/O.
-#[derive(Clone, Debug)]
-pub struct CanonicalPath(PathBuf);
-
-impl CanonicalPath {
-    pub fn resolve(path: &Path) -> io::Result<Self> {
-        vfs::canonical_path(path).map(Self)
-    }
-    pub fn resolve_existing(path: &Path) -> io::Result<Self> {
-        fs::canonicalize(path).map(Self)
-    }
-    pub fn as_path(&self) -> &Path {
-        &self.0
-    }
-    pub fn into_path_buf(self) -> PathBuf {
-        self.0
-    }
-    pub fn join_portable(&self, rel: impl AsRef<Path>) -> PathBuf {
-        vfs::join_native_path(&self.0, rel)
-    }
-    pub fn same_as(&self, other: &Self) -> bool {
-        vfs::same_path(&self.0, &other.0)
-    }
-    pub fn contains(&self, candidate: &Self) -> bool {
-        vfs::contains_path(&self.0, &candidate.0)
-    }
-    /// Returns the suffix below this root, or an empty path for the root itself.
-    pub fn relative_path(&self, candidate: &Self) -> Option<PathBuf> {
-        vfs::strip_prefix_under(&self.0, &candidate.0)
-    }
-    pub fn for_external_tool(&self) -> Cow<'_, Path> {
-        vfs::strip_verbatim_prefix(&self.0)
-    }
-}
-impl AsRef<Path> for CanonicalPath {
-    fn as_ref(&self) -> &Path {
-        self.as_path()
-    }
-}
-impl std::ops::Deref for CanonicalPath {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        self.as_path()
-    }
-}
-
-/// Includes dangling symlinks and Windows junctions. Missing entries return NotFound.
-pub fn is_link_at(path: &Path) -> io::Result<bool> {
-    fs::symlink_metadata(path).map(|metadata| is_link(&metadata))
-}
-
+mod base;
+pub(crate) use base::sync_directory_path;
+pub use base::{CanonicalPath, is_link, is_link_at};
 #[cfg(feature = "journal-fs")]
 pub mod journal;
 
@@ -251,8 +202,6 @@ pub fn same_file(left: &fs::File, right: &fs::File) -> io::Result<bool> {
     Ok(FileIdentity::of(left)? == FileIdentity::of(right)?)
 }
 
-pub use crate::vfs::is_link;
-
 /// Publishes a staged directory to `destination` without replacing any existing path
 /// (including an existing empty directory on Unix).
 pub fn publish_dir_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
@@ -289,7 +238,11 @@ fn link_error() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::{sync_directory_handle, sync_file_path};
+    #[cfg(windows)]
+    use crate::vfs;
+    use crate::vfs::sync_file_path;
+    #[cfg(windows)]
+    use std::path::PathBuf;
 
     #[test]
     fn open_directory_contains_missing_descendants_only_under_its_real_ancestor() {
@@ -452,12 +405,34 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn junction_is_rejected_by_both_path_and_handle_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("target")).unwrap();
+        // Fixed relative names keep the shell independent of the temp root spelling.
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J", "alias", "target"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let alias = root.join("alias");
+        assert!(is_link_at(&alias).unwrap());
+        assert!(vfs::reject_link_components_under(root, &alias.join("missing")).is_err());
+        assert!(SafeDir::open_root(root).unwrap().open_dir("alias").is_err());
+        assert!(SafeDir::open_root(&alias).is_err());
+        fs::remove_dir(root.join("target")).unwrap();
+        assert!(is_link_at(&alias).unwrap());
+    }
+
     #[test]
     fn sync_directory_handle_accepts_real_directory_with_both_policies() {
         let root = tempfile::tempdir().unwrap();
         let directory = SafeDir::open_root(root.path()).unwrap();
-        sync_directory_handle(&directory.handle, false).unwrap();
-        sync_directory_handle(&directory.handle, true).unwrap();
+        directory.sync_entries().unwrap();
+        sync_directory_path(root.path()).unwrap();
     }
 }
 

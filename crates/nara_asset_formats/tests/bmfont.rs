@@ -262,3 +262,19 @@ fn duplicates_never_overwrite_metrics() {
         ));
     }
 }
+
+#[test]
+fn mixed_windows_rows_preserve_quoted_and_numeric_last_fields_at_eof() {
+    let expected = parse_bmfont(TEXT.as_bytes()).unwrap();
+    let mixed = TEXT
+        .trim_end()
+        .replace("\npage", "\r\npage")
+        .replace("file=\"sprite 0.png\"\n", "file = \"sprite 0.png\"\r\n")
+        .replace("count=1\n", "count=1\r\n");
+    for ending in ["", "\r", "\r\n"] {
+        let row = format!("{mixed}{ending}");
+        assert_eq!(parse_bmfont(row.as_bytes()).unwrap(), expected);
+    }
+    let broken = mixed.replace("0.png\"", "0.png");
+    assert!(parse_bmfont(broken.as_bytes()).is_err());
+}

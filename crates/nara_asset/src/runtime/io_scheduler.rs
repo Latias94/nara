@@ -66,7 +66,7 @@ impl Order {
 
 struct Waiter {
     order: Order,
-    waker: Waker,
+    waker: Arc<Waker>,
     // An unpolled frame group must not indefinitely reserve capacity for a paused consumer.
     last_frame: Option<u64>,
 }
@@ -138,10 +138,15 @@ impl IoScheduler {
             .lock()
             .waiting
             .values()
-            .map(|waiter| waiter.waker.clone())
+            .map(|waiter| Arc::clone(&waiter.waker))
             .collect();
+        Self::wake_all(waiters);
+    }
+
+    fn wake_all(waiters: impl IntoIterator<Item = Arc<Waker>>) {
         for waiter in waiters {
-            waiter.wake();
+            // Executor callbacks can panic, including during permit destruction.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter.wake_by_ref()));
         }
     }
     pub(super) fn epoch(&self) -> u64 {
@@ -194,6 +199,11 @@ impl IoScheduler {
         frame_bound: bool,
         waker: Option<&Waker>,
     ) -> Result<Option<Permit>, AssetLoadError> {
+        // RawWaker clone and drop can run arbitrary executor code. Declare both
+        // registrations before the guard so every return path unlocks first.
+        let registration = waker.cloned().map(Arc::new);
+        let _replaced;
+        let mut admitted = None;
         let mut state = self.lock();
         let limits = state.limits;
         if bytes > limits.max_in_flight_bytes || limits.max_in_flight_reads == 0 {
@@ -207,15 +217,15 @@ impl IoScheduler {
         let epoch = state.epoch;
         let mut order = order;
         if let Some(order) = &mut order {
-            if let Some(waker) = waker {
+            if let Some(waker) = registration {
                 if let Some(previous) = state.waiting.get(&order.sequence) {
                     order.merge(previous.order);
                 }
-                state.waiting.insert(
+                _replaced = state.waiting.insert(
                     order.sequence,
                     Waiter {
                         order: *order,
-                        waker: waker.clone(),
+                        waker,
                         last_frame: frame_bound.then_some(epoch),
                     },
                 );
@@ -248,14 +258,16 @@ impl IoScheduler {
             }
             return Ok(None);
         }
+        let mut released_reservation = false;
         if let Some(order) = order {
             if state
                 .reserved
                 .is_some_and(|held| held.sequence == order.sequence)
             {
                 state.reserved = None;
+                released_reservation = true;
             }
-            state.waiting.remove(&order.sequence);
+            admitted = state.waiting.remove(&order.sequence);
             if order.rank(epoch).0.0 > order.priority as u64 {
                 state.stats.aged_promotions += 1;
             }
@@ -266,13 +278,22 @@ impl IoScheduler {
         }
         state.stats.in_flight_reads += 1;
         state.stats.in_flight_bytes += bytes;
-        Ok(Some(Permit {
+        let unblocked = (admitted.is_some() || released_reservation)
+            && !state.waiting.is_empty()
+            && state.stats.in_flight_reads < limits.max_in_flight_reads
+            && state.stats.in_flight_bytes < limits.max_in_flight_bytes;
+        drop(state);
+        let permit = Permit {
             #[cfg(feature = "cooked-portable")]
             transfer: None,
             frame: frame_bound.then_some(epoch),
             io: self.clone(),
             bytes,
-        }))
+        };
+        if unblocked {
+            self.notify();
+        }
+        Ok(Some(permit))
     }
 }
 
@@ -350,9 +371,7 @@ impl IoScheduler {
             state.stats.in_flight_reads -= 1;
             state.stats.in_flight_bytes -= bytes;
         }
-        for waiter in waiting.into_values() {
-            waiter.waker.wake();
-        }
+        Self::wake_all(waiting.into_values().map(|waiter| waiter.waker));
         self.notify();
     }
 
@@ -374,13 +393,15 @@ impl IoScheduler {
         struct Waiting<'a>(&'a IoScheduler, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
-                if self.0.lock().waiting.remove(&self.1).is_some() {
+                let removed = self.0.lock().waiting.remove(&self.1);
+                if removed.is_some() {
                     self.0.cancel();
                     self.0.notify();
                 }
             }
         }
         let _waiting = Waiting(self, order.sequence);
+        let mut cancelled = std::pin::pin!(cancel.cancelled());
         std::future::poll_fn(|cx| {
             use std::task::Poll;
             if cancel.is_cancelled() || generation != self.lock().generation {
@@ -389,10 +410,19 @@ impl IoScheduler {
             // Other subscriptions can warm a segment or release a lease while we wait.
             let bytes = super::catch_asset_load(reference, || Ok(charge(source, reference)))?;
             match self.try_acquire(reference, bytes, Some(order), frame_bound, Some(cx.waker())) {
-                Ok(None) => Poll::Pending,
+                Ok(None) => {
+                    // Both queues must be registered before the final state check.
+                    if cancelled.as_mut().poll(cx).is_ready()
+                        || generation != self.lock().generation
+                    {
+                        Poll::Ready(Err(crate::SegmentError::Cancelled.into()))
+                    } else {
+                        Poll::Pending
+                    }
+                }
                 Ok(Some(mut permit)) => {
                     let mut state = self.lock();
-                    if generation != state.generation {
+                    if generation != state.generation || cancel.is_cancelled() {
                         return Poll::Ready(Err(crate::SegmentError::Cancelled.into()));
                     }
                     state
@@ -423,6 +453,145 @@ mod tests {
         };
         io
     }
+    #[derive(Default)]
+    struct Signal(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    impl Signal {
+        fn take(&self) -> bool {
+            self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
+        }
+    }
+
+    #[test]
+    fn panicking_wake_does_not_orphan_the_next_waiter() {
+        struct Panics;
+        impl std::task::Wake for Panics {
+            fn wake(self: Arc<Self>) {
+                panic!("broken executor");
+            }
+        }
+        let io = scheduler(1, 40);
+        let active = io.admit(key(), 40, None).unwrap().unwrap();
+        let first = io.order(Low);
+        let second = io.order(High);
+        let signal = Arc::new(Signal::default());
+        let poll = |order, waker: Waker| {
+            io.try_acquire(key(), 40, Some(order), false, Some(&waker))
+                .unwrap()
+        };
+        assert!(poll(first, Arc::new(Panics).into()).is_none());
+        assert!(poll(second, signal.clone().into()).is_none());
+        drop(active);
+        assert!(signal.take());
+        let permit = poll(second, signal.clone().into()).unwrap();
+        assert_eq!(io.lock().stats.in_flight_reads, 1);
+        drop(permit);
+        assert!(poll(first, Waker::noop().clone()).is_some());
+    }
+
+    #[cfg(feature = "cooked-portable")]
+    #[test]
+    fn admitting_the_leader_wakes_a_waiter_polled_first_after_capacity_increases() {
+        use std::task::Context;
+        let io = scheduler(1, 32 << 20);
+        let _active = io.admit(key(), 1, None).unwrap().unwrap();
+        let source = RuntimeAssetSource::from_memory(
+            crate::RuntimeAssetMode::Cooked,
+            crate::source::MemoryAssetSource::new(),
+        );
+        let token = crate::SegmentCancellation::default();
+        let mut first = Box::pin(io.prefetch(key(), &source, io.order(High), false, &token, 0));
+        let mut second = Box::pin(io.prefetch(key(), &source, io.order(Low), false, &token, 0));
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(signal.clone());
+        let mut a = Context::from_waker(Waker::noop());
+        let mut b = Context::from_waker(&waker);
+        assert!(first.as_mut().poll(&mut a).is_pending());
+        assert!(second.as_mut().poll(&mut b).is_pending());
+        io.lock().limits.max_in_flight_reads = 3;
+        io.notify();
+        assert!(signal.take());
+        assert!(second.as_mut().poll(&mut b).is_pending());
+        let std::task::Poll::Ready(Ok(_first)) = first.as_mut().poll(&mut a) else {
+            panic!("leader stalled")
+        };
+        assert!(signal.take());
+        let std::task::Poll::Ready(Ok(_second)) = second.as_mut().poll(&mut b) else {
+            panic!("successor stalled")
+        };
+        assert_eq!(io.lock().stats.in_flight_reads, 3);
+        token.cancel();
+        assert!(!signal.take(), "admission must unsubscribe budget waiters");
+    }
+
+    #[cfg(feature = "cooked-portable")]
+    #[test]
+    fn cancellation_wakes_budget_waiters_without_releasing_the_active_permit() {
+        use std::task::{Context, Poll};
+        let io = scheduler(1, 32 << 20);
+        let _active = io.admit(key(), 1, None).unwrap().unwrap();
+        let source = RuntimeAssetSource::from_memory(
+            crate::RuntimeAssetMode::Cooked,
+            crate::source::MemoryAssetSource::new(),
+        );
+        for abandon in [false, true] {
+            let token = crate::SegmentCancellation::default();
+            let mut queued =
+                Box::pin(io.prefetch(key(), &source, io.order(Normal), false, &token, 0));
+            let signal = Arc::new(Signal::default());
+            let waker = Waker::from(signal.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(queued.as_mut().poll(&mut cx).is_pending());
+            assert!(!signal.take());
+            if abandon {
+                drop(queued);
+                token.cancel();
+                assert!(!signal.take());
+            } else {
+                token.cancel();
+                assert!(signal.take());
+                assert!(matches!(
+                    queued.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(AssetLoadError::Segment(crate::SegmentError::Cancelled)))
+                ));
+            }
+            assert!(io.lock().waiting.is_empty());
+            assert_eq!(io.lock().stats.in_flight_reads, 1);
+        }
+    }
+
+    #[test]
+    fn replacing_and_admitting_waiters_release_the_budget_before_waker_drop() {
+        struct Probe(IoScheduler);
+        impl std::task::Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                assert!(self.0.0.try_lock().is_ok());
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(self.0.0.try_lock().is_ok());
+            }
+        }
+        let io = scheduler(1, 40);
+        let active = io.admit(key(), 40, None).unwrap().unwrap();
+        let order = io.order(Normal);
+        let poll = || {
+            let waker = Waker::from(Arc::new(Probe(io.clone())));
+            io.try_acquire(key(), 40, Some(order), false, Some(&waker))
+                .unwrap()
+        };
+        assert!(poll().is_none());
+        assert!(poll().is_none());
+        drop(active);
+        assert!(poll().is_some());
+        assert!(io.lock().waiting.is_empty());
+    }
+
     #[test]
     fn bounded_dispatch_charges_bytes_until_drop_and_counts_finished_reads_this_epoch() {
         for (reads, bytes, expected) in [(3, 200, 3), (8, 80, 2)] {

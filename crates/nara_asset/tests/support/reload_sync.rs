@@ -578,3 +578,51 @@ fn a_live_consumer_that_drops_its_subscription_completes_with_a_diagnostic() {
     assert_eq!(proof.input_generation, Some(receipt.input_generation));
     assert!(proof.detail.as_deref().unwrap().contains("unsubscribed"));
 }
+
+#[test]
+fn proof_order_cannot_change_failed_or_superseded_receipts() {
+    let run = |order: [u64; 2], supersede: bool| {
+        let mut sync = ReloadSyncCoordinator::default();
+        let id = sync.begin_request(Applied, vec![], LIMIT, None);
+        for index in order {
+            let reason = Some(if index == 1 {
+                Deferred
+            } else {
+                ConsumerRejected
+            });
+            sync.record_product_proof(ReloadProductProof {
+                source_id: fixtures::ENTRY.parse().unwrap(),
+                product_ref: index.to_string(),
+                published_version: None,
+                status: Rejected,
+                reason,
+                detail: None,
+            });
+            sync.record_consumer_proof(ReloadConsumerProof {
+                consumer_id: index,
+                kind: "test".into(),
+                accepted: false,
+                reason,
+                detail: None,
+                product_ref: Some(index.to_string()),
+                input_generation: Some(sync.input_generation()),
+            });
+        }
+        if supersede {
+            sync.note_input_generation(sync.input_generation() + 1);
+        }
+        let ReloadSyncPoll::Complete(receipt) = sync.poll(id, Default::default()) else {
+            panic!("expected terminal receipt");
+        };
+        assert_eq!(sync.last_receipt(), Some(&receipt));
+        assert_eq!(
+            receipt.reason,
+            Some(if supersede { Superseded } else { Deferred })
+        );
+        assert_eq!((receipt.products.len(), receipt.consumers.len()), (2, 2));
+        receipt
+    };
+    for supersede in [false, true] {
+        assert_eq!(run([1, 2], supersede), run([2, 1], supersede));
+    }
+}

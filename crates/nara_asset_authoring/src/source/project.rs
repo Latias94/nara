@@ -180,7 +180,7 @@ pub fn update_known_sources(
             // or registered pair requires the normal inventory and collision checks.
             let root = directory.root();
             match fs::symlink_metadata(join_native_path(root, path.as_str())) {
-                Ok(meta) if meta.is_file() && !crate::scan::is_link(&meta) => {}
+                Ok(meta) if meta.is_file() && !nara_core::fs::is_link(&meta) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => return None,
             }

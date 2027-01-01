@@ -372,7 +372,7 @@ impl AuthoringTransaction {
             for i in 0..journal.entries.len() {
                 journal.ensure_parents(&self.root, &tx, &id, i)?;
                 let e = &journal.entries[i];
-                e.publish(&self.root, &dir, &id, i, false, &mut || {
+                let parent = e.publish(&self.root, &dir, &id, i, false, &mut || {
                     self.verify_inputs()?;
                     before_publish()?;
                     self.verify_inputs()
@@ -385,7 +385,8 @@ impl AuthoringTransaction {
                     }
                 }
                 applied = i + 1;
-                sync_parent(&self.root, &e.path)?;
+                // Count the mutation before fsync so a failed flush rolls it back.
+                parent.as_ref().unwrap_or(&self.root).sync_entries()?;
                 fault(TxFaultPoint::DuringApplyAt(i))?;
             }
             journal.verify(&self.root, true)?;
@@ -393,6 +394,9 @@ impl AuthoringTransaction {
             journal.publish_record(&tx, &id)
         })();
         if let Err(error) = result {
+            if matches!(error, TxError::CommittedSyncUncertain { .. }) {
+                return Err(error);
+            }
             #[cfg(test)]
             if matches!(error, TxError::InjectedFault(_)) {
                 return Err(error);
@@ -555,13 +559,6 @@ fn open(root: &SafeDir, path: &str) -> io::Result<File> {
     let (dir, name) = parent(root, path)?;
     dir.as_ref().unwrap_or(root).open_file(name)
 }
-fn sync_parent(root: &SafeDir, path: &str) -> io::Result<()> {
-    parent(root, path)?
-        .0
-        .as_ref()
-        .unwrap_or(root)
-        .sync_entries()
-}
 fn digest(root: &SafeDir, path: &str) -> io::Result<Option<Digest>> {
     optional_not_found(open(root, path))?
         .map(|mut f| hash_file(&mut f).map(Into::into))
@@ -652,7 +649,7 @@ impl Entry {
         i: usize,
         restore: bool,
         check: &mut TxBeforePublishHook<'_>,
-    ) -> Result<(), TxError> {
+    ) -> Result<Option<SafeDir>, TxError> {
         let (desired, prefix) = if restore {
             (self.before, "old")
         } else {
@@ -693,19 +690,20 @@ impl Entry {
             });
             #[cfg(test)]
             if matches!(result, Err(TxError::InjectedFault(_))) {
-                return result;
+                return result.map(|()| child);
             }
             if result.is_err() {
                 dest.remove_staging(&file, &temp)?;
             }
-            result
+            result?;
         } else {
             let mut target = dest.open_publish_file(name)?;
             check_destination()?;
             self.check_target(dest, name, target.file(), restore)?;
             target.remove()?;
-            Ok(())
         }
+        // Keep the exact directory that was modified alive through the caller's sync.
+        Ok(child)
     }
 }
 
@@ -777,8 +775,20 @@ impl Journal {
         file.file().write_all(body.as_bytes())?;
         file.file().sync_all()?;
         fault(TxFaultPoint::BeforeJournalPublish(self.phase))?;
-        file.publish(&format!("{id}.journal"), self.phase != TxPhase::Prepared)?;
-        Ok(())
+        let result = file
+            .publish(&format!("{id}.journal"), self.phase != TxPhase::Prepared)
+            .map_err(TxError::from)
+            .and_then(|()| fault(TxFaultPoint::VerifyJournalPublish(self.phase)));
+        // publish can fail verification after the rename. Only the final rename
+        // commits the transaction, even if the new record cannot be verified.
+        if self.phase == TxPhase::Committed && file.is_published() {
+            result.map_err(|source| TxError::CommittedSyncUncertain {
+                id: id.to_owned(),
+                source: Box::new(source),
+            })
+        } else {
+            result
+        }
     }
     fn read(root: &SafeDir, tx: &SafeDir, id: &str) -> Result<Self, TxError> {
         let bytes = read_bounded(&mut tx.open_file(&format!("{id}.journal"))?, MAX_JOURNAL)?;
@@ -880,8 +890,8 @@ impl Journal {
         self.clean_stages(root, id)?;
         for i in undo.into_iter().rev() {
             let e = &self.entries[i];
-            e.publish(root, dir, id, i, true, &mut || Ok(()))?;
-            sync_parent(root, &e.path)?;
+            let parent = e.publish(root, dir, id, i, true, &mut || Ok(()))?;
+            parent.as_ref().unwrap_or(root).sync_entries()?;
             fault(TxFaultPoint::AfterRestore(i))?;
         }
         Ok(())
@@ -1054,6 +1064,7 @@ enum TxFaultPoint {
     AfterBackup(usize),
     AfterPayload(usize),
     BeforeJournalPublish(TxPhase),
+    VerifyJournalPublish(TxPhase),
     AfterJournalRemoval,
     AfterRestore(usize),
     AfterStage,

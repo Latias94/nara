@@ -678,6 +678,10 @@ impl AssetEvents {
         mut matches: impl FnMut(AssetHandleId) -> bool,
     ) -> bool {
         let previous = std::mem::replace(cursor, self.sequence);
+        // Saturation loses the distance between publications, just like a drained interval.
+        if self.sequence == u64::MAX {
+            return true;
+        }
         let Some(count) = self.sequence.checked_sub(previous) else {
             return true;
         };
@@ -699,6 +703,21 @@ impl AssetEvents {
 mod tests {
     use super::*;
     use crate::{Assets, allocate_anonymous_handle};
+
+    #[test]
+    fn saturated_event_cursor_requires_reconciliation_even_after_drain() {
+        let mut events = AssetEvents {
+            sequence: u64::MAX - 1,
+            ..Default::default()
+        };
+        let handle = allocate_anonymous_handle::<u8>().unwrap();
+        let mut cursor = events.sequence();
+        for _ in 0..2 {
+            events.push(handle.id(), AssetVersion::ZERO, AssetEventKind::Modified);
+            events.drain();
+            assert!(events.any_since(&mut cursor, |_| false));
+        }
+    }
 
     #[test]
     fn tickets_cannot_overwrite_a_newer_value_or_publish_to_another_table() {

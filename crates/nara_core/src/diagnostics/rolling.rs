@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::Mutex,
 };
 
 pub(super) fn write_crash(dir: &Path, report: &PanicReport) -> io::Result<()> {
@@ -58,7 +58,11 @@ impl RollingFileLogSink {
         crate::vfs::reject_link_components(directory.as_ref())?;
         fs::create_dir_all(directory.as_ref())?;
         Ok(Self {
-            directory: fs::canonicalize(directory)?,
+            #[cfg(any(unix, windows))]
+            directory: crate::fs::CanonicalPath::resolve_existing(directory.as_ref())?
+                .into_path_buf(),
+            #[cfg(not(any(unix, windows)))]
+            directory: std::path::absolute(directory)?,
             filename,
             max_file_bytes,
             backups: max_rotated_files.min(64),
@@ -78,7 +82,7 @@ impl RollingFileLogSink {
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 #[cfg(any(unix, windows))]
-                if crate::vfs::is_link(&meta) {
+                if crate::fs::is_link(&meta) {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 if !meta.is_file() {
@@ -112,7 +116,12 @@ impl RollingFileLogSink {
         let limit = usize::try_from(self.max_file_bytes - 1).unwrap_or(usize::MAX);
         let mut line = prefix(message, limit).replace(['\r', '\n'], " ");
         line.push('\n');
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // The mutex serializes writers only. Every attempt revalidates the
+        // files from disk, including after an interrupted rotation.
+        let _guard = self.lock.lock().unwrap_or_else(|error| {
+            self.lock.clear_poison();
+            error.into_inner()
+        });
         let path = self.path(0);
         #[cfg(any(unix, windows))]
         crate::vfs::reject_link_components(&self.directory)?;
@@ -153,6 +162,7 @@ mod tests {
             assert!(text.len() <= 6);
         }
         assert!(!sink.path(3).exists());
+        assert!(!sink.lock.is_poisoned());
     }
 
     #[test]

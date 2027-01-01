@@ -756,7 +756,10 @@ fn missing_ancestors_are_synced_before_the_first_strict_commit() {
     use std::sync::{Arc, atomic::AtomicUsize};
 
     let temp = tempfile::tempdir().unwrap();
-    let parent = temp.path().canonicalize().unwrap().join("data");
+    let parent = nara_core::fs::CanonicalPath::resolve_existing(temp.path())
+        .unwrap()
+        .into_path_buf()
+        .join("data");
     let mut backend = FileSaveBackend::in_dir(parent.join("app/saves"));
     backend.sync_fault = Some(super::file::SyncFault {
         path: parent.clone(),
@@ -782,7 +785,10 @@ fn concurrent_creator_flushes_visible_ancestors_before_strict_acknowledgement() 
     use std::sync::{Arc, atomic::AtomicUsize};
 
     let temp = tempfile::tempdir().unwrap();
-    let ancestor = temp.path().canonicalize().unwrap().join("data");
+    let ancestor = nara_core::fs::CanonicalPath::resolve_existing(temp.path())
+        .unwrap()
+        .into_path_buf()
+        .join("data");
     let directory = ancestor.join("app/saves");
     let pause = FilePause::new(directory.clone(), 1);
     let mut creator = FileSaveBackend::in_dir(&directory);
@@ -1130,20 +1136,26 @@ fn ancestor_sync_does_not_open_directories_above_storage_root() {
         atomic::{AtomicUsize, Ordering},
     };
     let temp = tempfile::tempdir().unwrap();
-    let above = temp.path().canonicalize().unwrap();
+    let above = nara_core::fs::CanonicalPath::resolve_existing(temp.path())
+        .unwrap()
+        .into_path_buf();
     let root = above.join("storage");
     fs::create_dir(&root).unwrap();
-    let calls = Arc::new(AtomicUsize::new(1));
-    let mut backend = FileSaveBackend::in_dir(root.join("app/saves"));
-    backend.sync_fault = Some(super::file::SyncFault {
-        path: above,
-        remaining: calls.clone(),
-    });
-    let receipt = SaveStore::with_backend(backend)
-        .save("slot", &Progress { checkpoint: 1 })
-        .unwrap();
-    assert_eq!(receipt.durability, SaveDurability::Strict);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    for mut backend in [
+        FileSaveBackend::in_dir(root.join("app/saves")),
+        FileSaveBackend::in_dir_under(&root, root.join("other/saves")).unwrap(),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(1));
+        backend.sync_fault = Some(super::file::SyncFault {
+            path: above.clone(),
+            remaining: calls.clone(),
+        });
+        let receipt = SaveStore::with_backend(backend)
+            .save("slot", &Progress { checkpoint: 1 })
+            .unwrap();
+        assert_eq!(receipt.durability, SaveDurability::Strict);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[test]
@@ -1170,13 +1182,73 @@ fn stale_backup_migration_cannot_replace_a_restored_primary() {
     assert_eq!(fs::read(&path).unwrap(), restored);
 }
 
+#[test]
+fn explicit_storage_root_must_exist_and_contain_the_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("storage");
+    assert!(matches!(
+        Store::in_dir_under(&root, root.join("app")),
+        Err(SaveError::NotFound(_))
+    ));
+    fs::create_dir(&root).unwrap();
+    for outside in [temp.path().join("other"), root.join("../other")] {
+        assert!(matches!(
+            Store::in_dir_under(&root, outside),
+            Err(SaveError::UnsafePath(_))
+        ));
+    }
+    let store = Store::in_dir_under(&root, root.join("app/saves")).unwrap();
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    assert_eq!(store.load::<Progress>("slot").unwrap().checkpoint, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn late_writer_syncs_shared_root_while_intermediate_mkdir_is_unflushed() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let app = root.join("app");
+    let directory = app.join("saves");
+    let pause = FilePause::new(app.clone(), 1);
+    let mut creator = FileSaveBackend::in_dir_under(&root, &directory).unwrap();
+    creator.create_pause = Some(pause.clone());
+    let first = SaveStore::with_backend(creator);
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || first.save("first", &Progress { checkpoint: 1 }));
+        pause.wait_until_paused();
+        assert!(app.is_dir() && !directory.exists());
+        let mut late = FileSaveBackend::in_dir_under(&root, &directory).unwrap();
+        late.sync_fault = Some(super::file::SyncFault {
+            path: root.clone(),
+            remaining: Arc::new(AtomicUsize::new(1)),
+        });
+        let second = SaveStore::with_backend(late);
+        let value = Progress { checkpoint: 2 };
+        let failed = second.save("second", &value);
+        let published = slot_path(&second, "second", ".slot.nsav").exists();
+        let retry = second.save("second", &value);
+        pause.resume();
+        assert!(matches!(failed, Err(SaveError::Io { path, .. }) if path == root));
+        assert!(!published);
+        assert_eq!(retry.unwrap().durability, SaveDurability::Strict);
+        assert_eq!(
+            writer.join().unwrap().unwrap().durability,
+            SaveDurability::Strict
+        );
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn in_dir_constructed_after_concurrent_create_still_syncs_parent_directory() {
     use std::sync::{Arc, atomic::AtomicUsize};
 
     let temp = tempfile::tempdir().unwrap();
-    let parent = temp.path().canonicalize().unwrap().join("app");
+    let parent = nara_core::fs::CanonicalPath::resolve_existing(temp.path())
+        .unwrap()
+        .into_path_buf()
+        .join("app");
     let directory = parent.join("saves");
     let pause = FilePause::new(directory.clone(), 1);
     let mut creator = FileSaveBackend::in_dir(&directory);
@@ -1377,6 +1449,47 @@ fn quota_after_publish_recovers_the_original_receipt() {
         .unwrap();
     assert_eq!(receipt.operation_id, id);
     assert_eq!(receipt.revision.revision, 1);
+    assert_eq!(
+        receipt.durability,
+        if cfg!(unix) {
+            SaveDurability::Strict
+        } else {
+            SaveDurability::Unknown
+        }
+    );
+    assert!(
+        store
+            .backend()
+            .take_indeterminate_source(SaveOperationId(78))
+            .is_none()
+    );
+    assert!(matches!(
+        store.backend().take_indeterminate_source(id),
+        Some(SaveError::QuotaExceeded { .. })
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_copied_strict_receipt_cannot_be_certified_by_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = FileSaveBackend::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    let id = SaveOperationId(77);
+    let request =
+        SaveCommitRequest::put(key.clone(), None, id, &Progress { checkpoint: 1 }).unwrap();
+    let mut record = None;
+    SaveSlotRecord::apply(
+        &mut record,
+        1,
+        request.prepare().unwrap(),
+        SaveDurability::Strict,
+    )
+    .unwrap();
+    fs::write(backend.path(&key, ".slot.nsav"), record.unwrap().encode()).unwrap();
+    assert!(
+        matches!(backend.inspect_operation_sync(&key, id), Err(SaveError::ReceiptPresentButUnconfirmed { operation_id }) if operation_id == id)
+    );
 }
 
 #[test]

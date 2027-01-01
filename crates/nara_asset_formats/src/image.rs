@@ -213,29 +213,22 @@ impl StreamableImageDescriptor {
         tail_pixels: Vec<u8>,
         provider: Arc<dyn ImageMipProvider>,
     ) -> Result<Self, ImageAssetCreateError> {
-        let _full_len = payload_byte_len(extent, format, color_space, mip_level_count)?;
+        let expected_tail_len = layout::packed_layout(
+            extent,
+            format,
+            color_space,
+            mip_level_count,
+            tail_base_mip,
+            isize::MAX as usize,
+        )?;
         validate_image_flags(format, flags)?;
-        if tail_base_mip >= mip_level_count {
-            return Err(ImageAssetCreateError::InvalidMipCount {
-                extent,
-                count: tail_base_mip + 1,
-            });
-        }
-        let mut expected_tail_len = 0usize;
-        let mut tail_base_len = 0usize;
-        for level in tail_base_mip..mip_level_count {
-            let mip_ext = extent.mip_extent(level).expect("validated mip count");
-            let len = mip_byte_len(mip_ext, format)?;
-            if level == tail_base_mip {
-                tail_base_len = len;
-            }
-            expected_tail_len = expected_tail_len
-                .checked_add(len)
-                .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })?;
-        }
+        let tail_extent = extent
+            .mip_extent(tail_base_mip)
+            .expect("validated tail base");
+        let tail_base_len = mip_byte_len(tail_extent, format)?;
         if tail_pixels.len() != expected_tail_len {
             return Err(ImageAssetCreateError::PixelLengthMismatch {
-                extent: extent.mip_extent(tail_base_mip).unwrap_or(extent),
+                extent: tail_extent,
                 expected: expected_tail_len,
                 actual: tail_pixels.len(),
             });
@@ -729,7 +722,13 @@ impl ImageAsset {
                     self.color_space,
                     self.mip_level_count,
                 )?;
-                let mut pixels = Vec::with_capacity(total);
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(total).map_err(|error| {
+                    ImageMipLoadError::Io(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        error,
+                    ))
+                })?;
                 for level in 0..desc.tail_base_mip {
                     pixels.extend_from_slice(&desc.load_mip(level)?);
                 }

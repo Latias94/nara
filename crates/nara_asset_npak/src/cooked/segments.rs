@@ -280,23 +280,29 @@ pub struct SegmentCancellation(Arc<Mutex<CancellationState>>);
 #[derive(Default)]
 struct CancellationState {
     cancelled: bool,
+    listeners: Vec<Arc<Waker>>,
     waiters: Vec<Weak<Waiter>>,
     pins: Vec<Weak<Mutex<Option<AssetLease>>>>,
 }
 
 impl SegmentCancellation {
     pub fn cancel(&self) {
-        let (waiters, pins) = {
+        let (waiters, pins, listeners) = {
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             state.cancelled = true;
             (
                 std::mem::take(&mut state.waiters),
                 std::mem::take(&mut state.pins),
+                std::mem::take(&mut state.listeners),
             )
         };
         for pin in pins.into_iter().filter_map(|p| p.upgrade()) {
             let released = pin.lock().unwrap_or_else(PoisonError::into_inner).take();
             drop(released);
+        }
+        for listener in listeners {
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener.wake_by_ref()));
         }
         for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
             waiter.cancel();
@@ -308,6 +314,39 @@ impl SegmentCancellation {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .cancelled
+    }
+
+    /// Wait for cancellation before a transfer has been started. Dropping the
+    /// future unregisters its waker without affecting any other subscriber.
+    pub async fn cancelled(&self) {
+        struct Listener<'a>(&'a SegmentCancellation, Arc<Waker>);
+        impl Drop for Listener<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                state.listeners.retain(|w| !Arc::ptr_eq(w, &self.1));
+            }
+        }
+        let mut listener: Option<Listener<'_>> = None;
+        poll_fn(|cx| {
+            if listener
+                .as_ref()
+                .is_none_or(|old| !old.1.will_wake(cx.waker()))
+            {
+                let waker = Arc::new(cx.waker().clone());
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .listeners
+                    .push(waker.clone());
+                listener = Some(Listener(self, waker));
+            }
+            if self.is_cancelled() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     fn register(&self, waiter: &Arc<Waiter>) {

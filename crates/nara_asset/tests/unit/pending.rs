@@ -126,7 +126,7 @@ fn direct_edits_win_over_in_flight_decodes() {
 }
 
 #[test]
-fn refresh_waits_for_old_worker_then_reads_current_bytes() {
+fn refresh_discards_completed_worker_then_reads_current_bytes() {
     use crate::{AssetAppExt, RuntimeAssetMode};
     use std::sync::{
         Arc,
@@ -189,5 +189,82 @@ fn refresh_waits_for_old_worker_then_reads_current_bytes() {
             .io_scheduler_stats()
             .in_flight_reads,
         0
+    );
+}
+
+#[test]
+fn publishing_never_waits_for_a_pending_worker() {
+    use crate::{AssetAppExt, RuntimeAssetMode};
+    let mut app = nara_app::App::new();
+    let id = "0193a100-1111-7000-8000-000000000009".parse().unwrap();
+    let mut bytes = crate::source::MemoryAssetSource::new();
+    bytes
+        .insert(&crate::source::asset_id_path(id), b"current")
+        .unwrap();
+    app.add_plugin(crate::AssetPlugin)
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::from_memory(
+            RuntimeAssetMode::Cooked,
+            bytes,
+        ))
+        .unwrap()
+        .register_asset_loader(Bytes)
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let key = AssetProductRef::primary(id);
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .load_product::<Vec<u8>>(key)
+        .unwrap();
+    super::super::publish_loads(world);
+    let mut load = world
+        .resource_mut::<PendingLoads>()
+        .loads
+        .remove(&handle.id())
+        .unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let task = load.task;
+    load.task = io_pool().spawn(async move {
+        gate.recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap();
+        task.await
+    });
+    // Bypass the is_finished prefilter to exercise the poll/reinsert step itself.
+    publish_one(world, load);
+    assert!(contains(world, handle.id()));
+    assert_eq!(
+        world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .load_state(),
+        &LoadState::Loading
+    );
+    let load = world
+        .resource_mut::<PendingLoads>()
+        .loads
+        .remove(&handle.id())
+        .unwrap();
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !load.task.is_finished() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    publish_one(world, load);
+    assert!(!contains(world, handle.id()));
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"current"
+    );
+    let version = world
+        .resource::<AssetStates>()
+        .version(handle.id())
+        .unwrap();
+    assert_eq!(version.raw(), 1);
+    publish_ready(world);
+    assert_eq!(
+        world.resource::<AssetStates>().version(handle.id()),
+        Some(version)
     );
 }
