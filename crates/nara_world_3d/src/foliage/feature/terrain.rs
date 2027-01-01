@@ -108,6 +108,8 @@ impl TerrainInputs {
                         },
                     );
                 }
+            } else {
+                settings.holes.clear();
             }
             count += 1;
         }
@@ -143,6 +145,41 @@ impl TerrainInputs {
                 link.material.clone(),
                 &self.geometry[&id],
             ));
+        }
+    }
+}
+
+#[test]
+fn reused_neighbor_slots_drop_holes_when_grass_moves_to_another_tile() {
+    let mut world = World::new();
+    let field = Arc::new(Heightfield3dAsset::flat(2, 2, nara_core::Vec2::ONE, 0.).unwrap());
+    let tiles = [0., 1.].map(|x| {
+        let mut terrain = Terrain3d::new(field.clone());
+        terrain.settings.holes = vec![1];
+        world
+            .spawn((
+                terrain,
+                GlobalTransform::from(nara_scene::spatial::Transform::from_xyz(x, 0., 0.)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id()
+    });
+    let mut inputs = TerrainInputs::default();
+    for id in tiles {
+        let mut grass = ExtractedField {
+            surface: Surface::new(
+                id,
+                FoliageField3d::new(field.clone()),
+                nara_core::Affine3A::IDENTITY,
+            )
+            .unwrap(),
+            layers: RenderLayers::DEFAULT,
+            terrain: None,
+        };
+        inputs.link(&world, &[], std::slice::from_mut(&mut grass));
+        assert_eq!(inputs.tiles.len(), 2);
+        for tile in &inputs.tiles {
+            assert_eq!(tile.component.settings.holes.is_empty(), tile.entity != id);
         }
     }
 }

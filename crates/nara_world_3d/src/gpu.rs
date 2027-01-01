@@ -59,7 +59,8 @@ use nara_core::Mat3;
 #[cfg(test)]
 pub(crate) use extraction::test_frame;
 pub(crate) use extraction::{
-    ComponentQuery, Surface, SurfaceExtraction, SurfaceFrustum, camera_position, virtual_elapsed,
+    ComponentQuery, Surface, SurfaceExtraction, SurfaceFrustum, camera_position, is_debug_view,
+    virtual_elapsed,
 };
 pub(crate) use lighting::{
     CascadeUniform, ViewUniform, WorldLighting, bounded_celestial_radiance, rgb, shadow_view,

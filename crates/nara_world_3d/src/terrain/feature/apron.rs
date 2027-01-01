@@ -64,6 +64,7 @@ struct EdgeDesc {
     plane: f64,
     tangent_center: f64,
     tangent_size: f64,
+    tangent_samples: usize,
     cell: [f64; 2],
 }
 
@@ -99,6 +100,7 @@ fn edge(tile_index: usize, tile: &Tile, anchor: [f64; 3], side: usize) -> Option
         plane,
         tangent_center: anchor[tangent * 2],
         tangent_size: size[tangent],
+        tangent_samples: if axis == 0 { f.rows() } else { f.columns() },
         cell: [
             size[0] / (f.columns() - 1) as f64,
             size[1] / (f.rows() - 1) as f64,
@@ -106,8 +108,14 @@ fn edge(tile_index: usize, tile: &Tile, anchor: [f64; 3], side: usize) -> Option
     })
 }
 
+fn cells_match(a: &EdgeDesc, b: &EdgeDesc) -> bool {
+    (0..2).all(|i| (a.cell[i] - b.cell[i]).abs() <= 1e-4 * a.cell[i].max(1e-6))
+}
+
 fn edges_match(a: &EdgeDesc, b: &EdgeDesc) -> bool {
+    // pad copies one source sample per destination sample along the edge.
     if a.tile_index == b.tile_index
+        || a.tangent_samples != b.tangent_samples
         || a.axis != b.axis
         || a.side != (b.side ^ 2)
         || a.render_layers != b.render_layers
@@ -116,12 +124,10 @@ fn edges_match(a: &EdgeDesc, b: &EdgeDesc) -> bool {
     }
     let cell_ref = a.cell[0].max(a.cell[1]).max(1e-6);
     let pos_eps = 1e-3 * cell_ref;
-    let cell_eps = 1e-4 * cell_ref;
     (a.plane - b.plane).abs() <= pos_eps
         && (a.tangent_center - b.tangent_center).abs() <= pos_eps
         && (a.tangent_size - b.tangent_size).abs() <= pos_eps
-        && (a.cell[0] - b.cell[0]).abs() <= cell_eps
-        && (a.cell[1] - b.cell[1]).abs() <= cell_eps
+        && cells_match(a, b)
 }
 
 fn outer_step(tile: &Tile) -> usize {
@@ -205,7 +211,7 @@ fn refresh_tiles(
                 if axis == 0
                     && hi.tile_index != lo.tile_index
                     && hi.render_layers == lo.render_layers
-                    && (0..2).all(|i| (hi.cell[i] - lo.cell[i]).abs() <= 1e-4 * cell_ref)
+                    && cells_match(hi, lo)
                 {
                     let delta = lo.tangent_center - hi.tangent_center;
                     if (delta.abs() - 0.5 * (hi.tangent_size + lo.tangent_size)).abs() <= pos_eps {
@@ -651,4 +657,48 @@ fn coarse_match_survives_a_narrower_preceding_edge_window() {
     refresh(&world, &mut cache, &tiles, [0.; 3]);
     assert!(cache[&tiles[1].entity].steps[2] > 0.);
     assert!(cache[&tiles[2].entity].steps[0] > 0.);
+}
+
+#[test]
+fn high_aspect_tiles_require_equal_tangent_counts_and_per_axis_spacing() {
+    let mut world = World::new();
+    let mut make = |rows, columns, size, offset| {
+        let field = crate::Heightfield3dAsset::flat(rows, columns, size, 0.).unwrap();
+        Surface::new(
+            world.spawn_empty().id(),
+            Arc::new(Terrain3d::new(field)),
+            nara_core::Affine3A::from_translation(offset),
+        )
+        .unwrap()
+    };
+    let wide = Vec2::new(1000., 10.);
+    let tall = Vec2::new(10., 1000.);
+    let pairs = [
+        [
+            make(11, 2, wide, Vec3::ZERO),
+            make(12, 2, wide, Vec3::X * 1000.),
+        ],
+        [
+            make(2, 11, tall, Vec3::ZERO),
+            make(2, 12, tall, Vec3::Z * 1000.),
+        ],
+        [
+            make(11, 2, wide, Vec3::ZERO),
+            make(11, 2, Vec2::new(1000., 10.1), Vec3::X * 1000.),
+        ],
+        // Both pitches agree within tolerance, but the copy lengths still differ.
+        [
+            make(10002, 2, wide, Vec3::ZERO),
+            make(10003, 2, wide, Vec3::X * 1000.),
+        ],
+    ];
+    for tiles in pairs {
+        let mut cache = HashMap::new();
+        refresh(&world, &mut cache, &tiles, [0.; 3]);
+        for tile in &tiles {
+            let geometry = &cache[&tile.entity];
+            assert!(!geometry.has_apron);
+            assert_eq!(geometry.steps, [0.; 4]);
+        }
+    }
 }

@@ -1,4 +1,6 @@
 use super::*;
+use nara_render_core::gpu::PassEncoder;
+
 /// Storage-texture-free 1x1 zero fallback sample texture used when a field disables trails,
 /// a reflection view has no matching consumer ring, or the device lacks compute storage textures.
 pub(super) struct TrailFallbackTexture {
@@ -148,9 +150,8 @@ pub(in crate::foliage::feature) fn trail_motion_layout_entries() -> [wgpu::BindG
     ]
 }
 
-pub(in crate::foliage::feature) trait TrailEncodeTarget:
-    nara_render_core::gpu::PassEncoder
-{
+pub(in crate::foliage::feature) trait TrailEncodeTarget {
+    fn record_trail(&mut self, record: impl FnOnce(&mut dyn PassEncoder));
     fn uploads(&mut self) -> PassUploads<'_>;
     fn gpu_context(&self) -> &GpuContext;
     fn device(&self) -> &wgpu::Device;
@@ -165,6 +166,10 @@ pub(in crate::foliage::feature) trait TrailEncodeTarget:
 }
 
 impl TrailEncodeTarget for SubmissionPassContext<'_> {
+    fn record_trail(&mut self, record: impl FnOnce(&mut dyn PassEncoder)) {
+        // PreVisibility already scopes the entire producer under its feature name.
+        record(self);
+    }
     fn uploads(&mut self) -> PassUploads<'_> {
         SubmissionPassContext::uploads(self)
     }
@@ -191,6 +196,9 @@ impl TrailEncodeTarget for SubmissionPassContext<'_> {
 }
 
 impl TrailEncodeTarget for RenderFeature3dPrepare<'_, '_> {
+    fn record_trail(&mut self, record: impl FnOnce(&mut dyn PassEncoder)) {
+        self.record_scope("world.foliage.trail", |gpu| record(gpu));
+    }
     fn uploads(&mut self) -> PassUploads<'_> {
         nara_render_core::gpu::RenderPassContext::uploads(self)
     }

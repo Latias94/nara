@@ -10,6 +10,13 @@ use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension};
 
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
+pub(crate) fn is_debug_view(world: &World, view: &ExtractedView) -> bool {
+    use nara_render_data_3d::RenderDebugView3d;
+    world
+        .get::<RenderDebugView3d>(view.camera_entity)
+        .is_some_and(|&mode| mode != RenderDebugView3d::None)
+}
+
 pub(crate) struct Surface<T> {
     pub(crate) origin_exempt: bool,
     pub(crate) entity: Entity,

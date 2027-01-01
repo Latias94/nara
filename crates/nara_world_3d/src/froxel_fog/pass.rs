@@ -633,7 +633,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 ),
             );
         });
-        {
+        gpu.record_scope("world.froxel_fog.lighting", |gpu| {
             // The stock PBR lighting layout exposes its cluster and shadow resources to
             // fragment shaders. Shade each froxel once in a viewport-independent atlas.
             let mut pass = gpu.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -653,7 +653,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             pass.set_bind_group(0, lights, &[]);
             pass.set_bind_group(1, &light, &[]);
             pass.draw(0..3, 0..1);
-        }
+        });
         gpu.record_scope("world.froxel_fog.integrate", |gpu| {
             dispatch(
                 gpu,

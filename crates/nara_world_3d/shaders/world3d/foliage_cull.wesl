@@ -634,7 +634,7 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
     if invocation.x < priority_count() {
         let blade = candidate(invocation.x, false);
         if blade.height > 0.0 {
-            let distant = grass.pixel_card_mode == 0u && length(blade.position_from_eye) >= grass.limits.w;
+            let distant = grass.pixel_card_mode == 0u && length(blade.position_from_eye) >= grass.edge_camera.z;
             atomicOr(&accepted[select(0u, 2u, distant) + lane / 32u], 1u << (lane % 32u));
         }
     }

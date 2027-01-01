@@ -82,7 +82,7 @@ mod gpu_native {
             .unwrap();
             uniform.blade = [0.2, 1., 1., limit as f32];
             uniform.clump_cell_origin[2] = mixed;
-            uniform.limits[3] = threshold;
+            uniform.edge_camera[2] = threshold;
             parameters
                 .write_bytes(&gpu, 0, bytemuck::bytes_of(&uniform))
                 .unwrap();

@@ -65,13 +65,44 @@ fn pixel_card_preset_packs_motion_and_lighting_beside_interactor_count() {
 }
 
 #[test]
-fn geometry_lod_follows_the_view_budget_and_rejects_invalid_distances() {
+fn shadow_density_fades_without_shortening_the_geometry_lod() {
+    let mut settings = crate::FoliageSettings3d::default();
+    let shadow = super::super::super::effective_distance(&settings, false, Some(0)).unwrap();
+    assert_eq!(shadow, 24.);
+    assert_eq!(lod_distances(&settings, shadow), (35., 24. * 0.99));
+    assert_eq!(lod_distances(&settings, settings.view_distance), (35., 35.));
+    settings.view_distance = 100.;
     for bad in [f32::NAN, f32::INFINITY, -1.] {
-        assert_eq!(lod_distance(bad, 100.), 35.);
+        settings.lod_distance = bad;
+        assert_eq!(lod_distances(&settings, shadow), (35., 24. * 0.99));
     }
-    assert_eq!(lod_distance(0., 80.), 0.);
-    assert_eq!(lod_distance(25., 80.), 25.);
-    assert_eq!(lod_distance(150., 100.), 99.);
+    settings.lod_distance = 0.;
+    assert_eq!(lod_distances(&settings, 80.), (0., 0.));
+    settings.lod_distance = 150.;
+    assert_eq!(lod_distances(&settings, 100.), (150., 99.));
+}
+
+#[test]
+fn quality_tiers_scale_the_default_for_invalid_lod_but_preserve_zero() {
+    let field = FoliageField3d::new(
+        Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.)
+            .unwrap()
+            .into(),
+    );
+    for tier in nara_render_data::RenderQualityTier::ALL {
+        let scaled = |lod| {
+            field
+                .clone()
+                .with_lod_distance(lod)
+                .with_quality_tier(tier)
+                .settings
+                .lod_distance
+        };
+        for bad in [-1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(scaled(bad), 35. * tier.foliage_distance_scale());
+        }
+        assert_eq!(scaled(0.), 0.);
+    }
 }
 
 #[test]

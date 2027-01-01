@@ -216,4 +216,15 @@ fn reflection_receives_one_projected_mask_without_a_cloud_march_or_fog_grid() {
     );
     atmosphere.extract(&world, &[&frame]);
     assert_eq!(recipes(&atmosphere), active);
+    world
+        .entity_mut(mirror)
+        .insert(nara_render_data_3d::RenderDebugView3d::ClusterDensity);
+    atmosphere.extract(&world, &[&frame]);
+    let reflected = &frame.views()[1];
+    assert!(!atmosphere.is_active_for_view(reflected));
+    assert!(
+        atmosphere
+            .texture_descriptor(reflected, crate::CLOUD_LIGHT_MASK)
+            .is_none()
+    );
 }

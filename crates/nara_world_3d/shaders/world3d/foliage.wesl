@@ -30,7 +30,7 @@ struct Foliage {
     clipmap: vec4u, // Ring resolution/count, apron width, hole bitset word offset (0 disables).
     edge_steps: vec4f,
     edge_half: vec4f,
-    edge_camera: vec4f,
+    edge_camera: vec4f, // xy: terrain grid eye, z: geometry LOD cutoff in meters
     morph_bands: vec4f, // Anchor blend start/end, height blend start/end.
     rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     limits: vec4f, // Minimum up cosine, minimum splat weight, view and LOD distances.
@@ -317,7 +317,7 @@ fn blade_vertex(vertex_index: u32, instance: u32, projection: mat4x4f, globals: 
     let kind = species_kind_for_slot(species_slot);
     let card = grass.pixel_card_mode != 0u;
     let distance_to_eye = length(blade.position_from_eye + origin_delta);
-    let cutoff = max(grass.limits.w, 0.0001);
+    let cutoff = max(grass.edge_camera.z, 0.0001);
     let morph = select(smoothstep(0.8 * cutoff, cutoff, distance_to_eye), 1.0, distant);
     var t = f32(vertex / 2u) / select(3.0, 1.0, distant);
     var side = select(-1.0, 1.0, vertex % 2u == 1u);

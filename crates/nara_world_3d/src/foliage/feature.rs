@@ -933,7 +933,8 @@ fn effective_distance(
     reflection: bool,
     cascade: Option<u32>,
 ) -> Option<f32> {
-    let mut distance = view_distance(settings);
+    let view_range = view_distance(settings);
+    let mut distance = view_range;
     if reflection {
         let scale = finite(settings.reflection_distance_scale, 0.45);
         if scale <= 0.0 {
@@ -946,7 +947,7 @@ fn effective_distance(
             return None;
         }
         distance = finite(settings.shadow_distance.unwrap_or(24.0), 24.0)
-            .clamp(0.1, distance.min(view_distance(settings)));
+            .clamp(0.1, distance.min(view_range));
     }
     Some(distance)
 }
