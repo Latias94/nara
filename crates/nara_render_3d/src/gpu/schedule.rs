@@ -434,7 +434,7 @@ pub(super) fn plan(
     let samples = color_chain.samples;
     renderer.plan_effects(color_chain.raster.format, samples, false);
     let multisampled = samples == MsaaSamples::X4;
-    let mut resolve_final = depth_chain.resolve_final;
+    let resolve_final = depth_chain.resolve_final;
     let resolve_early = depth_chain.resolve_early;
     if steps.indirect {
         let (reads, _) = shared_plan.bindings(CULL_MAIN, &shared);
@@ -461,7 +461,7 @@ pub(super) fn plan(
         depth = recovered;
         graph.add_pass(PassId("3d.hiz_history"), HIZ_HISTORY, &[depth], &[]);
     }
-    let mut resolved_depth = if resolve_early {
+    let resolved_depth = if resolve_early {
         plan_depth_resolve(
             renderer,
             graph,
@@ -484,14 +484,6 @@ pub(super) fn plan(
         )
     });
 
-    let chains::OpaqueColor {
-        output: opaque_color,
-        input: color_input,
-        snapshot: scene_color_copy,
-    } = color_chain.plan(graph, prior_scene, || {
-        renderer.plan_step(Auxiliary::Color(color_chain.raster.format, 4, None))
-    });
-    let snapshot_resolve = scene_color_copy.filter(|_| multisampled);
     if !shared_plan.order.is_empty() {
         let (mut reads, writes) = shared_plan.bindings(SHARED_PREPARE, &shared);
         if shared_plan.screen_depth {
@@ -501,280 +493,38 @@ pub(super) fn plan(
         graph.add_pass(PassId("3d.shared_prepare"), SHARED_PREPARE, &reads, &writes);
     }
     let lighting_inputs = [atlas, ao];
-    let opaque_resolves_final = color_chain.opaque_resolves_final;
-    let snapshot_from_opaque =
-        snapshot_resolve.is_some() && !steps.needs_decals && !steps.has_mtoon_outline;
-    let mut scene_color = if opaque_resolves_final {
-        graph.next_version(prior_scene)
-    } else {
-        opaque_color
-    };
-    let mut raster_depth = depth;
-    if steps.after_opaque {
-        raster_depth = graph.next_version(depth);
-    }
-    let opaque_resolve = if snapshot_from_opaque {
-        snapshot_resolve
-    } else {
-        opaque_resolves_final.then_some(scene_color).or_else(|| {
-            (multisampled && opaque_history).then(|| {
-                graph.transient(
-                    texture::OPAQUE_COLOR,
-                    PooledTextureDescriptor::target(extent, graph.format()),
-                )
-            })
-        })
+
+    let planner = ViewPlanner {
+        renderer,
+        view,
+        batches,
+        topology,
+        shared_plan: &shared_plan,
+        shared: &shared,
+        prior_scene,
+        lighting_inputs,
+        surface_depth,
+        publish_depth,
+        replace_outline,
     };
     let mrt = topology.mrt;
     renderer.plan_auxiliary(batches, needs_gtao, opaque_history);
-    if matches!(view.load, ViewLoadOp::ClearViewport(_)) {
-        renderer.plan_step(if mrt.count() > 1 {
-            Auxiliary::MrtClear(graph.format(), mrt)
-        } else {
-            Auxiliary::Color(graph.format(), samples.count(), Some(true))
-        });
-    }
-    if steps.motion {
-        if multisampled {
-            renderer.plan_step(Auxiliary::Motion(Fullscreen::SurfaceMsaa));
-            renderer.plan_step(Auxiliary::Motion(Fullscreen::Resolve));
-        } else {
-            renderer.plan_step(Auxiliary::Motion(Fullscreen::Surface));
-        }
-    }
-
-    let (mut opaque_inputs, mut opaque_writes) = shared_plan.bindings(OPAQUE, &shared);
-    let mut surfaces = attachments::SurfaceLayers::default();
-    if mrt.normal {
-        // Depth-only features need geometric normals. A viewport must also clear just its own pixels.
-        let normal = if steps.feature_depth || preserves_outside {
-            let seed = plan_normals(renderer, graph, depth, preserves_outside)?;
-            opaque_inputs.push(seed);
-            graph.next_version(seed)
-        } else {
-            plan_attachment(
-                graph,
-                Render3dShared::NORMAL_LABEL,
-                texture::NORMAL,
-                gtao::normal_descriptor(extent),
-                true,
-                false,
-            )?
-            .0
-        };
-        surfaces.handles.push(normal);
-    }
-    if mrt.velocity {
-        let (seed, prior) = plan_attachment(
-            graph,
-            Render3dShared::VELOCITY_LABEL,
-            texture::VELOCITY,
-            PooledTextureDescriptor::target(extent, super::motion::FORMAT),
-            true,
-            preserves_outside,
-        )?;
-        let reads: Vec<_> = std::iter::once(depth).chain(prior).collect();
-        graph.add_pass(
-            PassId(Render3dShared::VELOCITY_LABEL),
-            MOTION_SEED,
-            &reads,
-            &[seed],
-        );
-        opaque_inputs.push(seed);
-        surfaces.handles.push(graph.next_version(seed));
-    }
-    if steps.after_opaque {
-        surfaces.before_feature(graph, depth, None);
-    }
-    opaque_writes.extend_from_slice(&surfaces.handles);
-    opaque_inputs.extend(
-        [depth]
-            .into_iter()
-            .chain(lighting_inputs.into_iter().flatten()),
-    );
-    opaque_inputs.extend(color_input);
-    opaque_writes.push(opaque_color.with_key(texture::COLOR));
-    opaque_writes.extend(opaque_resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
-    opaque_writes.extend(steps.after_opaque.then_some(raster_depth));
-    let opaque_reads =
-        with_feature_scratch(graph, view, feature_stages[0], has_csm, &opaque_inputs);
-    graph.add_pass(
-        PassId("3d.opaque_sky"),
-        OPAQUE,
-        &opaque_reads,
-        &opaque_writes,
-    );
-    graph.set_attachment_intent(opaque_color, color_chain.opaque_intent())?;
-    if opaque_history {
-        graph.history_textures(gtao::history_descriptors(extent), true);
-        let history_color = opaque_resolve
-            .unwrap_or(opaque_color)
-            .with_key(texture::OPAQUE_COLOR);
-        // The history color includes the AfterOpaque draws. Sample the matching depth version.
-        let history_depth = if !multisampled {
-            raster_depth
-        } else if steps.after_opaque || !resolve_early {
-            plan_depth_resolve(renderer, graph, raster_depth, true, false, false)?
-        } else {
-            resolved_depth
-        };
-        let mut reads = vec![history_color, history_depth];
-        reads.extend(ao);
-        graph.add_pass(PassId("3d.opaque_history"), OPAQUE_HISTORY, &reads, &[]);
-    }
-    let mut mesh_color = opaque_color;
-    if steps.needs_decals {
-        let excluded = steps.decal_exclusions.then(|| {
-            let mask = graph.transient(
-                texture::DECAL_EXCLUSIONS,
-                depth_descriptor(extent, samples, true),
-            );
-            graph.add_pass(
-                PassId("3d.decal_exclusions"),
-                DECAL_EXCLUSIONS,
-                &[],
-                &[mask],
-            );
-            mask
-        });
-        mesh_color = graph.next_version(opaque_color);
-        let decal_resolves_final = color_chain.decal_resolves_final;
-        scene_color = if decal_resolves_final {
-            graph.next_version(prior_scene)
-        } else {
-            mesh_color
-        };
-        let decal_resolve = decal_resolves_final
-            .then_some(scene_color)
-            .or(snapshot_resolve.filter(|_| !steps.has_mtoon_outline));
-        graph.add_pass(
-            PassId("3d.decals"),
-            DECALS,
-            &[raster_depth, opaque_color, excluded.unwrap_or(raster_depth)]
-                [..2 + usize::from(excluded.is_some())],
-            &[
-                mesh_color.with_key(texture::COLOR),
-                decal_resolve
-                    .unwrap_or(mesh_color)
-                    .with_key(texture::RESOLVE_COLOR),
-            ][..1 + usize::from(decal_resolve.is_some())],
-        );
-    }
-    let snapshot = |graph: &mut ViewGraph<'_>| {
-        graph.transient(
-            texture::OPAQUE_COLOR,
-            PooledTextureDescriptor::target(extent, graph.format()),
-        )
-    };
-    let copy_snapshot =
-        |graph: &mut ViewGraph<'_>, name, color: GraphTextureHandle, dest: GraphTextureHandle| {
-            if multisampled {
-                return;
-            }
-            renderer.plan_step(Auxiliary::Color(graph.format(), 1, None));
-            graph.add_pass(
-                PassId(name),
-                SCENE_COLOR_COPY,
-                &[color.with_key(texture::COPY_SOURCE)],
-                &[dest.with_key(texture::COPY_DESTINATION)],
-            );
-        };
-    // Each depth-writing layer advances both raster attachments. Resolve directly
-    // to the scene on the last MSAA layer, otherwise to the next requested snapshot.
-    let layer = |graph: &mut ViewGraph<'_>,
-                 step,
-                 (color, depth),
-                 later: bool,
-                 copy: Option<GraphTextureHandle>| {
-        let (mut reads, _) = shared_plan.bindings(step, &shared);
-        reads.extend([depth, color]);
-        reads.extend(lighting_inputs.into_iter().flatten());
-        let color = graph.next_version(color);
-        let depth = graph.next_version(depth);
-        let mut writes = vec![color.with_key(texture::COLOR), depth];
-        let scene = if multisampled && !later {
-            graph.next_version(prior_scene)
-        } else {
-            color
-        };
-        if multisampled && let Some(resolve) = (!later).then_some(scene).or(copy) {
-            writes.push(resolve.with_key(texture::RESOLVE_COLOR));
-        }
-        (color, depth, scene, reads, writes)
-    };
-    if steps.has_mtoon_outline {
-        surfaces.before_feature(graph, raster_depth, None);
-        let later = steps.scene_color_opaque || steps.reflectance || continues_after_opaque;
-        let (color, next_depth, scene, inputs, writes) = layer(
-            graph,
-            MTOON_OUTLINE,
-            (mesh_color, raster_depth),
-            later,
-            snapshot_resolve,
-        );
-        scene_color = scene;
-        graph.add_pass(PassId("3d.mtoon_outline"), MTOON_OUTLINE, &inputs, &writes);
-        mesh_color = color;
-        raster_depth = next_depth;
-    }
-    if let Some(copy) = scene_color_copy {
-        copy_snapshot(graph, "3d.scene_color_copy", mesh_color, copy);
-    }
-    let mut feature_scene_color = scene_color_copy;
-    if steps.scene_color_opaque {
-        let copy =
-            scene_color_copy.required("3D scene-color opaque pass requires a color snapshot")?;
-        let post_opaque_copy = ((continues_after_opaque && feature_needs_scene_color)
-            || (multisampled && (steps.reflectance || continues_after_opaque)))
-            .then(|| snapshot(graph));
-        let (color, next_depth, scene, mut inputs, mut writes) = layer(
-            graph,
-            SCENE_COLOR_OPAQUE,
-            (mesh_color, raster_depth),
-            steps.reflectance || continues_after_opaque,
-            post_opaque_copy,
-        );
-        scene_color = scene;
-        inputs.push(copy);
-        surfaces.finish_features(renderer, mrt, graph, raster_depth);
-        extend_surfaces(graph, &mut surfaces.handles, &mut inputs, &mut writes);
-        graph.add_pass(
-            PassId("3d.scene_color_opaque"),
-            SCENE_COLOR_OPAQUE,
-            &inputs,
-            &writes,
-        );
-        mesh_color = color;
-        raster_depth = next_depth;
-        if let Some(post_copy) = post_opaque_copy {
-            copy_snapshot(
-                graph,
-                "3d.post_opaque_scene_color_copy",
-                mesh_color,
-                post_copy,
-            );
-            feature_scene_color = Some(post_copy);
-        }
-    }
-    let outlines = |graph: &mut ViewGraph<'_>, raster_depth| {
-        let draw_depth = (graph.has_shared_transient_consumer(Outline3d::MASK_LABEL)
-            && !batches.outlines.is_empty())
-        .then_some(raster_depth);
-        if draw_depth.is_some() || replace_outline {
-            plan_outline(
-                renderer,
-                graph,
-                draw_depth,
-                scene_color_copy,
-                multisampled,
-                replace_outline,
-            )
-        } else {
-            Ok(())
-        }
-    };
+    let RasterLayers {
+        mut mesh_color,
+        mut scene_color,
+        raster_depth,
+        scene_color_copy,
+        mut feature_scene_color,
+        mut surfaces,
+    } = planner.opaque(
+        graph,
+        depth,
+        resolved_depth,
+        opaque_history,
+        feature_needs_scene_color,
+    )?;
     if !steps.transmission_depth {
-        outlines(graph, raster_depth)?;
+        planner.outlines(graph, raster_depth, scene_color_copy)?;
     }
 
     let cloud = shared_plan
@@ -944,254 +694,28 @@ pub(super) fn plan(
     if feature_needs_scene_color && (multisampled || color != opaque_color) {
         feature_scene_color = Some(color.with_key(texture::OPAQUE_COLOR));
     }
-    let plan_feature_layer =
-        |graph: &mut ViewGraph<'_>,
-         (step, name): (ViewStepId, &'static str),
-         surfaces: &mut attachments::SurfaceLayers,
-         needs: StageNeeds,
-         stage_scene_color: Option<GraphTextureHandle>,
-         (color, depth): (GraphTextureHandle, GraphTextureHandle)| {
-            let stage = feature_stage(step).expect("feature step");
-            let read_only = step == OPAQUE_COMPOSITE;
-            let mut inputs = vec![depth, color];
-            if !read_only {
-                inputs.extend(stage_scene_color.filter(|_| needs.scene_color));
-                let mut prior_depth = None;
-                if needs.opaque_depth {
-                    let (resolve, copy) = if step == BEFORE_TRANSPARENT {
-                        (
-                            "3d.before_transparent_depth_resolve",
-                            "3d.before_transparent_depth_copy",
-                        )
-                    } else {
-                        ("3d.feature_depth_resolve", "3d.feature_depth_copy")
-                    };
-                    let snapshot = graph.transient(
-                        texture::DEPTH_SNAPSHOT,
-                        depth_descriptor(extent, MsaaSamples::Off, true),
-                    );
-                    let (name, step) = if multisampled {
-                        renderer.plan_step(Auxiliary::DepthResolve);
-                        (resolve, DEPTH_RESOLVE)
-                    } else {
-                        (copy, DEPTH_COPY)
-                    };
-                    graph.add_pass(
-                        PassId(name),
-                        step,
-                        &[depth],
-                        &[snapshot.with_key(texture::DEPTH)],
-                    );
-                    inputs.push(snapshot);
-                    prior_depth = Some(snapshot);
-                }
-                surfaces.before_feature(graph, depth, prior_depth);
-            }
-            let color = graph.next_version(color);
-            let resolved = topology
-                .feature_resolves(step)
-                .then(|| graph.next_version(prior_scene));
-            let next_depth = if read_only {
-                depth
-            } else {
-                graph.next_version(depth)
-            };
-            if needs.scene_lighting {
-                inputs.extend([atlas, ao].into_iter().flatten());
-            }
-            let (shared_reads, mut writes) = shared_plan.bindings(step, &shared);
-            inputs.extend(shared_reads);
-            let reads = with_feature_scratch(
-                graph,
-                view,
-                feature_stages[stage as usize],
-                has_csm,
-                &inputs,
-            );
-            writes.push(color.with_key(texture::COLOR));
-            writes.extend(resolved.map(|target| target.with_key(texture::RESOLVE_COLOR)));
-            if !read_only {
-                writes.push(next_depth);
-            }
-            graph.add_pass(PassId(name), step, &reads, &writes);
-            (color, next_depth, resolved.unwrap_or(color))
-        };
-    for (stage, needs) in [
-        ((BEFORE_TRANSPARENT, "3d.before_transparent"), before),
-        ((OPAQUE_COMPOSITE, "3d.opaque_composite"), composite),
-    ] {
-        if needs.active {
-            (mesh_color, raster_depth, scene_color) = plan_feature_layer(
-                graph,
-                stage,
-                &mut surfaces,
-                needs,
-                feature_scene_color,
-                (mesh_color, raster_depth),
-            );
-        }
-    }
-    let mut transparent_scene_color = if batches.uses_scene_color && color != opaque_color {
+    let transparent_scene_color = if batches.uses_scene_color && color != opaque_color {
         Some(color.with_key(texture::OPAQUE_COLOR))
     } else {
         scene_color_copy.filter(|_| batches.uses_scene_color)
     };
-    if steps.has_transparent_z_write {
-        let later = topology.later_transparent || steps.after_transparent;
-        let post_z_write_copy = (((steps.has_pre_oit_transparent || steps.sorted)
-            && batches.uses_scene_color)
-            || after.scene_color)
-            .then(|| snapshot(graph));
-        surfaces.before_feature(graph, raster_depth, None);
-        let (color, next_depth, scene, inputs, outputs) = layer(
-            graph,
-            TRANSPARENT,
-            (mesh_color, raster_depth),
-            later,
-            post_z_write_copy,
-        );
-        scene_color = scene;
-        graph.add_pass(
-            PassId("3d.transparent_z_write"),
-            TRANSPARENT_Z_WRITE,
-            &inputs,
-            &outputs,
-        );
-        mesh_color = color;
-        raster_depth = next_depth;
-        if let Some(post_copy) = post_z_write_copy {
-            copy_snapshot(
-                graph,
-                "3d.post_z_write_scene_color_copy",
-                mesh_color,
-                post_copy,
-            );
-            transparent_scene_color = Some(post_copy);
-            if after.scene_color {
-                feature_scene_color = Some(post_copy);
-            }
-        }
-    }
-    if steps.has_pre_oit_transparent {
-        let color = graph.next_version(mesh_color);
-        let (mut inputs, _) = shared_plan.bindings(TRANSPARENT, &shared);
-        inputs.extend([raster_depth, mesh_color]);
-        inputs.extend(transparent_scene_color);
-        inputs.extend(lighting_inputs.into_iter().flatten());
-        graph.add_pass(
-            PassId("3d.transparent_pre_oit"),
-            TRANSPARENT_PRE_OIT,
-            &inputs,
-            &[color.with_key(texture::COLOR)],
-        );
-        mesh_color = color;
-    }
-    if steps.weighted {
-        // Accumulate against the latest single-sample reverse-Z depth. Reuse this
-        // resolve for overlays and post effects when no later stage can write depth.
-        if multisampled && (!resolve_early || raster_depth != depth) {
-            let final_here = !steps.transmission_depth && !steps.after_transparent;
-            resolved_depth = plan_depth_resolve(
-                renderer,
-                graph,
-                raster_depth,
-                final_here && surface_depth,
-                final_here && publish_depth,
-                preserves_outside,
-            )?;
-            resolve_final &= !final_here;
-        }
-        let oit_depth = if multisampled {
-            resolved_depth
-        } else {
-            raster_depth
-        };
-        let accum = graph.transient(
-            texture::OIT_ACCUM,
-            PooledTextureDescriptor::target(extent, oit::ACCUM_FORMAT),
-        );
-        let reveal = graph.transient(
-            texture::OIT_REVEAL,
-            PooledTextureDescriptor::target(extent, oit::REVEAL_FORMAT),
-        );
-        let (mut inputs, _) = shared_plan.bindings(TRANSPARENT, &shared);
-        inputs.extend([oit_depth, mesh_color]);
-        inputs.extend(lighting_inputs.into_iter().flatten());
-        graph.add_pass(PassId("3d.oit_accum"), OIT_ACCUM, &inputs, &[accum, reveal]);
 
-        // Blend into the current raster attachment so refraction sees the composite
-        // and subsequent features retain their original multisample color and depth.
-        renderer.plan_step(Auxiliary::OitComposite(graph.format(), samples.count()));
-        let color = graph.next_version(mesh_color);
-        let resolve = (multisampled && !steps.sorted && !steps.after_transparent)
-            .then(|| graph.next_version(prior_scene));
-        let mut outputs = vec![color.with_key(texture::COLOR)];
-        outputs.extend(resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
-        graph.add_pass(
-            PassId("3d.oit_composite"),
-            OIT_COMPOSITE,
-            &[mesh_color, accum, reveal],
-            &outputs,
-        );
-        mesh_color = color;
-        scene_color = resolve.unwrap_or(color);
-    }
-    if steps.sorted {
-        let color = graph.next_version(mesh_color);
-        let resolves = topology.sorted_resolves();
-        scene_color = if resolves {
-            graph.next_version(prior_scene)
-        } else {
-            color
-        };
-        let (mut inputs, _) = shared_plan.bindings(TRANSPARENT, &shared);
-        inputs.extend([raster_depth, mesh_color]);
-        inputs.extend(transparent_scene_color);
-        inputs.extend(lighting_inputs.into_iter().flatten());
-        let mut outputs = vec![color.with_key(texture::COLOR)];
-        outputs.extend(resolves.then_some(scene_color.with_key(texture::RESOLVE_COLOR)));
-        if steps.transmission_depth {
-            surfaces.finish_features(renderer, mrt, graph, raster_depth);
-            raster_depth = graph.next_version(raster_depth);
-            outputs.push(raster_depth);
-            extend_surfaces(graph, &mut surfaces.handles, &mut inputs, &mut outputs);
-        }
-        let label = if batches.stock_transmission {
-            // One pair of scratch textures is reused between all ordered refraction layers.
-            if multisampled {
-                outputs.push(graph.transient(
-                    texture::TRANSMISSION_RESOLVE,
-                    PooledTextureDescriptor::target(extent, graph.format()),
-                ));
-            }
-            outputs.push(graph.transient(
-                texture::SCENE_COLOR_MIPS,
-                SceneColorMips::descriptor(view.viewport, graph.format()),
-            ));
-            "3d.scene_color_mips"
-        } else {
-            "3d.transparent"
-        };
-        graph.add_pass(PassId(label), TRANSPARENT, &inputs, &outputs);
-        mesh_color = color;
-    }
-    if steps.transmission_depth {
-        outlines(graph, raster_depth)?;
-    }
-    if steps.after_transparent {
-        // VFX reads the attached depth as a texture. Close that read-only pass before
-        // granting writable depth to features.
-        (_, raster_depth, scene_color) = plan_feature_layer(
-            graph,
-            (AFTER_TRANSPARENT, "3d.after_transparent"),
-            &mut surfaces,
-            after,
-            feature_scene_color,
-            (mesh_color, raster_depth),
-        );
-    }
-    surfaces.finish_features(renderer, mrt, graph, raster_depth);
-    graph.set_scene_color(scene_color);
+    let layers = RasterLayers {
+        mesh_color,
+        scene_color,
+        raster_depth,
+        scene_color_copy,
+        feature_scene_color,
+        surfaces,
+    };
+    let (raster_depth, resolved_depth, resolve_final) = planner.transparent(
+        graph,
+        layers,
+        depth,
+        resolved_depth,
+        resolve_final,
+        transparent_scene_color,
+    )?;
 
     if replay_velocity && raster_depth != boundary_depth {
         velocity_pass(
@@ -1273,3 +797,141 @@ pub(super) fn plan(
 }
 
 use super::{motion::Fullscreen, pso_delivery::Auxiliary};
+
+mod opaque;
+mod transparent;
+
+/// Inputs common to mesh passes within a single graph declaration. Handles cannot
+/// survive a fallback declaration, even when the topology is unchanged.
+struct ViewPlanner<'a> {
+    renderer: &'a Gpu3dPass,
+    view: &'a ExtractedView,
+    batches: &'a super::batch::ViewBatches,
+    topology: chains::ViewPlan3d,
+    shared_plan: &'a SharedPlan,
+    shared: &'a [(GraphResourceKey, GraphTextureHandle)],
+    prior_scene: GraphTextureHandle,
+    lighting_inputs: [Option<GraphTextureHandle>; 2],
+    surface_depth: bool,
+    publish_depth: bool,
+    replace_outline: bool,
+}
+
+struct RasterLayers {
+    mesh_color: GraphTextureHandle,
+    scene_color: GraphTextureHandle,
+    raster_depth: GraphTextureHandle,
+    scene_color_copy: Option<GraphTextureHandle>,
+    feature_scene_color: Option<GraphTextureHandle>,
+    surfaces: attachments::SurfaceLayers,
+}
+
+impl ViewPlanner<'_> {
+    fn multisampled(&self) -> bool {
+        self.topology.color.samples == MsaaSamples::X4
+    }
+
+    fn snapshot(&self, graph: &mut ViewGraph<'_>) -> GraphTextureHandle {
+        graph.transient(
+            texture::OPAQUE_COLOR,
+            PooledTextureDescriptor::target(graph.extent(), graph.format()),
+        )
+    }
+
+    fn copy_snapshot(
+        &self,
+        graph: &mut ViewGraph<'_>,
+        name: &'static str,
+        color: GraphTextureHandle,
+        dest: GraphTextureHandle,
+    ) {
+        if self.multisampled() {
+            return;
+        }
+        self.renderer
+            .plan_step(Auxiliary::Color(graph.format(), 1, None));
+        graph.add_pass(
+            PassId(name),
+            SCENE_COLOR_COPY,
+            &[color.with_key(texture::COPY_SOURCE)],
+            &[dest.with_key(texture::COPY_DESTINATION)],
+        );
+    }
+
+    fn lit_inputs(
+        &self,
+        step: ViewStepId,
+        depth: GraphTextureHandle,
+        color: GraphTextureHandle,
+        snapshot: Option<GraphTextureHandle>,
+    ) -> Vec<GraphTextureHandle> {
+        let (mut reads, _) = self.shared_plan.bindings(step, self.shared);
+        reads.extend([depth, color]);
+        reads.extend(snapshot);
+        reads.extend(self.lighting_inputs.into_iter().flatten());
+        reads
+    }
+
+    /// Advance both attachments together, resolving the last MSAA layer to the scene.
+    fn layer(
+        &self,
+        graph: &mut ViewGraph<'_>,
+        step: ViewStepId,
+        (color, depth): (GraphTextureHandle, GraphTextureHandle),
+        later: bool,
+        copy: Option<GraphTextureHandle>,
+    ) -> Layer {
+        let reads = self.lit_inputs(step, depth, color, None);
+        let multisampled = self.multisampled();
+        let color = graph.next_version(color);
+        let depth = graph.next_version(depth);
+        let mut writes = vec![color.with_key(texture::COLOR), depth];
+        let scene = if multisampled && !later {
+            graph.next_version(self.prior_scene)
+        } else {
+            color
+        };
+        if multisampled && let Some(resolve) = (!later).then_some(scene).or(copy) {
+            writes.push(resolve.with_key(texture::RESOLVE_COLOR));
+        }
+
+        Layer {
+            color,
+            depth,
+            scene,
+            reads,
+            writes,
+        }
+    }
+
+    fn outlines(
+        &self,
+        graph: &mut ViewGraph<'_>,
+        raster_depth: GraphTextureHandle,
+        scene_color_copy: Option<GraphTextureHandle>,
+    ) -> GpuResult {
+        let draw_depth = (graph.has_shared_transient_consumer(Outline3d::MASK_LABEL)
+            && !self.batches.outlines.is_empty())
+        .then_some(raster_depth);
+        if draw_depth.is_some() || self.replace_outline {
+            plan_outline(
+                self.renderer,
+                graph,
+                draw_depth,
+                scene_color_copy,
+                self.multisampled(),
+                self.replace_outline,
+            )
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Layer {
+    color: GraphTextureHandle,
+    depth: GraphTextureHandle,
+    scene: GraphTextureHandle,
+    reads: Vec<GraphTextureHandle>,
+    writes: Vec<GraphTextureHandle>,
+}

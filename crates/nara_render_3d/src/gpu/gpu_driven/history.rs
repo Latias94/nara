@@ -15,6 +15,7 @@ pub(super) struct HistoryKey {
 pub(super) struct History {
     pub(super) key: HistoryKey,
     pub(super) clip: Mat4,
+    pub(super) origin: Vec3,
     pub(super) basis: [f64; 3],
 }
 
@@ -25,15 +26,22 @@ pub(super) struct TemporalHistory {
 }
 
 impl TemporalHistory {
-    pub(super) fn previous_clip(&self, key: HistoryKey, basis: [f64; 3]) -> Option<Mat4> {
+    pub(super) fn previous_clip(
+        &self,
+        origin: Vec3,
+        key: HistoryKey,
+        basis: [f64; 3],
+    ) -> Option<Mat4> {
         self.previous
             .filter(|history| history.key == key)
             .map(|history| {
                 let mut clip = history.clip;
-                if basis != history.basis {
-                    let [x, y, z] = std::array::from_fn(|axis| basis[axis] - history.basis[axis]);
-                    let delta = Vec4::W.as_dvec4().with_x(x).with_y(y).with_z(z);
-                    clip.w_axis = (clip.as_dmat4() * delta).as_vec4();
+                if origin != history.origin || basis != history.basis {
+                    let mut delta = origin.as_dvec3() - history.origin.as_dvec3();
+                    for axis in 0..3 {
+                        delta[axis] += basis[axis] - history.basis[axis];
+                    }
+                    clip.w_axis = (clip.as_dmat4() * delta.extend(1.0)).as_vec4();
                 }
                 clip
             })

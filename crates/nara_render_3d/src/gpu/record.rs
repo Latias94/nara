@@ -24,6 +24,10 @@ use super::{
     set_viewport,
 };
 
+mod auxiliary;
+mod mesh_passes;
+#[cfg(not(target_family = "wasm"))]
+use mesh_passes::{eligible_depth, record_camera_depth};
 impl Gpu3dPass {
     pub(super) fn record_pre_visibility(
         &mut self,
@@ -107,123 +111,23 @@ impl Gpu3dPass {
         if step == schedule::FEATURE_SCRATCH {
             return Ok(());
         }
-        let capture = self.target_captures.for_recording(context.frame.target())?;
+        let selected = self
+            .target_captures
+            .for_recording(context.frame.target())?
+            .selected;
         let metadata = self.prepare_view_metadata(context, view)?;
         let temporal = metadata.temporal;
-        if step == schedule::AUTO_EXPOSURE {
-            let settings = capture.scene.views.get(&view.id);
-            let color = pass.read(GraphResourceKey::SCENE_COLOR)?;
-            if let Some(exposure) = settings.and_then(|settings| settings.auto_exposure) {
-                context.record_scope("3d.auto_exposure", |context| {
-                    self.device_data(context.gpu_context())?
-                        .auto_exposure
-                        .get_or_insert_with(|| {
-                            auto_exposure::Exposure::new(context.device, context.pipeline_cache())
-                        })
-                        .record(context, view, color, temporal, exposure)
-                })?;
-            }
+
+        if self.record_early(context, view, step, pass, temporal)? {
             return Ok(());
         }
-        if matches!(
-            step,
-            schedule::VIEW_METADATA | schedule::CLEAR | schedule::CLEAR_VIEWPORT
-        ) {
-            self.mesh_presentation
-                .record(context.frame, view.id, &self.scene.instances, None);
-            if step == schedule::VIEW_METADATA {
-                return Ok(());
-            }
-            let target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
-            if step == schedule::CLEAR {
-                begin_color_pass(context, target.view, "nara_3d_clear", color_load(view.load));
-                return Ok(());
-            }
-            let Some(color) = view.load.clear_color() else {
-                return Ok(());
-            };
-            self.device_data(context.gpu_context())?;
-            let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            let preserve_outside = pass.has_read(GraphResourceKey::SCENE_COLOR);
-            return gpu.raster_msaa(context.device).clear_viewport_color(
-                context,
-                target,
-                view.viewport,
-                color,
-                preserve_outside,
-                self.frame,
-            );
-        }
-        if step == schedule::DEPTH_COPY {
-            let source = pass
-                .read(texture::DEPTH)?
-                .texture
-                .ok_or(WgpuRenderError::DeviceLost)?;
-            let target = pass
-                .write(texture::DEPTH)?
-                .texture
-                .ok_or(WgpuRenderError::DeviceLost)?;
-            context.encoder.copy_texture_to_texture(
-                source.as_image_copy(),
-                target.as_image_copy(),
-                source.size(),
-            );
-            return Ok(());
-        }
-        if !capture.selected {
-            self.device_data(context.gpu_context())?;
-            let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            gpu.ibl
-                .pin_batch(context.device, self.target_captures.scenes());
-            let capture = self.target_captures.active_mut();
-            let scene = self.scene.view(&capture.scene);
-            let mut requests = capture.material_requests.borrow_mut();
-            gpu.pipelines.probe_demands(requests.probes.drain());
-            requests.finish(&scene);
-            let mut fallback = gpu.pipelines.select_groups(
-                &requests,
-                &mut capture.selection,
-                &scene,
-                context,
-                &mut gpu.images,
-                self.frame,
-            );
-            gpu.images.prepare_bindless(
-                context,
-                &self.scene.instances.materials,
-                &mut capture.scene.bindless,
-                gpu.pipelines.material_lean_bindless_layout.as_ref(),
-                self.frame,
-            )?;
-            if capture.scene.bindless.rebatch
-                && let Some(concrete) = &requests.concrete
-            {
-                fallback.extend(concrete.bindful_fallbacks());
-            }
-            drop(requests);
-            if !fallback.is_empty() {
-                self.prepare_fallbacks(context.gpu_context(), fallback)?;
-            }
-            let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            let capture = self.target_captures.active_mut();
-            let scene = self.scene.view(&capture.scene);
-            capture
-                .draws
-                .select_materials(&scene, Some(&self.driven.pool), |entity, material| {
-                    gpu.pipelines.frame_material(entity, material)
-                });
-            super::gpu_driven::record_counts(
-                &mut self.driven,
-                context.frame,
-                &capture.draws,
-                &scene,
-            );
-            capture.selected = true;
+        if !selected {
+            self.select_target_materials(context)?;
         }
         self.prepare_skinning(context)?;
         let history = &self.motion.history;
         let previous = history.previous(context.frame, view, temporal);
-        let gpu = self.gpu.as_mut().expect("3D device prepared");
+        let gpu = self.gpu.as_mut().required("missing 3D device data")?;
         gpu.pre_skin.history_matches = previous.is_some_and(|sample| {
             sample.frame.is_some() && sample.frame == history.submitted_frame
         });
@@ -351,8 +255,7 @@ impl Gpu3dPass {
             view,
             camera_origin_exempt: settings.is_some_and(|settings| settings.camera_origin_exempt),
             frame_context: &metadata,
-            raster_relative_world_to_clip: jitter
-                .raster_clip(batches.camera.relative_clip(metadata.camera_position)),
+            raster_relative_world_to_clip: jitter.raster_clip(batches.cull.clip),
             prev_raster_relative_world_to_clip: nara_core::Mat4::from_translation(
                 jitter.previous_ndc.extend(0.0),
             ) * temporal.prev_relative_world_to_clip,
@@ -562,200 +465,21 @@ impl Gpu3dPass {
             return Ok(());
         }
 
-        match step {
-            schedule::OIT_COMPOSITE => {
-                gpu.oit.record(
-                    context,
-                    view.viewport,
-                    (
-                        pass.read(texture::OIT_ACCUM)?,
-                        pass.read(texture::OIT_REVEAL)?,
-                    ),
-                    (
-                        pass.write(texture::COLOR)?.target,
-                        output(texture::RESOLVE_COLOR)?,
-                    ),
-                    samples.count(),
-                );
-                return Ok(());
-            }
-            schedule::CULL_MAIN => {
-                return super::gpu_driven::cull_main(
-                    &mut self.driven,
-                    context,
-                    (view, samples),
-                    (
-                        batches,
-                        &self.scene.view(&capture.scene),
-                        &capture.draws.instances,
-                    ),
-                    &mut gpu.vertex_scratch,
-                );
-            }
-            schedule::CULL_RECOVER | schedule::DEPTH_RECOVER | schedule::HIZ_HISTORY
-                if !self.driven.has_previous(context, view.id) =>
-            {
-                return Ok(());
-            }
-            schedule::CULL_RECOVER => return self.driven.recover(context, view.id),
-            schedule::HIZ_PASS_ONE | schedule::HIZ_HISTORY => {
-                let depth = pass.read(texture::DEPTH)?;
-                let input = (depth.target, depth.allocation_id);
-                return self
-                    .driven
-                    .record_hiz(context, view.id, input, samples == MsaaSamples::X4);
-            }
-            schedule::GTAO | schedule::GTAO_BLUR => {
-                context.insert_debug_marker("3d.gtao");
-                let pipelines = gpu.gtao.get_or_insert_with(|| {
-                    GtaoPipelines::new(context.device, context.pipeline_cache())
-                });
-                let depth_res = pass.read(texture::DEPTH)?;
-                let depth = depth_res.target;
-                let depth_alloc = depth_res.allocation_id;
-                let output = pass
-                    .write(if step == schedule::GTAO {
-                        texture::GTAO_RAW
-                    } else {
-                        texture::GTAO
-                    })?
-                    .target;
-                return if step == schedule::GTAO {
-                    let fallback = gpu
-                        .screen_fallbacks
-                        .get_or_insert_with(|| crate::ScreenLightingFallbacks::for_pass(context));
-                    let (admission, evaluation) = pipelines.evaluate(
-                        context,
-                        (view, jitter, temporal),
-                        (
-                            settings.and_then(|settings| settings.gtao),
-                            settings.and_then(|settings| settings.ssil),
-                        ),
-                        (depth, depth_alloc, output),
-                        &fallback.indirect,
-                    )?;
-                    plan.recording.gtao = Some(evaluation);
-                    if let Some(status) = self.gi.pending.get_mut(&view.id) {
-                        status.ssil_active = admission == SsilHistoryAdmission::Reserved;
-                        if admission == SsilHistoryAdmission::Exhausted {
-                            status.degrade(crate::Gi3dIssue::SsilHistoryExhausted);
-                        }
-                    }
-                    Ok(())
-                } else {
-                    let raw_res = pass.read(texture::GTAO_RAW)?;
-                    pipelines.blur(
-                        context,
-                        view,
-                        (depth, depth_alloc),
-                        (raw_res.target, raw_res.allocation_id),
-                        output,
-                        plan.recording
-                            .gtao
-                            .take()
-                            .required("3D GTAO blur requires evaluation of the same view")?,
-                    )
-                };
-            }
-            schedule::OPAQUE_HISTORY => {
-                let fallback = gpu
-                    .screen_fallbacks
-                    .get_or_insert_with(|| crate::ScreenLightingFallbacks::for_pass(context));
-                let pipelines = gpu.gtao.get_or_insert_with(|| {
-                    GtaoPipelines::new(context.device, context.pipeline_cache())
-                });
-                return pipelines.capture(
-                    context,
-                    view,
-                    OpaqueHistoryInputs {
-                        depth: pass.read(texture::DEPTH)?,
-                        opaque_color: pass.read(texture::OPAQUE_COLOR)?,
-                        indirect: input(texture::GTAO)?,
-                    },
-                    feature_base.fog_uniform[4][3],
-                    &fallback.indirect,
-                );
-            }
-            schedule::IBL_BAKE => {
-                let scratch = pass
-                    .write(texture::ENVIRONMENT_BAKE)?
-                    .texture
-                    .ok_or(WgpuRenderError::DeviceLost)?;
-                let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
-                return gpu
-                    .ibl
-                    .bake_environments(context, scratch, environments, |id| {
-                        capture.scene.camera_environment(id)
-                    });
-            }
-            schedule::SSR_DELTA => return gpu.apply_ssr_delta(context, view, pass),
-            schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
-                let source = pass.read(texture::COPY_SOURCE)?;
-                return gpu.raster_msaa(context.device).copy_color_with_allocation(
-                    context,
-                    (source.target, source.allocation_id),
-                    pass.write(texture::COPY_DESTINATION)?.target,
-                    if step == schedule::MSAA_SEED { 4 } else { 1 },
-                    self.frame,
-                );
-            }
-            schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
-                gpu.raster_msaa(context.device).resolve_depth(
-                    context,
-                    pass.read(texture::DEPTH)?,
-                    pass.write(texture::DEPTH)?.target,
-                    step == schedule::DEPTH_RESOLVE_LOAD,
-                );
-                return Ok(());
-            }
-            schedule::FEATURE_DEPTH_SURFACES => {
-                return gpu.normal.feature_surfaces(
-                    context,
-                    (view, jitter),
-                    FeatureSurfaceInputs {
-                        depth: pass.read(texture::DEPTH)?,
-                        prior_depth: pass.read(texture::DEPTH_SNAPSHOT)?,
-                        normal: output(texture::NORMAL)?,
-                        velocity: output(texture::VELOCITY)?,
-                        motion: plan
-                            .recording
-                            .motion
-                            .get_mut()
-                            .as_ref()
-                            .map(|geometry| (geometry.view(), geometry.residency())),
-                    },
-                );
-            }
-            schedule::NORMAL | schedule::NORMAL_LOAD => {
-                return gpu.normal.record(
-                    context,
-                    (view, jitter),
-                    (
-                        pass.read(texture::DEPTH)?,
-                        pass.write(texture::NORMAL)?.target,
-                    ),
-                    step == schedule::NORMAL_LOAD,
-                );
-            }
-            schedule::SSR_RESOLVE | schedule::SHADING_NORMALS_RESOLVE => {
-                let output = if step == schedule::SSR_RESOLVE {
-                    SurfaceReplay::Reflectance
-                } else {
-                    SurfaceReplay::Normals
-                };
-                return gpu.resolve_surface_replay(context, view, pass, output);
-            }
-            schedule::OUTLINE_CLEAR => {
-                gpu.raster_msaa(context.device).clear_outline(
-                    context,
-                    pass.write(texture::OUTLINE)?.target,
-                    view.viewport,
-                );
-                return Ok(());
-            }
-            _ => {}
+        let auxiliary = auxiliary::AuxiliaryPass {
+            gpu,
+            driven: &mut self.driven,
+            gi: &mut self.gi,
+            scene: self.scene.view(&capture.scene),
+            batches,
+            draw_indices: &capture.draws.instances,
+            recording: &mut plan.recording,
+            feature_base,
+            jitter,
+            frame: self.frame,
+        };
+        if auxiliary.record(context, step, pass)? {
+            return Ok(());
         }
-
         let depth_clear = (step == schedule::DEPTH_LOAD).then(|| {
             gpu.raster_msaa(context.device)
                 .depth_clear(context.device)
@@ -832,9 +556,10 @@ impl Gpu3dPass {
                         .view(id)
                         .is_ok_and(|other_batches| eligible_depth(other_batches, &other.topology))
             });
-        let plan = plans.get_mut(&view.id).expect("planned view");
+        let plan = plans.get_mut(&view.id).required("missing 3D view plan")?;
         let scene = self.scene.view(&capture.scene);
         let record = ViewRecord {
+            raster_clip: feature_base.raster_relative_world_to_clip,
             indirect: None,
             pool: None,
             csm: None,
@@ -864,21 +589,9 @@ impl Gpu3dPass {
                 &mut self.csm,
             );
         }
-        let indirect = (topology.steps.indirect
-            && matches!(
-                step,
-                schedule::DEPTH
-                    | schedule::DEPTH_LOAD
-                    | schedule::DEPTH_RECOVER
-                    | schedule::OPAQUE
-                    | schedule::MTOON_OUTLINE
-                    | schedule::MOTION_OPAQUE
-                    | schedule::MOTION
-                    | schedule::REFLECTANCE
-                    | schedule::SHADING_NORMALS
-            ))
-        .then(|| self.driven.indirect(context, view.id))
-        .transpose()?;
+        let indirect = (topology.steps.indirect && mesh_passes::uses_indirect(step))
+            .then(|| self.driven.indirect(context, view.id))
+            .transpose()?;
         let record = ViewRecord {
             indirect,
             pool: self.driven.cull_limits().map(|_| &self.driven.pool),
@@ -967,34 +680,7 @@ impl Gpu3dPass {
             | schedule::TRANSPARENT_PRE_OIT
             | schedule::OIT_ACCUM => gpu.record_color_step(context, record, pass, step),
             schedule::TRANSPARENT => {
-                let effects = if let Some(effects) = &mut self.effects
-                    && topology.steps.transparency_effects
-                {
-                    let depth = pass.read(texture::DEPTH)?;
-                    let key = super::pipeline::PbrViewLayoutKey::LIT;
-                    let mut color = record.recording.color.borrow_mut();
-                    let group = if batches.effect_lighting {
-                        let bindings = color.as_mut().required("missing transparent lighting")?;
-                        bindings.ensure_lit(context, &gpu.pipelines, data, view.id)?;
-                        Some(bindings.groups.get(key)?)
-                    } else {
-                        None
-                    };
-                    effects.prepare_transparency(
-                        context,
-                        EffectView3d {
-                            scene_lighting_layout: group.map(|_| gpu.pipelines.view_layout(key)),
-                            scene_lighting_group: group,
-                            ..effect_view
-                        },
-                        pass.write(texture::COLOR)?.target,
-                        depth.target,
-                        depth.allocation_id,
-                    )?
-                } else {
-                    None
-                };
-                gpu.record_transparent(context, record, pass, effects)
+                record.draw_transparent(gpu, context, pass, &mut self.effects, effect_view)
             }
             _ => Err(WgpuRenderError::InvalidTarget("unknown 3D graph step")),
         }
@@ -1035,211 +721,6 @@ pub(super) fn add_draw_stats(
     total.mesh_page_binds += delta.mesh_page_binds;
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn eligible_depth(
-    batches: &super::batch::ViewBatches,
-    plan: &schedule::chains::ViewPlan3d,
-) -> bool {
-    !plan.steps.feature_depth
-        && !plan.steps.indirect
-        && plan.steps.empty_step.is_none()
-        && batches.shading != crate::CameraShading3d::Wireframe
-        && batches.opaque().len() >= 16
-}
-
-/// Freeze the direct depth replay after pipeline selection and uploads. Other
-/// camera steps may now reuse the owner's command scratch and change lighting.
-#[cfg(not(target_family = "wasm"))]
-fn record_camera_depth(
-    gpu: &mut super::DeviceData,
-    context: &mut RenderPassContext<'_>,
-    record: ViewRecord<'_>,
-    graph: ViewPassResources<'_>,
-    clear: Option<wgpu::RenderPipeline>,
-    stats: std::sync::Arc<std::sync::OnceLock<super::MaterialSubmissionStats>>,
-) -> GpuResult {
-    let batches = record.batches.opaque();
-    let groups = gpu.prepare_camera_replay(
-        context,
-        record,
-        batches,
-        super::DrawPass::Depth(record.samples, false),
-        (None, None),
-    )?;
-    let depth = graph.write(texture::DEPTH)?.target.view.clone();
-    let viewport = record.view.viewport;
-    let geometry = record.data.geometry.clone();
-    let commands = std::mem::take(&mut gpu.commands);
-    let meshes: Vec<_> = batches
-        .iter()
-        .map(|batch| {
-            (
-                record.scene.instances.draws[batch.draw].mesh.0.clone(),
-                batch.instances.clone(),
-            )
-        })
-        .collect();
-    graph.record_view_commands(
-        context,
-        "3d.depth",
-        2,
-        commands.len(),
-        dispatch_commands,
-        move |encoder| {
-            let load = if clear.is_some() {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(0.)
-            };
-            let mut pass =
-                begin_depth_pass_with_load(encoder, "nara_3d_depth_prepass", &depth, load);
-            set_viewport(&mut pass, viewport);
-            let mut draws = 0;
-            if let Some(clear) = clear {
-                pass.set_pipeline(&clear);
-                pass.draw(0..3, 0..1);
-                draws += 1;
-            }
-            pass.set_bind_group(1, geometry.as_ref(), &[]);
-            let mut state = super::draw::DrawState::default();
-            let mut bound = None;
-            for command in &commands {
-                if bound != Some(command.view) {
-                    pass.set_bind_group(0, groups.get(command.view)?, &[]);
-                    bound = Some(command.view);
-                }
-                let (mesh, instances) = &meshes[command.batch];
-                for (command, instances) in command.direct_commands(instances.clone()) {
-                    if !command.bind_mesh_level(&mut state, &mut pass, 0, None) {
-                        continue;
-                    }
-                    for range in nara_render_core::gpu::mesh_asset::index_ranges(mesh) {
-                        pass.draw_indexed(range, 0, instances.clone());
-                        state.stats.direct_draw_calls += 1;
-                        draws += 1;
-                    }
-                }
-            }
-            stats.set(state.stats).expect("single depth replay");
-            Ok(draws)
-        },
-    )
-}
-
 #[cfg(all(test, not(target_family = "wasm")))]
-#[test]
-fn parallel_camera_depth_and_cascades_match_serial_draw_stats() {
-    use crate::{CameraProjection, DirectionalLight, Mesh3d, ShadowConfig3d, geometry};
-    use nara_core::{Color, Mat4, Vec3};
-    use nara_ecs::{Schedule, World};
-    use nara_render_core::{
-        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
-        RenderLayerMask, RenderTarget, RenderViewId, ViewPipelineId, ViewportRect,
-        build_image_render_frame_packet,
-        gpu::{GpuContext, RenderInput, Renderer},
-    };
-    use nara_render_settings::{
-        GpuDrivenConfig, GpuDrivenMode, RenderThreadingConfig, RenderThreadingMode,
-    };
-    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
-
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::NOOP;
-    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
-    descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
-    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
-    let mut world = World::new();
-    world.insert_resource(GpuDrivenConfig {
-        mode: GpuDrivenMode::CpuDirect,
-        ..Default::default()
-    });
-    world.insert_resource(ShadowConfig3d {
-        cascade_resolution: 128,
-        ..Default::default()
-    });
-    world.spawn((
-        DirectionalLight {
-            shadows_enabled: true,
-            ..Default::default()
-        },
-        Transform::default(),
-    ));
-    // Distinct meshes keep the commands separate after instance batching.
-    for i in 0..48 {
-        world.spawn((
-            Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.1 + i as f32 * 0.001)).unwrap()),
-            Transform::from_translation(Vec3::new(0., 0., -1. - (i % 14) as f32)),
-        ));
-    }
-    let extent = Extent2d::new(32, 32).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let image = image.with_post_process_mode(nara_render_core::PostProcessMode::Disabled);
-    let viewport = ViewportRect::from_extent(extent).unwrap();
-    let mut views = ExtractedViews::default();
-    let target = RenderTarget::Image(image.image());
-    for order in 0..2 {
-        let mapping = CameraProjection::Orthographic {
-            zoom: 1.,
-            height: 3.2,
-            near: 0.25,
-            far: 16.,
-        }
-        .view_mapping(Mat4::IDENTITY, viewport)
-        .unwrap();
-        views.push(ExtractedView::from_camera(
-            RenderViewId::try_acquire().unwrap(),
-            world.spawn_empty().id(),
-            RenderLayerMask::DEFAULT,
-            target,
-            viewport,
-            mapping,
-            order,
-            (order == 0).then_some(Color::BLACK),
-        ));
-    }
-    register_spatial(&mut world);
-    let mut spatial = Schedule::default();
-    spatial.add_systems(propagate_spatial);
-    spatial.run(&mut world);
-    let packet = build_image_render_frame_packet(
-        RenderFrameSourceGeneration::try_acquire().unwrap(),
-        1,
-        &views,
-        image,
-    )
-    .unwrap()
-    .unwrap();
-    let pipeline = ViewPipelineId::RENDER_3D;
-    let mut render = |mode| {
-        world.insert_resource(RenderThreadingConfig::new(mode));
-        let mut renderer = Renderer::new(gpu.clone());
-        renderer
-            .passes_mut()
-            .register_view_pass(pipeline, Gpu3dPass::default())
-            .unwrap();
-        let input = RenderInput::capture(&world, packet.clone());
-        let (_, report) = renderer.render_to_image(&world, &input).unwrap();
-        renderer.poll_gpu().unwrap();
-        renderer.check_errors().unwrap();
-        assert_eq!(report.threading_status.effective, mode);
-        if mode == RenderThreadingMode::SameFrameParallel {
-            assert_eq!(
-                report.threading_status.parallel_encoders,
-                2 * (super::shadows::CASCADE_COUNT as u32 + 1)
-            );
-        }
-        let pass = renderer
-            .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(pipeline)
-            .unwrap();
-        let stats: Vec<_> = packet
-            .views()
-            .iter()
-            .map(|view| pass.view_submission_stats(target, view.id).unwrap())
-            .collect();
-        (report.draw_calls(packet.target()), stats, report.work)
-    };
-    let serial = render(RenderThreadingMode::SingleThreaded);
-    let parallel = render(RenderThreadingMode::SameFrameParallel);
-    assert_eq!(parallel, serial);
-}
+#[path = "../../tests/unit/gpu/parallel_replay.rs"]
+mod parallel_replay;

@@ -37,6 +37,16 @@ use super::{
     morph::MorphFrame,
 };
 
+mod deformation;
+mod material_key;
+mod pod;
+use deformation::{Deformation, has_deformation};
+use material_key::DescriptorShaders;
+pub(super) use material_key::{MaterialId, MaterialVariantKey};
+pub(super) use pod::{DrawAppearance, DrawData, pack_outline_color};
+use pod::{
+    NO_DECAL_RECEIVER, NO_SHADOW_RECEIVER, REFLECTED_SKIN, REFLECTED_TRANSFORM, USES_SCENE_COLOR,
+};
 mod lightmap;
 mod materials;
 mod multi;
@@ -58,60 +68,12 @@ use multi::{MultiExtractor, MultiSource};
 #[path = "../../tests/unit/extract/gpu/instances/tests.rs"]
 mod tests;
 
-const REFLECTED_TRANSFORM: u32 = 1 << 1;
-const REFLECTED_SKIN: u32 = 1 << 3;
-const NO_DECAL_RECEIVER: u32 = 1 << 6;
-const NO_SHADOW_RECEIVER: u32 = 1 << 4;
-const USES_SCENE_COLOR: u32 = 1 << 5;
-
 type LodQuery = (
     EntityRef<'static>,
     Ref<'static, LodGroup3d>,
     &'static GlobalTransform,
     &'static InheritedVisibility,
 );
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct DrawData {
-    // Position transform stores three rows with the last row implicitly (0, 0, 0, 1).
-    world_from_local_rows: [[f32; 4]; 3],
-    // Inverse-transpose columns in xyz and the position translation residual in w.
-    local_from_world_rows: [[f32; 4]; 3],
-    pub(super) skin_offset: u32,
-    pub(super) skin_count: u32,
-    surface_index: u32,
-    flags: u32,
-    // The fourth lane stores the signed LOD dither threshold.
-    pub(super) morph: [u32; 4],
-    pub(super) lightmap_uv_rect: [f32; 4],
-    pub(super) lightmap_meta: [u32; 3],
-    outline_color: u32,
-    pub(super) shadowmask_lights: [[u32; 4]; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct DrawAppearance {
-    pub(super) custom: [u32; 4],
-    pub(super) instance_color: [f32; 4],
-}
-
-impl PartialEq for DrawAppearance {
-    fn eq(&self, other: &Self) -> bool {
-        self.custom == other.custom
-            && self.instance_color.map(f32::to_bits) == other.instance_color.map(f32::to_bits)
-    }
-}
-
-impl DrawAppearance {
-    fn new(custom: Vec4, color: Vec4) -> Self {
-        Self {
-            custom: custom.to_array().map(f32::to_bits),
-            instance_color: color.to_array(),
-        }
-    }
-}
 
 /// Work in the latest instance extraction. Slot and bounds counts cover MultiMesh3d
 /// hosts. Bytes count actual writes to the two shared buffers, including ordinary draws,
@@ -127,56 +89,6 @@ pub struct MultiMesh3dUpdateMetrics {
     /// CPU writes of previous poses, joint palettes and morph weights across all motion views.
     /// Excludes camera uniforms, padding, empty bindings and GPU copies.
     pub motion_upload_bytes: usize,
-}
-
-impl DrawData {
-    pub(super) fn skin_flags(self) -> u32 {
-        self.flags & REFLECTED_SKIN
-    }
-
-    pub(super) fn bake_deformation(&mut self) {
-        self.skin_count = 0;
-        self.morph[2] = 0;
-        self.flags &= !REFLECTED_SKIN;
-    }
-
-    #[cfg(test)]
-    pub(super) fn occlusion_loss(self) -> u16 {
-        (self.flags >> 16) as u16
-    }
-
-    fn translation_low(&self) -> Vec3 {
-        Vec3::from_array(self.local_from_world_rows.map(|column| column[3]))
-    }
-
-    pub(super) fn lod_fade(self) -> f32 {
-        f32::from_bits(self.morph[3])
-    }
-
-    pub(super) fn from_transform(transform: Affine3A, translation_low: Vec3) -> Option<Self> {
-        let model = Mat4::from(transform);
-        let determinant = model.determinant();
-        if !transform.translation.is_finite() || !determinant.is_finite() || determinant == 0.0 {
-            return None;
-        }
-        let mut normal = model.inverse().transpose();
-        normal.x_axis.w = translation_low.x;
-        normal.y_axis.w = translation_low.y;
-        normal.z_axis.w = translation_low.z;
-        normal.is_finite().then(|| Self {
-            world_from_local_rows: *model
-                .transpose()
-                .to_cols_array_2d()
-                .first_chunk()
-                .expect("three affine rows"),
-            local_from_world_rows: *normal
-                .to_cols_array_2d()
-                .first_chunk()
-                .expect("three affine rows"),
-            flags: u32::from(determinant < 0.0) * REFLECTED_TRANSFORM,
-            ..Self::zeroed()
-        })
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,26 +137,57 @@ impl Draw {
         self.lightmap.is_some() || self.unresolved_lightmap
     }
 
-    pub(super) fn effective_bounds(&self, clip: Mat4, camera_forward: Vec3) -> Option<Aabb3d> {
-        let bounds = self.bounds?;
+    pub(super) fn effective_bounds(
+        &self,
+        cull: &super::batch::RelativeViewCull,
+        forward: Vec3,
+    ) -> Option<Aabb3d> {
         screen_outline_bounds(
-            bounds,
-            clip,
-            camera_forward,
+            cull.relative(self.bounds?)?,
+            cull.clip,
+            forward,
             self.route.screen_outline_width,
         )
     }
+
+    /// Preserve outward rounding when a consumer needs absolute bounds.
+    pub(super) fn world_bounds(
+        &self,
+        cull: &super::batch::RelativeViewCull,
+        forward: Vec3,
+    ) -> Option<Aabb3d> {
+        let bounds = self.bounds?;
+        if self.route.screen_outline_width <= 0. {
+            return Some(bounds);
+        }
+        let padding = screen_outline_padding(
+            cull.relative(bounds)?,
+            cull.clip,
+            forward,
+            self.route.screen_outline_width,
+        )?;
+        pad_vertex_bounds(bounds, padding)
+    }
 }
 
-/// Conservatively expands world bounds for MToon `ScreenCoordinates` outline extrusion.
 pub(super) fn screen_outline_bounds(
     bounds: Aabb3d,
     clip: Mat4,
     camera_forward: Vec3,
     screen_width: f32,
 ) -> Option<Aabb3d> {
-    if !(screen_width.is_finite() && screen_width > 0.0) {
-        return Some(bounds);
+    let padding = screen_outline_padding(bounds, clip, camera_forward, screen_width)?;
+    pad_vertex_bounds(bounds, padding)
+}
+
+fn screen_outline_padding(
+    bounds: Aabb3d,
+    clip: Mat4,
+    camera_forward: Vec3,
+    screen_width: f32,
+) -> Option<f32> {
+    if !(screen_width.is_finite() && screen_width > 0.) {
+        return Some(0.);
     }
     let cam_fwd = camera_forward.normalize_or(Vec3::NEG_Z);
     let raw_up = Vec3::new(clip.x_axis.y, clip.y_axis.y, clip.z_axis.y);
@@ -264,10 +207,7 @@ pub(super) fn screen_outline_bounds(
     // Match `shaders/mtoon/mesh.wesl`: NDC extrusion is `2.0 * width` vertically and
     // `2.0 * width / aspect` horizontally (equal world displacement), plus a small safety margin.
     let padding = (2.0 * screen_width * max_w / view_y_scale) * 1.05;
-    if !padding.is_finite() {
-        return None;
-    }
-    pad_vertex_bounds(bounds, padding)
+    padding.is_finite().then_some(padding)
 }
 
 pub(super) fn pad_vertex_bounds(bounds: Aabb3d, padding: f32) -> Option<Aabb3d> {
@@ -335,6 +275,8 @@ struct Host {
     material_id: MaterialId,
     material: materials::MaterialKey,
     has_custom_shader: bool,
+    live_targets: bool,
+    animated_mtoon_uv: bool,
     detail_tier: MaterialLayoutTier,
     route: MaterialRoute,
     lightmap: Option<DrawLightmap>,
@@ -346,23 +288,10 @@ struct Host {
     no_decal_receiver: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Deformation {
-    skin_offset: u32,
-    skin_count: u32,
-    winding: SkinWinding,
-    morph: [u32; 4],
-    bounds: Option<Aabb3d>,
-}
-
 fn store_revision<T: Asset>(world: &World) -> Option<AssetSlotRevision> {
     world
         .get_resource::<Assets<T>>()
         .map(Assets::store_revision)
-}
-
-fn has_deformation(mesh: &MeshAsset) -> bool {
-    mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty()
 }
 
 #[derive(Default)]
@@ -410,21 +339,47 @@ pub(super) struct InstanceTable {
     pub(super) capacity_error: Option<&'static str>,
 }
 
-pub(super) fn pack_outline_color(color: Color) -> u32 {
-    let bytes = [color.r, color.g, color.b, color.a]
-        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
-    if bytes[3] == 0 {
-        0
-    } else {
-        u32::from_le_bytes(bytes)
-    }
-}
-
 pub(super) fn coverage_alpha(alpha: PsoAlphaMode, stock_transmission: bool) -> PsoAlphaMode {
     if alpha == PsoAlphaMode::Opaque && stock_transmission {
         PsoAlphaMode::Mask
     } else {
         alpha
+    }
+}
+
+struct StaticCaster<'a> {
+    mobility: Option<ShadowMobility3d>,
+    disabled: bool,
+    mesh: &'a MeshAsset,
+    dithered: bool,
+    lod_group: bool,
+    skinned_multi: bool,
+}
+
+fn static_shadow_eligibility(
+    flags: StaticCaster<'_>,
+    alpha: PsoAlphaMode,
+    has_custom: bool,
+    live_targets: bool,
+    animated_mtoon_uv: bool,
+) -> bool {
+    if flags.disabled
+        || flags.mesh.topology() != MeshTopology::TriangleList
+        || flags.dithered
+        || flags.lod_group
+        || flags.skinned_multi
+        || flags.mesh.attributes().skin.is_some()
+        || !flags.mesh.morph_targets().is_empty()
+        || alpha.blend().is_some()
+        || live_targets
+        || animated_mtoon_uv
+    {
+        return false;
+    }
+    match flags.mobility {
+        Some(ShadowMobility3d::Dynamic) => false,
+        Some(ShadowMobility3d::Static) => true,
+        None => !has_custom && alpha == PsoAlphaMode::Opaque,
     }
 }
 
@@ -440,34 +395,25 @@ impl InstanceTable {
 
     /// Returns whether `draw` qualifies for cached static directional shadow cascade pages.
     pub(super) fn is_static_shadow_caster(&self, draw: &Draw) -> bool {
-        if !self.casts_shadow(draw) {
-            return false;
-        }
-        if draw.shadow_mobility == Some(ShadowMobility3d::Dynamic) {
-            return false;
-        }
-        if draw.dithered
-            || draw.lod_group
-            || draw.mesh.0.attributes().skin.is_some()
-            || !draw.mesh.0.morph_targets().is_empty()
-            || draw.multi.is_some_and(|m| m.skinned)
-        {
-            return false;
-        }
         let material = self.materials.get(draw.material);
-        let alpha = coverage_alpha(material.alpha, draw.route.stock_transmission);
-        let live_targets = material.images.targets().next().is_some()
-            || material
-                .custom
-                .as_ref()
-                .is_some_and(|custom| custom.textures().any(|img| img.target().is_some()));
-        if live_targets || material.has_animated_mtoon_uv() {
-            return false;
-        }
-        if draw.shadow_mobility == Some(ShadowMobility3d::Static) {
-            return true;
-        }
-        material.custom.is_none() && alpha == PsoAlphaMode::Opaque
+        static_shadow_eligibility(
+            StaticCaster {
+                mobility: draw.shadow_mobility,
+                disabled: draw.no_shadow_caster,
+                mesh: &draw.mesh.0,
+                dithered: draw.dithered,
+                lod_group: draw.lod_group,
+                skinned_multi: draw.multi.is_some_and(|m| m.skinned),
+            },
+            coverage_alpha(material.alpha, draw.route.stock_transmission),
+            material.custom.is_some(),
+            material.images.targets().next().is_some()
+                || material
+                    .custom
+                    .as_ref()
+                    .is_some_and(|shader| shader.textures().any(|image| image.target().is_some())),
+            material.has_animated_mtoon_uv(),
+        )
     }
 
     /// Pre-material-resolution static eligibility check for a MultiMesh host.
@@ -490,17 +436,6 @@ impl InstanceTable {
         lod_group: bool,
         skinned_multi: bool,
     ) -> bool {
-        if host.no_shadow_caster
-            || mesh.topology() != MeshTopology::TriangleList
-            || host.shadow_mobility == Some(ShadowMobility3d::Dynamic)
-            || dithered
-            || lod_group
-            || mesh.attributes().skin.is_some()
-            || !mesh.morph_targets().is_empty()
-            || skinned_multi
-        {
-            return false;
-        }
         let base_alpha = base.map_or(PsoAlphaMode::Opaque, |asset| {
             match asset.descriptor().alpha_mode {
                 AlphaMode::Opaque => PsoAlphaMode::Opaque,
@@ -508,14 +443,20 @@ impl InstanceTable {
                 AlphaMode::Blend(mode) => PsoAlphaMode::Blend(mode),
             }
         });
-        if base_alpha.blend().is_some() {
-            return false;
-        }
-        if host.shadow_mobility == Some(ShadowMobility3d::Static) {
-            return true;
-        }
-        let alpha = coverage_alpha(base_alpha, host.route.stock_transmission);
-        !host.has_custom_shader && alpha == PsoAlphaMode::Opaque
+        static_shadow_eligibility(
+            StaticCaster {
+                mobility: host.shadow_mobility,
+                disabled: host.no_shadow_caster,
+                mesh,
+                dithered,
+                lod_group,
+                skinned_multi,
+            },
+            coverage_alpha(base_alpha, host.route.stock_transmission),
+            host.has_custom_shader,
+            host.live_targets,
+            host.animated_mtoon_uv,
+        )
     }
 
     /// Filter an extraction-ordered stream without hashing individual instances.
@@ -854,6 +795,20 @@ impl InstanceTable {
                 material_id,
                 material: material.key(),
                 has_custom_shader: shader.is_some(),
+                live_targets: base
+                    .as_ref()
+                    .is_some_and(|base| base.textures().any(|t| t.target().is_some()))
+                    || shader.is_some_and(|shader| shader.textures().any(|t| t.target().is_some())),
+                animated_mtoon_uv: shader.is_none()
+                    && base.as_ref().is_some_and(|base| {
+                        let desc = base.descriptor();
+                        desc.shading_model == ShadingModel3d::MToon
+                            && desc.mtoon.as_ref().is_some_and(|m| {
+                                m.uv_animation_scroll_x_speed != 0.
+                                    || m.uv_animation_scroll_y_speed != 0.
+                                    || m.uv_animation_rotation_speed != 0.
+                            })
+                    }),
                 detail_tier: shader.map_or_else(
                     || {
                         if base.as_ref().is_some_and(|asset| {
@@ -1231,246 +1186,5 @@ impl InstanceTable {
                 self.dirty.insert(slot);
             }
         }
-    }
-
-    fn prepare_deformation(
-        &mut self,
-        world: &World,
-        entity: EntityRef<'_>,
-        mesh: &MeshKey,
-        world_from_host: Affine3A,
-    ) -> Result<Deformation, &'static str> {
-        const CAPACITY: &str = "3D skin palette";
-        if !self.deformed_meshes.contains(mesh) {
-            self.deformed_meshes.insert(mesh.clone());
-        }
-        let skin = mesh.0.attributes().skin.as_deref();
-        let palette = if skin.is_none() {
-            &[][..]
-        } else if let Some(binding) = entity.get::<MeshSkin3d>() {
-            if let Some(host_from_world) = Mat4::from(world_from_host).try_inverse() {
-                nara_render_data_3d::skinning::write_presentation_palette(
-                    binding,
-                    world,
-                    host_from_world,
-                    &mut self.skin_palette,
-                );
-                self.skin_palette.as_slice()
-            } else {
-                &[]
-            }
-        } else {
-            entity
-                .get::<SkinnedMesh>()
-                .map(SkinnedMesh::joint_matrices)
-                .unwrap_or_default()
-        };
-        let weights = entity.get::<MorphWeights3d>().or_else(|| {
-            let source = entity.get::<ModelMorphWeights>()?;
-            world.get::<MorphWeights3d>(source.0)
-        });
-        let (morph, local_bounds) = self.morph.append(
-            mesh,
-            weights.map_or(&[], |weights| weights.weights.as_slice()),
-        );
-        let winding = match skin {
-            Some(skin) if mesh.0.topology() == MeshTopology::TriangleList => {
-                SkinWinding::from_palette(palette, || {
-                    self.skin_joint_ranges
-                        .entry(mesh.clone())
-                        .or_insert_with(|| skin_joint_range(skin))
-                        .clone()
-                })
-            }
-            _ => SkinWinding::Positive,
-        };
-        let palette = match winding {
-            SkinWinding::UniformReflection(joint) => std::slice::from_ref(&palette[joint]),
-            _ => palette,
-        };
-        let skin_offset = if palette.is_empty() {
-            0
-        } else {
-            u32::try_from(self.joints.len()).map_err(|_| CAPACITY)?
-        };
-        let skin_count = u32::try_from(palette.len()).map_err(|_| CAPACITY)?;
-        skin_offset.checked_add(skin_count).ok_or(CAPACITY)?;
-        self.joints
-            .try_reserve(palette.len())
-            .map_err(|_| CAPACITY)?;
-        self.joints
-            .extend(palette.iter().map(Mat4::to_cols_array_2d));
-        let bounds = if palette.is_empty() {
-            local_bounds
-        } else {
-            local_bounds.and_then(|bounds| skinned_bounds(bounds, Affine3A::IDENTITY, palette))
-        };
-        Ok(Deformation {
-            skin_offset,
-            skin_count,
-            winding,
-            morph,
-            bounds,
-        })
-    }
-}
-
-// A weak owner keeps the allocation address unique without keeping the asset resident.
-#[derive(Clone, Debug)]
-pub(super) struct InlineMaterial(std::sync::Weak<Material3dAsset>);
-impl PartialEq for InlineMaterial {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
-    }
-}
-impl Eq for InlineMaterial {}
-impl std::hash::Hash for InlineMaterial {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&self.0.as_ptr(), state);
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(super) enum MaterialVariantKey {
-    Ecs,
-    Product(nara_asset::AssetProductRef),
-    Handle(nara_asset::AssetHandleId),
-    Inline(InlineMaterial),
-}
-
-pub(super) type MaterialId = (Entity, MaterialVariantKey);
-
-impl MaterialVariantKey {
-    fn for_slot(slot: &nara_asset::AssetSlot<Material3dAsset>) -> Self {
-        match slot {
-            nara_asset::AssetSlot::Product(id) => Self::Product(*id),
-            nara_asset::AssetSlot::Handle(handle) => Self::Handle(handle.id()),
-            nara_asset::AssetSlot::Inline(asset) => {
-                Self::Inline(InlineMaterial(Arc::downgrade(asset)))
-            }
-        }
-    }
-
-    fn for_draw(row: EntityRef<'_>, variant: Variant, multi: bool) -> Self {
-        if row.contains::<ShaderMaterial3d>() {
-            return Self::Ecs;
-        }
-        let slot = if multi {
-            row.get::<crate::MultiMesh3d>()
-                .and_then(|m| m.material.as_ref())
-        } else if let Variant::Level(i) | Variant::Dithered(_, i) = variant {
-            row.get::<LodGroup3d>()
-                .and_then(|g| g.levels.get(i)?.material.as_ref())
-        } else {
-            None
-        };
-        slot.or_else(|| row.get::<StandardMaterial>().map(|m| &m.0))
-            .map_or(Self::Ecs, Self::for_slot)
-    }
-
-    pub(super) fn retained(
-        &self,
-        world: &World,
-        entity: Entity,
-        active: Option<&ShaderMaterial3d>,
-    ) -> bool {
-        if let Some(shader) = world.get::<ShaderMaterial3d>(entity) {
-            return *self == Self::Ecs
-                && active.is_none_or(|m| m.matches_resident_shader(shader, world));
-        }
-        world
-            .get::<StandardMaterial>(entity)
-            .map(|m| &m.0)
-            .into_iter()
-            .chain(
-                world
-                    .get::<crate::MultiMesh3d>(entity)
-                    .and_then(|m| m.material.as_ref()),
-            )
-            .chain(
-                world
-                    .get::<LodGroup3d>(entity)
-                    .into_iter()
-                    .flat_map(|g| g.levels.iter().filter_map(|l| l.material.as_ref())),
-            )
-            .any(|slot| {
-                Self::for_slot(slot) == *self
-                    && nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
-                        .is_some()
-            })
-    }
-}
-
-type BindingFailure = nara_render_core::gpu::WgpuRenderError;
-#[derive(Default)]
-struct DescriptorShaders {
-    retry: bool,
-    cache: HashMap<
-        usize,
-        (
-            std::sync::Weak<Material3dAsset>,
-            AssetSlotRevision,
-            ShaderMaterial3d,
-        ),
-    >,
-    blocked: HashMap<MaterialId, Option<BindingFailure>>,
-}
-
-impl InstanceTable {
-    pub(super) fn blocked_shader(&self, id: &MaterialId) -> Option<&Option<BindingFailure>> {
-        self.descriptor_shaders.blocked.get(id)
-    }
-    pub(super) fn binding_errors(&self) -> impl Iterator<Item = (Entity, &BindingFailure)> {
-        self.descriptor_shaders
-            .blocked
-            .iter()
-            .filter_map(|(&(entity, _), error)| Some((entity, error.as_ref()?)))
-    }
-}
-
-impl DescriptorShaders {
-    fn resolve<'a>(
-        &'a mut self,
-        world: &World,
-        entity: EntityRef<'a>,
-        base: Option<&Arc<Material3dAsset>>,
-        id: &MaterialId,
-        live: &'a mut LiveMaterialSnapshots,
-        previous: &'a HashMap<MaterialId, ShaderMaterial3d>,
-    ) -> Option<&'a ShaderMaterial3d> {
-        if let Some(explicit) = entity.get::<ShaderMaterial3d>() {
-            return live.resolve(world, Some(explicit));
-        }
-        let base = base?;
-        let binding = base.descriptor().custom_shader.as_ref()?;
-        let key = Arc::as_ptr(base) as usize;
-        let resolved = ShaderMaterial3d::resolve_descriptor(
-            world,
-            Some(binding),
-            |handle, assets, binding| {
-                let revision = assets.slot_revision(handle);
-                if !self.cache.get(&key).is_some_and(|(owner, old, s)| {
-                    owner.strong_count() > 0 && *old == revision && s.shader_asset() == Some(handle)
-                }) {
-                    let shader =
-                        ShaderMaterial3d::from_descriptor_binding(handle, assets, binding)?;
-                    self.cache
-                        .insert(key, (Arc::downgrade(base), revision, shader));
-                }
-                Ok(&self.cache[&key].2)
-            },
-        );
-        use crate::material::DescriptorResolution::*;
-        let error = match resolved {
-            NoCustom => return None,
-            Ready(shader) => return live.resolve(world, Some(shader)),
-            WaitingAssets => None,
-            BindingError(error) => Some(BindingFailure::Validation(format!(
-                "NMAT shader {:?}: {error}",
-                binding.shader
-            ))),
-        };
-        self.blocked.insert(id.clone(), error);
-        previous.get(id)
     }
 }

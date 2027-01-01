@@ -60,8 +60,8 @@ impl GpuDriven {
         &mut self,
         context: &mut RenderPassContext<'_>,
         (view, multisampled, camera_origin_exempt): (&ExtractedView, bool, bool),
-        fallback_clip: impl FnOnce() -> Mat4,
-        fallback_origin: impl FnOnce() -> Vec3,
+        clip: Mat4,
+        camera_origin: Vec3,
         fill: impl FnOnce(
             &mut RenderPassContext<'_>,
             &mut CullScratch,
@@ -108,7 +108,7 @@ impl GpuDriven {
         } else {
             context.frame.world_origin_offset()
         };
-        let clip = metadata.map_or_else(fallback_clip, |metadata| metadata.view_proj);
+
         if entry
             .pyramid
             .as_ref()
@@ -122,10 +122,10 @@ impl GpuDriven {
         let previous_clip = if reset_geometry {
             None
         } else {
-            entry.history.previous_clip(key, basis)
+            entry.history.previous_clip(camera_origin, key, basis)
         };
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
-        let camera_origin = metadata.map_or_else(fallback_origin, |data| data.camera_position);
+
         fill(context, &mut self.scratch, &mut self.pool, &mut entry.runs)?;
         let instance_count = self.scratch.bounds.len() as u32;
         let slot_stride = self.scratch.slot_stride;
@@ -184,7 +184,15 @@ impl GpuDriven {
         entry.instance_count = instance_count;
         entry.slot_stride = slot_stride;
         entry.argument_count = argument_count;
-        entry.history.pending = Some((stamp, History { key, clip, basis }));
+        entry.history.pending = Some((
+            stamp,
+            History {
+                key,
+                clip,
+                origin: camera_origin,
+                basis,
+            },
+        ));
         entry.lod_history.pending = Some((stamp, key, layout_signature, buffer_generation));
         if let Some((_, stats)) = &mut entry.recorded {
             stats.hiz_pass1_active = previous_clip.is_some();

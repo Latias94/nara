@@ -1,3 +1,4 @@
+import package::frustum::{row, outside_frustum, too_small_on_screen};
 import package::run_scan::{batch_meta, scan, inclusive_scan};
 
 struct CullParams {
@@ -68,60 +69,9 @@ const UNBOUNDED_CUTOFF: f32 = 1.0e30;
 var<workgroup> batch_info: vec4u;
 @group(0) @binding(8) var<storage, read> runs: array<vec2u>;
 
-fn row(matrix: mat4x4f, index: u32) -> vec4f {
-    return vec4f(matrix[0][index], matrix[1][index], matrix[2][index], matrix[3][index]);
-}
-
-fn outside_frustum(aabb: InstanceBounds, matrix: mat4x4f) -> bool {
-    let col_x = row(matrix, 0u);
-    let col_y = row(matrix, 1u);
-    let col_z = row(matrix, 2u);
-    let col_w = row(matrix, 3u);
-    // WebGPU clip volume is -w <= x,y <= w and 0 <= z <= w.
-    let planes = array(col_w + col_x, col_w - col_x, col_w + col_y, col_w - col_y, col_z, col_w - col_z);
-    let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
-    let half_size = aabb.maximum * 0.5 - aabb.minimum * 0.5;
-    let sphere_radius = length(half_size);
-    for (var plane_index = 0u; plane_index < 6u; plane_index++) {
-        let plane = planes[plane_index];
-        let normal = plane.xyz;
-        let distance = dot(normal, center) + plane.w;
-        let tolerance = 1e-6 * (dot(abs(normal), abs(center) + half_size) + abs(plane.w) + 1.0);
-        if distance + sphere_radius * length(normal) < -tolerance { return true; }
-        if distance + dot(abs(normal), half_size) < -tolerance { return true; }
-    }
-    return false;
-}
-
-fn too_small_on_screen(aabb: InstanceBounds, matrix: mat4x4f, viewport: vec2f, min_pixels: f32) -> bool {
-    if min_pixels <= 0.0 {
-        return false;
-    }
-    let row3 = row(matrix, 3u);
-    if dot(row3.xyz, row3.xyz) <= 1e-12 {
-        let w = abs(row3.w);
-        if !(w > 1e-5) {
-            return false;
-        }
-        let half = aabb.maximum * 0.5 - aabb.minimum * 0.5;
-        let px_x = dot(abs(row(matrix, 0u).xyz), half) * viewport.x / w;
-        let px_y = dot(abs(row(matrix, 1u).xyz), half) * viewport.y / w;
-        return max(px_x, px_y) < min_pixels;
-    }
-    var ndc_min = vec2f(1e30);
-    var ndc_max = vec2f(-1e30);
-    for (var corner_index = 0u; corner_index < 8u; corner_index++) {
-        let corner = select(aabb.minimum, aabb.maximum, (vec3u(corner_index) & vec3u(1u, 2u, 4u)) != vec3u(0u));
-        let clip_pos = matrix * vec4f(corner, 1.0);
-        if !(clip_pos.w > 1e-5) {
-            return false;
-        }
-        let ndc = clip_pos.xy / clip_pos.w;
-        ndc_min = min(ndc_min, ndc);
-        ndc_max = max(ndc_max, ndc);
-    }
-    let span = (ndc_max - ndc_min) * 0.5 * viewport;
-    return max(span.x, span.y) < min_pixels;
+fn relative_bounds(bounds_row: InstanceBounds) -> InstanceBounds {
+    return InstanceBounds(bounds_row.minimum - params.camera_origin, bounds_row.draw_slot,
+                          bounds_row.maximum - params.camera_origin, bounds_row.lod_group_plus_one);
 }
 
 fn meets_transition(distance_to_camera: f32, footprint: f32, transition: vec2f) -> bool {
@@ -230,9 +180,9 @@ fn hidden(aabb: InstanceBounds, matrix: mat4x4f) -> bool {
 fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
     let slot = id.x + id.y * groups.x * 64u;
     if slot >= params.instance_count { return; }
-    let aabb = bounds[slot];
-    if outside_frustum(aabb, params.current_clip)
-        || too_small_on_screen(aabb, params.current_clip, params.viewport_size, params.min_screen_pixels)
+    let aabb = relative_bounds(bounds[slot]);
+    if outside_frustum(aabb.minimum, aabb.maximum, params.current_clip)
+        || too_small_on_screen(aabb.minimum, aabb.maximum, params.current_clip, params.viewport_size, params.min_screen_pixels)
     {
         flags[slot] = 0u;
         lod_history[slot] = LOD_HISTORY_NONE;
@@ -246,7 +196,7 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
         let head = templates[aabb.lod_group_plus_one - 1u];
         let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
         let diameter = length(aabb.maximum - aabb.minimum);
-        let distance_to_camera = distance(center, params.camera_origin);
+        let distance_to_camera = length(center);
         let proj_scale = diameter * length(row(params.current_clip, 1u).xyz) * 0.5;
         let clip_w = (params.current_clip * vec4f(center, 1.0)).w;
         let footprint = proj_scale / max(clip_w, 1e-6);
@@ -344,7 +294,7 @@ fn cull_recover(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroup
     if slot >= params.instance_count { return; }
     let flag = flags[slot];
     if (flag & 0xffu) != OCCLUDED { return; }
-    if !hidden(bounds[slot], params.current_clip) {
+    if !hidden(relative_bounds(bounds[slot]), params.current_clip) {
         flags[slot] = flag | RECOVERED;
     }
 }
