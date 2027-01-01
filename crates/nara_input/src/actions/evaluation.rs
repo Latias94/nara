@@ -19,9 +19,10 @@ pub(super) fn chord_held(
 pub(super) fn relative_value(
     control: Control,
     binding: &ActionBinding,
-    delta: Vec2,
+    delta: Motion,
 ) -> ActionValue {
-    if delta.is_finite()
+    if delta.x.is_finite()
+        && delta.y.is_finite()
         && let Some((value, _)) =
             CalibratedSample::Relative(delta).value(control, binding, Vec2::ZERO)
     {
@@ -54,27 +55,21 @@ impl CalibratedSample {
                         Vec2::new(other, value.get())
                     }
                 }
-                Self::Relative(delta) if control.binding == binding.input => Vec2::new(
-                    binding.input.relative_component(delta)?,
-                    y.relative_component(delta)?,
-                ),
+                Self::Relative(delta) if control.binding == binding.input => {
+                    let x = binding.input.relative_component(delta)?;
+                    let y = y.relative_component(delta)?;
+                    return Some((ActionValue::axis2d(dead_zone.apply_f64(x, y)), Vec2::ZERO));
+                }
                 _ => return None,
             };
-            // Relative pairs receive both components in this sample. Only gamepad pairs need a
-            // cache for the next single-component update.
-            let retained = if matches!(self, Self::Relative(_)) {
-                Vec2::ZERO
-            } else {
-                vector
-            };
-            return Some((ActionValue::axis2d(dead_zone.apply(vector)), retained));
+            return Some((ActionValue::axis2d(dead_zone.apply(vector)), vector));
         }
         let value = match *self {
             Self::Button(phase) => binding.value_for_button(phase)?,
             Self::Axis(value, _) => binding.value_for_axis(value)?,
             Self::Relative(delta) => {
                 let value = control.binding.relative_component(delta)?;
-                binding.value_for_axis(AxisValue::new(value.clamp(-1.0, 1.0)).ok()?)?
+                binding.value_for_axis(AxisValue::new(value.clamp(-1.0, 1.0) as f32).ok()?)?
             }
         };
         Some((value, Vec2::ZERO))

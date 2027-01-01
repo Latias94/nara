@@ -277,12 +277,10 @@ fn initialize_native(
     match open(*config) {
         Ok(opened) => {
             for info in opened.connected().take(config.max_devices + 1) {
-                if let Some(index) = connect(&mut devices, config, next_id, info).map_err(fault)? {
-                    let device = &mut devices.devices[index];
-                    #[cfg(any(windows, target_os = "linux"))]
-                    device.active.extend(opened.snapshot(device.native));
-                    debug_assert!(device.emitted_route.is_none());
-                }
+                admit_device(&mut devices, config, next_id, info, |id| {
+                    opened.snapshot(id)
+                })
+                .map_err(fault)?;
             }
             *backend = Some(opened);
             devices.state = InventoryState::Active;
@@ -305,11 +303,14 @@ fn fault(summary: &'static str) -> BevyError {
         .into_bevy_error()
 }
 
-fn connect(
+// Enumeration and promotion must restore controls already held at admission.
+// Live connection edges are followed by their own ordered input events.
+fn admit_device<I: IntoIterator<Item = GamepadInputKind>>(
     devices: &mut GamepadDevices,
     config: &GamepadPlugin,
     next_id: &mut u64,
     info: DeviceInfo,
+    snapshot: impl FnOnce(DeviceId) -> I,
 ) -> Result<Option<usize>, &'static str> {
     if let Some(index) = devices
         .devices
@@ -328,7 +329,7 @@ fn connect(
     *next_id = next_id
         .checked_add(1)
         .ok_or("Native gamepad connection ID was exhausted")?;
-    devices.devices.push(GamepadDevice {
+    let mut device = GamepadDevice {
         token: GamepadDeviceToken {
             owner: Arc::clone(&devices.owner),
             serial,
@@ -342,7 +343,9 @@ fn connect(
         active: Vec::new(),
         supports_rumble: info.supports_rumble,
         hardware_deadzones: info.hardware_deadzones,
-    });
+    };
+    device.active.extend(snapshot(device.native));
+    devices.devices.push(device);
     Ok(Some(devices.devices.len() - 1))
 }
 
@@ -425,7 +428,10 @@ fn poll_native(
         let event = pending.next();
         match event {
             Some(BackendEvent::Connected(info)) => {
-                if let Some(index) = connect(&mut devices, config, next_id, info).map_err(fault)? {
+                if let Some(index) =
+                    admit_device(&mut devices, config, next_id, info, |_| std::iter::empty())
+                        .map_err(fault)?
+                {
                     update_route(
                         &mut output,
                         &mut devices.devices[index],
@@ -464,7 +470,10 @@ fn poll_native(
                         });
                         if let Some(info) = waiting
                             && let Some(index) =
-                                connect(&mut devices, config, next_id, info).map_err(fault)?
+                                admit_device(&mut devices, config, next_id, info, |id| {
+                                    backend.snapshot(id)
+                                })
+                                .map_err(fault)?
                         {
                             update_route(
                                 &mut output,

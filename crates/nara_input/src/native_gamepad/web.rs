@@ -121,6 +121,14 @@ impl Backend {
         self.current.iter().map(|(&id, pad)| device_info(id, pad))
     }
 
+    pub(super) fn snapshot(
+        &self,
+        id: DeviceId,
+    ) -> impl Iterator<Item = crate::GamepadInputKind> + '_ {
+        let mut neutral = Samples::default();
+        std::iter::from_fn(move || neutral.next_change(&self.emitted.get(&id)?.samples, false))
+    }
+
     pub(super) fn collect(&mut self, pending: &mut super::dispatcher::Dispatcher, _budget: usize) {
         // Drain all observed transitions before the next snapshot overwrites them.
         pending.collect_from(
@@ -330,8 +338,14 @@ impl Effect {
         }
         .map_err(failure)?;
         if result.is_object() {
+            let then = method(&result, "then")?;
+            // Keep the pair alive only until the first settlement. The JS references
+            // passed to then do not own the Rust closures, even without weak refs.
+            let callbacks = Rc::new(RefCell::new(None));
+            let on_resolve = callbacks.clone();
             let pending = Rc::downgrade(&self.completion);
             let resolve = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                on_resolve.take();
                 if let Some(cell) = pending.upgrade() {
                     cell.set(Some(if value.as_string().as_deref() == Some("preempted") {
                         Err(Capability::TemporarilyUnavailable)
@@ -341,14 +355,21 @@ impl Effect {
                 }
             });
             let pending = Rc::downgrade(&self.completion);
+            let on_reject = callbacks.clone();
             let reject = Closure::<dyn FnMut(JsValue)>::new(move |error| {
+                on_reject.take();
                 if let Some(cell) = pending.upgrade() {
                     cell.set(Some(Err(failure(error))));
                 }
             });
-            method(&result, "then")?
-                .call2(&result, &resolve.into_js_value(), &reject.into_js_value())
-                .map_err(failure)?;
+            // Release the borrow before calling JS, including synchronous thenables.
+            let resolve_js: JsValue = resolve.as_ref().clone();
+            let reject_js: JsValue = reject.as_ref().clone();
+            callbacks.replace(Some((resolve, reject)));
+            if let Err(error) = then.call2(&result, &resolve_js, &reject_js) {
+                callbacks.take();
+                return Err(failure(error));
+            }
         } else {
             self.completion.set(Some(Ok(())));
         }

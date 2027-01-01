@@ -139,6 +139,19 @@ fn deterministic_invite_order_status_and_soft_budget() {
     assert_eq!(host.ingress().depth(), 0);
 }
 #[test]
+fn stale_initial_callback_does_not_block_later_completions() {
+    let (mut host, sdk, mut q) = fixture(4);
+    sdk.inject(StaleAccountCallback);
+    let stale = q.try_push("store", 0, PlatformCommand::Refresh).unwrap();
+    let next = q.try_push("store", 0, PlatformCommand::Refresh).unwrap();
+    host.dispatch_commands(&mut q, 2);
+    pump(&mut host);
+    assert_eq!(host.stats().stale_callbacks, 1);
+    assert!(matches!(&take(&mut host)[..], [PlatformEvent::Completed(id, Ok(_))] if *id == next));
+    assert!(host.expire(&stale));
+}
+
+#[test]
 fn account_generation_rejects_late_replies_and_old_commands() {
     let (mut host, sdk, mut q) = fixture(4);
     sdk.inject(OverlayOpened);
