@@ -13,7 +13,7 @@ use nara_ecs::{
 };
 use nara_render_data::RenderLayers;
 use nara_render_data_3d::{
-    BiomeTerrainSampler3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
+    BiomeTerrainSampler3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
     TerrainMaterialSplat3d,
 };
 use nara_scene::{
@@ -627,7 +627,9 @@ fn scatter(
         let placements = rules.solve(tile.rect, &sampler, water.as_deref().unwrap_or(&dry))?;
         let mut batches = Vec::new();
         for species in &rules.species {
-            let Some(mesh) = species.mesh else { continue };
+            if species.mesh.is_none() {
+                continue;
+            }
             let hash = species.stable_hash();
             let rows: Vec<_> = placements
                 .iter()
@@ -650,35 +652,10 @@ fn scatter(
             if rows.is_empty() {
                 continue;
             }
-            let mut batch = MultiMesh3d::new(mesh, MultiMesh3dInstances::new(rows)?)
-                .with_layer_mask(tile.layers.0);
-            batch.material = species.material.map(Into::into);
-            batch.displacement_margin = (species.wind.sway + species.wind.flutter).max(0.0);
-            let [middle, far, terminal] = species.lod_distances.unwrap_or([32., 64., 128.]);
-            for (mesh, material, min_distance) in [
-                (species.lod1, None, middle),
-                (species.lod2, None, far),
-                (species.impostor, species.impostor_material, terminal),
-            ] {
-                if let Some(mesh) = mesh {
-                    batch.lods.push(MultiMeshLod3d {
-                        mesh: mesh.into(),
-                        material: material.map(Into::into),
-                        min_distance,
-                        max_screen_fraction: None,
-                    });
-                }
-            }
-            if !batch.lods.is_empty() {
-                batch.lod_transition_width = species.lod_transition_width.unwrap_or_else(|| {
-                    batch
-                        .lods
-                        .windows(2)
-                        .map(|pair| pair[1].min_distance - pair[0].min_distance)
-                        .fold(4., f32::min)
-                });
-            }
-            batches.push(batch);
+            let Some(batch) = species.build_multi_mesh(MultiMesh3dInstances::new(rows)?) else {
+                continue;
+            };
+            batches.push(batch.with_layer_mask(tile.layers.0));
         }
         if water_only
             && let Some(previous) = state.batches.get(&tile.entity)

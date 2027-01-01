@@ -11,8 +11,7 @@ use nara_core::{Affine3A, EntityUuid, Quat, Vec3};
 use nara_reflect::Schema;
 use nara_render_data_3d::{
     BiomePlacement3d, BiomeScatter3d, BiomeSpeciesRule3d, HydrologyField3d, HydrologyWaterBody3d,
-    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, River3d,
-    Terrain3dSource, Water3d, WorldRectXz3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, River3d, Terrain3dSource, Water3d, WorldRectXz3d,
 };
 use nara_scene::{
     WorldPartitionGridSource,
@@ -409,35 +408,6 @@ fn emit(
         })
         .collect::<Vec<_>>();
     let instances = MultiMesh3dInstances::new(records).map_err(|e| asset.error(e))?;
-    let mut batch = MultiMesh3d::new(rule.mesh.expect("validated mesh"), instances);
-    batch.material = rule.material.map(Into::into);
-    batch.displacement_margin = (rule.wind.sway + rule.wind.flutter).max(0.0);
-    let [middle, far, terminal] = rule.lod_distances.unwrap_or([32., 64., 128.]);
-    for (mesh, material, min_distance) in [
-        (rule.lod1, None, middle),
-        (rule.lod2, None, far),
-        (rule.impostor, rule.impostor_material, terminal),
-    ] {
-        if let Some(mesh) = mesh {
-            batch.lods.push(MultiMeshLod3d {
-                mesh: mesh.into(),
-                material: material.map(Into::into),
-                min_distance,
-                max_screen_fraction: None,
-            });
-        }
-    }
-    if !batch.lods.is_empty() {
-        batch.lod_transition_width = rule.lod_transition_width.unwrap_or_else(|| {
-            // Include the base band at zero and skip thresholds without a mesh.
-            let mut start = 0.;
-            let mut width = 4.0_f32;
-            for level in &batch.lods {
-                width = width.min((level.min_distance - start) * 0.5);
-                start = level.min_distance;
-            }
-            width
-        });
-    }
+    let batch = rule.build_multi_mesh(instances).expect("validated mesh");
     row.set(&batch).map_err(|e| asset.error(e))
 }

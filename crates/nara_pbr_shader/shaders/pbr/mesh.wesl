@@ -44,7 +44,7 @@ import package::pbr::numeric::{hdr_output, surface_ior};
 @if(PBR_FULL) import package::pbr::tier2::{AnisotropicLobe, SubsurfaceLobe, anisotropic_lobe, anisotropic_reflection, direct_tier2, subsurface_lobe, tier2_specular_environment};
 @if(PBR_TRANSMISSION) import package::pbr::transmission::{transmit_scene, transmission_amount};
 @if(PBR_TRANSMISSION && MATERIAL_HOOKS) import package::pbr::transmission::transmission_uv;
-@if(PBR_TRANSMISSION) import package::pbr::surface_view::nara_surface_fog;
+@if(PBR_TRANSMISSION) import package::pbr::surface_view::nara_surface_medium;
 @if(PBR_FULL && !CUSTOM_MATERIAL && !PBR_TRANSMISSION) import package::pbr::transmission::transmission_amount;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
@@ -510,11 +510,11 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
             let uv = transmission_uv(input.position.xy * view.attachment_inverse_size.xy);
             outgoing = evaluate_lighting_hook(input, raw_uv, surface, v, outgoing, uv, opaque_depth, screen);
         }
-        let fog = nara_surface_fog(input);
-        let scatter = fog.rgb * view.fog.near_center.w;
-        var color = mesh_fog(outgoing, input.relative) * fog.a + scatter;
+        let fog = nara_surface_medium(input);
+        let scatter = fog.scatter * view.fog.near_center.w;
+        var color = mesh_fog(outgoing, input.relative) * fog.transmission + scatter;
         if transmitted > 0.0 && metal < 1.0 {
-            let front_scattering = mesh_fog(vec3f(0.0), input.relative) * fog.a + scatter;
+            let front_scattering = mesh_fog(vec3f(0.0), input.relative) * fog.transmission + scatter;
             color += transmit_scene(input, surface_index, g, geometric, n, v, rough, base, f0, front_scattering)
                 * (transmitted * (1.0 - metal) * (1.0 - sheen_strength * sheen_view_albedo) * coat_weight);
         }

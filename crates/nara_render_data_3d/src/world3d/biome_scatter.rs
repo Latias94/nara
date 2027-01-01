@@ -1,5 +1,7 @@
 //! World-anchored jittered candidates with bounded, non-cascading priority thinning.
-use crate::{HydrologyField3d, WorldRectXz3d, validation};
+use crate::{
+    HydrologyField3d, MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d, WorldRectXz3d, validation,
+};
 use nara_asset::{AssetProductRef, Heightfield3dAsset, source::content_digest};
 use nara_core::{Vec3, Vec4};
 use nara_ecs::Component;
@@ -172,6 +174,50 @@ impl Default for BiomeSpeciesRule3d {
     }
 }
 impl BiomeSpeciesRule3d {
+    /// Default world-meter LOD cutoffs used when `lod_distances` is omitted.
+    pub const DEFAULT_LOD_DISTANCES: [f32; 3] = [32.0, 64.0, 128.0];
+    /// Default LOD cross-fade band upper bound in world meters when `lod_transition_width` is omitted.
+    pub const DEFAULT_LOD_TRANSITION_WIDTH: f32 = 4.0;
+
+    /// Lowers this species rule and its solved instances into a configured `MultiMesh3d` batch.
+    ///
+    /// Returns `None` when `mesh` is unset. Shared by both offline Cook and runtime streaming so
+    /// LOD cutoffs, clamped transition widths, and wind culling margins cannot drift.
+    #[must_use]
+    pub fn build_multi_mesh(&self, instances: MultiMesh3dInstances) -> Option<MultiMesh3d> {
+        let mut batch = MultiMesh3d::new(self.mesh?, instances);
+        batch.material = self.material.map(Into::into);
+        batch.displacement_margin = (self.wind.sway + self.wind.flutter).max(0.0);
+        let [middle, far, terminal] = self.lod_distances.unwrap_or(Self::DEFAULT_LOD_DISTANCES);
+        for (mesh, material, min_distance) in [
+            (self.lod1, None, middle),
+            (self.lod2, None, far),
+            (self.impostor, self.impostor_material, terminal),
+        ] {
+            if let Some(mesh) = mesh {
+                batch.lods.push(MultiMeshLod3d {
+                    mesh: mesh.into(),
+                    material: material.map(Into::into),
+                    min_distance,
+                    max_screen_fraction: None,
+                });
+            }
+        }
+        if !batch.lods.is_empty() {
+            batch.lod_transition_width = self.lod_transition_width.unwrap_or_else(|| {
+                // Include the base band at zero and skip thresholds without a mesh.
+                let mut start = 0.0;
+                let mut width = Self::DEFAULT_LOD_TRANSITION_WIDTH;
+                for level in &batch.lods {
+                    width = width.min((level.min_distance - start) * 0.5);
+                    start = level.min_distance;
+                }
+                width
+            });
+        }
+        Some(batch)
+    }
+
     pub fn stable_hash(&self) -> u64 {
         let hash = content_digest(self.species_id.as_bytes());
         u64::from_le_bytes(hash[..8].try_into().expect("BLAKE3 prefix"))
