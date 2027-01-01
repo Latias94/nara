@@ -85,9 +85,6 @@ impl AudioMixer {
     /// subsequent sync_dsp calls. Check graph_change_pending before editing again.
     pub fn apply_mix(&mut self, mix: &AudioMixAsset) -> Result<(), AudioError> {
         let mut source = mix.source().clone();
-        if source.reverb_sends.len() > self.sends.capacity() {
-            return Err(AudioError::SendTrackCapacity);
-        }
         for (id, bus) in &self.buses {
             if source.buses.iter().any(|b| b.name == id.as_str()) {
                 continue;
@@ -141,6 +138,10 @@ impl AudioMixer {
         let budget = self.master.effects.budget().clone();
         let format = budget.format();
         let source = &graph.source;
+        // Refuse unsupported layouts before even requesting a muted release.
+        if source.reverb_sends.len() > self.sends.capacity() {
+            return Err(AudioError::SendTrackCapacity);
+        }
         let release = self
             .graph
             .as_ref()
@@ -371,10 +372,70 @@ impl AudioMixer {
             };
             prepared = Some((tx, Box::new(active)));
         }
-        if !muted && budget.format() != format {
+        let sends = self.sends.plan(&source.reverb_sends)?;
+        let profile = source.master.profile.unwrap_or(self.base_profile);
+        if let Some(settings) = profile.settings() {
+            settings.validate()?;
+        }
+        for name in &graph.names {
+            let id = AudioBusId::new(name.clone());
+            if same {
+                self.mix(&id)?;
+            } else if !controls.contains_key(&id) {
+                return Err(AudioError::UnknownBus(id));
+            }
+        }
+        for bus in &source.buses {
+            for &level in bus.send_levels.values() {
+                crate::dsp::finite_range("send level", level, 0.0..=2.0)?;
+            }
+            if same
+                && !source.reverb_sends.is_empty()
+                && self
+                    .buses
+                    .get(bus.name.as_str())
+                    .is_none_or(|b| b.send_routes.is_none())
+            {
+                return Err(AudioError::UnknownBus(AudioBusId::new(bus.name.clone())));
+            }
+        }
+        // Hold both control guards through publication in voice admission order.
+        let output = self.render.0.clone();
+        let render = output.control()?;
+        let pool = self.pool.clone();
+        let mut admission = output.lock(&pool)?;
+        if budget.format() != format {
             return Err(AudioGraphError::InvalidParameter("stale render format").into());
         }
-        // All fallible resource checks are complete. Slot indices remain stable for live voices.
+
+        // All fallible checks are complete. Apply targets to the prepared controls
+        // before moving them into their final bus, master or auxiliary slots.
+        let apply = |name: &str, m: &mut BusMix| {
+            if same {
+                m.effects.configure(graph.effects(name), format, || None);
+            }
+            m.settings.volume = source.node_defaults(name).0;
+            m.apply_gain(Some(if same {
+                Duration::from_millis(10)
+            } else {
+                Duration::ZERO
+            }));
+        };
+        if same {
+            apply("master", &mut self.master);
+            for (id, bus) in &mut self.buses {
+                apply(id.as_str(), &mut bus.mix);
+            }
+            if let Some(g) = &mut self.graph {
+                for (id, aux) in &mut g.auxes {
+                    apply(id.as_str(), aux);
+                }
+            }
+        } else {
+            for (id, mix) in &mut controls {
+                apply(id.as_str(), mix);
+            }
+        }
         if let Some((_, active)) = &mut prepared {
             self.buses.retain(|id, bus| {
                 let keep = slots.contains_key(id.as_str());
@@ -422,53 +483,12 @@ impl AudioMixer {
             self.sends.set_active_buses(count, &used);
             self.active.store(count, Ordering::Release);
             self.master = controls.remove("master").unwrap();
-            self.refresh_routes();
+            self.refresh_routes_with_pool(&mut admission);
         }
-        let obsolete: Vec<_> = self
-            .sends
-            .names()
-            .filter(|id| !source.reverb_sends.iter().any(|s| s.name == id.as_str()))
-            .cloned()
-            .collect();
-        for id in obsolete {
-            self.remove_reverb_send(&id)?;
-        }
-        for send in &source.reverb_sends {
-            self.sends
-                .configure(AudioSendId::new(send.name.clone()), send.config, format)?;
-        }
-        for bus in &source.buses {
-            let id = AudioBusId::new(bus.name.clone());
-            for send in &source.reverb_sends {
-                let level = bus.send_levels.get(&send.name).copied().unwrap_or_default();
-                self.set_bus_send_level(
-                    &id,
-                    &AudioSendId::new(send.name.clone()),
-                    level,
-                    Duration::ZERO,
-                )?;
-            }
-        }
-        for name in &graph.names {
-            let id = AudioBusId::new(name.clone());
-            let volume = source.node_defaults(name).0;
-            let m = if !same && controls.contains_key(&id) {
-                controls.get_mut(&id).unwrap()
-            } else {
-                self.mix_mut(&id)?
-            };
-            if same {
-                m.effects.configure(graph.effects(name), format, || None);
-            }
-            m.settings.volume = volume;
-            m.apply_gain(Some(if same {
-                Duration::from_millis(10)
-            } else {
-                Duration::ZERO
-            }));
-        }
-        self.apply_profile(source.master.profile.unwrap_or(self.base_profile))?;
-        self.configure_admission(source);
+        self.sends.commit(sends, source, &mut self.buses, format);
+        self.master_limiter.set_settings(profile.settings());
+        self.profile = profile;
+        self.configure_admission(source, &mut admission);
         if let Some((updates, active)) = prepared {
             let generation = self.graph.as_ref().map_or(1, |g| g.generation + 1);
             self.graph = Some(GraphControls {
@@ -490,7 +510,7 @@ impl AudioMixer {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            self.render_control()?.publish_plan();
+            render.publish_plan();
         } else {
             let g = self.graph.as_mut().unwrap();
             g.graph = graph;
@@ -678,4 +698,39 @@ fn claimed_graph_release_is_bounded_and_accepts_late_receipt() {
     ack.store(RELEASED, Ordering::Release);
     mixer.install_graph(graph()).unwrap();
     assert_eq!(mixer.graph_generation(), 1);
+}
+
+#[test]
+fn rejected_send_plan_preserves_live_bindings_and_control_targets() {
+    let mut m = AudioMixer::mock_with_send_pool(SendPoolConfig { capacity: 0 }).unwrap();
+    let mut source = crate::AudioMixSource::default();
+    source.buses.push(AudioBusDef {
+        name: "old".into(),
+        ..Default::default()
+    });
+    m.install_graph(AudioMixGraph::compile(&source).unwrap())
+        .unwrap();
+    let binding = m.buses["old"].binding.clone();
+    let count = m.active.load(Ordering::Acquire);
+    let generation = m.graph_generation();
+    let master = m.master.settings.volume;
+    source.master.volume = 0.25;
+    source.buses.last_mut().unwrap().name = "new".into();
+    source.reverb_sends.push(crate::ReverbSendDef {
+        name: "room".into(),
+        config: Default::default(),
+    });
+    let graph = AudioMixGraph::compile(&source).unwrap();
+    let format = m.master.effects.budget().format();
+    let plan = graph.prepare(format.sample_rate()).unwrap();
+    assert!(matches!(
+        m.publish_graph(graph, plan, format, false, false, None),
+        Err(AudioError::SendTrackCapacity)
+    ));
+    assert_eq!(m.graph_generation(), generation);
+    assert_eq!(m.master.settings.volume, master);
+    assert!(binding.load(Ordering::Acquire));
+    assert!(Arc::ptr_eq(&m.buses["old"].binding, &binding));
+    assert!(!m.buses.contains_key("new"));
+    assert_eq!(m.active.load(Ordering::Acquire), count);
 }

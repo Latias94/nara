@@ -54,11 +54,13 @@ impl AudioMixer {
                 .snapshot(layer.name)
                 .ok_or_else(|| AudioError::UnknownSnapshot(layer.name.into()))?;
             self.check_snapshot_targets(asset, s)?;
-            if w == 0. {
-                continue;
-            }
-            if w >= 0.5 && s.master_limiter_enabled.is_some() {
-                result.master_limiter_enabled = s.master_limiter_enabled;
+            if let Some(enabled) = s.master_limiter_enabled {
+                if w >= 0.5 {
+                    result.master_limiter_enabled = Some(enabled);
+                } else if result.master_limiter_enabled.is_none() {
+                    result.master_limiter_enabled =
+                        asset.source().master.limiter().map(|l| l.enabled);
+                }
             }
             for (name, b) in &s.buses {
                 let target = result.buses.entry(name.clone()).or_default();
@@ -74,7 +76,11 @@ impl AudioMixer {
                     };
                     let value = gain(from, to, w);
                     target.volume = Some(value);
-                    target.muted = Some(value == 0.);
+                    if let Some(muted) = b.muted
+                        && (w > 0. || target.muted.is_none())
+                    {
+                        target.muted = Some(muted && w == 1.);
+                    }
                 }
                 for (&i, e) in &b.effects {
                     let cfg = effects[i as usize];
@@ -111,5 +117,32 @@ impl AudioMixer {
             }
         }
         self.apply_snapshot(asset, &result, duration)
+    }
+}
+
+#[test]
+fn zero_weight_restores_the_authored_master_limiter() {
+    let mut source = crate::AudioMixSource::default();
+    source.master.profile = Some(MasteringProfile::ProductionSafe);
+    source.snapshots.insert(
+        "bypass".into(),
+        AudioMixSnapshot {
+            master_limiter_enabled: Some(false),
+            ..Default::default()
+        },
+    );
+    let asset = AudioMixAsset::try_from(source).unwrap();
+    let mut mixer = AudioMixer::mock().unwrap();
+    mixer.apply_mix(&asset).unwrap();
+    for (weight, enabled) in [(1., false), (0., true)] {
+        let layer = SnapshotLayer {
+            name: "bypass",
+            priority: 0,
+            weight,
+        };
+        mixer
+            .blend_snapshots(&asset, &[layer], Duration::ZERO)
+            .unwrap();
+        assert_eq!(mixer.master_limiter().settings().unwrap().enabled, enabled);
     }
 }

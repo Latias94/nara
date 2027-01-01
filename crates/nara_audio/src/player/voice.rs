@@ -184,7 +184,8 @@ impl AudioPlayback {
             }
         }
         if let Some(track) = &mut self.transport {
-            let paused = self.state == PlaybackState::Paused
+            let paused = matches!(command, Some(PlaybackCommand::Pause))
+                || self.state == PlaybackState::Paused
                 || self.clock_paused
                 || (player.clock_mode == AudioClockMode::Realtime
                     && mixer.bus_paused(&track.bus).unwrap_or(false));

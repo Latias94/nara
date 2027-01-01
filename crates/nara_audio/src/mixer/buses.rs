@@ -269,27 +269,38 @@ impl AudioMixer {
         Ok(())
     }
     // Publish the inherited state to the same gate held by already-playing voices.
-    pub(super) fn refresh_routes(&self) {
+    fn refresh_routes(&self) {
+        if let Ok(mut pool) = self.admission() {
+            self.refresh_routes_with_pool(&mut pool);
+        }
+    }
+
+    pub(super) fn refresh_routes_with_pool(&self, pool: &mut VoiceAdmissionPool) {
+        use super::admission::BusRole;
+        let mut roles = [BusRole::Other; MAX_AUDIO_BUSES];
         let solo = self.any_soloed();
         for (id, bus) in &self.buses {
-            let is_media = |id: &AudioBusId| *id == AudioBusId::BGM || *id == AudioBusId::VOICE;
-            let mut media = is_media(id) || is_media(&bus.parent);
-            let mut next = self.bus(&bus.parent);
+            let mut role = BusRole::of(id);
+            let mut next = &bus.parent;
             let mut paused = false;
-            while let Some(parent) = next {
-                media |= is_media(&parent.parent);
+            while let Some(parent) = self.bus(next) {
+                if role == BusRole::Other {
+                    role = BusRole::of(next);
+                }
                 paused |= parent.voices.pause_gate.local_paused();
-                next = self.bus(&parent.parent);
+                next = &parent.parent;
             }
+            roles[bus.index] = role;
             bus.voices
                 .pause_gate
                 .media_bus
-                .store(media, Ordering::Relaxed);
+                .store(role != BusRole::Other, Ordering::Relaxed);
             bus.voices.pause_gate.set_inherited(paused);
             bus.voices
                 .audible
                 .store(!solo || self.soloed_branch(id), Ordering::Relaxed);
         }
+        pool.set_roles(roles);
     }
     fn any_soloed(&self) -> bool {
         self.buses.values().any(|bus| bus.mix.settings.soloed)

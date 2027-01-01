@@ -484,7 +484,7 @@ fn corrupt_music_candidate_leaves_previous_generation_running() {
     mixer.advance_mock(Duration::from_millis(10));
     let (g, before) = playback.clock_sample().unwrap();
     player.stream = Some(AudioStream {
-        source: Arc::new(StreamSource::Bytes(crate::stream::EncodedBytes {
+        source: Arc::new(StreamSource::Bytes(crate::stream::source::EncodedBytes {
             bytes: Arc::from([0; 8]),
             offset: 0,
         })),
@@ -672,4 +672,19 @@ fn manual_async_music_replacement_keeps_seek_and_clock_under_pressure() {
     assert!(Arc::ptr_eq(playback.source.as_ref().unwrap(), &next.source));
     drop((playback, player, next, mixer));
     fixture.cleanup().unwrap();
+}
+
+#[test]
+fn stop_without_asset_source_is_consumed_once() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut playback = AudioStreamPlayback::default();
+    playback.stop();
+    let clip = AssetId::try_from_bytes([1; 16]).unwrap();
+    assert!(
+        playback
+            .resolve_asset(clip, None, &mut mixer, &AudioBusId::SFX)
+            .is_none()
+    );
+    assert_eq!(playback.state(), PlaybackState::Stopped);
+    assert!(playback.request.is_none());
 }

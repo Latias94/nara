@@ -1,8 +1,9 @@
 //! Control owns publication and destruction. The renderer moves boxes between
 //! two bounded rings and never runs the destructor of a displaced payload.
+use crate::sync_cell::SyncCell;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -16,7 +17,7 @@ struct Control<T> {
 
 pub(crate) struct AudioSender<T> {
     // ECS resources require Sync. Exclusive control access uses get_mut, never lock.
-    control: Mutex<Control<T>>,
+    control: SyncCell<Control<T>>,
     revision: Arc<AtomicU64>,
 }
 pub(crate) struct AudioReceiver<T> {
@@ -32,7 +33,7 @@ pub(crate) fn handoff<T>() -> (AudioSender<T>, AudioReceiver<T>) {
     let revision = Arc::new(AtomicU64::new(0));
     (
         AudioSender {
-            control: Mutex::new(Control {
+            control: SyncCell::new(Control {
                 pending: tx,
                 retired: rx,
                 deferred: None,
@@ -49,11 +50,11 @@ pub(crate) fn handoff<T>() -> (AudioSender<T>, AudioReceiver<T>) {
 
 impl<T> AudioSender<T> {
     pub(crate) fn has_space(&mut self) -> bool {
-        !self.control.get_mut().unwrap().pending.is_full()
+        !self.control.get_mut().pending.is_full()
     }
     pub(crate) fn publish(&mut self, item: Box<T>) {
         self.discard_pending();
-        self.control.get_mut().unwrap().deferred = Some(item);
+        self.control.get_mut().deferred = Some(item);
         self.reap();
     }
     /// For ordered publishers that already reserved space. Never drain the
@@ -62,20 +63,19 @@ impl<T> AudioSender<T> {
         let revision = self.revision.load(Ordering::Relaxed);
         self.control
             .get_mut()
-            .unwrap()
             .pending
             .push((revision, item))
             .expect("reserved publication");
     }
     pub(crate) fn discard_pending(&mut self) {
         self.revision.fetch_add(1, Ordering::Release);
-        self.control.get_mut().unwrap().deferred = None;
+        self.control.get_mut().deferred = None;
     }
     pub(crate) fn reap(&mut self) {
         self.reap_with(|_| {});
     }
     pub(crate) fn reap_with(&mut self, mut acknowledge: impl FnMut(&T)) {
-        let control = self.control.get_mut().unwrap();
+        let control = self.control.get_mut();
         while let Ok(item) = control.retired.pop() {
             acknowledge(&item);
             drop(item);

@@ -280,14 +280,12 @@ impl PendingAudioIntents {
         if !ready {
             return;
         }
-        // Rotate exactly one bounded snapshot. Requeueing the untouched suffix too
-        // preserves class and insertion order even when the start budget runs out.
+        // One stable pass leaves deferred requests and the unprocessed suffix
+        // in class and FIFO order, without re-enqueuing or retrying any item.
         let mut starts_left = 16;
-        for _ in 0..self.len() {
-            let request = self.queue.pop_front().expect("snapshot length");
+        self.queue.retain(|request| {
             if starts_left == 0 {
-                self.queue.push_back(request);
-                continue;
+                return true;
             }
             let intent = match request {
                 Request::Intent(intent) => intent,
@@ -299,14 +297,14 @@ impl PendingAudioIntents {
                             starts_left -= 1;
                         }
                         Err(crate::AudioError::SoundCapacity(_)) => {
-                            self.queue.push_back(Request::Direct(d))
+                            return true;
                         }
                         Err(_) => {
                             d.pending.cancel();
                             self.stats.rejected += 1;
                         }
                     }
-                    continue;
+                    return false;
                 }
             };
             let key = intent.key;
@@ -321,17 +319,16 @@ impl PendingAudioIntents {
                         .is_err()
                     {
                         self.stats.rejected += 1;
-                        continue;
+                        return false;
                     }
                 }
                 IntentTarget::State(id) => {
                     let Some(d) = director.as_deref_mut() else {
-                        self.queue.push_back(Request::Intent(intent));
-                        continue;
+                        return true;
                     };
                     if d.request(*id).is_err() {
                         self.stats.rejected += 1;
-                        continue;
+                        return false;
                     }
                     self.transition = Some(key);
                 }
@@ -341,12 +338,11 @@ impl PendingAudioIntents {
                     priority,
                 } => {
                     let Some(clip) = clips.get(*handle) else {
-                        self.queue.push_back(Request::Intent(intent));
-                        continue;
+                        return true;
                     };
                     if intent.class == IntentClass::Loop && self.voices.contains_key(&key) {
                         self.stats.coalesced += 1;
-                        continue;
+                        return false;
                     }
                     match mixer.start_sound(
                         clip,
@@ -365,14 +361,15 @@ impl PendingAudioIntents {
                         }
                         Err(_) => {
                             self.stats.rejected += 1;
-                            continue;
+                            return false;
                         }
                     }
                 }
             }
             self.stats.realized += 1;
             starts_left -= 1;
-        }
+            false
+        });
     }
 }
 impl AudioMixer {

@@ -138,6 +138,15 @@ fn exponential_glide_has_a_geometric_midpoint_and_monotonic_pitch() {
         curve: GlideCurve::Exponential,
     };
     assert_eq!(glide.evaluate(0.0), 110.0);
+    assert_eq!(glide.evaluate(f32::NAN), 110.0);
+    assert_eq!(
+        PitchGlide {
+            duration_secs: f32::NAN,
+            ..glide
+        }
+        .evaluate(0.5),
+        440.0
+    );
     assert!((glide.evaluate(0.5) - 220.0).abs() < 1e-4);
     assert_eq!(glide.evaluate(1.0), 440.0);
     for i in 0..1000 {

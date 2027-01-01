@@ -173,14 +173,14 @@ impl AudioClipBank {
         mixer: &mut AudioMixer,
         clips: &Assets<AudioClip>,
     ) -> Result<Option<OneShot>, AudioError> {
+        if !self.cooldown_secs.is_finite() || self.cooldown_secs < 0.0 {
+            return Err(AudioError::InvalidVariation);
+        }
         self.settle_reservations();
         if self.cooldown_secs != 0.0 {
             if !self.reservations.is_empty() {
                 mixer.rejected(&self.bus, crate::VoiceDecisionReason::Cooldown);
                 return Ok(None);
-            }
-            if !self.cooldown_secs.is_finite() || self.cooldown_secs < 0.0 {
-                return Err(AudioError::InvalidVariation);
             }
             if let Some(last) = self.last_start
                 && let Some(elapsed) = mixer.cue_time.checked_sub(last)
@@ -199,7 +199,7 @@ impl AudioClipBank {
         }
         // A miss scans onward on the next probe without committing the
         // round-robin cursor, previous selection or random stream.
-        let Some(choice) = self.prepare(self.missing_probe.unwrap_or(self.cursor))? else {
+        let Some(choice) = self.prepare(self.missing_probe)? else {
             mixer.rejected(&self.bus, crate::VoiceDecisionReason::AssetNotResident);
             return Ok(None);
         };
@@ -210,6 +210,7 @@ impl AudioClipBank {
         };
         let shot = mixer.play_one_shot_with(clip, choice.options.clone())?;
         if let Shot::Pending(pending) = &shot.0 {
+            self.missing_probe = None;
             self.reservations.push((pending.clone(), choice));
             return Ok(Some(shot));
         }
@@ -230,7 +231,7 @@ impl AudioClipBank {
     /// Selection alone does not start playback or apply bank playback limits.
     pub fn select(&mut self) -> Result<Option<(Handle<AudioClip>, OneShotOptions)>, AudioError> {
         self.settle_reservations();
-        let Some(choice) = self.prepare(self.cursor)? else {
+        let Some(choice) = self.prepare(None)? else {
             return Ok(None);
         };
         self.commit(&choice);
@@ -238,13 +239,16 @@ impl AudioClipBank {
     }
     fn settle_reservations(&mut self) {
         // A later shot may be cancelled before the first one is realized.
-        self.reservations
-            .retain(|(p, _)| p.0.playing.get().is_some() || p.waiting());
+        self.reservations.retain(|(p, _)| !p.cancelled());
         while self.reservations.first().is_some_and(|(p, _)| !p.waiting()) {
             let (pending, choice) = self.reservations.remove(0);
-            if let Some((shot, at)) = pending.0.playing.get() {
+            if let Some((shot, at)) = pending.0.playing.get()
+                && !pending.cancelled()
+            {
                 self.commit(&choice);
-                self.last_start = Some(*at);
+                if self.cooldown_secs > 0. {
+                    self.last_start = Some(*at);
+                }
                 if self.max_polyphony.is_some()
                     && let Some(activity) = shot.activity()
                 {
@@ -259,7 +263,7 @@ impl AudioClipBank {
         self.random = choice.random.clone();
         self.missing_probe = None;
     }
-    fn prepare(&self, cursor: usize) -> Result<Option<Selection>, AudioError> {
+    fn prepare(&self, probe: Option<usize>) -> Result<Option<Selection>, AudioError> {
         let len = self.clips.len();
         if len == 0 {
             return Ok(None);
@@ -275,7 +279,7 @@ impl AudioClipBank {
         }
         // Provisional choices preserve round robin without consuming the bank on failure.
         let pending = self.reservations.last().map(|(_, choice)| choice);
-        let start = pending.map_or(cursor, |p| p.next) % len;
+        let start = probe.unwrap_or_else(|| pending.map_or(self.cursor, |p| p.next)) % len;
         let previous = pending.map(|p| p.clip).or(self.previous);
         let index = (start..len)
             .chain(0..start)
@@ -327,6 +331,9 @@ impl DeferredShot {
     }
     fn stopped(&self) -> bool {
         self.0.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn cancelled(&self) -> bool {
+        self.stopped() || self.0.gate.state() == nara_app::CueState::Cancelled
     }
     pub(crate) fn waiting(&self) -> bool {
         !self.stopped()
@@ -577,4 +584,43 @@ impl AudioRandom {
         let fraction = ((bits ^ (bits >> 31)) >> 40) as f32 / 16_777_216.0;
         min + (max - min) * fraction
     }
+}
+
+#[test]
+fn pending_bank_probes_past_misses_and_commits_only_uncancelled_starts() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut clips = Assets::default();
+    let handles =
+        std::array::from_fn::<_, 3, _>(|_| nara_asset::allocate_anonymous_handle().unwrap());
+    let clip = AudioClip::from_mono_f32(48000, &[0.2; 128]).unwrap();
+    clips.insert(handles[2], clip.clone());
+    let mut bank = AudioClipBank::new(handles);
+    let pending = DeferredShot::default();
+    bank.reservations
+        .push((pending.clone(), bank.prepare(None).unwrap().unwrap()));
+    bank.cooldown_secs = f32::NAN;
+    assert!(matches!(
+        bank.play_one_shot(&mut mixer, &clips),
+        Err(AudioError::InvalidVariation)
+    ));
+    bank.cooldown_secs = 0.;
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_some());
+    pending.realize(
+        mixer.play_one_shot(&clip, &AudioBusId::SFX).unwrap(),
+        Duration::ZERO,
+    );
+    pending.cancel();
+    bank.settle_reservations();
+    assert_eq!(bank.previous, Some(handles[2]));
+    let next = DeferredShot::default();
+    bank.reservations
+        .push((next.clone(), bank.prepare(None).unwrap().unwrap()));
+    next.realize(
+        mixer.play_one_shot(&clip, &AudioBusId::SFX).unwrap(),
+        Duration::ZERO,
+    );
+    bank.settle_reservations();
+    assert_eq!(bank.previous, Some(handles[0]));
+    assert_eq!(bank.last_start, None);
 }

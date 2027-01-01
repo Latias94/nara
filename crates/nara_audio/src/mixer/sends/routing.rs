@@ -105,18 +105,36 @@ impl SendRouting {
     fn mix(&self, slot: usize, revision: u64, frames: &mut [Frame]) {
         let buses = &self.buses[..self.bus_count.load(Ordering::Acquire)];
         if self.gains_dirty.swap(false, Ordering::Relaxed) {
-            for bus in buses {
-                for i in 0..frames.len() {
-                    let mut gain = 1.0_f64;
-                    let mut next = bus;
-                    for _ in 0..buses.len() {
-                        let Some(parent) = buses.get(next.parent.load(Ordering::Relaxed)) else {
-                            break;
-                        };
-                        gain *= f64::from(read_gain(&parent.local_gain[i]));
-                        next = parent;
+            // Slots survive graph edits, so a parent can follow its children.
+            // Resolve each active ancestry once, then unwind parent first. A
+            // transient cycle during publication is cut at the first revisit.
+            let mut seen = [false; MAX_AUDIO_BUSES];
+            let mut ready = [false; MAX_AUDIO_BUSES];
+            let mut path = [0; MAX_AUDIO_BUSES];
+            for root in 0..buses.len() {
+                let mut index = root;
+                let mut depth = 0;
+                while let Some(bus) = buses.get(index) {
+                    if seen[index] || !bus.active.load(Ordering::Acquire) {
+                        break;
                     }
-                    bus.inherited_gain[i].store(gain.to_bits(), Ordering::Relaxed);
+                    seen[index] = true;
+                    path[depth] = index;
+                    depth += 1;
+                    index = bus.parent.load(Ordering::Relaxed);
+                }
+                let mut parent = buses.get(index).filter(|_| ready[index]);
+                for &child in path[..depth].iter().rev() {
+                    let bus = &buses[child];
+                    for i in 0..frames.len() {
+                        let gain = parent.map_or(1.0, |p| {
+                            f64::from_bits(p.inherited_gain[i].load(Ordering::Relaxed))
+                                * f64::from(read_gain(&p.local_gain[i]))
+                        });
+                        bus.inherited_gain[i].store(gain.to_bits(), Ordering::Relaxed);
+                    }
+                    ready[child] = true;
+                    parent = Some(bus);
                 }
             }
         }
@@ -523,6 +541,26 @@ mod tests {
             *send = SpatialSend { revision: 0, level };
         }
         levels
+    }
+
+    #[test]
+    fn inherited_gains_follow_parents_in_reused_slots_and_skip_holes() {
+        let routing = SendRouting::new(vec![Arc::default()].into());
+        routing.publish_bus(0, Some(3));
+        routing.publish_bus(3, Some(2));
+        routing.publish_bus(2, None);
+        for (i, level) in [(2, 0.5_f32), (3, 0.25)] {
+            routing.buses[i].local_gain[0].store(level.to_bits(), Ordering::Relaxed);
+        }
+        routing.buses[1].inherited_gain[0].store(0, Ordering::Relaxed);
+        routing.gains_dirty.store(true, Ordering::Relaxed);
+        routing.mix(0, 0, &mut [Frame::ZERO]);
+        let inherited =
+            |i: usize| f64::from_bits(routing.buses[i].inherited_gain[0].load(Ordering::Relaxed));
+        assert_eq!(
+            [inherited(0), inherited(1), inherited(2), inherited(3)],
+            [0.125, 0., 1., 0.5]
+        );
     }
 
     #[test]

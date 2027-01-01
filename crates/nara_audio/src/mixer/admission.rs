@@ -33,6 +33,25 @@ pub struct VoicePoolTotals {
     pub protected_music: usize,
     pub protected_dialogue: usize,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BusRole {
+    Music,
+    Dialogue,
+    Other,
+}
+
+impl BusRole {
+    pub(super) fn of(id: &AudioBusId) -> Self {
+        if *id == AudioBusId::BGM {
+            Self::Music
+        } else if *id == AudioBusId::VOICE {
+            Self::Dialogue
+        } else {
+            Self::Other
+        }
+    }
+}
+
 type BusRule = (usize, Option<(ConcurrencyGroupId, usize)>);
 struct Slot {
     id: VoiceId,
@@ -54,6 +73,7 @@ pub struct VoiceAdmissionPool {
     limits: VoiceAdmissionLimits,
     slots: Vec<Slot>,
     retiring: Vec<RetiringVoice>,
+    roles: [BusRole; MAX_AUDIO_BUSES],
     rules: BTreeMap<usize, BusRule>,
     sequence: u64,
     history: BoundedHistory<Decision>,
@@ -71,6 +91,7 @@ impl Default for VoiceAdmissionPool {
             limits: Default::default(),
             slots: Vec::new(),
             retiring: Vec::new(),
+            roles: [BusRole::Other; MAX_AUDIO_BUSES],
             rules: BTreeMap::new(),
             sequence: 0,
             // 512 decisions including the last one awaiting cue attribution.
@@ -86,6 +107,31 @@ impl Default for VoiceAdmissionPool {
     }
 }
 impl VoiceAdmissionPool {
+    pub(super) fn set_roles(&mut self, roles: [BusRole; MAX_AUDIO_BUSES]) {
+        if self.roles == roles {
+            return;
+        }
+        self.roles = roles;
+        // A graph swap can reparent a live bus. Reassign protection in
+        // admission order so it never leaks into an ordinary effects bus.
+        let mut music = self.limits.protected_music;
+        let mut dialogue = self.limits.protected_dialogue;
+        for slot in &mut self.slots {
+            let remaining = match self.roles[slot.bus] {
+                BusRole::Music => &mut music,
+                BusRole::Dialogue => &mut dialogue,
+                BusRole::Other => {
+                    slot.protected = false;
+                    continue;
+                }
+            };
+            slot.protected = slot.status.active() && slot.cost <= *remaining;
+            if slot.protected {
+                *remaining -= slot.cost;
+            }
+        }
+    }
+
     pub(super) fn decoders_pending(&self) -> bool {
         self.slots
             .iter()
@@ -141,10 +187,10 @@ impl VoiceAdmissionPool {
             total.voices.physical += s.cost as u32;
 
             if s.protected {
-                if s.bus == 1 {
-                    total.protected_music += s.cost
-                } else {
-                    total.protected_dialogue += s.cost
+                match self.roles[s.bus] {
+                    BusRole::Music => total.protected_music += s.cost,
+                    BusRole::Dialogue => total.protected_dialogue += s.cost,
+                    BusRole::Other => (),
                 }
             }
         }
@@ -225,9 +271,9 @@ impl VoiceAdmissionPool {
         if c.stream && !reserved && total.streaming >= l.streams {
             return Err(Reason::DecoderLimit);
         }
-        let protected = match bus {
-            1 => total.protected_music + cost <= l.protected_music,
-            2 => total.protected_dialogue + cost <= l.protected_dialogue,
+        let protected = match self.roles[bus] {
+            BusRole::Music => total.protected_music + cost <= l.protected_music,
+            BusRole::Dialogue => total.protected_dialogue + cost <= l.protected_dialogue,
             _ => false,
         };
         let (limit, group) = self.rule(bus);
@@ -277,7 +323,7 @@ impl VoiceAdmissionPool {
                     (
                         s.status.priority(),
                         std::cmp::Reverse(order),
-                        s.gain.to_bits(),
+                        (s.gain + 0.0).max(0.0).to_bits(),
                         *i,
                     )
                 });
@@ -456,10 +502,11 @@ impl AudioMixer {
             .map(|pool| pool.history.iter().chain(&pool.latest).copied().collect())
             .unwrap_or_default()
     }
-    pub(super) fn configure_admission(&self, source: &crate::AudioMixSource) {
-        let Ok(mut pool) = self.admission() else {
-            return;
-        };
+    pub(super) fn configure_admission(
+        &self,
+        source: &crate::AudioMixSource,
+        pool: &mut VoiceAdmissionPool,
+    ) {
         pool.rules.clear();
         for b in &source.buses {
             let group = source

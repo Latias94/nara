@@ -26,10 +26,8 @@ impl<const N: usize> ZoneBlend<N> {
             self.gains[i] = 0.;
         }
         let total = self.gains.iter().sum::<f32>().max(1.);
-        for g in &mut self.gains {
-            *g = (*g / total).clamp(0., 1.);
-        }
-        self.gains
+        // Keep the ramp independent of the output gain cap.
+        self.gains.map(|gain| (gain / total).clamp(0., 1.))
     }
     pub(crate) fn revision(&self, i: usize) -> u64 {
         self.revisions[i]

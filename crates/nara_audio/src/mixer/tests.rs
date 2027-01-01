@@ -132,6 +132,13 @@ fn spatial_send_taps_reserve_budget_lazily_and_release_it_after_reclaim() {
     assert!(voice.set_spatial_sends(SpatialSendLevels::default()));
     assert!(!voice.has_spatial_send_tap());
     assert_eq!(budget.used_bytes(), baseline);
+    let mut retired = mixer
+        .start_sound(&clip, &AudioBusId::SFX, settings)
+        .unwrap();
+    retired.release();
+    assert!(!retired.set_spatial_sends(wet));
+    assert!(!retired.has_spatial_send_tap());
+    assert_eq!(budget.used_bytes(), baseline);
 
     let limit = crate::MAX_MIXER_DSP_MEMORY_BYTES;
     let rest = budget.reserve(limit - baseline);
@@ -147,6 +154,7 @@ fn spatial_send_taps_reserve_budget_lazily_and_release_it_after_reclaim() {
     assert!(budget.check(limit - baseline).is_err());
     mixer.advance_mock(Duration::from_millis(1));
     voice.release();
+    assert!(!voice.set_spatial_sends(wet));
     drop(voice);
     assert_eq!(budget.used_bytes(), wet_bytes);
     mixer.advance_mock(Duration::ZERO);
@@ -248,4 +256,70 @@ fn asynchronous_worklet_rejection_exposes_fallback_and_keeps_voices() {
     assert_eq!(mixer.device_error(), Some(diagnostic));
     mixer.advance_mock(Duration::from_millis(20));
     assert!((voice.handle.position() - 0.02).abs() < 0.001);
+}
+
+#[test]
+fn protected_roles_follow_nested_buses_and_signed_silence_loses_first() {
+    let mut m = AudioMixer::mock().unwrap();
+    let clip = AudioClip::from_mono_f32(48000, &[0.2; 1024]).unwrap();
+    for (root, name) in [(AudioBusId::BGM, "score"), (AudioBusId::VOICE, "speech")] {
+        let child = AudioBusId::new(name);
+        m.create_sub_bus(child.clone(), root).unwrap();
+        let leaf = AudioBusId::new(format!("{name}-leaf"));
+        m.create_sub_bus(leaf.clone(), child).unwrap();
+        m.play_one_shot(&clip, &leaf).unwrap();
+    }
+    let totals = m.voice_totals();
+    assert_eq!((totals.protected_music, totals.protected_dialogue), (1, 1));
+    m.set_voice_limits(VoiceAdmissionLimits {
+        physical: 4,
+        ..m.voice_limits()
+    })
+    .unwrap();
+    let mut start = |gain, priority| {
+        m.start_sound(
+            &clip,
+            &AudioBusId::SFX,
+            VoiceSettings {
+                gain,
+                priority,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let loud = start(1., 1);
+    let silent = start(-0., 1);
+    let _next = start(1., 2);
+    assert!(silent.was_stolen() && !loud.was_stolen());
+}
+
+#[test]
+fn live_graph_reparent_moves_protection_with_the_voice() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let clip = AudioClip::from_mono_f32(48000, &[0.2; 1024]).unwrap();
+    let child = AudioBusId::new("narration");
+    mixer
+        .create_sub_bus(child.clone(), AudioBusId::BGM)
+        .unwrap();
+    let voice = mixer.play_one_shot(&clip, &child).unwrap();
+    assert_eq!(mixer.voice_totals().protected_music, 1);
+    for (parent, dialogue) in [(AudioBusId::VOICE, 1), (AudioBusId::SFX, 0)] {
+        let mut source = mixer.live_source();
+        source
+            .buses
+            .iter_mut()
+            .find(|b| b.name == child.as_str())
+            .unwrap()
+            .parent = parent.to_string();
+        mixer
+            .install_graph(AudioMixGraph::compile(&source).unwrap())
+            .unwrap();
+        let counts = mixer.voice_totals();
+        assert_eq!(
+            (counts.protected_music, counts.protected_dialogue),
+            (0, dialogue)
+        );
+        assert!(voice.is_playing());
+    }
 }

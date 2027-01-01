@@ -15,6 +15,7 @@ impl AudioStreamPlayback {
             self.asset = None;
             self.source = None;
             if self.request == Some(Request::Stop) {
+                self.request = None;
                 self.reset(PlaybackState::Stopped);
             } else {
                 self.begin_candidate(PlaybackState::WaitingForClip);

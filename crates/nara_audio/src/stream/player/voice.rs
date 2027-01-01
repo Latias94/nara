@@ -70,8 +70,8 @@ impl PlayerVoice {
             lease,
         } = prepared;
         if let crate::stream::StreamInput::Ready(info, sound, handle) = &mut input {
-            let immediate = crate::stream::tween(Duration::ZERO);
-            handle.set_volume(crate::stream::decibels(latest.volume), immediate);
+            let immediate = crate::mixer::tween(Duration::ZERO);
+            handle.set_volume(crate::mixer::decibels(latest.volume), immediate);
             handle.set_pitch(kira::PlaybackRate(f64::from(latest.pitch)), immediate);
             handle.set_paused(latest.paused);
             if latest.looping != settings.loop_region.is_some() {

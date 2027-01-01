@@ -125,6 +125,7 @@ pub(super) struct VoiceStatus {
     cancelling: AtomicBool,
     priority: AtomicU8,
     realtime: AtomicBool,
+    fade_paused: AtomicBool,
     use_virtual_pause: bool,
 }
 
@@ -158,7 +159,8 @@ impl VoiceStatus {
     }
 
     fn is_paused(&self, pause_gate: &PauseGate) -> bool {
-        pause_gate.is_paused()
+        self.fade_paused.load(Ordering::Relaxed)
+            || pause_gate.is_paused()
             || (self.use_virtual_pause
                 && !self.realtime.load(Ordering::Relaxed)
                 && pause_gate.clock.gameplay_paused.load(Ordering::Relaxed))
@@ -181,7 +183,7 @@ impl VoiceActivity {
 
 struct PendingSend {
     bus: VoiceSendBus,
-    writer: std::sync::Mutex<rtrb::Producer<Box<VoiceSendTap>>>,
+    writer: crate::sync_cell::SyncCell<rtrb::Producer<Box<VoiceSendTap>>>,
 }
 
 type CorrectionWriter = kira::command::CommandWriter<Option<(u32, u32)>>;
@@ -267,6 +269,11 @@ impl<H> RoutedVoice<H> {
         self.status.end(FINISHED);
     }
 
+    // Pausing Kira directly would replace its stop tween. Freeze its clock instead.
+    pub(crate) fn pause_fade(&self, paused: bool) {
+        self.status.fade_paused.store(paused, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_priority(&self, priority: u8) {
         self.status.priority.store(priority, Ordering::Relaxed);
     }
@@ -291,10 +298,13 @@ impl<H> RoutedVoice<H> {
     /// Returns whether the levels were accepted. Budget pressure leaves the voice dry while the
     /// player retains its last submitted levels and retries the new levels on its next update.
     pub(crate) fn set_spatial_sends(&mut self, levels: SpatialSendLevels) -> bool {
+        if !self.current() || self.status.retired.load(Ordering::Acquire) {
+            return false;
+        }
         if let Some(control) = &mut self.send_control {
             control.write(levels);
-        } else if self.status.active() && has_wet_send(&levels) {
-            let Some(pending) = &self.pending_send else {
+        } else if has_wet_send(&levels) {
+            let Some(pending) = &mut self.pending_send else {
                 return true;
             };
             // This voice has already started dry. Its first wet update ramps in normally.
@@ -304,8 +314,10 @@ impl<H> RoutedVoice<H> {
             control.write(levels);
             // Consume the sole writer. The tap travels back with the retired sound even
             // when it never rendered a block.
-            let writer = self.pending_send.take().unwrap().writer;
-            writer.into_inner().unwrap().push(tap).expect("first tap");
+            if pending.writer.get_mut().push(tap).is_err() {
+                return false;
+            }
+            self.pending_send = None;
             self.send_control = Some(control);
         }
         true
@@ -428,6 +440,7 @@ impl VoiceSlots {
             cancelling: AtomicBool::new(false),
             priority: AtomicU8::new(config.priority.unwrap_or(u8::MAX)),
             realtime: AtomicBool::new(config.clock_mode == Some(AudioClockMode::Realtime)),
+            fade_paused: AtomicBool::new(false),
             use_virtual_pause: config.clock_mode.is_some(),
         });
         // The player can gain an occlusion component after starting. Build its filter once.
@@ -455,7 +468,7 @@ impl VoiceSlots {
                 (
                     PendingSend {
                         bus: bus.clone(),
-                        writer: std::sync::Mutex::new(tx),
+                        writer: crate::sync_cell::SyncCell::new(tx),
                     },
                     rx,
                 )

@@ -1,10 +1,10 @@
 use super::*;
+use crate::sync_cell::SyncCell;
 use crate::{
     AudioEpoch, AudioStream, AudioStreamError, mixer::OutputIdentity, stream::MusicDecoder,
 };
 use kira::Frame;
 use nara_asset::{AssetProductRef, RuntimeAssetSource};
-use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MusicPrefetchState {
     Requested,
@@ -47,10 +47,10 @@ pub struct MusicPrefetch {
     prime_frames: usize,
     fill_frames: usize,
     stream: Option<AudioStream>,
-    decoder: Option<Mutex<MusicDecoder>>,
+    decoder: Option<SyncCell<MusicDecoder>>,
     lease: Option<(Arc<()>, OutputIdentity, AudioEpoch)>,
-    tx: Mutex<rtrb::Producer<(u64, Frame)>>,
-    rx: Option<Mutex<rtrb::Consumer<(u64, Frame)>>>,
+    tx: SyncCell<rtrb::Producer<(u64, Frame)>>,
+    rx: Option<SyncCell<rtrb::Consumer<(u64, Frame)>>>,
     cursor: u64,
     progress: Arc<Progress>,
 }
@@ -73,8 +73,8 @@ impl MusicPrefetch {
             stream: None,
             decoder: None,
             lease: None,
-            tx: Mutex::new(tx),
-            rx: Some(Mutex::new(rx)),
+            tx: SyncCell::new(tx),
+            rx: Some(SyncCell::new(rx)),
             cursor: 0,
             progress: Default::default(),
         }
@@ -121,8 +121,8 @@ impl MusicPrefetch {
         }
         if self.stream.is_some() {
             let (tx, rx) = rtrb::RingBuffer::new(PCM_CAPACITY);
-            self.tx = Mutex::new(tx);
-            self.rx = Some(Mutex::new(rx));
+            self.tx = SyncCell::new(tx);
+            self.rx = Some(SyncCell::new(rx));
             self.progress = Default::default();
             self.failure = None;
             self.stream = None;
@@ -180,7 +180,7 @@ impl MusicPrefetch {
         let output = mixer.output_identity();
         let epoch = mixer.audio_epoch();
         let lease = mixer.reserve_music_decoder()?;
-        self.decoder = Some(Mutex::new(MusicDecoder::open(
+        self.decoder = Some(SyncCell::new(MusicDecoder::open(
             self.stream.as_ref().unwrap(),
             range.start,
             range.end,
@@ -241,13 +241,8 @@ impl MusicPrefetch {
             return Ok(());
         };
         self.cursor = self.cursor.max(self.progress.phase.load(Ordering::Acquire));
-        let tx = self
-            .tx
-            .get_mut()
-            .map_err(|_| AudioStreamError::DecoderPanicked)?;
-        let decoder = decoder
-            .get_mut()
-            .map_err(|_| AudioStreamError::DecoderPanicked)?;
+        let tx = self.tx.get_mut();
+        let decoder = decoder.get_mut();
         decoder.begin_tick(self.cursor);
         for _ in 0..tx.slots().min(limit) {
             let sample = match decoder.frame(self.cursor) {
@@ -278,7 +273,7 @@ impl MusicPrefetch {
         }
     }
     pub(super) fn abandoned(&mut self) -> bool {
-        self.tx.get_mut().map_or(true, |tx| tx.is_abandoned())
+        self.tx.get_mut().is_abandoned()
     }
     pub(super) fn playing(&mut self) {
         self.state = State::Playing;
@@ -299,10 +294,11 @@ impl MusicPrefetch {
         self.state = State::Armed;
         Box::new(StreamStem {
             order,
-            rx: self.rx.take().unwrap().into_inner().unwrap(),
+            rx: self.rx.take().unwrap().into_inner(),
             rate: self.stream.as_ref().unwrap().sample_rate(),
             progress: self.progress.clone(),
             sample: None,
+            phase_floor: 0,
             ramp: 1.,
             missing: false,
         })
@@ -314,6 +310,7 @@ pub(super) struct StreamStem {
     rate: u32,
     progress: Arc<Progress>,
     sample: Option<(u64, Frame)>,
+    phase_floor: u64,
     ramp: f32,
     missing: bool,
 }
@@ -321,13 +318,26 @@ impl StreamStem {
     pub(super) fn failed(&self) -> bool {
         self.progress.failed.load(Ordering::Acquire)
     }
+    pub(super) fn on_rate_change(&mut self) {
+        // Independent rounding of frame and entry time can move the requested
+        // phase behind PCM already consumed by this forward-only reader.
+        self.phase_floor = self.progress.phase.load(Ordering::Acquire);
+    }
     pub fn sample(&mut self, elapsed: u64, output_rate: u32) -> Frame {
         // Re-enter at the shared transport phase even after silence or a rate change.
         let source = |n: u64| ((n as u128 * self.rate as u128) / output_rate as u128) as u64;
-        let phase = source(elapsed);
-        self.progress
-            .phase
-            .store(source(elapsed.saturating_add(1)), Ordering::Release);
+        let requested = source(elapsed);
+        let phase = requested.max(self.phase_floor);
+        let fraction = if phase == requested {
+            ((elapsed as u128 * self.rate as u128) % output_rate as u128) as f32
+                / output_rate as f32
+        } else {
+            0.
+        };
+        self.progress.phase.store(
+            source(elapsed.saturating_add(1)).max(phase),
+            Ordering::Release,
+        );
         while self.sample.is_none_or(|(i, _)| i < phase) {
             self.sample = self.rx.pop().ok();
             if self.sample.is_none() {
@@ -343,7 +353,15 @@ impl StreamStem {
                 self.missing = false;
             }
             self.ramp = (self.ramp + 200. / output_rate as f32).min(1.);
-            return frame * self.ramp;
+            // Peek without consuming the next frame. A missing neighbour at
+            // the watermark still leaves a valid current sample.
+            let next = self
+                .rx
+                .peek()
+                .ok()
+                .filter(|(index, _)| *index == phase.saturating_add(1))
+                .map_or(frame, |(_, next)| *next);
+            return (frame * (1. - fraction) + next * fraction) * self.ramp;
         }
         self.progress.missing.fetch_add(1, Ordering::Relaxed);
         self.missing = true;
@@ -436,4 +454,29 @@ fn a13_pressure_rejects_discardable_work() {
     let before = current.cursor;
     current.fill().unwrap();
     assert!(current.cursor > before);
+}
+
+#[test]
+fn linear_stream_handles_rounded_down_rate_switch_without_a_false_underrun() {
+    let (mut tx, rx) = rtrb::RingBuffer::new(8);
+    for i in 0..6 {
+        tx.push((i, Frame::from_mono(i as f32))).unwrap();
+    }
+    let mut stem = StreamStem {
+        order: 0,
+        rx,
+        rate: 48000,
+        progress: Arc::default(),
+        sample: None,
+        phase_floor: 0,
+        ramp: 1.,
+        missing: false,
+    };
+    assert_eq!(stem.sample(1, 96000).left, 0.5);
+    assert_eq!(stem.sample(2, 96000).left, 1.);
+    stem.on_rate_change();
+    assert_eq!(stem.sample(0, 22050).left, 1.);
+    assert_eq!(stem.progress.missing.load(Ordering::Relaxed), 0);
+    assert!((stem.sample(1, 22050).left - 48000. / 22050.).abs() < 1e-6);
+    assert_eq!(stem.progress.resync.load(Ordering::Relaxed), 0);
 }
