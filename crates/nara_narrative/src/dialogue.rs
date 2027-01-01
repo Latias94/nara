@@ -217,7 +217,7 @@ impl DialogueGraphAsset {
         }
 
         // Canonical sort by stable node ID before duplicate check so wire encoding is deterministic.
-        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        nodes.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         let mut node_index = BTreeMap::new();
         for (idx, node) in nodes.iter().enumerate() {
             validate_identifier(&node.id, "dialogue node id")?;

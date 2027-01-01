@@ -39,7 +39,7 @@ pub struct LifecycleStateMachine {
 impl Clone for LifecycleStateMachine {
     fn clone(&self) -> Self {
         Self {
-            state: Arc::new(Mutex::new(self.read().clone())),
+            state: Arc::new(Mutex::new(self.read(Clone::clone))),
             pending: self.pending.clone(),
             #[cfg(any(
                 feature = "winit",
@@ -57,13 +57,14 @@ impl LifecycleInputPort {
     pub fn application(&self) -> ApplicationPhase {
         self.0
             .upgrade()
-            .map_or(ApplicationPhase::Closed, |r| r.lock().unwrap().application)
+            .and_then(|r| r.lock().ok().map(|state| state.application))
+            .unwrap_or(ApplicationPhase::Closed)
     }
     pub fn send(&self, event: LifecycleEvent) -> Result<TransitionOutcome, LifecycleError> {
         let Some(r) = self.0.upgrade() else {
             return Ok(TransitionOutcome::Rejected);
         };
-        let mut state = r.lock().unwrap();
+        let mut state = r.lock().map_err(|_| LifecycleError::Poisoned)?;
         if !matches!(
             event,
             LifecycleEvent::FocusChanged { .. } | LifecycleEvent::ViewportChanged { .. }
@@ -125,14 +126,26 @@ impl Reducer {
     }
 }
 impl LifecycleStateMachine {
-    fn read(&self) -> MutexGuard<'_, Reducer> {
-        self.state.lock().unwrap()
+    fn lock(&self) -> Result<MutexGuard<'_, Reducer>, LifecycleError> {
+        self.state.lock().map_err(|_| LifecycleError::Poisoned)
+    }
+    // A poisoned authority is permanently closed. Never inspect a partial
+    // transition, expose old permits or run recovery against a torn epoch.
+    fn read<T>(&self, query: impl FnOnce(&Reducer) -> T) -> T {
+        static CLOSED: std::sync::LazyLock<Reducer> = std::sync::LazyLock::new(|| Reducer {
+            application: ApplicationPhase::Closed,
+            ..Reducer::default()
+        });
+        match self.lock() {
+            Ok(state) => query(&state),
+            Err(_) => query(&CLOSED),
+        }
     }
     pub fn input_port(&self) -> LifecycleInputPort {
         LifecycleInputPort(Arc::downgrade(&self.state))
     }
     pub fn application(&self) -> ApplicationPhase {
-        self.read().application
+        self.read(|state| state.application)
     }
     /// Returns the latest serial, steady pressure and highest trim since a reader's cursor.
     /// Readers advance independently, including when several renderers share a host.
@@ -140,56 +153,59 @@ impl LifecycleStateMachine {
         &self,
         cursor: u64,
     ) -> (u64, Option<MemoryPressureLevel>, MemoryPressureLevel) {
-        let state = self.read();
-        let cursor = if cursor > state.trim_serial {
-            0
-        } else {
-            cursor
-        };
-        let peak = if state.last_critical > cursor {
-            MemoryPressureLevel::Critical
-        } else if state.last_warning > cursor {
-            MemoryPressureLevel::Warning
-        } else {
-            MemoryPressureLevel::Normal
-        };
-        (state.trim_serial, state.trim_level, peak)
+        self.read(|state| {
+            let cursor = if cursor > state.trim_serial {
+                0
+            } else {
+                cursor
+            };
+            let peak = if state.last_critical > cursor {
+                MemoryPressureLevel::Critical
+            } else if state.last_warning > cursor {
+                MemoryPressureLevel::Warning
+            } else {
+                MemoryPressureLevel::Normal
+            };
+            (state.trim_serial, state.trim_level, peak)
+        })
     }
     pub fn viewport(&self, id: WindowId) -> Option<WindowViewportMetrics> {
-        self.read().metrics.get(&id).copied()
+        self.read(|state| state.metrics.get(&id).copied())
     }
     pub fn window(&self, id: WindowId) -> Option<WindowLifecycleState> {
-        self.read().window(id).copied()
+        self.read(|state| state.window(id).copied())
     }
     pub fn gpu(&self) -> RecoveryState {
-        self.read().gpu
+        self.read(|state| state.gpu)
     }
     pub fn audio(&self) -> RecoveryState {
-        self.read().audio
+        self.read(|state| state.audio)
     }
     pub fn history(&self) -> Arc<LifecycleTransitionRing> {
-        self.read().transitions.clone()
+        self.read(|state| state.transitions.clone())
     }
     pub fn snapshot(&self, id: Option<WindowId>) -> LifecycleGenerations {
-        self.read().snapshot(id)
+        self.read(|state| state.snapshot(id))
     }
     pub fn next_retry(&self) -> Option<(u64, RecoveryTicket)> {
-        self.read().next_retry()
+        self.read(|state| state.next_retry())
     }
     pub fn next_wake(&self) -> Option<u64> {
-        self.read().next_wake()
+        self.read(|state| state.next_wake())
     }
     pub fn can_acquire(&self, id: WindowId) -> bool {
-        self.read().can_acquire(id)
+        self.read(|state| state.can_acquire(id))
     }
     pub fn acquire(&self, id: WindowId) -> Result<PresentationPermit, PresentationRejection> {
-        self.read().acquire(id)
+        self.lock()
+            .map_err(|_| PresentationRejection::Closing)?
+            .acquire(id)
     }
     pub fn discard(&self, p: PresentationPermit) -> bool {
-        self.read().discard(p)
+        self.lock().is_ok_and(|mut state| state.discard(p))
     }
     pub fn withdraw_presentation(&self, stamp: WindowPresentationStamp) {
-        let mut state = self.read();
+        let Ok(mut state) = self.lock() else { return };
         if let Some(window) = state.windows.get_mut(&stamp.surface.window)
             && window.last_presented == Some(stamp)
         {
@@ -201,10 +217,14 @@ impl LifecycleStateMachine {
         p: PresentationPermit,
         stamp: WindowPresentationStamp,
     ) -> Result<(), PresentationRejection> {
-        self.read().present(p, stamp)
+        self.lock()
+            .map_err(|_| PresentationRejection::Closing)?
+            .present(p, stamp)
     }
     pub fn set_frame_position(&mut self, frame: u64, tick: u64) {
-        self.read().set_frame_position(frame, tick)
+        if let Ok(mut state) = self.lock() {
+            state.set_frame_position(frame, tick)
+        }
     }
     pub fn apply(
         &mut self,
@@ -227,7 +247,10 @@ impl LifecycleStateMachine {
             return LifecycleDelivery::Uncommitted(error);
         }
         let mut effects = Effects::default();
-        let outcome = match self.read().apply(envelope, &mut effects) {
+        let outcome = match self
+            .lock()
+            .and_then(|mut state| state.apply(envelope, &mut effects))
+        {
             Ok(outcome) => outcome,
             Err(error) => return LifecycleDelivery::Uncommitted(error),
         };
@@ -243,6 +266,9 @@ impl LifecycleStateMachine {
         &mut self,
         sink: &mut impl LifecycleEffectSink,
     ) -> Result<(), LifecycleError> {
+        if self.state.is_poisoned() {
+            return Err(LifecycleError::Poisoned);
+        }
         if !self.pending.0.is_empty() {
             sink.reserve(self.pending.0.len())?;
         }
@@ -253,14 +279,14 @@ impl LifecycleStateMachine {
         Ok(())
     }
     pub fn sequence(&self) -> u64 {
-        self.read().last_sequence.unwrap_or_default()
+        self.read(|state| state.last_sequence.unwrap_or_default())
     }
     pub fn record_at(
         &self,
         event: LifecycleEvent,
         ms: u64,
     ) -> Result<TransitionOutcome, LifecycleError> {
-        self.read().record(event, ms)
+        self.lock()?.record(event, ms)
     }
     pub fn record(&self, event: LifecycleEvent) -> Result<TransitionOutcome, LifecycleError> {
         self.record_at(event, 0)
@@ -278,8 +304,9 @@ impl LifecycleStateMachine {
     ))]
     pub fn advance_clock(&self, now: Instant) {
         let origin = *self.origin.get_or_init(|| now);
-        let ms = now.saturating_duration_since(origin).as_millis() as u64;
-        let mut state = self.read();
+        let ms =
+            u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX);
+        let Ok(mut state) = self.lock() else { return };
         state.now = state.now.max(ms);
     }
     // OS withdrawal is not a failed recovery attempt. Preserve the high-water
@@ -287,7 +314,7 @@ impl LifecycleStateMachine {
     // until a newer SurfaceBound arrives. First may not run until after resume.
     #[cfg(feature = "runtime")]
     pub(crate) fn invalidate_native_surface(&self, id: WindowId, generation: WindowGeneration) {
-        let mut state = self.read();
+        let Ok(mut state) = self.lock() else { return };
         if let Some(window) = state.windows.get_mut(&id)
             && window.generation == generation
         {
@@ -307,7 +334,7 @@ impl LifecycleStateMachine {
         permit: PresentationPermit,
         stamp: WindowPresentationStamp,
     ) -> Result<bool, LifecycleError> {
-        let mut state = self.read();
+        let mut state = self.lock()?;
         let id = stamp.surface.window;
         if !state.can_acquire(id)
             || state
@@ -330,10 +357,12 @@ impl LifecycleStateMachine {
         &self,
         windows: impl IntoIterator<Item = WindowId>,
     ) -> Result<(), LifecycleError> {
-        let mut state = self.read();
+        // Pull the caller's iterator outside the lock. It may query the
+        // lifecycle itself while enumerating windows to retire.
         for owner in std::iter::once(recovery::Owner::Gpu)
             .chain(windows.into_iter().map(recovery::Owner::Surface))
         {
+            let mut state = self.lock()?;
             if let recovery::Owner::Surface(id) = owner
                 && state.window(id).is_none()
             {
@@ -363,7 +392,7 @@ impl LifecycleStateMachine {
         let Some(ticket) = scheduled else {
             return Ok(None);
         };
-        let mut state = self.read();
+        let mut state = self.lock()?;
         let Some(owner) = state.owner(ticket) else {
             return Ok(None);
         };
@@ -384,11 +413,13 @@ impl LifecycleStateMachine {
         if self.clock_origin().is_some() {
             return;
         }
-        let mut state = self.read();
-        state.now = state.now.max(elapsed.as_millis() as u64);
+        let Ok(mut state) = self.lock() else { return };
+        state.now = state
+            .now
+            .max(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
     }
     pub fn observed_ms(&self) -> u64 {
-        self.read().now
+        self.read(|state| state.now)
     }
 }
 
@@ -530,4 +561,44 @@ fn partial_delivery_blocks_only_uncommitted_envelopes() {
             LifecycleEffect::ResumeSimulation
         ]
     ));
+}
+
+#[test]
+fn poisoned_authority_quarantines_permits_and_pending_effects() {
+    let mut machine = LifecycleStateMachine::default();
+    let port = machine.input_port();
+    machine.record(LifecycleEvent::ApplicationResumed).unwrap();
+    machine
+        .pending
+        .0
+        .push_back(LifecycleEffect::ResumeSimulation);
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _state = machine.state.lock().unwrap();
+            panic!("injected transition failure");
+        })
+        .is_err()
+    );
+    assert_eq!(machine.application(), ApplicationPhase::Closed);
+    assert_eq!(port.application(), ApplicationPhase::Closed);
+    assert_eq!(
+        machine.acquire(WindowId::PRIMARY),
+        Err(PresentationRejection::Closing)
+    );
+    assert_eq!(
+        machine.record(LifecycleEvent::ApplicationResumed),
+        Err(LifecycleError::Poisoned)
+    );
+    assert_eq!(
+        port.send(LifecycleEvent::ApplicationResumed),
+        Err(LifecycleError::Poisoned)
+    );
+    let mut sink = Effects::default();
+    assert_eq!(
+        machine.flush_effects(&mut sink),
+        Err(LifecycleError::Poisoned)
+    );
+    assert!(sink.0.is_empty());
+    drop(machine);
+    assert_eq!(port.application(), ApplicationPhase::Closed);
 }

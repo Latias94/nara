@@ -137,17 +137,19 @@ pub(super) struct RenderResources {
     validating: Vec<browser::PendingResources>,
 }
 
-// Retain only the selected lease. Cached bindings retain their view, but must
-// release the previous slot before the producer can claim it for another frame.
+// RenderFramePacket owns input leases during encoding and the submission
+// retains them through completion. Cache only the view identity here. A
+// selected view must not be evicted by another binding in this same pass.
 struct FrameView {
     key: (
         nara_render_core::gpu::GpuEpoch,
         nara_render_core::gpu::GpuAllocationId,
     ),
     id: TextureId,
-    owner: Arc<std::sync::Mutex<Option<nara_render_core::gpu::WgpuImageOutput>>>,
+    selected: bool,
 }
 struct StagedResources {
+    reset_materials: bool,
     snapshot: Arc<UiResources>,
     targets: HashSet<PassTargetKey>,
     pipelines: Vec<StagedMaterial>,
@@ -220,9 +222,7 @@ impl StagedTextures {
             }
         }
         for (index, (name, page, region)) in sprite_bindings.into_iter().enumerate() {
-            let id = u32::try_from(textures.views.len() + index + 1)
-                .map(TextureId)
-                .map_err(|_| WgpuRenderError::InvalidTarget("too many Fret atlas sprites"))?;
+            let id = static_texture_id(textures.views.len(), index)?;
             textures.bindings.insert(name, id);
             textures.regions.insert(id, (page, region));
         }
@@ -230,9 +230,7 @@ impl StagedTextures {
     }
 
     fn next_id(&self) -> Result<TextureId, WgpuRenderError> {
-        u32::try_from(self.views.len() + 1)
-            .map(TextureId)
-            .map_err(|_| WgpuRenderError::InvalidTarget("too many Fret textures"))
+        static_texture_id(self.views.len(), 0)
     }
 
     fn descriptors(&self) -> impl Iterator<Item = (TextureId, ExternalTextureDesc)> + '_ {
@@ -266,6 +264,29 @@ impl StagedTextures {
     }
 }
 
+// Static descriptors and sprite aliases grow up from 1. Frame views grow
+// down from MAX - 1. Reserve disjoint ranges even on 32-bit hosts.
+fn static_texture_id(views: usize, offset: usize) -> Result<TextureId, WgpuRenderError> {
+    views
+        .checked_add(offset)
+        .and_then(|i| i.checked_add(1))
+        .and_then(|i| u32::try_from(i).ok())
+        .filter(|&id| id <= u32::MAX / 2)
+        .map(TextureId)
+        .ok_or(WgpuRenderError::InvalidTarget("too many Fret textures"))
+}
+
+fn frame_texture_id(index: usize) -> Result<TextureId, WgpuRenderError> {
+    u32::try_from(index)
+        .ok()
+        .and_then(|i| (u32::MAX - 1).checked_sub(i))
+        .filter(|&id| id > u32::MAX / 2)
+        .map(TextureId)
+        .ok_or(WgpuRenderError::InvalidTarget(
+            "too many Fret frame textures",
+        ))
+}
+
 impl SurfaceGpu {
     pub(super) fn bind_frames(
         &mut self,
@@ -275,9 +296,11 @@ impl SurfaceGpu {
         let Some(snapshot) = &self.resources.snapshot else {
             return Ok(());
         };
-        self.resources.release_frame_owners();
         let cache = &mut self.resources.frames;
-        let capacity = snapshot.frames.len() * 3;
+        let capacity = snapshot.frames.len().saturating_mul(3);
+        for view in cache.iter_mut() {
+            view.selected = false;
+        }
         if cache.len() > capacity
             || cache
                 .iter()
@@ -304,11 +327,10 @@ impl SurfaceGpu {
                 } else {
                     cache
                         .iter()
-                        .position(|v| v.owner.lock().unwrap().is_none())
+                        .position(|v| !v.selected)
                         .ok_or(WgpuRenderError::TargetsBusy)?
                 };
-                let id = TextureId(u32::MAX - i as u32 - 1);
-                let owner = Arc::new(std::sync::Mutex::new(None));
+                let id = frame_texture_id(i)?;
                 let desc = ExternalTextureDesc::new(
                     out.native_view()
                         .ok_or(WgpuRenderError::TargetsBusy)?
@@ -316,15 +338,18 @@ impl SurfaceGpu {
                     ColorTransfer::Linear,
                     AlphaMode::Premultiplied,
                     TextureSamplerDesc::LINEAR,
-                )
-                .with_owner(owner.clone());
+                );
                 let mut tx = self.renderer.texture_transaction();
                 tx.stage(id, Some(desc)).map_err(validation)?;
                 tx.commit().map_err(validation)?;
                 snapshot
                     .frame_registrations
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let v = FrameView { key, id, owner };
+                let v = FrameView {
+                    key,
+                    id,
+                    selected: false,
+                };
                 if i == cache.len() {
                     cache.push(v)
                 } else {
@@ -332,8 +357,8 @@ impl SurfaceGpu {
                 }
                 i
             };
-            let entry = &cache[index];
-            *entry.owner.lock().unwrap() = Some(out.clone());
+            let entry = &mut cache[index];
+            entry.selected = true;
             publish_texture(doc.data_mut(), name, TextureResolution::Ready(entry.id));
         }
         Ok(())
@@ -558,8 +583,10 @@ impl SurfaceGpu {
             );
 
             patch_document(document)?;
-            self.resources.frames.clear();
+            // The old renderer drops its entire texture registry. Its IDs
+            // cannot be unregistered on (or reused with) the new renderer.
             self.renderer = renderer;
+            self.resources.frames.clear();
             self.prewarm = None;
             self.wakes = Default::default();
             self.states.clear();
@@ -580,11 +607,6 @@ impl SurfaceGpu {
 }
 
 impl RenderResources {
-    pub(super) fn release_frame_owners(&self) {
-        for view in &self.frames {
-            *view.owner.lock().unwrap() = None;
-        }
-    }
     fn project_textures(&self, document: &mut UiDocument, textures: &StagedTextures) {
         if let Some(old) = &self.snapshot {
             for name in old.frames.keys() {
@@ -629,12 +651,14 @@ impl RenderResources {
         let previous = self.snapshot.as_ref();
         let textures_changed =
             previous.is_none_or(|old| !Arc::ptr_eq(&old.texture_version, &current.texture_version));
-        // Browser texture validation installs a new renderer with its own material layout.
-        let materials_changed = (cfg!(target_family = "wasm") && textures_changed)
+        // Only the asynchronous WebGPU validation path stages textures on
+        // a candidate renderer (see PendingResources::new). Its layout
+        // invalidates all material IDs, even when shader sources match.
+        let reset_materials = (cfg!(target_family = "wasm") && textures_changed)
             || previous
                 .is_none_or(|old| !Arc::ptr_eq(&old.material_version, &current.material_version));
         let mut targets = material_targets(renderer, target);
-        if materials_changed {
+        if reset_materials {
             // A revision is shared by all views, including the targets already using these shaders.
             targets.extend(self.targets.iter().copied());
         } else {
@@ -658,6 +682,7 @@ impl RenderResources {
             .then(|| StagedTextures::new(context, current))
             .transpose()?;
         let staged = StagedResources {
+            reset_materials,
             snapshot: Arc::clone(current),
             targets,
             pipelines: Vec::new(),
@@ -689,6 +714,7 @@ impl RenderResources {
         staged: StagedResources,
     ) -> Result<(), WgpuRenderError> {
         let StagedResources {
+            reset_materials,
             snapshot,
             targets,
             pipelines,
@@ -696,12 +722,7 @@ impl RenderResources {
             #[cfg(any(test, target_family = "wasm"))]
                 renderer: _,
         } = staged;
-        if self
-            .snapshot
-            .as_ref()
-            .is_none_or(|old| !Arc::ptr_eq(&old.material_version, &snapshot.material_version))
-            || (cfg!(target_family = "wasm") && textures.is_some())
-        {
+        if reset_materials {
             for (name, (id, generation)) in std::mem::take(&mut self.material_ids) {
                 let data = document.data_mut();
                 let _ = data.material_registry_mut().retire(id, generation);
@@ -933,3 +954,18 @@ fn material_pipeline(
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/render_resources.rs"]
 mod tests;
+
+#[test]
+fn static_sprite_and_frame_ids_never_alias_or_wrap() {
+    let middle = (u32::MAX / 2) as usize;
+    assert_eq!(static_texture_id(0, 0).unwrap(), TextureId(1));
+    assert_eq!(frame_texture_id(0).unwrap(), TextureId(u32::MAX - 1));
+    assert_eq!(
+        static_texture_id(middle - 2, 1).unwrap().0 + 1,
+        frame_texture_id(middle - 1).unwrap().0
+    );
+    assert!(static_texture_id(middle, 0).is_err());
+    assert!(static_texture_id(usize::MAX, 1).is_err());
+    assert!(frame_texture_id(middle).is_err());
+    assert!(frame_texture_id(usize::MAX).is_err());
+}

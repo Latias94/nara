@@ -299,10 +299,8 @@ impl Ui {
         mode: UiSurfaceMode,
         slot: MountedAsset,
     ) -> UiId {
-        let id = self.mount(document, mode);
-        if let Some(surface) = self.surfaces.borrow_mut().get_mut(&id) {
-            surface.asset = Some(slot);
-        }
+        let id = UiId::allocate();
+        self.mount_at(id, document, mode, Some(slot));
         id
     }
 }

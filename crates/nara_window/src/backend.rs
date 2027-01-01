@@ -18,6 +18,8 @@ use thiserror::Error;
 use crate::{WindowEvent, WindowId, WindowImeClient, WindowImeState, WindowResolution};
 
 fn lock_operations(operations: &Mutex<()>) -> MutexGuard<'_, ()> {
+    // This is an exclusion fence with no payload. Keep teardown serialized
+    // after a panic. Admission checks the poison flag on the entry itself.
     operations
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -348,6 +350,7 @@ pub enum WindowTargetPhase {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowTargetFault {
+    RegistryPoisoned,
     ExternallyDestroyed,
 }
 
@@ -505,7 +508,7 @@ impl BackendWindowEntry {
     }
 
     fn lifecycle(&self, window: WindowId) -> WindowSurfaceLifecycle {
-        let state = if self.phase != WindowTargetPhase::Active {
+        let state = if self.phase != WindowTargetPhase::Active || self.operations.is_poisoned() {
             WindowSurfaceState::Closing
         } else if !self.native_available
             || (!self.binding_reserved
@@ -682,9 +685,20 @@ impl BackendWindowHandles {
         Some(self.lock().entries.get(&window_id)?.operations.clone())
     }
     fn lock(&self) -> MutexGuard<'_, BackendWindowRegistry> {
-        self.registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.registry.lock().unwrap_or_else(|error| {
+            // Preserve lease and provider ownership for ordered teardown.
+            // No previously registered target may accept another frame.
+            let mut registry = error.into_inner();
+            for entry in registry.entries.values_mut() {
+                entry
+                    .fault
+                    .get_or_insert(WindowTargetFault::RegistryPoisoned);
+                entry.request_retirement();
+            }
+            registry.events.clear();
+            self.registry.clear_poison();
+            registry
+        })
     }
 
     /// Returns whether two handles share the same provider/surface ownership registry.
@@ -733,6 +747,7 @@ impl BackendWindowHandles {
         registry.suspensions == 0
             && registry.entries.get(&window_id).is_some_and(|entry| {
                 entry.phase == WindowTargetPhase::Active
+                    && !entry.operations.is_poisoned()
                     && entry.fault.is_none()
                     && entry.provider.is_some()
                     && entry.native_available
@@ -753,6 +768,7 @@ impl BackendWindowHandles {
         registry.suspensions == 0
             && registry.entries.get(&window_id).is_some_and(|entry| {
                 entry.phase == WindowTargetPhase::Active
+                    && !entry.operations.is_poisoned()
                     && entry.native_available
                     && !entry.surface_owned
                     && !entry.occluded
@@ -1068,7 +1084,7 @@ impl BackendWindowHandles {
         if entry.phase != WindowTargetPhase::Active || entry.fault.is_some() {
             return Err(WindowTargetError::SurfaceActivationAfterRetirement { window_id });
         }
-        if !entry.native_available {
+        if !entry.native_available || entry.operations.is_poisoned() {
             return Err(WindowTargetError::SurfaceUnavailable { window_id });
         }
         if entry.surface_owned {
@@ -1335,5 +1351,41 @@ impl BackendWindowHandles {
             }
         }
         Ok(WindowTargetTransition::Applied)
+    }
+}
+
+#[test]
+fn poisoned_native_locks_close_admission_but_preserve_lease_teardown() {
+    for registry in [true, false] {
+        let id = WindowId::PRIMARY;
+        let handles = BackendWindowHandles::default();
+        handles
+            .insert(id, crate::runtime::tests::provider())
+            .unwrap();
+        let (source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+        assert!(lease.can_acquire_frame());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if registry {
+                    let _guard = handles.lock();
+                    panic!("registry failure");
+                }
+                let _guard = lease.lock_operations();
+                panic!("native operation failure");
+            }))
+            .is_err()
+        );
+        assert!(!lease.can_acquire_frame());
+        assert!(!handles.is_surface_target_active(id));
+        if registry {
+            assert_eq!(
+                handles.snapshot(id).unwrap().fault,
+                Some(WindowTargetFault::RegistryPoisoned)
+            );
+        }
+        drop(source);
+        drop(lease);
+        assert!(!handles.snapshot(id).unwrap().surface_active);
+        assert!(handles.acquire_surface(id).is_err());
     }
 }

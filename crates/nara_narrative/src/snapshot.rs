@@ -295,7 +295,7 @@ impl NarrativeSnapshot {
         committed_effect_sequence: u64,
     ) -> Result<Self, NarrativeSnapshotError> {
         let mut sorted_catalogs = quest_catalogs;
-        sorted_catalogs.sort_by(|a, b| a.catalog_id.cmp(&b.catalog_id));
+        sorted_catalogs.sort_unstable_by(|a, b| a.catalog_id.cmp(&b.catalog_id));
         let active_dialogue = active_dialogue.map(DialogueSession::to_snapshot);
         let committed_effect_sequence = committed_effect_sequence
             .max(active_dialogue.as_ref().map_or(0, |d| d.committed_sequence));

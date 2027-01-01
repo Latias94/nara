@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -661,7 +661,7 @@ impl std::fmt::Debug for InspectionObserver {
 
 impl UiObserver for InspectionObserver {
     fn on_frame(&self, stats: CoreFrameStats) {
-        *self.counters.lock().unwrap_or_else(PoisonError::into_inner) = Some(stats.into());
+        *crate::world_hud::hud_cache(&self.counters) = Some(stats.into());
         if let Some(previous) = &self.previous {
             previous.on_frame(stats);
         }
@@ -711,11 +711,7 @@ impl InspectionObservation {
                 route.event, route.outcome, route.reason
             ));
         }
-        let counters = *self
-            .observer
-            .counters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let counters = *crate::world_hud::hud_cache(&self.observer.counters);
         (
             self.latest_route.as_deref().unwrap_or("Waiting for input"),
             counters,

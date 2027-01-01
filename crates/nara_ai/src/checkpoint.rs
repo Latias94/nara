@@ -232,6 +232,12 @@ pub(crate) struct Pool {
     free: Vec<Slot>,
 }
 impl Pool {
+    fn check_health(&self) -> Result<(), AiError> {
+        if self.step.is_poisoned() || self.returns.is_poisoned() {
+            return Err(AiError::CheckpointPoisoned);
+        }
+        Ok(())
+    }
     pub fn new(capacity: usize) -> Self {
         Self {
             #[cfg(test)]
@@ -281,15 +287,17 @@ impl AiSnapshotLease {
 impl Drop for AiSnapshotLease {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            self.returns
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(slot);
+            // Drop cannot report a fault. Leave the queue poisoned for the
+            // simulation thread and discard this slot outside the lock.
+            if let Ok(mut returns) = self.returns.lock() {
+                returns.push(slot);
+            }
         }
     }
 }
 impl AiRuntime {
     pub(crate) fn drain_retired(&mut self) -> Result<(), AiError> {
+        self.pool.check_health()?;
         // The simulation thread owns a popped slot exclusively. Requeue a partially
         // recycled slot on failure, leaving the untouched tail available for retry.
         loop {
@@ -297,7 +305,7 @@ impl AiRuntime {
                 .pool
                 .returns
                 .lock()
-                .map_err(|_| AiError::InvalidSnapshot)?
+                .map_err(|_| AiError::CheckpointPoisoned)?
                 .pop()
             else {
                 return Ok(());
@@ -307,7 +315,7 @@ impl AiRuntime {
                 self.pool
                     .returns
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .map_err(|_| AiError::CheckpointPoisoned)?
                     .push(slot);
                 return Err(error);
             }
@@ -339,25 +347,42 @@ impl AiRuntime {
         if let Some(e) = &self.fault {
             return Err(e.clone());
         }
+        self.pool.check_health()?;
         self.published.clone().ok_or(AiError::Unpublished)
     }
-    fn reservation(&self) -> std::sync::MutexGuard<'_, Option<StepReservation>> {
-        let mut slot = self.pool.step.lock().unwrap_or_else(|e| e.into_inner());
+    fn reservation(&self) -> Result<std::sync::MutexGuard<'_, Option<StepReservation>>, AiError> {
+        self.pool.check_health()?;
+        let mut slot = self
+            .pool
+            .step
+            .lock()
+            .map_err(|_| AiError::CheckpointPoisoned)?;
         // Faulted schedules bypass both commit and frame cleanup.
         if slot.as_ref().is_some_and(|r| r.reporter.fault().is_some()) {
             slot.take();
         }
-        slot
+        Ok(slot)
     }
-    pub(crate) fn reserved_deferred(&self) -> usize {
-        self.reservation().as_ref().map_or(0, |r| r.deferred)
+    fn reservation_for(
+        &self,
+        count: usize,
+    ) -> Result<std::sync::MutexGuard<'_, Option<StepReservation>>, AiError> {
+        let pending = self.reservation()?;
+        self.check_deferred_capacity(
+            count.saturating_add(pending.as_ref().map_or(0, |r| r.deferred)),
+        )?;
+        Ok(pending)
+    }
+    pub(crate) fn check_deferred(&self, count: usize) -> Result<(), AiError> {
+        self.reservation_for(count).map(drop)
     }
     pub(crate) fn admit_fixed(
         &self,
         reporter: &nara_app::RuntimeFaultReporter,
         deferred: usize,
     ) -> Result<(), AiError> {
-        let mut pending = self.reservation();
+        let mut pending = self.reservation()?;
+        self.check_deferred_capacity(self.pending_deferred_effects().saturating_add(deferred))?;
         if pending.is_none() {
             let permit = self.acquire_slot(false)?;
             *pending = Some(StepReservation {
@@ -368,12 +393,14 @@ impl AiRuntime {
         }
         Ok(())
     }
-    pub(crate) fn take_fixed(&self) -> Option<StepReservation> {
-        self.reservation().take()
+    pub(crate) fn take_fixed(&self) -> Result<Option<StepReservation>, AiError> {
+        Ok(self.reservation()?.take())
     }
     pub(crate) fn check_step(&self, agents: usize) -> Result<SlotPermit, AiError> {
-        self.check_delivery(agents)?;
-        self.acquire_slot(self.reservation().is_some())
+        // Admission must observe one reservation for both the deferred
+        // budget and the generation held by a pending fixed tick.
+        let pending = self.reservation_for(self.delivery_count(agents))?;
+        self.acquire_slot(pending.is_some())
     }
     fn acquire_slot(&self, held: bool) -> Result<SlotPermit, AiError> {
         if self.pool.next >= u64::MAX - u64::from(held) {
@@ -457,7 +484,7 @@ impl AiRuntime {
         Ok(Self::finish_lease(lease, &simulation))
     }
     pub(crate) fn take_lease(&mut self) -> Result<AiSnapshotLease, AiError> {
-        let permit = self.acquire_slot(self.reservation().is_some())?;
+        let permit = self.acquire_slot(self.reservation()?.is_some())?;
         self.materialize_slot(permit)
     }
     pub(crate) fn redeem_step(
@@ -619,5 +646,46 @@ impl Slot {
             h.update(&c.canonical_digest().expect("captured crowd"));
         }
         h.finalize()
+    }
+}
+
+#[test]
+fn poison_quarantines_both_checkpoint_queues_even_during_final_release() {
+    fn poison<T>(lock: &Mutex<T>) {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = lock.lock().unwrap();
+                panic!("injected checkpoint failure");
+            }))
+            .is_err()
+        );
+    }
+    for step in [true, false] {
+        let mut rt = crate::tests::simple();
+        let reporter = nara_app::RuntimeFaultReporter::new();
+        let lease = rt.capture().unwrap();
+        rt.admit_step(&reporter).unwrap();
+        if step {
+            poison(&rt.pool.step);
+        } else {
+            poison(&rt.pool.returns);
+        }
+        drop(rt.published.take());
+        drop(lease);
+        assert!(matches!(rt.take_fixed(), Err(AiError::CheckpointPoisoned)));
+        assert_eq!(rt.admit_step(&reporter), Err(AiError::CheckpointPoisoned));
+        assert!(matches!(rt.checkpoint(), Err(AiError::CheckpointPoisoned)));
+        assert!(matches!(rt.capture(), Err(AiError::CheckpointPoisoned)));
+        assert_eq!(rt.drain_retired(), Err(AiError::CheckpointPoisoned));
+        let mut app = nara_app::App::new();
+        app.add_plugin(AiPlugin).unwrap();
+        app.insert_resource(rt).unwrap();
+        let _ = app.step_fixed(std::time::Duration::from_millis(16));
+        let fault = app
+            .world()
+            .resource::<nara_app::RuntimeFaultReporter>()
+            .fault()
+            .unwrap();
+        assert_eq!(fault.source(), "nara.ai.checkpoint.poisoned");
     }
 }

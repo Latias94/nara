@@ -117,7 +117,17 @@ impl AiObserveSnapshotSource {
         let mut spatial_ids = Vec::new();
         let mut htn_ids = Vec::new();
         for (&id, agent) in &mut agents {
-            agent.decisions.sort_by_key(|d| d.channel);
+            // The kernel emits one decision per channel. Public callers may
+            // supply ties, so order those by the complete decision identity.
+            agent.decisions.sort_unstable_by_key(|d| {
+                (
+                    d.channel,
+                    d.action_id,
+                    d.target_entity,
+                    d.score.map(f32::to_bits),
+                    d.brain_hash,
+                )
+            });
             for idx in 0..agent.decisions.len() {
                 decision_index.push((id, idx));
             }
@@ -408,4 +418,31 @@ fn filter_before_limiting_and_keep_crowd_namespace_separate() {
     let faulted = AiObserveSnapshotSource::faulted(9, [0; 32]);
     assert_eq!(faulted.status(), AiObserveStatus::Faulted);
     assert_eq!(faulted.summary(None, None).summary.total_agents, 0);
+}
+
+#[test]
+fn decision_pages_have_deterministic_channel_ties() {
+    let sample = |channel, action| AiDecisionEntry {
+        channel,
+        action_id: Some(action),
+        ..Default::default()
+    };
+    let page = |decisions| {
+        AiObserveSnapshotSource::new(
+            1,
+            [0; 32],
+            BTreeMap::from([(
+                1,
+                AiAgentObservation {
+                    decisions,
+                    ..Default::default()
+                },
+            )]),
+            BTreeMap::new(),
+        )
+        .decision(None, Some(2))
+    };
+    let [a, b, c] = [sample(1, 2), sample(1, 1), sample(0, 3)];
+    assert_eq!(page(vec![a, b, c]), page(vec![c, b, a]));
+    assert_eq!(page(vec![a, b, c]).entries, vec![(1, c), (1, b)]);
 }

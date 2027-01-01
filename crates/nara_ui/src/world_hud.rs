@@ -146,6 +146,48 @@ pub struct ProjectedWorldHudItem {
     pub content: WorldHudContent,
 }
 
+// These are derived from authoritative rows. A failed publication must
+// invalidate all cached views, including any previously presented stamp.
+pub(crate) fn hud_cache<T: Default>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    cache.lock().unwrap_or_else(|error| {
+        let mut guard = error.into_inner();
+        *guard = T::default();
+        cache.clear_poison();
+        guard
+    })
+}
+
+fn hud_cache_mut<T: Default>(cache: &mut Mutex<T>) -> &mut T {
+    if cache.is_poisoned() {
+        *cache = Mutex::default();
+    }
+    cache
+        .get_mut()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[test]
+fn poisoned_hud_caches_rebuild_from_empty_on_shared_and_exclusive_access() {
+    for exclusive in [false, true] {
+        let mut cache = Mutex::new(vec![1]);
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut rows = cache.lock().unwrap();
+                rows.push(2);
+                panic!("incomplete rows");
+            })
+            .is_err()
+        );
+        if exclusive {
+            assert!(hud_cache_mut(&mut cache).is_empty());
+        } else {
+            assert!(hud_cache(&cache).is_empty());
+        }
+        hud_cache(&cache).push(3);
+        assert_eq!(*cache.lock().unwrap(), [3]);
+    }
+}
+
 /// Candidate projections for binding and successful presentations for input consumers.
 #[derive(Resource, Debug, Default)]
 pub struct ProjectedWorldHud {
@@ -180,10 +222,7 @@ impl ProjectedWorldHud {
         view: RenderViewId,
         stamp: RenderPresentationStamp,
     ) -> Option<Arc<[ProjectedWorldHudItem]>> {
-        let presentations = self
-            .presented
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let presentations = hud_cache(&self.presented);
         let current = presentations.get(&target)?;
         if current.stamp != stamp
             || current
@@ -222,10 +261,7 @@ impl ProjectedWorldHud {
     }
 
     pub(crate) fn present(&self, target: RenderTarget, snapshot: HudPresentation) {
-        let mut presented = self
-            .presented
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut presented = hud_cache(&self.presented);
         presented.retain(|_, current| {
             current
                 .registration
@@ -236,10 +272,7 @@ impl ProjectedWorldHud {
     }
 
     pub(crate) fn retire(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
-        let mut presented = self
-            .presented
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut presented = hud_cache(&self.presented);
         if stamp.is_none_or(|stamp| {
             presented
                 .get(&target)
@@ -250,10 +283,7 @@ impl ProjectedWorldHud {
     }
 
     pub(crate) fn clear_presentations(&self) {
-        self.presented
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+        hud_cache(&self.presented).clear();
     }
 }
 
@@ -309,17 +339,14 @@ impl ProjectedWorldHud {
 
     fn publish(&mut self, next: &mut Vec<ProjectedWorldHudItem>) {
         self.generation += 1;
-        let targets = self
-            .target_rows
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner());
+        let targets = hud_cache_mut(&mut self.target_rows);
         // Compare ordered runs, including view additions, removals and retargeting.
         let primary = targets.primary;
         targets.lists.retain(|&(target, camera), _| {
             matching_views(&self.items, target, primary, camera)
                 .eq(matching_views(next, target, primary, camera))
         });
-        let cache = self.rows.get_mut().unwrap_or_else(|e| e.into_inner());
+        let cache = hud_cache_mut(&mut self.rows);
         let mut start = 0;
         for run in next.chunk_by(|a, b| a.view == b.view) {
             let view = run[0].view;
@@ -355,7 +382,7 @@ impl ProjectedWorldHud {
             1.0
         };
         // Keep only the most recent scale for each nonempty view.
-        let mut cache = self.rows.lock().unwrap_or_else(|error| error.into_inner());
+        let mut cache = hud_cache(&self.rows);
         if let Some(row) = cache.get(&view).filter(|row| row.scale == scale) {
             return row.value.clone();
         }
@@ -395,7 +422,7 @@ impl ProjectedWorldHud {
         camera: Option<Entity>,
     ) -> UiValue {
         let target = resolve_target(target, primary);
-        let mut cache = self.target_rows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = hud_cache(&self.target_rows);
         if cache.primary != primary {
             let old = resolve_target(RenderTarget::PrimaryWindow, cache.primary);
             let new = resolve_target(RenderTarget::PrimaryWindow, primary);

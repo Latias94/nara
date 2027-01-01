@@ -218,7 +218,7 @@ impl UiOverlay {
         };
         match pending {
             PendingDocument::Ready(document) => {
-                ui.mount_at(self.id, document, mode);
+                ui.mount_at(self.id, document, mode, None);
                 self.status = UiOverlayStatus::Mounted;
             }
             PendingDocument::Asset {
@@ -242,9 +242,7 @@ impl UiOverlay {
                         if failed.as_ref() != Some(&attempt) {
                             match mounted_asset::instantiate(assets, handle, Some(&template)) {
                                 Ok((document, asset)) => {
-                                    ui.mount_at(self.id, document, mode);
-                                    ui.surfaces.borrow_mut().get_mut(&self.id).unwrap().asset =
-                                        Some(asset);
+                                    ui.mount_at(self.id, document, mode, Some(asset));
                                     self.status = UiOverlayStatus::Mounted;
                                     return true;
                                 }

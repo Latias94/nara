@@ -237,7 +237,7 @@ impl QuestCatalogAsset {
                 actual: quests.len(),
             });
         }
-        quests.sort_by(|a, b| a.quest_id.cmp(&b.quest_id));
+        quests.sort_unstable_by(|a, b| a.quest_id.cmp(&b.quest_id));
         let mut quest_index = BTreeMap::new();
         for (idx, quest) in quests.iter().enumerate() {
             validate_identifier(&quest.quest_id, "quest_id")?;
@@ -482,9 +482,7 @@ fn validate_quest_semantics(
             ready.push_back(idx);
         }
     }
-    let mut visited = 0usize;
     while let Some(node) = ready.pop_front() {
-        visited += 1;
         for &next in &dependents[node] {
             indegree[next] -= 1;
             if indegree[next] == 0 {
@@ -492,11 +490,7 @@ fn validate_quest_semantics(
             }
         }
     }
-    if visited != quests.len() {
-        let cycle_idx = indegree
-            .iter()
-            .position(|&deg| deg > 0)
-            .expect("unfinished node in cycle");
+    if let Some(cycle_idx) = indegree.iter().position(|&deg| deg > 0) {
         return Err(QuestValidationError::PrerequisiteCycle {
             quest_id: quests[cycle_idx].quest_id.clone(),
         });
