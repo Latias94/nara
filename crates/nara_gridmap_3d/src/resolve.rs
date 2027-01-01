@@ -160,14 +160,26 @@ impl GridResolver for CompiledFaceRules {
             return original;
         };
         let mut bits = 0usize;
+        let mut unknown = 0usize;
         for f in CubeFace::ALL {
-            if p.neighbor(f).and_then(|q| ctx.map.cell(q)).is_some() {
-                bits |= 1 << f as u8
+            let Some(q) = p.neighbor(f) else { continue };
+            if ctx.map.residency(q.chunk_coord()) != ChunkResidency::Loaded {
+                unknown |= 1 << f as u8;
+            } else if ctx.map.cell(q).is_some() {
+                bits |= 1 << f as u8;
             }
         }
         let Some((target, orientation)) = table[bits] else {
             return original;
         };
+        // Only publish if all completions of the unknown faces agree.
+        let mut subset = unknown;
+        while subset != 0 {
+            if table[bits | subset] != table[bits] {
+                return original;
+            }
+            subset = (subset - 1) & unknown;
+        }
         if validate_face_target(ctx.palette(), target).is_err() {
             return original;
         }
@@ -428,94 +440,34 @@ impl ResolvedChunkSnapshot {
         chunk: GridChunkCoord,
         resolver: &(impl GridResolver + ?Sized),
     ) -> Result<Self, E> {
-        let token = map.publication_token(chunk)?;
-        let base = chunk.origin().ok_or(E::CoordinateOverflow)?;
-        // Project just the 18³ window into the ordinary snapshot builder. Its
-        // rules are empty. Every decision, including halo decisions, sees the
-        // original map (radius two) and never another decision's output.
-        // This private view shares the source identity. Capturing must not
-        // allocate a new map incarnation or clone unrelated chunks.
-        let mut view = GridMap3d {
-            topology: map.topology,
-            cell_size: map.cell_size,
-            palette: GridCellPalette::for_topology(map.topology),
-            chunks: BTreeMap::new(),
-            ledger: ChunkLedger::default(),
-            spans: PieceSpanIndex::default(),
-            map_incarnation: map.map_incarnation,
-            rollback_epoch: map.rollback_epoch,
-            palette_revision: map.palette_revision,
-            rules_revision: map.rules_revision,
-            rules: CompiledFaceRules::default(),
-        };
         let ctx = map.resolver_context();
-        for offset in P::new(-1, -1, -1).through(P::new(16, 16, 16)) {
-            let Some(p) = base.checked_add(offset.array()) else {
-                continue;
+        // Read every decision from the immutable source, including halo cells
+        // and followers whose anchors lie outside the sampling window.
+        map.snapshot_with(chunk, |p| {
+            let original = ctx.authored(p);
+            let Some(source) = original.anchor() else {
+                return Ok(original);
             };
-            let c = p.chunk_coord();
-            let Some(packed) = map.packed(p) else {
-                if map.residency(c) == ChunkResidency::Unloaded {
-                    view.ledger
-                        .stamps
-                        .entry(c)
-                        .or_insert_with(|| map.ledger.stamp(c));
-                }
-                continue;
-            };
-            let (owner, source) = map.anchor_at(p).ok_or(E::InvalidPiece(p))?;
-            let value = if logical_group(map.palette(), source.palette_id).is_some() {
-                let ResolvedCell::Occupied {
-                    anchor,
-                    local: [0, 0, 0],
-                } = resolver.resolve_cell(&ctx, p)
-                else {
-                    return Err(E::InvalidPiece(p));
-                };
-                if anchor.coord != p {
-                    return Err(E::InvalidPiece(p));
-                }
-                if anchor.value != source {
-                    validate_target(map.palette(), anchor.value.palette_id)?;
-                }
-                anchor.value
-            } else {
-                source
-            };
-            let entry = map.entry(value)?;
-            if view.palette.get(entry.id).is_none() {
-                if let Some((_, faces, _)) = entry.visual.block() {
-                    for f in CubeFace::ALL {
-                        view.palette.bind(map.palette.binding(faces.for_face(f)));
-                    }
-                }
-                view.palette.insert(entry.clone())?;
+            if logical_group(ctx.palette(), source.value.palette_id).is_none() {
+                return Ok(original);
             }
-            // A follower may refer to an anchor beyond the sampling window.
-            view.chunks
-                .entry(owner.chunk_coord())
-                .or_default()
-                .write(owner.index(), PackedCell::anchor(value));
-            if owner != p {
-                view.chunks.entry(c).or_default().write(p.index(), packed);
+            let resolved = resolver.resolve_cell(&ctx, p);
+            let ResolvedCell::Occupied {
+                anchor,
+                local: [0, 0, 0],
+            } = resolved
+            else {
+                return Err(E::InvalidPiece(p));
+            };
+            if anchor.coord != p {
+                return Err(E::InvalidPiece(p));
             }
-        }
-        let mut snapshot = view.snapshot(chunk)?;
-        snapshot.token = token;
-        Ok(snapshot)
+            if anchor.value != source.value {
+                validate_target(ctx.palette(), anchor.value.palette_id)?;
+            }
+            Ok(resolved)
+        })
     }
-}
-
-/// Run offline or on a worker with an immutable borrow of the destination.
-/// The caller owns commit, conflict handling and the inverse receipt.
-pub trait WfcGridProducer: Send + Sync {
-    fn produce(
-        &self,
-        map: &GridMap3d,
-        min: P,
-        max: P,
-        seed: u64,
-    ) -> Result<GridMap3dPatch, WfcError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -655,8 +607,9 @@ impl DeterministicWfcSolver {
         Ok(())
     }
 }
-impl WfcGridProducer for DeterministicWfcSolver {
-    fn produce(
+impl DeterministicWfcSolver {
+    /// Produce a patch from an immutable map. The caller owns commit and conflict handling.
+    pub fn produce(
         &self,
         map: &GridMap3d,
         min: P,

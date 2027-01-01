@@ -734,3 +734,38 @@ fn oblique_solid_ray_from_surface_uses_outward_normal() {
     assert_eq!(hit.distance, 0.);
     assert_eq!(hit.normal, Vec3::Y);
 }
+
+#[test]
+fn static_query_sync_withdraws_invalid_bodies_and_forgets_removed_errors() {
+    for &backend in BACKENDS {
+        let mut app = fixture(backend);
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((BALL, RigidBody3d::Static))
+            .id();
+        app.step_fixed(DT).unwrap();
+        let hits = |p: &PhysicsWorld3d| {
+            let ray = p
+                .cast_ray(-Vec3::X * 2., Vec3::X, 4., Default::default())
+                .unwrap();
+            let sweep = p
+                .cast_shape(&BALL, pose(-2.), Vec3::X * 4., Default::default())
+                .unwrap();
+            (ray.map(|h| h.entity), sweep.map(|h| h.entity))
+        };
+        assert_eq!(hits(physics(&app)), (Some(entity), Some(entity)));
+        let world = app.world_mut().unwrap();
+        world.entity_mut(entity).insert(Collider3d::sphere(-1.));
+        PhysicsWorld3d::sync_static_queries(world, &[entity]).unwrap();
+        let p = world.resource::<PhysicsWorld3d>();
+        assert_eq!(
+            p.body_error(entity),
+            Some(nara_physics3d::PhysicsError3d::InvalidCollider)
+        );
+        assert_eq!(hits(p), (None, None), "{backend:?}");
+        world.despawn(entity);
+        PhysicsWorld3d::sync_static_queries(world, &[entity]).unwrap();
+        assert_eq!(world.resource::<PhysicsWorld3d>().body_error(entity), None);
+    }
+}

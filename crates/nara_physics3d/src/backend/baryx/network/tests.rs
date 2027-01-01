@@ -187,7 +187,7 @@ fn portable_cross_app_continues() {
 
 #[test]
 fn unregistered_edit_and_clock_fail_before_commit() {
-    let (mut app, _) = fixture(1);
+    let (mut app, ids) = fixture(1);
     app.world_mut()
         .unwrap()
         .spawn((RigidBody3d::Dynamic, Transform::IDENTITY));
@@ -198,6 +198,10 @@ fn unregistered_edit_and_clock_fail_before_commit() {
         Err(PhysicsError3d::NetworkIdentity)
     );
     assert_eq!(p.networked_host().unwrap().world().step_index(), 1);
+    assert_eq!(
+        PhysicsWorld3d::sync_static_queries(app.world_mut().unwrap(), &ids),
+        Err(PhysicsError3d::NetworkIdentity)
+    );
     assert!(PhysicsWorld3d::new_networked_baryx(f32::NAN).is_err());
 }
 
@@ -1292,5 +1296,57 @@ fn mover_round_trips_after_reentry_and_soft_correction() {
     assert_eq!(
         source.networked_full_digest().unwrap(),
         dest.networked_full_digest().unwrap()
+    );
+}
+
+#[test]
+fn static_queries_leave_quarantine_and_ecs_reentry_to_the_replayable_step() {
+    let (mut app, ids) = fixture_order(2, true);
+    for &id in &ids {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(id)
+            .insert(RigidBody3d::Static);
+    }
+    app.step_fixed(DT).unwrap();
+    app.world_mut().unwrap().entity_mut(ids[0]).insert(Disabled);
+    app.step_fixed(DT).unwrap();
+    let clock = app.capture_fixed_clock().unwrap();
+    let world = app.world_mut().unwrap();
+    world.entity_mut(ids[0]).remove::<Disabled>();
+    let mut p = world.resource_mut::<PhysicsWorld3d>();
+    p.quarantine_entity(ids[1], CompletedTick(3)).unwrap();
+    let before = p.networked_full_digest().unwrap();
+    let mut slot = None;
+    p.capture_networked_into(&mut slot).unwrap();
+    PhysicsWorld3d::sync_static_queries(world, &ids).unwrap();
+    let p = world.resource::<PhysicsWorld3d>();
+    assert_eq!(p.networked_full_digest().unwrap(), before);
+    assert!(ids.iter().all(|&e| p.body_pose(e).is_none()));
+    assert!(
+        p.network_backend()
+            .unwrap()
+            .network
+            .ecs_parked
+            .contains(&ids[0])
+    );
+    app.step_fixed(DT).unwrap();
+    let p = app.world().resource::<PhysicsWorld3d>();
+    assert!(p.body_pose(ids[0]).is_some());
+    assert!(p.body_pose(ids[1]).is_none());
+    let expected = p.networked_full_digest().unwrap();
+    app.restore_fixed_clock(clock).unwrap();
+    let world = app.world_mut().unwrap();
+    let mut p = world.resource_mut::<PhysicsWorld3d>();
+    p.restore_networked(slot.as_ref().unwrap()).unwrap();
+    p.recycle_networked_slot(&mut slot).unwrap();
+    PhysicsWorld3d::sync_static_queries(world, &[ids[1], ids[0]]).unwrap();
+    app.step_fixed(DT).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<PhysicsWorld3d>()
+            .networked_full_digest()
+            .unwrap(),
+        expected
     );
 }

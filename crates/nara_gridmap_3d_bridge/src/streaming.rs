@@ -1,10 +1,7 @@
 //! Opt-in partition streaming for axis-aligned GridMap3d owners.
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_gridmap_3d::{
-    CHUNK_SIZE, CHUNK_VOLUME, GridChunkCoord, GridMap3d, GridMap3dError, HexFace,
-    UnloadedChunkGroups,
-};
+use nara_gridmap_3d::{GridChunkCoord, GridMap3d, GridMap3dError, UnloadedChunkGroups};
 use nara_scene::partition::PartitionResidencySnapshot;
 
 /// Keep one bridge with each map for as long as any of its chunks are detached.
@@ -102,36 +99,8 @@ fn released(
     origin: [f64; 3],
     coord: GridChunkCoord,
 ) -> Result<bool, GridMap3dError> {
-    let size = map.cell_size();
-    let topology = map.topology();
+    let (mut min, mut max) = map.chunk_local_bounds_f64(coord)?;
     let overflow = || GridMap3dError::CoordinateOverflow;
-    let first = coord.origin().ok_or_else(overflow)?;
-    let mut min = topology.local_origin(first, size).ok_or_else(overflow)?;
-    let mut max = min;
-    if topology.is_hex() {
-        // Axial coordinates project monotonically onto both horizontal axes.
-        let last = coord.cell(CHUNK_VOLUME - 1).ok_or_else(overflow)?;
-        for corner in topology
-            .hex_corners(first, size, HexFace::NegY)
-            .ok_or_else(overflow)?
-        {
-            for axis in 0..3 {
-                min[axis] = min[axis].min(corner[axis]);
-            }
-        }
-        for corner in topology
-            .hex_corners(last, size, HexFace::PosY)
-            .ok_or_else(overflow)?
-        {
-            for axis in 0..3 {
-                max[axis] = max[axis].max(corner[axis]);
-            }
-        }
-    } else {
-        for axis in 0..3 {
-            max[axis] += f64::from(CHUNK_SIZE) * f64::from(size[axis]);
-        }
-    }
     for axis in 0..3 {
         min[axis] += origin[axis];
         max[axis] += origin[axis];

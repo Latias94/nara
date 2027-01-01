@@ -446,6 +446,11 @@ fn hollow_anchor_owns_one_instance_and_one_cooked_proxy() {
         let proxies = GridKitCollisionProxies([(pid(1), proxy.clone())].into());
         let out = synthesize_chunk_collision_with_proxies(&s, &proxies).unwrap();
         assert_eq!(out.trimesh, proxy);
+        // Squaring this triangle's f32 normal underflows despite a nonzero area.
+        let mut tiny = s.clone();
+        tiny.cell_size = Vec3::splat(1e-12);
+        let small = synthesize_chunk_collision_with_proxies(&tiny, &proxies).unwrap();
+        assert_eq!(small.trimesh.indices, proxy.indices);
         assert!(out.cuboids.is_empty());
         let fallback = synthesize_chunk_collision(&s).unwrap();
         if t.is_hex() {

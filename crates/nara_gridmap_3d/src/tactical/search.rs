@@ -1,4 +1,4 @@
-use super::{TacticalEdge, TacticalGraphView, TacticalGridGraph, TacticalMoveKind, TacticalSpanId};
+use super::{TacticalEdge, TacticalGridGraph, TacticalMoveKind, TacticalSpanId};
 use crate::GridTopology;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
