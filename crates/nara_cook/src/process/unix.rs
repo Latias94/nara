@@ -131,6 +131,39 @@ impl Process {
         result
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn sample_live_memory_bytes(&self) -> io::Result<Option<u64>> {
+        let mut current = 0u64;
+        let mut peak = None;
+        visit_group(self.group, |pid| {
+            if !macos_active_member(pid, self.group)? {
+                return Ok(false);
+            }
+            let mut info = MaybeUninit::<libc::rusage_info_v4>::zeroed();
+            // SAFETY: The aligned output buffer matches the requested libproc flavor.
+            let result = unsafe {
+                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, info.as_mut_ptr().cast())
+            };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+            // SAFETY: libproc filled the V4 record on success.
+            let info = unsafe { info.assume_init() };
+            current = current.saturating_add(info.ri_phys_footprint);
+            // Individual lifetime highs may have occurred at different times. Only sum live values.
+            peak = Some(
+                peak.unwrap_or(0u64)
+                    .max(info.ri_lifetime_max_phys_footprint),
+            );
+            Ok(false)
+        })?;
+        Ok(peak.map(|bytes| bytes.max(current)))
+    }
+
     pub(super) fn resource_usage(&self) -> super::ProcessResourceUsage {
         self.usage
     }
@@ -191,6 +224,38 @@ impl Drop for Process {
     }
 }
 
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc")))]
+type Resource = libc::__rlimit_resource_t;
+#[cfg(not(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc"))))]
+type Resource = libc::c_int;
+
+pub(super) fn clamped_limits(inherited: libc::rlimit, cap: u64) -> libc::rlimit {
+    // An unrepresentable request leaves the inherited ceiling intact. On Darwin even an
+    // unlimited inherited ceiling is below rlim_t::MAX, so it also bounds a wide request.
+    let cap = libc::rlim_t::try_from(cap).unwrap_or(libc::RLIM_INFINITY);
+    let rlim_max = inherited.rlim_max.min(cap);
+    libc::rlimit {
+        rlim_cur: inherited.rlim_cur.min(rlim_max),
+        rlim_max,
+    }
+}
+
+fn clamp_setrlimit(resource: Resource, cap: u64) -> io::Result<()> {
+    let mut inherited = MaybeUninit::uninit();
+    // SAFETY: getrlimit initializes the entire writable record on success.
+    if unsafe { libc::getrlimit(resource, inherited.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: getrlimit succeeded and setrlimit reads the initialized record synchronously.
+    unsafe {
+        let limits = clamped_limits(inherited.assume_init(), cap);
+        if libc::setrlimit(resource, &limits) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn spawn(
     directory: &Path,
     executable: &Path,
@@ -205,6 +270,7 @@ pub(super) fn spawn(
         stderr,
     } = pipes;
     let cpu_secs = limits.and_then(|l| l.cpu_time_secs);
+    #[cfg(not(target_os = "macos"))]
     let mem_bytes = limits.and_then(|l| l.memory_bytes);
     let read_only_fs = limits.is_some_and(|l| l.read_only_fs);
     let mut command = Command::new(executable);
@@ -215,42 +281,25 @@ pub(super) fn spawn(
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr);
-    // SAFETY: setsid and setrlimit are async-signal-safe and configure child isolation before exec.
+    // SAFETY: setsid, getrlimit and setrlimit are async-signal-safe and configure child isolation before exec.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
             if let Some(secs) = cpu_secs {
-                let lim = libc::rlimit {
-                    rlim_cur: secs as libc::rlim_t,
-                    rlim_max: secs as libc::rlim_t,
-                };
-                if libc::setrlimit(libc::RLIMIT_CPU, &lim) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                clamp_setrlimit(libc::RLIMIT_CPU, secs)?;
             }
+            // Darwin rejects finite DATA and AS limits. The supervisor samples the group instead.
+            #[cfg(not(target_os = "macos"))]
             if let Some(bytes) = mem_bytes {
-                let lim = libc::rlimit {
-                    rlim_cur: bytes as libc::rlim_t,
-                    rlim_max: bytes as libc::rlim_t,
-                };
                 #[cfg(target_os = "linux")]
-                let resource = libc::RLIMIT_AS;
+                clamp_setrlimit(libc::RLIMIT_AS, bytes)?;
                 #[cfg(not(target_os = "linux"))]
-                let resource = libc::RLIMIT_DATA;
-                if libc::setrlimit(resource, &lim) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                clamp_setrlimit(libc::RLIMIT_DATA, bytes)?;
             }
             if read_only_fs {
-                let lim = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                clamp_setrlimit(libc::RLIMIT_FSIZE, 0)?;
             }
             Ok(())
         });
@@ -367,6 +416,13 @@ mod linux_tests {
 
 #[cfg(target_os = "macos")]
 fn group_has_active_members(group: pid_t) -> io::Result<bool> {
+    visit_group(group, |pid| {
+        Ok(pid != group && macos_active_member(pid, group)?)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn visit_group(group: pid_t, mut visit: impl FnMut(pid_t) -> io::Result<bool>) -> io::Result<bool> {
     let mut members = vec![0 as pid_t; 32];
     loop {
         let bytes = i32::try_from(std::mem::size_of_val(members.as_slice())).map_err(|_| {
@@ -391,7 +447,7 @@ fn group_has_active_members(group: pid_t) -> io::Result<bool> {
             continue;
         }
         for &pid in &members[..count as usize] {
-            if pid != group && macos_active_member(pid, group)? {
+            if visit(pid)? {
                 return Ok(true);
             }
         }
@@ -405,6 +461,7 @@ fn macos_active_member(pid: pid_t, group: pid_t) -> io::Result<bool> {
     let bytes = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: PROC_PIDTBSDINFO writes at most the supplied buffer size for one proc_bsdinfo.
     let result = unsafe {
+        *libc::__error() = 0;
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
@@ -419,7 +476,7 @@ fn macos_active_member(pid: pid_t, group: pid_t) -> io::Result<bool> {
         return Ok(info.pbi_pgid == group as u32 && info.pbi_status != libc::SZOMB);
     }
     let error = io::Error::last_os_error();
-    if result == 0 && error.raw_os_error() == Some(libc::ESRCH) {
+    if result == 0 && matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
         Ok(false)
     } else if result == 0 {
         Err(error)

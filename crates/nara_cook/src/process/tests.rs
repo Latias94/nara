@@ -14,6 +14,94 @@ fn test_limits() -> ProcessLimits {
 
 #[cfg(unix)]
 #[test]
+fn limits_never_raise_inherited_soft_or_hard_limits() {
+    use libc::RLIM_INFINITY as INF;
+    for (soft, hard, cap, expected) in [
+        (INF, INF, 10, (10, 10)),
+        (INF, INF, u64::MAX, (INF, INF)),
+        (3, 5, 10, (3, 5)),
+        (3, INF, 7, (3, 7)),
+        (3, 5, 0, (0, 0)),
+        (3, 5, 2, (2, 2)),
+    ] {
+        let limits = native::clamped_limits(
+            libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: hard,
+            },
+            cap,
+        );
+        assert_eq!((limits.rlim_cur, limits.rlim_max), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_cpu_limit_takes_precedence_over_memory_fallback() {
+    use std::os::unix::process::ExitStatusExt;
+    let limits = ProcessLimits {
+        cpu_time_secs: Some(2),
+        ..test_limits()
+    };
+    for (cpu_time_ms, expected) in [
+        (Some(2000), IsolatedBreach::CpuTime),
+        (Some(1900), IsolatedBreach::CpuTime),
+        (Some(1899), IsolatedBreach::Memory),
+        (None, IsolatedBreach::Memory),
+    ] {
+        let usage = ProcessResourceUsage {
+            peak_memory_bytes: limits.memory_bytes,
+            cpu_time_ms,
+        };
+        assert_eq!(
+            classify_exit_breach(ExitStatus::from_raw(libc::SIGKILL), &limits, usage),
+            Some(expected)
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn memory_breach_kills_the_group_without_sending_term() {
+    use std::os::unix::process::ExitStatusExt;
+    const HELPER: &str = "NARA_COOK_ALLOCATE_TEST";
+    if std::env::var_os(HELPER).is_some() {
+        let allocation = vec![1u8; 64 << 20];
+        loop {
+            std::hint::black_box(&allocation);
+            thread::park();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let limits = ProcessLimits {
+        memory_bytes: Some(32 << 20),
+        max_stdout_bytes: 64 << 10,
+        wall_time: Duration::from_secs(10),
+        ..test_limits()
+    };
+    // Keep the shell as a small group leader. A graceful stop would run its TERM trap.
+    let args = [
+        "-c".into(),
+        r#"trap 'exit 42' TERM; "$0" --exact process::tests::memory_breach_kills_the_group_without_sending_term & wait"#.into(),
+        std::env::current_exe().unwrap().into_os_string(),
+    ];
+    let run = exchange_isolated(
+        dir.path(),
+        Path::new("/bin/sh"),
+        &args,
+        &[(HELPER, OsStr::new("1"))],
+        b"",
+        &limits,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(run.breach, Some(IsolatedBreach::Memory), "{run:?}");
+    assert_eq!(run.status.unwrap().signal(), Some(libc::SIGKILL));
+    assert!(run.peak_memory_bytes.is_some_and(|peak| peak > 32 << 20));
+}
+
+#[cfg(unix)]
+#[test]
 fn abort_requires_memory_pressure() {
     use std::os::unix::process::ExitStatusExt;
     let limits = test_limits();

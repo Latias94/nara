@@ -347,10 +347,16 @@ impl SupervisedProcess {
         self.resource_usage
     }
 
-    fn sample_resource_usage(&mut self) {
+    fn sample_resource_usage(&mut self) -> io::Result<()> {
         if let Some(child) = self.child.as_ref() {
             self.resource_usage.merge_max(child.resource_usage());
+            #[cfg(target_os = "macos")]
+            self.resource_usage.merge_max(ProcessResourceUsage {
+                peak_memory_bytes: child.sample_live_memory_bytes()?,
+                cpu_time_ms: None,
+            });
         }
+        Ok(())
     }
 
     fn advance(&mut self, stop: bool) -> io::Result<()> {
@@ -498,7 +504,7 @@ fn exchange_worker(
     limits: &ProcessLimits,
     stop: &mut dyn FnMut() -> bool,
 ) -> io::Result<IsolatedRun> {
-    let mut breach = None;
+    let breach = std::cell::Cell::new(None);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
@@ -510,15 +516,33 @@ fn exchange_worker(
     };
     let wait_result = process.wait_with(
         || {
-            if stop() {
-                breach = Some(IsolatedBreach::Cancelled);
-            } else if started.elapsed() >= limits.wall_time {
-                breach = Some(IsolatedBreach::WallTime);
+            if breach.get().is_some() {
+                return true;
             }
-            breach.is_some()
+            if stop() {
+                breach.set(Some(IsolatedBreach::Cancelled));
+            } else if started.elapsed() >= limits.wall_time {
+                breach.set(Some(IsolatedBreach::WallTime));
+            }
+            breach.get().is_some()
         },
         |run| {
-            run.sample_resource_usage();
+            run.sample_resource_usage()?;
+            #[cfg(target_os = "macos")]
+            if breach.get().is_none()
+                && let Some(cap) = limits.memory_bytes
+                && run
+                    .resource_usage
+                    .peak_memory_bytes
+                    .is_some_and(|bytes| bytes > cap)
+            {
+                breach.set(Some(IsolatedBreach::Memory));
+                // Do not give an over-budget allocator a termination grace period.
+                if let Some(child) = &mut run.child {
+                    child.terminate(true)?;
+                    run.shutdown = Some(Shutdown::Killing(Instant::now() + KILL_TIMEOUT));
+                }
+            }
             let out = run.stdout.drain_raw(run.exit, |chunk| {
                 append(&mut stdout, limits.max_stdout_bytes, chunk)
             });
@@ -529,6 +553,7 @@ fn exchange_worker(
             request.pump(run.shutdown.is_some() || run.exit.is_some())
         },
     );
+    let mut breach = breach.get();
     let usage = process.resource_usage();
     let status = match wait_result {
         Ok(status) => Some(status),
@@ -564,6 +589,11 @@ fn classify_exit_breach(
     limits: &ProcessLimits,
     usage: ProcessResourceUsage,
 ) -> Option<IsolatedBreach> {
+    let near_cpu_cap = limits.cpu_time_secs.is_some_and(|secs| {
+        usage
+            .cpu_time_ms
+            .is_some_and(|ms| ms >= secs.saturating_mul(1000).saturating_sub(100))
+    });
     let near_memory_cap = limits.memory_bytes.is_some_and(|cap| {
         usage
             .peak_memory_bytes
@@ -572,7 +602,9 @@ fn classify_exit_breach(
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
-        if status.signal() == Some(libc::SIGXCPU) {
+        if status.signal() == Some(libc::SIGXCPU)
+            || (status.signal() == Some(libc::SIGKILL) && near_cpu_cap)
+        {
             return Some(IsolatedBreach::CpuTime);
         }
         // SIGABRT also covers assertions and panics. Require supporting RSS
@@ -586,13 +618,7 @@ fn classify_exit_breach(
     #[cfg(windows)]
     {
         // ERROR_NOT_ENOUGH_QUOTA (1816) is Windows Job Object CPU time termination code.
-        if status.code() == Some(1816)
-            || limits.cpu_time_secs.is_some_and(|secs| {
-                usage.cpu_time_ms.is_some_and(|cpu_time_ms| {
-                    cpu_time_ms >= secs.saturating_mul(1000).saturating_sub(100)
-                })
-            })
-        {
+        if status.code() == Some(1816) || near_cpu_cap {
             return Some(IsolatedBreach::CpuTime);
         }
         if near_memory_cap {

@@ -387,7 +387,12 @@ pub(super) fn sprite_controlled(
     if let Some(max_size) = options.max_size {
         request.max_page_size = max_size;
     }
-    match sprite_atlas(&request) {
+    let result = if stop() {
+        Err(SpriteToolError::Io(io::ErrorKind::Interrupted.into()))
+    } else {
+        sprite_atlas(&request)
+    };
+    match result {
         Ok(report) => {
             let diagnostics = report
                 .hygiene
@@ -572,6 +577,47 @@ fn normalize_asset_rel_path(project: &Path, raw: &Path) -> Result<String, String
     Ok(parts.join("/"))
 }
 
+fn has_sidecar(project: &Path, normalized: &str) -> std::io::Result<bool> {
+    use nara_core::fs::{SafeDir, journal::optional_not_found};
+    let mut dir = SafeDir::open_canonical_root(project)?;
+    let mut parts = normalized.split('/');
+    let name = parts.next_back().ok_or(std::io::ErrorKind::InvalidInput)?;
+    for part in parts {
+        dir = dir.open_dir(part)?;
+    }
+    Ok(optional_not_found(dir.file_entry(&format!("{name}.meta")))?.is_some())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn sidecar_probe_rejects_linked_files_and_directories() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let target = other.path().join("model.glb.meta");
+    std::fs::write(&target, b"meta").unwrap();
+    assert!(!has_sidecar(root.path(), "model.glb").unwrap());
+    symlink(&target, root.path().join("model.glb.meta")).unwrap();
+    symlink(other.path(), root.path().join("linked")).unwrap();
+    assert!(has_sidecar(root.path(), "model.glb").is_err());
+    assert!(has_sidecar(root.path(), "linked/model.glb").is_err());
+}
+
+#[cfg(all(test, feature = "delivery"))]
+#[test]
+fn cancelled_atlas_stops_before_packing() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("sprites")).unwrap();
+    let options = SpriteOptions {
+        paths: vec!["sprites".into()],
+        ..Default::default()
+    };
+    let report = sprite_controlled(root.path(), "sprite-atlas", options, &|| true).unwrap();
+    let interrupted = SpriteToolError::Io(io::ErrorKind::Interrupted.into());
+    assert_eq!(report.diagnostics[0].message, interrupted.to_string());
+    assert_eq!(report.failure, Some(sprite_failure(&interrupted)));
+}
+
 pub fn transaction(project: &Path, action: &str, options: TransactionOptions) -> Outcome {
     transaction_controlled(project, action, options, &|| false)
 }
@@ -749,11 +795,7 @@ pub(super) fn transaction_controlled(
                 )])
                 .failed(FailureKind::Domain));
         }
-        if options.settings.is_none()
-            && project
-                .join(format!("{}.meta", norm_paths[0]))
-                .try_exists()?
-        {
+        if options.settings.is_none() && has_sidecar(project, &norm_paths[0])? {
             let mut data = base_meta();
             data["sidecar_changed"] = false.into();
             data["placement_advisory"] = placement.clone();
