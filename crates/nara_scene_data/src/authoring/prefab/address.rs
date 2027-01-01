@@ -1,4 +1,4 @@
-#[path = "keyed_list.rs"]
+#[path = "keyed_list/mod.rs"]
 pub(super) mod keyed_list;
 pub use keyed_list::compose_keyed_list_patches;
 

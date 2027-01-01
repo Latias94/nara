@@ -903,12 +903,7 @@ impl SpatialValue {
         visibility: Option<&Visibility>,
         order: Option<RenderOrder2d>,
     ) -> Self {
-        let global = transform.map_or(self.global, |local| {
-            GlobalTransform(exact.map_or_else(
-                || self.global.0 * local.affine(),
-                |exact| (self.global.0.as_daffine3() * exact.0).as_affine3a(),
-            ))
-        });
+        let global = GlobalTransform(super::affine::compose(self.global.0, transform, exact));
         let visibility = match visibility.copied().unwrap_or_default() {
             Visibility::Inherited => self.visibility,
             Visibility::Visible => InheritedVisibility::VISIBLE,

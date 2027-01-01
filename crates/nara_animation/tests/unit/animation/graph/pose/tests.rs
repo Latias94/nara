@@ -547,3 +547,53 @@ fn skeletal_blending_clears_recycled_references_outside_additive_layers() {
         }
     }
 }
+
+#[test]
+fn full_override_accepts_active_axes_without_rest_in_either_binding_order() {
+    for reverse in [false, true] {
+        let mut fixture = Fixture::new(Transform {
+            rotation: Quat::from_array([f32::NAN; 4]),
+            ..Transform::IDENTITY
+        });
+        let mut tracks = [
+            (
+                "rotation",
+                Value::Quat(Quat::IDENTITY),
+                Value::Quat(Quat::IDENTITY),
+            ),
+            ("rotation.x", Value::F32(0.25), Value::F32(0.)),
+        ];
+        if reverse {
+            tracks.reverse();
+        }
+        let (mut upper, keys) = fixture.pose(tracks);
+        let mut lower = PoseScratch::default().take();
+        lower
+            .layer(&mut upper, LayerMode::Override, 1., None, fixture.fields())
+            .unwrap();
+        assert_eq!(
+            lower.fields[&keys[usize::from(!reverse)]].value,
+            Value::F32(0.25)
+        );
+    }
+}
+
+#[test]
+fn missing_rest_errors_follow_binding_order() {
+    let mut fixture = Fixture::new(Transform::IDENTITY);
+    fixture
+        .world
+        .entity_mut(fixture.entity)
+        .remove::<Transform>();
+    let (mut upper, keys) = fixture.pose([
+        ("translation.y", Value::F32(1.), Value::F32(0.)),
+        ("scale.x", Value::F32(1.), Value::F32(0.)),
+    ]);
+    let mut lower = PoseScratch::default().take();
+    let err = lower
+        .layer(&mut upper, LayerMode::Additive, 1., None, fixture.fields())
+        .unwrap_err();
+    assert!(
+        matches!(err,AnimationGraphError::MissingRestPose {path,..} if path == fixture.fields().field(keys[0]).path)
+    );
+}

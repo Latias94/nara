@@ -202,3 +202,19 @@ fn spade_and_pure_rust_baking_agree_on_hull_triangles_and_weights() {
         }
     }
 }
+
+#[test]
+fn invalid_queries_and_face_cracks_have_deterministic_fallbacks() {
+    let mut space = build_space(&[Vec2::ZERO, Vec2::X, Vec2::Y]).unwrap();
+    for bad in [f32::NAN, f32::INFINITY] {
+        assert_weights(space.weights(Vec2::splat(bad)), &[(0, 1.)]);
+    }
+    // Force a missed interior face while keeping a valid convex boundary.
+    if let super::Topology::Triangulated { triangles, .. } = &mut space.topology {
+        triangles.clear();
+    }
+    assert_weights(
+        space.weights(Vec2::new(0.25, 0.125)),
+        &[(0, 0.75), (1, 0.25)],
+    );
+}

@@ -72,7 +72,7 @@ fn unindex_persistent_world_member(mut world: DeferredWorld, ctx: HookContext) {
                 entry.leases.remove(&key);
             }
             entry.prefab_targets.remove(&ctx.entity);
-            entry.root == ctx.entity || entry.entities.is_empty()
+            !entry.retain_root()
         } else {
             false
         };
@@ -89,6 +89,18 @@ pub(super) struct PersistentWorldEntry {
     entities: EntityHashMap<MigratedLeaseKey>,
     pub(super) leases: PlacementLeases,
     pub(super) prefab_targets: EntityHashMap<(Arc<AnimationTargetBindings>, EntityUuid)>,
+}
+
+impl PersistentWorldEntry {
+    fn retain_root(&mut self) -> bool {
+        if !self.entities.contains_key(&self.root) {
+            let Some(&next) = self.entities.keys().min() else {
+                return false;
+            };
+            self.root = next;
+        }
+        true
+    }
 }
 
 #[derive(PartialEq)]
@@ -264,6 +276,18 @@ impl MigrationSnapshot {
 }
 
 impl SceneManager {
+    fn install_persistent_entry(&mut self, key: MigratedLeaseKey, incoming: PersistentWorldEntry) {
+        // A returning root can share its old key with detached survivors.
+        if let Some(entry) = self.persistent_world.get_mut(&key) {
+            entry.root = incoming.root;
+            entry.entities.extend(incoming.entities);
+            entry.leases.extend(incoming.leases);
+            entry.prefab_targets.extend(incoming.prefab_targets);
+        } else {
+            self.persistent_world.insert(key, incoming);
+        }
+    }
+
     /// Returns whether `entity` is currently owned by `PersistentWorld`.
     #[must_use]
     pub fn is_persistent_world_entity(&self, entity: Entity) -> bool {
@@ -285,7 +309,7 @@ impl SceneManager {
             entry
                 .prefab_targets
                 .retain(|&entity, _| world.get_entity(entity).is_ok());
-            world.get_entity(entry.root).is_ok() && !entry.entities.is_empty()
+            entry.retain_root()
         });
     }
 
@@ -295,7 +319,8 @@ impl SceneManager {
         owner_instance: Option<SceneInstanceId>,
     ) {
         let key = MigratedLeaseKey::Placement(placement);
-        self.persistent_world.remove(&key);
+        // The persistent membership hook prunes exactly the despawned rows.
+        // A detached survivor can still share this entry's original key.
         if let Some(inst) = owner_instance {
             if let Some(entry) = self.instances.get_mut(&inst) {
                 entry.migrated_leases.remove(&key);
@@ -667,16 +692,15 @@ impl SceneManager {
                 }
             }
             if let Some(previous) = manager.persistent_world.get_mut(&pw_old_key) {
-                if previous.root == root {
+                for entity in keys.keys() {
+                    previous.entities.remove(entity);
+                    previous.prefab_targets.remove(entity);
+                }
+                previous
+                    .leases
+                    .retain(|key, _| !transferred_leases.contains_key(key));
+                if !previous.retain_root() {
                     manager.persistent_world.remove(&pw_old_key);
-                } else {
-                    for entity in keys.keys() {
-                        previous.entities.remove(entity);
-                        previous.prefab_targets.remove(entity);
-                    }
-                    previous
-                        .leases
-                        .retain(|key, _| !transferred_leases.contains_key(key));
                 }
             }
             match target {
@@ -689,7 +713,7 @@ impl SceneManager {
                     }
                 }
                 MigrationTarget::PersistentWorld => {
-                    manager.persistent_world.insert(
+                    manager.install_persistent_entry(
                         lease_key,
                         PersistentWorldEntry {
                             root,
@@ -894,9 +918,7 @@ impl SceneManager {
             .into_iter()
             .map(|(p, entry, _)| {
                 let root = entry.root;
-                manager
-                    .persistent_world
-                    .insert(MigratedLeaseKey::Placement(p), entry);
+                manager.install_persistent_entry(MigratedLeaseKey::Placement(p), entry);
                 (p, root)
             })
             .collect())

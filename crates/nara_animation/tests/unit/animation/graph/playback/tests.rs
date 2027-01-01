@@ -215,3 +215,71 @@ fn releasing_one_track_restores_its_rest_and_keeps_the_live_track_held() {
     assert_eq!(pose(&app, owner).translation, Vec3::X);
     assert_eq!(player(&app, owner).held_fields.len(), 1);
 }
+
+#[test]
+fn graph_cut_after_rebase_keeps_property_spring_in_local_space() {
+    for axis in [true, false] {
+        check_rebased_cut(axis);
+    }
+}
+
+fn check_rebased_cut(axis: bool) {
+    use crate::graph::{AnimationState, StateMachineNode, TransitionBlendMode};
+    use nara_scene::spatial::{ChildOf, FloatingOrigin3d, SpatialPlugin};
+    let mut app = app();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let track = |x| {
+        if axis {
+            crate::graph::fixtures::track::<Transform>(
+                None,
+                "translation.x",
+                [(0, crate::KeyframeValue::F32(x))],
+            )
+        } else {
+            translation(None, [(0, Vec3::X * x)])
+        }
+    };
+    let first = once(world, 1000, [track(65540.)]);
+    let next = once(world, 1000, [track(14.)]);
+    let machine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("a", first),
+            AnimationState::new("b", next),
+        ],
+        aliases: vec![],
+        transitions: vec![],
+    });
+    let handle = graph(world, machine, []);
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.clock = nara_app::SimClock::Virtual;
+    graph_player
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize {
+            halflife_secs: 0.12,
+        })
+        .unwrap();
+    let relay = world.spawn_empty().id();
+    let root = world
+        .spawn((
+            graph_player,
+            ChildOf(relay),
+            Transform::from_xyz(65540., 0., 0.),
+        ))
+        .id();
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(65536., 0., 0.)));
+    app.update_with_delta(ms(16)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform>(root).unwrap().translation.x,
+        4.
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(root)
+        .unwrap()
+        .inertialize_state("root", "b", 0.12)
+        .unwrap();
+    app.update_with_delta(ms(16)).unwrap();
+    let x = app.world().get::<Transform>(root).unwrap().translation.x;
+    assert!((4.0..6.0).contains(&x), "first cut sample {x}");
+}

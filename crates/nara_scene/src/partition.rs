@@ -965,7 +965,7 @@ fn overlaps_volume(
     center: [f64; 3],
     margin: f64,
 ) -> bool {
-    if !pose.affine().is_finite() {
+    if !pose.affine().is_finite() || !volume.shape.is_valid() {
         return false;
     }
     let inverse = Mat3::from(pose.affine().matrix3).as_dmat3().inverse();
@@ -978,9 +978,7 @@ fn overlaps_volume(
             match volume.shape {
                 StreamingVolumeShape3d::Sphere { radius } => {
                     let radius = f64::from(radius);
-                    radius.is_finite()
-                        && radius >= 0.0
-                        && local.length_squared() <= (radius + margin).powi(2)
+                    local.length_squared() <= (radius + margin).powi(2)
                 }
                 StreamingVolumeShape3d::Box { bounds } => {
                     distance_to_box2(
