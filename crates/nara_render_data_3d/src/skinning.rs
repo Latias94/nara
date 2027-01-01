@@ -1,33 +1,107 @@
-//! Conservative skinning bounds and affine winding classification.
+//! Presentation poses, conservative skinning bounds and affine winding classification.
 use std::ops::Range;
 
 use nara_asset::model::VertexSkin;
 use nara_core::{Aabb3d, Affine3A, Mat3, Mat4};
 
 #[cfg(feature = "model-scene")]
+use {
+    nara_animation::{MeshSkin3d, SkinPoseBuffer3d},
+    nara_ecs::{Entity, World},
+    nara_render_data::CameraPresentationPoses,
+    nara_scene::spatial::GlobalTransform,
+};
+
+/// A model may host its animation player on a node inside the evaluated hierarchy.
+#[cfg(feature = "model-scene")]
+#[derive(nara_ecs::Component)]
+pub(crate) struct ModelPoseRoot(pub Entity);
+
+/// Resolves palette indices to joint world transforms before inverse binds. Evaluates FK once
+/// per mesh, even when debug drawing also looks up each joint's parent. Full writeback keeps
+/// the completed ECS pose authoritative, including constraints applied after animation.
+#[cfg(feature = "model-scene")]
+pub fn presentation_joint_worlds<'a>(
+    binding: &'a MeshSkin3d,
+    world: &'a World,
+    mesh_entity: Option<Entity>,
+    model_scratch: &'a mut Vec<Affine3A>,
+) -> impl Fn(usize) -> Option<Affine3A> + 'a {
+    let poses = world.get_resource::<CameraPresentationPoses>();
+    let resolve = move |entity| {
+        poses.and_then(|poses| poses.get(entity)).or_else(|| {
+            world
+                .get::<GlobalTransform>(entity)
+                .map(GlobalTransform::affine)
+        })
+    };
+    let flat = binding.pose_owner().or(mesh_entity).and_then(|owner| {
+        let buffer = world.get::<SkinPoseBuffer3d>(owner)?;
+        if buffer.is_full_ecs_sync() {
+            return None;
+        }
+        let root = world
+            .get::<ModelPoseRoot>(owner)
+            .map_or(owner, |root| root.0);
+        if !binding.compute_world_transforms_into(buffer, resolve(root)?, model_scratch, resolve) {
+            return None;
+        }
+        binding.compiled_layout()
+    });
+    move |slot| match flat {
+        Some(layout) => model_scratch
+            .get(layout.palette_to_dfs(slot)?.index())
+            .copied(),
+        None => {
+            let entity = *binding.joints().get(slot)?;
+            // Full ECS skins withdraw the palette on despawn, even with a stale snapshot.
+            let global = world.get::<GlobalTransform>(entity)?;
+            Some(poses.map_or_else(|| global.affine(), |poses| poses.resolve(entity, global)))
+        }
+    }
+}
+
+/// Writes a palette for an explicitly bound skin or an ECS-only skeleton.
+#[cfg(feature = "model-scene")]
 pub fn write_presentation_palette(
-    binding: &nara_animation::MeshSkin3d,
-    world: &nara_ecs::World,
+    binding: &MeshSkin3d,
+    world: &World,
     mesh_from_world: Mat4,
     matrices: &mut Vec<Mat4>,
 ) {
-    let Some(poses) = world.get_resource::<nara_render_data::CameraPresentationPoses>() else {
-        binding.write_palette(world, mesh_from_world, matrices);
-        return;
-    };
+    write_presentation_palette_with_scratch(
+        binding,
+        world,
+        None,
+        mesh_from_world,
+        &mut Vec::new(),
+        matrices,
+    );
+}
+
+/// The inverse must use the presented mesh transform. Pass the host entity to also support
+/// local pose buffers on manually spawned meshes with no explicit owner.
+#[cfg(feature = "model-scene")]
+pub fn write_presentation_palette_with_scratch(
+    binding: &MeshSkin3d,
+    world: &World,
+    mesh_entity: Option<Entity>,
+    mesh_from_world: Mat4,
+    model_scratch: &mut Vec<Affine3A>,
+    matrices: &mut Vec<Mat4>,
+) {
     matrices.clear();
     if !mesh_from_world.is_finite() {
         return;
     }
+    let joint_world = presentation_joint_worlds(binding, world, mesh_entity, model_scratch);
     matrices.reserve(binding.joints().len());
-    for (&entity, joint) in binding.joints().iter().zip(binding.skeleton().joints()) {
-        let Some(global) = world.get::<nara_scene::spatial::GlobalTransform>(entity) else {
+    for (slot, joint) in binding.skeleton().joints().iter().enumerate() {
+        let Some(global) = joint_world(slot) else {
             matrices.clear();
             return;
         };
-        let skin = mesh_from_world
-            * Mat4::from(poses.resolve(entity, global))
-            * Mat4::from(joint.inverse_bind);
+        let skin = mesh_from_world * Mat4::from(global) * Mat4::from(joint.inverse_bind);
         if !skin.is_finite() {
             matrices.clear();
             return;

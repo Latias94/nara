@@ -800,7 +800,7 @@ fn vrm_character_npak_instantiates_character_rig_skeletal_clips_mtoon_and_unifie
         );
 
         let mut matrices = Vec::new();
-        assert!(skin.write_palette_from_buffer(&mut buffer, Affine3A::IDENTITY, &mut matrices));
+        assert!(skin.write_palette_from_buffer(&buffer, Affine3A::IDENTITY, &mut matrices));
         assert_eq!(matrices.len(), 2);
         // Frame 1: Avatar at (0, 2, 0), Hips local (0, 0.5, 0) rotated +90 deg around Y ->
         // Hips world = (0, 2.5, 0), rot_y(+90). Applying inv_bind (0, -1.5, 0) yields (0, 1.0, 0).
@@ -1086,6 +1086,12 @@ fn animation_root_auto_installs_shared_skin_pose_buffer_and_preserves_caller_own
         let installed = world
             .get::<SkinPoseBuffer3d>(animation_root)
             .expect("ModelScene3d must install shared SkinPoseBuffer3d on animation_root");
+        let skin = instance
+            .skin_entities()
+            .find_map(|e| world.get::<MeshSkin3d>(e))
+            .unwrap();
+        assert_eq!(skin.pose_owner(), Some(animation_root));
+        assert_eq!(installed.layout().palette_len(), skin.joints().len());
         assert_eq!(installed.layout().bone_count(), 3);
         assert_eq!(installed.scene_entities().unwrap().len(), 3);
 
@@ -1332,6 +1338,11 @@ fn multi_skin_model_shares_one_compiled_scene_skeleton_across_skins_and_animatio
         .filter_map(|e| world.get::<MeshSkin3d>(e))
         .collect();
     assert_eq!(skins.len(), 2);
+    assert!(
+        skins
+            .iter()
+            .all(|s| s.pose_owner() == Some(instance.animation_root()))
+    );
     let scene_a = skins[0].compiled_layout().unwrap().scene_skeleton();
     let scene_b = skins[1].compiled_layout().unwrap().scene_skeleton();
     let root_buf_scene = world
@@ -1341,6 +1352,57 @@ fn multi_skin_model_shares_one_compiled_scene_skeleton_across_skins_and_animatio
         .scene_skeleton();
     assert!(Arc::ptr_eq(scene_a, scene_b));
     assert!(Arc::ptr_eq(scene_a, root_buf_scene));
+
+    // An animation player hosted on a scene node must not apply the node twice.
+    use nara_render_data_3d::skinning::write_presentation_palette;
+    use nara_scene::spatial::GlobalTransform;
+    let mut scene = ModelScene3d::new(model_handle);
+    scene.overrides.animation_root = Some(hips_id);
+    scene.instantiate(world, root).unwrap();
+    let instance = world.get::<ModelInstance3d>(root).unwrap();
+    let owner = instance.animation_root();
+    assert_ne!(root, owner);
+    let skins: Vec<_> = instance
+        .skin_entities()
+        .filter_map(|e| world.get::<MeshSkin3d>(e).cloned())
+        .collect();
+    assert_eq!(skins.len(), 2);
+    let translated = |x| GlobalTransform::from_transform(Transform::from_xyz(x, 0.0, 0.0));
+    world.entity_mut(root).insert(translated(10.0));
+    world.entity_mut(owner).insert(translated(12.0));
+    {
+        let mut pose = world.get_mut::<SkinPoseBuffer3d>(owner).unwrap();
+        pose.clear_ecs_sync_joints();
+        pose.pose_mut().mutate_locals_all(|locals| {
+            locals[0].translation.x = 1.0;
+            locals[1].translation.x = 1.0;
+            locals[2].translation.x = 3.0;
+        });
+    }
+    let mut palette = Vec::new();
+    for skin in &skins {
+        assert_eq!(skin.pose_owner(), Some(owner));
+        write_presentation_palette(skin, world, Mat4::IDENTITY, &mut palette);
+        assert_eq!(
+            palette,
+            [translated(12.0).matrix(), translated(15.0).matrix()]
+        );
+    }
+    let hips = skins[0]
+        .compiled_layout()
+        .unwrap()
+        .palette_to_dfs(0)
+        .unwrap();
+    world
+        .get_mut::<SkinPoseBuffer3d>(owner)
+        .unwrap()
+        .mark_ecs_sync_bone(hips);
+    world.entity_mut(owner).insert(translated(20.0));
+    write_presentation_palette(&skins[1], world, Mat4::IDENTITY, &mut palette);
+    assert_eq!(
+        palette,
+        [translated(20.0).matrix(), translated(23.0).matrix()]
+    );
 }
 
 #[test]
@@ -1722,5 +1784,153 @@ fn mismatched_character_rig_is_rejected_before_publish_and_named_skeletal_reject
         let a_handle = clips.product(walk_a).unwrap();
         let b_handle = clips.product(walk_b).unwrap();
         assert_ne!(a_handle, b_handle);
+    }
+}
+
+#[test]
+fn presentation_follows_buffer_and_selective_overrides_in_world_space() {
+    use nara_render_data::CameraPresentationPoses;
+    use nara_render_data_3d::skinning::{
+        presentation_joint_worlds, write_presentation_palette,
+        write_presentation_palette_with_scratch,
+    };
+    use nara_scene::spatial::GlobalTransform;
+
+    let mut world = World::new();
+    let translation = |x| Affine3A::from_translation(Vec3::X * x);
+    let spawn = |world: &mut World, x| {
+        world
+            .spawn(GlobalTransform::from_affine(translation(x)))
+            .id()
+    };
+    let owner = spawn(&mut world, 10.0);
+    let mesh = spawn(&mut world, 8.0);
+    let shoulder = spawn(&mut world, 11.0);
+    let hand = spawn(&mut world, 14.0);
+    let skeleton = SkeletonAsset::new(vec![
+        SkeletonJoint {
+            name: "hand".into(),
+            parent: Some(1),
+            local_transform: translation(2.0),
+            inverse_bind: translation(-3.0),
+        },
+        SkeletonJoint {
+            name: "shoulder".into(),
+            parent: None,
+            local_transform: translation(1.0),
+            inverse_bind: translation(-1.0),
+        },
+    ])
+    .unwrap();
+    let local = MeshSkin3d::new(Arc::new(skeleton), [hand, shoulder]).unwrap();
+    let skin = local.clone().with_pose_owner(owner);
+    let mut buffer = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+    buffer
+        .pose_mut()
+        .mutate_locals_all(|locals| locals[1].translation = Vec3::X * 3.0);
+    world.entity_mut(owner).insert(buffer.clone());
+    let mut scratch = Vec::new();
+    let mut palette = Vec::new();
+    let mut full = Vec::new();
+    for presented in [false, true] {
+        if presented {
+            let mut poses = CameraPresentationPoses::default();
+            for (entity, x) in [(owner, 20.0), (mesh, 17.0), (shoulder, 21.0), (hand, 24.0)] {
+                poses.insert_pose(entity, translation(x));
+            }
+            world.insert_resource(poses);
+        }
+        let mesh_from_world = Mat4::from(translation(if presented { -17.0 } else { -8.0 }));
+        world
+            .get_mut::<SkinPoseBuffer3d>(owner)
+            .unwrap()
+            .set_full_ecs_sync(true);
+        write_presentation_palette(&skin, &world, mesh_from_world, &mut full);
+        let offset = if presented { 3.0 } else { 2.0 };
+        assert_eq!(
+            full,
+            [
+                Mat4::from(translation(offset + 1.0)),
+                Mat4::from(translation(offset))
+            ]
+        );
+        world
+            .get_mut::<SkinPoseBuffer3d>(owner)
+            .unwrap()
+            .clear_ecs_sync_joints();
+        write_presentation_palette_with_scratch(
+            &skin,
+            &world,
+            Some(mesh),
+            mesh_from_world,
+            &mut scratch,
+            &mut palette,
+        );
+        assert_eq!(palette, full);
+    }
+    // Leave stale presentation data on the child. Only the mirrored shoulder can override FK.
+    let selective = buffer.clone().with_ecs_sync_palette_joints([1]);
+    world.entity_mut(owner).insert(selective);
+    let ik = Affine3A::from_rotation_translation(Quat::from_rotation_z(FRAC_PI_2), Vec3::Y * 6.0);
+    world
+        .resource_mut::<CameraPresentationPoses>()
+        .insert_pose(shoulder, ik);
+    {
+        let joint = presentation_joint_worlds(&skin, &world, Some(mesh), &mut scratch);
+        assert_eq!(joint(1), Some(ik));
+        assert_eq!(joint(0), Some(ik * translation(3.0)));
+    }
+    world.remove_resource::<CameraPresentationPoses>();
+    world
+        .entity_mut(shoulder)
+        .insert(GlobalTransform::from_affine(translation(40.0)));
+    write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
+    assert_eq!(
+        palette,
+        [Mat4::from(translation(40.0)), Mat4::from(translation(39.0))]
+    );
+    // A non-finite buffer withdraws the entire FK result and falls back to completed ECS.
+    world
+        .get_mut::<SkinPoseBuffer3d>(owner)
+        .unwrap()
+        .pose_mut()
+        .mutate_locals_all(|locals| locals[1].translation.x = f32::NAN);
+    write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
+    assert_eq!(
+        palette,
+        [Mat4::from(translation(11.0)), Mat4::from(translation(39.0))]
+    );
+    world
+        .entity_mut(owner)
+        .insert(buffer.clone().with_ecs_sync_palette_joints([1]));
+    world.entity_mut(shoulder).remove::<GlobalTransform>();
+    write_presentation_palette(&skin, &world, Mat4::IDENTITY, &mut palette);
+    assert_eq!(
+        palette,
+        [Mat4::from(translation(11.0)), Mat4::from(translation(10.0))]
+    );
+
+    // Manual same-entity binding, no ECS joints, and a second frame with only the buffer changed.
+    world.despawn(hand);
+    buffer.clear_ecs_sync_joints();
+    world.entity_mut(mesh).insert(buffer);
+    for x in [4.0, 6.0] {
+        world
+            .get_mut::<SkinPoseBuffer3d>(mesh)
+            .unwrap()
+            .pose_mut()
+            .mutate_locals_all(|locals| locals[1].translation.x = x);
+        crate::DECODE_ALLOCATIONS.with(|count| count.set(Some(0)));
+        write_presentation_palette_with_scratch(
+            &local,
+            &world,
+            Some(mesh),
+            Mat4::from(translation(-8.0)),
+            &mut scratch,
+            &mut palette,
+        );
+        let allocations = crate::DECODE_ALLOCATIONS.with(|count| count.take());
+        assert_eq!(allocations, Some(0));
+        assert_eq!(palette, [Mat4::from(translation(x - 2.0)), Mat4::IDENTITY]);
     }
 }

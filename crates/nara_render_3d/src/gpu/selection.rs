@@ -453,6 +453,8 @@ pub struct SelectionMask3dPass {
     images: AssetSnapshots<ImageAsset>,
     prepared: Option<FrozenFeatureFrame<SelectionSnapshot3d>>,
     draws: Vec<Draw>,
+    skin_model_scratch: Vec<nara_core::Affine3A>,
+    skin_palette: Vec<nara_core::Mat4>,
     pipeline: Option<(GpuEpoch, wgpu::TextureFormat, Pipeline)>,
     masked: CutoutBindings,
 }
@@ -487,6 +489,8 @@ impl SelectionMask3dPass {
             images: Default::default(),
             prepared: None,
             draws: vec![],
+            skin_model_scratch: Vec::new(),
+            skin_palette: Vec::new(),
             pipeline: None,
             masked: Default::default(),
         }
@@ -537,7 +541,6 @@ impl SelectionMask3dPass {
         else {
             return;
         };
-        let mut palette = Vec::new();
         snapshot
             .joints
             .push(nara_core::Mat4::IDENTITY.to_cols_array_2d());
@@ -577,13 +580,15 @@ impl SelectionMask3dPass {
                 let matrices = if let Some(skin) = world.get::<MeshSkin3d>(entity)
                     && let Some(inverse) = pose.matrix().try_inverse()
                 {
-                    nara_render_data_3d::skinning::write_presentation_palette(
+                    nara_render_data_3d::skinning::write_presentation_palette_with_scratch(
                         skin,
                         world,
+                        Some(entity),
                         inverse,
-                        &mut palette,
+                        &mut self.skin_model_scratch,
+                        &mut self.skin_palette,
                     );
-                    palette.as_slice()
+                    self.skin_palette.as_slice()
                 } else {
                     world
                         .get::<SkinnedMesh>(entity)
