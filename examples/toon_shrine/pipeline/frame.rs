@@ -215,6 +215,7 @@ impl ToonShrinePipeline {
                 cuts: ViewTemporalCuts {
                     geometry: self.cuts.get(&view.camera_entity).copied().flatten(),
                     lighting: None,
+                    upscaler: None,
                 },
                 sun_direction: preset.sun_dir,
                 sun_radiance: preset.sun_color.into(),

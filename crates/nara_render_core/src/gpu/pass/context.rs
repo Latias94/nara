@@ -49,6 +49,9 @@ pub struct RenderPassContext<'a> {
     pub(in crate::gpu) draw_calls: usize,
     #[cfg(feature = "debug-draw")]
     pub(crate) shadow_debug: Option<crate::DebugDraw3d>,
+    pub(in crate::gpu) plans:
+        Option<&'a std::collections::HashMap<RenderViewId, crate::gpu::ResolvedViewPlan>>,
+    pub(in crate::gpu) reactive: Option<(crate::gpu::ReactiveMaskWrite, RenderTargetView<'a>)>,
     active_view: Option<ExtractedView>,
     scoped_post_process: bool,
     view_depth: Option<RenderTargetView<'a>>,
@@ -105,6 +108,8 @@ impl<'a> RenderPassContext<'a> {
             draw_calls: 0,
             #[cfg(feature = "debug-draw")]
             shadow_debug: None,
+            plans: None,
+            reactive: None,
             active_view: None,
             scoped_post_process: false,
             view_depth: None,
@@ -219,6 +224,7 @@ impl<'a> RenderPassContext<'a> {
         overlay: Option<GraphPass<'a>>,
     ) {
         self.target = target;
+        self.reactive = None;
         self.active_view = view;
         self.scoped_post_process = false;
         self.view_depth = depth;
@@ -475,6 +481,21 @@ impl<'a> RenderPassContext<'a> {
         }
     }
 
+    /// Looks up the admitted plan by stable camera identity, even in a pipeline-scoped packet.
+    pub fn view_plan(&self, id: RenderViewId) -> Option<crate::gpu::ResolvedViewPlan> {
+        self.plans
+            .and_then(|plans| plans.get(&id))
+            .copied()
+            .or_else(|| crate::gpu::native_view_plan(self.frame, id))
+    }
+    pub fn resolved_view_plan(&self) -> Option<crate::gpu::ResolvedViewPlan> {
+        self.view_plan(self.active_view_id()?)
+    }
+    pub fn overlay_reactive_mask(
+        &self,
+    ) -> Option<(crate::gpu::ReactiveMaskWrite, RenderTargetView<'a>)> {
+        self.reactive
+    }
     /// Returns the current world view while executing a view renderer, its overlays, or a
     /// view-scoped post-process effect.
     pub fn active_view(&self) -> Option<&ExtractedView> {

@@ -3,6 +3,70 @@ use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
 
 use nara_render_data::HdrSettings;
+use nara_render_settings::{AdmissionPolicy, RenderScalePolicy, UpscalerPreference};
+
+/// Camera reconstruction request. TaaSettings independently controls temporal quality.
+#[derive(Clone, Copy, Debug, Default, Component, PartialEq, Schema)]
+#[schema(
+    id = "nara.TemporalUpscaler",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial,
+    validate = Self::validate
+)]
+#[require(HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct TemporalUpscaler {
+    pub scale: RenderScalePolicy,
+    pub backend: UpscalerPreference,
+    pub admission: AdmissionPolicy,
+}
+
+impl TemporalUpscaler {
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        self.scale.validate()
+    }
+}
+
+#[test]
+fn upscaler_schema_round_trips_camera_policy() {
+    let settings = TemporalUpscaler {
+        scale: RenderScalePolicy::Dynamic {
+            min: 0.25,
+            max: 0.75,
+        },
+        backend: UpscalerPreference::External(42),
+        admission: AdmissionPolicy::Strict,
+    };
+    let value = settings.encode_component().unwrap();
+    assert_eq!(
+        TemporalUpscaler::decode_component((&value).into()).unwrap(),
+        settings
+    );
+    let schema = TemporalUpscaler::type_schema().unwrap();
+    assert!(schema.supports_postcard());
+    schema.validate().unwrap();
+    #[cfg(feature = "cooked")]
+    assert_eq!(
+        TemporalUpscaler::decode_postcard(&settings.encode_postcard().unwrap()).unwrap(),
+        settings
+    );
+    #[cfg(all(feature = "serde", feature = "authoring"))]
+    assert_eq!(
+        ron::from_str::<TemporalUpscaler>(&ron::to_string(&settings).unwrap()).unwrap(),
+        settings
+    );
+    let invalid = TemporalUpscaler {
+        scale: RenderScalePolicy::Fixed(0.1),
+        ..settings
+    };
+    assert!(invalid.validate().is_err());
+}
 
 /// Enables temporal antialiasing on a 3D camera with resolved depth and motion vectors.
 ///
@@ -233,7 +297,7 @@ impl Default for SsrSettings {
 )]
 pub struct TemporalJitter3d {
     pub enabled: bool,
-    /// Number of samples in the cycle. Sampling clamps this value to `1..=16`.
+    /// Number of samples in the cycle. Zero selects a single sample.
     pub sample_count: u32,
     /// Multiplier in pixels. Non-finite values are treated as zero.
     pub scale: f32,
@@ -278,6 +342,20 @@ impl Default for MotionVectors3d {
 }
 
 impl TemporalJitter3d {
+    pub fn effective(self, taa: bool) -> Option<Self> {
+        (self.enabled && (!self.taa_only || taa)).then_some(self)
+    }
+
+    pub fn for_camera(world: &nara_ecs::World, camera: nara_ecs::Entity) -> Option<Self> {
+        let taa = world
+            .get::<TaaSettings>(camera)
+            .is_some_and(|settings| settings.enabled)
+            && world
+                .get::<MotionVectors3d>(camera)
+                .is_none_or(|motion| motion.enabled);
+        world.get::<Self>(camera)?.effective(taa)
+    }
+
     fn for_taa() -> Self {
         Self {
             taa_only: true,

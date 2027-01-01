@@ -346,3 +346,84 @@ fn nested_enum_editability_matches_live_commands_and_respects_access() {
     );
     assert!(ws.undo());
 }
+
+#[test]
+fn upscaler_payloads_switch_edit_save_reload_and_undo() {
+    use nara_reflect::Schema;
+    use nara_render_3d::TemporalUpscaler;
+    let root = crate::workspace::copy_vault_project();
+    let mut ws = Workspace::open(
+        root.path(),
+        nara_project::workflow::ProjectTrust::Untrusted,
+        None,
+    )
+    .unwrap();
+    let id = ws.create(nara_core::Vec2::ZERO, None, None).unwrap();
+    let key = ComponentTypeId::new(TemporalUpscaler::COMPONENT_ID);
+    let mut row = nara_scene::authoring::SceneEntity::new(id, "Camera");
+    row.set(&TemporalUpscaler::default()).unwrap();
+    assert!(ws.apply(EditorCommand::SetComponent {
+        entities: vec![id],
+        component: key.clone(),
+        value: row.components.remove(&key).unwrap()
+    }));
+    ws.select([id]);
+    let file = ws.session().document().path().unwrap().to_owned();
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed(&mut store);
+    for (field, switch, default, edit) in [
+        ("scale", "Fixed", "Fixed(0.75)", "Fixed(0.625)"),
+        (
+            "scale",
+            "Dynamic",
+            "Dynamic(0.5, 1)",
+            "Dynamic(0.375, 0.875)",
+        ),
+        (
+            "backend",
+            "External",
+            "External(0)",
+            "External(18446744073709551615)",
+        ),
+    ] {
+        let row = format!("nara.TemporalUpscaler::{field}");
+        let initial = ws.session().preview_scene().clone();
+        let mut before = initial.clone();
+        for text in [switch, edit] {
+            panel.sync(&mut store, &ws, false, true);
+            let bound = panel.fields[&row].clone();
+            if text == edit {
+                assert_eq!(bound.initial_text, default);
+                before = ws.session().preview_scene().clone();
+            }
+            panel.record_text(&mut store, Some(&bound), Some(text));
+            assert!(panel.submit_field(&mut store, &mut ws, &row));
+        }
+        let saved = ws.save(0);
+        assert!(saved.failures.is_empty(), "{saved:?}");
+        let opened = nara_editor_core::EditorDocument::open_with(
+            &file,
+            ws.session().registry().catalog().components(),
+        )
+        .unwrap();
+        let value = opened
+            .scene()
+            .entities
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .components[&key]
+            .value()
+            .unwrap();
+        let actual = TemporalUpscaler::decode_component(value.into()).unwrap();
+        assert_eq!(
+            actual.encode_component().unwrap().get(field),
+            Some(&parse_field_text(&panel.fields[&row].target.shape, edit).unwrap())
+        );
+        assert!(ws.undo());
+        assert_eq!(ws.session().preview_scene(), &before);
+        assert!(ws.undo());
+        assert_eq!(ws.session().preview_scene(), &initial);
+    }
+}

@@ -870,6 +870,7 @@ fn check_target_history(change: Change) {
             cuts: ViewTemporalCuts {
                 geometry: cut.then_some(1),
                 lighting: None,
+                upscaler: None,
             },
             time_seconds: 1.0,
             delta_seconds: 0.016,

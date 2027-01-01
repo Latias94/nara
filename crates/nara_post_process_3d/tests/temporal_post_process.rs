@@ -1,5 +1,7 @@
 #![cfg(not(target_family = "wasm"))]
 
+#[path = "temporal/reconstruction.rs"]
+mod reconstruction;
 use nara_app::{App, FixedTime};
 use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, Assets, BlendMode,

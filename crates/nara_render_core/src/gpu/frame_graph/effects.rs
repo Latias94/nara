@@ -89,11 +89,12 @@ pub(super) fn resolve_post_process_invocations<'a>(
 
 pub(super) fn plan_effects(
     world: &World,
-    packet: &RenderFramePacket,
+    frame: &RenderInput,
     extent: Extent2d,
     gpu: &GpuContext,
     passes: &RenderPassRegistry,
 ) -> Vec<EffectCandidate> {
+    let packet = frame.packet();
     if packet.post_process_mode() != PostProcessMode::Inherit {
         return Vec::new();
     }
@@ -109,7 +110,7 @@ pub(super) fn plan_effects(
             let extracted = view.map(|index| &packet.views()[index]);
             for invocation in 0..pass.invocation_count(world, extracted) {
                 let scratch = pass
-                    .plan_view_with_gpu(
+                    .plan_resolved_view(
                         world,
                         packet,
                         output,
@@ -118,6 +119,7 @@ pub(super) fn plan_effects(
                             view: extracted,
                             index: invocation,
                         },
+                        extracted.and_then(|v| frame.view_plan(v.id)).as_ref(),
                     )
                     .transpose();
                 if let Some(scratch) = scratch {
@@ -225,7 +227,9 @@ impl PostChain<'_> {
             );
             (bloom.mode, texture)
         });
-        if effects.iter().any(|effect| effect.stage == AfterBloom) {
+        if crate::gpu::CompositeBloom::split_before_tonemap(
+            effects.iter().map(|effect| effect.stage),
+        ) {
             if let Some((mode, texture)) = bloom.take() {
                 self.pass(
                     "nara.bloom.composite",

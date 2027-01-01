@@ -101,7 +101,7 @@ impl CameraGeometry3d {
 }
 
 /// Zero-based Halton(2, 3) sample in `[-0.5, 0.5]` pixels, with +Y pointing down.
-/// Each cycle starts at Halton index one and repeats after `sample_count.clamp(1, 16)` samples.
+/// Each cycle starts at Halton index one and repeats after `sample_count.max(1)` samples.
 #[must_use]
 pub fn halton_2_3(frame_index: u32, sample_count: u32) -> Vec2 {
     fn radical_inverse(mut index: u32, base: u32) -> f32 {
@@ -115,8 +115,46 @@ pub fn halton_2_3(frame_index: u32, sample_count: u32) -> Vec2 {
         value
     }
 
-    let index = frame_index % sample_count.clamp(1, 16) + 1;
+    let index = frame_index % sample_count.max(1) + 1;
     Vec2::new(radical_inverse(index, 2), radical_inverse(index, 3)) - 0.5
+}
+
+/// Automatic reconstruction uses the accepted history ordinal, independent of update ticks.
+pub fn temporal_sampling_point(
+    resolution: nara_render_frame::ViewResolution,
+    accepted_ordinal: u64,
+) -> nara_render_frame::SamplingPoint {
+    use nara_render_frame::{SamplingPoint, temporal_mip_lod_bias, temporal_phase_count};
+    let r = resolution.render_rect.physical_width;
+    let d = resolution.display_rect.physical_width;
+    let phase_count = temporal_phase_count(r, d);
+    let phase_index = (accepted_ordinal % u64::from(phase_count)) as u32;
+    SamplingPoint {
+        resolution,
+        phase_index,
+        phase_count,
+        jitter_pixels: halton_2_3(phase_index, phase_count),
+        mip_lod_bias: temporal_mip_lod_bias(r, d),
+    }
+}
+
+#[test]
+fn halton_extended_cycle_matches_quantized_view() {
+    use nara_render_frame::{Extent2d, ImageRegion, ViewResolution};
+    let region = |width| ImageRegion::full(Extent2d::new(width, width).unwrap()).unwrap();
+    let resolution = ViewResolution::new(region(512), region(128)).unwrap();
+    let settings = TemporalJitter3d {
+        sample_count: 128,
+        ..Default::default()
+    };
+    for ordinal in 0..=128 {
+        let sampling = temporal_sampling_point(resolution, u64::from(ordinal));
+        let jitter = ViewJitter3d::sample(Some(settings), ordinal, resolution.render_rect);
+        assert_eq!(sampling.phase_count, 128);
+        assert_eq!(jitter.sample_index, ordinal % 128);
+        assert_eq!(jitter.current_pixels, sampling.jitter_pixels);
+    }
+    assert_ne!(halton_2_3(0, 128), halton_2_3(16, 128));
 }
 
 /// The jitter applied to a view's raster projection and its last submitted projection.
@@ -142,7 +180,7 @@ impl ViewJitter3d {
         if viewport.physical_width == 0 || viewport.physical_height == 0 {
             return Self::default();
         }
-        let count = settings.sample_count.clamp(1, 16);
+        let count = settings.sample_count.max(1);
         let scale = settings.finite_scale();
         let current_pixels = halton_2_3(frame_index, count) * scale;
         let current_ndc = current_pixels

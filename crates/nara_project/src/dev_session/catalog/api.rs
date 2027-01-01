@@ -261,6 +261,25 @@ const SYMBOLS: &[(&str, &str, &str, &[&str])] = &[
         "render-wgpu",
         &["flat_2d", "pbr_3d", "with_target", "try_with_projection"],
     ),
+    (
+        "TemporalUpscaler",
+        "nara_render_data_3d",
+        "render-3d",
+        &["validate"],
+    ),
+    (
+        "RenderScalePolicy",
+        "nara_render_settings",
+        "render-3d",
+        &["bounds", "validate"],
+    ),
+    (
+        "UpscalerPreference",
+        "nara_render_settings",
+        "render-3d",
+        &[],
+    ),
+    ("AdmissionPolicy", "nara_render_settings", "render-3d", &[]),
     ("Flat2dCameraConfig", "nara_render_data", "render-wgpu", &[]),
     ("Pbr3dCameraConfig", "nara_render_data", "render-wgpu", &[]),
     (

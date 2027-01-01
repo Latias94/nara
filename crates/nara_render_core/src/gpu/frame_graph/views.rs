@@ -60,6 +60,7 @@ pub(super) fn declare_views(
     };
     let mut graph = FrameGraph::default();
     let mut shared_transients = Vec::new();
+    let mut extras = ViewExtras::default();
     let mut view_keys = Vec::new();
     let mut submission_textures = Vec::new();
     let mut history = Vec::new();
@@ -119,10 +120,19 @@ pub(super) fn declare_views(
     } else {
         graph.import("target.color")
     };
+    // A full replacement has no D-grid base to preserve. Its scene root is the
+    // camera raster itself, which must have a physical slot even before the first pass.
+    let scene_extent = if full_clear {
+        frame
+            .view_plan(packet.views()[0].id)
+            .map_or(extent, |plan| plan.resolution.render_allocation)
+    } else {
+        extent
+    };
     let scene = if separate_scene {
         graph.transient(
             "scene.color",
-            color_target(extent, scene_format, copy_scene),
+            color_target(scene_extent, scene_format, copy_scene),
         )
     } else {
         output
@@ -167,7 +177,31 @@ pub(super) fn declare_views(
                 last.as_slice(),
             ));
         }
-        let raster = if isolated && !full_clear {
+        let admitted = frame
+            .view_plan(view.id)
+            .ok_or(WgpuRenderError::InvalidTarget("invalid view plan"))?;
+        if admitted
+            .transaction
+            .is_some_and(|t| t.view().epoch != gpu.epoch())
+        {
+            return Err(WgpuRenderError::InvalidTarget("stale view transaction"));
+        }
+        let reconstruct = admitted.reconstruction != super::super::ReconstructionMode::Identity;
+        if reconstruct && !isolated {
+            return Err(WgpuRenderError::InvalidTarget(
+                "reconstruction needs an isolated camera",
+            ));
+        }
+        let raster = if reconstruct && !full_clear {
+            graph.transient(
+                "reconstruct.source",
+                color_target(
+                    admitted.resolution.render_allocation,
+                    scene_format,
+                    copy_raster,
+                ),
+            )
+        } else if isolated && !full_clear {
             graph.transient(
                 "post.camera",
                 color_target(extent, scene_format, copy_raster),
@@ -187,10 +221,12 @@ pub(super) fn declare_views(
             &mut view_keys,
             &mut pipeline_view_counts,
             ViewDescription {
+                extras: &mut extras,
+                plan: admitted,
                 world,
                 packet,
                 gpu,
-                extent,
+                extent: admitted.resolution.render_allocation,
                 scene_format,
                 passes,
                 overlays,
@@ -280,6 +316,7 @@ pub(super) fn declare_views(
     }
     Ok(DeclaredViews {
         graph,
+        extras,
         shared_transients,
         view_keys,
         submission_textures,
@@ -316,6 +353,8 @@ struct ViewPlan<'a> {
 }
 
 struct ViewDescription<'a> {
+    extras: &'a mut ViewExtras,
+    plan: super::super::ResolvedViewPlan,
     overlays: Vec<ViewOverlay<'a>>,
     world: &'a World,
     packet: &'a RenderFramePacket,
@@ -344,6 +383,8 @@ fn declare_one_view(
     description: ViewDescription<'_>,
 ) -> Result<(ResourceId, Option<PassIndex>), WgpuRenderError> {
     let ViewDescription {
+        extras,
+        plan,
         world,
         packet,
         gpu,
@@ -366,6 +407,11 @@ fn declare_one_view(
     let pipeline = view.pipeline(world);
     let pipeline_view_index = pipeline_view_counts.entry(pipeline).or_insert(0);
     let mut view_graph = ViewGraph {
+        extras,
+        plan,
+        reactive: None,
+        pending_mask: None,
+        reconstruction: None,
         graph,
         shared_transients,
         shared_consumers,
@@ -412,12 +458,13 @@ fn declare_one_view(
     }
     for (overlay, id, pass) in overlays {
         let scratch = pass.scratch_textures(gpu, world, packet, extent, scene_format);
-        view_graph.overlay(overlay, id, &scratch);
+        view_graph.overlay(overlay, id, &scratch, pass.writes_reactive_mask(&plan))?;
     }
     for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {
         view_graph.add_pass(id, step, &[view_graph.scene_color()], &[]);
     }
-    if view_graph.invalid_bindings {
+    view_graph.finish_reconstruction(passes)?;
+    if view_graph.invalid_bindings || view_graph.pending_mask.is_some() {
         return Err(WgpuRenderError::InvalidTarget(
             "duplicate texture key in a view pass",
         ));

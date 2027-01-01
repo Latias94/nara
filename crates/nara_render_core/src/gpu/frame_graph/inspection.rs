@@ -9,6 +9,7 @@ pub enum RenderGraphPassKind {
     Geometry,
     Compute,
     Fullscreen,
+    Reconstruct,
     PostProcess,
     Blit,
     Overlay,
@@ -253,6 +254,7 @@ impl FrameGraph {
             let kind = match pass.node {
                 FrameNode::Clear(_) | FrameNode::ClearTransparent => Kind::Clear,
                 FrameNode::View { kind, .. } => kind,
+                FrameNode::Reconstruct { .. } => Kind::Reconstruct,
                 FrameNode::ViewOverlay { .. } | FrameNode::Overlay(_) => Kind::Overlay,
                 FrameNode::PostProcess { .. } => Kind::PostProcess,
                 FrameNode::Effect { .. } => Kind::Fullscreen,

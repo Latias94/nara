@@ -801,7 +801,7 @@ fn pre_record_error_aborts_frame_and_discards_caches_when_invalidated() {
         |h| h.signal.take().map_or(Ok(()), Err),
         |h| {
             h.discard_calls += 1;
-            h.passes.clear_caches();
+            h.passes.clear_caches(crate::gpu::GpuEpoch::next().unwrap());
         },
     );
     assert!(matches!(error, WgpuRenderError::TargetsBusy));
@@ -818,7 +818,7 @@ fn pre_record_error_aborts_frame_and_discards_caches_when_invalidated() {
         |h| h.signal.take().map_or(Ok(()), Err),
         |h| {
             h.discard_calls += 1;
-            h.passes.clear_caches();
+            h.passes.clear_caches(crate::gpu::GpuEpoch::next().unwrap());
         },
     );
     assert!(matches!(error, WgpuRenderError::DeviceLost));
@@ -834,7 +834,7 @@ fn pre_record_error_aborts_frame_and_discards_caches_when_invalidated() {
         |h| h.signal.take().map_or(Ok(()), Err),
         |h| {
             h.discard_calls += 1;
-            h.passes.clear_caches();
+            h.passes.clear_caches(crate::gpu::GpuEpoch::next().unwrap());
         },
     );
     assert!(matches!(error, WgpuRenderError::Device(_)));

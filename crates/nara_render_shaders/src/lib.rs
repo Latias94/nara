@@ -6,6 +6,10 @@
 #[cfg(feature = "shader-wesl")]
 pub const PUBLIC_HELPERS: &[(&str, &str)] = &[
     (
+        "nara::core::region",
+        include_str!("../shaders/core/region.wesl"),
+    ),
+    (
         "nara::core::color",
         include_str!("../shaders/core/color.wesl"),
     ),

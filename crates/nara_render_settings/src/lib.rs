@@ -12,6 +12,7 @@ mod volumes;
 pub use volumes::*;
 mod shadow;
 mod temporal;
+mod upscaling;
 pub use degradation::{
     EffectDegradationConfig, EffectDegradationController, EffectDegradationStep,
     ResolvedEffectLadder,
@@ -23,6 +24,7 @@ pub use dynamic_resolution::{
 pub use metrics::{OffscreenDurationSummary, WgpuNativeWorkStats};
 pub use shadow::{ShadowBias3d, ShadowConfig3d};
 pub use temporal::{ViewTemporalCamera, ViewTemporalCuts};
+pub use upscaling::{AdmissionPolicy, RenderScalePolicy, UpscalerPreference, UpscalerRequest};
 mod profile;
 pub use profile::*;
 mod quality;

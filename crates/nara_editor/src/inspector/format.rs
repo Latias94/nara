@@ -110,6 +110,15 @@ pub(super) fn classify_field(
                 Vec::new(),
             )
         }
+        ComponentValueShape::Enum { .. } if upscaler::kind(shape).is_some() => (
+            FieldWidgetKind::Text,
+            shared
+                .map(|v| format_field_text(shape, v))
+                .unwrap_or_default(),
+            false,
+            Color::TRANSPARENT,
+            Vec::new(),
+        ),
         ComponentValueShape::Enum { variants } => {
             let options: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
             let text = shared
@@ -141,6 +150,9 @@ pub(super) fn classify_field(
 }
 
 pub(super) fn format_field_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
+    if let Some(kind) = upscaler::kind(shape) {
+        return kind.format(value);
+    }
     if let Some(kind) = stops::kind(shape) {
         return kind.format(value);
     }
@@ -166,6 +178,9 @@ pub(super) fn parse_field_text(
     text: &str,
 ) -> Result<ComponentValue, String> {
     if let Some(kind) = stops::kind(shape) {
+        return kind.parse(text);
+    }
+    if let Some(kind) = upscaler::kind(shape) {
         return kind.parse(text);
     }
     if let ComponentValueShape::Enum { variants } = shape {

@@ -1,6 +1,10 @@
 //! Camera-space effects composed after each 3D view and before tone mapping.
 
+#![forbid(unsafe_code)]
+
 mod camera;
+#[cfg(not(target_family = "wasm"))]
+pub mod external_upscaler;
 pub mod multi_pass;
 mod stylized;
 
@@ -19,8 +23,9 @@ pub mod prelude {
         SsrTracingBackend, TaaPass, register_camera_post_process,
     };
     pub use nara_render_data_3d::{
-        DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
-        TemporalJitter3d,
+        AdmissionPolicy, DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d,
+        RenderScalePolicy, SsrSettings, TaaSettings, TemporalJitter3d, TemporalUpscaler,
+        UpscalerPreference,
     };
 }
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};

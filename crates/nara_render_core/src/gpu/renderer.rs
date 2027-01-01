@@ -159,6 +159,7 @@ pub struct RenderInput {
     frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
     clear: Color,
+    plans: HashMap<crate::RenderViewId, super::ResolvedViewPlan>,
     cameras: Vec<CameraPostProcess>,
     routes: Vec<crate::ViewPipelineId>,
     scoped: HashMap<crate::ViewPipelineId, RenderFramePacket>,
@@ -228,6 +229,7 @@ impl RenderInput {
         Self {
             #[cfg(feature = "gpu-resource-stats")]
             frame_key: record::capture_key(world, &packet),
+            plans: HashMap::new(),
             routes: Vec::new(),
             scoped: HashMap::new(),
             packet,
@@ -236,6 +238,45 @@ impl RenderInput {
         }
     }
 
+    /// Attach admission results to this capture before graph compilation.
+    pub fn with_view_plan(
+        mut self,
+        id: crate::RenderViewId,
+        plan: super::ResolvedViewPlan,
+    ) -> Result<Self, WgpuRenderError> {
+        let r = plan.resolution;
+        let display = crate::ImageRegion::new(r.display_rect, r.display_allocation);
+        let render = crate::ImageRegion::new(r.render_rect, r.render_allocation);
+        if display
+            .zip(render)
+            .and_then(|(d, r)| crate::ViewResolution::new(d, r))
+            .is_none()
+            || display.is_some_and(|d| super::RegionUniform::try_from(d).is_err())
+            || render.is_some_and(|r| super::RegionUniform::try_from(r).is_err())
+            || (plan.reconstruction == super::ReconstructionMode::Identity && display != render)
+            || plan.transaction.is_some_and(|t| {
+                t.view().view_id != id
+                    || t.view().source != self.packet.source_generation()
+                    || t.view().target != self.packet.temporal_target()
+            })
+            || plan.sampling.current.resolution != r
+            || !self
+                .packet
+                .views()
+                .iter()
+                .any(|v| v.id == id && v.viewport == r.display_rect)
+        {
+            return Err(WgpuRenderError::InvalidTarget("invalid admitted view plan"));
+        }
+        self.plans.insert(id, plan);
+        Ok(self)
+    }
+    pub fn view_plan(&self, id: crate::RenderViewId) -> Option<super::ResolvedViewPlan> {
+        self.plans
+            .get(&id)
+            .copied()
+            .or_else(|| super::native_view_plan(&self.packet, id))
+    }
     pub fn packet(&self) -> &RenderFramePacket {
         &self.packet
     }
@@ -802,7 +843,7 @@ impl Renderer {
         self.resources.discard_caches();
         self.canvas = CanvasPipelines::default();
         self.post_process = SceneComposite::default();
-        self.passes.clear_caches();
+        self.passes.clear_caches(self.context.epoch());
         #[cfg(feature = "timestamp-support")]
         {
             self.timing = None;
@@ -812,7 +853,7 @@ impl Renderer {
 
     /// Clears cached GPU state, retires renderer resources on the worker, and returns the passes.
     pub fn retire_lost(mut self) -> RenderPassRegistry {
-        self.passes.clear_caches();
+        self.passes.clear_caches(self.context.epoch());
         let passes = std::mem::take(&mut self.passes);
         let resources = (self.resources, self.canvas, self.post_process);
         #[cfg(feature = "timestamp-support")]

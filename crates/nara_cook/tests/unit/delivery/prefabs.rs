@@ -1,5 +1,48 @@
 use super::*;
 
+#[cfg(feature = "schema-3d")]
+#[test]
+fn temporal_upscaler_prefab_cooks_into_a_typed_scene_without_schema_cache() {
+    use nara_render_data_3d::{RenderScalePolicy, TemporalUpscaler, UpscalerPreference};
+    use nara_scene::cooked::CookedRegistry;
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    let path = project.join("assets/node.prefab.ron");
+    let prefab = r#"
+Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000003",
+    entities: [(id: "0513a100-1111-7000-8000-000000000004", name: "Camera",
+        components: {"nara.TemporalUpscaler": (scale: {"Fixed": 0.75}, backend: {"External": 42})})])"#;
+    fs::write(&path, prefab).unwrap();
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let report = cook().unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let bytes = archive
+        .read_kind(ENTRY.parse().unwrap(), NpakEntryKind::Scene)
+        .unwrap();
+    let mut registry = CookedRegistry::new();
+    registry
+        .register_builtins()
+        .unwrap()
+        .register::<TemporalUpscaler>()
+        .unwrap();
+    let mut world = nara_ecs::World::new();
+    CookedScene::parse(&bytes)
+        .unwrap()
+        .instantiate(&mut world, &registry)
+        .unwrap();
+    assert_eq!(
+        *world.query::<&TemporalUpscaler>().single(&world).unwrap(),
+        TemporalUpscaler {
+            scale: RenderScalePolicy::Fixed(0.75),
+            backend: UpscalerPreference::External(42),
+            ..Default::default()
+        }
+    );
+    fs::write(&path, prefab.replace("0.75", "0.125")).unwrap();
+    assert!(cook().is_err());
+}
+
 #[test]
 fn cook_and_inspect_resolve_render_layers_in_scenes_and_nested_prefabs_without_schema_cache() {
     use nara_core::Vec3;

@@ -142,17 +142,17 @@ pub use nara_render_data::{
 };
 #[cfg(feature = "runtime")]
 pub use nara_render_data_3d::{
-    AmbientCubeGrid3d, AreaLight3d, CameraOcclusionFade3d, DepthOfFieldSettings, DetailLayer3d,
-    GtaoSettings, LightCookie3d, MaterialInstanceData3d, Mesh3dExt, Mesh3dSpawn,
+    AdmissionPolicy, AmbientCubeGrid3d, AreaLight3d, CameraOcclusionFade3d, DepthOfFieldSettings,
+    DetailLayer3d, GtaoSettings, LightCookie3d, MaterialInstanceData3d, Mesh3dExt, Mesh3dSpawn,
     MeshletCullingSeam, MeshletData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d,
     MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, MultiMeshLod3d,
     OcclusionFadeViewPolicy, OutlineSettings3d, PortalLink3d, PortalRoom3d, PortalRoomId,
     PortalVisibilityCamera3d, PortalVisibilityConfig, ReflectionCapture3d, ReflectionCaptureError,
-    ReflectionCaptureMode, ShadowMobility3d, SkinnedMultiMesh3d, SkinnedPaletteBuffer3d,
-    SoftwareOccluder3d, SoftwareOccluderConfig, Sprite3dPickHit, Sprite3dPickQuad,
-    Sprite3dPickSnapshot, SsilSettings, SsrSettings, StandardMaterial, SurfaceMapping3d,
-    TaaSettings, TemporalJitter3d, ViewOcclusionFades3d, builtin_render_data_3d_schemas,
-    register_visibility_schemas,
+    ReflectionCaptureMode, RenderScalePolicy, ShadowMobility3d, SkinnedMultiMesh3d,
+    SkinnedPaletteBuffer3d, SoftwareOccluder3d, SoftwareOccluderConfig, Sprite3dPickHit,
+    Sprite3dPickQuad, Sprite3dPickSnapshot, SsilSettings, SsrSettings, StandardMaterial,
+    SurfaceMapping3d, TaaSettings, TemporalJitter3d, TemporalUpscaler, UpscalerPreference,
+    ViewOcclusionFades3d, builtin_render_data_3d_schemas, register_visibility_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
@@ -191,6 +191,16 @@ pub use sky::{
 /// Common cameras, meshes, materials, lighting, and world-space effects for 3D scenes.
 pub mod prelude {
     #[cfg(feature = "runtime")]
+    pub use crate::{
+        AdmissionPolicy, Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d,
+        CameraOcclusionFade3d, CameraPipeline, CameraProjection, CameraShading3d, CameraShadows3d,
+        CameraShotOverrides, DepthOfFieldSettings, Material3dAsset, Material3dDescriptor,
+        MotionBlurSettings, MsaaSamples, OcclusionFadeViewPolicy, OutlineSettings3d,
+        Pbr3dCameraConfig, PbrViewSet, RenderScalePolicy, ShotOverride, Sprite3dPickHit,
+        Sprite3dPickQuad, Sprite3dPickSnapshot, SsrSettings, StandardMaterial, TaaSettings,
+        TemporalUpscaler, UpscalerPreference, ViewOcclusionFades3d, install_pbr_view_extraction,
+    };
+    #[cfg(feature = "runtime")]
     pub use crate::{AmbientCubeGrid3d, DetailLayer3d, SsilSettings, SurfaceMapping3d};
     #[cfg(feature = "wgpu")]
     pub use crate::{
@@ -215,15 +225,6 @@ pub mod prelude {
         SkinnedMesh, SkinnedMultiMesh3d, SkinnedPaletteBuffer3d, Skybox, SpotLight,
         TemporalJitter3d, TextureRef, TransparencyMode, ViewBlackboard, ViewFrameContext3d,
         ViewMetadata, ViewTemporalContext, WindField3d, geometry, set_weight_by_name,
-    };
-    #[cfg(feature = "runtime")]
-    pub use crate::{
-        Camera, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraOcclusionFade3d,
-        CameraPipeline, CameraProjection, CameraShading3d, CameraShadows3d, CameraShotOverrides,
-        DepthOfFieldSettings, Material3dAsset, Material3dDescriptor, MotionBlurSettings,
-        MsaaSamples, OcclusionFadeViewPolicy, OutlineSettings3d, Pbr3dCameraConfig, PbrViewSet,
-        ShotOverride, Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot, SsrSettings,
-        StandardMaterial, TaaSettings, ViewOcclusionFades3d, install_pbr_view_extraction,
     };
     #[cfg(feature = "wgpu")]
     pub use nara_render_core::prelude::{

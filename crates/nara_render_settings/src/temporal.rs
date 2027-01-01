@@ -13,11 +13,12 @@ pub struct ViewTemporalCamera {
     pub viewport: ViewportRect,
 }
 
-/// Revisions for explicit camera and lighting discontinuities.
+/// Revisions for explicit camera, lighting and reconstruction discontinuities.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewTemporalCuts {
     pub geometry: Option<u64>,
     pub lighting: Option<u64>,
+    pub upscaler: Option<u64>,
 }
 
 fn manual_clip_translation_error(camera: &ViewTemporalCamera) -> Vec4 {

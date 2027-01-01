@@ -37,7 +37,14 @@ TOOLING_PACKAGES = (
     "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_capture_args", "nara_shot", "nara_dev_capture",
 )
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
+# Match qualified SDK bindings as well as the bare package names in Cargo.lock.
+UPSCALER_SDK = re.compile(
+    r"(?i:^(?:(?:.*[-_])?(?:dlss|nvngx|metal[-_]?fx|fidelity[-_]?fx|xess|fsr[0-9]*[-_]?sys)"
+    r"|(?:ffx|amd)[-_]fsr|nvidia[-_]ngx|nv[-_]streamline|streamline[-_]sys)(?:[0-9]+)?(?:[-_]|$)"
+    r"|^streamline$)"
+)
 DEPENDENCY_BANS = re.compile(
+    rf"{UPSCALER_SDK.pattern}|"
     rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
     r"|prepose[-_](?:cook|baozi)(?:[-_]|$)|afterpose[-_]baozi(?:[-_]|$)"
@@ -242,6 +249,103 @@ def check_editor_viewport_wgpu_boundaries():
     )
 
 
+def native_adapter_module(tokens):
+    """Collect attributes attached to the module, skipping other item boundaries."""
+    guard = ['cfg', '(', 'not', '(', 'target_family', '=', '"wasm"', ')', ')']
+    declarations = [i for i in range(len(tokens)) if tokens[i:i + 2] == ['mod', 'external_upscaler']]
+    if len(declarations) != 1:
+        return False
+    pos = declarations[0] - 1
+    if pos < 0 or tokens[pos] != 'pub':
+        return False
+    while pos and tokens[pos - 1] == ']':
+        depth = 1
+        start = pos - 2
+        while start >= 0 and depth:
+            depth += (tokens[start] == ']') - (tokens[start] == '[')
+            start -= 1
+        if start < 0 or tokens[start] != '#':
+            break
+        if tokens[start + 2:pos - 1] == guard:
+            return True
+        pos = start
+    return False
+
+
+def check_adapter_signatures(files):
+    """Follow local types reachable from the adapter API, ignoring method bodies."""
+    definitions = {}
+    roots = {'ExternalUpscalerBackend', 'NativeReconstructionDispatcher', 'ExternalUpscalerFrame',
+             'ExternalUpscalerRegistry', 'UpscalerTexture', 'ReconstructionContext', 'ReconstructionPass'}
+    for path in files:
+        tokens = [t for t, _ in rust_tokens(path.read_text(encoding='utf-8'))]
+        i = 0
+        while i + 1 < len(tokens):
+            kind, name = tokens[i:i + 2]
+            if kind == 'as' and i:
+                definitions.setdefault(name, set()).add(tokens[i - 1])
+            if kind not in {'trait', 'impl', 'struct', 'enum', 'type', 'fn'}:
+                i += 1
+                continue
+            j = i + 2
+            while j < len(tokens) and tokens[j] not in {'{', ';'}:
+                j += 1
+            signature = tokens[i + 2:j]
+            if kind == 'impl' and 'for' in signature:
+                name = signature[signature.index('for') + 1]
+            if tokens[j:j + 1] == ['{']:
+                end = rust_group_end(tokens, j)
+                if kind != 'fn':
+                    k = j + 1
+                    while k < end:
+                        if tokens[k] == '{' and kind in {'trait', 'impl'}:
+                            k = rust_group_end(tokens, k) + 1
+                        else:
+                            signature.append(tokens[k])
+                            k += 1
+                j = end
+            if kind != 'fn':
+                definitions.setdefault(name, set()).update(signature)
+            i = j + 1
+    forbidden = {'Queue', 'RenderPassContext', 'GpuContext', 'ImageProducerContext', 'SubmissionPassContext'}
+    while roots:
+        name = roots.pop()
+        if name in forbidden:
+            raise SystemExit(f"external_upscaler must not expose {name}")
+        roots.update(definitions.pop(name, ()))
+
+
+def check_temporal_boundaries(root=Path(".")):
+    src = root / "crates/nara_post_process_3d/src"
+    tokens = [token for token, _ in rust_tokens((src / 'lib.rs').read_text(encoding='utf-8'))]
+    i = 0
+    unconditional = False
+    while tokens[i:i + 3] == ['#', '!', '[']:
+        end = rust_group_end(tokens, i + 2)
+        unconditional |= tokens[i + 3:end] == ['forbid', '(', 'unsafe_code', ')']
+        i = end + 1
+    if not unconditional:
+        raise SystemExit("nara_post_process_3d requires unconditional #![forbid(unsafe_code)]")
+    if not native_adapter_module(tokens):
+        raise SystemExit("external_upscaler must be native-only")
+    core = root / 'crates/nara_render_core/src/gpu'
+    for directory in (src, core):
+        files = sorted((directory / 'external_upscaler').rglob('*.rs'))
+        adapter = directory / 'external_upscaler.rs'
+        if adapter.exists() or not files:
+            files.insert(0, adapter)
+        if directory == core and (core / 'reconstruction.rs').exists():
+            files.append(core / 'reconstruction.rs')
+        check_adapter_signatures(files)
+    if core.with_suffix('.rs').exists():
+        core_tokens = [t for t, _ in rust_tokens(core.with_suffix('.rs').read_text(encoding='utf-8'))]
+        if not native_adapter_module(core_tokens):
+            raise SystemExit("core external_upscaler must be native-only")
+    gpu = re.compile(r"^(?:wgpu(?:[-_].*)?|winit)$")
+    for package in ("nara_render_frame", "nara_render_settings", "nara_render_data_3d"):
+        check_dependencies(package, gpu, "--all-features", "--target", "all", edges="normal,build,dev")
+
+
 def check_renderer_boundaries():
     for renderer, banned in (
         ("nara_render_shaders", "wgpu|winit|nara_render_core|nara_render_frame|nara_render_host|nara_post_process|nara_shader_build|nara_ui|nara_render_2d|nara_render_3d"),
@@ -295,13 +399,13 @@ def check_render_core_host_isolation(
         )
     dev_tables = [manifest.get("dev-dependencies", {})]
     dev_tables.extend(target.get("dev-dependencies", {}) for target in manifest.get("target", {}).values())
-    for forbidden_dev in ("nara_render_host", "nara_post_process"):
+    for forbidden_dev in ("nara_render_host", "nara_post_process", "nara_render_3d", "nara_post_process_3d"):
         if any(forbidden_dev in table for table in dev_tables):
             raise SystemExit(
                 f"nara_render_core/Cargo.toml must not depend on {forbidden_dev} in dev-dependencies"
             )
     check_dependencies(
-        "nara_render_core", re.compile(r"^(?:nara_render_host|nara_post_process)$"),
+        "nara_render_core", re.compile(r"^(?:nara_render_host|nara_post_process|nara_render_3d|nara_post_process_3d)$"),
         "--all-features", "--target", "all", edges="normal,build,dev",
     )
     post_manifest = tomllib.loads((post_process / "Cargo.toml").read_text(encoding="utf-8"))
@@ -1318,6 +1422,10 @@ def check_workspace_manifests(root=Path(".")):
             cwd=workspace, encoding="utf-8",
         ))
         for package in metadata["packages"]:
+            for dep in package.get("dependencies", []):
+                # Metadata resolves dependency aliases, including target-specific and optional edges.
+                if UPSCALER_SDK.match(dep["name"]):
+                    raise SystemExit(f"{package['name']} declares forbidden upscaler SDK {dep['name']}")
             # Cargo has already parsed [features] for every member, including the facade.
             for feature in package.get("features", {}):
                 if feature.startswith("legacy-"):
@@ -1526,6 +1634,8 @@ def check_registry_identities(path, entries):
         pins["spine2d"] = "0.7.1"
     for entry in entries:
         name = entry["name"]
+        if UPSCALER_SDK.match(name):
+            raise SystemExit(f"{path} resolves forbidden upscaler SDK {name}")
         if name.startswith("reelback"):
             if path != "Cargo.lock":
                 raise SystemExit(f"{path} resolves forbidden package {name}")
@@ -3052,6 +3162,7 @@ def main(argv=None):
     check_retired_material_tokens()
     check_asset_classification()
     check_workspace_manifests()
+    check_temporal_boundaries()
     check_dw10_workspace_manifests()
     check_dw10_frozen_sources()
     check_gameplay_boundaries()

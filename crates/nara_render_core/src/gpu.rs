@@ -26,6 +26,16 @@ mod diagnostics;
 mod error;
 mod frame_buffer;
 mod frame_graph;
+mod fusion;
+mod reconstruction;
+mod transactions;
+pub use transactions::*;
+#[cfg(not(target_family = "wasm"))]
+pub mod external_upscaler;
+#[cfg(not(target_family = "wasm"))]
+pub use external_upscaler::NativeReconstructionDispatcher;
+pub use fusion::*;
+pub use reconstruction::*;
 mod hiz;
 pub mod mesh_asset;
 mod msaa;

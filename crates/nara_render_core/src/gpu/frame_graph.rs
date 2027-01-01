@@ -38,7 +38,9 @@ pub use inspection::{
     RenderGraphResourceInfo,
 };
 mod effects;
+mod reconstruction;
 mod view;
+use reconstruction::ViewExtras;
 mod views;
 
 pub use bindings::{GraphPass, GraphTexture};
@@ -107,7 +109,12 @@ pub(super) enum FrameNode {
         keys_start: usize,
         scene: ResourceId,
     },
+    Reconstruct {
+        view: usize,
+        index: usize,
+    },
     ViewOverlay {
+        mask: Option<usize>,
         view: usize,
         overlay: usize,
         depth: bool,
@@ -133,6 +140,7 @@ pub(super) struct FrameDeclaration {
     output: ResourceId,
     composite_target: ResourceId,
     shared_transients: Vec<SharedTransient>,
+    extras: ViewExtras,
     view_keys: Vec<GraphResourceKey>,
     submission_textures: Vec<(GraphResourceKey, ResourceId)>,
     pub(super) history: Vec<HistoryGroup>,
@@ -163,7 +171,7 @@ impl FrameRequirements {
         let extent = packet
             .world_canvas()
             .map_or(packet.target().extent(), |canvas| canvas.extent());
-        let candidates = plan_effects(world, packet, extent, gpu, passes);
+        let candidates = plan_effects(world, frame, extent, gpu, passes);
         let target_consumers: Vec<_> = candidates
             .iter()
             .filter(|effect| effect.view.is_none())
@@ -275,6 +283,7 @@ impl FrameDeclaration {
         let DeclaredViews {
             mut graph,
             shared_transients,
+            extras,
             view_keys,
             submission_textures,
             history,
@@ -355,6 +364,7 @@ impl FrameDeclaration {
             output,
             composite_target,
             shared_transients,
+            extras,
             view_keys,
             submission_textures,
             history,
@@ -383,6 +393,7 @@ impl FrameDeclaration {
 struct DeclaredViews {
     graph: FrameGraph,
     shared_transients: Vec<SharedTransient>,
+    extras: ViewExtras,
     view_keys: Vec<GraphResourceKey>,
     submission_textures: Vec<(GraphResourceKey, ResourceId)>,
     scene: ResourceId,
@@ -456,6 +467,11 @@ impl GraphTextureHandle {
 
 /// Declares one view's graph nodes and the final attachments passed to its overlays.
 pub struct ViewGraph<'a> {
+    plan: super::ResolvedViewPlan,
+    extras: &'a mut ViewExtras,
+    reactive: Option<super::RegionTexture>,
+    pending_mask: Option<super::ReactiveMaskWrite>,
+    reconstruction: Option<super::ReconstructionSources>,
     graph: &'a mut FrameGraph,
     shared_transients: &'a mut Vec<SharedTransient>,
     shared_consumers: &'a [&'static str],

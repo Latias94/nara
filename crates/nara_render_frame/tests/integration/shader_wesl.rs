@@ -1,6 +1,41 @@
 use nara_render_frame::shader::*;
 
 #[test]
+fn region_abi_lowers_and_matches_two_u32_vectors() {
+    let source = r"
+import nara::core::region::{ImageRegionUniform, region_uv_from_display_uv, region_is_in_bounds, region_clamp_uv, region_clamp_texel};
+@group(0) @binding(0) var<uniform> region: ImageRegionUniform;
+@fragment fn test_region() -> @location(0) vec4f {
+    let uv = region_uv_from_display_uv(region, vec2f(0.5), vec2f(0.0));
+    if !region_is_in_bounds(region, uv) { discard; }
+    return vec4f(region_clamp_uv(region, uv), vec2f(region_clamp_texel(region, vec2i(-1))));
+}";
+    let wgsl = compile_wesl(
+        WeslSource::new("region.wesl", source),
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    let module = naga::front::wgsl::parse_str(&wgsl).unwrap();
+    let ty = module.global_variables.iter().next().unwrap().1.ty;
+    let naga::TypeInner::Struct { members, span } = &module.types[ty].inner else {
+        panic!()
+    };
+    assert_eq!(*span, 32);
+    assert_eq!(members.len(), 2);
+    for (member, (name, offset)) in members.iter().zip([("active_rect", 0), ("allocation", 16)]) {
+        assert_eq!(member.name.as_deref(), Some(name));
+        assert_eq!(member.offset, offset);
+        assert!(matches!(
+            module.types[member.ty].inner,
+            naga::TypeInner::Vector {
+                size: naga::VectorSize::Quad,
+                scalar: naga::Scalar::U32
+            }
+        ));
+    }
+}
+
+#[test]
 fn imports_engine_and_project_modules_with_conditional_translation() {
     let source = r"
 // @publish import in a comment is ordinary text.

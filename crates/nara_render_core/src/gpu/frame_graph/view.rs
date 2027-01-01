@@ -277,6 +277,15 @@ impl ViewGraph<'_> {
         reads: &[ResourceId],
         writes: &[ResourceId],
     ) {
+        if let Some(mask) = self.pending_mask
+            && writes.contains(&mask.output().texture.resource)
+        {
+            self.invalid_bindings |= mask
+                .previous()
+                .is_some_and(|p| !reads.contains(&p.texture.resource));
+            self.reactive = Some(mask.output());
+            self.pending_mask = None;
+        }
         for entry in &mut *self.shared_transients {
             if let Some(resource) = writes
                 .iter()
@@ -312,22 +321,36 @@ impl ViewGraph<'_> {
         overlay: usize,
         id: PassId,
         scratch: &[PooledTextureDescriptor],
-    ) {
+        reactive: bool,
+    ) -> Result<(), WgpuRenderError> {
         let next = self.graph.next_version(self.color);
         let mut writes = vec![next];
-        let reads = [self.color, self.depth.unwrap_or(self.color)];
+        let mut reads = vec![self.color];
+        reads.extend(self.depth);
         append_overlay_scratch(self.graph, &mut writes, scratch);
+        let mask = if reactive {
+            let write = self.reactive_mask_write()?;
+            reads.extend(write.previous().map(|p| p.texture.resource));
+            writes.push(write.output().texture.resource);
+            let index = self.extras.overlays.len();
+            self.extras.overlays.push(write);
+            Some(index)
+        } else {
+            None
+        };
         self.append(
             id,
             FrameNode::ViewOverlay {
+                mask,
                 view: self.view,
                 overlay,
                 depth: self.depth.is_some(),
             },
-            &reads[..1 + usize::from(self.depth.is_some())],
+            &reads,
             &writes,
         );
         self.color = next;
+        Ok(())
     }
 }
 
