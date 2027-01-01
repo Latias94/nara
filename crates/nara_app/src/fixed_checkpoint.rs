@@ -25,6 +25,10 @@ pub enum FixedCheckpointError {
     ActiveFrame,
     #[error("the fixed timeline checkpoint belongs to another world")]
     WrongWorld,
+    #[error("fixed timeline registrations changed after capture")]
+    RegistrationsChanged,
+    #[error("fixed timeline restore requires a live runtime with no pending stop")]
+    RuntimeUnavailable,
     #[error("the rollback message buffer for {message} is missing")]
     MissingMessageBuffer { message: &'static str },
     #[error("fixed checkpoint could not capture component {component}: {reason}")]
@@ -221,6 +225,7 @@ struct LocalTimeSnapshot {
 /// The driver must preserve entity lifetimes and checkpoint any other gameplay state.
 pub struct FixedTimelineSnapshot {
     world: WorldId,
+    registration_generation: u64,
     clock: FixedClockSnapshot,
     local_time: LocalTimeSnapshot,
     resources: Vec<FixedRestore>,
@@ -230,6 +235,22 @@ pub struct FixedTimelineSnapshot {
 /// Present only during simulation-only drives. Host effects must stay outside these ticks.
 #[derive(Resource)]
 pub struct FixedSimulation(());
+
+struct SimulationGuard<'a>(&'a mut App);
+
+impl<'a> SimulationGuard<'a> {
+    fn enter(app: &'a mut App) -> Self {
+        let guard = Self(app);
+        guard.0.world.insert_resource(FixedSimulation(()));
+        guard
+    }
+}
+
+impl Drop for SimulationGuard<'_> {
+    fn drop(&mut self) {
+        self.0.world.remove_resource::<FixedSimulation>();
+    }
+}
 
 /// Monotonic counter incremented each time [`App::restore_fixed_timeline`] succeeds.
 ///
@@ -332,6 +353,7 @@ impl App {
                 tick: None,
                 events: Arc::default(),
             });
+            self.fixed_registration_generation += 1;
             self.rollback_messages.push(RollbackMessage {
                 id: std::any::TypeId::of::<M>(),
                 name: type_name::<M>(),
@@ -423,6 +445,13 @@ impl App {
         if self.checkpoint_tainted {
             return Err(FixedCheckpointError::TaintedWorld);
         }
+        let clock = self.capture_fixed_clock()?;
+        let settings = self.world.get_resource::<RuntimeTimeSettings>().ok_or(
+            FixedCheckpointError::ResourceCaptureFailed {
+                resource: type_name::<RuntimeTimeSettings>(),
+                reason: "missing resource",
+            },
+        )?;
         let mut resources = self
             .state_drivers
             .iter()
@@ -437,19 +466,14 @@ impl App {
             .values()
             .map(|descriptor| (descriptor.capture)(&self.world))
             .collect::<Result<Vec<_>, _>>()?;
-        let settings = self.world.get_resource::<RuntimeTimeSettings>().ok_or(
-            FixedCheckpointError::ResourceCaptureFailed {
-                resource: type_name::<RuntimeTimeSettings>(),
-                reason: "missing resource",
-            },
-        )?;
         Ok(FixedTimelineSnapshot {
             local_time: LocalTimeSnapshot {
                 explicit_paused: settings.explicit_paused(),
                 time_scale: settings.time_scale(),
             },
             world: self.world.id(),
-            clock: self.capture_fixed_clock()?,
+            registration_generation: self.fixed_registration_generation,
+            clock,
             resources,
             components,
         })
@@ -462,8 +486,8 @@ impl App {
     /// [`FixedEventLog`] by tick. The system-local cursors of ordinary `MessageReader`s keep
     /// their forward-only semantics, including when a message is produced again on replay.
     /// State resources equal to the checkpoint keep their Bevy change ticks. Missing
-    /// registered rollback message buffers and post-checkpoint despawned owners are rejected
-    /// before any changes are made; a mid-restore failure taints the world against future restores.
+    /// registered rollback message buffers, changed fixed registrations and despawned owners
+    /// are rejected before any changes. A mid-restore failure taints the world against future restores.
     pub fn restore_fixed_timeline(
         &mut self,
         snapshot: &FixedTimelineSnapshot,
@@ -473,6 +497,9 @@ impl App {
         }
         if snapshot.world != self.world.id() {
             return Err(FixedCheckpointError::WrongWorld);
+        }
+        if snapshot.registration_generation != self.fixed_registration_generation {
+            return Err(FixedCheckpointError::RegistrationsChanged);
         }
         self.check_rollback_message_buffers()?;
         self.capture_fixed_clock()?;
@@ -578,9 +605,9 @@ impl App {
         if !self.fixed_tick_admitted() {
             return self.blocked_fixed_outcome();
         }
-        self.world.insert_resource(FixedSimulation(()));
-        let result = self.drive_simulation_ticks(delta, steps);
-        self.world.remove_resource::<FixedSimulation>();
+        let result = SimulationGuard::enter(self)
+            .0
+            .drive_simulation_ticks(delta, steps);
         result.map_err(|error| {
             AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
         })
@@ -637,9 +664,10 @@ impl App {
         status.simulation_paused = blocked;
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::finish(&mut self.world, started_at);
-        *time::get_mut::<FixedTime>(&mut self.world)? = fixed;
+        let cleanup = time::get_mut::<FixedTime>(&mut self.world).map(|mut clock| *clock = fixed);
         self.world.clear_trackers();
         result?;
+        cleanup?;
         Ok(AppFrameOutcome { exit, status })
     }
 }

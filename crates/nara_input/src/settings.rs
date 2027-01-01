@@ -1,10 +1,10 @@
 //! One editable seat. Slots follow declaration order, including unbound entries.
 use crate::{CapturePolicy, PointerCalibration};
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt};
 
 use crate::{
     ActionContext, ActionId, ActionMapBindings, ActionMapDefinition, ActionMapError, ActionMaps,
-    BindingId, CalibrationError, DeviceCalibrationKey, DeviceCalibrationProfile,
+    BindingId, BindingRevision, CalibrationError, DeviceCalibrationKey, DeviceCalibrationProfile,
     DeviceCalibrations, GamepadAxis, GamepadButton, InputBinding, InputCapture, InputCaptureResult,
     InputSeatId, InputWindowId, KeyCode, RebindOverrides, RebindPolicy,
 };
@@ -189,7 +189,7 @@ impl std::error::Error for InputSettingsError {}
 pub struct InputSettingsModel {
     seat: InputSeatId,
     bindings: ActionMapBindings,
-    baseline: Option<Arc<()>>,
+    baseline: Option<BindingRevision>,
     capture_policy: CapturePolicy,
     gamepad: Option<DeviceCalibrationProfile>,
     pointer: Option<PointerCalibration>,
@@ -232,7 +232,7 @@ impl InputSettingsModel {
         Some(Self {
             seat,
             bindings: map.bindings_handle(),
-            baseline: Some(map.revision.clone()),
+            baseline: Some(map.generation),
             capture_policy: CapturePolicy::for_seat(maps, seat),
             gamepad: calibrations
                 .get(DeviceCalibrationKey::SeatGamepad(seat))
@@ -326,10 +326,8 @@ impl InputSettingsModel {
         calibrations: &mut DeviceCalibrations,
     ) -> Result<bool, InputSettingsError> {
         let map = maps.get_mut(self.seat);
-        if let Some(baseline) = &self.baseline
-            && !map
-                .as_ref()
-                .is_some_and(|live| Arc::ptr_eq(baseline, &live.revision))
+        if let Some(baseline) = self.baseline
+            && !map.as_ref().is_some_and(|live| baseline == live.generation)
         {
             self.session = None;
             return Err(InputSettingsError::StaleSeat(self.seat));
@@ -358,7 +356,7 @@ impl InputSettingsModel {
             map.replace_bindings(self.bindings.clone());
         }
         if self.baseline.is_some() {
-            self.baseline = Some(map.revision.clone());
+            self.baseline = Some(map.generation);
         }
         Ok(true)
     }
@@ -666,7 +664,7 @@ mod tests {
         maps.set_primary(map).unwrap();
         let mut profiles = DeviceCalibrations::default();
         let mut edit = InputSettingsModel::from_seat(seat, &maps, &profiles).unwrap();
-        let revision = maps.primary().unwrap().revision.clone();
+        let revision = maps.primary().unwrap().generation;
         let key = edit.rows()[0].key.clone();
         edit.set_stick_deadzone(0.2).unwrap();
         for all in [false, true] {
@@ -678,7 +676,8 @@ mod tests {
             }
             assert!(edit.session().is_none());
             edit.apply(&mut maps, &mut profiles).unwrap();
-            assert!(Arc::ptr_eq(&maps.primary().unwrap().revision, &revision));
+            assert_eq!(maps.primary().unwrap().generation, revision);
+            assert_eq!(edit.baseline, Some(revision));
             assert_eq!(
                 profiles
                     .resolve_for_seat(seat, crate::InputDeviceKind::Gamepad(1))

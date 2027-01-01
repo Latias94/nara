@@ -8,6 +8,11 @@ use std::sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
 };
+
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
 const TELEMETRY_HISTORY_CAP: usize = 240;
 const TELEMETRY_ATTEMPT_WINDOW: usize = 4096;
 
@@ -256,7 +261,7 @@ impl RuntimeTelemetry {
             && let Some(last) = self.last_present.replace(now)
         {
             frame.present_interval_ns =
-                Measurement::Measured(now.saturating_duration_since(last).as_nanos() as u64);
+                Measurement::Measured(duration_ns(now.saturating_duration_since(last)));
         }
         if frame != self.history[i] {
             self.history[i] = frame;
@@ -342,7 +347,7 @@ impl RuntimeTelemetry {
         });
     }
     pub(crate) fn finish(world: &mut World, start: Instant) {
-        let ns = start.elapsed().as_nanos() as u64;
+        let ns = duration_ns(start.elapsed());
         let entities = super::RuntimeBudgetSnapshot::from_world(world, 0, 0.).entity_count;
         let Some(mut t) = world.get_resource_mut::<Self>() else {
             return;
@@ -372,7 +377,9 @@ impl RuntimeTelemetry {
         self.expired_through.is_none_or(|end| tick > end)
     }
     pub(crate) fn step(world: &mut World) {
-        let tick = world.resource::<FixedTime>().tick();
+        let Some(tick) = world.get_resource::<FixedTime>().map(FixedTime::tick) else {
+            return;
+        };
         let Some(mut t) = world.get_resource_mut::<Self>() else {
             return;
         };
@@ -414,18 +421,17 @@ impl RuntimeTelemetry {
         }
     }
     pub(crate) fn end_step(world: &mut World, start: Instant) {
-        if let Some(mut t) = world.get_resource_mut::<Self>() {
-            t.current_step = 0;
-        }
-        if let Some(mut t) = world.get_resource_mut::<Self>()
-            && let Some(f) = t.history.current_mut()
-        {
+        let Some(mut t) = world.get_resource_mut::<Self>() else {
+            return;
+        };
+        t.current_step = 0;
+        if let Some(f) = t.history.current_mut() {
             f.fixed_sim_ns = Measurement::Measured(
                 f.fixed_sim_ns
                     .value()
                     .copied()
                     .unwrap_or_default()
-                    .saturating_add(start.elapsed().as_nanos() as u64),
+                    .saturating_add(duration_ns(start.elapsed())),
             );
         }
     }
@@ -486,7 +492,7 @@ impl Invocation {
     pub fn begin(&self, name_id: u32, flags: u32) -> Option<SpanGuard<'_>> {
         fn now() -> u64 {
             static ORIGIN: OnceLock<Instant> = OnceLock::new();
-            ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as u64
+            duration_ns(ORIGIN.get_or_init(Instant::now).elapsed())
         }
         self.pool
             .read()
@@ -790,4 +796,12 @@ mod regression {
         RuntimeTelemetry::finish(&mut world, Instant::now());
         assert_eq!(world.resource::<RuntimeTelemetry>().overflow_count, 0);
     }
+}
+
+#[test]
+fn telemetry_tolerates_missing_clocks_and_saturates_long_intervals() {
+    let mut world = World::new();
+    world.init_resource::<RuntimeTelemetry>();
+    RuntimeTelemetry::step(&mut world);
+    assert_eq!(duration_ns(std::time::Duration::MAX), u64::MAX);
 }

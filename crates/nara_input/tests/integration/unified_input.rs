@@ -165,7 +165,7 @@ fn standalone_capture_without_pending_and_virtual_pulses_straddle_the_fence() {
     maps.pop_context(token);
     assert_eq!(
         state
-            .capture_fixed_input(&maps, STEP, 1)
+            .capture_fixed_input(&maps, None, STEP, 1)
             .unwrap()
             .buffer_discards(),
         [A]
@@ -175,7 +175,7 @@ fn standalone_capture_without_pending_and_virtual_pulses_straddle_the_fence() {
     state.pulse(VirtualActionPulse::new(A, ActionId::new("during").unwrap()));
     maps.pop_context(t);
     state.pulse(VirtualActionPulse::new(A, ActionId::new("fresh").unwrap()));
-    let captured = state.capture_fixed_input(&maps, STEP * 2, 2).unwrap();
+    let captured = state.capture_fixed_input(&maps, None, STEP * 2, 2).unwrap();
     assert_eq!(captured.edges().len(), 1);
     assert_eq!(captured.edges()[0].action.as_str(), "fresh");
 }
@@ -740,7 +740,7 @@ fn retired_unbound_seat_fences_only_pre_close_pulses() {
         seat,
         ActionId::new("fresh").unwrap()
     )));
-    let captured = state.capture_fixed_input(&maps, STEP, 1).unwrap();
+    let captured = state.capture_fixed_input(&maps, None, STEP, 1).unwrap();
     assert_eq!(captured.edges().len(), 1);
     assert_eq!(captured.edges()[0].action.as_str(), "fresh");
 }
@@ -758,7 +758,7 @@ fn retired_local_modal_spares_other_unbound_seats() {
     }
     let token = maps.push_context(modal(other)).unwrap();
     assert!(maps.pop_context(token));
-    let captured = state.capture_fixed_input(&maps, STEP, 1).unwrap();
+    let captured = state.capture_fixed_input(&maps, None, STEP, 1).unwrap();
     assert_eq!(captured.edges().len(), 1);
     assert_eq!(captured.edges()[0].seat, B);
     assert!(!captured.buffer_discards().contains(&B));
@@ -780,7 +780,7 @@ fn global_modal_fences_unbound_seats_without_stack_entries() {
     assert!(state.pulse(pulse(InputSeatId::new(17))));
     assert!(maps.pop_context(token));
     assert!(state.pulse(pulse(InputSeatId::new(18))));
-    let captured = state.capture_fixed_input(&maps, STEP, 1).unwrap();
+    let captured = state.capture_fixed_input(&maps, None, STEP, 1).unwrap();
     assert_eq!(captured.edges().len(), 1);
     assert_eq!(captured.edges()[0].seat, InputSeatId::new(18));
 }
@@ -1072,7 +1072,7 @@ fn global_close_does_not_fence_an_already_unblocked_seat() {
     assert!(maps.pop_context(local));
     assert_eq!(
         state
-            .capture_fixed_input(&maps, STEP, 1)
+            .capture_fixed_input(&maps, None, STEP, 1)
             .unwrap()
             .edges()
             .len(),
@@ -1140,7 +1140,7 @@ fn retired_unmapped_seat_discards_buffered_press() {
         assert!(state.pulse(pulse()));
         assert_eq!(
             state
-                .capture_fixed_input(&maps, STEP, 1)
+                .capture_fixed_input(&maps, None, STEP, 1)
                 .unwrap()
                 .edges()
                 .len(),
@@ -1148,10 +1148,10 @@ fn retired_unmapped_seat_discards_buffered_press() {
         );
         cancel(&mut maps);
         state.invalidate_mappings(&maps);
-        let tick = state.capture_fixed_input(&maps, STEP * 2, 2).unwrap();
+        let tick = state.capture_fixed_input(&maps, None, STEP * 2, 2).unwrap();
         assert!(tick.buffer_discards().contains(&seat));
         assert!(state.pulse(pulse()));
-        let tick = state.capture_fixed_input(&maps, STEP * 3, 3).unwrap();
+        let tick = state.capture_fixed_input(&maps, None, STEP * 3, 3).unwrap();
         assert!(tick.buffer_discards().is_empty());
         assert_eq!(tick.edges().len(), 1);
     }
@@ -1267,15 +1267,57 @@ fn direct_fixed_capture_sees_buffered_seats_without_a_display_frame() {
         assert!(maps.pop_context(global));
         assert!(maps.pop_context(local));
         let captured = world.resource_scope(|world, mut live: nara_ecs::Mut<ActionState>| {
-            live.capture_fixed_input(world.resource::<ActionMaps>(), STEP, tick)
-                .unwrap()
+            live.capture_fixed_input(
+                world.resource::<ActionMaps>(),
+                world.get_resource::<ActionBuffer>(),
+                STEP,
+                tick,
+            )
+            .unwrap()
         });
         assert!(captured.buffer_discards().contains(&seat));
         assert!(!captured.buffer_discards().contains(&B));
         let next = world.resource_scope(|world, mut live: nara_ecs::Mut<ActionState>| {
-            live.capture_fixed_input(world.resource::<ActionMaps>(), STEP * 2, tick + 1)
-                .unwrap()
+            live.capture_fixed_input(
+                world.resource::<ActionMaps>(),
+                world.get_resource::<ActionBuffer>(),
+                STEP * 2,
+                tick + 1,
+            )
+            .unwrap()
         });
         assert!(next.buffer_discards().is_empty());
     }
+}
+
+#[test]
+fn standalone_capture_reads_only_the_supplied_buffer_without_consuming_it() {
+    let mut maps = ActionMaps::default();
+    let mut state = ActionState::default();
+    let mut first = ActionBuffer::default();
+    let mut second = ActionBuffer::default();
+    let other = InputSeatId::new(17);
+    first.record_for_seat(B, "jump", STEP);
+    second.record_for_seat(other, "jump", STEP);
+    // The global modal always fences the primary seat, even without a buffer.
+    for (tick, buffer, expected) in [
+        (1_u32, Some(&first), &[A, B][..]),
+        (2, None, &[A]),
+        (3, Some(&second), &[A, other]),
+    ] {
+        let token = maps
+            .push_context(InputContextLayer::new(
+                ActionContext::navigation(),
+                30,
+                ModalPolicy::BlockLower,
+            ))
+            .unwrap();
+        assert!(maps.pop_context(token));
+        let captured = state
+            .capture_fixed_input(&maps, buffer, STEP * tick, u64::from(tick))
+            .unwrap();
+        assert_eq!(captured.buffer_discards(), expected);
+    }
+    assert!(first.consume_for_seat(B, "jump"));
+    assert!(second.consume_for_seat(other, "jump"));
 }

@@ -821,7 +821,12 @@ impl RollbackWorldRunner {
         required::<ActionState>(world)?;
         Ok(
             world.resource_scope(|world, mut live: nara_ecs::Mut<ActionState>| {
-                live.capture_fixed_input(world.resource::<ActionMaps>(), elapsed, tick)
+                live.capture_fixed_input(
+                    world.resource::<ActionMaps>(),
+                    world.get_resource::<ActionBuffer>(),
+                    elapsed,
+                    tick,
+                )
             })?,
         )
     }

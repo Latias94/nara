@@ -2,7 +2,7 @@
 //! are in pixels, with the top-left pixel centered at (0.5, 0.5).
 use crate::{Field2d, TextureGenError as Error, TileDomain, WrapMode, pack::image, sdf};
 use nara_asset_formats::image::{ImageAsset, ImageColorSpace};
-use nara_core::{Color, Vec2};
+use nara_core::{Color, UVec2, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlendMode2d {
@@ -90,6 +90,9 @@ impl Canvas2d {
     }
 
     fn gradient(&mut self, a: Color, b: Color, parameter: impl Fn(Vec2) -> f32) {
+        if !finite_color(a) || !finite_color(b) {
+            return;
+        }
         self.fill_fn(|x, y| {
             let t = parameter(center(x, y)).clamp(0., 1.);
             let mix = |a: f32, b: f32| a * (1. - t) + b * t;
@@ -98,12 +101,19 @@ impl Canvas2d {
     }
 
     pub fn fill_gradient_linear(&mut self, start: Vec2, end: Vec2, a: Color, b: Color) {
+        if !start.is_finite() || !end.is_finite() {
+            return;
+        }
         self.gradient(a, b, |p| sdf::project_segment(p, start, end).t);
     }
 
     pub fn fill_gradient_radial(&mut self, origin: Vec2, radius: f32, a: Color, b: Color) {
+        if !origin.is_finite() || !radius.is_finite() || radius <= 0. {
+            return;
+        }
         self.gradient(a, b, |p| {
-            (p - origin).length() / radius.max(f32::MIN_POSITIVE)
+            let delta = p.as_dvec2() - origin.as_dvec2();
+            (delta.x.hypot(delta.y) / f64::from(radius)) as f32
         });
     }
 
@@ -162,10 +172,10 @@ impl Canvas2d {
         Ok(())
     }
 
-    fn draw(&mut self, min: Vec2, max: Vec2, color: Color, distance: impl Fn(Vec2) -> f32) {
+    fn draw(&mut self, min: UVec2, max: UVec2, color: Color, distance: impl Fn(Vec2) -> f32) {
         let w = self.width();
-        for y in min.y.floor() as u32..(max.y.ceil() as u32).min(self.height()) {
-            for x in min.x.floor() as u32..(max.x.ceil() as u32).min(w) {
+        for y in min.y..max.y.min(self.height()) {
+            for x in min.x..max.x.min(w) {
                 let p = &mut self.pixels[(y * w + x) as usize];
                 *p = BlendMode2d::Normal.blend(*p, covered(color, distance(center(x, y))));
             }
@@ -173,20 +183,44 @@ impl Canvas2d {
     }
 
     pub fn draw_rect(&mut self, min: Vec2, max: Vec2, color: Color) {
-        self.draw(min, max, color, |p| {
-            sdf::sd_box(p - (max + min) * 0.5, (max - min) * 0.5)
+        if !min.is_finite()
+            || !max.is_finite()
+            || min.x >= max.x
+            || min.y >= max.y
+            || !finite_color(color)
+        {
+            return;
+        }
+        self.draw(min.floor().as_uvec2(), max.ceil().as_uvec2(), color, |p| {
+            let q = (min - p).max(p - max);
+            q.max(Vec2::ZERO).length() + q.max_element().min(0.)
         });
     }
 
     pub fn draw_disc(&mut self, origin: Vec2, radius: f32, color: Color) {
-        let r = Vec2::splat(radius);
-        self.draw(origin - r, origin + r, color, |p| {
-            sdf::sd_circle(p - origin, radius)
+        if !origin.is_finite() || !radius.is_finite() || radius <= 0. || !finite_color(color) {
+            return;
+        }
+        let origin = origin.as_dvec2();
+        let radius = f64::from(radius);
+        let min = (origin - radius).floor().as_uvec2();
+        let max = (origin + radius).ceil().as_uvec2();
+        self.draw(min, max, color, |p| {
+            let delta = p.as_dvec2() - origin;
+            (delta.x.hypot(delta.y) - radius) as f32
         });
     }
 
     pub fn draw_line_aa(&mut self, a: Vec2, b: Vec2, width: f32, color: Color) {
         let w = self.width();
+        if !a.is_finite()
+            || !b.is_finite()
+            || !width.is_finite()
+            || width <= 0.
+            || !finite_color(color)
+        {
+            return;
+        }
         capsule_pixels(a, b, width, w, self.height(), |x, y| {
             let d = sdf::sd_capsule(center(x, y), a, b, width * 0.5);
             let p = &mut self.pixels[(y * w + x) as usize];
@@ -197,6 +231,10 @@ impl Canvas2d {
     pub fn into_image_asset(self, color_space: ImageColorSpace) -> Result<ImageAsset, Error> {
         image(self.domain, color_space, |i| self.pixels[i])
     }
+}
+
+fn finite_color(color: Color) -> bool {
+    color.to_array().into_iter().all(f32::is_finite)
 }
 
 fn center(x: u32, y: u32) -> Vec2 {
@@ -252,9 +290,9 @@ fn scanlines_match_capsule_and_scale_with_length() {
             let mut expected = Canvas2d::new(32, 32).unwrap();
             actual.draw_line_aa(a, b, width, Color::WHITE);
             let r = Vec2::splat(width * 0.5);
-            expected.draw(a.min(b) - r, a.max(b) + r, Color::WHITE, |p| {
-                sdf::sd_capsule(p, a, b, r.x)
-            });
+            let min = (a.min(b) - r).floor().as_uvec2();
+            let max = (a.max(b) + r).ceil().as_uvec2();
+            expected.draw(min, max, Color::WHITE, |p| sdf::sd_capsule(p, a, b, r.x));
             assert_eq!(actual.pixels, expected.pixels);
         }
     }
@@ -284,4 +322,33 @@ fn extreme_lines_and_gradients_share_pixel_center_projection() {
     assert_eq!(canvas.pixels(), [Color::RED]);
     canvas.fill_gradient_linear(Vec2::ZERO, Vec2::X * 1e-20, Color::RED, Color::BLUE);
     assert_eq!(canvas.pixels(), [Color::BLUE]);
+}
+
+#[test]
+fn invalid_primitives_leave_every_pixel_untouched() {
+    let mut canvas = Canvas2d::new(4, 4).unwrap();
+    let p = Vec2::splat(1.5);
+    for size in [-0.1, 0., f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        canvas.draw_line_aa(p, p + Vec2::X, size, Color::WHITE);
+        canvas.draw_disc(p, size, Color::WHITE);
+        canvas.draw_rect(p, p + Vec2::new(size, 1.), Color::WHITE);
+        canvas.draw_rect(p, p + Vec2::new(1., size), Color::WHITE);
+        canvas.fill_gradient_radial(p, size, Color::RED, Color::BLUE);
+    }
+    canvas.draw_line_aa(Vec2::NAN, p, 2., Color::WHITE);
+    canvas.draw_disc(Vec2::NAN, 2., Color::WHITE);
+    assert!(canvas.pixels().iter().all(|&c| c == Color::TRANSPARENT));
+}
+
+#[test]
+fn distant_edges_and_radial_origins_preserve_coverage() {
+    for left in [-1e8, -3e38] {
+        let mut canvas = Canvas2d::new(12, 1).unwrap();
+        canvas.draw_rect(Vec2::new(left, 0.), Vec2::new(10., 1.), Color::WHITE);
+        assert_eq!(&canvas.pixels()[..10], &[Color::WHITE; 10]);
+        assert_eq!(&canvas.pixels()[10..], &[Color::TRANSPARENT; 2]);
+    }
+    let mut canvas = Canvas2d::new(1, 1).unwrap();
+    canvas.fill_gradient_radial(Vec2::new(1.85e19, 0.), 3.7e19, Color::BLACK, Color::WHITE);
+    assert_eq!(canvas.pixels(), [Color::rgb(0.5, 0.5, 0.5)]);
 }

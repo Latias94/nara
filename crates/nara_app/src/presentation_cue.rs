@@ -387,8 +387,12 @@ impl<P: PresentationCue, B> PresentationCueReconciler<P, B> {
                         } else {
                             ReuseExisting
                         };
-                        presenter.correct(action, &entry.cue, entry.binding.as_mut());
                         entry.removed = false;
+                        if !(entry.needs_admission()
+                            && entry.cue.policy() == CueConfirmationPolicy::Speculative)
+                        {
+                            presenter.correct(action, &entry.cue, entry.binding.as_mut());
+                        }
                     }
                     entry
                 }

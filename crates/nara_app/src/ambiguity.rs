@@ -160,7 +160,8 @@ impl App {
         let missing = || ScheduleInspectionError::MissingSchedule {
             schedule: format!("{label:?}"),
         };
-        if self.get_schedule(label).ok_or_else(missing)?.is_changed() {
+        let schedule = self.get_schedule(label).ok_or_else(missing)?;
+        if !execution::ScheduleExecution::is_prepared(schedule) {
             self.prepare_schedule(label);
         }
         self.world

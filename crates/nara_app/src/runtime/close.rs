@@ -240,7 +240,7 @@ pub enum RuntimeCandidateRetirementState {
 enum CloseState {
     #[default]
     Open,
-    Closing(Instant),
+    Closing(Option<Instant>),
     Incomplete,
     Closed,
 }
@@ -296,7 +296,7 @@ impl Close {
     pub(crate) fn begin(&mut self) {
         if matches!(self.state, CloseState::Open | CloseState::Incomplete) {
             let now = Instant::now();
-            self.state = CloseState::Closing(now.checked_add(self.policy.timeout()).unwrap_or(now));
+            self.state = CloseState::Closing(now.checked_add(self.policy.timeout()));
             self.observe_pending();
         }
     }
@@ -382,7 +382,7 @@ impl Close {
         self.observe_pending();
         if self.evidence.pending.is_empty() {
             self.state = CloseState::Closed;
-        } else if Instant::now() >= deadline {
+        } else if deadline.is_some_and(|limit| Instant::now() >= limit) {
             if !self
                 .evidence
                 .causes
@@ -416,9 +416,42 @@ impl Close {
         self.drive(world, plugins);
         #[cfg(not(target_arch = "wasm32"))]
         while let CloseState::Closing(deadline) = self.state {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.map_or(Duration::MAX, |limit| {
+                limit.saturating_duration_since(Instant::now())
+            });
             std::thread::sleep(remaining.min(Duration::from_millis(1)));
             self.drive(world, plugins);
         }
     }
+}
+
+#[test]
+fn overflowing_timeout_leaves_pending_work_pollable() {
+    struct Pending;
+    impl RuntimeCloseParticipant for Pending {
+        fn begin_close(
+            &mut self,
+            _: &mut RuntimeCloseContext<'_>,
+        ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
+            Ok(RuntimeCloseProgress::Pending)
+        }
+        fn poll_close(
+            &mut self,
+            _: &mut RuntimeCloseContext<'_>,
+        ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
+            Ok(RuntimeCloseProgress::Pending)
+        }
+    }
+    let mut close = Close {
+        policy: RuntimeClosePolicy::new(Duration::MAX),
+        ..Default::default()
+    };
+    close
+        .register(RuntimeCloseParticipantId::new("test.pending"), Pending)
+        .unwrap();
+    close.begin();
+    close.drive(&mut World::new(), &[]);
+    assert_eq!(close.state(), RuntimeCandidateRetirementState::Retiring);
+    assert!(close.evidence.causes().is_empty());
+    assert_eq!(close.evidence.pending_participants().len(), 1);
 }

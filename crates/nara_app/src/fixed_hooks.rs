@@ -1,9 +1,14 @@
 //! Plugin-owned checkpoints for fixed systems whose concrete types cannot be linked by a driver.
 use crate::{App, FixedCheckpointError, PluginId};
-use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::component::Mutable};
+use nara_ecs::{
+    Component, Entity, Resource, World,
+    bevy_ecs::{component::Mutable, world::WorldId},
+};
 use std::{
-    any::{TypeId, type_name},
-    collections::{BTreeMap, HashMap, btree_map::Entry},
+    any::{Any, TypeId, type_name},
+    cell::RefCell,
+    collections::{HashMap, btree_map::Entry},
+    sync::Arc,
     time::Duration,
 };
 
@@ -394,28 +399,52 @@ fn owners<T: FixedCheckpoint>(world: &World) -> impl Iterator<Item = (Entity, &T
         })
 }
 
+type SavedRows<T> = Arc<[(Entity, T)]>;
+
+// Public capture hooks receive only a world and owner IDs. Share the immutable
+// verification rows with the standard restore helper for this synchronous call.
+// Custom projections and calls on other worlds retain their own capture semantics.
+thread_local! {
+    static CAPTURE_ROWS: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
+}
+
+struct CaptureScope(Option<Box<dyn Any>>);
+
+impl Drop for CaptureScope {
+    fn drop(&mut self) {
+        CAPTURE_ROWS.set(self.0.take());
+    }
+}
+
 fn capture<T: FixedCheckpoint>(
     world: &World,
 ) -> Result<FixedComponentSnapshot, FixedCheckpointError> {
     let mut saved: Vec<_> = owners::<T>(world).map(|(entity, _)| entity).collect();
     saved.sort_unstable();
-    let captured = T::try_capture_components(world, &saved)?;
-    // Restore hooks are opaque and may capture a custom projection. Retain
-    // the original rows for the independent, read-only comparison after Finalize.
-    let expected: Vec<_> = saved
+    let expected: SavedRows<T> = saved
         .iter()
         .map(|&entity| {
-            let value = world.get::<T>(entity).expect("captured fixed owner");
-            (entity, value.clone())
+            (
+                entity,
+                world
+                    .get::<T>(entity)
+                    .expect("captured fixed owner")
+                    .clone(),
+            )
         })
         .collect();
+    let captured = {
+        let rows = Box::new((world.id(), Arc::clone(&expected)));
+        let _scope = CaptureScope(CAPTURE_ROWS.replace(Some(rows)));
+        T::try_capture_components(world, &saved)?
+    };
     Ok(FixedComponentSnapshot {
         component_name: type_name::<T>(),
         preflight: captured.preflight,
         restore: captured.restore,
         owners: saved,
         verify_restored: Box::new(move |world, _| {
-            for (entity, saved) in &expected {
+            for (entity, saved) in expected.iter() {
                 let valid = match world.get::<T>(*entity) {
                     Some(value) => {
                         value.fixed_in_world(world, *entity) && value.same_fixed_state(saved)
@@ -458,14 +487,25 @@ pub fn capture_fixed_components_with_related<T: FixedCheckpoint>(
     owners: &[Entity],
     related: FixedComponentRestore,
 ) -> FixedComponentRestore {
-    let rows: BTreeMap<_, _> = owners
-        .iter()
-        .filter_map(|&entity| Some((entity, world.get::<T>(entity)?.clone())))
-        .collect();
+    let rows = CAPTURE_ROWS
+        .with_borrow(|active| {
+            let (id, rows) = active.as_ref()?.downcast_ref::<(WorldId, SavedRows<T>)>()?;
+            (*id == world.id() && rows.iter().map(|(entity, _)| entity).eq(owners))
+                .then(|| Arc::clone(rows))
+        })
+        .unwrap_or_else(|| {
+            // Standalone callers may provide unsorted or repeated IDs.
+            let mut ids = owners.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.into_iter()
+                .filter_map(|entity| Some((entity, world.get::<T>(entity)?.clone())))
+                .collect()
+        });
     Box::new(move |world, phase, extra_owners| {
         match phase {
             FixedRestorePhase::Write => {
-                for (&entity, saved) in &rows {
+                for &(entity, ref saved) in rows.iter() {
                     if let Some(current) = world.get::<T>(entity) {
                         if !current.same_fixed_state(saved)
                             && let Some(mut current) = world.get_mut::<T>(entity)
@@ -482,7 +522,11 @@ pub fn capture_fixed_components_with_related<T: FixedCheckpoint>(
             FixedRestorePhase::Prune => {
                 // Collect after the write phase to include Bevy's implicit insertions.
                 let mut extra: Vec<_> = self::owners::<T>(world)
-                    .filter_map(|(entity, _)| (!rows.contains_key(&entity)).then_some(entity))
+                    .filter_map(|(entity, _)| {
+                        rows.binary_search_by_key(&entity, |row| row.0)
+                            .is_err()
+                            .then_some(entity)
+                    })
                     .collect();
                 extra.sort_unstable();
                 for entity in extra {
@@ -712,6 +756,7 @@ impl App {
             }
             Entry::Vacant(slot) => {
                 slot.insert(descriptor);
+                self.fixed_registration_generation += 1;
                 self.bump_configuration();
             }
         }

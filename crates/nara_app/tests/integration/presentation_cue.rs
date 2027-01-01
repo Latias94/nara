@@ -217,7 +217,14 @@ fn revoking_an_unstarted_binding_allows_fresh_admission() {
         assert_eq!(h.state(a.key()), Some(expected));
         assert_eq!(h.physical_starts(a.key()), 0);
     }
-    assert_eq!(out.actions.last(), Some(&(1, AdmitSpeculative)));
+    assert_eq!(
+        out.actions,
+        [
+            (1, AdmitSpeculative),
+            (1, CancelGraceFade),
+            (1, AdmitSpeculative)
+        ]
+    );
 }
 
 #[derive(Default)]
