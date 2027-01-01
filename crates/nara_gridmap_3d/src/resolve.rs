@@ -87,7 +87,65 @@ pub struct RuleTile {
     pub target: PaletteId,
     pub yaw: Yaw4,
 }
-impl GridResolver for RuleTileResolver {
+// At most 4,194,304 mask tests, independent of the number of resolved cells.
+pub(crate) const MAX_FACE_RULES: usize = 65_536;
+type FaceTable = [Option<(PaletteId, GridOrientation)>; 64];
+
+/// Immutable six-face lookup tables. Only the authored declarations are serialized.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledFaceRules {
+    declarations: Vec<RuleTile>,
+    tables: BTreeMap<u16, Box<FaceTable>>,
+}
+impl CompiledFaceRules {
+    pub(crate) fn declarations(&self) -> &[RuleTile] {
+        &self.declarations
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.declarations.is_empty()
+    }
+}
+fn validate_face_target(palette: &GridCellPalette, target: PaletteId) -> Result<(), E> {
+    if palette.topology() != GridTopology::Cube {
+        return Err(E::UnsupportedTopology);
+    }
+    if !palette.get(target).is_some_and(|entry| {
+        entry.footprint == [1; 3] && matches!(entry.visual, VisualRepr::ProceduralBlock { .. })
+    }) {
+        return Err(E::InvalidEntry(target.get()));
+    }
+    Ok(())
+}
+impl RuleTileResolver {
+    /// Compile up to 65,536 declarations for direct use with a resolver context.
+    /// Maps perform this step automatically in [`GridMap3d::set_rules`].
+    pub fn compile_faces(self, palette: &GridCellPalette) -> Result<CompiledFaceRules, E> {
+        if self.rules.len() > MAX_FACE_RULES {
+            return Err(E::EditBudgetExceeded);
+        }
+        let mut tables = BTreeMap::new();
+        for r in &self.rules {
+            if (r.required | r.forbidden) > 63 || r.required & r.forbidden != 0 {
+                return Err(E::InvalidEntry(r.target.get()));
+            }
+            validate_face_target(palette, r.target)?;
+            let table = tables
+                .entry(r.ruleset_id)
+                .or_insert_with(|| Box::new([None; 64]));
+            for (bits, output) in table.iter_mut().enumerate() {
+                let bits = bits as u8;
+                if bits & r.required == r.required && bits & r.forbidden == 0 {
+                    output.get_or_insert((r.target, GridOrientation::from_yaw4(r.yaw)));
+                }
+            }
+        }
+        Ok(CompiledFaceRules {
+            declarations: self.rules,
+            tables,
+        })
+    }
+}
+impl GridResolver for CompiledFaceRules {
     fn resolve_cell(&self, ctx: &ResolverContext<'_>, p: P) -> ResolvedCell {
         let original = ctx.authored(p);
         let Some(mut a) = original.anchor() else {
@@ -98,27 +156,27 @@ impl GridResolver for RuleTileResolver {
         else {
             return original;
         };
-        let mut bits = 0;
+        let Some(table) = self.tables.get(&ruleset_id) else {
+            return original;
+        };
+        let mut bits = 0usize;
         for f in CubeFace::ALL {
             if p.neighbor(f).and_then(|q| ctx.map.cell(q)).is_some() {
                 bits |= 1 << f as u8
             }
         }
-        for rule in &self.rules {
-            if rule.ruleset_id == ruleset_id
-                && bits & rule.required == rule.required
-                && bits & rule.forbidden == 0
-                && validate_target(ctx.palette(), rule.target).is_ok()
-            {
-                a.value.palette_id = rule.target;
-                a.value.orientation = GridOrientation::from_yaw4(rule.yaw);
-                return ResolvedCell::Occupied {
-                    anchor: a,
-                    local: [0; 3],
-                };
-            }
+        let Some((target, orientation)) = table[bits] else {
+            return original;
+        };
+        if validate_face_target(ctx.palette(), target).is_err() {
+            return original;
         }
-        original
+        a.value.palette_id = target;
+        a.value.orientation = orientation;
+        ResolvedCell::Occupied {
+            anchor: a,
+            local: [0; 3],
+        }
     }
 }
 impl GridMap3d {
@@ -126,16 +184,7 @@ impl GridMap3d {
         if self.topology != GridTopology::Cube {
             return Err(E::UnsupportedTopology);
         }
-        for r in &rules.rules {
-            if (r.required | r.forbidden) > 63
-                || r.required & r.forbidden != 0
-                || !self.palette.get(r.target).is_some_and(|e| {
-                    e.footprint == [1; 3] && matches!(e.visual, VisualRepr::ProceduralBlock { .. })
-                })
-            {
-                return Err(E::InvalidEntry(r.target.get()));
-            }
-        }
+        let rules = rules.compile_faces(&self.palette)?;
         self.rules_revision = crate::map::next(self.rules_revision)?;
         self.rules = rules;
         for ch in self.chunks.values_mut() {
@@ -397,7 +446,7 @@ impl ResolvedChunkSnapshot {
             rollback_epoch: map.rollback_epoch,
             palette_revision: map.palette_revision,
             rules_revision: map.rules_revision,
-            rules: RuleTileResolver::default(),
+            rules: CompiledFaceRules::default(),
         };
         let ctx = map.resolver_context();
         for offset in P::new(-1, -1, -1).through(P::new(16, 16, 16)) {

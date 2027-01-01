@@ -586,3 +586,153 @@ fn changing_only_the_floor_slice_republishes_terrain_and_kits() {
         );
     }
 }
+
+#[test]
+fn oversized_kit_region_preserves_negative_pivot() {
+    for edge in [0, u32::MAX] {
+        let mut app = app();
+        let mut grid = map();
+        put(&mut grid, -1, 3, false);
+        app.world_mut().unwrap().spawn((
+            grid,
+            GridMapRenderConfig {
+                region_chunks: edge,
+                ..Default::default()
+            },
+        ));
+        let w = frame(&mut app);
+        let (multi, global) = w
+            .query::<(&MultiMesh3d, &GlobalTransform)>()
+            .single(w)
+            .unwrap();
+        assert_eq!(
+            (global.affine() * multi.instances.as_slice()[0].transform)
+                .translation
+                .x,
+            -0.375
+        );
+    }
+}
+
+#[test]
+fn failed_chunk_does_not_starve_frame_budget() {
+    let mut app = app();
+    let mut grid = map();
+    grid.insert_palette_entry(GridPaletteEntry::new(
+        id(5),
+        "stairs",
+        GridBlockShape::Stairs { steps: 255 },
+    ))
+    .unwrap();
+    GridMap3dPatch::new()
+        .fill_box(
+            &grid,
+            P::default(),
+            P::new(15, 2, 15),
+            GridCellValue::new(id(5)),
+        )
+        .unwrap()
+        .apply(&mut grid)
+        .unwrap();
+    put(&mut grid, 48, 1, false);
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            grid,
+            GridMapRenderConfig {
+                max_chunks_per_frame: 1,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let w = frame(&mut app);
+    assert!(matches!(
+        w.resource::<GridMapRenderHydrator>()
+            .error(owner, C::default()),
+        Some(GridMap3dError::BakeBudgetExceeded(_))
+    ));
+    assert!(proxies(w).is_empty());
+    // An unrelated edit refreshes the queue without changing the failed token.
+    put(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 96, 1, false);
+    let w = frame(&mut app);
+    assert_eq!(proxies(w).len(), 1);
+    assert!(
+        w.resource::<GridMapRenderHydrator>()
+            .error(owner, C::default())
+            .is_some()
+    );
+    GridMap3dPatch::new()
+        .clear_box(
+            w.get::<GridMap3d>(owner).unwrap(),
+            P::default(),
+            P::new(15, 2, 15),
+        )
+        .unwrap()
+        .apply(&mut w.get_mut::<GridMap3d>(owner).unwrap())
+        .unwrap();
+    put(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 0, 1, false);
+    let w = frame(&mut app);
+    assert!(
+        w.resource::<GridMapRenderHydrator>()
+            .error(owner, C::default())
+            .is_none()
+    );
+    assert_eq!(proxies(w).len(), 2);
+}
+
+#[test]
+fn hex_kit_non_power_of_two_region_at_negative_coordinate_limit() {
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        for edge in [3, 5, 1023] {
+            let mut app = app();
+            let mut palette = GridCellPalette::for_topology(topology);
+            let mut entry = map().palette().get(id(3)).unwrap().clone();
+            if let VisualRepr::KitMesh { pivot_offset, .. } = &mut entry.visual {
+                *pivot_offset = Vec3::ZERO;
+            }
+            palette.insert(entry).unwrap();
+            let mut grid = GridMap3d::new(Vec3::ONE, topology, palette).unwrap();
+            let anchor = P::new(i32::MIN + 8, 0, 0);
+            put(&mut grid, anchor.x, 3, false);
+            app.world_mut().unwrap().spawn((
+                grid,
+                GridMapRenderConfig {
+                    region_chunks: edge,
+                    ..Default::default()
+                },
+            ));
+            let w = frame(&mut app);
+            let (proxy, multi, picks, origin) = w
+                .query::<(Entity, &MultiMesh3d, &GridKitPickMap, &Transform)>()
+                .single(w)
+                .unwrap();
+            assert!(origin.translation.is_finite());
+            let local = multi.instances.as_slice()[0].transform;
+            assert!(local.is_finite());
+            let relative = anchor.x.rem_euclid(edge as i32 * 16);
+            let [x, _, z] = topology
+                .local_origin(P::new(relative, 0, 0), Vec3::ONE)
+                .unwrap();
+            let absolute = i64::from(anchor.x) - i64::from(relative);
+            let expected = match topology {
+                GridTopology::HexPointyPrism => {
+                    Vec3::new((3f64.sqrt() * absolute as f64) as f32, 0., 0.)
+                }
+                GridTopology::HexFlatPrism => Vec3::new(
+                    (1.5 * absolute as f64) as f32,
+                    0.,
+                    (3f64.sqrt() * 0.5 * absolute as f64) as f32,
+                ),
+                GridTopology::Cube => unreachable!(),
+            };
+            assert_eq!(origin.translation, expected);
+            assert!((local.translation.x - x as f32).abs() < 0.002);
+            assert!((local.translation.z - z as f32).abs() < 0.002);
+            assert_eq!(
+                picks.resolve(proxy, picks.instances_revision, 0),
+                Some(anchor)
+            );
+        }
+    }
+}

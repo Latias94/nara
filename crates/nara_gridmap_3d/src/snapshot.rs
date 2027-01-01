@@ -128,16 +128,7 @@ impl GridMap3d {
         for d in P::new(-1, -1, -1).through(P::new(1, 1, 1)) {
             if let Some(q) = c.checked_add(d.array()) {
                 dependencies.insert(q);
-            }
-        }
-        for (a, span) in &self.spans.0 {
-            if span.iter().any(|q| {
-                q.array()
-                    .iter()
-                    .zip(c.array())
-                    .all(|(&x, y)| x.abs_diff(y) <= 1)
-            }) {
-                dependencies.insert(a.chunk_coord());
+                dependencies.extend(self.spans.owners(q).map(P::chunk_coord));
             }
         }
         for q in dependencies {

@@ -257,8 +257,7 @@ impl<'a> ActionSeat<'a> {
     }
 
     fn vector(&self, context: &str, action: &str) -> Vec2 {
-        if let Some(ActionValue::Axis2d(value)) = self.held(context, action).map(|held| held.value)
-        {
+        if let Some(ActionValue::Axis2d(value)) = self.active_value(context, action) {
             return value;
         }
         if action.len() > MAX_ACTION_IDENTIFIER_BYTES - 2 {

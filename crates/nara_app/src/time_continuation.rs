@@ -21,10 +21,8 @@ impl FrameTime {
         let fixed = *get::<FixedTime>(world)?;
         let completed = fixed.steps_this_frame;
         let (timestep, available, exact_step) = match fixed.active_frame {
-            Some(FixedFrame::Elapsed) if completed > 0 => {
-                let budget = fixed.max_steps_per_frame().saturating_sub(completed);
-                let pending = fixed.pending.as_nanos() / fixed.timestep.as_nanos();
-                (fixed.timestep, pending.min(u128::from(budget)) as u32, None)
+            Some(FixedFrame::Elapsed { admitted }) if completed > 0 => {
+                (fixed.timestep, admitted.saturating_sub(completed), None)
             }
             Some(FixedFrame::Exact { step, count }) if completed > 0 => {
                 (step, count.get().saturating_sub(completed), Some(step))

@@ -18,20 +18,30 @@ pub(super) fn populate(world: &mut World) {
             .iter(world)
             .next()
             .is_none()
-        || world
-            .query::<&GridMapColliders3d>()
-            .iter(world)
-            .next()
-            .is_some()
-        || !world
-            .query::<&GridMap3d>()
-            .iter(world)
-            .any(|m| m.occupied_chunks().next().is_some())
-        || !world
-            .resource::<PhysicsWorld3d>()
-            .committed_bodies()
-            .is_empty()
     {
+        return;
+    }
+    // ECS recipes can already exist before the solver's first publication.
+    let committed: BTreeSet<_> = world
+        .resource::<PhysicsWorld3d>()
+        .committed_bodies()
+        .into_iter()
+        .map(|body| body.entity)
+        .collect();
+    let needs_queries = world
+        .query::<(&GridMap3d, Option<&GridMapColliders3d>)>()
+        .iter(world)
+        .any(|(map, state)| {
+            map.occupied_chunks()
+                .any(|chunk| state.is_none_or(|state| state.committed(chunk).is_none()))
+                || state.is_some_and(|state| {
+                    state
+                        .slots
+                        .values()
+                        .any(|slot| slot.active.is_some() && !committed.contains(&slot.entity))
+                })
+        });
+    if !needs_queries {
         return;
     }
     sync_gridmap_colliders(world);

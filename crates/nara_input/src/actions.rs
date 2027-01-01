@@ -54,7 +54,11 @@ pub struct ActionState {
     paused_real_time: Duration,
     generations: BTreeMap<InputSeatId, crate::BindingRevision>,
     last_barrier: u64,
+    fixed_barrier: u64,
+    // Standalone capture submits presses to a buffer owned by the rollback driver.
+    submitted_seats: BTreeSet<InputSeatId>,
     restored: bool,
+    pub(crate) buffer_discards: Vec<InputSeatId>,
     suppressed: BTreeSet<(InputSeatId, Control)>,
 }
 
@@ -199,7 +203,12 @@ impl PendingFixedInput {
             };
             maps.get(seat).and_then(|map| map.pause_policy(context)) != Some(PausePolicy::Discard)
         });
-        for seat in maps.discarding_buffer_on_pause() {
+        self.discard_buffers(maps.discarding_buffer_on_pause());
+        self.relative_tail_open = false;
+    }
+
+    fn discard_buffers(&mut self, seats: impl IntoIterator<Item = InputSeatId>) {
+        for seat in seats {
             if self.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
                 && !self.buffer_discards.contains(&seat)
             {
@@ -208,7 +217,6 @@ impl PendingFixedInput {
             }
             self.buffer_discards.insert(seat);
         }
-        self.relative_tail_open = false;
     }
 }
 
@@ -298,12 +306,14 @@ impl ActionState {
                 })
                 .collect(),
             edges: self.edges.frame.clone(),
+            buffer_discards: self.buffer_discards.clone(),
             ..RecordedActions::default()
         }
     }
 
     pub(crate) fn load_recorded(&mut self, actions: &RecordedActions) {
         self.restored = true;
+        self.buffer_discards.clone_from(&actions.buffer_discards);
         self.held.clear();
         self.held
             .extend(actions.held.iter().map(|(seat, action, context, value)| {
@@ -337,17 +347,23 @@ impl ActionState {
         for edge in &actions.edges {
             self.edges.push(edge.clone());
         }
-        #[cfg(feature = "replay")]
-        if let Some(pending) = &mut self.edges.pending {
-            *pending = PendingFixedInput::default();
-            for edge in &actions.edges {
-                pending.push(PendingEvent::Edge(edge.clone()));
-            }
+    }
+
+    #[cfg(feature = "replay")]
+    pub(crate) fn load_live_snapshot(&mut self, actions: &RecordedActions) {
+        self.load_recorded(actions);
+        let pending = self.edges.pending.insert(PendingFixedInput::default());
+        pending
+            .buffer_discards
+            .extend(actions.buffer_discards.iter().copied());
+        for edge in &actions.edges {
+            pending.push(PendingEvent::Edge(edge.clone()));
         }
     }
 
     pub(crate) fn track_fixed_input(&mut self, live: bool) {
         self.restored = false;
+        self.buffer_discards.clear();
         if live {
             self.edges.pending.get_or_insert_default();
         } else {
@@ -790,6 +806,8 @@ struct Contribution {
     input: ActionValue,
     value: ActionValue,
     vector: Vec2,
+    // The old slot can already be replaced when the mapping is invalidated.
+    secondary_axis: Option<InputBinding>,
     timing: TriggerTiming,
     progress: f32,
     last_frame: u64,
@@ -803,6 +821,7 @@ impl Contribution {
             input: neutral,
             value: neutral,
             vector: Vec2::ZERO,
+            secondary_axis: None,
             timing: TriggerTiming::default(),
             progress: 0.0,
             last_frame: 0,

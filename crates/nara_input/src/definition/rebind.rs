@@ -186,7 +186,7 @@ impl ActionMapDefinition {
             edit(index, &mut binding, &mut slot);
             builder.bind_slot(binding, slot)?;
         }
-        builder.compile()
+        builder.compile_edit()
     }
 
     pub(crate) fn rebind_target(

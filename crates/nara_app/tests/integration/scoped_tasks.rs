@@ -47,6 +47,42 @@ mod queue {
         });
     }
 
+    #[test]
+    fn ready_output_panics_are_isolated_during_queue_cleanup() {
+        struct PanicOnDrop(mpsc::Sender<()>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                panic!("output drop");
+            }
+        }
+        for action in 0..4 {
+            let (tx, rx) = mpsc::channel();
+            let mut queue = ScopedTaskQueue::new();
+            let id = queue
+                .spawn_keyed(TaskPoolKind::Io, 1, |_| ready(PanicOnDrop(tx)))
+                .unwrap();
+            wait_for_ready(&mut queue, 1);
+            match action {
+                0 => assert!(queue.cancel(id)),
+                1 => {
+                    queue
+                        .spawn_keyed(TaskPoolKind::Io, 1, |_| pending())
+                        .unwrap();
+                }
+                2 => {
+                    assert_eq!(queue.invalidate_scope(), 1);
+                }
+                _ => {
+                    drop(queue);
+                    queue = ScopedTaskQueue::new();
+                }
+            }
+            assert_eq!(queue.ready_count(), 0);
+            assert_eq!(rx.try_recv(), Ok(()));
+        }
+    }
+
     struct PanicOnDrop {
         poll: fn() -> std::task::Poll<()>,
         events: mpsc::Sender<&'static str>,

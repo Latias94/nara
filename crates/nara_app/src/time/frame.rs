@@ -73,7 +73,7 @@ impl FrameTime {
             // Exact steps and display boundaries have explicit host semantics. Never
             // spend a resume allowance while a newly acquired policy pause is active.
             FrameDrive::BoundedResume { .. } if settings.paused() => {
-                fixed.reset_frame(FixedFrame::Elapsed);
+                fixed.reset_frame(FixedFrame::Elapsed { admitted: 0 });
                 (Duration::ZERO, 0, true, None)
             }
             FrameDrive::BoundedResume {
@@ -96,7 +96,7 @@ impl FrameTime {
                 (duration, count.get(), false, Some(step))
             }
             FrameDrive::DisplayBoundary { paused } => {
-                fixed.reset_frame(FixedFrame::Elapsed);
+                fixed.reset_frame(FixedFrame::Elapsed { admitted: 0 });
                 (Duration::ZERO, 0, paused, None)
             }
             FrameDrive::Presentation { paused } => {
@@ -121,7 +121,7 @@ impl FrameTime {
                 (virtual_delta, 0, effective_paused, None)
             }
             FrameDrive::Elapsed { paused } if paused || settings.paused() => {
-                fixed.reset_frame(FixedFrame::Elapsed);
+                fixed.reset_frame(FixedFrame::Elapsed { admitted: 0 });
                 (Duration::ZERO, 0, true, None)
             }
             FrameDrive::Elapsed { .. } => {
@@ -264,7 +264,7 @@ impl FrameTime {
         }
         if self.presentation {
             let mut render_fixed = self.fixed;
-            render_fixed.reset_frame(FixedFrame::Elapsed);
+            render_fixed.reset_frame(FixedFrame::Elapsed { admitted: 0 });
             render_fixed.active_frame = None;
             get_mut::<RenderTime>(world)?.update_from_fixed(&render_fixed);
         } else {
@@ -309,5 +309,54 @@ impl FrameTime {
         };
         *get_mut::<RuntimeFrameStatus>(world)? = status;
         Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_resume_continuation_keeps_the_admitted_step_limit() {
+        let mut app = crate::App::new();
+        let step = Duration::from_millis(10);
+        let mut fixed = FixedTime::new(step)
+            .unwrap()
+            .with_catch_up_policy(FixedCatchUpPolicy::PreserveDebt);
+        fixed.pending = Duration::from_millis(45);
+        assert_eq!(fixed.max_steps_per_frame(), 5);
+        app.world.insert_resource(fixed);
+        let resume = ResumeSimulationSettings {
+            policy: ResumeSimulationPolicy::BoundedCatchUp,
+            max_steps: NonZeroU32::new(2).unwrap(),
+            ..Default::default()
+        };
+        let mut report = ResumeSimulationReport {
+            policy: resume.policy,
+            ..Default::default()
+        };
+        let drive = report.admit(resume, &app.world, false).unwrap();
+        let mut frame = FrameTime::plan(&app.world, Duration::ZERO, drive).unwrap();
+        assert_eq!(frame.steps, 2);
+        frame.start(&mut app.world, Instant::now(), false).unwrap();
+        frame.advance_fixed(&mut app.world).unwrap();
+        assert!(matches!(
+            FrameTime::resume(&app.world, step, NonZeroU32::new(3).unwrap()),
+            Err(TimeFrameError::Fixed(FixedTimeError::InvalidFrameResume {
+                available: 1,
+                ..
+            }))
+        ));
+        let mut resumed = FrameTime::resume(&app.world, step, NonZeroU32::MIN).unwrap();
+        resumed.advance_fixed(&mut app.world).unwrap();
+        let status = resumed.settle(&mut app.world).unwrap();
+        assert_eq!(
+            (
+                status.fixed_steps,
+                status.fixed_debt,
+                status.fixed_remainder
+            ),
+            (2, step * 2, Duration::from_millis(5))
+        );
     }
 }

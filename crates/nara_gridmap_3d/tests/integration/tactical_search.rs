@@ -332,3 +332,59 @@ fn line_of_sight_respects_blocks_los_on_cube_and_hex() {
         P::new(3, 0, 0)
     );
 }
+
+#[test]
+fn tactical_budget_bounds_height_windows_and_preserves_failed_updates() {
+    let mut m = super::grid();
+    let mut deck = GridPaletteEntry::new(pid(10), "deck", GridBlockShape::Solid);
+    deck.solid_collider = false;
+    deck.walkable_nav = true;
+    m.insert_palette_entry(deck).unwrap();
+    GridMap3dPatch::new()
+        .fill_box(&m, P::default(), P::new(1, 63, 0), value(10))
+        .unwrap()
+        .apply(&mut m)
+        .unwrap();
+    let rules = TacticalRules {
+        max_step_up: 0,
+        max_drop_down: 0,
+        ..Default::default()
+    };
+    let mut budget = TacticalBuildBudget {
+        candidate_pairs: 128,
+        edges: 128,
+        ..Default::default()
+    };
+    let mut graph = TacticalGridGraph::try_build_from_map(&m, &rules, &mut budget).unwrap();
+    assert_eq!((budget.candidate_pairs, budget.edges), (0, 0));
+    let prior = graph.clone();
+    put(&mut m, &[P::new(0, 64, 0)], 10);
+    for mut budget in [
+        TacticalBuildBudget {
+            columns: 0,
+            ..Default::default()
+        },
+        TacticalBuildBudget {
+            floors: 1,
+            ..Default::default()
+        },
+        TacticalBuildBudget {
+            bytes: 1,
+            ..Default::default()
+        },
+        TacticalBuildBudget {
+            edges: 65,
+            ..Default::default()
+        },
+        TacticalBuildBudget {
+            candidate_pairs: 65,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            graph.try_update_dirty_columns(&m, &[ColumnCoord::default()], &rules, &mut budget),
+            Err(E::EditBudgetExceeded)
+        ));
+        assert_eq!(graph, prior);
+    }
+}

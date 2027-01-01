@@ -1,7 +1,10 @@
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nara_core::ByteLimit;
@@ -41,15 +44,19 @@ pub const MAX_SEAT_ACTION_MAPS: usize = 64;
 /// An unconfigured seat has no gameplay mapping. Raw button observations and UI routing remain
 /// independent of this policy. The default map occupies [`InputSeatId::PRIMARY`].
 #[derive(Debug, Resource)]
+#[component(on_insert = crate::buffer::attach_maps)]
 pub struct ActionMaps {
+    pub(crate) buffered: crate::buffer::BufferedSeats,
     pub(crate) routing_owner: crate::BindingRevision,
     maps: BTreeMap<InputSeatId, ActionMap>,
     pub(crate) input_block: Option<nara_app::SessionPauseMode>,
     stack: InputContextStack,
+    effective: EffectiveContexts,
     pub(crate) navigation: crate::navigation::NavigationBindings,
     pub(crate) barriers: BTreeMap<InputSeatId, InputCancellationBarrier>,
     context_revision: crate::BindingRevision,
-    pub(crate) retired_through: crate::BindingRevision,
+    global_modal: ModalFence,
+    retired: RetiredSeats,
     seat_revisions: BTreeMap<InputSeatId, crate::BindingRevision>,
 }
 
@@ -66,16 +73,19 @@ impl ActionMaps {
         let routing_owner = next_revision();
         Self {
             routing_owner,
+            buffered: Default::default(),
             input_block: None,
             maps: BTreeMap::from([(InputSeatId::PRIMARY, primary)]),
             stack: InputContextStack {
                 owner: routing_owner,
                 ..Default::default()
             },
+            effective: Default::default(),
             navigation: Default::default(),
             barriers: Default::default(),
             context_revision: Default::default(),
-            retired_through: Default::default(),
+            global_modal: Default::default(),
+            retired: Default::default(),
             seat_revisions: Default::default(),
         }
     }
@@ -146,7 +156,10 @@ impl ActionMaps {
     pub fn remove(&mut self, seat: InputSeatId) -> Option<ActionMap> {
         let mut removed = self.maps.remove(&seat)?;
         removed.routing.take();
-        self.seat_revisions.insert(seat, next_revision());
+        let removed_at = next_revision();
+        self.seat_revisions.insert(seat, removed_at);
+        self.retired
+            .record(seat, removed_at.0, self.global_modal.sequence);
         self.reclaim_inactive();
         Some(removed)
     }
@@ -443,6 +456,7 @@ struct Entry {
     layer: InputContextLayer,
     token: InputContextToken,
     lifetime: Arc<()>,
+    navigation_scope: bool,
 }
 
 /// Cloneable routing checkpoint. Bindings and live hardware stay with their seat maps.
@@ -451,6 +465,67 @@ pub struct InputContextStack {
     owner: crate::BindingRevision,
     entries: Vec<Entry>,
     next: u64,
+}
+
+// Only scopes with local pushes need a distinct view. Slots refer to the
+// current stack, so checkpoints keep their raw pushes and rebuild on restore.
+type LayerSlots = BTreeMap<ActionContext, LayerSlot>;
+
+#[derive(Debug, Clone, Copy)]
+struct LayerSlot {
+    // Priority changes keep the original context lifetime and its holds.
+    first: usize,
+    latest: usize,
+    blocker: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+struct EffectiveContexts {
+    global: LayerSlots,
+    local: BTreeMap<InputSeatId, LayerSlots>,
+}
+
+impl EffectiveContexts {
+    fn project(stack: &InputContextStack) -> Self {
+        let mut view = Self::default();
+        for (index, entry) in stack.entries.iter().enumerate() {
+            let push = |slots: &mut LayerSlots| {
+                let slot = slots
+                    .entry(entry.layer.context.clone())
+                    .or_insert(LayerSlot {
+                        first: index,
+                        latest: index,
+                        blocker: None,
+                    });
+                slot.latest = index;
+                slot.blocker = match entry.layer.policy {
+                    ModalPolicy::BlockLower => Some(index),
+                    // ADR-017: a nested navigation scope takes over matching, but
+                    // does not dismiss its seat's independently committed modal.
+                    ModalPolicy::ConsumeMatched if entry.navigation_scope => slot
+                        .blocker
+                        .filter(|&parent| stack.entries[parent].navigation_scope),
+                    _ => None,
+                };
+            };
+            if let Some(seat) = entry.layer.seat {
+                push(
+                    view.local
+                        .entry(seat)
+                        .or_insert_with(|| view.global.clone()),
+                );
+            } else {
+                push(&mut view.global);
+                view.local.values_mut().for_each(push);
+            }
+        }
+        view
+    }
+
+    fn slots(&self, seat: Option<InputSeatId>) -> &LayerSlots {
+        seat.and_then(|id| self.local.get(&id))
+            .unwrap_or(&self.global)
+    }
 }
 
 impl InputContextStack {
@@ -472,13 +547,25 @@ impl ActionMaps {
         &mut self,
         layer: InputContextLayer,
     ) -> Result<InputContextToken, ActionMapError> {
-        self.push_context_if(layer, || true)
+        self.try_push(layer, false, || true)
             .map(|t| t.expect("unconditional context"))
     }
     /// Validate first. A declined transaction allocates no token and publishes no barrier.
+    /// Committed seat-local navigation scopes nest. A consuming child inherits its
+    /// parent's modal boundary until that parent token is removed (ADR-017).
     pub fn push_context_if(
         &mut self,
         layer: InputContextLayer,
+        commit: impl FnOnce() -> bool,
+    ) -> Result<Option<InputContextToken>, ActionMapError> {
+        let navigation_scope = layer.seat.is_some();
+        self.try_push(layer, navigation_scope, commit)
+    }
+
+    fn try_push(
+        &mut self,
+        layer: InputContextLayer,
+        navigation_scope: bool,
         commit: impl FnOnce() -> bool,
     ) -> Result<Option<InputContextToken>, ActionMapError> {
         if layer.context.as_str() != crate::NAVIGATION_CONTEXT
@@ -509,6 +596,7 @@ impl ActionMaps {
             layer,
             token,
             lifetime: Arc::new(()),
+            navigation_scope,
         });
         self.routing_changed(scope);
         Ok(Some(token))
@@ -549,14 +637,41 @@ impl ActionMaps {
         self.maps.keys().copied()
     }
     pub(crate) fn context_revision(&self, seat: InputSeatId) -> crate::BindingRevision {
-        self.seat_revisions.get(&seat).copied().unwrap_or_else(|| {
-            if self.maps.contains_key(&seat) {
-                self.context_revision
-            } else {
-                self.retired_through.max(self.context_revision)
-            }
-        })
+        self.seat_revisions
+            .get(&seat)
+            .copied()
+            .unwrap_or(self.context_revision)
     }
+
+    pub(crate) fn cancellation_fence(&self, seat: InputSeatId) -> u64 {
+        let retired = self
+            .retired
+            .sequences
+            .get(&seat)
+            .copied()
+            .unwrap_or_default();
+        if let Some(barrier) = self.barriers.get(&seat) {
+            return retired.sequence.max(barrier.sequence);
+        }
+        // A retired seat may have shadowed the last global modal. Only
+        // subsequent global transitions apply to its pending pulses.
+        if self.global_modal.sequence > retired.global_sequence {
+            self.global_modal.sequence
+        } else {
+            retired.sequence
+        }
+    }
+
+    // Both live capture paths consume or discard their pending events immediately
+    // after advance_fixed. A display-only invalidation must leave the fences intact.
+    pub(crate) fn take_retirement_overflow(&self) -> bool {
+        if self.retired.sequences.is_empty() || self.retired.observed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.retired.observed.store(true, Ordering::Relaxed);
+        self.retired.overflowed
+    }
+
     pub(crate) fn block_live_input(&mut self, mode: Option<nara_app::SessionPauseMode>) {
         self.input_block = mode;
         self.routing_changed(None);
@@ -569,29 +684,24 @@ impl ActionMaps {
             mode != nara_app::SessionPauseMode::MultiplayerKeepSim || seat == InputSeatId::PRIMARY
         })
     }
-    // An absent map has no bindings to reactivate. Its next installation gets
-    // a fresh generation. A shared watermark fences pulses from retired seats.
     fn reclaim_inactive(&mut self) {
         let active = |seat: &InputSeatId| {
             self.maps.contains_key(seat)
                 || *seat == InputSeatId::PRIMARY
-                || self
-                    .stack
-                    .entries
-                    .iter()
-                    .any(|e| e.layer.seat == Some(*seat))
+                || self.effective.local.contains_key(seat)
         };
-        self.seat_revisions.retain(|seat, rev| {
+        self.seat_revisions.retain(|seat, _| active(seat));
+        self.barriers.retain(|seat, barrier| {
             if active(seat) {
-                true
-            } else {
-                self.retired_through = self.retired_through.max(*rev);
-                false
+                return true;
             }
+            self.retired
+                .record(*seat, barrier.sequence, self.global_modal.sequence);
+            false
         });
-        self.barriers.retain(|seat, _| active(seat));
     }
     fn routing_changed(&mut self, scope: Option<InputSeatId>) {
+        self.retired.reclaim();
         for (&seat, map) in &mut self.maps {
             if scope.is_none_or(|s| s == seat) {
                 map.routing.take();
@@ -604,29 +714,34 @@ impl ActionMaps {
             self.context_revision = revision;
             self.seat_revisions.clear();
         }
+        self.effective = EffectiveContexts::project(&self.stack);
+        let gameplay = ActionContext::gameplay();
+        // A seat without a map or local pushes sees just the global projection.
+        let previous_global = self.global_modal;
+        let blocking = self
+            .input_block
+            .is_some_and(|mode| mode != nara_app::SessionPauseMode::MultiplayerKeepSim)
+            || self.blocked_by_layers(None, &gameplay);
+        if blocking != previous_global.blocking {
+            self.global_modal = ModalFence {
+                blocking,
+                sequence: revision.0,
+            };
+        }
         let seats: BTreeSet<_> = self
-            .maps
-            .keys()
-            .copied()
-            .chain(
-                self.stack
-                    .entries
-                    .iter()
-                    .filter_map(|entry| entry.layer.seat),
-            )
-            .chain(
-                self.barriers
-                    .values()
-                    .filter(|b| b.blocking)
-                    .map(|b| b.seat),
-            )
+            .seats()
+            .chain(self.effective.local.keys().copied())
+            .chain(self.barriers.keys().copied())
             .chain([InputSeatId::PRIMARY])
             .collect();
         for seat in seats {
-            let blocking = self.blocked(seat, &ActionContext::gameplay());
-            // Fence both transitions so pulses submitted while a modal was open
-            // cannot survive a close that precedes the next live capture.
-            if blocking != self.barriers.get(&seat).is_some_and(|b| b.blocking) {
+            let blocking = self.blocked(seat, &gameplay);
+            let previous = self
+                .barriers
+                .get(&seat)
+                .map_or(previous_global.blocking, |b| b.blocking);
+            // Fence both transitions, even if they precede the same live capture.
+            if blocking != previous {
                 self.barriers.insert(
                     seat,
                     InputCancellationBarrier {
@@ -635,23 +750,27 @@ impl ActionMaps {
                         blocking,
                     },
                 );
+            } else if blocking != self.global_modal.blocking {
+                // A local override can exempt this seat from a global transition.
+                self.barriers
+                    .entry(seat)
+                    .or_insert(InputCancellationBarrier {
+                        seat,
+                        sequence: previous_global.sequence,
+                        blocking,
+                    });
             }
         }
         self.reclaim_inactive();
     }
-    fn entry(&self, seat: InputSeatId, context: &ActionContext) -> Option<&Entry> {
-        self.stack
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.layer.context == *context && e.layer.seat.is_none_or(|s| s == seat))
+
+    fn entry(&self, seat: Option<InputSeatId>, context: &ActionContext) -> Option<&Entry> {
+        let slot = self.effective.slots(seat).get(context)?;
+        Some(&self.stack.entries[slot.latest])
     }
 
     pub(crate) fn layered(&self, seat: InputSeatId) -> bool {
-        self.stack
-            .entries
-            .iter()
-            .any(|e| e.layer.seat.is_none_or(|s| s == seat))
+        !self.effective.slots(Some(seat)).is_empty()
     }
 
     pub(crate) fn order<'a>(
@@ -660,37 +779,49 @@ impl ActionMaps {
         context: &'a ActionContext,
     ) -> (std::cmp::Reverse<i32>, &'a ActionContext) {
         (
-            std::cmp::Reverse(self.entry(seat, context).map_or(0, |e| e.layer.priority)),
+            std::cmp::Reverse(
+                self.entry(Some(seat), context)
+                    .map_or(0, |e| e.layer.priority),
+            ),
             context,
         )
     }
 
     pub(crate) fn consumes(&self, seat: InputSeatId, context: &ActionContext) -> bool {
-        self.entry(seat, context)
+        self.entry(Some(seat), context)
             .is_some_and(|e| e.layer.policy == ModalPolicy::ConsumeMatched)
     }
 
-    pub(crate) fn blocked_gameplay_seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
-        let gameplay = ActionContext::gameplay();
-        self.maps
-            .keys()
-            .copied()
-            .filter(move |&seat| self.blocked(seat, &gameplay))
+    pub(crate) fn retired_seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
+        self.retired.sequences.keys().copied()
+    }
+
+    pub(crate) fn cancellation_watermark(&self) -> u64 {
+        self.barriers.values().map(|b| b.sequence).fold(
+            self.global_modal.sequence.max(self.retired.latest),
+            u64::max,
+        )
     }
 
     pub(crate) fn blocked(&self, seat: InputSeatId, context: &ActionContext) -> bool {
-        self.policy_blocks(seat)
-            || self.stack.entries.iter().any(|e| {
-                let layer = &e.layer;
-                layer.policy == ModalPolicy::BlockLower
-                    && layer.seat.is_none_or(|s| s == seat)
-                    && layer.context != *context
+        self.policy_blocks(seat) || self.blocked_by_layers(Some(seat), context)
+    }
+
+    fn blocked_by_layers(&self, seat: Option<InputSeatId>, context: &ActionContext) -> bool {
+        let priority = self.entry(seat, context).map_or(0, |e| e.layer.priority);
+        self.effective
+            .slots(seat)
+            .values()
+            .filter_map(|slot| slot.blocker)
+            .any(|index| {
+                let layer = &self.stack.entries[index].layer;
+                &layer.context != context
+                    && (std::cmp::Reverse(layer.priority), &layer.context)
+                        < (std::cmp::Reverse(priority), context)
                     && (layer.context.as_str() == crate::NAVIGATION_CONTEXT
-                        || self.get(seat).is_some_and(|map| {
+                        || seat.and_then(|id| self.get(id)).is_some_and(|map| {
                             map.definition().context_index(&layer.context).is_some()
                         }))
-                    && (std::cmp::Reverse(layer.priority), &layer.context)
-                        < self.order(seat, context)
             })
     }
 
@@ -704,14 +835,54 @@ impl ActionMaps {
             return None;
         }
         map.context_token(context).or_else(|| {
-            // A priority change within the same context keeps its held inputs.
-            let entry =
-                self.stack.entries.iter().find(|e| {
-                    e.layer.context == *context && e.layer.seat.is_none_or(|s| s == seat)
-                })?;
             map.definition().context_index(context)?;
-            Some(&entry.lifetime)
+            let slot = self.effective.slots(Some(seat)).get(context)?;
+            Some(&self.stack.entries[slot.first].lifetime)
         })
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ModalFence {
+    sequence: u64,
+    blocking: bool,
+}
+
+// One live accumulator per World. Retirements survive a zero-tick gap until
+// the accumulator filters its pending pulses. Reclaim on the next write.
+#[derive(Debug, Default)]
+struct RetiredSeats {
+    sequences: BTreeMap<InputSeatId, Retirement>,
+    latest: u64,
+    observed: AtomicBool,
+    overflowed: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Retirement {
+    sequence: u64,
+    global_sequence: u64,
+}
+
+impl RetiredSeats {
+    fn reclaim(&mut self) {
+        if std::mem::take(self.observed.get_mut()) {
+            self.sequences.clear();
+            self.latest = 0;
+            self.overflowed = false;
+        }
+    }
+
+    fn record(&mut self, seat: InputSeatId, sequence: u64, global_sequence: u64) {
+        self.reclaim();
+        if self.sequences.len() >= crate::MAX_FIXED_EDGES && !self.sequences.contains_key(&seat) {
+            self.overflowed = true;
+            return;
+        }
+        self.latest = self.latest.max(sequence);
+        let current = self.sequences.entry(seat).or_default();
+        current.sequence = current.sequence.max(sequence);
+        current.global_sequence = global_sequence;
     }
 }
 
@@ -750,4 +921,36 @@ fn seat_churn_reclaims_inactive_generations() {
     }
     assert!(maps.barriers.is_empty());
     assert!(maps.seat_revisions.is_empty());
+}
+
+#[test]
+fn retired_fences_survive_display_frames_and_are_reclaimed_after_capture() {
+    let mut maps = ActionMaps::default();
+    let mut state = crate::ActionState::default();
+    let seat = InputSeatId::new(7);
+    let retire = |maps: &mut ActionMaps, seat| {
+        let token = maps
+            .push_context(
+                InputContextLayer::new(ActionContext::navigation(), 5, ModalPolicy::BlockLower)
+                    .for_seat(seat),
+            )
+            .unwrap();
+        assert!(maps.pop_context(token));
+    };
+    let pulse = || crate::VirtualActionPulse::new(seat, crate::ActionId::new("jump").unwrap());
+    assert!(state.pulse(pulse()));
+    retire(&mut maps, seat);
+    state.invalidate_mappings(&maps);
+    assert!(state.pulse(pulse()));
+    for id in 8..200 {
+        retire(&mut maps, InputSeatId::new(id));
+    }
+    assert!(maps.retired.sequences.contains_key(&seat));
+    let tick = state
+        .capture_fixed_input(&maps, std::time::Duration::ZERO, 1)
+        .unwrap();
+    assert_eq!(tick.edges().len(), 1);
+    retire(&mut maps, InputSeatId::new(200));
+    assert_eq!(maps.retired.sequences.len(), 1);
+    assert!(!maps.retired.sequences.contains_key(&seat));
 }

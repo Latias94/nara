@@ -110,6 +110,13 @@ impl Fbm {
             let n = periodic_gradient(u, v, px, py, self.seed.wrapping_add(octave));
             total += weight * f64::from(shape(n));
             scale += weight.abs();
+            // Keep at most two f32-sized factors in the next weight. Rescaling
+            // all three terms preserves the ratio and the sign of odd octaves.
+            if weight.abs() > f64::from(f32::MAX) {
+                total /= weight.abs();
+                scale /= weight.abs();
+                weight = weight.signum();
+            }
             weight *= f64::from(self.gain);
             if weight == 0. || !weight.is_finite() {
                 break;
@@ -186,5 +193,67 @@ pub fn periodic_worley(
         f1: first.sqrt(),
         f2: second.sqrt(),
         cell_id,
+    }
+}
+
+#[test]
+fn standard_gain_preserves_octave_accumulation_bits() {
+    let (u, v) = (0.125, 0.375);
+    for gain in [0.1, 0.5, 1., 1.7, 2.] {
+        let config = Fbm {
+            octaves: 32,
+            lacunarity: 1,
+            gain,
+            period_x: 7,
+            period_y: 11,
+            seed: 42,
+        };
+        let (mut sum, mut ridge, mut scale, mut weight) = (0., 0., 0., 1.);
+        for seed in 42..74 {
+            let n = periodic_gradient(u, v, 7, 11, seed);
+            sum += weight * f64::from(n);
+            ridge += weight * f64::from((1. - n.abs()).powi(2));
+            scale += weight;
+            weight *= f64::from(gain);
+        }
+        assert_eq!(
+            periodic_fbm(u, v, config).to_bits(),
+            ((sum / scale) as f32).to_bits()
+        );
+        assert_eq!(
+            periodic_ridged_fbm(u, v, config).to_bits(),
+            ((ridge / scale) as f32).to_bits()
+        );
+    }
+}
+
+#[test]
+fn extreme_gain_reaches_the_last_permitted_octave() {
+    let (u, v) = (0.125, 0.375);
+    for (octaves, lacunarity, last) in [(10, 1, 9), (40, 1, 31), (32, 3, 18)] {
+        for gain in [f32::MAX, -f32::MAX] {
+            let config = Fbm {
+                octaves,
+                lacunarity,
+                gain,
+                period_x: 7,
+                period_y: 11,
+                seed: u32::MAX,
+            };
+            let factor = lacunarity.pow(last);
+            let n = periodic_gradient(
+                u,
+                v,
+                7 * factor,
+                11 * factor,
+                config.seed.wrapping_add(last),
+            );
+            let sign = if last % 2 == 0 { 1. } else { gain.signum() };
+            assert_eq!(periodic_fbm(u, v, config), sign * n);
+            assert_eq!(
+                periodic_ridged_fbm(u, v, config),
+                sign * (1. - n.abs()).powi(2)
+            );
+        }
     }
 }

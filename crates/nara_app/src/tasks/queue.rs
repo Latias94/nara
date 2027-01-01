@@ -53,26 +53,50 @@ pub enum TaskFailure {
     Panicked,
 }
 
+fn drop_isolated<T>(value: T) -> Result<(), TaskFailure> {
+    catch_unwind(AssertUnwindSafe(|| drop(value))).map_err(|_| TaskFailure::Panicked)
+}
+
+// Keep the guard on the executor's result too. Cancellation can race a successful poll
+// before the queue ever receives the value. Only delivery transfers ownership to the caller.
+struct TaskOutput<T>(Option<T>);
+
+impl<T> TaskOutput<T> {
+    fn into_inner(mut self) -> T {
+        self.0.take().expect("task output delivered once")
+    }
+}
+
+impl<T> Drop for TaskOutput<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            let _ = drop_isolated(value);
+        }
+    }
+}
+
+type TaskResult<T> = Result<TaskOutput<T>, TaskFailure>;
+
 // async-task can also destroy a cancelled future outside the poll boundary.
 struct ContainedFuture<F>(Option<Pin<Box<F>>>);
 
 impl<F> ContainedFuture<F> {
     fn dispose(&mut self) -> Result<(), TaskFailure> {
         if let Some(future) = self.0.take() {
-            catch_unwind(AssertUnwindSafe(|| drop(future))).map_err(|_| TaskFailure::Panicked)?;
+            drop_isolated(future)?;
         }
         Ok(())
     }
 }
 
 impl<F: Future> Future for ContainedFuture<F> {
-    type Output = Result<F::Output, TaskFailure>;
+    type Output = TaskResult<F::Output>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let future = self.0.as_mut().expect("polled after completion");
         let result = match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
             Ok(Poll::Pending) => return Poll::Pending,
-            Ok(Poll::Ready(value)) => Ok(value),
+            Ok(Poll::Ready(value)) => Ok(TaskOutput(Some(value))),
             Err(_) => Err(TaskFailure::Panicked),
         };
         Poll::Ready(self.dispose().and(result))
@@ -116,6 +140,11 @@ pub struct TaskBacklog {
 
 type TaskEntries<K, V> = VecDeque<(Request<K>, V)>;
 
+fn discard_entry<K, V>((request, value): (Request<K>, V)) {
+    let _ = drop_isolated(request);
+    let _ = drop_isolated(value);
+}
+
 /// Owns one generation of background work and its undelivered results.
 ///
 /// Call [`Self::invalidate_scope`] when the owner changes scenes or reloads data.
@@ -128,9 +157,9 @@ pub struct ScopedTaskQueue<T, K = ()> {
     capacity: usize,
     poll_budget: std::num::NonZeroUsize,
     last_polls: usize,
-    in_flight: TaskEntries<K, Task<Result<T, TaskFailure>>>,
+    in_flight: TaskEntries<K, Task<TaskResult<T>>>,
     // Results leave through &mut self, so even Send-only values can travel through a Resource.
-    ready: TaskEntries<K, SyncCell<Result<T, TaskFailure>>>,
+    ready: TaskEntries<K, SyncCell<TaskResult<T>>>,
 }
 
 impl<T, K> Default for ScopedTaskQueue<T, K> {
@@ -262,13 +291,17 @@ impl<T, K> ScopedTaskQueue<T, K> {
         for _ in 0..self.last_polls {
             let (request, mut task) = self.in_flight.pop_front().expect("one entry per poll");
             if request.generation != self.generation || request.token.is_cancelled() {
+                request.token.cancel();
+                discard_entry((request, task));
                 continue;
             }
             let Some(value) = block_on(poll_once(&mut task)) else {
                 self.in_flight.push_back((request, task));
                 continue;
             };
-            if !request.token.is_cancelled() {
+            if request.token.is_cancelled() {
+                discard_entry((request, value));
+            } else {
                 self.ready.push_back((request, SyncCell::new(value)));
             }
         }
@@ -282,13 +315,21 @@ impl<T, K> ScopedTaskQueue<T, K> {
         }
         self.poll_ready();
         std::iter::from_fn(|| self.ready.pop_front())
-            .filter(|(request, _)| !request.token.is_cancelled())
+            .filter_map(|(request, value)| {
+                if request.generation != self.generation || request.token.is_cancelled() {
+                    request.token.cancel();
+                    discard_entry((request, value));
+                    None
+                } else {
+                    Some((request, value))
+                }
+            })
             .take(max_results)
             .map(|(request, value)| CompletedTask {
                 id: request.id,
                 key: request.key,
                 generation: request.generation,
-                result: SyncCell::to_inner(value),
+                result: SyncCell::to_inner(value).map(TaskOutput::into_inner),
             })
             .collect()
     }
@@ -307,17 +348,28 @@ impl<T, K> ScopedTaskQueue<T, K> {
     }
 
     fn cancel_matching(&mut self, matches: impl Fn(&Request<K>) -> bool) -> bool {
-        let mut cancelled = false;
-        let mut keep = |request: &Request<K>| {
-            if matches(request) {
-                request.token.cancel();
-                cancelled = true;
-                return false;
+        fn extract<K, V>(
+            entries: &mut TaskEntries<K, V>,
+            matches: &impl Fn(&Request<K>) -> bool,
+        ) -> Vec<(Request<K>, V)> {
+            let mut removed = Vec::new();
+            for _ in 0..entries.len() {
+                let (request, value) = entries.pop_front().expect("one rotation per entry");
+                if matches(&request) {
+                    request.token.cancel();
+                    removed.push((request, value));
+                } else {
+                    entries.push_back((request, value));
+                }
             }
-            true
-        };
-        self.in_flight.retain(|(request, _)| keep(request));
-        self.ready.retain(|(request, _)| keep(request));
+            removed
+        }
+        // Finish both queue updates and signal every token before releasing any result.
+        let tasks = extract(&mut self.in_flight, &matches);
+        let outputs = extract(&mut self.ready, &matches);
+        let cancelled = !tasks.is_empty() || !outputs.is_empty();
+        tasks.into_iter().for_each(discard_entry);
+        outputs.into_iter().for_each(discard_entry);
         cancelled
     }
 
@@ -352,9 +404,61 @@ fn bounded_rotation_and_combined_admission() {
         assert_eq!(q.in_flight[0].0.id, ids[i % 3]);
     }
     let (r, _) = q.in_flight.pop_front().unwrap();
-    q.ready.push_back((r, SyncCell::new(Ok(()))));
+    q.ready
+        .push_back((r, SyncCell::new(Ok(TaskOutput(Some(()))))));
     assert_eq!(
         q.spawn_io(|_| std::future::ready(())),
         Err(TaskCapacityError { capacity: 3 })
     );
+}
+
+#[test]
+fn panicking_key_drop_cannot_interrupt_scope_invalidation() {
+    #[derive(PartialEq, Eq)]
+    struct Key(u8);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            assert_ne!(self.0, 0, "key destructor");
+        }
+    }
+    for drop_queue in [false, true] {
+        for ready_first in [false, true] {
+            let mut queue = ScopedTaskQueue::<(), Key>::new();
+            let mut tokens = Vec::new();
+            for i in 0..4 {
+                queue
+                    .spawn_keyed(TaskPoolKind::AsyncCompute, Key(i), |token| {
+                        tokens.push(token);
+                        std::future::pending()
+                    })
+                    .unwrap();
+                if (i % 2 == 0) == ready_first {
+                    let (request, _) = queue.in_flight.pop_back().unwrap();
+                    queue
+                        .ready
+                        .push_back((request, SyncCell::new(Ok(TaskOutput(Some(()))))));
+                }
+            }
+            if drop_queue {
+                drop(queue);
+            } else {
+                assert_eq!(queue.invalidate_scope(), 1);
+                assert!(queue.is_empty());
+                assert!(queue.drain_ready(4).is_empty());
+            }
+            assert!(tokens.iter().all(CancellationToken::is_cancelled));
+        }
+    }
+}
+
+#[test]
+fn drain_skips_stale_generation_even_with_a_live_token() {
+    let mut queue = ScopedTaskQueue::<()>::new();
+    queue.spawn_compute(|_| std::future::pending()).unwrap();
+    let (request, _) = queue.in_flight.pop_back().unwrap();
+    queue
+        .ready
+        .push_back((request, SyncCell::new(Ok(TaskOutput(Some(()))))));
+    queue.generation += 1;
+    assert!(queue.drain_ready(1).is_empty());
 }

@@ -26,6 +26,20 @@ pub enum GridBlockShape {
     CornerOuter,
 }
 
+impl GridBlockShape {
+    /// Visual envelopes must have distinct f32 planes. Collider thickness is
+    /// checked separately, in metres, after orientation and scaling.
+    pub(crate) fn representable(self, t: GridTopology) -> bool {
+        match self {
+            Self::Solid => true,
+            Self::Slab { height } => height > 0. && height <= 1.,
+            Self::BridgeDeck { thickness } => thickness <= 1. && 1. - thickness < 1.,
+            Self::Stairs { steps } => steps > 0,
+            Self::Slope | Self::CornerInner | Self::CornerOuter => !t.is_hex(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GridMaterialSlotId(pub u16);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +168,9 @@ impl GridPaletteEntry {
         }
     }
     pub fn validate(&self, t: GridTopology) -> Result<(), GridMap3dError> {
+        self.validated_kit_span(t).map(|_| ())
+    }
+    fn validated_kit_span(&self, t: GridTopology) -> Result<[i32; 2], GridMap3dError> {
         let bad = || GridMap3dError::InvalidEntry(self.id.get());
         if self.footprint.iter().any(|d| !(1..=16).contains(d))
             || self.occlusion.0.iter().any(|(p, m)| {
@@ -166,24 +183,14 @@ impl GridPaletteEntry {
         {
             return Err(bad());
         }
-        if let Some((shape, _, uv)) = self.visual.block() {
-            let valid = match shape {
-                GridBlockShape::Slab { height: h }
-                | GridBlockShape::BridgeDeck { thickness: h } => h > 0. && h <= 1.,
-                GridBlockShape::Stairs { steps } => steps > 0,
-                GridBlockShape::Slope
-                | GridBlockShape::CornerInner
-                | GridBlockShape::CornerOuter => !t.is_hex(),
-                _ => true,
-            };
-            if !valid
+        if let Some((shape, _, uv)) = self.visual.block()
+            && (!shape.representable(t)
                 || uv <= 0.
                 || !uv.is_finite()
                 || matches!(self.visual, VisualRepr::AutoTileLogical { .. })
-                    && self.footprint != [1; 3]
-            {
-                return Err(bad());
-            }
+                    && self.footprint != [1; 3])
+        {
+            return Err(bad());
         }
         if let VisualRepr::KitMesh {
             pivot_offset,
@@ -196,6 +203,7 @@ impl GridPaletteEntry {
         {
             return Err(bad());
         }
+        let mut span = [0i32; 2];
         // Linear extrema are attained at corners, including axial q+r.
         if self.footprint != [1; 3] {
             for r in GridOrientation::all(t) {
@@ -207,17 +215,18 @@ impl GridPaletteEntry {
                             i32::from(self.footprint[i]) - 1
                         }
                     });
-                    if r.transform_offset(t, corner)
-                        .ok_or_else(bad)?
-                        .iter()
-                        .any(|v| !(-16..=15).contains(&-v))
-                    {
+                    let d = r.transform_offset(t, corner).ok_or_else(bad)?;
+                    if self.visual.block().is_none() {
+                        span[0] = span[0].min(d[1]);
+                        span[1] = span[1].max(d[1]);
+                    }
+                    if d.iter().any(|v| !(-16..=15).contains(&-v)) {
                         return Err(bad());
                     }
                 }
             }
         }
-        Ok(())
+        Ok(span)
     }
     pub(crate) fn offsets(&self) -> impl Iterator<Item = [i32; 3]> + use<> {
         let [x, y, z] = self.footprint.map(i32::from);
@@ -234,6 +243,7 @@ pub struct GridCellPalette {
     bindings: BTreeMap<GridMaterialSlotId, GridMaterialBinding>,
     topology: GridTopology,
     pub(crate) has_logical_tiles: bool,
+    pub(crate) kit_y_offsets: [i32; 2],
 }
 impl GridCellPalette {
     pub fn new() -> Self {
@@ -245,18 +255,26 @@ impl GridCellPalette {
             ..Self::default()
         }
     }
+    pub(crate) fn topology(&self) -> GridTopology {
+        self.topology
+    }
     pub(crate) fn validate_for(&mut self, t: GridTopology) -> Result<(), GridMap3dError> {
+        let mut offsets = [0i32; 2];
         for e in self.iter() {
-            e.validate(t)?
+            let [lo, hi] = e.validated_kit_span(t)?;
+            offsets = [offsets[0].min(lo), offsets[1].max(hi)];
         }
+        self.kit_y_offsets = offsets;
         self.topology = t;
         Ok(())
     }
     pub fn insert(&mut self, e: GridPaletteEntry) -> Result<(), GridMap3dError> {
-        e.validate(self.topology)?;
+        let [lo, hi] = e.validated_kit_span(self.topology)?;
         if self.entries.contains_key(&e.id) {
             return Err(GridMap3dError::DuplicateEntry(e.id.get()));
         }
+        self.kit_y_offsets[0] = self.kit_y_offsets[0].min(lo);
+        self.kit_y_offsets[1] = self.kit_y_offsets[1].max(hi);
         self.has_logical_tiles |= matches!(e.visual, VisualRepr::AutoTileLogical { .. });
         self.entries.insert(e.id, e);
         Ok(())

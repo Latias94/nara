@@ -41,7 +41,7 @@ pub enum GridMap3dError {
     Overlap(P),
     #[error("use place_piece for a multi-cell entry")]
     MultiCellRequiresPlacePiece,
-    #[error("box exceeds edit budget")]
+    #[error("operation exceeds edit budget")]
     EditBudgetExceeded,
     #[error("operation requires cubic topology")]
     UnsupportedTopology,
@@ -73,7 +73,7 @@ pub struct GridMap3d {
     pub(crate) rollback_epoch: u64,
     pub(crate) palette_revision: u64,
     pub(crate) rules_revision: u64,
-    pub(crate) rules: RuleTileResolver,
+    pub(crate) rules: CompiledFaceRules,
 }
 impl Default for GridMap3d {
     fn default() -> Self {
@@ -298,7 +298,7 @@ impl GridMap3d {
             ch.dirty = ChunkDirtyDomains::ALL;
             self.chunks.insert(c, ch);
         }
-        self.spans.0.extend(batch.spans.0);
+        self.spans.restore(batch.spans);
     }
     fn transitions(&self, coords: &[C], target: ChunkResidency) -> Result<BTreeSet<C>, E> {
         let mut set = BTreeSet::new();

@@ -55,6 +55,12 @@ pub enum GridColliderError3d {
     WrongWorld,
     MissingPhysics,
     UnsupportedMapTransform,
+    CheckpointCaptureMismatch,
+    #[cfg(not(feature = "nav"))]
+    CheckpointOriginMismatch {
+        saved: [f64; 3],
+        current: [f64; 3],
+    },
     CheckpointTickMismatch {
         grid: u64,
         physics: u64,
@@ -90,6 +96,31 @@ struct Slot {
     active: Option<Recipe>,
 }
 
+// Keep replayable child identities even before a map's first build.
+#[derive(Component)]
+struct DormantSlots(BTreeMap<Key, Slot>);
+
+fn live_slots(world: &World, owner: Entity) -> Option<&BTreeMap<Key, Slot>> {
+    world
+        .get::<GridMapColliders3d>(owner)
+        .map(|s| &s.slots)
+        .or_else(|| world.get::<DormantSlots>(owner).map(|s| &s.0))
+}
+
+fn validate_slot(
+    world: &World,
+    owner: Entity,
+    key: Key,
+    slot: &Slot,
+) -> Result<(), GridColliderError3d> {
+    if world.get::<GridCollider3d>(slot.entity) != Some(&GridCollider3d(key))
+        || world.get::<ChildOf>(slot.entity).map(ChildOf::parent) != Some(owner)
+    {
+        return Err(GridColliderError3d::MissingEntity(slot.entity));
+    }
+    Ok(())
+}
+
 /// Runtime state on a map. Retired slots remain addressable across rollback.
 #[derive(Component, Clone, Default)]
 pub struct GridMapColliders3d {
@@ -112,11 +143,10 @@ impl GridMapColliders3d {
     /// Release disabled slots after all checkpoints referencing them have expired.
     /// Live slots keep their entity IDs. Returns the number of children despawned.
     pub fn prune_retired_slots(world: &mut World, owner: Entity) -> usize {
-        let Some(state) = world.get::<Self>(owner) else {
+        let Some(slots) = live_slots(world, owner) else {
             return 0;
         };
-        let retired: Vec<_> = state
-            .slots
+        let retired: Vec<_> = slots
             .iter()
             .filter_map(|(&key, slot)| {
                 let id = slot.entity;
@@ -129,7 +159,11 @@ impl GridMapColliders3d {
             })
             .collect();
         for &(key, id) in &retired {
-            world.get_mut::<Self>(owner).unwrap().slots.remove(&key);
+            if let Some(mut state) = world.get_mut::<Self>(owner) {
+                state.slots.remove(&key);
+            } else {
+                world.get_mut::<DormantSlots>(owner).unwrap().0.remove(&key);
+            }
             world.despawn(id);
         }
         retired.len()
@@ -251,11 +285,9 @@ impl Batch {
         owner: Entity,
         backend: PhysicsBackend,
     ) -> Result<(), GridColliderError3d> {
-        if let Some(state) = world.get::<GridMapColliders3d>(owner) {
-            for slot in state.slots.values() {
-                if !world.entities().contains_spawned(slot.entity) {
-                    return Err(GridColliderError3d::MissingEntity(slot.entity));
-                }
+        if let Some(slots) = live_slots(world, owner) {
+            for (&key, slot) in slots {
+                validate_slot(world, owner, key, slot)?;
             }
         }
         let Some(map) = world
@@ -293,10 +325,7 @@ impl Batch {
     }
 
     fn apply(self, world: &mut World, owner: Entity) {
-        let mut state = world
-            .entity_mut(owner)
-            .take::<GridMapColliders3d>()
-            .unwrap_or_default();
+        let mut state = take_state(world, owner);
         for (key, slot) in &mut state.slots {
             if self.pending.contains(&key.chunk)
                 && !self.recipes.contains_key(key)
@@ -332,6 +361,15 @@ impl Batch {
         state.pending.clear();
         world.entity_mut(owner).insert(state);
     }
+}
+
+fn take_state(world: &mut World, owner: Entity) -> GridMapColliders3d {
+    let mut entity = world.entity_mut(owner);
+    let mut state = entity.take::<GridMapColliders3d>().unwrap_or_default();
+    if let Some(pool) = entity.take::<DormantSlots>() {
+        state.slots.extend(pool.0);
+    }
+    state
 }
 
 fn write_slot(world: &mut World, slot: &Slot) {
@@ -436,12 +474,9 @@ pub fn sync_gridmap_colliders(world: &mut World) {
     crate::nav::coordinate(world, &mut gate);
     for (owner, batch) in batches {
         if gate.rejected(owner) {
-            world
-                .entity_mut(owner)
-                .entry::<GridMapColliders3d>()
-                .or_default()
-                .into_mut()
-                .pending = batch.pending;
+            let mut state = take_state(world, owner);
+            state.pending = batch.pending;
+            world.entity_mut(owner).insert(state);
         } else {
             batch.apply(world, owner);
         }

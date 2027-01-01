@@ -28,7 +28,8 @@ pub struct GridMapRenderConfig {
     pub meshing: TerrainMeshingMode,
     /// Per map. Zero pauses baking but still retires unloaded chunks.
     pub max_chunks_per_frame: usize,
-    /// Edge length of an instance region in chunks. Zero selects one chunk.
+    /// Edge length of an instance region in chunks. Zero selects one chunk. Large spans
+    /// are subdivided to keep sub-cell offsets representable.
     pub region_chunks: u32,
     pub enable_vertex_ao: bool,
 }
@@ -64,13 +65,21 @@ impl GridMapRenderHydrator {
 
     /// Failed chunks retain their previous publication until a new edit.
     pub fn error(&self, map: Entity, chunk: GridChunkCoord) -> Option<&GridMap3dError> {
-        self.maps.get(&map)?.errors.get(&chunk)
+        self.maps
+            .get(&map)?
+            .errors
+            .get(&chunk)
+            .map(|failure| &failure.error)
     }
 }
 
 struct Chunk {
     token: PublicationToken,
     terrain: BTreeMap<GridMaterialBinding, Entity>,
+}
+struct FailedBake {
+    token: Option<PublicationToken>,
+    error: GridMap3dError,
 }
 #[derive(Default)]
 struct MapState {
@@ -79,7 +88,7 @@ struct MapState {
     config: GridMapRenderConfig,
     overrides: bool,
     pending: BTreeSet<GridChunkCoord>,
-    errors: BTreeMap<GridChunkCoord, GridMap3dError>,
+    errors: BTreeMap<GridChunkCoord, FailedBake>,
 }
 impl MapState {
     fn retire(&mut self, commands: &mut Commands) {
@@ -113,8 +122,13 @@ impl MapState {
             keep
         });
         self.pending.retain(|&c| map.chunk(c).is_some());
-        self.errors.retain(|&c, _| map.chunk(c).is_some());
+        self.errors.retain(|&c, failure| {
+            map.chunk(c).is_some() && failure.token == map.publication_token(c).ok()
+        });
         for c in map.occupied_chunks() {
+            if self.errors.contains_key(&c) {
+                continue;
+            }
             let dirty = map.chunk(c).unwrap().dirty;
             if all
                 || !self
@@ -283,9 +297,16 @@ fn hydrate(
             || cache.config.meshing != config.meshing
             || cache.overrides != palette.is_some()
             || palette.as_ref().is_some_and(|p| p.is_changed());
+        // Failures belong to one config revision. A budget-only change can
+        // retry failed chunks without invalidating healthy publications.
+        let retry = !cache.errors.is_empty() && (all || cache.config != config);
+        if retry {
+            cache.pending.extend(cache.errors.keys().copied());
+            cache.errors.clear();
+        }
         cache.config = config;
         cache.overrides = palette.is_some();
-        if fresh || all || map.is_changed() {
+        if fresh || all || retry || map.is_changed() {
             cache.refresh(&map, &mut commands, all);
         }
         for _ in 0..config.max_chunks_per_frame {
@@ -300,7 +321,13 @@ fn hydrate(
                 palette.as_deref(),
                 c,
             ) {
-                cache.errors.insert(c, err);
+                cache.errors.insert(
+                    c,
+                    FailedBake {
+                        token: map.publication_token(c).ok(),
+                        error: err,
+                    },
+                );
             }
         }
         cache.regions.flush(

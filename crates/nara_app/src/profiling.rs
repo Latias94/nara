@@ -9,7 +9,7 @@ use nara_ecs::World;
 #[cfg(feature = "telemetry")]
 mod runtime;
 #[cfg(feature = "profiling")]
-use crate::{FixedTime, FrameExecutionStart};
+use crate::{FixedTime, RealTime};
 #[cfg(feature = "profiling")]
 use nara_ecs::bevy_ecs::schedule::InternedScheduleLabel;
 #[cfg(feature = "profiling")]
@@ -53,17 +53,13 @@ pub use trace::{ChromeTraceRecorder, TraceValue};
 
 #[cfg(feature = "profiling")]
 pub(crate) fn frame_span(world: &World) -> tracing::Span {
-    let frame = world
-        .get_resource::<FrameExecutionStart>()
-        .map(|start| start.frame());
+    let frame = world.get_resource::<RealTime>().map(|time| time.frame);
     tracing::info_span!("frame", frame)
 }
 
 #[cfg(feature = "profiling")]
 pub(crate) fn stage_span(world: &World, stage: InternedScheduleLabel) -> tracing::Span {
-    let frame = world
-        .get_resource::<FrameExecutionStart>()
-        .map(|start| start.frame());
+    let frame = world.get_resource::<RealTime>().map(|time| time.frame);
     let tick = world.get_resource::<FixedTime>().map(FixedTime::tick);
     tracing::info_span!("stage", ?stage, frame, tick)
 }

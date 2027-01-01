@@ -3,8 +3,8 @@ mod search;
 pub use search::*;
 
 use crate::{
-    CHUNK_SIZE, GridBlockShape, GridCellCoord, GridCoverClass, GridMap3d, GridTopology,
-    ResolvedCell,
+    CHUNK_SIZE, GridBlockShape, GridCellCoord, GridCoverClass, GridMap3d, GridMap3dError,
+    GridTopology, ResolvedCell,
 };
 use nara_core::{Affine3A, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
@@ -148,13 +148,18 @@ pub struct TacticalColumnSpans {
     volumes: Vec<Volume>,
 }
 impl TacticalColumnSpans {
-    fn push(&mut self, map: &GridMap3d, p: GridCellCoord) {
+    fn push(
+        &mut self,
+        map: &GridMap3d,
+        p: GridCellCoord,
+        budget: &mut TacticalBuildBudget,
+    ) -> Result<(), GridMap3dError> {
         let ResolvedCell::Occupied { anchor, local } = map.resolve_cell(p) else {
-            return;
+            return Ok(());
         };
         let entry = map.palette().get(anchor.value.palette_id).unwrap();
         if entry.occlusion.is_open(local) {
-            return;
+            return Ok(());
         }
         let shape = entry.visual.block().map(|b| b.0);
         let up = anchor
@@ -177,6 +182,7 @@ impl TacticalColumnSpans {
         };
         let base = i64::from(p.y) * unit;
         let top = base + hi;
+        charge(&mut budget.bytes, 4 * size_of::<Volume>())?;
         self.volumes.push(Volume {
             bottom: base + lo,
             top,
@@ -185,6 +191,8 @@ impl TacticalColumnSpans {
             cover: entry.nav_cover,
         });
         if entry.walkable_nav && up > 0 {
+            charge(&mut budget.floors, 1)?;
+            charge(&mut budget.bytes, 4 * size_of::<TacticalFloorSpan>())?;
             self.floors.push(TacticalFloorSpan {
                 id: TacticalSpanId {
                     column: p.into(),
@@ -198,10 +206,11 @@ impl TacticalColumnSpans {
                 edges: Vec::new(),
             });
         }
+        Ok(())
     }
     fn finish(&mut self, rules: &TacticalRules) {
-        self.volumes.sort_by_key(|v| v.bottom);
-        self.floors.sort_by_key(|s| s.floor_substeps);
+        self.volumes.sort_unstable_by_key(|v| v.bottom);
+        self.floors.sort_unstable_by_key(|s| s.floor_substeps);
         let mut above = self.volumes.iter().filter(|v| v.solid).peekable();
         for floor in &mut self.floors {
             while above.peek().is_some_and(|v| v.top <= floor.floor_substeps) {
@@ -216,17 +225,22 @@ impl TacticalColumnSpans {
         }
     }
     fn clear_between(&self, base: i64, top: i64) -> bool {
-        !self
-            .volumes
+        let first = self.volumes.partition_point(|v| v.top <= base);
+        !self.volumes[first..]
             .iter()
-            .any(|v| v.solid && v.top > base && v.bottom < top)
+            .take_while(|v| v.bottom < top)
+            .any(|v| v.solid)
     }
     fn cover(&self, floor: i64) -> GridCoverClass {
         use GridCoverClass::*;
         let mut result = None;
-        for v in &self.volumes {
+        let first = self.volumes.partition_point(|v| v.top < floor + 3);
+        for v in self.volumes[first..]
+            .iter()
+            .take_while(|v| v.bottom <= floor + 12)
+        {
             // Palette values cap geometric cover. A low slab cannot occlude a standing head.
-            if !v.solid || v.cover == None || v.bottom > floor + 12 || v.top < floor + 3 {
+            if !v.solid || v.cover == None {
                 continue;
             }
             if v.top >= floor + 7 && v.cover == Full {
@@ -260,24 +274,90 @@ pub struct TacticalGridGraph {
     topology: GridTopology,
     rules: TacticalRules,
 }
+/// Remaining work for a publication. The caller can share the byte balance
+/// with other products, or lower any limit for a smaller host.
+#[derive(Clone, Copy, Debug)]
+pub struct TacticalBuildBudget {
+    pub columns: usize,
+    pub floors: usize,
+    pub candidate_pairs: usize,
+    pub edges: usize,
+    pub bytes: usize,
+}
+impl Default for TacticalBuildBudget {
+    fn default() -> Self {
+        Self {
+            columns: 1 << 20,
+            floors: 1 << 21,
+            candidate_pairs: 1 << 24,
+            edges: 1 << 22,
+            bytes: 256 << 20,
+        }
+    }
+}
+fn charge(balance: &mut usize, amount: usize) -> Result<(), GridMap3dError> {
+    *balance = balance
+        .checked_sub(amount)
+        .ok_or(GridMap3dError::EditBudgetExceeded)?;
+    Ok(())
+}
+impl TacticalBuildBudget {
+    // Include B-tree node slack, Arc storage, key scratch and geometric Vec growth.
+    fn column(&mut self) -> Result<(), GridMap3dError> {
+        charge(&mut self.columns, 1)?;
+        charge(&mut self.bytes, 256)
+    }
+    fn insert(
+        &mut self,
+        keys: &mut BTreeSet<ColumnCoord>,
+        key: ColumnCoord,
+    ) -> Result<(), GridMap3dError> {
+        if !keys.contains(&key) {
+            self.column()?;
+            keys.insert(key);
+        }
+        Ok(())
+    }
+}
 impl TacticalGridGraph {
+    /// For known bounded inputs. Panics when the default budget is exceeded.
+    /// Use [Self::try_build_from_map] for authored maps.
     pub fn build_from_map(map: &GridMap3d, rules: &TacticalRules) -> Self {
+        Self::try_build_from_map(map, rules, &mut TacticalBuildBudget::default())
+            .expect("tactical build exceeded default budget")
+    }
+    pub fn try_build_from_map(
+        map: &GridMap3d,
+        rules: &TacticalRules,
+        budget: &mut TacticalBuildBudget,
+    ) -> Result<Self, GridMap3dError> {
         let mut graph = Self {
             topology: map.topology(),
             rules: *rules,
             ..Default::default()
         };
         for (p, _) in map.cells() {
-            Arc::make_mut(graph.columns.entry(p.into()).or_default()).push(map, p);
+            graph.push(map, p, budget)?;
         }
         for col in graph.columns.values_mut() {
             Arc::make_mut(col).finish(rules);
         }
         let keys: Vec<_> = graph.columns.keys().copied().collect();
-        for key in keys {
-            graph.link(key);
+        graph.relink(keys, budget)?;
+        Ok(graph)
+    }
+    fn push(
+        &mut self,
+        map: &GridMap3d,
+        p: GridCellCoord,
+        budget: &mut TacticalBuildBudget,
+    ) -> Result<(), GridMap3dError> {
+        let key = p.into();
+        if !self.columns.contains_key(&key) {
+            budget.column()?;
         }
-        graph
+        let column = Arc::make_mut(self.columns.entry(key).or_default());
+        column.push(map, p, budget)
     }
     pub fn column(&self, c: ColumnCoord) -> Option<&TacticalColumnSpans> {
         self.columns.get(&c).map(Arc::as_ref)
@@ -296,30 +376,63 @@ impl TacticalGridGraph {
             _ => &SIX,
         }
     }
+    /// For known bounded updates. Panics when the default budget is exceeded.
+    /// Use [Self::try_update_dirty_columns] for authored edits.
     pub fn update_dirty_columns(
         &mut self,
         map: &GridMap3d,
         dirty_columns: &[ColumnCoord],
         rules: &TacticalRules,
     ) {
+        self.try_update_dirty_columns(
+            map,
+            dirty_columns,
+            rules,
+            &mut TacticalBuildBudget::default(),
+        )
+        .expect("tactical update exceeded default budget");
+    }
+    /// Replace the graph only if the entire dirty set and its reverse links fit.
+    pub fn try_update_dirty_columns(
+        &mut self,
+        map: &GridMap3d,
+        dirty_columns: &[ColumnCoord],
+        rules: &TacticalRules,
+        budget: &mut TacticalBuildBudget,
+    ) -> Result<(), GridMap3dError> {
+        *self = self.try_with_dirty_columns(map, dirty_columns.iter().copied(), rules, budget)?;
+        Ok(())
+    }
+    /// Stage a new graph while retaining the committed graph for a later decision.
+    pub fn try_with_dirty_columns(
+        &self,
+        map: &GridMap3d,
+        dirty_columns: impl IntoIterator<Item = ColumnCoord>,
+        rules: &TacticalRules,
+        budget: &mut TacticalBuildBudget,
+    ) -> Result<Self, GridMap3dError> {
         if self.topology != map.topology() || self.rules != *rules {
-            *self = Self::build_from_map(map, rules);
-            return;
+            return Self::try_build_from_map(map, rules, budget);
         }
-        let mut dirty: BTreeSet<_> = dirty_columns.iter().copied().collect();
-        // A rule tile can resolve to a different physical shape after a neighboring edit.
-        if !map.rules.rules.is_empty() {
-            for &column in dirty_columns {
-                dirty.extend(FOUR.into_iter().filter_map(|dir| column.offset(dir, 1)));
+        let mut dirty = BTreeSet::new();
+        for column in dirty_columns {
+            budget.insert(&mut dirty, column)?;
+            if !map.rules.is_empty() {
+                for neighbor in FOUR.into_iter().filter_map(|dir| column.offset(dir, 1)) {
+                    budget.insert(&mut dirty, neighbor)?;
+                }
             }
         }
+        // Clone the sparse index only. Relinking never copies committed edge buffers.
+        charge(&mut budget.bytes, self.columns.len().saturating_mul(96))?;
+        let mut graph = self.clone();
         let mut chunks = BTreeSet::new();
         for &key in &dirty {
             chunks.insert((
                 key.a.div_euclid(CHUNK_SIZE as i32),
                 key.b.div_euclid(CHUNK_SIZE as i32),
             ));
-            self.columns.remove(&key);
+            graph.columns.remove(&key);
         }
         for c in map
             .occupied_chunks()
@@ -328,96 +441,169 @@ impl TacticalGridGraph {
             for (index, _) in map.chunk(c).unwrap().iter() {
                 let p = c.cell(index).unwrap();
                 if dirty.contains(&p.into()) {
-                    Arc::make_mut(self.columns.entry(p.into()).or_default()).push(map, p);
+                    graph.push(map, p, budget)?;
                 }
             }
         }
         let mut affected = BTreeSet::new();
         for key in dirty {
-            if let Some(col) = self.columns.get_mut(&key) {
+            if let Some(col) = graph.columns.get_mut(&key) {
                 Arc::make_mut(col).finish(rules);
-                affected.insert(key);
+                budget.insert(&mut affected, key)?;
             }
             // Include every possible launch point, even when the old landing disappeared.
             for &dir in self.directions() {
                 for distance in 1..=i32::from(rules.max_jump_gap) + 1 {
                     if let Some(source) = key.offset(dir, distance)
-                        && self.columns.contains_key(&source)
+                        && graph.columns.contains_key(&source)
                     {
-                        affected.insert(source);
+                        budget.insert(&mut affected, source)?;
                     }
                 }
             }
         }
-        for key in affected {
-            self.link(key);
-        }
+        graph.relink(affected, budget)?;
+        Ok(graph)
     }
-    fn link(&mut self, key: ColumnCoord) {
-        for i in 0..self.columns[&key].floors.len() {
-            let source = &self.columns[&key].floors[i];
-            let mut edges = Vec::new();
-            if source.walkable {
-                for (d, &dir) in self.directions().iter().enumerate() {
-                    let (cover, corner_peek_mask) = self.directional_cover(source.id, d as u8);
-                    for gap in 0..=self.rules.max_jump_gap {
-                        let Some(next) = key.offset(dir, i32::from(gap) + 1) else {
-                            break;
+    fn relink(
+        &mut self,
+        keys: impl IntoIterator<Item = ColumnCoord>,
+        budget: &mut TacticalBuildBudget,
+    ) -> Result<(), GridMap3dError> {
+        // Count first, then emit into exact-sized buffers. Neither pass reads edges,
+        // so replacing a column cannot affect the remaining counts or destinations.
+        let mut replay = *budget;
+        let mut plan = Vec::new();
+        for key in keys {
+            let col = &self.columns[&key];
+            let n = col.floors.len();
+            charge(&mut budget.bytes, n.saturating_mul(size_of::<usize>()))?;
+            if Arc::strong_count(col) > 1 {
+                charge(&mut budget.floors, n)?;
+                charge(
+                    &mut budget.bytes,
+                    n.saturating_mul(size_of::<TacticalFloorSpan>()),
+                )?;
+                charge(
+                    &mut budget.bytes,
+                    col.volumes.len().saturating_mul(size_of::<Volume>()),
+                )?;
+            }
+            let mut counts = Vec::with_capacity(n);
+            for source in &col.floors {
+                let mut count = 0;
+                self.link(source, budget, |_| count += 1)?;
+                counts.push(count);
+            }
+            plan.push((key, counts));
+        }
+        for (key, counts) in plan {
+            let col = self.columns.get_mut(&key).unwrap();
+            if Arc::get_mut(col).is_none() {
+                *col = Arc::new(TacticalColumnSpans {
+                    volumes: col.volumes.clone(),
+                    floors: col
+                        .floors
+                        .iter()
+                        .map(|floor| TacticalFloorSpan {
+                            edges: Vec::new(),
+                            ..*floor
+                        })
+                        .collect(),
+                });
+            }
+            for (i, count) in counts.into_iter().enumerate() {
+                let mut edges = Vec::with_capacity(count);
+                self.link(&self.columns[&key].floors[i], &mut replay, |edge| {
+                    edges.push(edge)
+                })?;
+                Arc::make_mut(self.columns.get_mut(&key).unwrap()).floors[i].edges = edges;
+            }
+        }
+        Ok(())
+    }
+    fn link(
+        &self,
+        source: &TacticalFloorSpan,
+        budget: &mut TacticalBuildBudget,
+        mut emit: impl FnMut(TacticalEdge),
+    ) -> Result<(), GridMap3dError> {
+        let key = source.id.column;
+        if source.walkable {
+            for (d, &dir) in self.directions().iter().enumerate() {
+                let (cover, corner_peek_mask) = self.directional_cover(source.id, d as u8);
+                for gap in 0..=self.rules.max_jump_gap {
+                    let Some(next) = key.offset(dir, i32::from(gap) + 1) else {
+                        break;
+                    };
+                    let Some(col) = self.column(next) else {
+                        continue;
+                    };
+                    let min = source.floor_substeps - i64::from(self.rules.max_drop_down);
+                    let max = source.floor_substeps + i64::from(self.rules.max_step_up);
+                    let first = col.floors.partition_point(|t| t.floor_substeps < min);
+                    let end = col.floors.partition_point(|t| t.floor_substeps <= max);
+                    charge(&mut budget.candidate_pairs, end - first)?;
+                    let mut linked = false;
+                    for target in col.floors[first..end].iter().filter(|t| t.walkable) {
+                        let dy = target.floor_substeps - source.floor_substeps;
+                        let high = source.floor_substeps.max(target.floor_substeps);
+                        let top = high + i64::from(self.rules.clearance_substeps);
+                        // finish() already found the first solid above each floor.
+                        let clear = |floor: &TacticalFloorSpan| match floor.clearance {
+                            TacticalClearance::Unbounded => true,
+                            // A very tall gap may have saturated the public u32 clearance.
+                            TacticalClearance::Bounded(u32::MAX)
+                                if top - floor.floor_substeps > i64::from(u32::MAX) =>
+                            {
+                                self.columns[&floor.id.column]
+                                    .clear_between(floor.floor_substeps, top)
+                            }
+                            TacticalClearance::Bounded(n) => {
+                                i64::from(n) >= top - floor.floor_substeps
+                            }
                         };
-                        let Some(col) = self.column(next) else {
+                        if !clear(source) || !clear(target) {
                             continue;
-                        };
-                        let before = edges.len();
-                        for target in col.floors.iter().filter(|t| t.walkable) {
-                            let dy = target.floor_substeps - source.floor_substeps;
-                            if dy > i64::from(self.rules.max_step_up)
-                                || -dy > i64::from(self.rules.max_drop_down)
-                            {
+                        }
+                        let move_kind = if gap > 0 {
+                            let Ok(dy_substeps) = i32::try_from(dy) else {
                                 continue;
-                            }
-                            let high = source.floor_substeps.max(target.floor_substeps);
-                            let top = high + i64::from(self.rules.clearance_substeps);
-                            if !self.columns[&key].clear_between(source.floor_substeps, top)
-                                || !col.clear_between(target.floor_substeps, top)
-                            {
-                                continue;
-                            }
-                            let move_kind = if gap > 0 {
-                                let Ok(dy_substeps) = i32::try_from(dy) else {
-                                    continue;
-                                };
-                                TacticalMoveKind::JumpGap {
-                                    horizontal: gap,
-                                    dy_substeps,
-                                }
-                            } else if dy > 0 {
-                                TacticalMoveKind::StepUp(dy as u32)
-                            } else if dy < 0 {
-                                TacticalMoveKind::DropDown((-dy) as u32)
-                            } else {
-                                TacticalMoveKind::Walk
                             };
-                            edges.push(TacticalEdge {
-                                direction: d as u8,
-                                target: target.id,
-                                move_kind,
-                                cover,
-                                corner_peek_mask,
-                            });
-                        }
-                        if edges.len() != before
-                            || !col.clear_between(
-                                source.floor_substeps,
-                                source.floor_substeps + i64::from(self.rules.clearance_substeps),
-                            )
-                        {
-                            break;
-                        }
+                            TacticalMoveKind::JumpGap {
+                                horizontal: gap,
+                                dy_substeps,
+                            }
+                        } else if dy > 0 {
+                            TacticalMoveKind::StepUp(dy as u32)
+                        } else if dy < 0 {
+                            TacticalMoveKind::DropDown((-dy) as u32)
+                        } else {
+                            TacticalMoveKind::Walk
+                        };
+                        charge(&mut budget.edges, 1)?;
+                        charge(&mut budget.bytes, size_of::<TacticalEdge>())?;
+                        linked = true;
+                        emit(TacticalEdge {
+                            direction: d as u8,
+                            target: target.id,
+                            move_kind,
+                            cover,
+                            corner_peek_mask,
+                        });
+                    }
+                    if linked
+                        || !col.clear_between(
+                            source.floor_substeps,
+                            source.floor_substeps + i64::from(self.rules.clearance_substeps),
+                        )
+                    {
+                        break;
                     }
                 }
             }
-            Arc::make_mut(self.columns.get_mut(&key).unwrap()).floors[i].edges = edges;
         }
+        Ok(())
     }
     fn side(&self, id: TacticalSpanId, d: usize, left: bool) -> Option<TacticalSpanId> {
         let dirs = self.directions();

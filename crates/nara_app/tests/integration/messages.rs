@@ -81,3 +81,65 @@ fn frame_and_fixed_message_buffers_age_on_their_own_cadence() {
         .unwrap();
     assert!(app.world().resource::<Messages<Pulse>>().is_empty());
 }
+
+#[test]
+fn rollback_log_is_required_at_capture_and_rebuilt_on_restore() {
+    use nara_app::{FixedCheckpointError, FixedEventLog};
+    #[derive(Message, Clone, Debug, PartialEq)]
+    struct Event(u8);
+    let mut app = App::new();
+    app.add_rollback_message::<Event>().unwrap();
+    FixedEventLog::install(app.world_mut().unwrap(), 0, vec![Event(7)], vec![Event(8)]).unwrap();
+    let saved = app.capture_fixed_timeline().unwrap();
+    app.world_mut()
+        .unwrap()
+        .remove_resource::<FixedEventLog<Event>>()
+        .unwrap();
+    assert!(matches!(
+        app.capture_fixed_timeline(),
+        Err(FixedCheckpointError::MissingMessageBuffer { .. })
+    ));
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(
+        app.world().resource::<FixedEventLog<Event>>().at(0),
+        &[Event(7)]
+    );
+    assert_eq!(
+        app.world()
+            .resource::<Messages<Event>>()
+            .iter_current_update_messages()
+            .next(),
+        Some(&Event(8))
+    );
+}
+
+#[test]
+fn timeline_capture_rejects_log_from_a_different_fixed_tick() {
+    use nara_app::{FixedCheckpointError, FixedEventLog};
+    #[derive(Message, Clone, Debug, PartialEq)]
+    struct Event(u8);
+    let mut app = App::new();
+    app.add_rollback_message::<Event>().unwrap();
+    app.capture_fixed_timeline().unwrap();
+    app.world_mut().unwrap().write_message(Event(1));
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let clock = app.capture_fixed_clock().unwrap();
+    let saved = app.capture_fixed_timeline().unwrap();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    app.restore_fixed_clock(clock).unwrap();
+    assert!(matches!(
+        app.capture_fixed_timeline(),
+        Err(FixedCheckpointError::InvalidClockSnapshot(_))
+    ));
+    app.restore_fixed_timeline(&saved).unwrap();
+    app.capture_fixed_timeline().unwrap();
+    assert_eq!(
+        app.world().resource::<FixedEventLog<Event>>().at(1),
+        &[Event(1)]
+    );
+    let mut candidate = App::new();
+    candidate.add_rollback_message::<Event>().unwrap();
+    candidate.import_fixed_clock(clock).unwrap();
+    FixedEventLog::install(candidate.world_mut().unwrap(), 1, vec![Event(2)], vec![]).unwrap();
+    candidate.capture_fixed_timeline().unwrap();
+}

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_ecs::Resource;
 
@@ -66,6 +66,7 @@ struct Pending<E> {
 #[derive(Debug, Resource)]
 pub struct ConfirmedEffectQueue<E, K = String> {
     pending: BTreeMap<K, Pending<E>>,
+    by_tick: BTreeSet<(u64, K)>,
     queue_id: u64,
     generation: u64,
     version: u64,
@@ -88,6 +89,7 @@ impl<E, K> Default for ConfirmedEffectQueue<E, K> {
             prepared: None,
             invalidated: None,
             pending: BTreeMap::new(),
+            by_tick: BTreeSet::new(),
             delivered: BTreeMap::new(),
             delivery_sequence: 0,
         }
@@ -97,14 +99,14 @@ impl<E, K> Default for ConfirmedEffectQueue<E, K> {
 impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
     /// The earliest pending tick wins. Replaying that tick replaces its payload.
     pub fn enqueue(&mut self, speculative_tick: u64, key: K, payload: E) {
-        if self.was_delivered(&key)
-            || self
-                .pending
-                .get(&key)
-                .is_some_and(|entry| entry.tick < speculative_tick)
-        {
+        let previous = self.pending.get(&key).map(|entry| entry.tick);
+        if self.was_delivered(&key) || previous.is_some_and(|tick| tick < speculative_tick) {
             return;
         }
+        // Clone keys before changing either index or invalidating a live receipt.
+        let reindex = previous != Some(speculative_tick);
+        let old_index = previous.filter(|_| reindex).map(|tick| (tick, key.clone()));
+        let new_index = reindex.then(|| (speculative_tick, key.clone()));
         if self
             .prepared
             .as_ref()
@@ -116,6 +118,12 @@ impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
             .version
             .checked_add(1)
             .expect("effect versions exhausted");
+        if let Some(old) = old_index {
+            self.by_tick.remove(&old);
+        }
+        if let Some(new) = new_index {
+            self.by_tick.insert(new);
+        }
         self.pending.insert(
             key,
             Pending {
@@ -140,49 +148,49 @@ impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
         {
             self.invalidate(PreparedBatchError::InvalidatedByRollback);
         }
-        self.pending.retain(|_, e| e.tick < tick);
+        while self.by_tick.last().is_some_and(|(t, _)| *t >= tick) {
+            let (_, key) = self.by_tick.pop_last().expect("pending rollback entry");
+            self.pending.remove(&key);
+        }
     }
 
-    fn reserve(
-        &mut self,
+    fn plan_reservation(
+        &self,
         confirmed_tick: u64,
         limit: usize,
     ) -> Result<PreparedBatchToken<K>, PreparedBatchError> {
         if self.prepared.is_some() {
             return Err(PreparedBatchError::BatchAlreadyPending);
         }
-        let mut ready: Vec<_> = self
-            .pending
+        let entries = self
+            .by_tick
             .iter()
-            .filter(|(_, e)| e.tick <= confirmed_tick)
-            .map(|(k, e)| (e.tick, k, e.version))
-            .collect();
-        ready.sort_unstable();
-        let entries = ready
-            .into_iter()
+            .take_while(|(tick, _)| *tick <= confirmed_tick)
             .take(limit)
             .enumerate()
-            .map(|(index, (tick, key, entry_version))| Reservation {
+            .map(|(index, (tick, key))| Reservation {
                 key: key.clone(),
-                tick,
-                entry_version,
+                tick: *tick,
+                entry_version: self.pending[key].version,
                 delivery_sequence: self
                     .delivery_sequence
                     .checked_add(index as u64 + 1)
                     .expect("effect delivery sequence exhausted"),
             })
             .collect();
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("effect generations exhausted");
-        let token = PreparedBatchToken {
+        Ok(PreparedBatchToken {
             queue_id: self.queue_id,
-            generation: self.generation,
+            generation: self
+                .generation
+                .checked_add(1)
+                .expect("effect generations exhausted"),
             entries,
-        };
+        })
+    }
+
+    fn publish(&mut self, token: &PreparedBatchToken<K>) {
         self.prepared = Some(token.clone());
-        Ok(token)
+        self.generation = token.generation;
     }
 
     /// Persist the returned records before committing. Even an empty reservation
@@ -195,7 +203,7 @@ impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
     where
         E: Clone,
     {
-        let token = self.reserve(confirmed_tick, limit)?;
+        let token = self.plan_reservation(confirmed_tick, limit)?;
         let records = token
             .entries
             .iter()
@@ -206,6 +214,7 @@ impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
                 payload: self.pending[&r.key].payload.clone(),
             })
             .collect();
+        self.publish(&token);
         Ok(PreparedEffectBatch { token, records })
     }
 
@@ -251,6 +260,7 @@ impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
             .into_iter()
             .map(|r| {
                 let (key, entry) = self.pending.remove_entry(&r.key).expect("validated effect");
+                let (_, key) = self.by_tick.take(&(r.tick, key)).expect("indexed effect");
                 self.delivered.insert(key, r.tick);
                 self.delivery_sequence = r.delivery_sequence;
                 ConfirmedEffectRecord {
@@ -270,9 +280,10 @@ impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
     /// Immediate local delivery. An outstanding durable reservation blocks this path.
     #[must_use]
     pub fn confirm_through(&mut self, confirmed_tick: u64) -> Vec<ConfirmedEffectRecord<K, E>> {
-        let Ok(token) = self.reserve(confirmed_tick, usize::MAX) else {
+        let Ok(token) = self.plan_reservation(confirmed_tick, usize::MAX) else {
             return Vec::new();
         };
+        self.publish(&token);
         self.commit_prepared(token)
             .expect("fresh effect reservation")
     }
@@ -298,6 +309,81 @@ impl<E, K: Ord + Clone> ConfirmedEffectQueue<E, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloning_failure_does_not_publish_a_reservation() {
+        struct PanicOnClone;
+        impl Clone for PanicOnClone {
+            fn clone(&self) -> Self {
+                panic!("payload clone")
+            }
+        }
+        let mut q = ConfirmedEffectQueue::default();
+        q.enqueue(1, 7, PanicOnClone);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| q.prepare_through(1, 1)))
+                .is_err()
+        );
+        assert_eq!(q.delivery_sequence(), 0);
+        assert_eq!(q.confirm_through(1).len(), 1);
+    }
+
+    #[test]
+    fn one_record_reservation_does_not_sort_the_backlog() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COMPARISONS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Eq, PartialEq)]
+        struct Key(u32);
+        impl Ord for Key {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                COMPARISONS.fetch_add(1, Ordering::Relaxed);
+                self.0.cmp(&other.0)
+            }
+        }
+        impl PartialOrd for Key {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let mut q = ConfirmedEffectQueue::default();
+        for i in 0..4096 {
+            q.enqueue(1, Key(i), i);
+        }
+        COMPARISONS.store(0, Ordering::Relaxed);
+        for i in 0..16 {
+            let batch = q.prepare_through(1, 1).unwrap();
+            assert_eq!(batch.records[0].payload, i);
+            q.commit_prepared(batch.token).unwrap();
+        }
+        // Even all sixteen prepare/commit pairs should cost less than one full sort.
+        assert!(COMPARISONS.load(Ordering::Relaxed) < 4095);
+    }
+
+    #[test]
+    fn single_record_drains_follow_tick_then_key_after_replacement_and_rollback() {
+        let mut q = ConfirmedEffectQueue::default();
+        for key in (0..256).rev() {
+            q.enqueue(key % 4, key, key);
+        }
+        q.enqueue(0, 255, 999);
+        q.rollback_from(3);
+        let mut expected: Vec<_> = (0..256)
+            .filter(|k| k % 4 < 3)
+            .map(|k| (k % 4, k, k))
+            .collect();
+        expected.push((0, 255, 999));
+        expected.sort_unstable();
+        for (tick, key, payload) in expected {
+            let batch = q.prepare_through(2, 1).unwrap();
+            let record = &batch.records[0];
+            assert_eq!(
+                (record.tick, record.key, record.payload),
+                (tick, key, payload)
+            );
+            assert_eq!(q.commit_prepared(batch.token).unwrap(), batch.records);
+        }
+        assert_eq!(q.pending_count(), 0);
+    }
 
     #[test]
     fn replay_only_delivers_reemitted_effects_once() {

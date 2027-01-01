@@ -11,6 +11,7 @@ use nara_gridmap_3d::prelude::*;
 mod dual_grid;
 mod geometry;
 mod hex_prism;
+mod regressions;
 mod schema;
 mod symmetry;
 mod tactical_search;

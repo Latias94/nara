@@ -37,7 +37,7 @@ impl RecordedActions {
 
     /// Replaces the given action state with this snapshot.
     pub fn load_input(&self, state: &mut ActionState) {
-        state.load_recorded(self);
+        state.load_live_snapshot(self);
     }
 
     pub(super) fn matches(&self, actual: &Self) -> bool {

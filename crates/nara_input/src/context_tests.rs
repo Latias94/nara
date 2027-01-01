@@ -566,3 +566,140 @@ fn overlay_fences_unlayered_live_controls_until_neutral() {
     assert!(live.pressed("other"));
     assert!(live.axis("pan") > 0.);
 }
+
+#[test]
+fn suppressed_release_ends_the_hold_above_a_modal() {
+    let mut app = fixture();
+    push(&mut app, "menu", 30, PassThrough);
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    let fixed = step(&mut app);
+    assert!(fixed.pressed("jump"));
+    assert!(fixed.pressed_in(&context("menu"), "accept"));
+    push(&mut app, "dialog", 20, BlockLower);
+    let fixed = step(&mut app);
+    assert!(fixed.just_released("jump"));
+    assert!(fixed.pressed_in(&context("menu"), "accept"));
+    key(&mut app, ONE, KeyCode::Space, Released);
+    let fixed = step(&mut app);
+    assert!(fixed.just_released_in(&context("menu"), "accept"));
+    assert!(!fixed.pressed_in(&context("menu"), "accept"));
+    assert!(step(&mut app).edges().is_empty());
+}
+
+#[test]
+fn shadowed_block_lower_stops_blocking_until_revealed() {
+    let mut app = fixture();
+    push(&mut app, "menu", 30, BlockLower);
+    let pass = push(&mut app, "menu", 10, PassThrough);
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    let fixed = step(&mut app);
+    assert!(fixed.pressed_in(&context("menu"), "accept"));
+    assert!(fixed.pressed("jump"));
+    assert!(maps(&mut app).pop_context(pass));
+    assert!(step(&mut app).just_released("jump"));
+}
+
+#[test]
+fn suppressed_buttons_only_release_their_own_chords_and_never_finish_taps() {
+    let mut app = fixture();
+    let menu = context("menu");
+    let mut builder = ActionMapBuilder::gameplay();
+    builder
+        .declare_context(menu.clone(), false)
+        .unwrap()
+        .declare_context(context("dialog"), false)
+        .unwrap()
+        .bind_key("jump", KeyCode::Space)
+        .unwrap();
+    let bind = |name, key| {
+        ActionBinding::key(ActionId::new(name).unwrap(), key).with_context(menu.clone())
+    };
+    let deadline = FixedTime::DEFAULT_TIMESTEP * 10;
+    builder
+        .bind(bind("chord", KeyCode::KeyD).with_chord(&[InputBinding::Key(KeyCode::Space)]))
+        .unwrap()
+        .bind(bind("tap", KeyCode::Space).with_tap(deadline))
+        .unwrap()
+        .bind(bind("twice", KeyCode::Space).with_double_tap(deadline, deadline))
+        .unwrap();
+    maps(&mut app)
+        .set_primary(builder.build().unwrap())
+        .unwrap();
+    push(&mut app, "menu", 30, PassThrough);
+    for k in [KeyCode::Space, KeyCode::KeyD, KeyCode::Enter] {
+        key(&mut app, ONE, k, Pressed);
+    }
+    assert!(step(&mut app).pressed_in(&menu, "chord"));
+    push(&mut app, "dialog", 20, BlockLower);
+    key(&mut app, ONE, KeyCode::Enter, Released);
+    assert!(step(&mut app).pressed_in(&menu, "chord"));
+    key(&mut app, ONE, KeyCode::Space, Released);
+    let fixed = step(&mut app);
+    assert!(fixed.just_released_in(&menu, "chord"));
+    assert!(!fixed.just_pressed_in(&menu, "tap"));
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    key(&mut app, ONE, KeyCode::Space, Released);
+    let fixed = step(&mut app);
+    assert!(fixed.just_pressed_in(&menu, "tap"));
+    assert!(!fixed.just_pressed_in(&menu, "twice"));
+    assert!(!fixed.just_pressed_in(&menu, "chord"));
+}
+
+#[test]
+fn nested_navigation_consumes_matches_and_keeps_its_seat_modal_until_parent_closes() {
+    let mut app = fixture();
+    let navigation = ActionContext::navigation();
+    let layer = |priority, policy| {
+        InputContextLayer::new(navigation.clone(), priority, policy).for_seat(ONE)
+    };
+    let parent = maps(&mut app)
+        .push_context_if(layer(20, BlockLower), || true)
+        .unwrap()
+        .unwrap();
+    maps(&mut app)
+        .push_context_if(layer(30, ConsumeMatched), || true)
+        .unwrap()
+        .unwrap();
+    let mut maps = maps(&mut app);
+    assert!(maps.consumes(ONE, &navigation));
+    assert!(maps.blocked(ONE, &ActionContext::gameplay()));
+    assert!(!maps.blocked(TWO, &ActionContext::gameplay()));
+    assert!(maps.pop_context(parent));
+    assert!(maps.consumes(ONE, &navigation));
+    assert!(!maps.blocked(ONE, &ActionContext::gameplay()));
+}
+
+#[test]
+fn ordinary_navigation_overrides_do_not_create_nested_focus_scopes() {
+    let mut maps = ActionMaps::default();
+    let navigation = ActionContext::navigation();
+    for policy in [BlockLower, ConsumeMatched] {
+        maps.push_context(InputContextLayer::new(navigation.clone(), 20, policy).for_seat(ONE))
+            .unwrap();
+    }
+    assert!(maps.consumes(ONE, &navigation));
+    assert!(!maps.blocked(ONE, &ActionContext::gameplay()));
+}
+
+#[test]
+fn custom_menu_context_inherits_parent_modal_until_parent_closes() {
+    for nested in [true, false] {
+        let mut app = fixture();
+        let mut maps = maps(&mut app);
+        let mut push = |priority, policy| {
+            let layer = InputContextLayer::new(context("menu"), priority, policy).for_seat(ONE);
+            if nested {
+                maps.push_context_if(layer, || true).unwrap().unwrap()
+            } else {
+                maps.push_context(layer).unwrap()
+            }
+        };
+        let parent = push(30, BlockLower);
+        let child = push(40, ConsumeMatched);
+        assert_eq!(maps.blocked(ONE, &ActionContext::gameplay()), nested);
+        assert!(maps.pop_context(child));
+        assert!(maps.blocked(ONE, &ActionContext::gameplay()));
+        assert!(maps.pop_context(parent));
+        assert!(!maps.blocked(ONE, &ActionContext::gameplay()));
+    }
+}

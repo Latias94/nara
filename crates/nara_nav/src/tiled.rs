@@ -128,9 +128,13 @@ impl TiledNavMesh3d {
         if self.source_to_local == translation {
             return false;
         }
-        self.runtime
+        if !self
+            .runtime
             .world
-            .shift_origin(crate::query::to_h(-translation));
+            .shift_origin(crate::query::to_h(-translation))
+        {
+            return false;
+        }
         self.runtime.record_projection_change();
         self.source_to_local = translation;
         for tile in self.tiles.values_mut() {
@@ -628,6 +632,64 @@ struct TileBatch {
     next_border: u64,
     revision: u64,
 }
+/// Exclusive synchronous publication. The projection is private to this guard
+/// until acceptance. Dropping it cancels only the transaction it prepared.
+#[must_use]
+pub struct NavTileReplacement3d<'a> {
+    grid: &'a mut TiledNavMesh3d,
+    translation: DVec3,
+    pending: bool,
+}
+impl NavTileReplacement3d<'_> {
+    pub fn grid(&self) -> &TiledNavMesh3d {
+        self.grid
+    }
+
+    /// Products already have source coordinates. Only change the final projection.
+    pub fn sync_world_origin(&mut self, origin: &WorldOriginOffset3d) {
+        self.translation = -DVec3::from_array(origin.accumulated_offset);
+    }
+
+    pub fn decide_batch(mut self, accept: bool) -> Result<(), NavTileError> {
+        if accept {
+            let candidate = self
+                .grid
+                .provisional_view()
+                .ok_or(NavTileError::Publication(
+                    hodox::TransactionError::StaleToken,
+                ))?;
+            validate_projection(&candidate, self.translation)?;
+        }
+        self.grid
+            .decide_batch(accept)
+            .map_err(NavTileError::Publication)?;
+        self.pending = false;
+        if accept {
+            // No intervening writes are possible between validating the candidate
+            // and shifting the accepted root under this exclusive borrow.
+            self.grid.set_source_to_local(self.translation);
+        }
+        Ok(())
+    }
+}
+impl Drop for NavTileReplacement3d<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            let _ = self.grid.decide_batch(false);
+        }
+    }
+}
+fn validate_projection(view: &hodox::NavView3d, translation: DVec3) -> Result<(), NavTileError> {
+    if !translation.is_finite() {
+        return Err(NavTileError::InvalidConfig);
+    }
+    if *view.origin() != crate::query::to_h(-translation) && view.pose_revision().0 == u64::MAX {
+        return Err(NavTileError::Publication(
+            hodox::TransactionError::RevisionExhausted,
+        ));
+    }
+    Ok(())
+}
 impl TiledNavMesh3d {
     /// Zero tile allowance keeps immediate masks active without spending rebuild work.
     pub fn set_carve_budget(&mut self, tiles: usize, limits: hodox::CarveBudget) {
@@ -658,6 +720,57 @@ impl TiledNavMesh3d {
         owner: hodox::TileOwner,
         outgoing: impl IntoIterator<Item = (NavTileCoord, hodox::TileOwner)>,
     ) -> Result<(), NavTileError> {
+        self.stage_replacement(tiles, owner, outgoing, -self.source_to_local)
+    }
+
+    fn require_idle(&self) -> Result<(), NavTileError> {
+        if self.staged.is_some() || self.provisional_view().is_some() {
+            return Err(NavTileError::Publication(
+                hodox::TransactionError::ProvisionalConflict,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Synchronize a projection-only publication without moving another producer's batch.
+    pub fn try_sync_world_origin(
+        &mut self,
+        origin: &WorldOriginOffset3d,
+    ) -> Result<(), NavTileError> {
+        self.require_idle()?;
+        let translation = -DVec3::from_array(origin.accumulated_offset);
+        validate_projection(&self.view(), translation)?;
+        self.set_source_to_local(translation);
+        Ok(())
+    }
+
+    /// Interpret incoming geometry in the requested local basis. Committed queries
+    /// and the provisional view remain in the current basis until acceptance.
+    pub fn prepare_tile_replacement_at_origin(
+        &mut self,
+        tiles: impl IntoIterator<Item = (NavTileCoord, NavMeshTile3d)>,
+        owner: hodox::TileOwner,
+        outgoing: impl IntoIterator<Item = (NavTileCoord, hodox::TileOwner)>,
+        origin: &WorldOriginOffset3d,
+    ) -> Result<NavTileReplacement3d<'_>, NavTileError> {
+        let translation = -DVec3::from_array(origin.accumulated_offset);
+        validate_projection(&self.view(), translation)?;
+        self.stage_replacement(tiles, owner, outgoing, -translation)?;
+        Ok(NavTileReplacement3d {
+            grid: self,
+            translation,
+            pending: true,
+        })
+    }
+
+    fn stage_replacement(
+        &mut self,
+        tiles: impl IntoIterator<Item = (NavTileCoord, NavMeshTile3d)>,
+        owner: hodox::TileOwner,
+        outgoing: impl IntoIterator<Item = (NavTileCoord, hodox::TileOwner)>,
+        input_to_source: DVec3,
+    ) -> Result<(), NavTileError> {
+        self.require_idle()?;
         let mut items = BTreeMap::new();
         let mut revision = self.tile_revision;
         for (coord, tile) in tiles {
@@ -668,7 +781,7 @@ impl TiledNavMesh3d {
                 .checked_add(1)
                 .ok_or(NavTileError::GenerationExhausted(coord))?;
             let mut tile = Some(tile);
-            self.prepare_product(coord, &mut tile, -self.source_to_local, revision, 0)?;
+            self.prepare_product(coord, &mut tile, input_to_source, revision, 0)?;
             items.insert(coord, tile.map(Arc::new));
         }
         // Withdraw obsolete coordinates in the same provisional transaction.
@@ -681,6 +794,11 @@ impl TiledNavMesh3d {
                 items.entry(coord).or_insert(None);
             }
         }
+        self.surface_revision
+            .checked_add(items.len() as u64)
+            .ok_or(NavTileError::Publication(
+                hodox::TransactionError::RevisionExhausted,
+            ))?;
         let (tx, next_border, profile) = self.products(&items, owner)?;
         self.runtime
             .stage(

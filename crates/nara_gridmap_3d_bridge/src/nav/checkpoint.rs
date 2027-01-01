@@ -22,21 +22,63 @@ impl GridMapTacticalState {
     }
 }
 
+fn check_headroom(
+    revision: u64,
+    incoming: usize,
+    reassignments: usize,
+    coord: NavTileCoord,
+) -> Result<(), NavTileError> {
+    incoming
+        .checked_add(reassignments)
+        .and_then(|n| revision.checked_add(n as u64))
+        .map(|_| ())
+        .ok_or(NavTileError::GenerationExhausted(coord))
+}
+
+fn commit(grid: &mut TiledNavMesh3d) -> Result<(), NavTileError> {
+    if let Err(error) = grid.decide_batch(true) {
+        let _ = grid.decide_batch(false);
+        return Err(NavTileError::Publication(error));
+    }
+    Ok(())
+}
+
+pub(crate) struct RestoredNavigation {
+    pub owners: GridMapNavOwners3d,
+    pub degraded: Option<GridMapNavError>,
+}
+
 impl NavCheckpoint {
-    pub(crate) fn capture(world: &World, maps: impl Iterator<Item = Entity>) -> Self {
+    pub(crate) fn capture(
+        world: &World,
+        maps: impl Iterator<Item = Entity>,
+        offset: [f64; 3],
+    ) -> Result<Self, GridMapNavError> {
         let installed = world
             .get_resource::<GridMapNavOwners3d>()
             .cloned()
             .unwrap_or_default();
         let mut tiles = BTreeMap::new();
-        if let Some(grid) = world.get_resource::<TiledNavMesh3d>() {
+
+        if installed.maps.values().any(|owners| !owners.is_empty()) {
+            let grid = world
+                .get_resource::<TiledNavMesh3d>()
+                .ok_or(GridMapNavError::Stale)?;
             let view = grid.view();
-            for (&coord, &owner) in installed.0.values().flatten() {
-                if view.tile_owner(coord.into()) == Some(owner)
-                    && let Some(tile) = grid.tile(coord)
-                {
-                    tiles.insert(coord, tile.clone());
+            let projection = view.origin();
+            let saved = [projection.x, projection.y, projection.z];
+            if saved != offset {
+                return Err(GridMapNavError::CheckpointOriginMismatch {
+                    saved,
+                    current: offset,
+                });
+            }
+            for (&coord, &owner) in installed.maps.values().flatten() {
+                let tile = grid.tile(coord).ok_or(GridMapNavError::Stale)?;
+                if view.tile_owner(coord.into()) != Some(owner) || tiles.contains_key(&coord) {
+                    return Err(GridMapNavError::TileConflict(coord));
                 }
+                tiles.insert(coord, tile.clone());
             }
         }
         let states = maps
@@ -51,11 +93,11 @@ impl NavCheckpoint {
                 ))
             })
             .collect();
-        Self {
+        Ok(Self {
             installed,
             tiles,
             states,
-        }
+        })
     }
 
     // A single replacement admits all incoming and withdrawing tiles atomically.
@@ -63,14 +105,18 @@ impl NavCheckpoint {
     pub(crate) fn restore_tiles(
         &self,
         world: &mut World,
-    ) -> Result<GridMapNavOwners3d, GridMapNavError> {
+        offset: WorldOriginOffset3d,
+    ) -> Result<RestoredNavigation, GridMapNavError> {
         let current: Owners = world
             .get_resource::<GridMapNavOwners3d>()
             .into_iter()
-            .flat_map(|maps| maps.0.values().flatten())
+            .flat_map(|registry| registry.maps.values().flatten())
             .map(|(&c, &o)| (c, o))
             .collect();
-        let mut restored = self.installed.clone();
+        let mut restored = RestoredNavigation {
+            owners: self.installed.clone(),
+            degraded: None,
+        };
         if self.tiles.is_empty() && current.is_empty() {
             return Ok(restored);
         }
@@ -85,10 +131,8 @@ impl NavCheckpoint {
                 outgoing.push((coord, previous));
             }
         }
-        for (&coord, &saved) in restored.0.values().flatten() {
-            let Some(tile) = self.tiles.get(&coord) else {
-                continue;
-            };
+        for (&coord, &saved) in self.installed.maps.values().flatten() {
+            let tile = &self.tiles[&coord];
             if let Some(live) = grid.tile(coord) {
                 let actual = view.tile_owner(coord.into());
                 if actual.is_none() || actual != current.get(&coord).copied() {
@@ -100,27 +144,18 @@ impl NavCheckpoint {
             }
             incoming.insert(coord, saved);
         }
+        // The host may have just restored the origin resource, before the
+        // navigation plugin has run its next projection pass.
         let Some(&owner) = incoming
             .values()
             .next()
             .or_else(|| outgoing.first().map(|(_, o)| o))
         else {
+            grid.try_sync_world_origin(&offset)?;
             return Ok(restored);
         };
-        grid.prepare_tile_replacement(
-            incoming.keys().map(|&c| (c, self.tiles[&c].clone())),
-            owner,
-            outgoing,
-        )?;
-        if let Err(error) = grid.decide_batch(true) {
-            let _ = grid.decide_batch(false);
-            return Err(NavTileError::Publication(error).into());
-        }
-        // A tile transaction carries one owner. Reapply distinct saved identities to
-        // the already validated geometry while the world is still exclusively held.
-        // If revisions are exhausted the atomic replacement remains authoritative.
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for (coord, saved) in incoming {
+        for (&coord, &saved) in &incoming {
             if saved != owner {
                 groups
                     .entry((saved.region, saved.instance, saved.generation))
@@ -128,6 +163,65 @@ impl NavCheckpoint {
                     .push(coord);
             }
         }
+        let follow_up = groups.values().map(Vec::len).sum();
+        if let Some(&coord) = incoming.keys().next()
+            && !groups.is_empty()
+        {
+            // Tile generations can also be consumed by queued obstacle work.
+            let dirty = grid.dirty_tiles();
+            let highest = grid
+                .tiles()
+                .map(|(_, t)| t.generation())
+                .chain(
+                    dirty
+                        .coordinates()
+                        .filter_map(|c| dirty.desired_generation(c)),
+                )
+                .max()
+                .unwrap_or(0);
+            check_headroom(highest, incoming.len(), follow_up, coord)?;
+            check_headroom(view.topology_revision().0, 1, groups.len(), coord)?;
+        }
+        // A backend transaction carries a single owner. Validate every owner
+        // against the live grid, cancelling each probe before staging the
+        // complete geometry and all withdrawals in one portal transaction.
+        for (&(region, instance, generation), coords) in &groups {
+            let saved = TileOwner {
+                region,
+                instance,
+                generation,
+            };
+            grid.prepare_tile_replacement_at_origin(
+                coords.iter().map(|&c| (c, self.tiles[&c].clone())),
+                saved,
+                [],
+                &offset,
+            )?
+            .decide_batch(false)?;
+        }
+        let vacant = incoming.keys().copied().find(|&c| grid.tile(c).is_none());
+        let ordered = incoming
+            .keys()
+            .copied()
+            .filter(|&c| Some(c) != vacant)
+            .chain(vacant);
+        let replacement = grid.prepare_tile_replacement_at_origin(
+            ordered.map(|c| (c, self.tiles[&c].clone())),
+            owner,
+            outgoing,
+            &offset,
+        )?;
+        // At a vacant coordinate the public tile accessor exposes the staged
+        // generation. Order it last to include retired and hidden revisions.
+        if let Some(c) = vacant {
+            check_headroom(
+                replacement.grid().tile(c).unwrap().generation(),
+                0,
+                follow_up,
+                c,
+            )?;
+        }
+        replacement.decide_batch(true)?;
         for ((region, instance, generation), coords) in groups {
             let saved = TileOwner {
                 region,
@@ -135,15 +229,24 @@ impl NavCheckpoint {
                 generation,
             };
             let tiles = coords.iter().map(|&c| (c, self.tiles[&c].clone()));
-            if grid.prepare_tile_replacement(tiles, saved, []).is_ok() {
-                if grid.decide_batch(true).is_ok() {
-                    continue;
-                }
-                let _ = grid.decide_batch(false);
-            }
-            for (&coord, bound) in restored.0.values_mut().flatten() {
-                if coords.binary_search(&coord).is_ok() {
-                    *bound = owner;
+            if let Err(cause) = grid
+                .prepare_batch(tiles, saved)
+                .and_then(|()| commit(&mut grid))
+            {
+                // A backend failure after the atomic geometry commit cannot be
+                // rolled back here. Keep all three domains aligned and report it.
+                restored
+                    .degraded
+                    .get_or_insert(GridMapNavError::OwnerRestoreDegraded {
+                        coord: coords[0],
+                        expected: saved,
+                        actual: owner,
+                        cause,
+                    });
+                for (&coord, bound) in restored.owners.maps.values_mut().flatten() {
+                    if coords.binary_search(&coord).is_ok() {
+                        *bound = owner;
+                    }
                 }
             }
         }
@@ -163,7 +266,7 @@ impl NavCheckpoint {
             return;
         };
         let mut state = saved.snapshot();
-        if let Some(owners) = installed.0.get(&id) {
+        if let Some(owners) = installed.maps.get(&id) {
             state.owners.clone_from(owners);
         }
         // Retain old revisions for pending edits. Only local ABA fields change.
@@ -178,5 +281,19 @@ impl NavCheckpoint {
             entity.remove::<GridMapNavBridgeConfig>();
         }
         entity.insert(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_headroom_includes_follow_up_owner_publications() {
+        let coord = NavTileCoord::default();
+        assert!(check_headroom(u64::MAX - 3, 2, 1, coord).is_ok());
+        assert!(
+            matches!(check_headroom(u64::MAX - 2, 2, 1, coord), Err(NavTileError::GenerationExhausted(c)) if c == coord)
+        );
     }
 }

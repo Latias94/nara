@@ -31,6 +31,13 @@ impl Default for ActionMapBuilder {
 }
 
 impl ActionMapBuilder {
+    // Validate the entire edit after resolving swaps and restoring default slots.
+    pub(super) fn compile_edit(self) -> Result<ActionMapDefinition, ActionMapError> {
+        let candidate = self.compile()?;
+        crate::navigation::validate_navigation(&candidate)?;
+        Ok(candidate)
+    }
+
     #[must_use]
     pub fn new(limits: ActionMapLimits) -> Self {
         Self {

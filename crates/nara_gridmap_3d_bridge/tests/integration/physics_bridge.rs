@@ -787,3 +787,119 @@ fn prune_only_reclaims_retired_children() {
     step(&mut app);
     assert_eq!(slot(&app, owner, 0), live);
 }
+
+#[test]
+fn tick_zero_restore_preserves_absence_and_first_sweep() {
+    first_restored_sweep(false);
+}
+
+#[test]
+fn built_recipes_without_solver_commit_still_need_initial_sweep() {
+    first_restored_sweep(true);
+}
+
+fn first_restored_sweep(built: bool) {
+    let mut map = grid(Vec3::ONE, &[Solid]);
+    GridMap3dPatch::new()
+        .fill_box(&map, P::default(), P::new(2, 0, 2), value(1))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let (mut app, owner) = setup(map);
+    let world = app.world_mut().unwrap();
+    world.spawn((GridMap3d::default(), GridMapColliders3d::default()));
+    let actor = world
+        .spawn((
+            CharacterMotor3d {
+                velocity: Vec3::NEG_Y * 300.,
+                ..Default::default()
+            },
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(1.5, 3., 1.5),
+        ))
+        .id();
+    if built {
+        sync_gridmap_colliders(world);
+    }
+    let (cp, solver) = GridMapColliderCheckpoint3d::capture_pair(world).unwrap();
+    assert_eq!(cp.tick(), 0);
+    sync_gridmap_colliders(world);
+    let extra = world
+        .get::<GridMapColliders3d>(owner)
+        .unwrap()
+        .entity(key(0))
+        .unwrap();
+    cp.restore_pair(world, &solver).unwrap();
+    assert_eq!(world.get::<GridMapColliders3d>(owner).is_some(), built);
+    assert_eq!(world.get::<Disabled>(extra).is_some(), !built);
+    step(&mut app);
+    assert_eq!(slot(&app, owner, 0), extra);
+    assert_eq!(
+        app.world()
+            .get::<CharacterState3d>(actor)
+            .unwrap()
+            .ground_entity(),
+        Some(extra)
+    );
+    assert!((1.5..1.54).contains(&app.world().get::<Transform>(actor).unwrap().translation.y));
+}
+
+#[cfg(not(feature = "nav"))]
+fn reject_physics_rebase(delta: Vec3) {
+    let (mut app, owner) = setup(grid(Vec3::ONE, &[Solid]));
+    step(&mut app);
+    let (checkpoint, solver) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(nara_scene::WorldOriginOffset3d {
+        accumulated_offset: delta.as_dvec3().to_array(),
+        ..Default::default()
+    });
+    world
+        .entity_mut(owner)
+        .insert(Transform::from_translation(-delta));
+    let mut map = world.get_mut::<GridMap3d>(owner).unwrap();
+    GridMap3dPatch::new()
+        .set_cell(&map, P::default(), value(1))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let epoch = map.publication_epoch();
+    step(&mut app);
+    let child = slot(&app, owner, 0);
+    let world = app.world_mut().unwrap();
+    let bodies = world.resource::<PhysicsWorld3d>().committed_bodies();
+    let pose = world.resource::<PhysicsWorld3d>().body_pose(child).unwrap();
+    for paired in [true, false] {
+        let result = if paired {
+            checkpoint.restore_pair(world, &solver)
+        } else {
+            checkpoint.restore(world)
+        };
+        assert!(
+            matches!(result,Err(GridColliderError3d::CheckpointOriginMismatch { saved,current }) if saved == [0.;3] && current == delta.as_dvec3().to_array())
+        );
+        assert_eq!(
+            world.get::<GridMap3d>(owner).unwrap().publication_epoch(),
+            epoch
+        );
+        assert_eq!(world.get::<Transform>(owner).unwrap().translation, -delta);
+        assert_eq!(
+            world.resource::<PhysicsWorld3d>().committed_bodies(),
+            bodies
+        );
+        assert_eq!(
+            world.resource::<PhysicsWorld3d>().body_pose(child),
+            Some(pose)
+        );
+    }
+}
+#[cfg(not(feature = "nav"))]
+#[test]
+fn physics_checkpoint_rejects_horizontal_rebase() {
+    reject_physics_rebase(Vec3::X * 64.);
+}
+#[cfg(not(feature = "nav"))]
+#[test]
+fn physics_checkpoint_rejects_vertical_rebase() {
+    reject_physics_rebase(Vec3::Y * 64.);
+}

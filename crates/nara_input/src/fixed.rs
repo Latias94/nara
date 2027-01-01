@@ -69,7 +69,6 @@ impl PublishedInput {
 pub struct FixedActionState {
     state: ActionState,
     continuous: Option<Vec<RecordedHeldAction>>,
-    buffer_discards: Vec<InputSeatId>,
     #[cfg(feature = "replay")]
     reset_all: bool,
     live_snapshot: Weak<RecordedActions>,
@@ -98,7 +97,6 @@ impl FixedActionState {
     pub fn snapshot(&self) -> RecordedActions {
         let mut snapshot = self.state.recorded();
         snapshot.continuous.clone_from(&self.continuous);
-        snapshot.buffer_discards.clone_from(&self.buffer_discards);
         snapshot
     }
 
@@ -113,7 +111,6 @@ impl FixedActionState {
         if let Some(rows) = &mut self.continuous {
             sort_actions(rows);
         }
-        self.buffer_discards.clone_from(&snapshot.buffer_discards);
     }
 
     pub(crate) fn capture_live(
@@ -475,11 +472,22 @@ impl RecordedActions {
     }
 
     /// Merges disjoint seat snapshots in ascending seat order, preserving each seat's edge order.
+    /// At most [MAX_FIXED_EDGES] snapshots (including empty seats) can be merged.
+    /// Each row category also shares a single tick's budget across all seats.
     pub fn merge_seats(
         seats: impl IntoIterator<Item = (InputSeatId, Self)>,
     ) -> Result<Self, RecordedActionsError> {
         let mut ordered = BTreeMap::new();
-        for (seat, snapshot) in seats {
+        let mut remaining = Self::ROW_LIMITS;
+        for (index, (seat, snapshot)) in seats.into_iter().enumerate() {
+            if index >= MAX_FIXED_EDGES {
+                return Err(RecordedActionsError::InvalidSnapshot);
+            }
+            for (budget, count) in remaining.iter_mut().zip(snapshot.row_counts()) {
+                *budget = budget
+                    .checked_sub(count)
+                    .ok_or(RecordedActionsError::InvalidSnapshot)?;
+            }
             if snapshot.seats().any(|id| id != seat) {
                 return Err(RecordedActionsError::WrongSeat(seat));
             }
@@ -511,12 +519,29 @@ impl RecordedActions {
         Ok(merged)
     }
 
+    const ROW_LIMITS: [usize; 5] = [
+        MAX_FIXED_HELD_ACTIONS,
+        MAX_FIXED_EDGES,
+        MAX_FIXED_HELD_ACTIONS,
+        MAX_FIXED_HELD_ACTIONS,
+        MAX_SEAT_ACTION_MAPS,
+    ];
+
+    fn row_counts(&self) -> [usize; 5] {
+        [
+            self.held.len(),
+            self.edges.len(),
+            self.progress.len(),
+            self.continuous().len(),
+            self.buffer_discards.len(),
+        ]
+    }
+
     pub(crate) fn within_limits(&self) -> bool {
-        self.held.len() <= MAX_FIXED_HELD_ACTIONS
-            && self.edges.len() <= MAX_FIXED_EDGES
-            && self.progress.len() <= MAX_FIXED_HELD_ACTIONS
-            && self.continuous().len() <= MAX_FIXED_HELD_ACTIONS
-            && self.buffer_discards.len() <= MAX_SEAT_ACTION_MAPS
+        self.row_counts()
+            .into_iter()
+            .zip(Self::ROW_LIMITS)
+            .all(|(count, limit)| count <= limit)
     }
 
     pub fn validate(&self) -> Result<(), RecordedActionsError> {
@@ -615,6 +640,7 @@ impl ActionState {
     ) -> Result<RecordedActions, PendingInputLimitExceeded> {
         self.advance_fixed(maps, elapsed);
         self.take_fixed_input()
+            .filter(|actions| self.remember_submitted_presses(maps, actions))
             .map(Arc::unwrap_or_clone)
             .ok_or(PendingInputLimitExceeded(tick))
     }

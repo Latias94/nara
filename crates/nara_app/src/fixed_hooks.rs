@@ -115,7 +115,8 @@ pub trait FixedResourceCheckpoint: Resource {
 pub type FixedResourceRestore =
     Box<dyn Fn(&mut World, FixedRestorePhase) -> Result<(), FixedCheckpointError> + Send + Sync>;
 
-/// A read-only preflight followed by Write, Prune and Finalize across all descriptors.
+/// The read-only resource compatibility check runs before Write and again
+/// after all descriptors finish Finalize.
 pub struct FixedCapturedResource {
     pub preflight: Option<FixedRestorePreflight>,
     pub restore: FixedResourceRestore,
@@ -329,12 +330,16 @@ pub(crate) struct FixedCheckpointDescriptor {
     encode: fn(&World, &[Entity], &mut FixedBytes<'_>),
 }
 
+type FixedRestoreVerification =
+    Box<dyn Fn(&World, &FixedComponentSnapshot) -> Result<(), FixedCheckpointError> + Send + Sync>;
+
 pub(super) struct FixedComponentSnapshot {
     pub(super) component_name: &'static str,
     pub(super) preflight: Option<FixedRestorePreflight>,
     pub(super) restore: FixedComponentRestore,
     owners: Vec<Entity>,
     collect_extra: fn(&World, &[Entity]) -> Vec<Entity>,
+    verify_restored: FixedRestoreVerification,
 }
 
 impl FixedComponentSnapshot {
@@ -347,6 +352,23 @@ impl FixedComponentSnapshot {
 
     pub(super) fn extra_owners(&self, world: &World) -> Vec<Entity> {
         (self.collect_extra)(world, &self.owners)
+    }
+
+    pub(super) fn verify(&self, world: &World) -> Result<(), FixedCheckpointError> {
+        if let Some(entity) = self.first_despawned_owner(world) {
+            return Err(FixedCheckpointError::DespawnedEntity {
+                entity,
+                component: self.component_name,
+            });
+        }
+        (self.verify_restored)(world, self)?;
+        if let Some(&entity) = self.extra_owners(world).first() {
+            return Err(FixedCheckpointError::ComponentRestoreMismatch {
+                entity,
+                component: self.component_name,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn first_despawned_owner(&self, world: &World) -> Option<Entity> {
@@ -378,11 +400,37 @@ fn capture<T: FixedCheckpoint>(
     let mut saved: Vec<_> = owners::<T>(world).map(|(entity, _)| entity).collect();
     saved.sort_unstable();
     let captured = T::try_capture_components(world, &saved)?;
+    // Restore hooks are opaque and may capture a custom projection. Retain
+    // the original rows for the independent, read-only comparison after Finalize.
+    let expected: Vec<_> = saved
+        .iter()
+        .map(|&entity| {
+            let value = world.get::<T>(entity).expect("captured fixed owner");
+            (entity, value.clone())
+        })
+        .collect();
     Ok(FixedComponentSnapshot {
         component_name: type_name::<T>(),
         preflight: captured.preflight,
         restore: captured.restore,
         owners: saved,
+        verify_restored: Box::new(move |world, _| {
+            for (entity, saved) in &expected {
+                let valid = match world.get::<T>(*entity) {
+                    Some(value) => {
+                        value.fixed_in_world(world, *entity) && value.same_fixed_state(saved)
+                    }
+                    None => saved.restore_missing().is_none(),
+                };
+                if !valid {
+                    return Err(FixedCheckpointError::ComponentRestoreMismatch {
+                        entity: *entity,
+                        component: type_name::<T>(),
+                    });
+                }
+            }
+            Ok(())
+        }),
         collect_extra: |world, saved| {
             let mut extra: Vec<_> = owners::<T>(world)
                 .filter_map(|(entity, _)| saved.binary_search(&entity).is_err().then_some(entity))
@@ -445,25 +493,7 @@ pub fn capture_fixed_components_with_related<T: FixedCheckpoint>(
                     }
                 }
             }
-            FixedRestorePhase::Finalize => {
-                related(world, phase, extra_owners)?;
-                let unexpected = self::owners::<T>(world)
-                    .map(|(entity, _)| entity)
-                    .find(|entity| !rows.contains_key(entity));
-                let missing = rows.iter().find_map(|(&entity, saved)| {
-                    (world.entities().contains_spawned(entity)
-                        && world.get::<T>(entity).is_none()
-                        && saved.restore_missing().is_some())
-                    .then_some(entity)
-                });
-                if let Some(entity) = unexpected.or(missing) {
-                    return Err(FixedCheckpointError::ComponentRestoreMismatch {
-                        entity,
-                        component: type_name::<T>(),
-                    });
-                }
-                return Ok(());
-            }
+            FixedRestorePhase::Finalize => {}
         }
         related(world, phase, extra_owners)
     })
@@ -497,6 +527,17 @@ impl FixedCheckpointDescriptor {
     }
 
     fn resource<R: FixedResourceCheckpoint>(owner: Option<PluginId>) -> Self {
+        fn verify_presence<R: FixedResourceCheckpoint>(present: bool) -> FixedRestoreVerification {
+            Box::new(move |world, snapshot| {
+                if world.contains_resource::<R>() != present {
+                    return Err(FixedCheckpointError::ResourceRestoreMismatch {
+                        resource: R::KEY,
+                        reason: "resource presence changed during restore",
+                    });
+                }
+                snapshot.preflight(world)
+            })
+        }
         fn missing<R: FixedResourceCheckpoint>() -> FixedCheckpointError {
             FixedCheckpointError::ResourceCaptureFailed {
                 resource: R::KEY,
@@ -517,6 +558,7 @@ impl FixedCheckpointDescriptor {
                         component_name: type_name::<R>(),
                         owners: Vec::new(),
                         collect_extra: |_, _| Vec::new(),
+                        verify_restored: verify_presence::<R>(false),
                         preflight: None,
                         restore: Box::new(|world, phase, _| {
                             if phase == FixedRestorePhase::Write {
@@ -544,6 +586,7 @@ impl FixedCheckpointDescriptor {
                     component_name: type_name::<R>(),
                     owners: Vec::new(),
                     collect_extra: |_, _| Vec::new(),
+                    verify_restored: verify_presence::<R>(true),
                     preflight: captured.preflight,
                     restore: Box::new(move |world, phase, _| (captured.restore)(world, phase)),
                 })

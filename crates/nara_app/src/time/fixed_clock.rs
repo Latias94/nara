@@ -27,8 +27,13 @@ pub struct FixedClockParts {
 pub struct FixedClockSnapshot(FixedTime);
 
 impl FixedClockSnapshot {
-    pub(crate) fn capture(time: &FixedTime) -> Option<Self> {
-        time.active_frame.is_none().then_some(Self(*time))
+    pub(crate) fn capture(time: &FixedTime) -> Result<Self, FixedCheckpointError> {
+        if time.active_frame.is_some() {
+            return Err(FixedCheckpointError::ActiveFrame);
+        }
+        let snapshot = Self(*time);
+        snapshot.parts().validate()?;
+        Ok(snapshot)
     }
 
     pub const fn time(&self) -> &FixedTime {
@@ -57,58 +62,7 @@ impl FixedClockSnapshot {
 
     /// Constructs a completed-boundary clock snapshot after validating invariants.
     pub fn try_from_parts(parts: FixedClockParts) -> Result<Self, FixedCheckpointError> {
-        if parts.timestep.is_zero() {
-            return Err(FixedCheckpointError::InvalidClockSnapshot(
-                "fixed timestep must be non-zero",
-            ));
-        }
-        if parts.tick == 0
-            && (!parts.elapsed.is_zero() || !parts.delta.is_zero() || parts.steps_this_frame != 0)
-        {
-            return Err(FixedCheckpointError::InvalidClockSnapshot(
-                "tick zero cannot carry elapsed time, delta, or steps_this_frame",
-            ));
-        }
-        if (parts.steps_this_frame == 0) != parts.delta.is_zero()
-            || (parts.tick > 0 && parts.elapsed.is_zero())
-            || (parts.capped_this_frame && parts.steps_this_frame == 0)
-        {
-            return Err(FixedCheckpointError::InvalidClockSnapshot(
-                "fixed steps, elapsed time, delta and cap must describe a completed frame",
-            ));
-        }
-        if parts.delta > parts.elapsed {
-            return Err(FixedCheckpointError::InvalidClockSnapshot(
-                "fixed delta cannot exceed elapsed time",
-            ));
-        }
-        if u64::from(parts.steps_this_frame) > parts.tick {
-            return Err(FixedCheckpointError::InvalidClockSnapshot(
-                "steps_this_frame cannot exceed total fixed tick count",
-            ));
-        }
-        if !parts.capped_this_frame && !parts.discarded_this_frame.is_zero() {
-            return Err(FixedCheckpointError::InvalidClockSnapshot(
-                "uncapped fixed clock cannot report discarded frame time",
-            ));
-        }
-        let whole = parts.pending.as_nanos() / parts.timestep.as_nanos();
-        let unfinished = u128::from(parts.unfinished_steps);
-        // An interrupted admitted batch can precede one newly admitted batch.
-        let batch = u128::from(parts.max_steps_per_frame.get());
-        if unfinished > whole
-            || unfinished > 2 * batch
-            || match parts.catch_up_policy {
-                FixedCatchUpPolicy::DiscardExcess => unfinished != 0,
-                FixedCatchUpPolicy::PreserveDebt => {
-                    whole - unfinished > u128::from(parts.max_debt_steps.get())
-                }
-            }
-        {
-            return Err(FixedCheckpointError::InvalidClockSnapshot(
-                "invalid unfinished steps or retained debt",
-            ));
-        }
+        parts.validate()?;
         Ok(Self(FixedTime {
             timestep: parts.timestep,
             max_steps_per_frame: parts.max_steps_per_frame,
@@ -125,6 +79,64 @@ impl FixedClockSnapshot {
             discarded_this_frame: parts.discarded_this_frame,
             active_frame: None,
         }))
+    }
+}
+
+impl FixedClockParts {
+    fn validate(&self) -> Result<(), FixedCheckpointError> {
+        if self.timestep.is_zero() {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "fixed timestep must be non-zero",
+            ));
+        }
+        if self.tick == 0
+            && (!self.elapsed.is_zero() || !self.delta.is_zero() || self.steps_this_frame != 0)
+        {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "tick zero cannot carry elapsed time, delta, or steps_this_frame",
+            ));
+        }
+        if (self.steps_this_frame == 0) != self.delta.is_zero()
+            || (self.tick > 0 && self.elapsed.is_zero())
+            || (self.capped_this_frame && self.steps_this_frame == 0)
+        {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "fixed steps, elapsed time, delta and cap must describe a completed frame",
+            ));
+        }
+        if self.delta > self.elapsed {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "fixed delta cannot exceed elapsed time",
+            ));
+        }
+        if u64::from(self.steps_this_frame) > self.tick {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "steps_this_frame cannot exceed total fixed tick count",
+            ));
+        }
+        if !self.capped_this_frame && !self.discarded_this_frame.is_zero() {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "uncapped fixed clock cannot report discarded frame time",
+            ));
+        }
+        let whole = self.pending.as_nanos() / self.timestep.as_nanos();
+        let unfinished = u128::from(self.unfinished_steps);
+        // An interrupted admitted batch can precede one newly admitted batch.
+        let batch = u128::from(self.max_steps_per_frame.get());
+        if unfinished > whole
+            || unfinished > 2 * batch
+            || match self.catch_up_policy {
+                FixedCatchUpPolicy::DiscardExcess => unfinished != 0,
+                FixedCatchUpPolicy::PreserveDebt => {
+                    whole - unfinished > u128::from(self.max_debt_steps.get())
+                }
+            }
+        {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "invalid unfinished steps or retained debt",
+            ));
+        }
+        Ok(())
     }
 }
 

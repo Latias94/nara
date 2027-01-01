@@ -72,6 +72,7 @@ struct ControlSample {
     seat: InputSeatId,
     control: Control,
     sample: CalibratedSample,
+    physical: bool,
     consumed: bool,
 }
 impl ActionState {
@@ -193,7 +194,7 @@ impl ActionState {
                 changed.insert(
                     seat,
                     maps.get(seat)
-                        .map_or(maps.context_revision(seat).0, |m| m.generation.0),
+                        .map_or_else(|| maps.cancellation_fence(seat), |m| m.generation.0),
                 );
             }
         }
@@ -209,7 +210,18 @@ impl ActionState {
             discarded.insert(b.seat);
         }
         if let Some(pending) = &mut self.edges.pending {
-            pending.events.retain(|e|!matches!(e,PendingEvent::Pulse{key,sequence,..} if maps.get(key.seat).is_none() && key.context.as_str()==ActionContext::GAMEPLAY_NAME && *sequence<=maps.retired_through.0));
+            pending.events.retain(|event| match event {
+                PendingEvent::Pulse { key, sequence, .. }
+                    if key.context.as_str() == ActionContext::GAMEPLAY_NAME =>
+                {
+                    let keep = *sequence > maps.cancellation_fence(key.seat);
+                    if !keep {
+                        discarded.insert(key.seat);
+                    }
+                    keep
+                }
+                _ => true,
+            });
         }
         if changed.is_empty() && discarded.is_empty() {
             return;
@@ -241,9 +253,16 @@ impl ActionState {
                 let ActionSource::Physical(c) = c else {
                     continue;
                 };
-                if !c.binding.is_relative()
-                    && (contribution.input.is_active() || contribution.vector != Vec2::ZERO)
-                {
+                if let Some(y) = contribution.secondary_axis {
+                    for (binding, component) in [
+                        (c.binding, contribution.vector.x),
+                        (y, contribution.vector.y),
+                    ] {
+                        if component != 0.0 {
+                            self.suppressed.insert((key.seat, Control { binding, ..c }));
+                        }
+                    }
+                } else if !c.binding.is_relative() && contribution.input.is_active() {
                     self.suppressed.insert((key.seat, c));
                 }
             }
@@ -255,11 +274,7 @@ impl ActionState {
         let mut seen = BTreeSet::new();
         pending.events.retain_mut(|e| match e {
             PendingEvent::Pulse { key, sequence, .. } if affected(key.seat, &key.context) => {
-                let fence = changed
-                    .get(&key.seat)
-                    .copied()
-                    .unwrap_or_default()
-                    .max(maps.barriers.get(&key.seat).map_or(0, |b| b.sequence));
+                let fence = changed.get(&key.seat).copied().unwrap_or_default();
                 *sequence > fence && !maps.blocked(key.seat, &key.context)
             }
             PendingEvent::Look { key, .. } | PendingEvent::Relative { key, .. } => {
@@ -274,15 +289,7 @@ impl ActionState {
             _ => true,
         });
         pending.relative_tail_open = false;
-        for seat in discarded.into_iter().chain(changed.keys().copied()) {
-            if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
-                && !pending.buffer_discards.contains(&seat)
-            {
-                pending.overflowed = true;
-                break;
-            }
-            pending.buffer_discards.insert(seat);
-        }
+        pending.discard_buffers(discarded.into_iter().chain(changed.keys().copied()));
     }
 
     fn reconcile_layers(&mut self, maps: &ActionMaps) {
@@ -359,11 +366,59 @@ impl ActionState {
         });
     }
 
+    pub(crate) fn remember_submitted_presses(
+        &mut self,
+        maps: &ActionMaps,
+        actions: &RecordedActions,
+    ) -> bool {
+        for edge in actions.edges() {
+            if edge.phase == ActionPhase::Started
+                && edge.context.as_str() == ActionContext::GAMEPLAY_NAME
+                && maps.get(edge.seat).is_none()
+            {
+                if self.submitted_seats.len() == MAX_FIXED_EDGES
+                    && !self.submitted_seats.contains(&edge.seat)
+                {
+                    return false;
+                }
+                self.submitted_seats.insert(edge.seat);
+            }
+        }
+        true
+    }
+
     pub(crate) fn advance_fixed(&mut self, maps: &ActionMaps, now: Duration) {
         if self.restored {
             return;
         }
         self.invalidate_mappings(maps);
+        // Display frames can observe a barrier before the buffer is available.
+        // Acknowledge its watermark only when we publish the next fixed snapshot.
+        let pending = self.edges.pending.get_or_insert_default();
+        let watermark = maps.cancellation_watermark();
+        if watermark > self.fixed_barrier {
+            let cancelled =
+                |seat: &InputSeatId| maps.cancellation_fence(*seat) > self.fixed_barrier;
+            pending.discard_buffers(self.submitted_seats.iter().copied().filter(cancelled));
+            self.submitted_seats.retain(|seat| !cancelled(seat));
+            maps.buffered.visit(|seat| {
+                if cancelled(&seat) {
+                    pending.discard_buffers([seat]);
+                }
+            });
+            // A standalone consumer may also have seeded its own buffer. Include
+            // retired seats after known presses so idle seat churn cannot crowd them out.
+            for seat in maps.retired_seats().filter(cancelled) {
+                if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS {
+                    break;
+                }
+                pending.buffer_discards.insert(seat);
+            }
+            self.fixed_barrier = watermark;
+        }
+        if maps.take_retirement_overflow() {
+            pending.overflowed = true;
+        }
         self.reconcile_layers(maps);
         self.held.retain(|key, held| {
             let Some(map) = maps.get(key.seat) else {
@@ -402,15 +457,6 @@ impl ActionState {
         // queued taps and motion, retaining only a release of a prior tick's hold.
         if maps.input_block.is_some() || !maps.context_stack().is_empty() {
             let pending = self.edges.pending.get_or_insert_default();
-            for seat in maps.blocked_gameplay_seats() {
-                if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
-                    && !pending.buffer_discards.contains(&seat)
-                {
-                    pending.overflowed = true;
-                    break;
-                }
-                pending.buffer_discards.insert(seat);
-            }
             let mut seen = BTreeSet::new();
             pending.events.retain_mut(|event| match event {
                 PendingEvent::Pulse { key, .. }
@@ -450,16 +496,24 @@ impl ActionState {
                 if matches(key.seat, control) {
                     return false;
                 }
-                if let Some(binding) = map.and_then(|map| map.binding_at(contribution.slot))
-                    && matches!(binding.trigger(), ActionTrigger::Chord { .. })
+                // A suppressed modifier still sustains an existing chord until
+                // physical release, but can never start a new one.
+                if contribution.value.is_active()
                     && !control.binding.is_relative()
+                    && let Some(binding) = map.and_then(|map| map.binding_at(contribution.slot))
+                    && binding.trigger().modifiers().iter().any(|modifier| {
+                        !self
+                            .pressed_controls
+                            .iter()
+                            .chain(&self.suppressed)
+                            .any(|&(seat, c)| {
+                                seat == key.seat
+                                    && c.window == control.window
+                                    && c.binding == *modifier
+                            })
+                    })
                 {
-                    contribution.update_chord(chord_held(
-                        &self.pressed_controls,
-                        binding,
-                        key.seat,
-                        control,
-                    ));
+                    contribution.update_chord(false);
                 }
                 true
             });
@@ -479,6 +533,7 @@ impl ActionState {
             seat,
             control,
             mut sample,
+            physical,
             consumed,
         } = input;
         if maps.policy_blocks(seat) {
@@ -489,16 +544,24 @@ impl ActionState {
                 return;
             }
         }
-        if self.suppressed.contains(&(seat, control)) {
-            if matches!(
-                sample,
-                CalibratedSample::Button(ButtonTransitionPhase::Released)
-            ) || matches!(sample,CalibratedSample::Axis(v,_) if v==AxisValue::ZERO)
-            {
-                self.suppressed.remove(&(seat, control));
+        let suppressed = self.suppressed(seat, control);
+        if suppressed {
+            match sample {
+                CalibratedSample::Button(ButtonTransitionPhase::Released) => {
+                    // A higher layer can still own this hold. Tear down the source
+                    // and its chords without sampling a tap or double-tap release.
+                    self.release(maps, |owner, source| (owner, source) == (seat, control));
+                    return;
+                }
+                CalibratedSample::Axis(AxisValue::ZERO, companion)
+                    if physical && !companion.is_some_and(|c| c.secondary) =>
+                {
+                    self.suppressed.remove(&(seat, control));
+                }
+                _ => return,
             }
-            return;
         }
+        let consumed = consumed || suppressed;
         // A fresh axis can carry a still-suppressed companion in a paired sample.
         if let CalibratedSample::Axis(_, Some(other)) = &mut sample
             && self.suppressed.contains(&(
@@ -554,6 +617,7 @@ impl ActionState {
                         };
                         if contribution.slot == slot
                             && source.window == control.window
+                            && !self.suppressed.contains(&(seat, source))
                             && !claims.suppresses(maps, seat, source, binding)
                         {
                             matched_slots.push(slot);
@@ -614,6 +678,7 @@ impl ActionState {
                 .entry(ActionSource::Physical(source))
                 .or_insert_with(|| Contribution::new(slot, neutral));
             contribution.vector = vector;
+            contribution.secondary_axis = secondary_axis(binding);
             if consumed && !value.is_active() {
                 // A routed release clears gameplay state without activating a tap.
                 contribution.timing = TriggerTiming::default();
@@ -734,6 +799,7 @@ pub(crate) fn resolve_actions(
                             seat,
                             control,
                             sample,
+                            physical: source.is_some(),
                             consumed,
                         },
                         &times,

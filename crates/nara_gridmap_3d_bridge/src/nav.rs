@@ -55,6 +55,17 @@ pub enum GridMapNavError {
     Tile(NavTileError),
     Stale,
     UnsupportedTransform,
+    CheckpointOriginMismatch {
+        saved: [f64; 3],
+        current: [f64; 3],
+    },
+    /// Geometry is committed, but the backend could not restore every saved owner.
+    OwnerRestoreDegraded {
+        coord: NavTileCoord,
+        expected: TileOwner,
+        actual: TileOwner,
+        cause: NavTileError,
+    },
     TileConflict(NavTileCoord),
 }
 impl From<GridMap3dError> for GridMapNavError {
@@ -72,6 +83,19 @@ impl std::fmt::Display for GridMapNavError {
         match self {
             Self::Map(e) => e.fmt(f),
             Self::Tile(e) => e.fmt(f),
+            Self::CheckpointOriginMismatch { saved, current } => write!(
+                f,
+                "navigation checkpoint origin {saved:?} differs from world origin {current:?}"
+            ),
+            Self::OwnerRestoreDegraded {
+                coord,
+                expected,
+                actual,
+                cause,
+            } => write!(
+                f,
+                "restored tile {coord:?} retained owner {actual:?} instead of {expected:?} ({cause})"
+            ),
             Self::Stale => f.write_str("grid inputs changed during navigation publication"),
             Self::UnsupportedTransform => {
                 f.write_str("grid navigation needs an axis-aligned translation")
@@ -111,6 +135,25 @@ impl GridMapTacticalState {
         origin: WorldOriginOffset3d,
         grid: &'a mut TiledNavMesh3d,
     ) -> Result<Option<GridMapNavBatch<'a>>, GridMapNavError> {
+        self.prepare_with_budget(
+            map,
+            config,
+            translation,
+            origin,
+            grid,
+            TacticalBuildBudget::default(),
+        )
+    }
+    /// Limit tactical work and share the remaining byte allowance with all tile products.
+    pub fn prepare_with_budget<'a>(
+        &'a mut self,
+        map: &GridMap3d,
+        config: GridMapNavBridgeConfig,
+        translation: Vec3,
+        origin: WorldOriginOffset3d,
+        grid: &'a mut TiledNavMesh3d,
+        budget: TacticalBuildBudget,
+    ) -> Result<Option<GridMapNavBatch<'a>>, GridMapNavError> {
         // Preserve a previous exact source translation if only its f32 local projection changed.
         let translation = self
             .frame
@@ -129,18 +172,25 @@ impl GridMapTacticalState {
         {
             return Err(NavTileError::InvalidConfig.into());
         }
-        grid.sync_world_origin(&origin);
         let mut source = grid.config();
         source.origin = grid
             .source_tile_bounds(NavTileCoord::default())
             .ok_or(NavTileError::InvalidConfig)?
             .min;
-        let reset = self.frame != Some(frame)
-            || self.config != config
-            || self.owners.keys().any(|&coord| grid.tile(coord).is_none());
+        let view = grid.view();
+        let mut reset = self.frame != Some(frame) || self.config != config;
+        for (&coord, &expected) in &self.owners {
+            if grid.tile(coord).is_none() {
+                reset = true;
+            } else if view.tile_owner(coord.into()) != Some(expected) {
+                return Err(GridMapNavError::TileConflict(coord));
+            }
+        }
+        let mut budget = surface::BatchBudget::new(budget);
         let mut dirty = BTreeSet::new();
         let mut tokens = BTreeMap::new();
         for c in map.occupied_chunks() {
+            budget.reserve_chunk::<PublicationToken>()?;
             let token = map.publication_token(c)?;
             if reset
                 || self.token(c) != Some(&token)
@@ -152,40 +202,27 @@ impl GridMapTacticalState {
             }
             tokens.insert(c, token);
         }
-        let removed: BTreeMap<_, _> = self
-            .tokens
-            .keys()
-            .filter(|c| !tokens.contains_key(c))
-            .map(|&c| (c, map.ledger().stamp(c)))
-            .collect();
-        dirty.extend(removed.keys().copied());
+        let mut removed = BTreeMap::new();
+        for &c in self.tokens.keys().filter(|c| !tokens.contains_key(c)) {
+            budget.reserve_chunk::<ChunkStamp>()?;
+            removed.insert(c, map.ledger().stamp(c));
+            dirty.insert(c);
+        }
         if dirty.is_empty() && !reset {
+            grid.try_sync_world_origin(&origin)?;
             return Ok(None);
         }
-        let mut affected = BTreeSet::new();
-        let mut columns = BTreeSet::new();
-        for &c in &dirty {
-            if self.tokens.contains_key(&c)
-                && let Some(old) = self.frame
-            {
-                surface::affected_tiles(source, old.bounds(c), &mut affected)?;
-            }
-            if tokens.contains_key(&c) {
-                surface::affected_tiles(source, frame.bounds(c), &mut affected)?;
-            }
-            if reset {
-                continue;
-            }
-            let base = c.origin().ok_or(GridMap3dError::CoordinateOverflow)?;
-            for x in 0..CHUNK_SIZE as i32 {
-                for z in 0..CHUNK_SIZE as i32 {
-                    columns.insert(ColumnCoord {
-                        a: base.x + x,
-                        b: base.z + z,
-                    });
-                }
-            }
+        if dirty.iter().any(|c| c.origin().is_none()) {
+            return Err(GridMap3dError::CoordinateOverflow.into());
         }
+        let bounds = dirty.iter().flat_map(|&c| {
+            let old = self.frame.filter(|_| self.tokens.contains_key(&c));
+            old.into_iter()
+                .chain(tokens.contains_key(&c).then_some(frame))
+                .map(move |f| f.bounds(c))
+        });
+        budget.reserve_owners(self.owners.len())?;
+        let affected = budget.affected_tiles(source, bounds)?;
         let height = (config.agent_profile.height() * TACTICAL_SUBSTEPS_PER_CELL as f64
             / f64::from(frame.size.y))
         .ceil();
@@ -198,12 +235,24 @@ impl GridMapTacticalState {
             .max(config.cell_clearance_substeps)
             .max(height as u32);
         let graph = if reset {
-            TacticalGridGraph::build_from_map(map, &rules)
+            TacticalGridGraph::try_build_from_map(map, &rules, &mut budget.tactical)
         } else {
-            let mut graph = self.graph.clone();
-            graph.update_dirty_columns(map, &columns.into_iter().collect::<Vec<_>>(), &rules);
-            graph
-        };
+            // Stream the keys into the budgeted set. Stacked chunks share XZ columns.
+            let columns = dirty.iter().filter_map(|c| c.origin()).flat_map(|base| {
+                (0..CHUNK_SIZE as i32).flat_map(move |x| {
+                    (0..CHUNK_SIZE as i32).map(move |z| ColumnCoord {
+                        a: base.x + x,
+                        b: base.z + z,
+                    })
+                })
+            });
+            self.graph
+                .try_with_dirty_columns(map, columns, &rules, &mut budget.tactical)
+        }
+        .map_err(|error| match error {
+            GridMap3dError::EditBudgetExceeded => GridMapNavError::Tile(NavTileError::TooLarge),
+            other => GridMapNavError::Map(other),
+        })?;
         let generation = self
             .generation
             .checked_add(1)
@@ -217,14 +266,10 @@ impl GridMapTacticalState {
             owners: self.owners.clone(),
             last_error: None,
         };
-        let incoming = surface::build_tiles(&next, map, source, &affected, origin)?;
-        let view = grid.view();
+        let incoming = surface::build_tiles(&next, map, source, &affected, origin, budget)?;
         let mut outgoing = Vec::new();
         for coord in affected {
             if let Some(owner) = next.owners.remove(&coord) {
-                if grid.tile(coord).is_some() && view.tile_owner(coord.into()) != Some(owner) {
-                    return Err(GridMapNavError::TileConflict(coord));
-                }
                 outgoing.push((coord, owner));
             }
         }
@@ -235,48 +280,39 @@ impl GridMapTacticalState {
             generation,
         };
         for (coord, _) in &incoming {
-            if grid.tile(*coord).is_some()
-                && self
-                    .owners
-                    .get(coord)
-                    .is_none_or(|expected| view.tile_owner((*coord).into()) != Some(*expected))
-            {
+            if grid.tile(*coord).is_some() && !self.owners.contains_key(coord) {
                 return Err(GridMapNavError::TileConflict(*coord));
             }
             next.owners.insert(*coord, owner);
         }
-        let staged = !incoming.is_empty() || !outgoing.is_empty();
-        if staged {
-            grid.prepare_tile_replacement(incoming, owner, outgoing)?;
-        }
+        let replacement =
+            grid.prepare_tile_replacement_at_origin(incoming, owner, outgoing, &origin)?;
         Ok(Some(GridMapNavBatch {
             state: self,
-            grid,
-            next: Some(next),
+            replacement,
+            next,
             epoch,
             removed,
-            staged,
         }))
     }
 }
 
 pub struct GridMapNavBatch<'a> {
     state: &'a mut GridMapTacticalState,
-    grid: &'a mut TiledNavMesh3d,
-    next: Option<GridMapTacticalState>,
+    replacement: nara_nav::NavTileReplacement3d<'a>,
+    next: GridMapTacticalState,
     removed: BTreeMap<GridChunkCoord, ChunkStamp>,
     epoch: (u64, u64),
-    staged: bool,
 }
 impl GridMapNavBatch<'_> {
     pub fn grid(&self) -> &TiledNavMesh3d {
-        self.grid
+        self.replacement.grid()
     }
     pub fn sync_world_origin(&mut self, origin: &WorldOriginOffset3d) {
-        self.grid.sync_world_origin(origin);
+        self.replacement.sync_world_origin(origin);
     }
-    pub fn decide(mut self, map: &mut GridMap3d, accept: bool) -> Result<(), GridMapNavError> {
-        let next = self.next.take().unwrap();
+    pub fn decide(self, map: &mut GridMap3d, accept: bool) -> Result<(), GridMapNavError> {
+        let next = self.next;
         if accept
             && (map.publication_epoch() != self.epoch
                 || !map.occupied_chunks().eq(next.tokens.keys().copied())
@@ -288,12 +324,7 @@ impl GridMapNavBatch<'_> {
         {
             return Err(GridMapNavError::Stale);
         }
-        if self.staged {
-            self.grid
-                .decide_batch(accept)
-                .map_err(NavTileError::Publication)?;
-            self.staged = false;
-        }
+        self.replacement.decide_batch(accept)?;
         if accept {
             for token in next.tokens.values() {
                 map.acknowledge(token, DOMAINS[0] | DOMAINS[1]);
@@ -303,14 +334,6 @@ impl GridMapNavBatch<'_> {
         Ok(())
     }
 }
-impl Drop for GridMapNavBatch<'_> {
-    fn drop(&mut self) {
-        if self.staged {
-            let _ = self.grid.decide_batch(false);
-        }
-    }
-}
-
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<GridMapNavOwners3d>()?.add_systems(
         CoreStage::FixedUpdate,
@@ -322,7 +345,40 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 #[derive(Resource, Default, Clone)]
-pub(crate) struct GridMapNavOwners3d(BTreeMap<Entity, Owners>);
+pub(crate) struct GridMapNavOwners3d {
+    maps: BTreeMap<Entity, Owners>,
+    stamp: Option<GridStamp>,
+}
+
+// The bake dispatcher touches the resource clock even on idle ticks. A weak
+// product reference distinguishes replacement grids with equal revisions
+// without keeping a previous navigation world alive.
+#[derive(Clone)]
+struct GridStamp {
+    revision: u64,
+    count: usize,
+    product: std::sync::Weak<nara_nav::hodox::NavTile3d>,
+}
+impl GridStamp {
+    fn read(grid: &TiledNavMesh3d) -> Self {
+        let view = grid.view();
+        Self {
+            revision: view.topology_revision().0,
+            count: grid.tile_count(),
+            product: view
+                .tiles()
+                .iter()
+                .next()
+                .map(|(_, t)| std::sync::Arc::downgrade(t))
+                .unwrap_or_default(),
+        }
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.count == other.count
+            && self.product.ptr_eq(&other.product)
+    }
+}
 
 #[cfg(feature = "physics")]
 pub(crate) mod checkpoint;
@@ -350,6 +406,11 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
         .unwrap_or_default();
     world.resource_scope(|world, mut installed: nara_ecs::Mut<GridMapNavOwners3d>| {
         world.resource_scope(|world, mut grid: nara_ecs::Mut<TiledNavMesh3d>| {
+            let stamp = GridStamp::read(&grid);
+            let stable = installed
+                .stamp
+                .as_ref()
+                .is_some_and(|old| old.matches(&stamp));
             let mut maps = world.query::<(
                 Entity,
                 &mut GridMap3d,
@@ -357,7 +418,7 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
                 &Transform,
                 &mut GridMapTacticalState,
             )>();
-            installed.0.retain(|entity, owners| {
+            installed.maps.retain(|entity, owners| {
                 if gate.rejected.contains(entity) || maps.get(world, *entity).is_ok() {
                     return true;
                 }
@@ -378,7 +439,8 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
                 if gate.rejected.contains(&entity) {
                     continue;
                 }
-                if installed.0.contains_key(&entity)
+                if stable
+                    && installed.maps.contains_key(&entity)
                     && state.last_error.is_none()
                     && !retry.contains(&entity)
                     && !map.is_changed()
@@ -406,8 +468,11 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
                     gate.rejected.insert(entity);
                 }
                 state.last_error = result.err();
-                installed.0.insert(entity, state.owners.clone());
+                if !gate.rejected.contains(&entity) {
+                    installed.maps.insert(entity, state.owners.clone());
+                }
             }
+            installed.stamp = Some(GridStamp::read(&grid));
         });
     });
 }
