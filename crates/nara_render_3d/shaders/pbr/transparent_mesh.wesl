@@ -1,6 +1,6 @@
 fn nara_surface_blended_color(input: Varyings, color: vec4f) -> vec4f {
-    let fog = nara_surface_fog(input);
-    let fogged = vec4f(color.rgb * fog.a + fog.rgb * (color.a * view.fog.near_center.w), color.a);
+    let fog = nara_surface_medium(input);
+    let fogged = vec4f(color.rgb * fog.transmission + fog.scatter * (color.a * view.fog.near_center.w), color.a);
     return nara_blend_output(input, fogged);
 }
 

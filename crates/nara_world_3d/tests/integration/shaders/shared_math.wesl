@@ -1,7 +1,7 @@
 import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
 import package::core::scattering::henyey_greenstein;
 import package::pbr::froxel_lut::{
-    nara_surface_Atmosphere, nara_surface_aerial_extend,
+    nara_surface_Atmosphere, nara_surface_aerial_extend, nara_surface_froxel_bilerp,
     nara_surface_froxel_coords, nara_surface_froxel_combine, nara_surface_skip_froxel,
 };
 import package::pbr::relative_space::{relative_eye, relative_translation};
@@ -47,6 +47,20 @@ fn main(@builtin(local_invocation_index) lane: u32) {
         bitcast<u32>(reflection_probe_weight(water_local, 0.0)),
         probe.array_layer.x,
     );
+    // Shadowed local fog has R = -E * alpha. Include a completely opaque
+    // neighbor and a clear one, and vary both interpolation axes.
+    let uv = vec2f(f32(lane % 8u), f32(lane / 8u)) / 7.0;
+    let residual = vec4f(-0.5, -1.0, -2.0, 1.0);
+    let front = nara_surface_froxel_bilerp(residual * 0.25, residual * 0.5,
+        vec4f(0.0), residual * 0.75, uv);
+    let back = nara_surface_froxel_bilerp(residual * 0.75, residual,
+        vec4f(0.0), residual * 0.875, uv);
+    let interval = vec4f(1.0, 9.0, 1.0, log(9.0));
+    let sample = nara_surface_froxel_coords(vec3u(2u), uv, 6.0, interval);
+    let local = nara_surface_froxel_combine(front, back, sample, interval);
+    let halo = local.rgb - residual.rgb * (1.0 - local.a);
+    results[2u * PARTICLE_GROUP_SIZE + 13u + lane] = bitcast<vec4u>(vec4f(halo, local.a));
+
     // Evaluate the actual surface helper on both sides of the last froxel.
     if lane < 4u {
         let depth = array<f32, 4>(159.5, 160.0, 160.5, 600.0)[lane];

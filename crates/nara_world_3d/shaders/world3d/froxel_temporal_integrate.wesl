@@ -1,5 +1,5 @@
 import package::pbr::froxel_lut::nara_surface_extinction;
-import package::world3d::froxel_grid::{directional_source,
+import package::world3d::froxel_grid::{directional_source, water_source_texel,
     FogParameters, HALF_FLOAT_MAX, atlas_from_froxel, depth_slice, fog_ray, froxel_position,
     froxel_uv, slice_depth, uv_from_ndc,
 };
@@ -67,7 +67,11 @@ fn cs_main(@builtin(global_invocation_id) thread: vec3u) {
     // Inject the homogeneous medium after temporal rejection. Its equilibrium
     // radiance E and RGB extinction are constant along this ray. Subtracting
     // E from the transport equation leaves a signed local source j - sigma*E.
-    let source = directional_source(fog, ray.per_metre);
+    var water_source = vec3f(0.0);
+    if fog.medium.water.w > 0.0 {
+        water_source = textureLoad(current_scatter, water_source_texel(fog), 0).rgb;
+    }
+    let source = directional_source(fog, ray.per_metre, water_source);
     if fog.medium.horizon.w > 0.0 {
         textureStore(integrated, vec3u(thread.xy, fog.grid.z), source);
     }
@@ -91,8 +95,10 @@ fn cs_main(@builtin(global_invocation_id) thread: vec3u) {
         let incident = exp(-accumulated_depth - axial_extinction * (start - fog.medium.range.x));
         accumulated += incident * (sample.rgb - sample.a * source.rgb) * weight * step;
         accumulated_depth += optical_depth;
-        textureStore(integrated, cell, clamp(vec4f(accumulated, accumulated_depth),
-            vec4f(-HALF_FLOAT_MAX), vec4f(HALF_FLOAT_MAX)));
+        // Filter the residual and its matching local opacity in the same linear space.
+        let opacity = saturate(1.0 - exp(-accumulated_depth));
+        textureStore(integrated, cell, vec4f(clamp(accumulated,
+            vec3f(-HALF_FLOAT_MAX), vec3f(HALF_FLOAT_MAX)), opacity));
         start = end;
     }
 }

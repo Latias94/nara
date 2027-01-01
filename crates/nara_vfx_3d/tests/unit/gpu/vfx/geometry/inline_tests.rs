@@ -179,6 +179,7 @@ fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
         offset_of!(ViewUniform, viewport),
         offset_of!(ViewUniform, depth_axis),
         offset_of!(ViewUniform, fog_camera),
+        offset_of!(ViewUniform, atmosphere),
     ];
     let module = naga::front::wgsl::parse_str(VFX()).unwrap();
     let info = naga::valid::Validator::new(

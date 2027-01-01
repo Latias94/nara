@@ -946,6 +946,7 @@ fn particle_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> nara_surfa
     if nara_surface_skip_froxel(range, depth) { return nara_surface_vacuum(); }
     let medium = raster.atmosphere;
     let size = nara_surface_grid(textureDimensions(froxel_lut), medium);
+    if size.z == 0u { return nara_surface_vacuum(); }
     let coords = nara_surface_froxel_coords(size, uv, depth, range);
     let back = particle_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice);
     var source = vec4f(0.0);

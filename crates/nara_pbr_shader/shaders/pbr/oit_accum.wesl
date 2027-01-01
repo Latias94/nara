@@ -5,8 +5,8 @@ struct nara_surface_Oit {
 
 fn nara_surface_weighted(input: Varyings, color: vec4f) -> nara_surface_Oit {
     let a = clamp(color.a, 0.0, 1.0);
-    let fog = nara_surface_fog(input);
-    let raw_rgb = color.rgb * fog.a + fog.rgb * (a * view.fog.near_center.w);
+    let fog = nara_surface_medium(input);
+    let raw_rgb = color.rgb * fog.transmission + fog.scatter * (a * view.fog.near_center.w);
     // Keep finite HDR linear for OIT normalization while preventing +Inf * (16.0 / +Inf) -> NaN.
     let finite_rgb = select(
         raw_rgb,

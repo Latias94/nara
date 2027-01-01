@@ -24,6 +24,7 @@ pub(super) struct ViewUniform {
     viewport: [f32; 4],
     depth_axis: [f32; 4],
     fog_camera: FogCamera,
+    pub(super) atmosphere: nara_render_3d::AtmosphereLut,
 }
 
 #[repr(C)]
@@ -197,6 +198,7 @@ impl ViewInstances {
             ],
             depth_axis: camera.depth_axis.extend(0.0).to_array(),
             fog_camera: FogCamera::new(camera, relative_fog),
+            atmosphere: Default::default(),
         })
     }
 }

@@ -300,6 +300,19 @@ pub(super) fn water_visible(
     if water.infinite_ocean {
         return true;
     }
+    let half = displaced_half_extents(surface, environment);
+    // Kelvin wake amplitude is bounded by 0.3 * 4 per interactor in world units.
+    let wake_margin = 1.2 * wakes as f32;
+    Aabb3d::new(-half, half)
+        .is_none_or(|bounds| frustum.intersects(bounds, surface.world_from_local, wake_margin))
+}
+
+/// Conservatively bound the displaced lattice before preparing the swell modes.
+pub(crate) fn displaced_half_extents(
+    surface: &Surface<Water3d>,
+    environment: EnvironmentSnapshot3d,
+) -> Vec3 {
+    let water = &surface.component;
     let amplitude = Gerstner::new(water, 0.0).amplitude;
     let fft = water
         .effective_spectrum(surface.world_from_local, environment.authored_wind())
@@ -308,14 +321,10 @@ pub(super) fn water_visible(
             ocean::displacement_limit(config).mul_add(1.001, 0.000_001)
                 * nara_render_data_3d::world3d::CASCADE_COUNT as f32
         });
-    let half = Vec3::new(water.size.x * 0.5, 0.0, water.size.y * 0.5)
+    Vec3::new(water.size.x * 0.5, 0.0, water.size.y * 0.5)
         + Vec3::new(
             (amplitude * 0.5).max(fft),
             amplitude.max(fft),
             (amplitude * 0.5).max(fft),
-        );
-    // Kelvin wake amplitude is bounded by 0.3 * 4 per interactor in world units.
-    let wake_margin = 1.2 * wakes as f32;
-    Aabb3d::new(-half, half)
-        .is_none_or(|bounds| frustum.intersects(bounds, surface.world_from_local, wake_margin))
+        )
 }

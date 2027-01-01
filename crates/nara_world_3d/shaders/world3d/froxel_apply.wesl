@@ -22,7 +22,7 @@ struct CompositeVertex {
     return CompositeVertex(vec4f(fullscreen_position(index), 0.0, 1.0), pass_index);
 }
 
-// Filter XY at slice centers. Optical depth and radiance have different Z weights.
+// Filter XY at slice centers. Interpolate opacity and residual together in Z.
 fn froxel_apply_boundary(uv: vec2f, slice: i32, slices: f32) -> vec4f {
     let z = (f32(slice) + 0.5) / slices;
     return textureSampleLevel(integrated, linear_clamp, vec3f(uv, z), 0.0);
@@ -56,7 +56,10 @@ fn composite(position: vec4f, depth: f32) -> nara_surface_Medium {
 // Core blending has no dual-source RGB factors. Multiply the destination by
 // spectral T first, then add the source. Scalar fog needs only the second draw.
 fn output_medium(result: nara_surface_Medium, attenuation: u32) -> vec4f {
-    if attenuation != 0u { return vec4f(result.transmission, 1.0); }
+    if attenuation != 0u {
+        if all(result.transmission >= vec3f(1.0)) { discard; }
+        return vec4f(result.transmission, 1.0);
+    }
     let rgb = min(result.scatter * fog.origin_exposure.w, vec3f(HALF_FLOAT_MAX));
     return vec4f(rgb, 1.0 - nara_surface_coverage_transmission(result));
 }

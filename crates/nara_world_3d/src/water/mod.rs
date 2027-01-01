@@ -69,6 +69,7 @@ mod extraction;
 mod prepare;
 mod pso;
 mod uniform;
+pub(crate) use extraction::displaced_half_extents;
 #[cfg(test)]
 use extraction::water_elapsed_from_time;
 use extraction::{wake_count, water_visible};
