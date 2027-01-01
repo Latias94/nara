@@ -77,7 +77,17 @@ impl VideoStream {
         &mut self,
         player: &mut VideoPlayer<D>,
     ) -> Result<StreamStep, StreamError> {
-        player.pump().map_err(StreamError::Playback)?;
+        if let Err(error) = player.pump() {
+            // A failed switch leaves the current reader and its buffered bytes intact.
+            if self
+                .generation
+                .is_some_and(|g| g.instance() == player.generation().instance())
+            {
+                self.pending = None;
+                self.lookahead = None;
+            }
+            return Err(StreamError::Playback(error));
+        }
         let generation = player.generation();
         if self.generation != Some(generation) {
             self.pending = None;

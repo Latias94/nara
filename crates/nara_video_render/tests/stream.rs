@@ -23,7 +23,7 @@ fn segmented_stream_seeks_across_split_block_with_no_default_duration() {
 fn cue_less_stream_starts_but_rejects_random_seek() {
     run(false);
 }
-fn run(indexed: bool) {
+fn fixture(indexed: bool) -> (VideoStream, VideoLimits, VideoStreamConfig) {
     let id = "0193a100-1111-7000-8000-000000000809".parse().unwrap();
     let primary = AssetProductRef::primary(id);
     let header = element(0x1a45dfa3, &element(0x4282, b"webm"));
@@ -112,12 +112,11 @@ fn run(indexed: bool) {
         .unwrap();
     let src = RuntimeAssetSource::from_memory_products(RuntimeAssetMode::Cooked, files, kinds);
     let prepared = prepare_asset_product(&src, primary, &VideoAssetLoader).unwrap();
-    let mut stream = VideoStream::new(prepared.value().clone()).unwrap();
+    let stream = VideoStream::new(prepared.value().clone()).unwrap();
     let limits = VideoLimits {
         max_encoded_packets: 2,
         ..Default::default()
     };
-    let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
     let config = VideoStreamConfig {
         codec: VideoCodec::Vp9,
         format: PixelFormat::Rgba8,
@@ -127,6 +126,14 @@ fn run(indexed: bool) {
         codec_private: vec![],
         color: Default::default(),
     };
+    (stream, limits, config)
+}
+
+fn backpressure(
+    stream: &mut VideoStream,
+    limits: VideoLimits,
+    config: &VideoStreamConfig,
+) -> VideoPlayer<MockVideoDecoder> {
     // Hold the only byte of credit so the first picture is pending while
     // the second picture supplies its duration and stays in lookahead.
     let mut small = VideoPlayer::new(
@@ -153,9 +160,49 @@ fn run(indexed: bool) {
         .unwrap();
     assert_eq!(stream.pump(&mut small).unwrap(), StreamStep::Backpressure);
     assert_eq!(stream.buffered_packet_bytes(), 2);
-    small.memory_pressure(true).unwrap();
+    small
+}
+
+#[test]
+fn closed_player_does_not_discard_another_players_pending_and_lookahead() {
+    let (mut stream, limits, config) = fixture(true);
+    let mut small = backpressure(&mut stream, limits, &config);
+    let mut other = VideoPlayer::new(MockVideoDecoder::default(), limits);
+    other.open(config).unwrap();
+    other.close().unwrap();
+    assert!(matches!(
+        stream.pump(&mut other),
+        Err(nara_video_render::StreamError::Playback(
+            VideoError::InvalidState
+        ))
+    ));
+    assert_eq!(stream.buffered_packet_bytes(), 2);
     assert_eq!(stream.pump(&mut small).unwrap(), StreamStep::Backpressure);
+    assert_eq!(stream.pump(&mut small).unwrap(), StreamStep::End);
+    small.pump().unwrap();
+    assert_eq!(small.buffered(), 3); // Initial packet and both demuxed pictures.
     assert_eq!(stream.buffered_packet_bytes(), 0);
+}
+
+fn run(indexed: bool) {
+    let (mut stream, limits, config) = fixture(indexed);
+    for close in [false, true] {
+        let mut small = backpressure(&mut stream, limits, &config);
+        if !close {
+            small.memory_pressure(true).unwrap();
+            assert_eq!(stream.pump(&mut small).unwrap(), StreamStep::Backpressure);
+        } else {
+            small.close().unwrap();
+            assert!(matches!(
+                stream.pump(&mut small),
+                Err(nara_video_render::StreamError::Playback(
+                    VideoError::InvalidState
+                ))
+            ));
+        }
+        assert_eq!(stream.buffered_packet_bytes(), 0);
+    }
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
     player.open(config.clone()).unwrap();
     assert_eq!(stream.pump(&mut player).unwrap(), StreamStep::End);
     let first = player.generation();

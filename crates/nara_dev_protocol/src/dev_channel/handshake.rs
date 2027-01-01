@@ -7,9 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{POLL_INTERVAL, WRITE_TIMEOUT, wire};
+use super::{POLL_INTERVAL, wire};
 pub(super) use crate::local_ipc::zeroize_bytes;
-use crate::local_ipc::{ZeroizingArray, decode_hex_nibble};
+use crate::local_ipc::{ZeroizingArray, decode_hex_nibble, remaining_io_time};
 
 pub(super) const MAGIC: &[u8; 4] = b"NDC1";
 pub(super) const TOKEN_BYTES: usize = 32;
@@ -74,6 +74,7 @@ fn advance(
             return None;
         }
         if advance_reply(&mut peer.stream, host_proof, &mut peer.sent).ok()? {
+            remaining_io_time(peer.deadline).ok()?;
             peer.stream.set_nonblocking(false).ok()?;
             return Some(peer.stream);
         }
@@ -146,16 +147,18 @@ pub(super) fn authenticate_host(
     let host_proof: &[u8; PROOF_BYTES] = token[PROOF_BYTES..]
         .try_into()
         .expect("token suffix matches proof length");
-    send_proof(stream, client_proof)?;
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    let mut sent = 0;
+    loop {
+        stream.set_write_timeout(Some(remaining_io_time(deadline)?))?;
+        if advance_reply(stream, client_proof, &mut sent)? {
+            break;
+        }
+    }
     let mut reply = ZeroizingArray::new([0; HANDSHAKE_BYTES]);
     let mut remaining = reply.as_mut_slice();
-    let deadline = Instant::now() + AUTH_TIMEOUT;
     while !remaining.is_empty() {
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        if timeout.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(remaining_io_time(deadline)?))?;
         match stream.read(remaining) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => remaining = &mut remaining[count..],
@@ -169,6 +172,7 @@ pub(super) fn authenticate_host(
             Err(error) => return Err(error),
         }
     }
+    remaining_io_time(deadline)?;
     if !matches_proof(&reply, host_proof) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -210,11 +214,6 @@ fn advance_reply(
     }
 }
 
-fn send_proof(stream: &mut TcpStream, proof: &[u8; PROOF_BYTES]) -> io::Result<()> {
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    stream.write_all(&*proof_bytes(proof))
-}
-
 fn matches_proof(handshake: &[u8; HANDSHAKE_BYTES], expected: &[u8; PROOF_BYTES]) -> bool {
     let mut presented_padded = ZeroizingArray::new([0u8; blake3::OUT_LEN]);
     presented_padded[..HANDSHAKE_BYTES].copy_from_slice(handshake);
@@ -245,10 +244,10 @@ pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> 
 
 #[test]
 fn partial_host_reply_resumes_at_first_unwritten_byte() {
-    struct Blocked;
+    struct Blocked(io::ErrorKind);
     impl Write for Blocked {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::WouldBlock.into())
+            Err(self.0.into())
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -258,7 +257,23 @@ fn partial_host_reply_resumes_at_first_unwritten_byte() {
     let mut wire = [0; HANDSHAKE_BYTES];
     let mut sent = 0;
     assert!(!advance_reply(&mut &mut wire[..3], &proof, &mut sent).unwrap());
-    assert!(!advance_reply(&mut Blocked, &proof, &mut sent).unwrap());
+    for kind in [
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::TimedOut,
+    ] {
+        assert!(!advance_reply(&mut Blocked(kind), &proof, &mut sent).unwrap());
+    }
+    assert_eq!(
+        advance_reply(&mut &mut [][..], &proof, &mut sent)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WriteZero
+    );
+    assert_eq!(
+        remaining_io_time(Instant::now()).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
     assert_eq!(sent, 3);
     assert!(advance_reply(&mut &mut wire[3..], &proof, &mut sent).unwrap());
     assert!(matches_proof(&wire, &proof));

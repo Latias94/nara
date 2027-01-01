@@ -460,8 +460,8 @@ impl FrozenCaptureSnapshot {
             }
         }
         let draws = &mut snapshot.draws;
-        let keys: BTreeSet<_> = draws.iter().filter_map(|d| d.key.clone()).collect();
-        let ids: BTreeMap<_, _> = keys.into_iter().zip(1..=u32::MAX).collect();
+        let keys: BTreeSet<_> = draws.iter().filter_map(|d| d.key.as_ref()).collect();
+        let ids: BTreeMap<_, _> = keys.into_iter().cloned().zip(1..=u32::MAX).collect();
         for draw in draws.iter_mut() {
             draw.id = draw
                 .key
@@ -475,7 +475,7 @@ impl FrozenCaptureSnapshot {
         #[cfg(feature = "2d")]
         let paths = {
             let mut hierarchy = nara_render_2d::sprite::PainterHierarchyIndex::default();
-            let mut paths = BTreeMap::new();
+            let mut paths = std::collections::HashMap::new();
             for draw in draws.iter().filter(|d| d.flat()) {
                 paths.entry(draw.entity).or_insert_with(|| {
                     let mut path = Vec::new();

@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use super::super::{EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcTransport};
 #[cfg(unix)]
 use super::native::{self, SocketFile};
-use super::{EditorIpcError, frame, io_error, native::PrivateDirectory};
+use super::{EditorIpcError, io_error, native::PrivateDirectory};
 
 pub(super) enum Listener {
     #[cfg(unix)]
@@ -103,15 +103,16 @@ impl Stream {
                         "control socket path does not match the private endpoint",
                     ));
                 }
-                frame::remaining(deadline)?;
-                native::connect_socket(&expected, deadline)
+                connect_until(deadline, |_| native::connect_socket(&expected, deadline))
                     .map(Self::Unix)
                     .map_err(|error| connect_error("connect to control socket", error))
             }
             EditorIpcTransport::LoopbackTcp { port } if *port != 0 => {
                 let address = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
-                let stream = TcpStream::connect_timeout(&address, frame::remaining(deadline)?)
-                    .map_err(|error| connect_error("connect to control listener", error))?;
+                let stream = connect_until(deadline, |timeout| {
+                    TcpStream::connect_timeout(&address, timeout)
+                })
+                .map_err(|error| connect_error("connect to control listener", error))?;
                 stream
                     .set_nodelay(true)
                     .map_err(|error| io_error("configure control socket", error))?;
@@ -139,6 +140,52 @@ impl Stream {
             Self::Tcp(stream) => stream.set_write_timeout(Some(timeout)),
         }
     }
+}
+
+// A full Unix listen queue has no pending socket to poll. Retry a fresh
+// connection with a bounded pause. Interrupted attempts can retry immediately.
+fn connect_until<T>(
+    deadline: Instant,
+    mut dial: impl FnMut(Duration) -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        match dial(crate::local_ipc::remaining_io_time(deadline)?) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(1)),
+                );
+            }
+            Ok(_) if Instant::now() >= deadline => return Err(io::ErrorKind::TimedOut.into()),
+            result => return result,
+        }
+    }
+}
+
+#[test]
+fn connect_retries_share_the_original_deadline() {
+    let mut count = 0;
+    let mut last = Duration::MAX;
+    connect_until(Instant::now() + Duration::from_secs(1), |remaining| {
+        assert!(remaining <= last);
+        last = remaining;
+        count += 1;
+        match count {
+            1 => Err(io::ErrorKind::Interrupted.into()),
+            2 => Err(io::ErrorKind::WouldBlock.into()),
+            _ => Ok(()),
+        }
+    })
+    .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(
+        connect_until::<()>(Instant::now(), |_| panic!())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
 }
 
 fn connect_error(action: &str, error: io::Error) -> EditorIpcError {

@@ -252,7 +252,17 @@ fn wait_for_connect(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
         // SAFETY: The single pollfd is initialized and writable throughout the call.
         match unsafe { libc::poll(&mut pollfd, 1, millis) } {
             0 => continue,
-            result if result > 0 => return stream.take_error()?.map_or(Ok(()), Err),
+            result if result > 0 => {
+                if let Some(error) = stream.take_error()? {
+                    return Err(error);
+                }
+                if pollfd.revents & libc::POLLOUT == 0
+                    || pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                return Ok(());
+            }
             _ => {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {

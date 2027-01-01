@@ -244,16 +244,6 @@ fn record_finding(
     }
 }
 
-// Every failing mesh contributes to exactly one counter, including those beyond the detail cap.
-pub(super) fn omitted_findings(report: &CaptureMissingMatProbe) -> u64 {
-    let total = report.unassigned_meshes
-        + report.missing_resource_meshes
-        + report.invalid_resource_meshes
-        + report.rejected_pipeline_meshes
-        + report.unresolved_meshes;
-    total - report.findings.len() as u64
-}
-
 struct RecordedTargetProbe {
     target: RenderFrameTarget,
     view: ExtractedView,
@@ -552,7 +542,7 @@ mod tests {
             record_finding(&mut report, None, Unassigned);
         }
         assert!(!report.truncated);
-        assert_eq!(omitted_findings(&report), 0);
+        assert_eq!(report.omitted_findings(), 0);
         for reason in [
             MissingResource,
             InvalidResource,
@@ -571,7 +561,8 @@ mod tests {
                 .all(|finding| matches!(finding.reason, Unassigned))
         );
         assert_eq!(report.unresolved_meshes, 2);
-        assert_eq!(omitted_findings(&report), 5);
+        assert_eq!(report.total_findings(), MAX_MATERIAL_FINDINGS as u64 + 5);
+        assert_eq!(report.omitted_findings(), 5);
     }
 
     #[test]

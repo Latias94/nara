@@ -5,7 +5,9 @@
     return vec4f(p[i],0,1);
 }
 @fragment fn fs_main(@builtin(position) pos:vec4f) -> @location(0) vec4f {
+    if any(rect.zw <= vec2f(0)) { discard; }
     let uv=(pos.xy-rect.xy)/rect.zw;
     if any(uv<vec2f(0)) || any(uv>=vec2f(1)) { discard; }
-    return textureLoad(frame,vec2u(uv*vec2f(textureDimensions(frame))),0);
+    let size = textureDimensions(frame);
+    return textureLoad(frame, min(vec2u(uv * vec2f(size)), size - vec2u(1u)), 0);
 }

@@ -23,6 +23,37 @@ use crate::shot::{
     },
 };
 
+// Each optional attachment contains one tightly packed 32-bit value per pixel.
+// Validate before chunking or indexing by the primary view's dimensions.
+fn validate_attachments(
+    width: u32,
+    height: u32,
+    attachments: [Option<&[u8]>; 3],
+) -> Result<(), CaptureError> {
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|n| *n > 0)
+        .ok_or(CaptureError::MissingOutput)?;
+    if attachments
+        .into_iter()
+        .flatten()
+        .any(|data| data.len() != bytes)
+    {
+        return Err(CaptureError::MissingOutput);
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_attachments_must_match_the_view_exactly() {
+    assert!(validate_attachments(3, 1, [Some(&[0; 12]), None, None]).is_ok());
+    for len in [0, 11, 13, 256] {
+        assert!(validate_attachments(3, 1, [None, None, Some(&vec![0; len])]).is_err());
+    }
+    assert!(validate_attachments(u32::MAX, u32::MAX, [None; 3]).is_err());
+}
+
 pub struct SubmittedView<'a> {
     pub packet: &'a RenderFramePacket,
     pub shots: &'a std::collections::HashMap<nara_render_core::RenderViewId, camera::PbrShot>,
@@ -90,7 +121,6 @@ impl ViewWriter<'_> {
             .depth
             .map(|readback| readback.read(gpu))
             .transpose()?;
-        let depth = raw_depth.as_deref().map(probes::depth_values);
         let normals = buffers
             .normals
             .map(|readback| readback.read(gpu))
@@ -100,6 +130,12 @@ impl ViewWriter<'_> {
             .map(|readback| readback.read(gpu))
             .transpose()?;
         renderer.check_errors()?;
+        validate_attachments(
+            self.options.width,
+            self.options.height,
+            [raw_depth.as_deref(), normals.as_deref(), ids.as_deref()],
+        )?;
+        let depth = raw_depth.as_deref().map(probes::depth_values);
 
         pixels::convert_view(
             &mut rgba,
@@ -150,7 +186,7 @@ impl ViewWriter<'_> {
         if let Some(report) = &probes.missing_mat
             && report.truncated
         {
-            let omitted = super::scene_meshes::omitted_findings(report);
+            let omitted = report.omitted_findings();
             self.diagnostics.push(diagnostic(
                 "nara.shot.material_findings_truncated",
                 CaptureSeverity::Warning,
@@ -281,8 +317,7 @@ impl ViewWriter<'_> {
         format: ExtendedColorType,
         strict: bool,
     ) -> Result<(String, String), CaptureError> {
-        let out = validate_png_output(path, self.protected)
-            .map_err(|error| CaptureError::Output(error.into()))?;
+        let out = validate_png_output(path, self.protected)?;
         let hash = pixels::write_png(
             self.batch.as_mut(),
             &out,
