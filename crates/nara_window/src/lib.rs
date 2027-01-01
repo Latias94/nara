@@ -125,6 +125,14 @@ impl Default for WindowResolution {
     }
 }
 
+fn sanitize_scale_factor(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
 impl WindowResolution {
     #[must_use]
     pub fn new(physical_width: u32, physical_height: u32) -> Self {
@@ -137,7 +145,7 @@ impl WindowResolution {
 
     #[must_use]
     pub fn with_scale_factor(mut self, scale_factor: f64) -> Self {
-        self.scale_factor = scale_factor;
+        self.scale_factor = sanitize_scale_factor(scale_factor);
         self
     }
 

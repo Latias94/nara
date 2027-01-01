@@ -74,7 +74,7 @@ pub(super) fn parse_component_args(attributes: &[Attribute]) -> Result<Component
                 Ok(())
             } else if meta.path.is_ident("crate") {
                 let literal: LitStr = meta.value()?.parse()?;
-                let path = literal.parse()?;
+                let path = literal.parse_with(Path::parse_mod_style)?;
                 set_once(&mut args.crate_path, path, meta.path.span(), "crate")
             } else if meta.path.is_ident("authoring_initial") {
                 set_once(

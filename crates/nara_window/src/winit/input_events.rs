@@ -743,6 +743,9 @@ impl WinitApp {
                         (logical_position(position, scale), MouseWheelUnit::Pixels)
                     }
                 };
+                if !delta.is_finite() {
+                    return Ok(());
+                }
                 InputEdgeKind::Wheel {
                     pointer: InputPointerId::PRIMARY,
                     delta,
@@ -783,6 +786,9 @@ impl WinitApp {
             .map_or(1.0, |window| window.scale_factor());
         let position = logical_position(touch.location, scale);
         let force = touch.force.map(|force| force.normalized() as f32);
+        if !position.is_finite() || force.is_some_and(|value| !value.is_finite()) {
+            return Ok(());
+        }
         let phase = touch_phase(touch.phase);
         let entry = self
             .window_input_state(id)
@@ -821,6 +827,7 @@ impl WinitApp {
 }
 
 pub(super) fn logical_position(position: winit::dpi::PhysicalPosition<f64>, scale: f64) -> Vec2 {
+    let scale = crate::sanitize_scale_factor(scale);
     Vec2::new((position.x / scale) as f32, (position.y / scale) as f32)
 }
 

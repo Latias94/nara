@@ -5,7 +5,7 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: SchemaValue` is not satisfied
    |             ^^^^^^^^^^^^^^^^^^ the trait `SchemaValue` is not implemented for `BTreeMap<u32, i64>`
    |
 help: the following other types implement trait `SchemaValue`
-  --> src/authoring.rs
+  --> src/authoring/collections.rs
    |
    | impl<T: SchemaValue> SchemaValue for BTreeMap<String, T> {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
@@ -20,7 +20,7 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: SchemaValue` is not satisfied
    |             ^^^^^^^^^^^^^^^^^^ the trait `SchemaValue` is not implemented for `BTreeMap<u32, i64>`
    |
 help: the following other types implement trait `SchemaValue`
-  --> src/authoring.rs
+  --> src/authoring/collections.rs
    |
    | impl<T: SchemaValue> SchemaValue for BTreeMap<String, T> {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
@@ -42,7 +42,7 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: nara_reflect::__macro_support
   |                     ^^^^^^ the trait `SchemaValue` is not implemented for `BTreeMap<u32, i64>`
   |
 help: the following other types implement trait `SchemaValue`
- --> src/authoring.rs
+ --> src/authoring/collections.rs
   |
   | impl<T: SchemaValue> SchemaValue for BTreeMap<String, T> {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
@@ -60,7 +60,7 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: SchemaValue` is not satisfied
   |                     ^^^^^^ the trait `SchemaValue` is not implemented for `BTreeMap<u32, i64>`
   |
 help: the following other types implement trait `SchemaValue`
- --> src/authoring.rs
+ --> src/authoring/collections.rs
   |
   | impl<T: SchemaValue> SchemaValue for BTreeMap<String, T> {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
@@ -81,7 +81,7 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: SchemaValue` is not satisfied
   |                     ^^^^^^ the trait `SchemaValue` is not implemented for `BTreeMap<u32, i64>`
   |
 help: the following other types implement trait `SchemaValue`
- --> src/authoring.rs
+ --> src/authoring/collections.rs
   |
   | impl<T: SchemaValue> SchemaValue for BTreeMap<String, T> {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`
@@ -102,7 +102,7 @@ error[E0277]: the trait bound `BTreeMap<u32, i64>: SchemaValue` is not satisfied
   |                     ^^^^^^ the trait `SchemaValue` is not implemented for `BTreeMap<u32, i64>`
   |
 help: the following other types implement trait `SchemaValue`
- --> src/authoring.rs
+ --> src/authoring/collections.rs
   |
   | impl<T: SchemaValue> SchemaValue for BTreeMap<String, T> {
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BTreeMap<std::string::String, T>`

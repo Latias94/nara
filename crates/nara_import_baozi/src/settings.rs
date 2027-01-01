@@ -84,15 +84,21 @@ impl GeometryOptimizationSettings {
         for lod in &self.auto_lod {
             add(
                 &mut hash,
-                &lod.target_triangle_ratio.to_bits().to_le_bytes(),
+                &(lod.target_triangle_ratio + 0.0).to_bits().to_le_bytes(),
             );
-            add(&mut hash, &lod.max_quadric_error.to_bits().to_le_bytes());
+            add(
+                &mut hash,
+                &(lod.max_quadric_error + 0.0).to_bits().to_le_bytes(),
+            );
         }
         match self.vhacd {
             Some(settings) => {
                 add(&mut hash, &[1]);
                 add(&mut hash, &settings.resolution.to_le_bytes());
-                add(&mut hash, &settings.concavity.to_bits().to_le_bytes());
+                add(
+                    &mut hash,
+                    &(settings.concavity + 0.0).to_bits().to_le_bytes(),
+                );
                 add(&mut hash, &(settings.max_convex_hulls as u64).to_le_bytes());
                 add(
                     &mut hash,
@@ -241,4 +247,29 @@ fn deserialize_overrides<'de, D: Deserializer<'de>>(
     }
 
     deserializer.deserialize_map(Overrides { kind, valid_slot })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_hash_ignores_the_sign_of_zero() {
+        let settings = |zero| GeometryOptimizationSettings {
+            auto_lod: vec![AutoLodSpec {
+                target_triangle_ratio: zero,
+                max_quadric_error: zero,
+            }],
+            vhacd: Some(VhacdSettings {
+                concavity: zero,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            settings(0.0).settings_hash(),
+            settings(-0.0).settings_hash()
+        );
+        assert_ne!(settings(0.0).settings_hash(), settings(0.5).settings_hash());
+    }
 }

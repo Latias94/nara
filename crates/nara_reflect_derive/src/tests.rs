@@ -211,3 +211,30 @@ fn skipped_default_resolves_self_before_emitting_the_local_visitor() {
     assert!(text.contains(&quote!(Value::init()).to_string()));
     assert!(!text.contains(&quote!(Self::init()).to_string()));
 }
+
+#[test]
+fn dependency_names_respect_edition_keywords_and_path_roots() {
+    let ident = |name| dependency_ident(name, Span::call_site());
+    assert_eq!(ident("gen").unwrap().to_string(), "r#gen");
+    assert_eq!(ident("engine").unwrap(), "engine");
+    for name in ["self", "super", "crate", "Self", "_", "a::b", " a "] {
+        assert!(ident(name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn schema_crate_overrides_accept_only_module_paths() {
+    for (path, valid) in [
+        ("::r#gen::reflect", true),
+        ("crate::api", true),
+        ("api<T>", false),
+        ("api::<T>::reflect", false),
+    ] {
+        let input: DeriveInput = parse_quote! {
+            #[schema(crate = #path)]
+            struct Value { number: u32 }
+        };
+        assert_eq!(parse_component_args(&input.attrs).is_ok(), valid, "{path}");
+        assert_eq!(values::expand_value(input).is_ok(), valid, "{path}");
+    }
+}

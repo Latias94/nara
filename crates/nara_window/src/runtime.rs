@@ -586,7 +586,11 @@ fn window_plugin_configuration(primary_window: Option<&Window>) -> Vec<u8> {
     bytes.extend_from_slice(window.title.as_bytes());
     bytes.extend_from_slice(&window.resolution.physical_width.to_le_bytes());
     bytes.extend_from_slice(&window.resolution.physical_height.to_le_bytes());
-    bytes.extend_from_slice(&window.resolution.scale_factor.to_bits().to_le_bytes());
+    bytes.extend_from_slice(
+        &(window.resolution.scale_factor + 0.0)
+            .to_bits()
+            .to_le_bytes(),
+    );
     let WindowSafeAreaInsets {
         left,
         top,
@@ -594,7 +598,7 @@ fn window_plugin_configuration(primary_window: Option<&Window>) -> Vec<u8> {
         bottom,
     } = window.resolution.safe_area_insets;
     for inset in [left, top, right, bottom] {
-        bytes.extend_from_slice(&inset.to_bits().to_le_bytes());
+        bytes.extend_from_slice(&(inset + 0.0).to_bits().to_le_bytes());
     }
     bytes.push(match window.mode {
         WindowMode::Windowed => 0,

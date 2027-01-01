@@ -35,8 +35,9 @@ fn desktop_retina_and_invalid_metrics() {
     );
     assert!(region(metrics(0, 0)).regions().is_empty());
     for scale in [0., -1., f64::NAN, f64::INFINITY] {
+        retina.scale_factor = scale;
         assert_eq!(
-            WindowViewportMetrics::from_resolution(retina.with_scale_factor(scale), 1),
+            WindowViewportMetrics::from_resolution(retina, 1),
             Err(ViewportMetricsError::InvalidScale)
         );
     }
