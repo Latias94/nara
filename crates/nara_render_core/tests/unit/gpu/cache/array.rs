@@ -297,14 +297,14 @@ mod native {
         let cursor = &cache.pending.values().next().unwrap().progress;
         assert_eq!((cursor.layer, cursor.level, cursor.row), (1, 0, 2));
         let occupied = backend.reserve_gpu_staging(row).unwrap();
-        cache.advance_previous_frame(&mut work);
+        cache.advance_previous_frame(&mut work, None);
         assert!(matches!(
             request(&mut cache, &mut work, 2),
             Err(WgpuRenderError::TargetsBusy)
         ));
         assert_eq!(work.total_uploaded_bytes, tracked((9 * row) as u64));
         drop(occupied);
-        cache.advance_previous_frame(&mut work);
+        cache.advance_previous_frame(&mut work, None);
         let view = request(&mut cache, &mut work, 3).unwrap();
         assert_eq!(work.total_uploaded_bytes, tracked((14 * row) as u64));
         assert_eq!(work.created_texture_calls, 1);

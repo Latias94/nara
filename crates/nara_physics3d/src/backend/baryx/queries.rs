@@ -43,6 +43,16 @@ impl ExclusionLists {
     }
 }
 
+// Keep predicate samples and final welded hits in the same fraction domain.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+struct CastFraction(f32);
+
+impl CastFraction {
+    fn new(fraction: f32) -> Self {
+        Self(fraction.clamp(0.0, 1.0))
+    }
+}
+
 impl BaryxWorld3d {
     #[cfg(feature = "baryx-afterpose")]
     pub(crate) fn afterpose_query(
@@ -543,7 +553,7 @@ impl BaryxWorld3d {
             _ => false,
         };
         let mut scratch = baryx_3d::ShapeCastScratch3d::default();
-        let mut raw_parts = HashMap::<ShapeId, f32>::new();
+        let mut raw_parts = HashMap::<ShapeId, CastFraction>::new();
         // Accept/reject ONLY in the predicate; consume Baryx's final post-internal-edge-removal
         // winner returned by `cast_shape_with_scratch` and propagate native query errors.
         let native_hit = self
@@ -565,10 +575,10 @@ impl BaryxWorld3d {
                     if !include(entity) {
                         return false;
                     }
-                    let frac = hit.fraction.clamp(0.0, 1.0);
+                    let frac = CastFraction::new(hit.fraction);
                     raw_parts
                         .entry(hit.shape)
-                        .and_modify(|min| *min = min.min(frac))
+                        .and_modify(|min| min.0 = min.0.min(frac.0))
                         .or_insert(frac);
                     true
                 },
@@ -602,8 +612,9 @@ impl BaryxWorld3d {
             accept_native(winner);
             // Only peel off tied winners. Leave unrelated neighbours in the welder.
             raw_parts.remove(&winner.shape);
-            raw_parts.retain(|_, fraction| *fraction >= winner.fraction);
-            while raw_parts.values().any(|&f| f == winner.fraction) {
+            let winning_fraction = CastFraction::new(winner.fraction);
+            raw_parts.retain(|_, fraction| *fraction >= winning_fraction);
+            while raw_parts.values().any(|&f| f == winning_fraction) {
                 let Some(hit) = self
                     .storage
                     .world()
@@ -619,7 +630,7 @@ impl BaryxWorld3d {
                 else {
                     break;
                 };
-                if hit.fraction != winner.fraction {
+                if CastFraction::new(hit.fraction) != winning_fraction {
                     break;
                 }
                 raw_parts.remove(&hit.shape);
@@ -832,5 +843,17 @@ impl BaryxWorld3d {
             checked_native!(self, self.storage.world_mut().sync_queries());
         }
         Ok(())
+    }
+}
+
+#[test]
+fn cast_winners_tie_at_clamped_endpoints_only() {
+    for (edge, outside, inside) in [
+        (0.0, -f32::EPSILON, f32::EPSILON),
+        (1.0, 1.0 + f32::EPSILON, 1.0 - f32::EPSILON),
+    ] {
+        let winner = CastFraction::new(outside);
+        assert!(CastFraction::new(edge) == winner);
+        assert!(CastFraction::new(inside) != winner);
     }
 }

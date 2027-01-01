@@ -76,7 +76,7 @@ pub(super) fn hash_compiled_layout(layout: &CompiledSkinLayout) -> u64 {
             .chain(tr.rotation.to_array())
             .chain(tr.scale.to_array())
         {
-            state = fnv_bytes(state, &f.to_bits().to_le_bytes());
+            state = fnv_bytes(state, &(f + 0.0).to_bits().to_le_bytes());
         }
     }
     state = fnv_bytes(state, &(layout.palette_len() as u64).to_le_bytes());
@@ -85,7 +85,7 @@ pub(super) fn hash_compiled_layout(layout: &CompiledSkinLayout) -> u64 {
     }
     for inv in layout.inverse_bind() {
         for f in inv.to_cols_array() {
-            state = fnv_bytes(state, &f.to_bits().to_le_bytes());
+            state = fnv_bytes(state, &(f + 0.0).to_bits().to_le_bytes());
         }
     }
     if let Some(binding) = layout.clip_binding() {

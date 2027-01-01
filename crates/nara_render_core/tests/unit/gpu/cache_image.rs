@@ -969,7 +969,7 @@ fn dynamic_ceiling_retries_completed_strips_without_reuploading_images_or_arrays
             Err(WgpuRenderError::TargetsBusy)
         ));
         let occupied = request(&mut cache, &mut work, &blocker, 1).unwrap();
-        cache.advance_previous_frame(&mut work);
+        cache.advance_previous_frame(&mut work, None);
         let progress = &cache.pending.values().next().unwrap().progress;
         assert_eq!(progress.layer, 1);
         let uploaded = work;
@@ -1029,7 +1029,7 @@ fn pending_uploads_use_their_own_image_or_array_ceiling() {
     }
     assert_eq!(cache.pending.len(), 3);
     drop(lease);
-    cache.advance_previous_frame(&mut work);
+    cache.advance_previous_frame(&mut work, None);
     assert!(cache.pending.is_empty());
     assert_eq!(
         (cache.images.entries.len(), cache.arrays.entries.len()),
@@ -1438,8 +1438,7 @@ fn decoded_admission_precedes_creation_and_resume_charges_once() {
     assert_eq!(cache.sampled.used(), 0);
 }
 
-#[test]
-fn pinned_decoded_migration_resumes_and_rolls_back_without_publishing_strips() {
+fn streamable_bc4(id: u8) -> ImageAsset {
     use nara_asset::image::{
         ImageFlags, ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
     };
@@ -1449,7 +1448,6 @@ fn pinned_decoded_migration_resumes_and_rolls_back_without_publishing_strips() {
             Ok(vec![0; 32])
         }
     }
-    let gpu = fallback_gpu();
     let extent = ImageExtent::new(8, 8);
     let hash = ImageContentHash::for_streamable(
         extent,
@@ -1457,10 +1455,10 @@ fn pinned_decoded_migration_resumes_and_rolls_back_without_publishing_strips() {
         ImageColorSpace::Linear,
         ImageFlags::empty(),
         4,
-        [9; 32],
+        [id; 32],
         b"pin",
     );
-    let asset = ImageAsset::from_streamable(
+    ImageAsset::from_streamable(
         StreamableImageDescriptor::new(
             extent,
             ImageFormat::Bc4,
@@ -1473,7 +1471,74 @@ fn pinned_decoded_migration_resumes_and_rolls_back_without_publishing_strips() {
             Arc::new(Prefix),
         )
         .unwrap(),
+    )
+}
+
+#[test]
+fn migration_budget_failure_rolls_back_the_entire_batch() {
+    let gpu = fallback_gpu();
+    let mut cache = GpuImageCache::new(&gpu, "migration rollback", 4);
+    let mut work = WgpuNativeWorkStats::default();
+    let assets = [streamable_bc4(1), streamable_bc4(2)];
+    for asset in &assets {
+        cache.view(&gpu, &mut work, asset, 1).unwrap();
+        cache.submit_mip_demand(ImageMipDemand::pinned(asset.content_hash()));
+    }
+    // Two 21-byte tails fit alongside exactly one 85-byte full chain.
+    cache.set_sampled_image_budget_bytes(127);
+    let mut encoder = gpu.create_command_encoder("migration rollback");
+    assert!(matches!(
+        cache.stage_pending_migrations(&gpu, &mut encoder, &mut work, 2),
+        Err(WgpuRenderError::ByteBudget {
+            used: 127,
+            requested: 85,
+            ..
+        })
+    ));
+    drop(encoder);
+    assert!(!cache.has_pending_migrations());
+    assert_eq!(cache.streaming.pending_migration_bytes, 0);
+    assert_eq!(cache.sampled.used(), 42);
+    for asset in &assets {
+        let hash = asset.content_hash();
+        assert_eq!(cache.resident_base_mip(hash), Some(1));
+        cache.submit_mip_demand(ImageMipDemand::pinned(hash));
+    }
+    cache.set_sampled_image_budget_bytes(212);
+    let mut encoder = gpu.create_command_encoder("migration retry");
+    assert_eq!(
+        cache
+            .stage_pending_migrations(&gpu, &mut encoder, &mut work, 3)
+            .unwrap(),
+        2
     );
+    assert_eq!(cache.rollback_pending_migrations(), 2);
+    assert_eq!(cache.sampled.used(), 42);
+}
+
+#[test]
+fn staging_budget_refills_once_per_actual_frame() {
+    let gpu = fallback_gpu();
+    let mut cache = GpuImageCache::new(&gpu, "frame budget", 4).with_staging_bytes_per_frame(512);
+    cache.start_upload_frame(1);
+    cache.remaining = 0;
+    cache.retain_for_frame(8);
+    assert_eq!(cache.remaining, 512);
+    cache.remaining -= 256;
+    cache.start_upload_frame(8);
+    assert_eq!(cache.remaining, 256);
+    cache.retain_for_frame(8);
+    cache.retain_for_frame(7);
+    assert_eq!(cache.remaining, 256);
+    cache.start_upload_frame(9);
+    assert_eq!(cache.remaining, 512);
+}
+
+#[test]
+fn pinned_decoded_migration_resumes_and_rolls_back_without_publishing_strips() {
+    let gpu = fallback_gpu();
+    let asset = streamable_bc4(9);
+    let hash = asset.content_hash();
     let mut cache = GpuImageCache::new(&gpu, "pin", 4);
     let mut work = WgpuNativeWorkStats::default();
     cache.view(&gpu, &mut work, &asset, 1).unwrap();

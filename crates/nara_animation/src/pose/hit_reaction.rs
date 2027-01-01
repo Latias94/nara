@@ -177,16 +177,14 @@ impl HitReactionEntry {
     }
 
     fn matches(&self, forest: &Forest, c: &HitReaction3d) -> bool {
-        let same = |a: &[f32], b: &[f32]| {
-            a.iter()
-                .map(|v| v.to_bits())
-                .eq(b.iter().map(|v| v.to_bits()))
-        };
+        let bits = |v: f32| (v + 0.0).to_bits();
+        let same =
+            |a: &[f32], b: &[f32]| a.iter().copied().map(bits).eq(b.iter().copied().map(bits));
         self.forest == *forest
             && same(&self.config.ancestor_weights, &c.ancestor_weights)
             && same(&self.config.descendant_weights, &c.descendant_weights)
-            && self.config.max_angle.get().to_bits() == c.max_angle_rad.to_bits()
-            && self.config.halflife.to_bits() == c.halflife.to_bits()
+            && bits(self.config.max_angle.get()) == bits(c.max_angle_rad)
+            && bits(self.config.halflife) == bits(c.halflife)
     }
 
     fn build(world: &World, forest: Forest, c: &HitReaction3d) -> Option<Self> {
