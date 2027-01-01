@@ -1,4 +1,3 @@
-#![cfg(feature = "authoring")]
 use nara_asset_core::NpakEntryKind;
 use nara_asset_formats::authoring::{importer::ImportedProduct, *};
 

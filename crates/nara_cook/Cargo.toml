@@ -133,7 +133,3 @@ required-features = ["2d", "3d"]
 [[example]]
 name = "write_baozi_fixture"
 required-features = ["baozi-importer"]
-
-[[test]]
-name = "spine2d_hot_reload"
-required-features = ["spine2d"]

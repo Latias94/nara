@@ -1,5 +1,3 @@
-#![cfg(any(target_os = "linux", target_os = "macos", windows))]
-
 use nara_app::{App, SimClock};
 use nara_asset::{
     AssetAppExt, AssetId, AssetMeta, AssetPlugin, AssetReloaded, AssetServer, AssetStates, Assets,

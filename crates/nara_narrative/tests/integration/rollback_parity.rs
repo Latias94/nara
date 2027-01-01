@@ -1,5 +1,3 @@
-#![cfg(feature = "runtime")]
-
 use std::{collections::BTreeMap, time::Duration};
 
 use nara_app::{App, CoreStage, FixedBytes, FixedEventLog, FixedTime, RollbackCompatibility};
@@ -25,10 +23,7 @@ use nara_net::{
 use nara_reflect::Schema;
 use nara_save::round_trip_typed_snapshot;
 
-#[path = "rollback_parity/arena.rs"]
 mod arena;
-
-#[path = "rollback_parity/boundaries.rs"]
 mod boundaries;
 
 const STEP: Duration = Duration::from_millis(16);

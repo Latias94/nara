@@ -7,7 +7,9 @@ use std::{
 use serde_json::Value;
 
 #[cfg(feature = "delivery")]
-use nara_cook::test_fixtures::fixture_target;
+use nara_cook::test_fixtures::FixtureTarget;
+
+use super::install_probe;
 
 fn project(root: &Path, delivery: &str) {
     fs::create_dir(root.join("assets")).unwrap();
@@ -87,34 +89,13 @@ pub(super) fn shot_probe(root: &Path) -> String {
     use std::env;
     fs::create_dir(root.join("tools")).unwrap();
     let helper_path = format!("tools/probe{}", env::consts::EXE_SUFFIX);
-    let source = root.join("probe.rs");
-    fs::write(&source, include_str!("../fixtures/shot_probe.rs")).unwrap();
     fs::write(
         root.join("power-cell.png"),
         include_bytes!("../fixtures/power-cell.png"),
     )
     .unwrap();
-    compile_fixture(root, &source, &root.join(&helper_path));
+    install_probe(root.join(&helper_path));
     helper_path
-}
-
-fn compile_fixture(root: &Path, source: &Path, executable: &Path) {
-    use std::env;
-    let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let rustc = Process::spawn(
-        Command::new(compiler)
-            .current_dir(root)
-            .env("SHOT_TEST_VERSION", env!("CARGO_PKG_VERSION"))
-            .args(["--edition=2024", "-o"])
-            .arg(executable)
-            .arg(source),
-    )
-    .finish(Duration::from_secs(60));
-    assert!(
-        rustc.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rustc.stderr)
-    );
 }
 
 mod assets;

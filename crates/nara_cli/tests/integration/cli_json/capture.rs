@@ -266,12 +266,13 @@ pub(super) fn exercise_cooked_archive() {
     fs::write(root.join("src/bin/nara_schema.rs"), format!(
         "fn main() {{ eprintln!(\"shot schema producer ran\"); println!(\"{{}}\", {catalog:?}); }}"
     )).unwrap();
+    let target = FixtureTarget::new("cli-shot-schema");
     for trusted in [false, true] {
         let mut command = cli(root);
         command.args(["capture", "scene"]);
         if trusted {
             command.arg("--trusted");
-            command.env("CARGO_TARGET_DIR", fixture_target("cli-shot-schema"));
+            command.env("CARGO_TARGET_DIR", target.as_ref());
         } else {
             command.env("CARGO", root.join("unavailable-cargo"));
         }

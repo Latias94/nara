@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     let cwd = env::current_dir().unwrap().canonicalize().unwrap();
     let executable = env::current_exe().unwrap().canonicalize().unwrap();
     assert_eq!(executable.parent(), Some(cwd.as_path()));

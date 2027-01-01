@@ -5,7 +5,6 @@ use std::{
     f32::consts::{PI, TAU},
 };
 
-#[path = "geometry/operators.rs"]
 mod operators;
 
 fn corners(mesh: &MeshBuilder3d, tri: &[u32]) -> [Vertex3d; 3] {

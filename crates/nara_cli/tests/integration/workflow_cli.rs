@@ -2,12 +2,12 @@ use std::{fs, path::Path, process::Command};
 
 use serde_json::Value;
 
-use nara_cook::test_fixtures::fixture_target;
+use nara_cook::test_fixtures::FixtureTarget;
 
-fn nara(project: &Path, target: &Path, args: &[&str]) -> String {
+fn nara(project: &Path, target: &FixtureTarget, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_nara"))
         .current_dir(project)
-        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_TARGET_DIR", target.as_ref())
         .env("NARA_SHARED_CACHE_MODE", "off")
         .args(args)
         .output()
@@ -26,7 +26,7 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let target = fixture_target("workflow-new");
+    let target = FixtureTarget::new("workflow-new");
     let created: Value = serde_json::from_str(&nara(
         root,
         &target,
@@ -96,11 +96,11 @@ fn locked_export_requires_a_lockfile_and_only_unlocked_creates_it() {
         "[project]\nname = 'Lock Fixture'\nversion = '0.1.0'\n[delivery]\n",
     )
     .unwrap();
-    let target = fixture_target("workflow-locked-export");
+    let target = FixtureTarget::new("workflow-locked-export");
     let export = |out, flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_nara"))
             .current_dir(root)
-            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_TARGET_DIR", target.as_ref())
             .env("CARGO_NET_OFFLINE", "true")
             .env("NARA_SHARED_CACHE_MODE", "off")
             .args(["export", "--out", out, "--trusted", "--json"])
@@ -175,7 +175,7 @@ fn web_export_rejects_missing_startup_before_publishing() {
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let target = fixture_target("workflow-web-export");
+    let target = FixtureTarget::new("workflow-web-export");
     fs::create_dir(root.join("assets")).unwrap();
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("Cargo.toml"), "[workspace]\n[package]\nname = 'web-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'web-fixture'\n[dependencies]\nwasm-bindgen = '=0.2.131'\n").unwrap();
@@ -208,7 +208,7 @@ fn web_export_rejects_missing_startup_before_publishing() {
     let export = || {
         Command::new(env!("CARGO_BIN_EXE_nara"))
             .current_dir(root)
-            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_TARGET_DIR", target.as_ref())
             .env("CARGO_NET_OFFLINE", "true")
             .env("NARA_SHARED_CACHE_MODE", "off")
             .args([
@@ -304,7 +304,7 @@ fn main() {
     )
     .unwrap();
 
-    let target = fixture_target("workflow-dev-export");
+    let target = FixtureTarget::new("workflow-dev-export");
     let dev = nara(
         root,
         &target,
@@ -313,7 +313,7 @@ fn main() {
     assert!(dev.contains("source runner started"), "{dev}");
     let run = Command::new(env!("CARGO_BIN_EXE_nara"))
         .current_dir(root)
-        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_TARGET_DIR", target.as_ref())
         .args([
             "--json",
             "--trusted",
@@ -396,12 +396,12 @@ fn export_defaults_to_dist_target_and_cli_wires_shared_ddc() {
     let project_b = tempfile::tempdir().unwrap();
     setup(project_a.path());
     setup(project_b.path());
-    let target = fixture_target("workflow-dist-default");
+    let target = FixtureTarget::new("workflow-dist-default");
 
     let run_with_ddc = |root: &Path, mode: &str, args: &[&str]| -> Value {
         let output = Command::new(env!("CARGO_BIN_EXE_nara"))
             .current_dir(root)
-            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_TARGET_DIR", target.as_ref())
             .env("CARGO_NET_OFFLINE", "true")
             .env("NARA_SHARED_CACHE_DIR", shared_ddc.path())
             .env("NARA_SHARED_CACHE_MODE", mode)

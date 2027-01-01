@@ -218,9 +218,10 @@ pub(super) fn exercise_trusted_delivery() {
     .unwrap();
     let game = root.join("src/bin/game.rs");
     fs::write(&game, "fn main() { let inspection_warning = 42; }").unwrap();
+    let target = FixtureTarget::new("cli-trusted-delivery");
     let run = |options: &[&str]| {
         cli(root)
-            .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
+            .env("CARGO_TARGET_DIR", target.as_ref())
             .args(options)
             .bounded_output()
     };
@@ -389,7 +390,7 @@ pub(super) fn exercise_trusted_delivery() {
     ] {
         let output = Process::backpressure(
             cli(root)
-                .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
+                .env("CARGO_TARGET_DIR", target.as_ref())
                 .env("NARA_TEST_NOISY_SCHEMA", "1")
                 .args(args),
         )

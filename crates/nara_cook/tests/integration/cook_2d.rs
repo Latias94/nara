@@ -1,9 +1,3 @@
-#![cfg(all(
-    feature = "2d",
-    not(feature = "3d"),
-    any(target_os = "linux", target_os = "macos", windows)
-))]
-
 use std::fs;
 
 use nara_asset::{NpakEntryKind, cooked::NpakArchive};

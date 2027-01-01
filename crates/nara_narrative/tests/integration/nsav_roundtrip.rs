@@ -1,5 +1,3 @@
-#![cfg(feature = "cooked")]
-
 use std::collections::BTreeMap;
 
 use nara_core::{AssetId, source::AssetProductRef};

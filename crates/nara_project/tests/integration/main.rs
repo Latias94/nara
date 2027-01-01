@@ -20,6 +20,9 @@ mod project_tools;
 mod spatial_inspection;
 #[cfg(feature = "workflow")]
 mod starter;
+#[cfg(feature = "workflow")]
+#[path = "../support/stub.rs"]
+mod stub;
 #[cfg(feature = "replay")]
 mod verify_budget;
 
