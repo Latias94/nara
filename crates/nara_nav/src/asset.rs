@@ -414,7 +414,7 @@ impl<const AXES: usize> LinkKey<AXES> {
         Self {
             anchors,
             bidirectional,
-            cost: cost.to_bits(),
+            cost: (cost + 0.0).to_bits(),
             area,
             tag,
         }
@@ -559,4 +559,19 @@ fn validate_navigation(
         return Err(NavMeshError::TooManyLinks);
     }
     Ok(())
+}
+
+#[test]
+fn link_identity_ignores_the_sign_of_zero_cost() {
+    let key = |cost| {
+        LinkKey::new(
+            [(0, [0.0, 0.0]), (1, [1.0, 0.0])],
+            false,
+            cost,
+            NavAreaId::default(),
+            0,
+        )
+    };
+    assert_eq!(key(-0.0), key(0.0));
+    assert_ne!(key(1.0), key(0.0));
 }
