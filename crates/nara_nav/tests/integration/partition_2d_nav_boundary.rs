@@ -217,3 +217,22 @@ fn path_detours_around_unmounted_chunk_through_resident_bridge_and_validates_chu
             .any(|&cell| nav.split_global_cell(cell).unwrap().0 == chunk(0, 0))
     );
 }
+
+#[test]
+fn chunks_outside_signed_cell_space_never_become_resident() {
+    let mut nav = PartitionedGridNav2d::new(3, 5, 1., Vec2::ZERO).unwrap();
+    let last_x = i32::MAX.div_euclid(3);
+    let first_y = i32::MIN.div_euclid(5);
+    for invalid in [chunk(last_x + 1, 0), chunk(0, first_y - 1)] {
+        let grid = GridNav2d::new(3, 5, 1., Vec2::ZERO).unwrap();
+        assert!(nav.mount_chunk(invalid, grid).is_err());
+        assert!(nav.mount_open_chunk(invalid).is_err());
+    }
+    assert_eq!(nav.resident_chunk_count(), 0);
+    nav.mount_chunk(
+        chunk(last_x, first_y),
+        GridNav2d::new(3, 5, 1., Vec2::ZERO).unwrap(),
+    )
+    .unwrap();
+    assert!(nav.is_walkable(gcell(i32::MAX, i32::MIN), 1));
+}

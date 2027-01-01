@@ -1,7 +1,5 @@
 #[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::{
-    PipelineTarget, ResidencyBindGroupCache, bind_group, binding, ray_tracing::scene_layout_entries,
-};
+use nara_render_core::gpu::{PipelineTarget, ray_tracing::scene_layout_entries};
 use nara_render_core::{
     Extent2d,
     gpu::{
@@ -16,14 +14,7 @@ pub(super) struct SsrKernel {
     layout: wgpu::BindGroupLayout,
     bindings: TextureBindings,
     #[cfg(not(target_family = "wasm"))]
-    hardware: Option<Hardware>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct Hardware {
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    scenes: ResidencyBindGroupCache<(wgpu::Buffer, Vec<()>)>,
+    hardware: Option<nara_render_3d::RtTracePipeline>,
 }
 
 pub(super) fn ssr_layout_entries() -> [wgpu::BindGroupLayoutEntry; 9] {
@@ -76,53 +67,6 @@ fn pipeline(
     )
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl Hardware {
-    fn new(context: &RenderPassContext<'_>, inputs: &wgpu::BindGroupLayout) -> Self {
-        let layout = context
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("nara_ssr_rt_scene"),
-                entries: &scene_layout_entries(),
-            });
-        let pipeline = pipeline(
-            context.device,
-            context.pipeline_cache(),
-            "nara_ssr_rt",
-            crate::builtin::SSR_RT(),
-            &[Some(inputs), Some(&layout)],
-        );
-        // Keep the active TLAS slot warm across steady frames while expiring it once idle.
-        Self {
-            pipeline,
-            layout,
-            scenes: ResidencyBindGroupCache::new(1, 1),
-        }
-    }
-
-    fn group(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        scene: &RtSceneSnapshot,
-    ) -> wgpu::BindGroup {
-        // Each builder slot pairs its TLAS with a unique metadata buffer. Keep no Arc or Weak
-        // to the snapshot, so the builder can recover exclusive access after submission.
-        self.scenes
-            .get_or_create_borrowed(&scene.meta_buffer, &[], [], || {
-                context.record_post_process_bind_group_creation();
-                bind_group(
-                    context.device,
-                    "nara_ssr_rt_scene",
-                    &self.layout,
-                    &[
-                        binding(0, scene.tlas.as_binding()),
-                        binding(1, scene.meta_buffer.as_entire_binding()),
-                    ],
-                )
-            })
-    }
-}
-
 impl SsrKernel {
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -148,7 +92,7 @@ impl SsrKernel {
     pub(super) fn begin_planning(&mut self) {
         #[cfg(not(target_family = "wasm"))]
         if let Some(hardware) = &mut self.hardware {
-            hardware.scenes.begin_frame();
+            hardware.begin_frame();
         }
     }
 
@@ -160,7 +104,7 @@ impl SsrKernel {
         self.bindings.clear();
         #[cfg(not(target_family = "wasm"))]
         if let Some(hardware) = &mut self.hardware {
-            hardware.scenes.clear();
+            hardware.clear();
         }
     }
 
@@ -177,7 +121,7 @@ impl SsrKernel {
                 && context.gpu_context().supports_inline_ray_query()
         }) else {
             if let Some(hardware) = &mut self.hardware {
-                hardware.scenes.clear();
+                hardware.clear();
             }
             return (&self.pipeline, portable, None);
         };
@@ -194,10 +138,26 @@ impl SsrKernel {
         {
             return (&self.pipeline, portable, None);
         }
-        let hardware = self
-            .hardware
-            .get_or_insert_with(|| Hardware::new(context, &self.layout));
-        let group = hardware.group(context, scene);
+        let hardware = self.hardware.get_or_insert_with(|| {
+            nara_render_3d::RtTracePipeline::new(
+                context.device,
+                "nara_ssr_rt_scene",
+                true,
+                |layout| {
+                    pipeline(
+                        context.device,
+                        context.pipeline_cache(),
+                        "nara_ssr_rt",
+                        crate::builtin::SSR_RT(),
+                        &[Some(&self.layout), Some(layout)],
+                    )
+                },
+            )
+        });
+        let (group, created) = hardware.group(context.device, scene);
+        if created {
+            context.record_post_process_bind_group_creation();
+        }
         (&hardware.pipeline, rt_workgroup, Some(group))
     }
 }

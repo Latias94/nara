@@ -506,6 +506,11 @@ impl RetargetSession<'_> {
             .retarget_afterpose_with_map(&self.map, source, target, &mut self.scratch)
     }
 }
+#[inline]
+pub(crate) fn transform_is_finite(t: Transform) -> bool {
+    t.rotation.is_finite() && t.translation.is_finite() && t.scale.is_finite()
+}
+
 impl BoundAnimationRetargetMap {
     pub fn session(&self) -> Result<RetargetSession<'_>, AnimationRetargetError> {
         let map = RetargetMap::build(&self.src_skeleton, &self.tgt_skeleton, &self.config)
@@ -635,10 +640,7 @@ impl BoundAnimationRetargetMap {
         let mut src_pose = AfterPose::from_rest(&self.src_skeleton);
         for (idx, &local) in source.iter().enumerate() {
             if self.src_required[idx] {
-                if !local.rotation.is_finite()
-                    || !local.translation.is_finite()
-                    || !local.scale.is_finite()
-                {
+                if !transform_is_finite(local) {
                     return Err(AnimationRetargetError::InvalidPose(idx));
                 }
                 let bone = self.src_remap.old_to_new[idx];
@@ -647,7 +649,10 @@ impl BoundAnimationRetargetMap {
         }
         let mut tgt_pose = AfterPose::from_rest(&self.tgt_skeleton);
         for (idx, &local) in target.iter().enumerate() {
-            if self.tgt_required[idx] && local.affine().is_finite() {
+            if self.tgt_required[idx] {
+                if !transform_is_finite(local) {
+                    return Err(AnimationRetargetError::InvalidPose(idx));
+                }
                 let bone = self.tgt_remap.old_to_new[idx];
                 // Keep bind scale/translation in tgt_pose for afterpose's local_rotation math,
                 // while preserving any caller-supplied unmapped parent rotations.
@@ -673,6 +678,9 @@ impl BoundAnimationRetargetMap {
                 rule.tgt_bind_scale,
                 target[rule.target].scale,
             );
+            if !rot.is_finite() {
+                return Err(AnimationRetargetError::InvalidPose(rule.target));
+            }
             staged.push((rule.target, rot, rule.root.map(|_| out_local.translation)));
         }
         for (idx, rot, trans) in staged {
@@ -817,7 +825,7 @@ impl BoundBone {
         tgt_parent_mat: Mat3,
         target_frame: RetargetFrame,
     ) -> Option<Transform> {
-        if !source.rotation.is_finite() || !source.scale.is_finite() {
+        if !transform_is_finite(source) || !transform_is_finite(target) {
             return None;
         }
         // Compute current source model orientation using parent matrix + static relay + animated local.

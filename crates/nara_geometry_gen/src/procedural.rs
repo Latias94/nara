@@ -1,21 +1,19 @@
-use std::{
-    collections::{BTreeSet, VecDeque},
-    f32::consts::TAU,
-    sync::Arc,
-};
-
 use nara_asset_formats::model::MeshAsset;
+use nara_core::geom2d::{self, Geom2dError};
 use nara_core::spline::{Spline3d, SplineFrame3d};
 use nara_core::{Vec2, Vec3};
+use std::sync::Arc;
 
 use crate::{
-    GeometryGenError, MAX_PRIMITIVE_VERTICES,
+    GeometryGenError,
     stock::{MeshBuilder, validate_radius},
+    tessellation::{
+        append_strip, arc_length_uv, bounded_vertices, pole_axis, section_axis, validate_segments,
+    },
     triangle::orient2d,
 };
 
 const MAX_CONCAVE_EAR_CHECKS: usize = 1_000_000;
-const MAX_POLYGON_EDGE_CHECKS: usize = 1_000_000;
 
 /// Sweeps a circular section along the spline's arc length using its transported frames.
 /// U wraps around the section and V runs along the path. Closed splines reuse the exact first
@@ -64,7 +62,7 @@ pub fn tapered_tube_along_spline(
     let capped = capped && !closed;
     let width = u64::from(radial_segments) + 1;
     let rows = u64::from(length_segments) + 1 + 2 * u64::from(capped);
-    let vertices = bounded_vertices(width.checked_mul(rows))?;
+    let vertices = bounded_vertices(width.saturating_mul(rows))?;
     let strips = length_segments as usize + usize::from(capped);
     let mut mesh = MeshBuilder::with_capacity(vertices, radial_segments as usize * strips * 6)?;
 
@@ -164,7 +162,8 @@ pub fn lathe(profile: &[Vec2], segments: u32) -> Result<Arc<MeshAsset>, Geometry
             "expected at least two points",
         ));
     }
-    let vertices = bounded_vertices((u64::from(segments) + 1).checked_mul(profile.len() as u64))?;
+    let vertices =
+        bounded_vertices((u64::from(segments) + 1).saturating_mul(profile.len() as u64))?;
     let (length, direction) = lathe_profile_metrics(profile)?;
     let mut mesh =
         MeshBuilder::with_capacity(vertices, (profile.len() - 1) * segments as usize * 6)?;
@@ -209,8 +208,7 @@ pub fn lathe(profile: &[Vec2], segments: u32) -> Result<Arc<MeshAsset>, Geometry
         previous_ring = Some((start, pole));
         for col in 0..segments + u32::from(!pole) {
             let (axis, around) = if pole {
-                let midpoint = (col as f32 + 0.5) / segments as f32;
-                (Vec2::from_angle(TAU * midpoint), midpoint)
+                pole_axis(col, segments)
             } else {
                 section_axis(col, segments)
             };
@@ -281,36 +279,6 @@ fn lathe_profile_normal(previous: Vec2, point: Vec2, next: Vec2) -> Result<Vec2,
     Ok(Vec2::new(slope.y, -slope.x))
 }
 
-pub(crate) fn append_strip(
-    mesh: &mut MeshBuilder,
-    rings: [u32; 2],
-    segments: u32,
-    poles: [bool; 2],
-) {
-    if poles == [true, true] {
-        return;
-    }
-    for col in 0..segments {
-        let [current, next] = rings.map(|start| start + col);
-        if !poles[0] {
-            mesh.indices.extend([current, current + 1, next]);
-        }
-        if !poles[1] {
-            mesh.indices
-                .extend([current + u32::from(!poles[0]), next + 1, next]);
-        }
-    }
-}
-
-fn section_axis(col: u32, segments: u32) -> (Vec2, f32) {
-    if col == segments {
-        return (Vec2::X, 1.0);
-    }
-    let fraction = col as f32 / segments as f32;
-    let (sin, cos) = (TAU * fraction).sin_cos();
-    (Vec2::new(cos, sin), fraction)
-}
-
 /// Extrudes a simple XY polygon to planes at `±depth / 2` on Z. Either winding is supported.
 /// A repeated closing point is allowed. Cap UVs use the polygon bounds, and the flat side
 /// faces wrap U by perimeter length, starting at the first supplied point.
@@ -328,26 +296,25 @@ pub fn extrude(polygon: &[Vec2], depth: f32) -> Result<Arc<MeshAsset>, GeometryG
             "expected at least three vertices",
         ));
     }
-    let vertices = bounded_vertices((polygon.len() as u64).checked_mul(6))?;
-    let (min, max, corner) = polygon_bounds(polygon)?;
+    let vertices = bounded_vertices((polygon.len() as u64).saturating_mul(6))?;
+    let (min, max) = polygon
+        .iter()
+        .fold((polygon[0], polygon[0]), |(lo, hi), &p| {
+            (lo.min(p), hi.max(p))
+        });
+    if polygon.iter().any(|p| !p.is_finite()) {
+        return Err(GeometryGenError::InvalidPolygon("vertices must be finite"));
+    }
+    if min.x == max.x || min.y == max.y {
+        return Err(GeometryGenError::InvalidPolygon("area must be nonzero"));
+    }
     let size = max.as_dvec2() - min.as_dvec2();
-    let mut outline = Vec::new();
-    outline.try_reserve_exact(polygon.len())?;
-    outline.extend_from_slice(polygon);
-    let count = polygon.len();
-    // The lexicographic minimum is on the convex hull. Its turn gives the signed
-    // area's orientation for a simple polygon, without summing cancelling areas.
-    if orient2d(
-        polygon[(corner + count - 1) % count],
-        polygon[corner],
-        polygon[(corner + 1) % count],
-    ) < 0.0
-    {
+    let mut outline = crate::builder::try_copy(polygon)?;
+    if geom2d::signed_area(polygon) < 0. {
         outline[1..].reverse();
     }
-    let weakly_convex = validate_outline(&outline, usize::from(size.y > size.x))?;
     let mut mesh = MeshBuilder::with_capacity(vertices, (outline.len() - 1) * 12)?;
-    append_extrusion_cap_triangles(&mut mesh, &outline, weakly_convex)?;
+    append_extrusion_caps(&mut mesh, &outline)?;
     for (height, normal) in [(half, Vec3::Z), (-half, Vec3::NEG_Z)] {
         for &point in &outline {
             let mut uv = ((point.as_dvec2() - min.as_dvec2()) / size).as_vec2();
@@ -361,222 +328,103 @@ pub fn extrude(polygon: &[Vec2], depth: f32) -> Result<Arc<MeshAsset>, GeometryG
     mesh.finish()
 }
 
-fn polygon_bounds(polygon: &[Vec2]) -> Result<(Vec2, Vec2, usize), GeometryGenError> {
-    let (mut min, mut max) = (polygon[0], polygon[0]);
-    let mut corner = 0;
-    for (index, &point) in polygon.iter().enumerate() {
-        if !point.is_finite() {
-            return Err(GeometryGenError::InvalidPolygon("vertices must be finite"));
-        }
-        if point.x < min.x || (point.x == min.x && point.y < polygon[corner].y) {
-            corner = index;
-        }
-        min = min.min(point);
-        max = max.max(point);
+fn polygon_error(error: Geom2dError) -> GeometryGenError {
+    match error {
+        Geom2dError::Capacity => GeometryGenError::TessellationLimit,
+        Geom2dError::SelfIntersecting => GeometryGenError::SelfIntersectingPolygon,
+        _ => GeometryGenError::InvalidPolygon("could not triangulate the outline"),
     }
-    if min.x == max.x || min.y == max.y {
-        return Err(GeometryGenError::InvalidPolygon("area must be nonzero"));
-    }
-    Ok((min, max, corner))
 }
 
-fn validate_outline(polygon: &[Vec2], axis: usize) -> Result<bool, GeometryGenError> {
-    let count = polygon.len();
-    let mut weakly_convex = true;
-    let mut turns_past_positive_x = 0;
-    for (slot, (start, end)) in polygon_edges(polygon).enumerate() {
-        if start == end {
-            return Err(GeometryGenError::InvalidPolygon(
-                "consecutive vertices coincide",
-            ));
+fn append_extrusion_caps(mesh: &mut MeshBuilder, outline: &[Vec2]) -> Result<(), GeometryGenError> {
+    let n = outline.len();
+    // Collinear samples belong to the side walls. Triangulate the corners only,
+    // then split boundary triangles so both caps share every wall edge.
+    let mut corners = Vec::new();
+    corners.try_reserve_exact(n)?;
+    let mut concave = false;
+    for i in 0..n {
+        let turn = orient2d(outline[(i + n - 1) % n], outline[i], outline[(i + 1) % n]);
+        concave |= turn < 0.;
+        if turn != 0. {
+            corners.push(i as u32);
         }
-        let before = polygon[(slot + count - 1) % count];
-        let turn = orient2d(before, start, end);
-        if turn == 0.0
-            && (before.as_dvec2() - start.as_dvec2()).dot(end.as_dvec2() - start.as_dvec2()) > 0.0
-        {
-            return Err(GeometryGenError::SelfIntersectingPolygon);
-        }
-        weakly_convex &= turn >= 0.0;
-        turns_past_positive_x += usize::from(!upper_half(before, start) && upper_half(start, end));
     }
-    if weakly_convex {
-        // Nonnegative turns alone also admit stars that wind multiple times. With one full
-        // turn, each edge sees nonnegative normal advances followed by nonpositive advances
-        // back to zero, so the entire outline lies on the interior side of every edge.
-        return if turns_past_positive_x == 1 {
-            Ok(true)
-        } else {
-            Err(GeometryGenError::SelfIntersectingPolygon)
-        };
-    }
-    validate_polygon_intersections(polygon, axis)?;
-    Ok(false)
-}
-
-fn upper_half(start: Vec2, end: Vec2) -> bool {
-    end.y > start.y || (end.y == start.y && end.x > start.x)
-}
-
-struct PolygonEdge {
-    start: usize,
-    end: usize,
-    min: Vec2,
-    max: Vec2,
-}
-
-fn validate_polygon_intersections(polygon: &[Vec2], axis: usize) -> Result<(), GeometryGenError> {
-    let count = polygon.len();
-    let mut edges = Vec::new();
-    edges.try_reserve_exact(count)?;
-    for (slot, (start, end)) in polygon_edges(polygon).enumerate() {
-        edges.push(PolygonEdge {
-            start: slot,
-            end: (slot + 1) % count,
-            min: start.min(end),
-            max: start.max(end),
+    let count = corners.len();
+    // Core triangulation validates its input. Only validate the original
+    // separately when it differs from the reduced ring or exceeds our budget.
+    let over_budget =
+        concave && count >= 3 && (count - 3) * (count - 2) / 2 > MAX_CONCAVE_EAR_CHECKS;
+    if (count != n || over_budget)
+        && let Err(error) = geom2d::validate_simple_polygon(outline)
+    {
+        // Core classifies both zero-length edges and adjacent retracing as degenerate.
+        return Err(match error {
+            Geom2dError::Degenerate if polygon_edges(outline).any(|(a, b)| a == b) => {
+                GeometryGenError::InvalidPolygon("consecutive vertices coincide")
+            }
+            Geom2dError::Degenerate => GeometryGenError::SelfIntersectingPolygon,
+            _ => polygon_error(error),
         });
     }
-
-    edges.sort_unstable_by(|first, second| first.min[axis].total_cmp(&second.min[axis]));
-    let other = 1 - axis;
-    let mut remaining = MAX_POLYGON_EDGE_CHECKS;
-    for (slot, edge) in edges.iter().enumerate() {
-        for candidate in &edges[slot + 1..] {
-            if candidate.min[axis] > edge.max[axis] {
-                break;
-            }
-            spend_polygon_check(&mut remaining)?;
-            if candidate.min[other] > edge.max[other]
-                || edge.min[other] > candidate.max[other]
-                || edge.end == candidate.start
-                || candidate.end == edge.start
-            {
-                continue;
-            }
-            let [start, end, other_start, other_end] =
-                [edge.start, edge.end, candidate.start, candidate.end].map(|index| polygon[index]);
-            if straddles(
-                orient2d(start, end, other_start),
-                orient2d(start, end, other_end),
-            ) && straddles(
-                orient2d(other_start, other_end, start),
-                orient2d(other_start, other_end, end),
-            ) {
-                return Err(GeometryGenError::SelfIntersectingPolygon);
-            }
+    if over_budget {
+        return Err(GeometryGenError::TessellationLimit);
+    }
+    if count == n {
+        for tri in geom2d::triangulate_polygon(outline).map_err(polygon_error)? {
+            append_cap_pair(mesh, outline, tri);
+        }
+        return Ok(());
+    }
+    let points: Vec<_> = corners.iter().map(|&i| outline[i as usize]).collect();
+    let triangles = geom2d::triangulate_polygon(&points).map_err(polygon_error)?;
+    let back = n as u32;
+    // Only subdivide directed boundary edges, never an internal diagonal
+    // that happens to be collinear with an extension of a wall.
+    let mut boundary_end = vec![None; n];
+    for i in 0..count {
+        let mut a = corners[i];
+        let b = corners[(i + 1) % count];
+        while (a + 1) % back != b {
+            boundary_end[a as usize] = Some(b);
+            a = (a + 1) % back;
         }
     }
-    Ok(())
-}
-
-fn append_extrusion_cap_triangles(
-    mesh: &mut MeshBuilder,
-    outline: &[Vec2],
-    weakly_convex: bool,
-) -> Result<(), GeometryGenError> {
-    let count = outline.len();
-    let mut nonconvex = BTreeSet::new();
-    if !weakly_convex {
-        // Flat vertices can block a diagonal by lying on its boundary.
-        nonconvex.extend((0..count).filter(|&index| {
-            orient2d(
-                outline[(index + count - 1) % count],
-                outline[index],
-                outline[(index + 1) % count],
-            ) <= 0.0
-        }));
-    }
-    let mut ring = VecDeque::new();
-    ring.try_reserve_exact(count)?;
-    ring.extend(0..count);
-    let mut rejected = 0;
-    let mut remaining = MAX_CONCAVE_EAR_CHECKS;
-    loop {
-        let length = ring.len();
-        let corners = [ring[length - 1], ring[0], ring[1]];
-        let [previous, tip, next] = corners.map(|index| outline[index]);
-        if !weakly_convex {
-            spend_polygon_check(&mut remaining)?;
-        }
-        if orient2d(previous, tip, next) > 0.0
-            && (length == 3
-                || if weakly_convex {
-                    // If the next edge lies on the chord, the entire remaining arc lies on
-                    // that support line and clipping would collapse the polygon. Otherwise
-                    // the ear is empty and both chord endpoints become strict corners.
-                    orient2d(next, outline[ring[2]], previous) != 0.0
-                } else {
-                    is_concave_ear(outline, corners, &nonconvex, &mut remaining)?
-                })
-        {
-            let [previous, tip, next] = corners.map(|index| index as u32);
-            let back = count as u32;
-            mesh.indices.extend([
-                previous,
-                tip,
-                next,
-                previous + back,
-                next + back,
-                tip + back,
-            ]);
-            if length == 3 {
-                return Ok(());
-            }
-            if !weakly_convex {
-                for [before, corner, after] in [
-                    [ring[length - 2], corners[0], corners[2]],
-                    [corners[0], corners[2], ring[2]],
-                ] {
-                    if orient2d(outline[before], outline[corner], outline[after]) <= 0.0 {
-                        nonconvex.insert(corner);
-                    } else {
-                        nonconvex.remove(&corner);
-                    }
+    let mut pending = Vec::new();
+    for triangle in triangles {
+        pending.push(triangle.map(|i| corners[i as usize]));
+        'cap: while let Some(mut tri) = pending.pop() {
+            for _ in 0..3 {
+                let [a, b, c] = tri;
+                if boundary_end[a as usize] == Some(b) {
+                    let next = (a + 1) % back;
+                    pending.push([next, b, c]);
+                    pending.push([a, next, c]);
+                    continue 'cap;
                 }
+                tri.rotate_left(1);
             }
-            ring.pop_front();
-            rejected = 0;
-        } else {
-            ring.rotate_left(1);
-            rejected += 1;
-            if rejected == ring.len() {
-                return Err(GeometryGenError::InvalidPolygon(
-                    "could not triangulate the outline",
-                ));
-            }
+            append_cap_pair(mesh, outline, tri);
         }
     }
-}
-
-fn is_concave_ear(
-    outline: &[Vec2],
-    corners: [usize; 3],
-    nonconvex: &BTreeSet<usize>,
-    remaining: &mut usize,
-) -> Result<bool, GeometryGenError> {
-    let [previous, tip, next] = corners.map(|index| outline[index]);
-    for &index in nonconvex {
-        spend_polygon_check(remaining)?;
-        if corners.contains(&index) {
-            continue;
-        }
-        let point = outline[index];
-        if orient2d(previous, tip, point) >= 0.0
-            && orient2d(tip, next, point) >= 0.0
-            && orient2d(next, previous, point) >= 0.0
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn spend_polygon_check(remaining: &mut usize) -> Result<(), GeometryGenError> {
-    *remaining = remaining
-        .checked_sub(1)
-        .ok_or(GeometryGenError::TessellationLimit)?;
     Ok(())
+}
+
+fn append_cap_pair(mesh: &mut MeshBuilder, outline: &[Vec2], mut tri: [u32; 3]) {
+    let back = outline.len() as u32;
+    // Use the least cancellation-prone corner as the subtraction
+    // origin for consumers computing a cross product in f64.
+    let points = tri.map(|i| outline[i as usize].as_dvec2());
+    let error = [0, 1, 2].map(|i| {
+        let u = points[(i + 1) % 3] - points[i];
+        let v = points[(i + 2) % 3] - points[i];
+        (u.x * v.y).abs() + (u.y * v.x).abs()
+    });
+    if error[1] < error[0] || error[2] < error[0] {
+        tri.rotate_left(if error[1] <= error[2] { 1 } else { 2 });
+    }
+    let [a, b, c] = tri;
+    mesh.indices.extend([a, b, c, a + back, c + back, b + back]);
 }
 
 fn append_extrusion_sides(mesh: &mut MeshBuilder, outline: &[Vec2], half: f32) {
@@ -607,36 +455,7 @@ fn append_extrusion_sides(mesh: &mut MeshBuilder, outline: &[Vec2], half: f32) {
     }
 }
 
-pub(crate) fn arc_length_uv(distance: f64, length: f64, previous: f32, remaining: usize) -> f32 {
-    if remaining == 0 {
-        return 1.0;
-    }
-    // Reserve one representable value for each remaining vertex, including the seam at 1.
-    // A normal-sized minimum step also keeps the UV determinant representable near zero.
-    let upper = f32::from_bits(1.0_f32.to_bits() - remaining as u32);
-    let lower = previous.next_up().max(previous + f32::MIN_POSITIVE);
-    ((distance / length) as f32).clamp(lower, upper)
-}
-
 fn polygon_edges(polygon: &[Vec2]) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
     let points = polygon.iter().copied();
     points.clone().zip(points.cycle().skip(1))
-}
-
-fn straddles(first: f64, second: f64) -> bool {
-    first.min(second) <= 0.0 && first.max(second) >= 0.0
-}
-
-fn bounded_vertices(count: Option<u64>) -> Result<usize, GeometryGenError> {
-    count
-        .filter(|&count| count <= MAX_PRIMITIVE_VERTICES)
-        .map(|count| count as usize)
-        .ok_or(GeometryGenError::TessellationLimit)
-}
-
-fn validate_segments(count: u32, name: &'static str, minimum: u32) -> Result<(), GeometryGenError> {
-    if count < minimum {
-        return Err(GeometryGenError::TooFewSegments(name, minimum));
-    }
-    Ok(())
 }

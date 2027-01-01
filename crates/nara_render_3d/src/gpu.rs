@@ -116,6 +116,8 @@ mod material;
 mod mesh_replay;
 mod morph;
 mod motion;
+mod obb;
+pub use obb::ObbInverseAxes;
 mod oit;
 mod pipeline;
 pub use pipeline::scene_lighting_layout_entries;

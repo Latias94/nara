@@ -1,11 +1,11 @@
 //! Parametric surfaces and oriented structural connectors.
+use crate::tessellation::section_axis;
 use crate::{
     Invalid, MeshBuilder3d, Result,
     builder::{budget, grid_budget, unit},
     positive,
 };
 use nara_core::{Vec2, Vec3};
-use std::f32::consts::TAU;
 
 /// U and V are normalized. The positive face points along dP/du cross dP/dv.
 /// A wrapped dimension shares its first sample across the UV seam. A collapsed
@@ -189,14 +189,17 @@ pub fn beam_between(
     if !up_hint.is_finite() {
         return Err(Invalid("invalid up hint"));
     }
-    let z = unit(end - start)?;
-    let right = up_hint.normalize_or_zero().cross(z);
+    let z = (end.as_dvec3() - start.as_dvec3())
+        .try_normalize()
+        .ok_or(Invalid("invalid beam axis"))?;
+    let right = up_hint.as_dvec3().normalize_or_zero().cross(z);
     let x = if right.length_squared() < 1e-10 {
         z.any_orthonormal_vector()
     } else {
-        unit(right)?
+        right.normalize()
     };
     let y = z.cross(x);
+    let (x, y, z) = (x.as_vec3(), y.as_vec3(), z.as_vec3());
     let (dx, dy) = (x * (width * 0.5), y * (height * 0.5));
     let offsets = [-dx - dy, dx - dy, dx + dy, -dx + dy];
     let (a, b) = (offsets.map(|d| start + d), offsets.map(|d| end + d));
@@ -251,12 +254,12 @@ pub fn cylinder_between(
     {
         let base = mesh.vertices.len() as u32;
         for i in 0..=segments {
-            let (s, c) = (TAU * (i % segments) as f32 / segments as f32).sin_cos();
-            let r = x * c + y * s;
+            let (axis, u) = section_axis(i, segments);
+            let r = x * axis.x + y * axis.y;
             mesh.push_vertex(
                 origin + radius * r,
                 (r.as_dvec3() + z.as_dvec3() * slope).normalize().as_vec3(),
-                Vec2::new(i as f32 / segments as f32, row as f32),
+                Vec2::new(u, row as f32),
                 None,
             )?;
             if row == 1 && i > 0 {
@@ -269,7 +272,7 @@ pub fn cylinder_between(
             let center = mesh.push_vertex(origin, normal, Vec2::splat(0.5), None)?;
             for i in 0..segments {
                 let p = mesh.vertices[(base + i) as usize].position;
-                let dir = Vec2::from_angle(TAU * i as f32 / segments as f32);
+                let dir = section_axis(i, segments).0;
                 mesh.push_vertex(p, normal, (dir + Vec2::ONE) * 0.5, None)?;
             }
             for i in 0..segments {

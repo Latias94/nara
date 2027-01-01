@@ -43,6 +43,7 @@ pub fn orient_2d(a: glam::DVec2, b: glam::DVec2, c: glam::DVec2) -> f64 {
 
 #[cfg(feature = "rollback")]
 pub mod portable;
+mod pose;
 mod repath;
 #[cfg(feature = "rollback")]
 pub mod rollback;
@@ -253,7 +254,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         ParamBuilder,
         ParamBuilder,
         ParamBuilder,
-        ParamSetBuilder((steering::pose::pose_query_builder(), ParamBuilder)),
+        ParamSetBuilder((pose::pose_query_builder(), ParamBuilder)),
         ParamBuilder,
         ParamBuilder,
         ParamBuilder,
@@ -372,7 +373,7 @@ impl Plugin for Nav2dPlugin {
         let steering = (
             ParamBuilder,
             ParamBuilder,
-            ParamSetBuilder((steering2d::pose_query_builder(), ParamBuilder)),
+            ParamSetBuilder((pose::pose_query_builder(), ParamBuilder)),
             ParamBuilder,
             ParamBuilder,
             ParamBuilder,

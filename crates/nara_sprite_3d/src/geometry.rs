@@ -88,28 +88,50 @@ pub struct Card<'a> {
     pub extent: Vec2,
 }
 
-// Keep the transformed axis lengths (including parent scale), but take the
-// mirror signs from the authored card plane. The normal never flips a UV.
+// A local Z reflection does not mirror the card. Remove it from global
+// parity before assigning any inherited reflection to a texture axis.
 pub(crate) fn card_scale(transform: &GlobalTransform, local: Option<&Transform>) -> Vec2 {
     let basis = transform.affine().matrix3;
-    let lengths = Vec2::new(
-        basis.x_axis.as_dvec3().length() as f32,
-        basis.y_axis.as_dvec3().length() as f32,
-    );
-    let signs = if let Some(local) = local {
-        local.scale.truncate()
-    } else if basis.x_axis.y == 0.
-        && basis.x_axis.z == 0.
-        && basis.y_axis.x == 0.
-        && basis.y_axis.z == 0.
-    {
-        // Global-only callers can supply a diagonal scale. For a rotated affine
-        // the mirror axes are ambiguous, so preserve its in-plane orientation.
-        Vec2::new(basis.x_axis.x, basis.y_axis.y)
-    } else {
-        Vec2::ONE
+    let x = basis.x_axis.as_dvec3();
+    let y = basis.y_axis.as_dvec3();
+    let lengths = Vec2::new(x.length() as f32, y.length() as f32);
+    let diagonal = x.y == 0. && x.z == 0. && y.x == 0. && y.z == 0.;
+    let Some(local) = local else {
+        if diagonal {
+            return lengths * mirror(x.x < 0., y.y < 0.);
+        }
+        return lengths * mirror(x.cross(y).dot(basis.z_axis.as_dvec3()) < 0., false);
     };
-    lengths * mirror(signs.x < 0., signs.y < 0.)
+    let mut signs = mirror(local.scale.x < 0., local.scale.y < 0.);
+    let determinant = x.cross(y).dot(basis.z_axis.as_dvec3());
+    let reflected = (determinant < 0.) ^ (local.scale.z < 0.);
+    if determinant != 0. && reflected != (signs.x != signs.y) {
+        // A rotated affine alone cannot identify the reflected parent axis.
+        // Prefer X unless the aligned basis identifies a Y reflection.
+        if diagonal && (y.y < 0.) != (signs.y < 0.) {
+            signs.y = -signs.y;
+        } else {
+            signs.x = -signs.x;
+        }
+    }
+    lengths * signs
+}
+
+// Azimuth becomes undefined at the poles. Ease its angular contribution
+// to zero over the last 0.1 of horizontal reach on the unit sphere.
+fn pole_right(normal: Vec3, camera_right: Vec3) -> Vec3 {
+    let horizontal = Vec3::Y.cross(normal);
+    let reach = horizontal.length();
+    if reach >= 0.1 {
+        return horizontal / reach;
+    }
+    let reference = self::horizontal(camera_right).unwrap_or(Vec3::X);
+    let angle = reference
+        .cross(horizontal)
+        .y
+        .atan2(reference.dot(horizontal));
+    let t = reach / 0.1;
+    nara_core::Quat::from_rotation_y(angle * t * t * (3. - 2. * t)) * reference
 }
 
 fn axes(
@@ -117,29 +139,50 @@ fn axes(
     mode: Sprite3dFacingMode,
     toward: Vec3,
     scale: Vec2,
+    camera_right: Option<Vec3>,
 ) -> [Vec3; 2] {
-    let pitch = match mode {
-        Sprite3dFacingMode::Fixed => {
-            return [transform.right() * scale.x, transform.up() * scale.y];
-        }
-        Sprite3dFacingMode::CylindricalY => 0.,
-        Sprite3dFacingMode::Spherical => 1.,
-        Sprite3dFacingMode::TiltedCylindrical { pitch_compensation } => {
-            pitch_compensation.clamp(0., 1.)
-        }
-    };
+    if mode == Sprite3dFacingMode::Fixed {
+        return [transform.right() * scale.x, transform.up() * scale.y];
+    }
     let scale = scale.abs();
-    let front = horizontal(toward).unwrap_or(Vec3::Z);
-    let angle =
-        f64::from(toward.y).atan2(f64::from(toward.x).hypot(f64::from(toward.z))) as f32 * pitch;
-    let (sin, cos) = angle.sin_cos();
+    let normal = toward
+        .as_dvec3()
+        .try_normalize()
+        .map_or(Vec3::Z, |n| n.as_vec3());
+    if mode == Sprite3dFacingMode::Spherical {
+        // Project camera right onto the card plane to preserve camera roll
+        // even when the eye passes directly above or below the anchor.
+        let reference = camera_right.unwrap_or_else(|| pole_right(normal, Vec3::X));
+        let up = normal
+            .cross(reference)
+            .try_normalize()
+            .unwrap_or_else(|| normal.any_orthonormal_vector());
+        return [up.cross(normal) * scale.x, up * scale.y];
+    }
+    let right = pole_right(normal, camera_right.unwrap_or(Vec3::X));
+    let pitch = if let Sprite3dFacingMode::TiltedCylindrical { pitch_compensation } = mode {
+        let elevation = normal.y.atan2(normal.x.hypot(normal.z));
+        elevation * pitch_compensation.clamp(0., 1.)
+    } else {
+        0.
+    };
+    let (sin, cos) = pitch.sin_cos();
     [
-        Vec3::Y.cross(front) * scale.x,
-        (Vec3::Y * cos - front * sin) * scale.y,
+        right * scale.x,
+        (Vec3::Y * cos - right.cross(Vec3::Y) * sin) * scale.y,
     ]
 }
 
 impl Sprite3d {
+    fn canvas_pivot(&self, scale: Vec2) -> Vec2 {
+        let pivot = self.pivot.clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
+        if self.facing_mode == Sprite3dFacingMode::Fixed {
+            pivot * mirror(scale.x < 0., scale.y < 0.)
+        } else {
+            pivot
+        }
+    }
+
     /// Preserve local mirror signs even under rotated or scaled parents.
     pub fn resolve_card<'a>(
         &self,
@@ -165,6 +208,19 @@ impl Sprite3d {
         directions: Option<&'a Sprite3dDirectionalSet>,
         frame: Option<&SpriteFrameState>,
     ) -> Card<'a> {
+        self.resolve_with_basis(transform, scale, toward, None, directions, frame)
+    }
+
+    pub(crate) fn resolve_with_basis<'a>(
+        &self,
+        transform: &GlobalTransform,
+        scale: Vec2,
+        toward: Vec3,
+        camera_right: Option<Vec3>,
+        directions: Option<&'a Sprite3dDirectionalSet>,
+        frame: Option<&SpriteFrameState>,
+    ) -> Card<'a> {
+        let toward = if toward.is_finite() { toward } else { Vec3::Z };
         let slice = directions.and_then(|d| d.resolve_for_view(transform, toward).slice);
         let active = frame.and_then(|frame| frame.region);
         let region = match (active, slice) {
@@ -177,7 +233,7 @@ impl Sprite3d {
         };
         let flip_x = self.flip_x ^ slice.is_some_and(|s| s.flip_x) ^ (scale.x < 0.0);
         let flip_y = self.flip_y ^ (scale.y < 0.0);
-        let pivot = self.pivot.clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
+        let pivot = self.canvas_pivot(scale);
         let (offset, extent) = if let Some(layout) = frame.and_then(|f| f.layout.as_ref()) {
             let center = Vec2::new(
                 layout.sprite_source_offset[0] as f32,
@@ -191,7 +247,7 @@ impl Sprite3d {
             (-pivot * self.size, self.size)
         };
         let offset = offset + self.trim_offset * self.size * mirror(flip_x, flip_y);
-        let [x, y] = axes(transform, self.facing_mode, toward, scale);
+        let [x, y] = axes(transform, self.facing_mode, toward, scale, camera_right);
         Card {
             // Untrimmed canvas foot stays stable across animation frames.
             foot_y: (f64::from(transform.translation().y)
@@ -239,13 +295,8 @@ impl Sprite3d {
         frame: Option<&SpriteFrameState>,
     ) -> Option<Vec3> {
         let sprite = self.sanitized();
-        let card = sprite.resolve(
-            transform,
-            card_scale(transform, local),
-            toward_view,
-            directions,
-            frame,
-        );
+        let scale = card_scale(transform, local);
+        let card = sprite.resolve(transform, scale, toward_view, directions, frame);
         if let Some(socket) = card
             .slice
             .and_then(|s| s.sockets.iter().find(|p| p.name == name))
@@ -256,9 +307,13 @@ impl Sprite3d {
                     + (card.pose.local_center_offset + card.pose.right * p.x + card.pose.up * p.y),
             );
         }
-        let p =
-            frame?.socket_local_point(name, sprite.size, sprite.pivot, card.flip_x, card.flip_y)?
-                + sprite.trim_offset * sprite.size * mirror(card.flip_x, card.flip_y);
+        let p = frame?.socket_local_point(
+            name,
+            sprite.size,
+            sprite.canvas_pivot(scale),
+            card.flip_x,
+            card.flip_y,
+        )? + sprite.trim_offset * sprite.size * mirror(card.flip_x, card.flip_y);
         Some(transform.translation() + card.axes[0] * p.x + card.axes[1] * p.y)
     }
 }

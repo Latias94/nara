@@ -388,6 +388,42 @@ impl Bindings {
         });
     }
 
+    /// Apply one channel-aware shift to both saved rest and display history.
+    pub(in crate::graph) fn rebase(
+        &mut self,
+        roots: &mut nara_scene::SpatialRoots,
+        delta: nara_core::Vec3,
+        mut update: impl FnMut(usize, &dyn Fn(&mut KeyframeValue)),
+    ) {
+        use crate::player::TransformField3d;
+        for (&target, transform) in &mut self.transforms {
+            if roots.contains(target) {
+                transform.translation -= delta;
+            }
+        }
+        for (index, field) in self.fields.iter_mut().enumerate() {
+            if field.component.as_str() != Transform::COMPONENT_ID {
+                continue;
+            }
+            let Some(TransformField3d::Translation(axis)) = TransformField3d::parse(&field.path)
+            else {
+                continue;
+            };
+            if !roots.contains(field.target) {
+                continue;
+            }
+            let shift = |value: &mut KeyframeValue| match (axis, value) {
+                (None, KeyframeValue::Vec3(v)) => *v -= delta,
+                (Some(i), KeyframeValue::F32(v)) => *v -= delta[i],
+                _ => {}
+            };
+            if let Some(rest) = &mut field.rest {
+                shift(rest);
+            }
+            update(index, &shift);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.keys.clear();
         self.fields.clear();

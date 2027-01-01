@@ -678,21 +678,106 @@ impl<V: SurfacePoint> Runtime<V> {
         budget: usize,
         limits: hodox::CarveBudget,
     ) -> Result<hodox::StepCarveReport, TransactionError> {
+        let tick = self.history.tick;
         let before = self.world.capture();
-        let report = self
-            .world
-            .step_tier1_carving_at(self.history.tick, budget, limits)?;
-        for p in &report.publications {
-            self.history.record_publication(
-                hodox::NavPublication {
-                    changes: p.changes.clone(),
-                    delta: p.delta.clone(),
-                },
-                before.clone(),
-                &self.world,
-            );
+        // Delegate the full tick budget to Hodox in a single call so deferred groups
+        // never starve other dirty groups and coupled-group receipts stay intact.
+        let report = self.world.step_tier1_carving_at(tick, budget, limits)?;
+        if report.publications.is_empty() {
+            return Ok(report);
         }
-        Ok(report)
+        if report.publications.len() == 1 {
+            self.history
+                .record_publication(report.publications[0].clone(), before, &self.world);
+            return Ok(report);
+        }
+        #[cfg(not(feature = "rollback"))]
+        {
+            for publication in &report.publications {
+                self.history
+                    .record_publication(publication.clone(), before.clone(), &self.world);
+            }
+            return Ok(report);
+        }
+        #[cfg(feature = "rollback")]
+        {
+            let needs_intermediate_roots = report
+                .publications
+                .iter()
+                .filter(|p| !p.delta.portals.is_empty())
+                .count()
+                > 1
+                || report.publications[..report.publications.len() - 1]
+                    .iter()
+                    .any(|p| !p.delta.portals.is_empty());
+            if !needs_intermediate_roots {
+                for publication in &report.publications {
+                    self.history.record_publication(
+                        publication.clone(),
+                        before.clone(),
+                        &self.world,
+                    );
+                }
+                return Ok(report);
+            }
+            // Reconstruct clean per-publication intermediate roots without staged overlays
+            // by replaying each published group in schedule order on a CoW fork of `before`.
+            let deferred_groups: std::collections::BTreeSet<_> =
+                report.deferred.iter().map(|f| f.group).collect();
+            let mut replay = NavWorld::new();
+            replay.restore(&before);
+            let seams_map = replay.logical_state().seams;
+            let selected: BTreeMap<_, _> = replay
+                .view()
+                .tiles()
+                .keys()
+                .filter_map(|&key| Some((key, replay.view().selected_product(key)?.clone())))
+                .collect();
+            let mut prev = before;
+            let last_idx = report.publications.len() - 1;
+            for (idx, publication) in report.publications.iter().enumerate() {
+                if idx == last_idx {
+                    self.history
+                        .record_publication(publication.clone(), prev, &self.world);
+                    break;
+                }
+                let mut active_group = None;
+                let _ = replay.step_dirty_queue(tick, budget, |input| {
+                    if deferred_groups.contains(&input.group) {
+                        return hodox::BuildStepResult::Deferred;
+                    }
+                    if let Some(group) = active_group
+                        && group != input.group
+                    {
+                        return hodox::BuildStepResult::BudgetExhausted;
+                    }
+                    active_group = Some(input.group);
+                    let (island, coord) = input.key;
+                    let tile_seams = seams_map.iter().filter_map(|(&(seam_island, _), binding)| {
+                        if seam_island != island {
+                            return None;
+                        }
+                        let peer = if binding.tile_a == coord {
+                            binding.tile_b
+                        } else if binding.tile_b == coord {
+                            binding.tile_a
+                        } else {
+                            return None;
+                        };
+                        Some((binding, selected.get(&(island, peer))?.as_ref()))
+                    });
+                    match hodox::carve_dirty_tile(input, tile_seams, limits) {
+                        Ok(tile) => hodox::BuildStepResult::Ready(tile),
+                        Err(_) => hodox::BuildStepResult::Deferred,
+                    }
+                });
+                let next = replay.capture();
+                self.history
+                    .record_publication(publication.clone(), prev, &replay);
+                prev = next;
+            }
+            Ok(report)
+        }
     }
     pub fn nearest(&self, point: V, snap: f32, f: &NavQueryFilter) -> Option<SurfaceLocation<V>> {
         if snap.is_nan() || snap < 0. || !point.xyz().is_finite() {

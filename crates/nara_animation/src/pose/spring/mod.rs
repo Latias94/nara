@@ -35,6 +35,7 @@ struct Frame<'a> {
     time: f64,
     wind: Option<WorldWind3d>,
     colliders: &'a [(Entity, ColliderWorld)],
+    collider_index: &'a EntityHashMap<usize>,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ pub(super) struct SpringWork {
     histories: EntityHashMap<History>,
     owners: Vec<(Entity, usize)>,
     colliders: Vec<(Entity, ColliderWorld)>,
+    collider_index: EntityHashMap<usize>,
     path: Vec<Entity>,
     seen: EntityHashSet,
     chain: ChainWork,
@@ -184,9 +186,9 @@ pub(super) fn solve(
         return;
     }
     work.owners
-        .sort_unstable_by_key(|&(owner, depth)| (depth, owner));
+        .sort_unstable_by_key(|&(owner, depth)| (depth, crate::animation_order(world, owner)));
 
-    // Gather all world colliders once per frame (sorted by Entity for binary_search).
+    // Gather all world colliders once per frame (sorted by authored EntityIdentity for determinism).
     work.colliders.clear();
     for (entity, &shape, global) in colliders_query.iter(world) {
         if let Some(origin) = socket::precise_point(world, entity, Vec3::ZERO, &mut work.path)
@@ -195,7 +197,13 @@ pub(super) fn solve(
             work.colliders.push((entity, c));
         }
     }
-    work.colliders.sort_unstable_by_key(|&(e, _)| e);
+    work.colliders
+        .sort_unstable_by_key(|&(e, _)| crate::animation_order(world, e));
+    work.collider_index.clear();
+    work.collider_index.reserve(work.colliders.len());
+    for (idx, &(entity, _)) in work.colliders.iter().enumerate() {
+        work.collider_index.insert(entity, idx);
+    }
 
     // Simulate each spring chain and write back rotations (spatial propagation runs
     // in `SpatialSet::SpatialPropagatePose` right after `SecondaryMotion` with zero alloc).
@@ -204,6 +212,7 @@ pub(super) fn solve(
         time: sim_time,
         wind,
         colliders: &work.colliders,
+        collider_index: &work.collider_index,
     };
 
     for &(owner, _) in &work.owners {

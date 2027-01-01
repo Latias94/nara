@@ -31,6 +31,7 @@ fn unproject(camera: ScreenCamera, pixel: vec2i, depth: f32) -> vec3f {
     let local = vec2f(pixel - vec2i(camera.viewport.xy)) + 0.5;
     let ndc = local / vec2f(camera.viewport.zw) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
     let h = camera.clip_to_relative * vec4f(ndc, depth, 1.0);
+    if !(finite(h.w) && abs(h.w) > 1e-12) { return vec3f(0.0); }
     return h.xyz / h.w;
 }
 

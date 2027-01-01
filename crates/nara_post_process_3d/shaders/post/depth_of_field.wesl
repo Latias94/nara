@@ -2,6 +2,7 @@ import package::post::camera_inputs::{camera, clamp_pixel, depth_at, jittered_ra
     auxiliary, scratch, specular_environment_buffer, linear_sampler};
 import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 import package::core::math::unit;
+import package::post::finite::finite_scalar;
 
 const GOLDEN_ANGLE: f32 = 2.39996323;
 const BOKEH_TAPS: u32 = 32u;
@@ -16,6 +17,9 @@ fn focal_depth(uv: vec2f) -> f32 {
     // Both reverse-Z samples are finite even for an infinite far clip plane.
     let p0 = camera.inverse_projection * vec4f(ndc, 1.0, 1.0);
     let p1 = camera.inverse_projection * vec4f(ndc, 0.5, 1.0);
+    if !(finite_scalar(p0.w) && finite_scalar(p1.w) && abs(p0.w) > 1e-6 && abs(p1.w) > 1e-6) {
+        return focus;
+    }
     let origin = p0.xyz / p0.w;
     let dir = unit(p1.xyz / p1.w - origin, vec3f(0.0, 0.0, -1.0));
     // A positive X rotation brings the upper edge of the plane closer.
@@ -52,7 +56,7 @@ fn coc(pixel: vec2i) -> f32 {
             radius = side * magnitude;
         }
     }
-    return clamp(radius, -limit, limit);
+    return clamp(select(0.0, radius, finite_scalar(radius)), -limit, limit);
 }
 
 struct Prefilter {
@@ -124,18 +128,26 @@ fn composite(position: vec2f) -> vec4f {
     let pixel = vec2i(position);
     let center = scene_at(pixel);
     let radius = coc(pixel);
-    if abs(radius) <= 0.5 {
-        return center;
-    }
     let uv = (position - camera.viewport.xy) * 0.5 / vec2f(textureDimensions(auxiliary));
     let near = bokeh_layer(textureSampleLevel(auxiliary, linear_sampler, uv, 0.0));
     let far = bokeh_layer(textureSampleLevel(scratch, linear_sampler, uv, 0.0));
-    let layer = select(far, near, radius < 0.0);
-    if layer.a <= 1e-4 { return center; }
-    var color = min(layer.rgb / layer.a, vec3f(POST_HALF_FLOAT_MAX));
-    if radius > 0.0 {
-        color = color * (1.0 - near.a) + near.rgb;
+    return composite_bokeh(center, radius, near, far);
+}
+
+fn composite_bokeh(center: vec4f, radius: f32, near: vec4f, far: vec4f) -> vec4f {
+    // Receiver blur and foreground coverage are independent.
+    let layer = far;
+    var background = center.rgb;
+    if layer.a > 1e-4 {
+        let color = min(layer.rgb / layer.a, vec3f(POST_HALF_FLOAT_MAX));
+        background = mix(background, color, smoothstep(0.5, 1.5, radius));
     }
-    let blurred = mix(center.rgb, color, smoothstep(0.5, 1.5, abs(radius)));
+    // A near receiver needs at least its own blur coverage. Apply the near
+    // layer only once, even when both gather and receiver contribute.
+    var blurred = background * (1.0 - near.a) + near.rgb;
+    let receiver = smoothstep(0.5, 1.5, -radius);
+    if near.a > 1e-4 && receiver > near.a {
+        blurred = mix(background, min(near.rgb / near.a, vec3f(POST_HALF_FLOAT_MAX)), receiver);
+    }
     return sanitize_post_color(vec4f(blurred, center.a), 0.0);
 }

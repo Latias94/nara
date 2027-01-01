@@ -11,13 +11,13 @@ pub enum DdgiTracingBackend {
     },
 }
 
-/// Backend of the last submitted DDGI update across views. The renderer extracts
+/// Backend of the last submitted DDGI resolve across views. The renderer extracts
 /// through a shared World, so clones publish to the same world-local status.
 #[derive(Clone, Default, nara_ecs::Resource)]
 pub struct DdgiRuntimeStatus(crate::tracing::Status<DdgiTracingBackend>);
 
 impl DdgiRuntimeStatus {
-    /// None until a view has actually dispatched a probe update.
+    /// None until a view has submitted a resolve, including fallback.
     pub fn backend(&self) -> Option<DdgiTracingBackend> {
         *self.0.lock()
     }

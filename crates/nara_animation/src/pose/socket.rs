@@ -12,7 +12,7 @@ use nara_scene::spatial::{
 
 use crate::{MeshSkin3d, ModelInstance3d};
 
-use super::{PoseState, hierarchy_into, hierarchy_path, parent_affine};
+use super::{PoseState, hierarchy_path, parent_affine};
 
 use crate::{BoneSocket, BoneSocketTarget};
 
@@ -192,50 +192,9 @@ fn remove_owned_override(
             .is_some()
 }
 
-pub(super) fn double_trs(local: Transform) -> DAffine3 {
-    DAffine3::from_scale_rotation_translation(
-        local.scale.as_dvec3(),
-        local.orientation().as_dquat().normalize(),
-        local.translation.as_dvec3(),
-    )
-}
-
-pub(super) fn affine_in_path(world: &World, path: &[Entity]) -> DAffine3 {
-    let mut pose = None;
-    for (index, &node) in path.iter().enumerate().rev() {
-        let Some(local) = world.get::<Transform>(node) else {
-            continue;
-        };
-        let parent = pose.unwrap_or(DAffine3::IDENTITY);
-        pose = Some(
-            if let Some(exact) = world.get::<SpatialAffineOverride>(node) {
-                let published_parent = path[index + 1..]
-                    .iter()
-                    .find_map(|&entity| world.get::<GlobalTransform>(entity));
-                published_parent.map_or(parent, |parent| parent.affine().as_daffine3()) * exact.0
-            } else {
-                parent * double_trs(*local)
-            },
-        );
-    }
-    pose.unwrap_or_else(|| {
-        path.first()
-            .and_then(|&node| world.get::<GlobalTransform>(node))
-            .map_or(DAffine3::IDENTITY, |pose| pose.affine().as_daffine3())
-    })
-}
-
-pub(super) fn world_affine(
-    world: &World,
-    entity: Entity,
-    scratch: &mut Vec<Entity>,
-) -> Option<DAffine3> {
-    if !hierarchy_into(world, entity, scratch) {
-        return None;
-    }
-    let affine = affine_in_path(world, scratch);
-    affine.is_finite().then_some(affine)
-}
+pub(super) use nara_scene::spatial::{
+    daffine_in_path as affine_in_path, double_trs, resolve_world_daffine as world_affine,
+};
 
 pub(super) fn precise_point(
     world: &World,

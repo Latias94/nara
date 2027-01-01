@@ -221,7 +221,6 @@ impl RenderFeature3d for Sprite3dFeature {
             flags: FeatureFlags::DEPTH_PREPASS
                 | FeatureFlags::CAST_SHADOWS
                 | FeatureFlags::CAST_LOCAL_SHADOWS
-                | FeatureFlags::SCENE_LIGHTING
                 | FeatureFlags::SHADOW_CASCADES
                 | FeatureFlags::WRITE_SURFACE_NORMALS
                 | FeatureFlags::WRITE_SURFACE_VELOCITY
@@ -274,6 +273,9 @@ impl RenderFeature3d for Sprite3dFeature {
             let Some(camera) = view.mapping_3d().and_then(CameraGeometry3d::new) else {
                 continue;
             };
+            // Derive a right-handed basis even for reflected camera mappings.
+            let camera_up = camera.world_to_view_normal().row(1);
+            let camera_right = camera_up.cross(-camera.forward).try_normalize();
             let visibility = ViewVisibility::capture(world, view);
             for (entity, sprite, global) in self.query.iter(world) {
                 let layers = entity
@@ -296,9 +298,19 @@ impl RenderFeature3d for Sprite3dFeature {
                     (camera.eye.truncate().as_dvec3() - transform.translation().as_dvec3())
                         .as_vec3()
                 };
+                if !toward.is_finite() {
+                    continue;
+                }
                 let sprite = sprite.sanitized();
                 let scale = crate::geometry::card_scale(&transform, entity.get());
-                let card = sprite.resolve(&transform, scale, toward, entity.get(), entity.get());
+                let card = sprite.resolve_with_basis(
+                    &transform,
+                    scale,
+                    toward,
+                    camera_right,
+                    entity.get(),
+                    entity.get(),
+                );
                 let image = self.images.resolve(world, &sprite.image);
                 let Some(quad) = card.pick_quad(entity.id(), &sprite, layers, image) else {
                     continue;

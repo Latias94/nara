@@ -396,17 +396,17 @@ fn rough_reflections_never_enter_glossy_history_on_either_backend() {
 #[test]
 fn bokeh_unpremultiplication_survives_independent_fp16_rounding() {
     let shader = crate::builtin::CAMERA_POST();
-    let composite = shader.split_once("fn composite(").unwrap().1;
-    let (guard, normalization) = composite.split_once("var color = ").unwrap();
+    let composite = shader.split_once("fn composite_bokeh(").unwrap().1;
+    let (guard, normalization) = composite.split_once("let color = ").unwrap();
     let expression = normalization.split_once(';').unwrap().0;
-    let (threshold, branch) = guard
-        .split_once("if layer.a <= ")
+    let threshold = guard
+        .split_once("if layer.a > ")
         .unwrap()
         .1
-        .split_once('{')
+        .split_whitespace()
+        .next()
         .unwrap();
-    assert_eq!(threshold.trim().parse::<f32>().unwrap(), 1e-4);
-    assert!(branch.trim_start().starts_with("return center;"));
+    assert_eq!(threshold.parse::<f32>().unwrap(), 1e-4);
     let check = format!(
         "
         const POST_HALF_FLOAT_MAX = 65504.0f;
@@ -416,4 +416,98 @@ fn bokeh_unpremultiplication_survives_independent_fp16_rounding() {
         const_assert normalized.r == POST_HALF_FLOAT_MAX;"
     );
     wgpu::naga::front::wgsl::parse_str(&check).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_hdr_rcas_and_foreground_bokeh() {
+    use nara_render_host::OffscreenRunner;
+    let gpu = match OffscreenRunner::request_gpu(Some(wgpu::Backends::METAL), None) {
+        Ok(gpu) => gpu,
+        Err(nara_render_core::gpu::WgpuRenderError::Device(message))
+            if message.contains("metal found no adapters")
+                && std::env::var_os("MTL_DEBUG_LAYER").is_none() =>
+        {
+            eprintln!("Skipping Metal execution on a host without an adapter");
+            return;
+        }
+        Err(error) => panic!("Metal initialization failed: {error}"),
+    };
+    let device = gpu.device();
+    eprintln!("Camera kernels on {}", gpu.adapter().get_info().name);
+    let source = format!(
+        "{}{}",
+        crate::builtin::CAMERA_POST(),
+        r#"
+@group(0) @binding(8) var<storage, read_write> results: array<vec4f, 6>;
+@compute @workgroup_size(1) fn test_camera() {
+    let lo = vec3f(3.0);
+    let hi = vec3f(4.0);
+    results[0] = rcas(vec4f(hi, 1.0), hi, lo, hi, hi, 1.0);
+    results[1] = rcas(vec4f(lo, 1.0), lo, lo, hi, lo, 1.0);
+    results[2] = rcas(vec4f(hi, 1.0), hi, hi, hi, hi, 1.0);
+    results[3] = rcas(vec4f(65504.0, 3.0, 5.0, 1.0), hi, lo, hi, lo, 1.0);
+    let foreground = vec4f(0.25, 0.0, 0.0, 0.25);
+    let focused = vec4f(0.0, 0.0, 1.0, 1.0);
+    results[4] = composite_bokeh(focused, 0.0, foreground, vec4f(0.0));
+    results[5] = composite_bokeh(focused, 3.0, foreground, vec4f(0.00001));
+}"#
+    );
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("test_camera"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let size = 96;
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 8,
+            resource: output.as_entire_binding(),
+        }],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+    gpu.queue().submit([encoder.finish()]);
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = readback.slice(..).get_mapped_range().unwrap();
+    let pixels = bytemuck::cast_slice::<u8, [f32; 4]>(&bytes);
+    assert!(
+        pixels.iter().flatten().all(|x| (0.0..=65504.).contains(x)),
+        "{pixels:?}"
+    );
+    assert!(
+        (4.01..4.6).contains(&pixels[0][0]) && (2.5..2.99).contains(&pixels[1][0]),
+        "{pixels:?}"
+    );
+    assert!((pixels[2][0] - 4.).abs() < 0.001);
+    assert_eq!(pixels[4..], [[0.25, 0., 0.75, 1.]; 2]);
+    eprintln!("Camera kernel samples {pixels:?}");
 }

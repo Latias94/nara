@@ -21,8 +21,8 @@ import package::pbr::fragment::{
     MaterialGradients, TextureCoordinates, coverage_value, facing_normal, geometric_normal,
     sample_material, sharp_bilinear_uv, toward_light_relative,
 };
-import package::pbr::gi::{diffuse_gi, mixed_shadow_visibility};
-import package::pbr::hooks::SurfaceOverrideOutput;
+import package::pbr::gi::{diffuse_gi, diffuse_gi_dc, mixed_shadow_visibility};
+
 import package::pbr::light_cookie::light_cookie;
 import package::pbr::reflections::ibl_sampler;
 import package::pbr::shadows::{directional_shadow, local_shadow};
@@ -194,12 +194,24 @@ fn mtoon_mapped_normal(
     return unit(frame * mapped, n);
 }
 
+// Match the replay fields while keeping animation data out of the authored hook ABI.
+struct SurfaceOverrideOutput {
+    base_color: vec4f,
+    world_normal: vec3f,
+    metallic: f32,
+    roughness: f32,
+    ao: f32,
+    emissive: vec3f,
+    alpha_cutoff: f32,
+    animation: MToonUvAnim,
+};
+
 fn mtoon_sample_surface_output(
     input: Varyings,
     g: MaterialGradients,
     front: bool,
 ) -> SurfaceOverrideOutput {
-    let anim = mtoon_uv_animation(input, g);
+    let anim = MToonUvAnim(g.uv_animation.x, g.uv_animation.y, g.uv_animation.z);
     let geometric = geometric_normal(g);
     let facing = facing_normal(input, front, geometric);
     let base = mtoon_base_color(input, g, anim);
@@ -207,7 +219,7 @@ fn mtoon_sample_surface_output(
     let emissive_coord = mtoon_animated_coordinates(input, g, MTOON_SLOT_EMISSIVE, anim);
     let emissive = sample_mtoon_map(mtoon_emissive_image, mtoon_emissive_sampler, emissive_coord).rgb
         * mtoon.emissive_normal.rgb;
-    return SurfaceOverrideOutput(base, normal, 0.0, 1.0, 1.0, emissive, mtoon_alpha_cutoff());
+    return SurfaceOverrideOutput(base, normal, 0.0, 1.0, 1.0, emissive, mtoon_alpha_cutoff(), anim);
 }
 
 fn mtoon_camera_basis() -> mat3x3f {
@@ -239,18 +251,6 @@ fn mtoon_toon_ramp(no_l: f32, shading_shift: f32, toony: f32) -> f32 {
     let feather = max(1.0 - clamp(toony, 0.0, 1.0), 1e-4);
     let center = clamp(-shading_shift, -2.0, 2.0);
     return smoothstep(center - feather, center + feather, no_l);
-}
-
-// Normal-independent 6-axis spherical average cancels both odd (L1) and even (L2) directional terms.
-fn mtoon_uniform_gi(draw_index: u32, raw_uv: vec4f, world: vec3f, pixel: vec2f) -> vec3f {
-    let draw = draws[draw_index];
-    let sum = diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(1.0, 0.0, 0.0), pixel)
-        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(-1.0, 0.0, 0.0), pixel)
-        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, 1.0, 0.0), pixel)
-        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, -1.0, 0.0), pixel)
-        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, 0.0, 1.0), pixel)
-        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, world, vec3f(0.0, 0.0, -1.0), pixel);
-    return view.ambient.rgb + sum * (1.0 / 6.0);
 }
 
 struct MToonLitResult {
@@ -289,13 +289,13 @@ fn mtoon_shade_lit(
     let toony = clamp(mtoon.shading_params.x, 0.0, 1.0);
     let gi_eq = clamp(mtoon.shading_params.z, 0.0, 1.0);
 
-    // GI equalization: interpolate directional GI toward a normal-independent 6-axis spherical average.
+    // GI equalization: interpolate directional GI toward a spherical mean.
     let gi_dir = view.ambient.rgb
-        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n, input.position.xy)
+        + diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.relative, n, input.position.xy)
         + screen.rgb;
     var gi_uniform = gi_dir;
     if gi_eq > 0.0 {
-        gi_uniform = mtoon_uniform_gi(input.draw_index, raw_uv, input.world, input.position.xy) + screen.rgb;
+        gi_uniform = view.ambient.rgb + diffuse_gi_dc(draw, raw_uv.xy, raw_uv.zw, input.relative, input.position.xy) + screen.rgb;
     }
     let gi_equalized = mix(gi_dir, gi_uniform, gi_eq) * screen.a;
 
@@ -304,11 +304,11 @@ fn mtoon_shade_lit(
 
     let receives_shadows = (draw.flags & NO_SHADOW_RECEIVER) == 0u;
     let rotation = shadow_rotation(input.position.xy);
-    let local_range = cluster_lights(input.position.xy, input.world);
+    let local_range = cluster_lights(input.position.xy, input.relative);
     let light_count = view.counts.w + local_range.y - local_range.x;
 
     @if(VIEW_CLOUD_SHADOW) let cloud_visibility = cloud_shadow_visibility(
-        cloud_shadow_map, ibl_sampler, view.cloud_shadow_bounds, input.world.xz,
+        cloud_shadow_map, ibl_sampler, view.cloud_shadow_bounds, input.relative.xz,
     );
 
     for (var visit = 0u; visit < light_count; visit += 1u) {
@@ -368,7 +368,7 @@ fn mtoon_shade(
     g: MaterialGradients,
     opaque_depth: bool,
 ) -> vec3f {
-    let anim = mtoon_uv_animation(input, g);
+    let anim = surface.animation;
     let shading = view.reflection_view.z;
     if shading == SHADING_UNLIT {
         return surface.base_color.rgb;
@@ -393,10 +393,13 @@ fn mtoon_shade_outline(
     g: MaterialGradients,
     opaque_depth: bool,
 ) -> vec3f {
-    let anim = mtoon_uv_animation(input, g);
+    let anim = surface.animation;
     let shading = view.reflection_view.z;
     if shading == SHADING_UNLIT {
         return mtoon.outline_color.rgb;
+    }
+    if shading == SHADING_AMBIENT_OCCLUSION {
+        return vec3f(saturate(mtoon_load_screen_indirect_ao(input.position.xy, opaque_depth).a));
     }
     if shading == SHADING_NORMALS {
         return clamp(surface.world_normal * 0.5 + vec3f(0.5), vec3f(0.0), vec3f(1.0));

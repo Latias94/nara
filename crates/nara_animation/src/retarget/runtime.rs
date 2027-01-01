@@ -495,7 +495,7 @@ impl<'a> JobInput<'a> {
                 }
                 _ => return None,
             };
-            if !local.rotation.is_finite() || !local.scale.is_finite() {
+            if !crate::retarget3d::transform_is_finite(local) {
                 return None;
             }
             let parent_mat = src_skel
@@ -526,6 +526,9 @@ impl<'a> JobInput<'a> {
             }
             let entity = self.target.skin.joints()[palette_idx];
             let base = *world.get::<Transform>(entity)?;
+            if !crate::retarget3d::transform_is_finite(base) {
+                return None;
+            }
             let target_frame = self
                 .target
                 .relay_frame(world, palette_idx, &mut job.reads)?;

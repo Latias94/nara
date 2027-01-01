@@ -218,6 +218,7 @@ pub(in crate::gpu) struct ProbeInputs<'a> {
     pub(in crate::gpu) view_order: &'a [RenderViewId],
     pub(in crate::gpu) irradiance_probes: &'a [IrradianceProbe],
     pub(in crate::gpu) ambient_cubes: &'a [AmbientCube],
+    pub(in crate::gpu) origins: &'a [Vec3],
     pub(in crate::gpu) grids: &'a [(usize, crate::gpu::clusters::RelativeGrid)],
 }
 
@@ -276,6 +277,7 @@ impl ProbeBuffer {
             irradiance_probes,
             ambient_cubes,
             grids,
+            origins,
         } = inputs;
         let reflection_count = environments.ready_probes(cache).count();
         if environments.sources.is_empty()
@@ -290,17 +292,20 @@ impl ProbeBuffer {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size) as usize)
             .min(MAX_PROBE_BYTES);
+        // Preserve the world-space records consumed by water. Only the center
+        // varies per view, so share inverse axes, capture offsets and SH terms.
+        let center_bytes = origins.len() * WORD_SIZE;
         let reflection_bytes = reflection_count
-            .checked_mul(REFLECTION_STRIDE)
+            .checked_mul(REFLECTION_STRIDE + center_bytes)
             .filter(|&size| size <= limit.saturating_sub(HEADER_SIZE))
             .ok_or(WgpuRenderError::Capacity("3D reflection probes"))?;
         let irradiance_start = HEADER_SIZE + reflection_bytes;
         let cluster_bytes = size_of::<[u32; DIFFUSE_CANDIDATES]>() * CELLS;
         let max_irradiance = (limit - irradiance_start).saturating_sub(grids.len() * cluster_bytes)
-            / IrradianceProbe::STRIDE;
+            / (IrradianceProbe::STRIDE + center_bytes);
         let selected_indices = select_irradiance_probes(irradiance_probes, max_irradiance);
         let irradiance_count = selected_indices.len();
-        let size = (irradiance_start + irradiance_count * IrradianceProbe::STRIDE)
+        let size = (irradiance_start + irradiance_count * (IrradianceProbe::STRIDE + center_bytes))
             .max(size_of::<ProbeBufferLayout>());
         if size > limit {
             return Err(WgpuRenderError::Capacity(LABEL));
@@ -314,7 +319,7 @@ impl ProbeBuffer {
         }
         let mut header = ProbeHeader {
             reflection_count: reflection_count as u32,
-            irradiance_offset: (reflection_bytes / WORD_SIZE) as u32,
+            irradiance_offset: (reflection_count * REFLECTION_STRIDE / WORD_SIZE) as u32,
             irradiance_count: irradiance_count as u32,
             irradiance_views: selected_indices
                 .iter()
@@ -353,6 +358,20 @@ impl ProbeBuffer {
             self.bytes
                 .extend_from_slice(irradiance_probes[index].bytes());
         }
+        for &origin in origins {
+            for center in environments
+                .ready_probes(cache)
+                .map(|probe| probe.bounds().0)
+                .chain(
+                    selected_indices
+                        .iter()
+                        .map(|&i| irradiance_probes[i].bounds.center()),
+                )
+            {
+                self.bytes
+                    .extend_from_slice(bytemuck::bytes_of(&relative_point(center, origin)));
+            }
+        }
         for (view, grid) in grids {
             let view_mask = 1 << view;
             if header.irradiance_views & view_mask == 0 || self.bytes.len() + cluster_bytes > limit
@@ -385,29 +404,30 @@ impl ProbeBuffer {
         let mut tables = [[0u32; CUBES_PER_VIEW]; MAX_VIEWS_PER_TARGET];
         let table_bytes = size_of_val(&tables);
         for cube in ambient_cubes {
-            let input_size = AmbientCube::byte_size(cube.words.len());
+            let headers = cube.views.count_ones() as usize;
+            let input_size =
+                AmbientCube::byte_size(cube.words.len()) + (headers - 1) * 3 * WORD_SIZE;
             if self.bytes.len() + input_size + table_bytes > limit {
                 self.ambient_dropped |= cube.views;
                 continue;
             }
             let base = (self.bytes.len() - HEADER_SIZE) / WORD_SIZE;
+            let [x, y, z] = cube.resolution;
+            let words = [x, y, z, (base + headers * 3) as u32];
             for (i, table) in tables
                 .iter_mut()
                 .enumerate()
                 .filter(|(i, _)| cube.views & (1 << i) != 0)
             {
-                table[self.ambient_counts[i]] = base as u32 + 1;
+                table[self.ambient_counts[i]] =
+                    ((self.bytes.len() - HEADER_SIZE) / WORD_SIZE) as u32 + 1;
                 self.ambient_counts[i] += 1;
+                for bound in [cube.bounds.min(), cube.bounds.max()] {
+                    self.bytes
+                        .extend_from_slice(bytemuck::bytes_of(&relative_point(bound, origins[i])));
+                }
+                self.bytes.extend_from_slice(bytemuck::bytes_of(&words));
             }
-            let [x, y, z] = cube.resolution;
-            let words = [x, y, z, 0];
-            self.bytes.extend_from_slice(bytemuck::bytes_of(
-                &cube.bounds.min().extend(0.0).to_array(),
-            ));
-            self.bytes.extend_from_slice(bytemuck::bytes_of(
-                &cube.bounds.max().extend(0.0).to_array(),
-            ));
-            self.bytes.extend_from_slice(bytemuck::bytes_of(&words));
             self.bytes
                 .extend_from_slice(bytemuck::cast_slice(&cube.words));
             self.bytes
@@ -431,6 +451,13 @@ impl ProbeBuffer {
         self.target = Some(binding.clone());
         Ok(binding)
     }
+}
+
+fn relative_point(point: Vec3, origin: Vec3) -> [f32; 4] {
+    (point.as_dvec3() - origin.as_dvec3())
+        .as_vec3()
+        .extend(0.)
+        .to_array()
 }
 
 /// Preserves priority ordering while preventing one view's many probes from starving another
@@ -743,14 +770,7 @@ impl ProbeBox {
         let box_to_world = transform * Mat4::from_scale(extents);
         let center = box_to_world.w_axis.truncate();
         let axes = Mat3::from_mat4(box_to_world);
-        let determinant = axes.determinant();
-        if !determinant.is_finite() || determinant == 0.0 {
-            return None;
-        }
-        let world_to_box = axes.try_inverse()?;
-        if !world_to_box.is_finite() {
-            return None;
-        }
+        let world_to_box = crate::ObbInverseAxes::new(axes)?.0;
         let [x, y, z] = [axes.x_axis, axes.y_axis, axes.z_axis].map(|axis| axis.as_dvec3());
         // Opposite corners have equal radii. Four corners cover every affine image of the box.
         let radius = [x + y + z, x - y - z, x - y + z, x + y - z]

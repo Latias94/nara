@@ -609,3 +609,108 @@ fn restore_generation_releases_only_the_socket_writes_it_still_owns() {
     assert!(world.get::<SpatialAffineOverride>(visible).is_none());
     assert_eq!(world.get::<SpatialAffineOverride>(kept), Some(&exact));
 }
+
+#[test]
+fn restore_after_origin_shift_under_a_transformless_relay() {
+    use nara_scene::spatial::FloatingOrigin3d;
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let relay = world.spawn_empty().id();
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(4096., 0., 0.)));
+    let entity = world
+        .spawn((
+            ChildOf(relay),
+            Transform::from_xyz(4100., 0., 0.),
+            MotionWarp3d {
+                window_start: 0.,
+                window_end: 1.,
+                current_time: 0.5,
+                warp_root: true,
+                authored_end_translation: Vec3::X * 4100.,
+                target_position: Vec3::X * 4108.,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.get::<Transform>(entity).unwrap().translation.x, 8.);
+    assert_eq!(
+        world.resource::<PoseState>().translations[&entity].base.x,
+        4.
+    );
+    world.entity_mut(entity).remove::<MotionWarp3d>();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation.x,
+        4.
+    );
+}
+
+#[test]
+fn invalid_hit_inputs_are_consumed_without_poisoning_a_joint() {
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let joint = world.spawn(Transform::IDENTITY).id();
+    let mut hit = HitReaction3d::new([joint]);
+    hit.apply_impulse(joint, Vec3::splat(f32::NAN));
+    let owner = world.spawn(hit).id();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform>(joint).unwrap().rotation,
+        Quat::IDENTITY
+    );
+    for (angle, half) in [(f32::NAN, 1.), (1., 0.), (1., -1.), (1., f32::INFINITY)] {
+        let mut hit = HitReaction3d::new([joint]);
+        hit.max_angle_rad = angle;
+        hit.halflife = half;
+        hit.apply_impulse(joint, Vec3::X);
+        app.world_mut().unwrap().entity_mut(owner).insert(hit);
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        assert!(
+            !app.world()
+                .resource::<PoseState>()
+                .hit_reactions
+                .contains_key(&owner)
+        );
+        assert!(
+            app.world()
+                .get::<HitReaction3d>(owner)
+                .unwrap()
+                .pending_impulses
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn overlapping_hit_owners_follow_authored_identity_order() {
+    fn sample(reverse: bool) -> Quat {
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let joint = world.spawn(Transform::IDENTITY).id();
+        let mut owners = [
+            ("00000000-0000-4000-8000-000000000001", Vec3::X),
+            ("00000000-0000-4000-8000-000000000002", Vec3::Y),
+        ];
+        if reverse {
+            owners.reverse();
+        }
+        for (id, axis) in owners {
+            let mut hit = HitReaction3d::new([joint]);
+            hit.apply_impulse(joint, axis * 12.);
+            world.spawn((nara_scene::EntityIdentity(id.parse().unwrap()), hit));
+        }
+        app.update_with_delta(Duration::from_millis(16)).unwrap();
+        app.world().get::<Transform>(joint).unwrap().rotation
+    }
+    let forward = sample(false);
+    assert_ne!(forward, Quat::IDENTITY);
+    assert_eq!(forward, sample(true));
+}

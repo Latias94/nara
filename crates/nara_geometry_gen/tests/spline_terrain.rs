@@ -264,3 +264,60 @@ fn sharp_joins_preserve_different_material_thickness_and_offset() {
     assert_eq!(top.bounds_max.y, 4.75);
     assert_eq!(top.bounds_max.x, 8.2);
 }
+
+#[test]
+fn corner_fans_advance_by_the_mean_rail_chord() {
+    let path = polygon(&rectangle()[..3], false);
+    for corner_style in [TerrainCornerStyle2d::Smooth, TerrainCornerStyle2d::Bevel] {
+        let terrain = build_spline_terrain(
+            &path,
+            &SplineTerrainBuildConfig {
+                corner_style,
+                feather_width: 0.,
+                edges: vec![edge(0., 360., 0)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sections = terrain.edge_strips[0].1.vertices.as_chunks::<2>().0;
+        assert!(sections.len() >= 5);
+        for pair in sections[1..sections.len() - 1].windows(2) {
+            let du = pair[1][0].uv.x - pair[0][0].uv.x;
+            let chords: f32 = (0..2)
+                .map(|i| pair[0][i].position.distance(pair[1][i].position))
+                .sum();
+            assert!(du > 0. && (du - chords).abs() < 3e-6);
+            assert_eq!(pair[1][0].uv.x, pair[1][1].uv.x);
+        }
+    }
+}
+
+#[test]
+fn open_coincident_knots_produce_only_finite_classified_segments() {
+    for x in [1., 1_f32.next_up()] {
+        // The middle segment has nonzero arc length but lies inside the
+        // flattening tolerance, so only its two endpoints survive.
+        let mut knots =
+            [Vec2::ZERO, Vec2::X, Vec2::X * x, Vec2::X * 3.].map(|position| BezierKnot2d {
+                position,
+                handle_in: position,
+                handle_out: position,
+            });
+        knots[1].handle_out.y = 0.05;
+        knots[2].handle_in.y = 0.05;
+        let path = Spline2d::try_bezier(knots, false).unwrap();
+        let terrain = build_spline_terrain(
+            &path,
+            &SplineTerrainBuildConfig {
+                edges: vec![edge(0., 360., 0), edge(89., 91., 1)],
+                feather_width: 0.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(terrain.fill.is_none());
+        assert_eq!(terrain.edge_strips.len(), 1);
+        assert_eq!(terrain.edge_strips[0].0, 1);
+        check(&terrain.edge_strips[0].1);
+    }
+}

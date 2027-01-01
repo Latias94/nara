@@ -357,9 +357,9 @@ impl GrantRevision {
 }
 
 struct ScriptModuleEntry {
-    shutdown: bool,
+    needs_shutdown: bool,
     verified: Option<GrantRevision>,
-    module: Box<dyn GuestScriptModule>,
+    module: Option<Box<dyn GuestScriptModule>>,
     grants: ScriptGrantRequirements,
     limits: ScriptStepLimits,
     priority: i32,
@@ -368,29 +368,34 @@ struct ScriptModuleEntry {
 }
 
 impl ScriptModuleEntry {
-    fn new(
-        module: Box<dyn GuestScriptModule>,
-        limits: ScriptStepLimits,
-        priority: i32,
-    ) -> Result<Self, GuestScriptError> {
-        let mut candidate = Self {
+    fn new(module: Box<dyn GuestScriptModule>, limits: ScriptStepLimits, priority: i32) -> Self {
+        // Own even queued or rejected candidates before any fallible host checks.
+        Self {
             grants: ScriptGrantRequirements::default(),
-            shutdown: false,
+            needs_shutdown: false,
             verified: None,
-            module,
+            module: Some(module),
             limits,
             priority,
             initialized: false,
             generation: 0,
-        };
-        candidate.grants = guest(|| Ok(candidate.module.declared_grants()))?;
-        Ok(candidate)
+        }
+    }
+
+    fn declare(&mut self) -> Result<(), GuestScriptError> {
+        self.needs_shutdown = true;
+        self.grants = guest(|| Ok(self.module().declared_grants()))?;
+        Ok(())
+    }
+
+    fn module(&mut self) -> &mut dyn GuestScriptModule {
+        self.module.as_deref_mut().expect("live module")
     }
 
     fn shutdown(&mut self) {
-        if !std::mem::replace(&mut self.shutdown, true) {
+        if std::mem::take(&mut self.needs_shutdown) {
             let _ = guest(|| {
-                self.module.on_shutdown();
+                self.module().on_shutdown();
                 Ok(())
             });
         }
@@ -403,7 +408,7 @@ impl ScriptModuleEntry {
             self.verified = revision;
         }
         if !self.initialized {
-            guest(|| self.module.initialize())?;
+            guest(|| self.module().initialize())?;
             self.initialized = true;
         }
         Ok(())
@@ -421,6 +426,7 @@ impl ScriptModuleEntry {
 impl Drop for ScriptModuleEntry {
     fn drop(&mut self) {
         self.shutdown();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.module.take())));
     }
 }
 
@@ -455,10 +461,11 @@ impl GuestScriptHost {
         limits: ScriptStepLimits,
         priority: i32,
     ) -> Result<(), ScriptHostError> {
+        let mut module = ScriptModuleEntry::new(module, limits, priority);
         match self.modules.entry(id) {
             Entry::Occupied(entry) => Err(ScriptHostError::DuplicateModule(entry.key().clone())),
             Entry::Vacant(entry) => {
-                let module = ScriptModuleEntry::new(module, limits, priority)?;
+                module.declare()?;
                 self.order.insert((Reverse(priority), entry.key().clone()));
                 entry.insert(module);
                 Ok(())
@@ -524,19 +531,32 @@ impl GuestScriptHost {
         priority: i32,
         world: &World,
     ) -> Result<ScriptReloadOutcome, ScriptHostError> {
+        self.reload_entry(
+            id,
+            ScriptModuleEntry::new(replacement, limits, priority),
+            world,
+        )
+    }
+
+    fn reload_entry(
+        &mut self,
+        id: &ScriptModuleId,
+        mut candidate: ScriptModuleEntry,
+        world: &World,
+    ) -> Result<ScriptReloadOutcome, ScriptHostError> {
         let result = (|| {
             check_stamp(world, self.session, None)?;
             let current = self
                 .modules
                 .get_mut(id)
                 .ok_or_else(|| ScriptHostError::UnknownModule(id.clone()))?;
-            let mut candidate = ScriptModuleEntry::new(replacement, limits, priority)?;
+            candidate.declare()?;
             candidate.bind(world)?;
-            let snapshot = guest(|| current.module.snapshot_state())?;
-            guest(|| candidate.module.restore_state(&snapshot))?;
+            let snapshot = guest(|| current.module().snapshot_state())?;
+            guest(|| candidate.module().restore_state(&snapshot))?;
             candidate.generation = current.generation.saturating_add(1);
             self.order.remove(&(Reverse(current.priority), id.clone()));
-            self.order.insert((Reverse(priority), id.clone()));
+            self.order.insert((Reverse(candidate.priority), id.clone()));
             std::mem::replace(current, candidate).shutdown();
             Ok(ScriptReloadOutcome {
                 module_id: id.clone(),
@@ -663,7 +683,12 @@ impl GuestScriptHost {
                         mutations: &mut self.metrics.total_applied_mutations,
                         failure: None,
                     };
-                    let result = guest(|| callback(entry.module.as_mut(), &mut client));
+                    let result = guest(|| {
+                        callback(
+                            entry.module.as_deref_mut().expect("live module"),
+                            &mut client,
+                        )
+                    });
                     client.failure.map_or(result, Err).map_err(Into::into)
                 });
             match result {
@@ -681,17 +706,17 @@ impl GuestScriptHost {
 
 struct PendingReload {
     id: ScriptModuleId,
-    module: Box<dyn GuestScriptModule>,
-    limits: ScriptStepLimits,
-    priority: i32,
+    candidate: ScriptModuleEntry,
 }
+
+const MAX_RELOAD_RESULTS: usize = 256;
 
 /// Main-thread owner for guest VMs, including guests with non-Send state.
 /// Access through `world.non_send_mut::<ScriptHostRunner>()` between steps.
 pub struct ScriptHostRunner {
     host: GuestScriptHost,
     pending: VecDeque<PendingReload>,
-    completed: Vec<Result<ScriptReloadOutcome, ScriptModuleFault>>,
+    completed: VecDeque<Result<ScriptReloadOutcome, ScriptModuleFault>>,
     pub last_fixed: Option<Result<ScriptBatchReport, ScriptHostError>>,
     pub last_update: Option<Result<ScriptBatchReport, ScriptHostError>>,
 }
@@ -717,7 +742,7 @@ impl ScriptHostRunner {
         app.world_mut()?.insert_non_send(Self {
             host,
             pending: VecDeque::new(),
-            completed: Vec::new(),
+            completed: VecDeque::new(),
             last_fixed: None,
             last_update: None,
         });
@@ -738,13 +763,11 @@ impl ScriptHostRunner {
     ) {
         self.pending.push_back(PendingReload {
             id,
-            module,
-            limits,
-            priority,
+            candidate: ScriptModuleEntry::new(module, limits, priority),
         });
     }
 
-    /// Collect all results since the previous drain, including across catch-up ticks.
+    /// Collect up to the latest 256 reload results, in completion order.
     pub fn drain_reload_results(
         &mut self,
     ) -> impl Iterator<Item = Result<ScriptReloadOutcome, ScriptModuleFault>> + '_ {
@@ -792,16 +815,15 @@ impl ScriptHostRunner {
         };
         let world = &mut *guard.world;
         while let Some(request) = runner.pending.pop_front() {
-            let result = runner.host.reload_module_atomic(
-                &request.id,
-                request.module,
-                request.limits,
-                request.priority,
-                world,
-            );
+            let result = runner
+                .host
+                .reload_entry(&request.id, request.candidate, world);
+            if runner.completed.len() == MAX_RELOAD_RESULTS {
+                runner.completed.pop_front();
+            }
             runner
                 .completed
-                .push(result.map_err(|error| ScriptModuleFault {
+                .push_back(result.map_err(|error| ScriptModuleFault {
                     id: request.id,
                     error,
                 }));
@@ -980,4 +1002,48 @@ fn dispatch_restores_runner_on_host_unwind() {
     }));
     assert!(result.is_err());
     assert!(world.contains_non_send::<ScriptHostRunner>());
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn guest_drop_panics_are_contained_and_reload_results_drop_oldest() {
+    struct Guest(bool);
+    impl GuestScriptModule for Guest {
+        fn declared_grants(&self) -> ScriptGrantRequirements {
+            Default::default()
+        }
+        fn step(
+            &mut self,
+            _: &GuestStepContext,
+            _: &mut ScriptBridgeClient<'_>,
+        ) -> Result<(), GuestScriptError> {
+            Ok(())
+        }
+    }
+    impl Drop for Guest {
+        fn drop(&mut self) {
+            assert!(!self.0, "guest destructor failed");
+        }
+    }
+    let mut guest = ScriptModuleEntry::new(Box::new(Guest(true)), Default::default(), 0);
+    guest.declare().unwrap();
+    drop(guest);
+    let mut app = App::new();
+    RuntimeBridgeSession::open(app.world_mut().unwrap(), Default::default()).unwrap();
+    let host = GuestScriptHost::new(app.world(), ScriptTransport::Value).unwrap();
+    ScriptHostRunner::install(&mut app, host).unwrap();
+    let world = app.world_mut().unwrap();
+    for i in 0..=MAX_RELOAD_RESULTS {
+        world.non_send_mut::<ScriptHostRunner>().queue_reload(
+            ScriptModuleId::new(format!("guest{i}")).unwrap(),
+            Box::new(Guest(i == 0)),
+            Default::default(),
+            0,
+        );
+    }
+    ScriptHostRunner::dispatch(world, |runner, _| {
+        let results: Vec<_> = runner.drain_reload_results().collect();
+        assert_eq!(results.len(), MAX_RELOAD_RESULTS);
+        assert_eq!(results[0].as_ref().unwrap_err().id.as_str(), "guest1");
+    });
 }

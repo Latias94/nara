@@ -151,6 +151,12 @@ struct CommittedField {
 }
 
 impl Snapshot {
+    pub(super) fn rebase(&mut self, index: usize, shift: &dyn Fn(&mut Value)) {
+        if let Some(field) = self.0.get_mut(&index) {
+            shift(&mut field.value);
+        }
+    }
+
     pub(super) const fn new() -> Self {
         Self(BTreeMap::new())
     }
@@ -340,6 +346,16 @@ impl Offset {
 }
 
 impl DeadBlend {
+    pub(super) fn rebase(&mut self, index: usize, shift: &dyn Fn(&mut Value)) {
+        if let Some(offset) = self.offsets.get_mut(&index) {
+            shift(&mut offset.outgoing.value);
+            shift(&mut offset.destination);
+            if let Some(settle) = &mut offset.settle {
+                shift(settle);
+            }
+        }
+    }
+
     pub(super) fn owns(&self, index: usize) -> bool {
         self.offsets.contains_key(&index)
     }

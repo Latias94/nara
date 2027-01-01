@@ -60,7 +60,7 @@ fn apply_clustered_decals(input: Varyings, g: MaterialGradients, surface: Surfac
     let draw = draws[input.draw_index];
     if !(view.decal_view.x != 0u && (draw.flags & NO_DECAL_RECEIVER) == 0u) { return surface; }
     let start = cluster_table_start(view.decal_view.x);
-    let cell = start + cluster_index(input.position.xy, input.world);
+    let cell = start + cluster_index(input.position.xy, input.relative);
     let end = start + cluster_words[cell + 1u];
     let n = geometric_normal(g);
     var result = surface;

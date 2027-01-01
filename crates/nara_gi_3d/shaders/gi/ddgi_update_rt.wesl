@@ -21,7 +21,7 @@ fn trace_rt(relative: vec3f, direction: vec3f) -> vec4f {
     // Probe and screen coordinates are raster-relative. The TLAS is shared by all views.
     let anchor = vec3f(view.sun_radiance.w, view.sky_horizon.w, view.sky_zenith.w);
     let origin = relative + anchor;
-    let t_min = ray_min_distance(origin, 0.01);
+    let t_min = ray_min_distance(origin, 0.01f);
     if !(t_min < max_distance) || !all(finite_channels(vec4f(origin, t_min))) {
         return MISS;
     }
@@ -34,6 +34,10 @@ fn trace_rt(relative: vec3f, direction: vec3f) -> vec4f {
         return MISS;
     }
     let surface = rt_geo_meta[intersection.instance_custom_data];
+    if !intersection.front_face && surface.normal_flags.w == 0.0 {
+        // Negative RGB is an internal marker, distinct from the negative distance of a miss.
+        return vec4f(-1.0, 0.0, 0.0, intersection.t);
+    }
     var normal = -direction;
     let hint = surface.normal_flags.xyz;
     let norm_squared = dot(hint, hint);

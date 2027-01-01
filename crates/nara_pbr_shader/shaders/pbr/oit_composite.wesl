@@ -1,3 +1,5 @@
+import package::pbr::numeric::{finite_scalar, hdr_output};
+
 @group(0) @binding(0) var accum_tex: texture_2d<f32>;
 @group(0) @binding(1) var reveal_tex: texture_2d<f32>;
 @group(0) @binding(2) var oit_sampler: sampler;
@@ -17,7 +19,8 @@ fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
         discard;
     }
     let accum = textureSampleLevel(accum_tex, oit_sampler, uv, 0.0);
-    // Guard zero without attenuating any nonzero Rgba16Float denominator.
-    let rgb = accum.rgb / max(accum.a, 1.0 / 16777216.0);
-    return vec4f(clamp(rgb, vec3f(-65504.0), vec3f(65504.0)), 1.0 - revealage);
+    // Saturate positive FP16 overflow before division, including Inf / Inf.
+    let weight = max(hdr_output(accum.aaa).x, 1.0 / 16777216.0);
+    let rgb = hdr_output(hdr_output(accum.rgb) / weight);
+    return vec4f(rgb, saturate(1.0 - finite_scalar(revealage, 1.0)));
 }

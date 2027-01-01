@@ -125,7 +125,7 @@ impl CameraEffect<TaaSettings> for CameraPostAdapter<TaaSettings, 2> {
             ],
         );
         context.mark_history_written(id, TAA_HISTORY);
-        if valid && (blend > 0.0 || sharpen > 0.0) {
+        if blend > 0.0 || sharpen > 0.0 {
             context.mark_scene_color_dejittered();
         }
         Ok(())

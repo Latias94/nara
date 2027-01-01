@@ -1,8 +1,8 @@
 import package::pbr::bindings::{DrawData, view};
 import package::pbr::clusters::cluster_index;
-import package::pbr::ibl::diffuse_environment;
+import package::pbr::ibl::{diffuse_environment, diffuse_environment_dc};
 import package::pbr::irradiance::irradiance_basis;
-import package::pbr::reflections::{ibl_sampler, probe_data};
+import package::pbr::reflections::{ibl_sampler, probe_data, probe_center, IRRADIANCE_STRIDE};
 
 @if(PBR_LIT)
 @group(0) @binding(15) var lightmap_array: texture_2d_array<f32>;
@@ -14,7 +14,7 @@ const LIGHTMAP_DIRECTIONAL = 8u;
 const HAS_SHADOWMASK = 16u;
 const SH_TERMS = 9u;
 // Inverse axes, center and blend, view mask, then one vec4 per RGB coefficient.
-const IRRADIANCE_STRIDE = 5u + SH_TERMS;
+const_assert IRRADIANCE_STRIDE == 5u + SH_TERMS;
 const DIFFUSE_OVERFLOW = 0x80000000u;
 
 fn lightmap_uv(draw: DrawData, uv0: vec2f, uv1: vec2f) -> vec2f {
@@ -37,7 +37,7 @@ fn lightmap_uv(draw: DrawData, uv0: vec2f, uv1: vec2f) -> vec2f {
 fn sample_lightmap(draw: DrawData, uv: vec2f, normal: vec3f) -> vec3f {
     let page = i32(draw.lightmap_meta.x);
     var irradiance = textureSampleLevel(lightmap_array, ibl_sampler, uv, page, 0.0).rgb;
-    if (draw.lightmap_meta.y & LIGHTMAP_DIRECTIONAL) != 0u {
+    if (draw.lightmap_meta.y & LIGHTMAP_DIRECTIONAL) != 0u && any(normal != vec3f(0.0)) {
         let x = textureSampleLevel(lightmap_array, ibl_sampler, uv, page + 1, 0.0).rgb;
         let y = textureSampleLevel(lightmap_array, ibl_sampler, uv, page + 2, 0.0).rgb;
         let z = textureSampleLevel(lightmap_array, ibl_sampler, uv, page + 3, 0.0).rgb;
@@ -61,7 +61,7 @@ fn mixed_shadow_visibility(draw: DrawData, uv0: vec2f, uv1: vec2f, light_key: ve
     return 1.0;
 }
 
-fn irradiance_probe_weight(first: u32, world: vec3f, view_mask: u32) -> f32 {
+fn irradiance_probe_weight(first: u32, index: u32, relative: vec3f, view_mask: u32) -> f32 {
     if (probe_data.words[first + 4u].x & view_mask) == 0u {
         return 0.0;
     }
@@ -69,7 +69,7 @@ fn irradiance_probe_weight(first: u32, world: vec3f, view_mask: u32) -> f32 {
     let y = bitcast<vec4f>(probe_data.words[first + 1u]);
     let z = bitcast<vec4f>(probe_data.words[first + 2u]);
     let center_blend = bitcast<vec4f>(probe_data.words[first + 3u]);
-    let local = mat3x3f(x.xyz, y.xyz, z.xyz) * (world - center_blend.xyz);
+    let local = mat3x3f(x.xyz, y.xyz, z.xyz) * (relative - probe_center(probe_data.header.reflection_count + index));
     let edge = vec3f(1.0) - abs(local);
     if any(edge <= vec3f(0.0)) {
         return 0.0;
@@ -97,6 +97,11 @@ fn cube_face(offset: u32, index: u32) -> vec3f {
 
 fn voxel_irradiance(base: u32, index: u32, normal: vec3f) -> vec3f {
     let first = index * 6u;
+    if all(normal == vec3f(0.0)) {
+        var dc = vec3f(0.0);
+        for (var i = 0u; i < 6u; i++) { dc += cube_face(base, first + i); }
+        return dc / 6.0;
+    }
     let faces = select(vec3u(1u, 3u, 5u), vec3u(0u, 2u, 4u), normal >= vec3f(0.0));
     let weights = normal * normal;
     return cube_face(base, first + faces.x) * weights.x
@@ -104,7 +109,7 @@ fn voxel_irradiance(base: u32, index: u32, normal: vec3f) -> vec3f {
         + cube_face(base, first + faces.z) * weights.z;
 }
 
-fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
+fn diffuse_fallback(relative: vec3f, normal: vec3f) -> vec3f {
     let offset = probe_data.header.ambient_cubes[view.reflection_view.x];
     if offset != 0u {
         for (var grid = 0u; grid < 16u; grid += 1u) {
@@ -115,11 +120,11 @@ fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
             let first = entry - 1u;
             let lo = bitcast<vec3f>(probe_data.words[first].xyz);
             let hi = bitcast<vec3f>(probe_data.words[first + 1u].xyz);
-            if all(world >= lo) && all(world <= hi) {
+            if all(relative >= lo) && all(relative <= hi) {
                 let size = probe_data.words[first + 2u].xyz;
                 if any(size == vec3u(0u)) { continue; }
                 let extent = select(hi - lo, vec3f(1.0), hi <= lo);
-                let coord = clamp((world - lo) / extent, vec3f(0.0), vec3f(1.0)) * vec3f(size - vec3u(1u));
+                let coord = clamp((relative - lo) / extent, vec3f(0.0), vec3f(1.0)) * vec3f(size - vec3u(1u));
                 let a = vec3u(coord);
                 let b = min(a + vec3u(1u), size - vec3u(1u));
                 let fraction = fract(coord);
@@ -129,19 +134,20 @@ fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
                     let p = select(a, b, corner);
                     let weights = select(1.0 - fraction, fraction, corner);
                     let index = p.x + size.x * (p.y + size.y * p.z);
-                    sum += voxel_irradiance(first + 3u, index, normal) * weights.x * weights.y * weights.z;
+                    sum += voxel_irradiance(probe_data.words[first + 2u].w, index, normal) * weights.x * weights.y * weights.z;
                 }
                 return sum;
             }
         }
     }
     if view.counts.y != 0u {
+        if all(normal == vec3f(0.0)) { return diffuse_environment_dc(); }
         return diffuse_environment(normal);
     }
     return vec3f(0.0);
 }
 
-fn local_irradiance(pixel: vec2f, world: vec3f, normal: vec3f) -> vec3f {
+fn local_irradiance(pixel: vec2f, relative: vec3f, normal: vec3f) -> vec3f {
     let view_mask = 1u << view.reflection_view.x;
     var remaining = 1.0;
     var irradiance = vec3f(0.0);
@@ -150,7 +156,7 @@ fn local_irradiance(pixel: vec2f, world: vec3f, normal: vec3f) -> vec3f {
         var cell = 0u;
         var full_list = true;
         if offset != 0u {
-            cell = offset - 1u + cluster_index(pixel, world) * 2u;
+            cell = offset - 1u + cluster_index(pixel, relative) * 2u;
             full_list = (probe_data.words[cell].x & DIFFUSE_OVERFLOW) != 0u;
         }
         let basis = irradiance_basis(normal);
@@ -164,12 +170,13 @@ fn local_irradiance(pixel: vec2f, world: vec3f, normal: vec3f) -> vec3f {
                 }
             }
             let first = probe_data.header.irradiance_offset + (candidate - 1u) * IRRADIANCE_STRIDE;
-            let weight = irradiance_probe_weight(first, world, view_mask);
+            let weight = irradiance_probe_weight(first, candidate - 1u, relative, view_mask);
             if weight <= 0.0 {
                 continue;
             }
             var diffuse = vec3f(0.0);
-            for (var term = 0u; term < SH_TERMS; term += 1u) {
+            let terms = select(SH_TERMS, 1u, all(normal == vec3f(0.0)));
+            for (var term = 0u; term < terms; term += 1u) {
                 diffuse += bitcast<vec3f>(probe_data.words[first + 5u + term].xyz) * basis[term];
             }
             irradiance += remaining * weight * max(diffuse, vec3f(0.0));
@@ -180,16 +187,17 @@ fn local_irradiance(pixel: vec2f, world: vec3f, normal: vec3f) -> vec3f {
         }
     }
     if remaining > 0.0 {
-        irradiance += remaining * diffuse_fallback(world, normal);
+        irradiance += remaining * diffuse_fallback(relative, normal);
     }
     return irradiance;
 }
 
-fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, world: vec3f, normal: vec3f, pixel: vec2f) -> vec3f {
+fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, relative: vec3f, normal: vec3f, pixel: vec2f) -> vec3f {
     let flags = draw.lightmap_meta.y;
     if (flags & HAS_LIGHTMAP) != 0u {
         let baked = sample_lightmap(draw, lightmap_uv(draw, uv0, uv1), normal);
         if (flags & REPLACES_DIFFUSE_IBL) == 0u && view.counts.y != 0u {
+            if all(normal == vec3f(0.0)) { return baked + diffuse_environment_dc(); }
             return baked + diffuse_environment(normal);
         }
         return baked;
@@ -198,5 +206,10 @@ fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, world: vec3f, normal: vec3
     if (flags & REPLACES_DIFFUSE_IBL) != 0u {
         return vec3f(0.0);
     }
-    return local_irradiance(pixel, world, normal);
+    return local_irradiance(pixel, relative, normal);
+}
+
+// A zero direction requests the spherical mean, sharing the spatial lookup.
+fn diffuse_gi_dc(draw: DrawData, uv0: vec2f, uv1: vec2f, relative: vec3f, pixel: vec2f) -> vec3f {
+    return diffuse_gi(draw, uv0, uv1, relative, vec3f(0.0), pixel);
 }

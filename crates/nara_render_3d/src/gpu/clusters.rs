@@ -27,7 +27,14 @@ impl RelativeGrid {
         }
     }
 
-    /// The fragment ABI accepts absolute positions, but shares the CPU grid's slice scale.
+    pub(super) fn near_center(&self, raster_origin: Vec3) -> Vec3 {
+        let rows: [[f32; 4]; 3] = bytemuck::cast(self.grid.view);
+        (Vec3::from_slice(&rows[1]).as_dvec3()
+            + (self.origin.as_dvec3() - raster_origin.as_dvec3()))
+        .as_vec3()
+    }
+
+    /// World fog still consumes the absolute plane through the shared view ABI.
     pub(super) fn world_view(&self) -> ClusterView {
         let mut rows: [[f32; 4]; 3] = bytemuck::cast(self.grid.view);
         for (value, offset) in rows[1].iter_mut().zip(self.origin.to_array()) {
@@ -171,6 +178,20 @@ mod parity_tests {
             viewport,
             ViewJitter3d::default(),
         )
+    }
+
+    #[test]
+    fn relative_plane_retains_sub_pixel_depth_at_100_km() {
+        let origin = Vec3::splat(100_000.0);
+        let mut grid = test_grid();
+        let mut rows: [[f32; 4]; 3] = bytemuck::cast(grid.view);
+        let near = Vec3::new(0.0, 0.0, -0.001);
+        rows[1][..3].copy_from_slice(&near.to_array());
+        grid.view = bytemuck::cast(rows);
+        let relative = RelativeGrid { grid, origin };
+        let absolute: [[f32; 4]; 3] = bytemuck::cast(relative.world_view());
+        assert_eq!(Vec3::from_slice(&absolute[1]), origin);
+        assert_eq!(relative.near_center(origin), near);
     }
 
     #[test]

@@ -25,7 +25,7 @@ fn nara_surface_lobe(input: Varyings, surface_index: u32, surface: SurfaceOverri
 @if(PBR_FULL)
 fn nara_surface_environment(lobe: nara_surface_Lobe, surface: SurfaceOverrideOutput, v: vec3f, f0: vec3f, input: Varyings) -> EnvironmentSpecular {
     let reflection = AnisotropicReflection(lobe.normal, lobe.spread, lobe.roughness);
-    return tier2_specular_environment(reflection, surface.world_normal, v, surface.roughness, f0, input.position.xy, input.world);
+    return tier2_specular_environment(reflection, surface.world_normal, v, surface.roughness, f0, input.position.xy, input.relative);
 }
 
 @if(PBR_LIT && !PBR_FULL)
@@ -40,7 +40,7 @@ fn nara_surface_lobe(input: Varyings, surface_index: u32, surface: SurfaceOverri
 
 @if(PBR_LIT && !PBR_FULL)
 fn nara_surface_environment(lobe: nara_surface_Lobe, surface: SurfaceOverrideOutput, v: vec3f, f0: vec3f, input: Varyings) -> EnvironmentSpecular {
-    return specular_environment(lobe.normal, v, lobe.roughness, f0, input.position.xy, input.world);
+    return specular_environment(lobe.normal, v, lobe.roughness, f0, input.position.xy, input.relative);
 }
 
 @if(PBR_LIT)

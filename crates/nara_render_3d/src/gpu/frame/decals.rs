@@ -20,17 +20,13 @@ fn inverse_rows(world: Affine3A, extents: Vec3) -> Option<[f32; 16]> {
     if !world.is_finite() || !extents.is_finite() || extents.min_element() <= 0. {
         return None;
     }
-    let mut linear = world;
-    linear.translation = Default::default();
-    let scaled = Mat4::from(linear * Affine3A::from_scale(extents));
-    let determinant = scaled.determinant();
-    if !determinant.is_finite() || determinant == 0. {
-        return None;
-    }
-    let inverse = scaled.try_inverse()?;
-    inverse
-        .is_finite()
-        .then(|| inverse.transpose().to_cols_array())
+    let axes = nara_core::Mat3::from_cols(
+        Vec3::from(world.matrix3.x_axis) * extents.x,
+        Vec3::from(world.matrix3.y_axis) * extents.y,
+        Vec3::from(world.matrix3.z_axis) * extents.z,
+    );
+    let inverse = crate::ObbInverseAxes::new(axes)?.0;
+    Some(Mat4::from_mat3(inverse).transpose().to_cols_array())
 }
 
 impl DecalScratch {
@@ -277,10 +273,12 @@ fn finite_positive_decal_factors_and_checked_scaled_transforms() {
         assert_eq!(finite_clamp(bad, 0., 1., 0.5), 0.5);
     }
     assert_eq!(factor_pair(-0., -0.), 0);
-    for bad in [0., f32::MIN_POSITIVE, f32::MAX, f32::NAN] {
+    for bad in [0., f32::from_bits(1), f32::MAX, f32::NAN] {
         assert!(inverse_rows(Affine3A::IDENTITY, Vec3::splat(bad)).is_none());
     }
     assert!(inverse_rows(Affine3A::IDENTITY, Vec3::ONE).is_some());
+    assert!(inverse_rows(Affine3A::IDENTITY, Vec3::new(1e15, 1e15, 1e10)).is_some());
+    assert!(inverse_rows(Affine3A::IDENTITY, Vec3::splat(1e-15)).is_some());
 }
 
 #[test]

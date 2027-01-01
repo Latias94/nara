@@ -1,3 +1,4 @@
+import package::pbr::mesh_output::{blend_output, clip_lod, outline_color};
 import package::core::math::unit;
 import package::mtoon::bindings::{
     MTOON_HAS_OUTLINE_WIDTH_TEX, MTOON_OUTLINE_NONE, MTOON_OUTLINE_SCREEN,
@@ -5,13 +6,13 @@ import package::mtoon::bindings::{
 };
 @if(MTOON_OUTLINE) import package::mtoon::bindings::{outline_width_image, outline_width_sampler};
 import package::mtoon::shading::{
-    mtoon_sample_surface_output, mtoon_shade, mtoon_shade_outline,
+    SurfaceOverrideOutput, mtoon_sample_surface_output, mtoon_shade, mtoon_shade_outline, mtoon_uv_animation,
 };
 import package::pbr::bindings::{
-    STRAIGHT_BLEND_OUTPUT, USES_SCENE_COLOR, Vertex, draws, instance_draws, shadow_camera, view,
+    USES_SCENE_COLOR, Vertex, draws, instance_draws, shadow_camera, view,
 };
-import package::pbr::fragment::{MaterialGradients, material_gradients, material_gradients_with_bias};
-import package::pbr::hooks::SurfaceOverrideOutput;
+import package::pbr::fragment::{MaterialGradients, material_gradients_with_bias};
+
 import package::pbr::numeric::hdr_output;
 import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 
@@ -53,6 +54,9 @@ fn mtoon_outline_varyings(
     }
     let n = unit(v.normal, vec3f(0.0));
     if mode == MTOON_OUTLINE_SCREEN {
+        if v.position.w <= 0.0 {
+            return v;
+        }
         let cam_fwd = unit(view.forward.xyz, vec3f(0.0, 0.0, -1.0));
         let raw_right = vec3f(view.world_to_clip[0].x, view.world_to_clip[1].x, view.world_to_clip[2].x);
         let raw_up = vec3f(view.world_to_clip[0].y, view.world_to_clip[1].y, view.world_to_clip[2].y);
@@ -72,7 +76,7 @@ fn mtoon_outline_varyings(
                 screen_dir.x * (2.0 * width / aspect),
                 screen_dir.y * (2.0 * width),
             );
-            let clip_w = max(v.position.w, 1e-4);
+            let clip_w = v.position.w;
             v.position.x += ndc_offset.x * clip_w;
             v.position.y += ndc_offset.y * clip_w;
         }
@@ -171,6 +175,17 @@ fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: ve
 
 // Shared pass replay interface matching PBR so OIT, transparent, normal, MRT, and motion
 // replay fragments compose directly with MTOON shaders without depending on SurfaceData.
+fn animated_gradients(input: Varyings, bias: f32) -> MaterialGradients {
+    var g = material_gradients_with_bias(input, bias);
+    let anim = mtoon_uv_animation(input, g);
+    g.uv_animation = vec3f(anim.phase, anim.dx, anim.dy);
+    return g;
+}
+
+fn material_gradients(input: Varyings) -> MaterialGradients {
+    return animated_gradients(input, view.environment.w);
+}
+
 fn material_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool) -> Varyings {
     return input;
 }
@@ -208,33 +223,6 @@ fn shade_radiance(
 ) -> vec3f {
     @if(MTOON_OUTLINE) return mtoon_shade_outline(input, raw_uv, surface, g, opaque_depth);
     @if(!MTOON_OUTLINE) return mtoon_shade(input, raw_uv, surface, g, opaque_depth);
-}
-
-fn coverage_threshold(pixel: vec2f) -> f32 {
-    return fract(52.9829189 * fract(dot(floor(pixel), vec2f(0.06711056, 0.00583715))));
-}
-
-fn clip_lod(input: Varyings) {
-    let draw = draws[input.draw_index];
-    let t = select(bitcast<f32>(draw.morph.w), input.indirect_lod_fade, input.indirect_lod_fade != 0.0);
-    if t != 0.0 && ((coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0)) {
-        discard;
-    }
-    // Interleave three bit pairs for an 8x8 Bayer mask independent of LOD.
-    let loss = draw.flags >> 16u;
-    if loss > 0u {
-        let pixel = vec2u(input.position.xy);
-        let q = pixel.x ^ pixel.y;
-        let bayer = ((q & 1u) << 5u)
-            | ((pixel.y & 1u) << 4u)
-            | ((q & 2u) << 2u)
-            | ((pixel.y & 2u) << 1u)
-            | ((q & 4u) >> 1u)
-            | ((pixel.y & 4u) >> 2u);
-        if ((bayer * 2u + 1u) * 65535u) / 128u < loss {
-            discard;
-        }
-    }
 }
 
 fn clip_alpha(surface: SurfaceOverrideOutput) {
@@ -275,10 +263,7 @@ fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
 }
 
 fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
-    if (mtoon.flags.w & STRAIGHT_BLEND_OUTPUT) != 0u && color.a > 0.0 {
-        return vec4f(hdr_output(color.rgb / color.a), color.a);
-    }
-    return vec4f(hdr_output(color.rgb), color.a);
+    return blend_output(color, mtoon.flags.w);
 }
 
 @fragment
@@ -324,7 +309,7 @@ fn fs_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @locatio
 @fragment
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     let surface_index = draws[input.draw_index].surface_index;
-    let g = material_gradients_with_bias(input, 0.0);
+    let g = animated_gradients(input, 0.0);
     let surface = material_surface(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
     clip_alpha(surface);
     clip_lod(input);
@@ -363,31 +348,23 @@ fn fs_wireframe_lod(input: Varyings) -> @location(0) vec4f {
 }
 
 @if(!MTOON_OUTLINE)
-fn mtoon_selection_outline_color(input: Varyings, coverage: f32) -> vec4f {
-    let packed = draws[input.draw_index].outline_color;
-    let color = unpack4x8unorm(select(packed, view.reflection_view.w, packed == 1u));
-    let opacity = color.a * coverage;
-    return vec4f(color.rgb * opacity, opacity);
-}
-
-@if(!MTOON_OUTLINE)
 @fragment
 fn fs_outline(input: Varyings) -> @location(0) vec4f {
-    return mtoon_selection_outline_color(input, 1.0);
+    return outline_color(input, 1.0);
 }
 
 @if(!MTOON_OUTLINE)
 @fragment
 fn fs_outline_lod(input: Varyings) -> @location(0) vec4f {
     clip_lod(input);
-    return mtoon_selection_outline_color(input, 1.0);
+    return outline_color(input, 1.0);
 }
 
 @if(!MTOON_OUTLINE)
 @fragment
 fn fs_outline_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     clip_alpha(coverage_surface(input, front));
-    return mtoon_selection_outline_color(input, 1.0);
+    return outline_color(input, 1.0);
 }
 
 @if(!MTOON_OUTLINE)
@@ -395,13 +372,13 @@ fn fs_outline_mask(input: Varyings, @builtin(front_facing) front: bool) -> @loca
 fn fs_outline_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     clip_alpha(coverage_surface(input, front));
     clip_lod(input);
-    return mtoon_selection_outline_color(input, 1.0);
+    return outline_color(input, 1.0);
 }
 
 @if(!MTOON_OUTLINE)
 @fragment
 fn fs_outline_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return mtoon_selection_outline_color(input, coverage_surface(input, front).base_color.a);
+    return outline_color(input, coverage_surface(input, front).base_color.a);
 }
 
 @if(!MTOON_OUTLINE)
@@ -409,5 +386,5 @@ fn fs_outline_blend(input: Varyings, @builtin(front_facing) front: bool) -> @loc
 fn fs_outline_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let alpha = coverage_surface(input, front).base_color.a;
     clip_lod(input);
-    return mtoon_selection_outline_color(input, alpha);
+    return outline_color(input, alpha);
 }

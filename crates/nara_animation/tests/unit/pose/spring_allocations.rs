@@ -136,11 +136,17 @@ fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
         })
         .collect();
     colliders.sort_unstable_by_key(|c| c.0);
+    let collider_index: EntityHashMap<usize> = colliders
+        .iter()
+        .enumerate()
+        .map(|(i, &(e, _))| (e, i))
+        .collect();
     let frame = Frame {
         dt: 1. / 60.,
         time: 0.,
         wind: None,
         colliders: &colliders,
+        collider_index: &collider_index,
     };
     let mut spring = SpringBone3d::new([root, tip]);
     let mut work = ChainWork::default();
@@ -239,11 +245,13 @@ fn gershgorin_bounds_and_contacts_match_for_automatic_and_explicit_colliders() {
                 id,
                 ColliderWorld::from_world([2.8, 0.1, 0.], shape, &global).unwrap(),
             )];
+            let collider_index: EntityHashMap<usize> = [(id, 0)].into_iter().collect();
             let frame = Frame {
                 dt: 1. / 60.,
                 time: 0.,
                 wind: None,
                 colliders: &colliders,
+                collider_index: &collider_index,
             };
             let mut spring = SpringBone3d {
                 gravity: Vec3::ZERO,

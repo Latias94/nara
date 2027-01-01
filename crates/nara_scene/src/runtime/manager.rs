@@ -141,62 +141,10 @@ pub struct LiveEntityAddress {
     pub entity: EntityUuid,
 }
 
-/// Identifies an entity owned by a loaded scene, including its true ECS roots.
-/// Transfer ownership by inserting a replacement so lifecycle hooks update the index.
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-#[component(immutable, on_insert = index_member, on_discard = unindex_member)]
-pub struct SceneMember(pub SceneInstanceId);
-
-#[derive(Resource)]
-pub(super) struct SceneMemberIndex(HashMap<SceneInstanceId, EntityHashSet>);
-
-impl nara_ecs::bevy_ecs::world::FromWorld for SceneMemberIndex {
-    fn from_world(world: &mut World) -> Self {
-        let mut index = Self(HashMap::new());
-        // Include disabled entities, including those created before plugin installation.
-        for entry in world.iter_entities() {
-            if let Some(member) = entry.get::<SceneMember>() {
-                index.0.entry(member.0).or_default().insert(entry.id());
-            }
-        }
-        index
-    }
-}
-
-fn index_member(mut world: DeferredWorld, ctx: HookContext) {
-    let Some(&SceneMember(owner)) = world.get::<SceneMember>(ctx.entity) else {
-        return;
-    };
-    if let Some(mut index) = world.get_resource_mut::<SceneMemberIndex>() {
-        index.0.entry(owner).or_default().insert(ctx.entity);
-    }
-}
-
-// Bevy calls discard before both replacement and removal, with the old value still present.
-fn unindex_member(mut world: DeferredWorld, ctx: HookContext) {
-    let Some(&SceneMember(owner)) = world.get::<SceneMember>(ctx.entity) else {
-        return;
-    };
-    if let Some(mut index) = world.get_resource_mut::<SceneMemberIndex>()
-        && let Some(set) = index.0.get_mut(&owner)
-    {
-        set.remove(&ctx.entity);
-        if set.is_empty() {
-            index.0.remove(&owner);
-        }
-    }
-}
-
-#[derive(Component)]
-#[cfg_attr(feature="serde",component(on_discard = discard_live_address))]
-struct SceneEntityIdentity(LiveEntityAddress);
-
-#[cfg(feature = "serde")]
-fn discard_live_address(mut world: DeferredWorld, ctx: HookContext) {
-    if let Some(address) = world.get::<SceneEntityIdentity>(ctx.entity).map(|id| id.0) {
-        super::bridge::live::discard_address(&mut world, address);
-    }
-}
+mod member_index;
+use member_index::SceneEntityIdentity;
+pub use member_index::SceneMember;
+pub(super) use member_index::SceneMemberIndex;
 
 mod lifecycle;
 pub use lifecycle::{SceneError, SceneEvent, SceneLoadProgress, SceneLoadState, ScenePreloadId};
@@ -876,52 +824,8 @@ fn has_live_identity(world: &World, address: LiveEntityAddress, entity: Entity) 
     })
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SceneSpawnOptions {
-    /// Optional affine-composed offset for top-level scene roots.
-    pub transform: Option<crate::spatial::Transform>,
-    pub unknown_components: UnknownComponentPolicy,
-    /// Preview hosts may lack loaders for products used only by game systems.
-    pub skip_unregistered_dependencies: bool,
-}
-
-impl SceneSpawnOptions {
-    #[must_use]
-    pub const fn with_transform(mut self, transform: crate::spatial::Transform) -> Self {
-        self.transform = Some(transform);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_unknown_components(mut self, policy: UnknownComponentPolicy) -> Self {
-        self.unknown_components = policy;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_skip_unregistered_dependencies(mut self, skip: bool) -> Self {
-        self.skip_unregistered_dependencies = skip;
-        self
-    }
-}
-
-/// Options for additive prefab-style scene instantiation without replacing the main scene.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SceneInstantiateOptions {
-    /// Optional parent entity attached to every top-level root entity in the instantiated scene.
-    pub parent: Option<Entity>,
-    /// Optional affine-composed offset for top-level roots.
-    pub transform: Option<crate::spatial::Transform>,
-    pub unknown_components: UnknownComponentPolicy,
-    pub skip_unregistered_dependencies: bool,
-}
-
-#[derive(Debug)]
-pub struct SceneSpawnOutcome {
-    pub instance: SceneInstanceId,
-    pub skipped_components: Vec<SkippedComponent>,
-    pub skipped_dependencies: Vec<(AssetProductRef, NpakEntryKind)>,
-}
+mod options;
+pub use options::{SceneInstantiateOptions, SceneSpawnOptions, SceneSpawnOutcome};
 
 pub(super) fn refresh_scene_leases(server: Res<AssetServer>, mut manager: ResMut<SceneManager>) {
     let revision = server.dependency_graph().revision();

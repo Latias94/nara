@@ -339,7 +339,7 @@ type DecodeColumn = fn(
 ) -> Result<Box<dyn ReadyColumn>, CookedSceneError>;
 
 #[cfg(feature = "runtime")]
-type NewColumnBuilder = fn(usize) -> Result<Box<dyn IncrementalColumnDecoder>, CookedSceneError>;
+type NewColumnBuilder = fn(usize) -> Result<Box<dyn ColumnDecoder>, CookedSceneError>;
 
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -368,7 +368,7 @@ impl Entry {
     pub(super) fn create_builder(
         &self,
         capacity: usize,
-    ) -> Result<Box<dyn IncrementalColumnDecoder>, CookedSceneError> {
+    ) -> Result<Box<dyn ColumnDecoder>, CookedSceneError> {
         (self.new_builder)(capacity)
     }
 
@@ -378,7 +378,7 @@ impl Entry {
         assets: &[nara_asset::AssetProductRef],
         deferred_assets: &[nara_asset::AssetProductRef],
         row: FilteredRowTarget<'_>,
-        decoder: &mut dyn IncrementalColumnDecoder,
+        decoder: &mut dyn ColumnDecoder,
     ) -> Result<(), CookedSceneError> {
         let entity = wire_entities[row.wire_slot].id;
         let invalid = |source| CookedSceneError::Component {
@@ -466,36 +466,9 @@ pub(super) trait ReadyColumn: Any + Send + Sync {
 }
 
 #[cfg(feature = "runtime")]
-pub(super) trait IncrementalColumnDecoder: Send + Sync {
-    fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError>;
-    fn visit(&self, visit: &mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError>;
-    fn finish(self: Box<Self>) -> Box<dyn ReadyColumn>;
-}
-
-#[cfg(feature = "runtime")]
-impl<T: Component + Schema> IncrementalColumnDecoder for TypedColumn<T> {
-    fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError> {
-        self.0.push((index, T::decode_postcard(payload)?));
-        Ok(())
-    }
-
-    fn visit(&self, visit: &mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError> {
-        self.0
-            .last()
-            .expect("decoded row")
-            .1
-            .visit_postcard_references(visit)
-    }
-
-    fn finish(self: Box<Self>) -> Box<dyn ReadyColumn> {
-        self
-    }
-}
-
-#[cfg(feature = "runtime")]
 fn new_column_builder<T: Component + Schema>(
     capacity: usize,
-) -> Result<Box<dyn IncrementalColumnDecoder>, CookedSceneError> {
+) -> Result<Box<dyn ColumnDecoder>, CookedSceneError> {
     Ok(Box::new(TypedColumn::<T>(wire::reserved(capacity)?)))
 }
 
@@ -607,14 +580,20 @@ fn decode_column<T: Component + Schema>(
 }
 
 // Keep rows contiguous and typed. Only the codec and the destination depend on T.
-trait RowDecoder {
+pub(super) trait ColumnDecoder: Send + Sync {
+    #[cfg(feature = "runtime")]
+    fn finish(self: Box<Self>) -> Box<dyn ReadyColumn>;
     fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError>;
     fn visit(&self, visit: &mut dyn FnMut(PostcardReference)) -> Result<(), ComponentCodecError>;
     fn encode(&self) -> Result<ComponentValue, ComponentCodecError>;
     fn replace(&mut self, payload: &[u8]) -> Result<(), ComponentCodecError>;
 }
 
-impl<T: Schema> RowDecoder for TypedColumn<T> {
+impl<T: Component + Schema> ColumnDecoder for TypedColumn<T> {
+    #[cfg(feature = "runtime")]
+    fn finish(self: Box<Self>) -> Box<dyn ReadyColumn> {
+        self
+    }
     fn push(&mut self, index: usize, payload: &[u8]) -> Result<(), ComponentCodecError> {
         self.0.push((index, T::decode_postcard(payload)?));
         Ok(())
@@ -641,7 +620,7 @@ fn decode_rows(
     column: &Column<'_>,
     entry: &Entry,
     prefab: Option<&PrefabPreparation<'_>>,
-    rows: &mut dyn RowDecoder,
+    rows: &mut dyn ColumnDecoder,
 ) -> Result<(), CookedSceneError> {
     let remap = prefab.and_then(|prefab| prefab.remap.as_ref());
     column.read_rows(scene.entities.len(), |index, payload| {

@@ -11,10 +11,14 @@ mod bake;
 #[cfg(feature = "runtime")]
 const PADDING: (usize, f64) = (0, 0.0);
 
-/// Samples must be nonempty, finite, and strictly increasing. The query must be finite.
+/// Samples must be nonempty, finite, and strictly increasing. Non-finite queries fall back
+/// deterministically to the first sample.
 #[cfg(feature = "runtime")]
 pub(super) fn weights_1d(samples: &[f32], value: f32) -> [(usize, f64); 2] {
-    debug_assert!(!samples.is_empty() && value.is_finite());
+    debug_assert!(!samples.is_empty());
+    if !value.is_finite() {
+        return [(0, 1.0), PADDING];
+    }
     let upper = samples.partition_point(|&sample| sample < value);
     if upper == 0 || upper == samples.len() || samples[upper] == value {
         return [(upper.min(samples.len() - 1), 1.0), PADDING];
@@ -103,7 +107,10 @@ impl BlendSpace2d {
         face: &mut Option<usize>,
         hull_edge: &mut Option<usize>,
     ) -> [(usize, f64); 3] {
-        debug_assert!(value.is_finite());
+        if !value.is_finite() {
+            // There is no geometric distance to a non-finite query. Use the first authored sample.
+            return [(0, 1.0), PADDING, PADDING];
+        }
         let value = Point::from(value);
         let point = |index: u32| Point::from(self.points[index as usize]);
         match &self.topology {
@@ -198,7 +205,25 @@ impl BlendSpace2d {
                         return weights;
                     }
                 }
-                unreachable!("exterior queries project onto a validated convex boundary")
+                // A numeric crack can miss every region. Project onto the closest
+                // closed segment, breaking ties in canonical hull order.
+                let mut best = f64::INFINITY;
+                let mut weights = [(0, 1.0), PADDING, PADDING];
+                for (index, &[from, to]) in hull_edges.iter().enumerate() {
+                    let candidate = pair_weights(&self.points, from, to, value);
+                    let projected = candidate.iter().fold((0., 0.), |(x, y), &(i, w)| {
+                        let p = Point::from(self.points[i]);
+                        (x + w * p.x, y + w * p.y)
+                    });
+                    let distance =
+                        (projected.0 - value.x).powi(2) + (projected.1 - value.y).powi(2);
+                    if distance < best {
+                        best = distance;
+                        weights = candidate;
+                        *hull_edge = Some(index);
+                    }
+                }
+                weights
             }
         }
     }

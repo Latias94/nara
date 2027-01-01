@@ -95,15 +95,22 @@ fn ddgi_degrades_and_recovers_when_probe_history_cannot_be_reserved() {
             max_history_pairs: Some(64),
             ..Default::default()
         });
+    let status = nara_gi_3d::DdgiRuntimeStatus::default();
+    scene.world.insert_resource(status.clone());
     scene.world.insert_resource(HistoryPressure);
     scene.draw();
     let degraded = scene.gi_status();
     assert_eq!(degraded.issues, [Gi3dIssue::DdgiHistoryBudget]);
+    let fallback = nara_gi_3d::DdgiTracingBackend::ScreenAndProxyFallback {
+        reason: "probe history unavailable",
+    };
+    assert_eq!(status.backend(), Some(fallback));
     assert!(!degraded.diffuse_probes_active);
     scene.world.remove_resource::<HistoryPressure>().unwrap();
     scene.draw();
     let recovered = scene.gi_status();
     assert!(recovered.diffuse_probes_active);
+    assert_ne!(status.backend(), Some(fallback));
     assert!(recovered.issues.is_empty());
 }
 

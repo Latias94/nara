@@ -265,11 +265,11 @@ impl MultiPassEffect {
                     .output
                     .map_or(output.format, |slot| self.scratch[slot].format);
                 let caps = gpu.format_features(format);
-                caps.allowed_usages
-                    .contains(wgpu::TextureUsages::TEXTURE_BINDING)
-                    && caps
-                        .flags
-                        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+                caps.allowed_usages.contains(
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ) && caps
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
                     && layout.admit(format, gpu).is_ok()
             })
     }

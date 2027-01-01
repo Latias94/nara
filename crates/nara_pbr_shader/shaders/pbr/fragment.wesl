@@ -76,6 +76,8 @@ struct MaterialGradients {
     uv_dy: vec4f,
     lod_bias: f32,
     lod_scale: f32,
+    // Animation phase and its screen derivatives, captured before any coverage tests.
+    uv_animation: vec3f,
 };
 
 fn material_gradients_with_bias(input: Varyings, lod_bias: f32) -> MaterialGradients {
@@ -86,6 +88,7 @@ fn material_gradients_with_bias(input: Varyings, lod_bias: f32) -> MaterialGradi
         dpdy(input.uv),
         lod_bias,
         exp2(lod_bias),
+        vec3f(0.0),
     );
 }
 

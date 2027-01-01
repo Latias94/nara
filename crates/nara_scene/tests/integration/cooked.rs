@@ -290,8 +290,19 @@ fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() 
     assert_eq!(map.cell_coordinates(4), Some((0, -2)));
 
     let mut parsed = parsed;
-    parsed.entities[0]
-        .set(&TilemapSource { width: 2, ..source })
+    let invalid = TilemapSource { width: 2, ..source };
+    assert!(parsed.entities[0].set(&invalid).is_err());
+    let id_key = nara_reflect::ComponentTypeId::try_new(TilemapSource::COMPONENT_ID).unwrap();
+    let SceneComponent::Known { value, .. } =
+        parsed.entities[0].components.get_mut(&id_key).unwrap()
+    else {
+        panic!("expected a known tilemap")
+    };
+    value
+        .set_path(
+            &"width".parse().unwrap(),
+            nara_reflect::ComponentValue::U64(2),
+        )
         .unwrap();
     assert!(matches!(
         cook_flattened_scene(&parsed, &catalog()),

@@ -118,6 +118,27 @@ impl Default for GraphPresentation {
     }
 }
 
+pub(crate) fn rebase_graphs(
+    event: nara_ecs::Res<nara_scene::WorldOriginRebaseEvent>,
+    mut roots: nara_scene::SpatialRoots,
+    mut players: nara_ecs::Query<&mut AnimationGraphPlayer, nara_ecs::Allow<nara_ecs::Disabled>>,
+) {
+    for mut player in &mut players {
+        let AnimationGraphPlayer {
+            bindings,
+            presentation,
+            ..
+        } = &mut *player;
+        presentation.inertializer.rebase(&mut roots, event.delta);
+        bindings.rebase(&mut roots, event.delta, |index, shift| {
+            presentation.snapshot.rebase(index, shift);
+            if let Some(blend) = &mut presentation.dead_blend {
+                blend.rebase(index, shift);
+            }
+        });
+    }
+}
+
 // Removing a graph ends its ownership. A paused graph still owns its pose.
 fn discard_player(
     mut world: nara_ecs::bevy_ecs::world::DeferredWorld,

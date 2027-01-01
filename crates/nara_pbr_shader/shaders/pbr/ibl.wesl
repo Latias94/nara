@@ -85,6 +85,13 @@ fn environment(direction: vec3<f32>) -> vec4<f32> {
     return vec4(textureSampleLevel(sky_image, sky_sampler, vec2(u, v), 0.0).rgb * view.environment.x, 1.0);
 }
 
+fn diffuse_environment_dc() -> vec3f {
+    if view.counts.y == SKY_PROCEDURAL {
+        return (0.5 * view.sky_color.rgb + 0.25 * (view.sky_zenith.rgb + view.sky_ground.rgb)) * view.environment.x;
+    }
+    return max(ibl_irradiance[0].rgb * 0.282094792, vec3f(0.0)) * view.environment.x;
+}
+
 fn diffuse_environment(n: vec3<f32>) -> vec3<f32> {
     if view.counts.y != SKY_PROCEDURAL {
         return ibl_diffuse(n);
@@ -114,7 +121,7 @@ fn procedural_radiance(n: vec3f, reflection: vec3f, rough: f32) -> vec3f {
 
 @if(PBR_LIT && !COOK_MATERIAL_ABI) @id(6) override nara_spec_probes: bool = true;
 
-fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, world: vec3f) -> vec3f {
+fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, relative: vec3f) -> vec3f {
     let ray = reflect(-v, n);
     var radiance = vec3f(0.0);
     if view.counts.y == SKY_PROCEDURAL {
@@ -123,7 +130,7 @@ fn environment_radiance(n: vec3f, v: vec3f, rough: f32, pixel: vec2f, world: vec
         radiance = camera_radiance(ray, rough);
     }
     @if(PBR_LIT && !COOK_MATERIAL_ABI) if !nara_spec_probes { return radiance; }
-    return local_reflection(pixel, world, ray, rough, radiance);
+    return local_reflection(pixel, relative, ray, rough, radiance);
 }
 
 fn ibl_specular(n: vec3f, v: vec3f, rough: f32, f0: vec3f) -> EnvironmentSpecular {
@@ -135,7 +142,7 @@ fn ibl_specular(n: vec3f, v: vec3f, rough: f32, f0: vec3f) -> EnvironmentSpecula
     return EnvironmentSpecular(radiance, f0 * brdf.x + brdf.y);
 }
 
-fn specular_environment(n: vec3f, v: vec3f, rough: f32, f0: vec3f, pixel: vec2f, world: vec3f) -> EnvironmentSpecular {
+fn specular_environment(n: vec3f, v: vec3f, rough: f32, f0: vec3f, pixel: vec2f, relative: vec3f) -> EnvironmentSpecular {
     let brdf = brdf_lookup(dot(n, v), rough).xy;
-    return EnvironmentSpecular(environment_radiance(n, v, rough, pixel, world), f0 * brdf.x + brdf.y);
+    return EnvironmentSpecular(environment_radiance(n, v, rough, pixel, relative), f0 * brdf.x + brdf.y);
 }

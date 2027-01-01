@@ -11,7 +11,7 @@ use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d, NavPathStatu
 
 mod planner;
 mod platform;
-pub(crate) mod pose;
+
 #[cfg(feature = "rollback")]
 mod rollback;
 mod simulation;

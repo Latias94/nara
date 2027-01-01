@@ -79,6 +79,7 @@ pub(super) struct ContactShadows {
     pipeline: Option<TracePipeline>,
     world: Option<nara_ecs::bevy_ecs::world::WorldId>,
     scene: Option<ActiveRtScene>,
+    anchor: nara_render_3d::RtSceneAnchor,
     status: Option<SscsRuntimeStatus>,
     views: ViewResourceMap<SscsViewKey, SscsViewGpu>,
 }
@@ -140,6 +141,7 @@ impl RenderFeature3d for ContactShadows {
         self.extract_inspected(world, frames);
     }
     fn extract_inspected(&mut self, world: &World, _frames: &[&RenderFramePacket]) {
+        self.anchor = nara_render_3d::RtSceneAnchor::capture(world);
         self.scene = if self.settings.is_empty() {
             None
         } else {
@@ -268,8 +270,13 @@ impl RenderFeature3d for ContactShadows {
         let pipeline = selected.pipeline;
         let backend = match selected.backend {
             Ok((instance_count, blas_count)) => {
-                uniform_data.caster[1..]
-                    .copy_from_slice(&view.raster_origin().to_array().map(f32::to_bits));
+                uniform_data.caster[1..].copy_from_slice(
+                    &self
+                        .anchor
+                        .relative(view.raster_origin())
+                        .to_array()
+                        .map(f32::to_bits),
+                );
                 SscsTracingBackend::HardwareRayQuery {
                     instance_count,
                     blas_count,

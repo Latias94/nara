@@ -237,7 +237,7 @@ fn mirrored_camera_keeps_single_sided_coverage_and_double_sided_normals() {
 
 #[test]
 #[ignore = "requires a Vulkan adapter"]
-fn orthographic_behind_to_front_rejects_velocity() {
+fn orthographic_velocity_uses_the_previous_near_plane() {
     let mut scene = Scene::new(MsaaSamples::Off, true, false);
     let id = scene.sprite;
     scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation = Vec3::new(-0.5, 0., 7.));
@@ -248,6 +248,17 @@ fn orthographic_behind_to_front_rejects_velocity() {
     assert_eq!(velocity, Vec2::ZERO);
     scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation.x = 0.25);
     assert!(scene.surfaces().1.x > 0.06);
+
+    // The same z=7 point is visible one unit behind the camera when near is negative.
+    let projection = nara_core::camera::rh::proj::directx::orthographic(-2., 2., -2., 2., 24., -2.);
+    let mut scene = Scene::with_projection(MsaaSamples::Off, true, false, Some(projection));
+    let id = scene.sprite;
+    scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation = Vec3::new(0., 0., 7.));
+    scene.frame();
+    scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation.x = 0.25);
+    let (_, velocity, mask) = scene.surfaces();
+    assert!(mask > 200);
+    assert!(velocity.abs_diff_eq(Vec2::X * 0.0625, 0.0002), "{velocity}");
 }
 
 #[test]
