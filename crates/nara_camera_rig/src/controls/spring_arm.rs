@@ -1,6 +1,6 @@
-use super::SpringArm3d;
 #[cfg(feature = "physics-3d")]
 use super::SpringArmSweep3d;
+use super::{SpringArm3d, arm_length_and_direction};
 use nara_core::{Quat, Vec3};
 #[cfg(feature = "physics-3d")]
 use nara_ecs::{
@@ -44,7 +44,12 @@ pub(super) struct ArmGoal {
 
 impl ArmGoal {
     pub(super) fn aim(target: Entity, pivot: Vec3, offset: Vec3) -> Self {
-        let yaw = offset.x.atan2(offset.z);
+        // At the vertical pole yaw is unconstrained, including for signed zero.
+        let yaw = if offset.x == 0. && offset.z == 0. {
+            0.
+        } else {
+            offset.x.atan2(offset.z)
+        };
         let pitch = offset.y.atan2(offset.x.hypot(offset.z));
         Self {
             target,
@@ -123,7 +128,7 @@ impl SpringArmState3d {
             rotation,
         } = goal;
         let target_pivot = target_position + settings.pivot_offset;
-        let rest_distance = offset.length();
+        let (rest_distance, _) = arm_length_and_direction(offset);
         if !target_pivot.is_finite()
             || !rest_distance.is_finite()
             || !settings.follow_damping.is_finite()
@@ -143,8 +148,9 @@ impl SpringArmState3d {
             .filter(|lag| lag.is_finite() && *lag >= 0.0)
         {
             let lag = pivot - target_pivot;
-            if lag.length_squared() > max_lag * max_lag {
-                pivot = target_pivot + lag.clamp_length_max(max_lag);
+            let (length, direction) = arm_length_and_direction(lag);
+            if length > max_lag {
+                pivot = target_pivot + direction * max_lag;
             }
         }
         #[cfg(feature = "physics-3d")]
@@ -184,11 +190,11 @@ impl SpringArmState3d {
 }
 
 fn eye_position(pivot: Vec3, offset: Vec3, distance: f32) -> Vec3 {
-    let length = offset.length();
-    if length > 0.0 {
-        pivot + offset * (distance / length)
+    let (length, direction) = arm_length_and_direction(offset);
+    if distance == length {
+        pivot + offset
     } else {
-        pivot
+        pivot + direction * distance
     }
 }
 
@@ -222,7 +228,7 @@ impl SpringArmPhysics<'_, '_> {
         pivot: Vec3,
         offset: Vec3,
     ) -> Option<f32> {
-        let rest_distance = offset.length();
+        let (rest_distance, _) = arm_length_and_direction(offset);
         let Some(physics) = self.world.as_deref() else {
             return Some(rest_distance);
         };
@@ -334,7 +340,7 @@ impl EyeSolver<'_, '_> {
         };
         let previous = previous.filter(|p| p.target == state.target);
         let offset = eye - state.pivot;
-        let requested = offset.length();
+        let (requested, _) = arm_length_and_direction(offset);
         if !requested.is_finite() {
             return EyeSolution::free(eye_position(state.pivot, state.offset, state.distance));
         }
@@ -389,5 +395,15 @@ impl EyeSolver<'_, '_> {
     pub fn resolve(&mut self, entity: Entity, eye: Vec3) -> Vec3 {
         let result = self.solve(entity, eye, None, 0.);
         self.commit(entity, result)
+    }
+}
+
+#[test]
+fn vertical_arm_has_a_unique_yaw_even_with_signed_zero() {
+    for y in [-1., 1.] {
+        let aim = |x, z| ArmGoal::aim(Entity::PLACEHOLDER, Vec3::ZERO, Vec3::new(x, y, z)).rotation;
+        let rotation = aim(0., 0.);
+        assert_eq!(rotation, aim(-0., -0.));
+        assert!((rotation * Vec3::Z).abs_diff_eq(Vec3::Y * y, 1e-6));
     }
 }

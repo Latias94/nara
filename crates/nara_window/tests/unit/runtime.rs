@@ -157,8 +157,8 @@ fn driver_rejects_a_missing_message_queue_before_publishing() {
     assert!(
         runtime
             .world()
-            .resource::<PendingWindowEvents>()
-            .0
+            .resource::<backend::BackendWindowHandles>()
+            .take_surface_events()
             .is_empty()
     );
     assert!(
@@ -586,4 +586,125 @@ fn keyboard_validates_host_reports_and_only_notifies_changed_window() {
             }
         ]
     );
+}
+
+#[test]
+fn reattachment_clears_occlusion_until_the_next_driver_edge() {
+    let mut runtime = observe_events(App::new());
+    let window_id = WindowId::PRIMARY;
+    let handles = runtime
+        .world()
+        .resource::<backend::BackendWindowHandles>()
+        .clone();
+    handles.insert(window_id, provider()).unwrap();
+    let occlude = |runtime: &mut RuntimeInstance| {
+        runtime
+            .with_driver_scope(|scope| {
+                push_window_driver_event(
+                    scope,
+                    WindowEvent::Occluded {
+                        window_id,
+                        occluded: true,
+                    },
+                )
+            })
+            .unwrap()
+            .output
+            .unwrap();
+    };
+    occlude(&mut runtime);
+    assert!(
+        runtime
+            .world()
+            .resource::<LifecycleStateMachine>()
+            .window(window_id)
+            .unwrap()
+            .occluded
+    );
+    handles.detach_surface(window_id).unwrap();
+    handles
+        .reattach_surface(window_id, provider(), WindowResolution::default())
+        .unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let machine = runtime.world().resource::<LifecycleStateMachine>();
+    let (source, lease) = handles.acquire_surface(window_id).unwrap().into_parts();
+    machine
+        .record(Fact::DeviceAvailable {
+            epoch: std::num::NonZeroU64::MIN,
+        })
+        .unwrap();
+    machine
+        .record(Fact::SurfaceBound {
+            stamp: lease.ready().unwrap().stamp,
+        })
+        .unwrap();
+    assert!(machine.can_acquire(window_id));
+    drop(source);
+    handles.detach_surface(window_id).unwrap();
+    handles
+        .reattach_surface(window_id, provider(), WindowResolution::default())
+        .unwrap();
+    occlude(&mut runtime);
+    runtime.drive(Duration::ZERO).unwrap();
+    assert!(
+        runtime
+            .world()
+            .resource::<LifecycleStateMachine>()
+            .window(window_id)
+            .unwrap()
+            .occluded
+    );
+    assert!(!handles.can_attach_surface(window_id));
+}
+
+#[test]
+fn driver_geometry_after_reattach_wins_before_first() {
+    let mut runtime = observe_events(App::new());
+    let window_id = WindowId::PRIMARY;
+    let handles = runtime
+        .world()
+        .resource::<backend::BackendWindowHandles>()
+        .clone();
+    handles.insert(window_id, provider()).unwrap();
+    handles.detach_surface(window_id).unwrap();
+    handles
+        .reattach_surface(window_id, provider(), WindowResolution::new(640, 480))
+        .unwrap();
+    let resolution = WindowResolution::new(1280, 720);
+    runtime
+        .with_driver_scope(|scope| {
+            push_window_driver_event(
+                scope,
+                WindowEvent::Resized {
+                    window_id,
+                    resolution,
+                },
+            )?;
+            push_window_driver_event(
+                scope,
+                WindowEvent::ScaleFactorChanged {
+                    window_id,
+                    scale_factor: 2.0,
+                },
+            )
+        })
+        .unwrap()
+        .output
+        .unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let expected = resolution.with_scale_factor(2.0);
+    assert_eq!(
+        handles.surface_lifecycle(window_id).unwrap().resolution,
+        expected
+    );
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                assert_eq!(
+                    world.query::<&Window>().single(world).unwrap().resolution,
+                    expected
+                );
+            })
+        })
+        .unwrap();
 }

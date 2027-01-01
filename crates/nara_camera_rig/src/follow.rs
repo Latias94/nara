@@ -65,6 +65,10 @@ impl CameraFollow {
             return target;
         }
         let half_zone = self.deadzone * 0.5;
+        let determinant = base.matrix2.determinant();
+        if !determinant.is_finite() || determinant == 0. {
+            return center;
+        }
         let delta = base.matrix2.inverse() * (target - center);
         let outside = delta - delta.clamp(-half_zone, half_zone);
         let goal = center + base.transform_vector2(outside);
@@ -73,13 +77,19 @@ impl CameraFollow {
 
     #[must_use]
     pub fn follow_weight(self, delta: f32) -> f32 {
-        if self.smooth_time.is_finite() && self.smooth_time > 0.0 {
-            -(-delta / self.smooth_time).exp_m1()
-        } else {
-            1.0
-        }
+        smoothing_weight(self.smooth_time, delta)
     }
 }
+
+fn smoothing_weight(smooth_time: f32, delta: f32) -> f32 {
+    if smooth_time.is_finite() && smooth_time > 0.0 {
+        -(-crate::finite_nonnegative(delta) / smooth_time).exp_m1()
+    } else {
+        // A disabled damper also snaps on zero-time presentation resamples.
+        1.0
+    }
+}
+
 /// Frames a group using the rig's follow smoothing for both the center and the zoom.
 #[derive(Debug, Clone, PartialEq, Component, Schema)]
 #[schema(
@@ -151,4 +161,20 @@ impl CameraFollow {
             ..Self::default()
         }
     }
+}
+
+#[test]
+fn follow_damping_and_singular_deadzone_are_bounded() {
+    let follow = CameraFollow::default()
+        .with_smooth_time(0.5)
+        .with_deadzone(Vec2::ONE);
+    for delta in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1., 0.] {
+        assert_eq!(follow.follow_weight(delta), 0.);
+    }
+    assert_eq!(follow.follow_weight(f32::MAX), 1.);
+    assert_eq!(CameraFollow::default().follow_weight(0.), 1.);
+    assert_eq!(
+        follow.tracking_goal(Affine2::from_scale(Vec2::ZERO), Vec2::ONE, Vec2::ZERO),
+        Vec2::ONE
+    );
 }

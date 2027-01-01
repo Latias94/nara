@@ -84,13 +84,25 @@ pub enum VolumeObserver {
 #[derive(Resource, Default, Clone, Debug)]
 pub struct ViewVolumeWeights {
     generation: u64,
-    views: HashMap<RenderViewId, (VolumeObserver, Vec<VolumeWeight>)>,
+    pass: u64,
+    views: HashMap<RenderViewId, ViewWeights>,
+}
+
+#[derive(Default, Clone, Debug)]
+struct ViewWeights {
+    pass: u64,
+    observer: VolumeObserver,
+    weights: Vec<VolumeWeight>,
 }
 
 impl ViewVolumeWeights {
     pub fn begin(&mut self, generation: u64) {
         self.generation = generation;
-        self.views.clear();
+        // The producer may resample the same generation more than once.
+        self.pass = self.pass.checked_add(1).unwrap_or_else(|| {
+            self.views.clear();
+            1
+        });
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -101,18 +113,78 @@ impl ViewVolumeWeights {
         observer: VolumeObserver,
         weights: Vec<VolumeWeight>,
     ) {
-        self.views.insert(id, (observer, weights));
+        self.views.insert(
+            id,
+            ViewWeights {
+                pass: self.pass,
+                observer,
+                weights,
+            },
+        );
+    }
+    /// Start writing one view, retaining its previous allocation.
+    pub fn buffer(&mut self, id: RenderViewId, observer: VolumeObserver) -> &mut Vec<VolumeWeight> {
+        let view = self.views.entry(id).or_default();
+        view.pass = self.pass;
+        view.observer = observer;
+        view.weights.clear();
+        &mut view.weights
+    }
+    /// Release buffers of views absent from this pass.
+    pub fn finish(&mut self) {
+        self.views.retain(|_, view| view.pass == self.pass);
     }
     pub fn get(&self, id: RenderViewId) -> &[VolumeWeight] {
-        let eye = match self.views.get(&id) {
-            Some((VolumeObserver::Inherit(parent), _)) => *parent,
-            _ => id,
+        let current = |id| self.views.get(&id).filter(|view| view.pass == self.pass);
+        let eye = match current(id) {
+            Some(ViewWeights {
+                observer: VolumeObserver::Inherit(parent),
+                ..
+            }) => current(*parent),
+            view => view,
         };
-        match self.views.get(&eye) {
-            Some((VolumeObserver::Eye { position, .. }, w)) if position.is_finite() => w,
+        match eye {
+            Some(ViewWeights {
+                observer: VolumeObserver::Eye { position, .. },
+                weights,
+                ..
+            }) if position.is_finite() => weights,
             _ => &[],
         }
     }
+}
+
+#[test]
+fn volume_buffers_survive_resampling_and_prune_vanished_views() {
+    let id = RenderViewId::try_acquire().unwrap();
+    let observer = VolumeObserver::Eye {
+        position: Vec3::ZERO,
+        exempt: false,
+    };
+    let hit = VolumeWeight {
+        entity: Entity::PLACEHOLDER,
+        priority: 1,
+        weight: 1.,
+    };
+    let mut out = ViewVolumeWeights::default();
+    out.begin(1);
+    let buf = out.buffer(id, observer);
+    buf.push(hit);
+    let allocation = (buf.as_ptr(), buf.capacity());
+    out.finish();
+    for generation in [2, 2] {
+        out.begin(generation);
+        assert!(out.get(id).is_empty());
+        let buf = out.buffer(id, observer);
+        assert!(buf.is_empty());
+        assert_eq!((buf.as_ptr(), buf.capacity()), allocation);
+        buf.push(hit);
+        out.finish();
+        assert_eq!(out.get(id), &[hit]);
+    }
+    out.begin(3);
+    out.finish();
+    assert!(out.views.is_empty());
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Resource)]

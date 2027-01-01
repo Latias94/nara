@@ -23,10 +23,6 @@ pub enum WindowSet {
 
 pub(crate) const MAX_PENDING_WINDOW_EVENTS: usize = 4_096;
 
-// Keep driver work queued until First, including across exact ticks that skip frame ingress.
-#[derive(Debug, Default, Resource)]
-struct PendingWindowEvents(Vec<WindowEvent>);
-
 #[derive(Debug, Default, Resource)]
 struct PendingSoftKeyboardInsetEvents(Vec<SoftKeyboardInsetEvent>);
 
@@ -240,6 +236,9 @@ pub fn apply_window_event(world: &mut World, event: &WindowEvent) {
     if !valid_event_geometry(event) {
         return;
     }
+    if let Some(handles) = world.get_resource::<backend::BackendWindowHandles>() {
+        let _ = handles.apply_event(event, None);
+    }
     let _ = update_surface_lifecycle(world, event);
     let window_id = event.window_id();
     if matches!(event, WindowEvent::CloseRequested { .. }) {
@@ -333,20 +332,6 @@ fn update_surface_lifecycle(
     ) {
         return Ok(());
     }
-    if let Some(handles) = world.get_resource::<backend::BackendWindowHandles>()
-        && let Some(current) = handles.surface_lifecycle(id)
-    {
-        match *event {
-            WindowEvent::Resized { resolution, .. } => {
-                handles.update_geometry(id, resolution)?;
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                handles.update_geometry(id, current.resolution.with_scale_factor(scale_factor))?;
-            }
-            WindowEvent::Occluded { occluded, .. } => handles.set_occluded(id, occluded),
-            _ => {}
-        }
-    }
     if matches!(event, WindowEvent::Created { .. })
         && let Some(m) = world.get_resource::<LifecycleStateMachine>()
         && !world
@@ -369,10 +354,16 @@ fn update_surface_lifecycle(
                 window: id,
                 focused,
             },
-            WindowEvent::Occluded { occluded, .. } => Fact::OcclusionChanged {
-                window: id,
-                occluded,
-            },
+            WindowEvent::Occluded { occluded, .. }
+                if !world
+                    .get_resource::<backend::BackendWindowHandles>()
+                    .is_some_and(|handles| handles.is_registered(id)) =>
+            {
+                Fact::OcclusionChanged {
+                    window: id,
+                    occluded,
+                }
+            }
             WindowEvent::Closed { .. } => Fact::WindowCloseCommitted {
                 window: id,
                 generation: state.generation,
@@ -393,7 +384,7 @@ pub fn sync_window_lifecycle(
         return Ok(());
     }
     let handles = world.get_resource::<backend::BackendWindowHandles>();
-    let native = handles.and_then(|h| h.window_generation(id));
+    let native = handles.and_then(|h| h.native_state(id));
     let metrics = handles.and_then(|h| h.viewport_metrics(id));
     if let Some(sample) = metrics {
         world
@@ -421,7 +412,7 @@ impl LifecycleStateMachine {
     fn sync_window(
         &mut self,
         window: WindowId,
-        native: Option<WindowGeneration>,
+        native: Option<(WindowGeneration, bool)>,
         sample: Option<crate::WindowViewportMetrics>,
     ) -> Result<(), crate::LifecycleError> {
         if matches!(
@@ -434,7 +425,7 @@ impl LifecycleStateMachine {
             self.record(Fact::ApplicationResumed)?;
         }
         let mut current = self.window(window);
-        if let (Some(old), Some(new)) = (current, native)
+        if let (Some(old), Some((new, _))) = (current, native)
             && old.generation != new
         {
             if old.generation.get() >= new.get() {
@@ -455,12 +446,17 @@ impl LifecycleStateMachine {
             state.generation
         } else {
             let generation = match native {
-                Some(g) => g,
+                Some((g, _)) => g,
                 None => WindowGeneration::allocate()?,
             };
             self.record(Fact::WindowCreated { window, generation })?;
             generation
         };
+        if let Some((_, occluded)) = native
+            && self.window(window).is_some_and(|w| w.occluded != occluded)
+        {
+            self.record(Fact::OcclusionChanged { window, occluded })?;
+        }
         if let Some(metrics) = sample {
             let previous = self.viewport(window);
             if previous == Some(metrics) {
@@ -521,11 +517,12 @@ pub fn push_window_driver_event(
         return Err(WindowDriverEventError::Unavailable(state));
     }
     scope.apply_command(move |world: &mut World| {
-        let pending = world.get_resource::<PendingWindowEvents>().ok_or(
-            RuntimeWorldAccessError::MissingResource {
-                type_name: std::any::type_name::<PendingWindowEvents>(),
-            },
-        )?;
+        let handles = world
+            .get_resource::<backend::BackendWindowHandles>()
+            .cloned()
+            .ok_or(RuntimeWorldAccessError::MissingResource {
+                type_name: std::any::type_name::<backend::BackendWindowHandles>(),
+            })?;
         if !world.contains_resource::<WindowEvents>() {
             return Err(RuntimeWorldAccessError::MissingResource {
                 type_name: std::any::type_name::<WindowEvents>(),
@@ -538,15 +535,13 @@ pub fn push_window_driver_event(
             }
             .into());
         }
-        if pending.0.len() >= MAX_PENDING_WINDOW_EVENTS {
-            return Err(WindowDriverEventError::CapacityExceeded);
+        // Observe any intervening reattachment before a new occlusion edge.
+        if matches!(event, WindowEvent::Occluded { .. }) && handles.is_registered(event.window_id())
+        {
+            sync_window_lifecycle(world, event.window_id())?;
         }
+        handles.apply_event(&event, Some(&mut world.resource_mut::<WindowEvents>()))?;
         update_surface_lifecycle(world, &event)?;
-        world
-            .resource_mut::<PendingWindowEvents>()
-            .0
-            .push(event.clone());
-        world.resource_mut::<WindowEvents>().record(event);
         Ok(())
     })
 }
@@ -670,7 +665,6 @@ impl Plugin for WindowPlugin {
             )?;
         app.init_resource::<WindowEvents>()?;
         app.init_resource::<crate::WindowViewportRegistry>()?;
-        app.init_resource::<PendingWindowEvents>()?;
         app.init_resource::<PendingSoftKeyboardInsetEvents>()?;
         app.init_resource::<WindowCloseRequests>()?;
         app.init_resource::<Monitors>()?;
@@ -721,17 +715,14 @@ fn publish_soft_keyboard_insets(
 fn apply_pending_window_events(
     handles: nara_ecs::Res<backend::BackendWindowHandles>,
     mut events: ResMut<WindowEvents>,
-    mut pending: ResMut<PendingWindowEvents>,
+    mut pending: nara_ecs::Local<Vec<WindowEvent>>,
     mut messages: ResMut<Messages<WindowEvent>>,
     mut close_requests: ResMut<WindowCloseRequests>,
     mut resize_sync: Option<ResMut<WindowResizeSync>>,
     mut windows: Query<&mut Window>,
 ) {
-    let surface_events = handles.take_surface_events();
-    for event in &surface_events {
-        events.record(event.clone());
-    }
-    for event in pending.0.drain(..).chain(surface_events) {
+    handles.take_pending_events(&mut events, &mut pending);
+    for event in pending.drain(..) {
         if matches!(event, WindowEvent::CloseRequested { .. }) {
             close_requests.request(event.window_id());
         }
@@ -775,11 +766,7 @@ fn sync_viewports(
     machine.set_frame_position(status.frame, status.fixed_tick);
     for window in &windows {
         let id = window.id;
-        machine.sync_window(
-            id,
-            handles.window_generation(id),
-            viewports.get(id).copied(),
-        )?;
+        machine.sync_window(id, handles.native_state(id), viewports.get(id).copied())?;
         if machine
             .window(id)
             .is_some_and(|w| !w.closing && w.focused != window.focused)

@@ -241,6 +241,19 @@ impl SpringArm3d {
     }
 }
 
+// Squaring a finite arm offset can exceed f32 even when its length fits.
+#[cfg(feature = "runtime")]
+pub(crate) fn arm_length_and_direction(offset: Vec3) -> (f32, Vec3) {
+    let wide = offset.as_dvec3();
+    let length = wide.length();
+    let direction = if length > 0.0 {
+        (wide / length).as_vec3()
+    } else {
+        Vec3::ZERO
+    };
+    (length as f32, direction)
+}
+
 mod fly;
 mod telephoto;
 pub use fly::*;

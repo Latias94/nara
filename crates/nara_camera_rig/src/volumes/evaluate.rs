@@ -20,6 +20,25 @@ pub struct VolumeCandidate {
     pub pose: Affine3A,
 }
 impl VolumeCandidate {
+    fn order_key(&self) -> (Reverse<i32>, EntityOrderKey, u64) {
+        (
+            Reverse(self.volume.priority),
+            self.order,
+            self.entity.to_bits(),
+        )
+    }
+
+    fn sample(&self, point: Vec3, domain: bool) -> Option<VolumeWeight> {
+        if self.exempt != domain {
+            return None;
+        }
+        Some(VolumeWeight {
+            entity: self.entity,
+            priority: self.volume.priority,
+            weight: self.weight(point)?,
+        })
+    }
+
     fn weight(&self, point: Vec3) -> Option<f32> {
         let v = self.volume;
         if !v.enabled || !self.pose.is_finite() || v.validate_schema().is_err() {
@@ -87,15 +106,10 @@ pub fn evaluate_volumes(
     }
     let mut hits: Vec<_> = candidates
         .iter()
-        .filter(|c| c.exempt == domain)
-        .filter_map(|c| Some((c, c.weight(point)?)))
+        .filter_map(|c| Some((c.order_key(), c.sample(point, domain)?)))
         .collect();
-    hits.sort_unstable_by_key(|(c, _)| (Reverse(c.volume.priority), c.order, c.entity.to_bits()));
-    out.extend(hits.into_iter().map(|(c, weight)| VolumeWeight {
-        entity: c.entity,
-        priority: c.volume.priority,
-        weight,
-    }));
+    hits.sort_unstable_by_key(|(key, hit)| (*key, Reverse(hit.weight.to_bits())));
+    out.extend(hits.into_iter().map(|(_, hit)| hit));
 }
 
 type VolumeRow = (
@@ -143,6 +157,7 @@ pub(crate) fn publish_weights(
 ) {
     let Some(frame) = frame else {
         out.begin(0);
+        out.finish();
         observers.0.clear();
         return;
     };
@@ -152,6 +167,8 @@ pub(crate) fn publish_weights(
     }
     out.begin(frame.generation);
     candidates.collect_into(&mut scratch);
+    // One candidate per entity. Filtering preserves this total order for every eye.
+    scratch.sort_unstable_by_key(VolumeCandidate::order_key);
     for &(id, entity) in &frame.cameras {
         let observer = observers.0.get(&id).copied().unwrap_or_else(|| {
             let Ok((_, identity, global)) = cameras.get(entity) else {
@@ -165,11 +182,35 @@ pub(crate) fn publish_weights(
                 exempt: roots.is_exempt(entity),
             }
         });
-        let mut weights = Vec::new();
-        if let VolumeObserver::Eye { position, exempt } = observer {
-            evaluate_volumes(position, exempt, &scratch, &mut weights)
+        let weights = out.buffer(id, observer);
+        if let VolumeObserver::Eye { position, exempt } = observer
+            && position.is_finite()
+        {
+            weights.extend(scratch.iter().filter_map(|c| c.sample(position, exempt)));
         }
-        out.insert(id, observer, weights);
     }
+    out.finish();
     observers.0.clear();
+}
+
+#[test]
+fn duplicate_public_candidates_are_ordered_by_weight_after_identity() {
+    let entity = Entity::PLACEHOLDER;
+    let a = VolumeCandidate {
+        entity,
+        order: EntityOrderKey::new(entity, None),
+        exempt: false,
+        volume: AtmosphereVolume::default(),
+        pose: Affine3A::IDENTITY,
+    };
+    let b = VolumeCandidate {
+        pose: Affine3A::from_translation(Vec3::X * 1.5),
+        ..a
+    };
+    for candidates in [[a, b], [b, a]] {
+        let mut out = Vec::new();
+        evaluate_volumes(Vec3::ZERO, false, &candidates, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].weight, out[1].weight), (1., 0.5));
+    }
 }

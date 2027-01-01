@@ -432,34 +432,45 @@ impl CameraBounds {
                 rotation,
                 half_extents,
             } => {
-                let q = rotation.conjugate() * (eye - *center);
-                return *center + *rotation * q.clamp(-*half_extents, *half_extents);
+                // The relative coordinate can exceed f32 even when both endpoints
+                // and the constrained eye are representable.
+                let center = center.as_dvec3();
+                let rotation = rotation.as_dquat().normalize();
+                let half = half_extents.as_dvec3();
+                let q = rotation.conjugate() * (eye.as_dvec3() - center);
+                return (center + rotation * q.clamp(-half, half)).as_vec3();
             }
         };
         Vec3::new(point.x, eye.y, point.y)
     }
     /// Intersect the sweep-safe prefix of the ray with the permitted eye interval.
     pub(crate) fn arm(&self, pivot: Vec3, offset: Vec3, safe: f32, desired: f32) -> (f32, bool) {
-        let len = offset.length();
-        let dir = offset.normalize_or_zero();
+        let (len, dir) = crate::controls::arm_length_and_direction(offset);
         let safe = safe.clamp(0., len);
         let mut range = (0., f64::from(safe));
-        let mut plane = |n: Vec3, point: Vec3| {
+        let mut plane = |n: Vec3, point: Vec3, extent: f64| {
             clip(
                 &mut range,
                 n.as_dvec3().dot(dir.as_dvec3()),
-                n.as_dvec3().dot(point.as_dvec3() - pivot.as_dvec3()),
+                n.as_dvec3().dot(point.as_dvec3() - pivot.as_dvec3()) + extent,
             )
         };
         let xz = |v: Vec2| Vec3::new(v.x, 0., v.y);
         let valid = match self {
             Self::Rect { min, max } => [Vec3::X, Vec3::Z]
                 .into_iter()
-                .all(|n| plane(n, xz(*max)) && plane(-n, xz(*min))),
-            Self::Convex { vertices: v } => v
-                .iter()
-                .zip(v.iter().cycle().skip(1))
-                .all(|(&a, &b)| plane(xz(-(b - a).perp()), xz(a))),
+                .all(|n| plane(n, xz(*max), 0.) && plane(-n, xz(*min), 0.)),
+            Self::Convex { vertices: v } => {
+                let pivot = pivot.as_dvec3();
+                let dir = dir.as_dvec3();
+                v.iter().zip(v.iter().cycle().skip(1)).all(|(&a, &b)| {
+                    // Widen before subtraction, just as in hull preparation.
+                    let a = xz(a).as_dvec3();
+                    let edge = xz(b).as_dvec3() - a;
+                    let normal = Vec3::Y.as_dvec3().cross(edge);
+                    clip(&mut range, normal.dot(dir), normal.dot(a - pivot))
+                })
+            }
             Self::Obb {
                 center,
                 half_extents,
@@ -469,13 +480,17 @@ impl CameraBounds {
                 .zip(half_extents.to_array())
                 .all(|(axis, h)| {
                     let n = *rotation * axis;
-                    plane(n, *center + n * h) && plane(-n, *center - n * h)
+                    plane(n, *center, f64::from(h)) && plane(-n, *center, f64::from(h))
                 }),
         };
         if valid {
             return (f64::from(desired).clamp(range.0, range.1) as f32, false);
         }
-        let distance = |p: Vec3| self.project_eye(p).distance_squared(p);
+        let distance = |p: Vec3| {
+            self.project_eye(p)
+                .as_dvec3()
+                .distance_squared(p.as_dvec3())
+        };
         (
             if distance(pivot + dir * safe) < distance(pivot) {
                 safe
@@ -530,4 +545,31 @@ fn cached_full_hull_matches_projection_search() {
             small
         );
     }
+}
+
+#[test]
+fn wide_finite_bounds_do_not_overflow_before_clipping() {
+    let bounds = CameraBounds::Convex {
+        vertices: vec![
+            Vec2::new(-f32::MAX, -1.),
+            Vec2::new(f32::MAX, -1.),
+            Vec2::new(f32::MAX, 1.),
+            Vec2::new(-f32::MAX, 1.),
+        ],
+    };
+    assert_eq!(bounds.arm(Vec3::ZERO, Vec3::Z * 4., 4., 4.), (1., false));
+    let center = Vec3::X * f32::MAX;
+    let bounds = CameraBounds::Obb {
+        center,
+        half_extents: Vec3::ONE,
+        rotation: nara_core::Quat::IDENTITY,
+    };
+    assert_eq!(bounds.project_eye(-center), center);
+    // Adding the half extent to the center in f32 would collapse both planes.
+    assert_eq!(bounds.arm(center, Vec3::X * 4., 4., 4.), (1., false));
+    let point = CameraBounds::Rect {
+        min: Vec2::ZERO,
+        max: Vec2::ZERO,
+    };
+    assert_eq!(point.arm(Vec3::ZERO, Vec3::ZERO, 0., 0.), (0., false));
 }
