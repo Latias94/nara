@@ -20,9 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use handshake::{
-    TOKEN_BYTES, TOKEN_LINE_BYTES, accept_peer, authenticate_host, read_token, zeroize_bytes,
-};
+use crate::local_ipc::ZeroizingArray;
+use handshake::{TOKEN_BYTES, TOKEN_LINE_BYTES, accept_peer, authenticate_host, read_token};
 use lanes::{Lane, Lanes, ORDER_CAPACITY};
 
 pub use launch::{
@@ -96,7 +95,7 @@ pub fn new_session_epoch() -> io::Result<u64> {
 /// Owns a fresh loopback listener until exactly one peer authenticates.
 pub struct DevChannelHost {
     address: SocketAddr,
-    token: Option<[u8; TOKEN_BYTES]>,
+    token: Option<Arc<ZeroizingArray<TOKEN_BYTES>>>,
     accepted: Receiver<io::Result<DevChannelClient>>,
     accept_worker: Option<Worker>,
     cancel_accept: Arc<AtomicBool>,
@@ -109,13 +108,14 @@ impl DevChannelHost {
     pub fn bind() -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
-        let mut token = [0; TOKEN_BYTES];
-        getrandom::fill(&mut token).map_err(io::Error::other)?;
+        let mut token = Arc::new(ZeroizingArray::new([0; TOKEN_BYTES]));
+        getrandom::fill(Arc::get_mut(&mut token).unwrap().as_mut_slice())
+            .map_err(io::Error::other)?;
         listener.set_nonblocking(true)?;
         let (notify, accepted) = mpsc::sync_channel(1);
         let cancel_accept = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel_accept);
-        let accept_token = crate::local_ipc::ZeroizingArray::new(token);
+        let accept_token = Arc::clone(&token);
         let accept_worker = Worker::spawn("nara-dev-accept", move || {
             let result = accept_peer(listener, &accept_token, &cancelled)
                 .and_then(DevChannelClient::from_stream);
@@ -142,16 +142,14 @@ impl DevChannelHost {
     /// Pass the owned pipe writer so it closes when this call returns.
     pub fn write_bootstrap(&mut self, mut output: impl Write) -> io::Result<()> {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut token = self.token.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        let mut line = [b'\n'; TOKEN_LINE_BYTES];
+        let token = self.token.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut line = ZeroizingArray::new([b'\n'; TOKEN_LINE_BYTES]);
         for (byte, pair) in token.iter().zip(line.as_chunks_mut::<2>().0.iter_mut()) {
             pair[0] = HEX[(byte >> 4) as usize];
             pair[1] = HEX[(byte & 15) as usize];
         }
-        let result = output.write_all(&line).and_then(|()| output.flush());
-        zeroize_bytes(&mut token);
-        zeroize_bytes(&mut line);
-        result
+        output.write_all(&*line)?;
+        output.flush()
     }
 
     /// Session requests that cannot be admitted get a local busy receipt. One
@@ -228,9 +226,6 @@ impl DevChannelHost {
 
 impl Drop for DevChannelHost {
     fn drop(&mut self) {
-        if let Some(mut token) = self.token.take() {
-            zeroize_bytes(&mut token);
-        }
         self.cancel_accept.store(true, Ordering::Release);
         Worker::stop([self.accept_worker.take()]);
     }
@@ -302,14 +297,11 @@ impl DevChannelClient {
     /// Reads one bounded token line and mutually authenticates a loopback connection.
     pub fn connect(address: SocketAddr, bootstrap: impl Read) -> io::Result<Self> {
         check_loopback(address)?;
-        let mut token = read_token(bootstrap)?;
-        let result = (|| {
-            let mut stream = TcpStream::connect_timeout(&address, WRITE_TIMEOUT)?;
-            authenticate_host(&mut stream, &token)?;
-            Self::from_stream(stream)
-        })();
-        zeroize_bytes(&mut token);
-        result
+        let token = read_token(bootstrap)?;
+        let mut stream = TcpStream::connect_timeout(&address, WRITE_TIMEOUT)?;
+        authenticate_host(&mut stream, &token)?;
+        drop(token);
+        Self::from_stream(stream)
     }
 
     pub fn sender(&self) -> &DevChannelSender {
@@ -424,14 +416,15 @@ impl DevChannelClient {
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let mut input = stream.try_clone()?;
         let mut output = stream.try_clone()?;
+        let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY + 1);
         let link = Arc::new(Link {
+            wake_writer: order.clone(),
             stream,
             closed: AtomicBool::new(false),
             #[cfg(test)]
             before_enqueue: Mutex::default(),
         });
         let (send, send_queue) = lanes::channels();
-        let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
         let (recv_queue, incoming) = lanes::channels();
         let read_error = Arc::new(Mutex::new(None));
         let dropped_non_control = Arc::new(DropMeters::default());
@@ -590,6 +583,7 @@ impl Drop for CloseOnExit<'_> {
 }
 
 struct Link {
+    wake_writer: SyncSender<Option<Lane>>,
     stream: TcpStream,
     closed: AtomicBool,
     #[cfg(test)]
@@ -599,6 +593,8 @@ struct Link {
 impl Link {
     fn close(&self) {
         if !self.closed.swap(true, Ordering::Release) {
+            // One slot is reserved for shutdown even if all data lanes are full.
+            let _ = self.wake_writer.try_send(None);
             let _ = self.stream.shutdown(Shutdown::Both);
         }
     }
@@ -618,7 +614,7 @@ struct SendQueue {
     credits: Credits,
     sequence: u64,
     queue: Lanes<SyncSender<Outgoing>>,
-    order: SyncSender<Lane>,
+    order: SyncSender<Option<Lane>>,
 }
 
 impl SendQueue {
@@ -636,7 +632,9 @@ impl SendQueue {
                 TrySendError::Full(message) => QueueError::Full(message),
                 TrySendError::Disconnected(_) => QueueError::Closed,
             })?;
-        self.order.try_send(lane).map_err(|_| QueueError::Closed)
+        self.order
+            .try_send(Some(lane))
+            .map_err(|_| QueueError::Closed)
     }
 }
 
@@ -653,15 +651,11 @@ enum Outgoing {
 fn write_outgoing(
     stream: &mut TcpStream,
     outgoing: &Lanes<Receiver<Outgoing>>,
-    order: Receiver<Lane>,
+    order: Receiver<Option<Lane>>,
     link: &Link,
 ) {
     while !link.closed.load(Ordering::Acquire) {
-        let lane = match order.recv_timeout(POLL_INTERVAL) {
-            Ok(lane) => lane,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
+        let Ok(Some(lane)) = order.recv() else { break };
         match outgoing.get(lane).try_recv() {
             Ok(Outgoing::Frame(frame)) => {
                 if frame.write(stream).is_err() {

@@ -232,7 +232,12 @@ fn hitch_gate_requires_all_domains_on_every_frame() {
         fixed_sim_ns: Disabled,
         ..valid
     };
-    assert!(HitchAttribution::classify(&missing_fixed, [5; 4]).is_none());
+    assert_eq!(
+        HitchAttribution::classify(&missing_fixed, [5; 4])
+            .unwrap()
+            .primary,
+        HitchClass::CpuWork
+    );
     assert_eq!(
         HitchAttribution::classify(&valid, [5; 4]).unwrap().primary,
         HitchClass::CpuWork
@@ -292,4 +297,192 @@ fn allocator_throttle_rejects_future_or_foreign_reports() {
     assert_eq!(sample.age(7, 129), Some(29));
     assert_eq!(sample.age(7, 130), None);
     assert_eq!(sample.age(8, 100), None);
+}
+
+#[test]
+fn drain_preserves_live_guards_across_rotations() {
+    let pool = SpanRecorder::default();
+    let barrier = std::sync::Barrier::new(2);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut collect = |r: SpanRecord| {
+        assert_eq!(r.frame_sequence, u64::from(r.name_id));
+        assert_eq!(r.context_id, !r.name_id);
+        assert!(seen.insert(r.name_id));
+    };
+    let begin = |n: u32| {
+        pool.begin(
+            SpanRecord {
+                name_id: n,
+                frame_sequence: n.into(),
+                context_id: !n,
+                ..Default::default()
+            },
+            || 1,
+        )
+        .unwrap()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let held = begin(0);
+            barrier.wait();
+            barrier.wait();
+            drop(held);
+            for i in 1..=2048 {
+                drop(begin(i));
+            }
+        });
+        barrier.wait();
+        for n in 2049..=2052 {
+            pool.drain(&mut collect);
+            drop(begin(n));
+        }
+        barrier.wait();
+        for _ in 0..16 {
+            pool.drain(&mut collect);
+        }
+    });
+    pool.drain(&mut collect);
+    assert_eq!(seen.len(), 2053);
+}
+
+#[test]
+fn interleaved_recorders_reuse_chunks_and_remove_non_top_parents() {
+    let a = SpanRecorder::default();
+    let b = SpanRecorder::default();
+    let start = |pool: &SpanRecorder| pool.begin(Default::default(), || 1).unwrap().span_id();
+    for i in 1..=2048 {
+        assert_eq!(start(&a), i);
+        assert_eq!(start(&b), i);
+    }
+    let first = a.begin(Default::default(), || 1).unwrap();
+    let other = b.begin(Default::default(), || 1).unwrap();
+    let second = a.begin(Default::default(), || 1).unwrap();
+    drop(first);
+    start(&a);
+    drop(second);
+    start(&a);
+    start(&b);
+    drop(other);
+    let mut parents = Vec::new();
+    a.drain(|r| {
+        if r.span_id > 2048 {
+            parents.push(r.parent_id);
+        }
+    });
+    assert_eq!(parents, [0, 2049, 2050, 0]);
+    b.drain(|r| {
+        if r.span_id == 2050 {
+            assert_eq!(r.parent_id, 2049);
+        }
+    });
+}
+
+#[test]
+fn trace_phase_is_a_json_string() {
+    for (ph, escaped) in [
+        ('"', r#"\""#),
+        ('\\', r"\\"),
+        ('\n', r"\n"),
+        ('\0', r"\u0000"),
+    ] {
+        let mut bytes = Vec::new();
+        let mut out = ChromeTrace::new(&mut bytes).unwrap();
+        out.consume(&TraceEvent {
+            name: String::new(),
+            cat: String::new(),
+            ph,
+            pid: 0,
+            tid: 0,
+            ts: 0,
+            dur: None,
+            args: vec![],
+        })
+        .unwrap();
+        out.finish().unwrap();
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains(&format!(r#""ph":"{escaped}""#))
+        );
+    }
+}
+
+#[test]
+fn missing_fixed_sim_does_not_hide_cpu_hitch() {
+    let f = FrameSample {
+        cpu_work_ns: Measurement::Measured(25),
+        gpu_ns: Measurement::Measured(5),
+        ..Default::default()
+    };
+    assert_eq!(
+        HitchAttribution::classify(&f, [10; 4]).unwrap().primary,
+        HitchClass::CpuWork
+    );
+}
+
+#[test]
+fn device_max_is_independent_until_session_close() {
+    let mut epochs = GpuEpochs::default();
+    assert!(epochs.admit((1, u64::MAX), 4));
+    assert!(epochs.admit((1, 1), 4));
+    epochs.retire((1, u64::MAX));
+    assert!(epochs.retired((1, u64::MAX)));
+    assert!(!epochs.retired((1, 1)));
+    epochs.retire_session(1);
+    assert!(epochs.retired((1, 1)));
+    assert!(epochs.retired((1, 2)));
+}
+
+#[test]
+fn pacing_rejects_zero_and_pressure_events_can_reenter() {
+    let mut h = EngineHealthSnapshot::default();
+    h.set_pacing(3, 0);
+    assert_eq!(
+        h.frame_limit,
+        Measurement::Unavailable(ReasonCode::InvalidSample)
+    );
+    assert_eq!(h.frames_in_flight, Measurement::Measured(3));
+    let cursor = PressureCursor::default();
+    let observed = cursor.observe(1, None, |_| {
+        assert_eq!(cursor.observe(1, None, |_| (2, Some(9))), Some(9));
+        (1, Some(5))
+    });
+    assert_eq!(observed, Some(9));
+    cursor.observe(1, None, |last| {
+        assert_eq!(last, 2);
+        (last, None)
+    });
+}
+
+#[cfg(feature = "chrome")]
+#[test]
+fn health_budget_deserialization_checks_scale() {
+    for n in [0, 1, 10000, 10001] {
+        let result =
+            serde_json::from_value::<HealthBudget>(serde_json::json!({"min_drs_scale_bps":n}));
+        assert_eq!(result.is_ok(), (1..=10000).contains(&n));
+    }
+}
+
+#[test]
+fn one_long_lived_guard_does_not_exhaust_the_other_slab() {
+    let recorder = SpanRecorder::default();
+    let held = recorder.begin(Default::default(), || 0).unwrap();
+    recorder.drain(|_| panic!("unfinished span"));
+    for _ in 0..16 {
+        for _ in 0..10_000 {
+            drop(recorder.begin(Default::default(), || 1).unwrap());
+        }
+        let mut count = 0;
+        recorder.drain(|span| {
+            assert_eq!(span.parent_id, 0);
+            count += 1;
+        });
+        assert_eq!(count, 10_000);
+    }
+    drop(held);
+    let mut final_records = Vec::new();
+    recorder.drain(|span| final_records.push(span));
+    assert_eq!(final_records.len(), 1);
+    assert_eq!(final_records[0].start_ns, 0);
 }

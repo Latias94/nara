@@ -1,6 +1,6 @@
 use super::{
-    DevEventEnvelope, MAX_SESSION_RPC_REQUEST_BYTES, MAX_SESSION_RPC_RESPONSE_BYTES,
-    SessionRpcRequest, SessionRpcResponse,
+    DevEventEnvelope, MAX_EVENT_DATA_BYTES, MAX_SESSION_RPC_REQUEST_BYTES,
+    MAX_SESSION_RPC_RESPONSE_BYTES, SessionRpcRequest, SessionRpcResponse,
 };
 use crate::dev_channel::{
     DevChannelFrame, DevFrameEncoding, DevFrameKind, TOPIC_EVENTS, TOPIC_SESSION_RPC,
@@ -86,6 +86,7 @@ pub fn decode_response(frame: &DevChannelFrame) -> io::Result<SessionRpcResponse
 pub fn encode_event(event: &DevEventEnvelope) -> io::Result<DevChannelFrame> {
     let payload = serde_json::to_vec(event)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    check_event_size(&payload)?;
     Ok(DevChannelFrame::event(
         TOPIC_EVENTS,
         DevFrameEncoding::Json,
@@ -103,6 +104,39 @@ pub fn decode_event(frame: &DevChannelFrame) -> io::Result<DevEventEnvelope> {
             "expected a session event JSON frame",
         ));
     }
+    check_event_size(&frame.payload)?;
     serde_json::from_slice(&frame.payload)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn check_event_size(payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_EVENT_DATA_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session event exceeds size limit",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn session_event_limit_includes_json_overhead() {
+    let mut event: DevEventEnvelope = serde_json::from_value(
+        serde_json::json!({"level":"info","channel":"runtime","message":""}),
+    )
+    .unwrap();
+    let overhead = encode_event(&event).unwrap().payload.len();
+    event.message = "x".repeat(MAX_EVENT_DATA_BYTES - overhead);
+    let mut frame = encode_event(&event).unwrap();
+    assert_eq!(decode_event(&frame).unwrap(), event);
+    event.message.push('x');
+    assert_eq!(
+        encode_event(&event).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    frame.payload.push(b' ');
+    assert_eq!(
+        decode_event(&frame).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

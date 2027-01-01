@@ -50,6 +50,7 @@ pub struct VisualDiffReport {
     pub mae: f64,
     pub rmse: f64,
     /// A perfect match has infinite PSNR, encoded as JSON null.
+    /// Negative infinity uses the string "-inf". NaN is invalid.
     #[serde(with = "psnr")]
     pub psnr_db: f64,
     pub ssim: f64,
@@ -65,14 +66,37 @@ mod psnr {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(db: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-        if db.is_infinite() {
-            serializer.serialize_none()
-        } else {
-            serializer.serialize_some(db)
+        match *db {
+            f64::INFINITY => serializer.serialize_none(),
+            f64::NEG_INFINITY => serializer.serialize_str("-inf"),
+            n if n.is_nan() => Err(serde::ser::Error::custom("invalid NaN PSNR")),
+            n => serializer.serialize_f64(n),
         }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-        Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Db {
+            Number(f64),
+            Special(String),
+        }
+        match Option::<Db>::deserialize(deserializer)? {
+            None => Ok(f64::INFINITY),
+            Some(Db::Number(n)) if n.is_finite() => Ok(n),
+            Some(Db::Special(s)) if s == "-inf" => Ok(f64::NEG_INFINITY),
+            _ => Err(serde::de::Error::custom("invalid PSNR")),
+        }
     }
+}
+
+#[test]
+fn psnr_preserves_infinity_sign() {
+    #[derive(Serialize, Deserialize)]
+    struct Db(#[serde(with = "psnr")] f64);
+    for db in [f64::INFINITY, f64::NEG_INFINITY, 42.5] {
+        let json = serde_json::to_string(&Db(db)).unwrap();
+        assert_eq!(serde_json::from_str::<Db>(&json).unwrap().0, db);
+    }
+    assert!(serde_json::to_string(&Db(f64::NAN)).is_err());
 }

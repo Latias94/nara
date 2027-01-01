@@ -40,7 +40,6 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     let Fields::Named(fields) = data.fields else {
         return Err(Error::new(ident.span(), "UiBindable requires named fields"));
     };
-    let binding = binding_path()?;
     let mut generics = input.generics;
     let mut names = Vec::new();
     let mut members = Vec::new();
@@ -74,7 +73,12 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         let name =
             rename.unwrap_or_else(|| LitStr::new(&member.unraw().to_string(), member.span()));
         let segment = name.value();
-        if segment.is_empty() || segment.contains('.') || segment.chars().any(char::is_whitespace) {
+        if segment.is_empty()
+            || segment.contains('.')
+            || segment
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
             return Err(Error::new(
                 name.span(),
                 "expected one nonempty UI path segment",
@@ -83,16 +87,18 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         if !seen.insert(segment) {
             return Err(Error::new(name.span(), "duplicate UI field name"));
         }
-        let ty = field.ty;
+        names.push(name);
+        members.push(member);
+        types.push(field.ty);
+    }
+
+    let binding = binding_path()?;
+    for ty in &types {
         generics
             .make_where_clause()
             .predicates
             .push(parse_quote_spanned!(ty.span()=> #ty: #binding::UiField));
-        names.push(name);
-        members.push(member);
-        types.push(ty);
     }
-
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let [fields, field, value, name, child] = [
         "__nara_fields",
@@ -165,6 +171,22 @@ fn binding_path() -> Result<Tokens> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_controls_in_renamed_fields() {
+        for name in ["a\0b", "a\x1fb", "a\x7fb"] {
+            let input = syn::parse_quote!(
+                struct Hud {
+                    #[ui(rename = #name)]
+                    field: i32,
+                }
+            );
+            assert_eq!(
+                expand(input).unwrap_err().to_string(),
+                "expected one nonempty UI path segment"
+            );
+        }
+    }
 
     #[test]
     fn rejects_container_attributes_before_resolving_the_runtime() {
