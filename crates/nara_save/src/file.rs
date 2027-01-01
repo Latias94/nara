@@ -35,8 +35,7 @@ pub struct FileSaveBackend {
     directory: PathBuf,
     role: Option<SaveSlotKey>,
     pub(super) app_directory: Option<PathBuf>,
-    #[cfg(unix)]
-    storage_root: PathBuf,
+    storage_root: Option<PathBuf>,
     #[cfg(all(test, unix))]
     pub(super) sync_fault: Option<SyncFault>,
     #[cfg(all(test, unix))]
@@ -133,7 +132,8 @@ impl FilePause {
 }
 
 impl SaveStore<FileSaveBackend> {
-    /// Uses the desktop platform's per-user data directory for the given application ID.
+    /// Uses the desktop platform's existing per-user data directory as the durable
+    /// root. The first write can create the application and save directories.
     ///
     /// IDs are case-insensitive and may contain ASCII letters, digits, underscores, hyphens,
     /// and interior dots.
@@ -150,35 +150,32 @@ impl SaveStore<FileSaveBackend> {
         let app_directory = nara_core::paths::user_data_dir()
             .ok_or(SaveError::UserDataDirectoryUnavailable)?
             .join(app_id);
-        Ok(Self::for_app_directory(app_directory, role))
+        Self::for_app_directory(app_directory, role)
     }
 
-    fn for_app_directory(app_directory: PathBuf, role: SaveSlotKey) -> Self {
+    fn for_app_directory(app_directory: PathBuf, role: SaveSlotKey) -> Result<Self, SaveError> {
         let role = (role.as_str() != "game").then_some(role);
         let mut directory = app_directory.join("saves");
         if let Some(role) = &role {
             directory = directory.join("roles").join(role.as_str());
         }
-        Self::with_backend(FileSaveBackend {
-            directory,
-            role,
-            #[cfg(unix)]
-            storage_root: storage_root(parent_directory(&app_directory)),
-            limits: crate::SaveLimits::default(),
-            last_unconfirmed: Default::default(),
-            app_directory: Some(app_directory),
-            #[cfg(all(test, unix))]
-            sync_fault: None,
-            #[cfg(all(test, unix))]
-            create_pause: None,
-            #[cfg(test)]
-            read_pause: None,
-            #[cfg(test)]
-            fault: None,
-        })
+        let mut backend =
+            FileSaveBackend::in_dir_under(parent_directory(&app_directory), directory)?;
+        backend.role = role;
+        backend.app_directory = Some(app_directory);
+        Ok(Self::with_backend(backend))
+    }
+
+    /// Uses an existing, durable root shared by all writers. See [`FileSaveBackend::in_dir_under`].
+    pub fn in_dir_under(
+        storage_root: impl AsRef<Path>,
+        directory: impl Into<PathBuf>,
+    ) -> Result<Self, SaveError> {
+        FileSaveBackend::in_dir_under(storage_root, directory).map(Self::with_backend)
     }
 
     /// Uses a caller-supplied directory, creating it when the first save is written.
+    /// For concurrent creation of ancestors use [`Self::in_dir_under`].
     #[must_use]
     pub fn in_dir(path: impl Into<PathBuf>) -> Self {
         Self::with_backend(FileSaveBackend::in_dir(path))
@@ -186,12 +183,42 @@ impl SaveStore<FileSaveBackend> {
 }
 
 impl FileSaveBackend {
+    /// All writers creating a nested hierarchy must name the same already-durable root.
+    /// Pass the full directory path including the root. Keep the root and ancestors
+    /// under caller control for the lifetime of the backend.
+    pub fn in_dir_under(
+        storage_root: impl AsRef<Path>,
+        directory: impl Into<PathBuf>,
+    ) -> Result<Self, SaveError> {
+        let root = storage_root.as_ref();
+        let directory: PathBuf = directory.into().components().collect();
+        let relative = directory
+            .strip_prefix(root)
+            .map_err(|_| SaveError::UnsafePath(directory.clone()))?;
+        if relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(SaveError::UnsafePath(directory));
+        }
+        open_directory(root)?;
+        Ok(Self::new(directory, Some(root.to_owned())))
+    }
+
+    /// Assumes the nearest existing parent is already durable. When another writer
+    /// may be creating those parents, use [`Self::in_dir_under`] with a shared root.
     #[must_use]
     pub fn in_dir(path: impl Into<PathBuf>) -> Self {
         let directory: PathBuf = path.into().components().collect();
+        Self::new(directory, None)
+    }
+
+    fn new(directory: PathBuf, storage_root: Option<PathBuf>) -> Self {
         Self {
             #[cfg(unix)]
-            storage_root: storage_root(&directory),
+            storage_root: Some(storage_root.unwrap_or_else(|| assumed_durable_parent(&directory))),
+            #[cfg(not(unix))]
+            storage_root,
             directory,
             limits: crate::SaveLimits::default(),
             last_unconfirmed: Default::default(),
@@ -239,6 +266,7 @@ impl FileSaveBackend {
                 // this prefix, so an unavailable drive root never falls back to it.
                 open_or_create_directory(
                     &Path::new(".").join(path),
+                    self.storage_root.as_deref(),
                     #[cfg(all(test, unix))]
                     self.create_pause.as_ref(),
                 )
@@ -272,9 +300,13 @@ impl FileSaveBackend {
         use nara_core::fs::CanonicalPath;
         let absolute =
             CanonicalPath::resolve_existing(path).map_err(|error| path_error(path, error))?;
-        let root = CanonicalPath::resolve_existing(&self.storage_root)
-            .map_err(|error| path_error(&self.storage_root, error))?;
-        if !root.contains(&absolute) || root.same_as(&absolute) {
+        let storage_root = self.storage_root.as_deref().expect("Unix storage root");
+        let root = CanonicalPath::resolve_existing(storage_root)
+            .map_err(|error| path_error(storage_root, error))?;
+        if !root.contains(&absolute) {
+            return Err(SaveError::UnsafePath(path.to_owned()));
+        }
+        if root.same_as(&absolute) {
             return Ok(());
         }
         for parent in absolute.ancestors().skip(1) {
@@ -680,29 +712,26 @@ fn read_regular_file(
 }
 
 #[cfg(unix)]
-fn storage_root(directory: &Path) -> PathBuf {
-    // If `directory` already exists at construction time, a concurrent creator may have just
-    // created it without syncing its parent directory yet, so step up to its parent to guarantee
-    // the directory entry making `directory` reachable is flushed before Strict receipts.
-    let start = if directory.is_dir() {
-        parent_directory(directory)
-    } else {
-        directory
-    };
-    start
+fn assumed_durable_parent(directory: &Path) -> PathBuf {
+    directory
+        .parent()
+        .unwrap_or(directory)
         .ancestors()
         .find(|path| path.is_dir())
-        .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_owned()
 }
 
 fn open_or_create_directory(
     path: &Path,
+    storage_root: Option<&Path>,
     #[cfg(all(test, unix))] pause: Option<&FilePause>,
 ) -> Result<SafeDir, SaveError> {
     match open_directory(path) {
         Err(error @ SaveError::NotFound(_)) => {
+            if storage_root.is_some_and(|root| path == Path::new(".").join(root)) {
+                return Err(error);
+            }
             let Some(parent) = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty() && *p != path)
@@ -711,17 +740,23 @@ fn open_or_create_directory(
             };
             let parent_dir = open_or_create_directory(
                 parent,
+                storage_root,
                 #[cfg(all(test, unix))]
                 pause,
             )?;
             verify_opened(parent, &parent_dir)?;
             let directory = parent_dir
-                .ensure_durable_dir(entry_name(path)?)
+                .ensure_dir(entry_name(path)?)
                 .map_err(|error| path_error(path, error))?;
             #[cfg(all(test, unix))]
             if let Some(pause) = pause {
                 pause.pause_at(path);
             }
+            // Flush the entry before descending. A racing opener can already see
+            // this child, so it must still sync through its own declared root.
+            parent_dir
+                .sync_entries()
+                .map_err(|error| path_error(parent, error))?;
             verify_opened(path, &directory)?;
             Ok(directory)
         }
@@ -809,7 +844,7 @@ fn missing_drive_root_preserves_not_found() {
         let root = PathBuf::from(format!("{drive}:\\"));
         if matches!(open_directory(&root), Err(SaveError::NotFound(_))) {
             assert!(matches!(
-                open_or_create_directory(&root),
+                open_or_create_directory(&root, None),
                 Err(SaveError::NotFound(_))
             ));
             return;
@@ -838,7 +873,8 @@ fn desktop_roles_isolate_slot_files_and_report_storage_identity() {
     let app = temp.path().join("demo");
     let key = SaveSlotKey::new("main").unwrap();
     let stores = ["game", "settings", "Settings"].map(|role| {
-        let store = SaveStore::for_app_directory(app.clone(), SaveSlotKey::new(role).unwrap());
+        let store =
+            SaveStore::for_app_directory(app.clone(), SaveSlotKey::new(role).unwrap()).unwrap();
         assert_eq!(store.backend().storage_coordinates(), Some(("demo", role)));
         let expected = if role == "game" {
             app.join("saves")

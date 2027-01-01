@@ -103,12 +103,17 @@ fn hook_worker_skips_busy_reports_recovers_from_panic_and_exits_on_disconnect() 
         notify("skipped");
         release.send(()).unwrap();
     });
-    let start = std::time::Instant::now();
-    while worker.busy.load(std::sync::atomic::Ordering::Acquire) {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        std::thread::yield_now();
-    }
+    // notify may time out while the callback or panic hook is still running.
+    let wait_idle = || {
+        let start = std::time::Instant::now();
+        while worker.busy.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::yield_now();
+        }
+    };
+    wait_idle();
     notify("panic");
+    wait_idle();
     notify("recovered");
     drop(worker.tx);
     worker.handle.join().unwrap();

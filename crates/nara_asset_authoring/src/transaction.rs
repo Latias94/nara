@@ -394,6 +394,9 @@ impl AuthoringTransaction {
             journal.publish_record(&tx, &id)
         })();
         if let Err(error) = result {
+            if matches!(error, TxError::CommittedSyncUncertain { .. }) {
+                return Err(error);
+            }
             #[cfg(test)]
             if matches!(error, TxError::InjectedFault(_)) {
                 return Err(error);
@@ -772,8 +775,20 @@ impl Journal {
         file.file().write_all(body.as_bytes())?;
         file.file().sync_all()?;
         fault(TxFaultPoint::BeforeJournalPublish(self.phase))?;
-        file.publish(&format!("{id}.journal"), self.phase != TxPhase::Prepared)?;
-        Ok(())
+        let result = file
+            .publish(&format!("{id}.journal"), self.phase != TxPhase::Prepared)
+            .map_err(TxError::from)
+            .and_then(|()| fault(TxFaultPoint::VerifyJournalPublish(self.phase)));
+        // publish can fail verification after the rename. Only the final rename
+        // commits the transaction, even if the new record cannot be verified.
+        if self.phase == TxPhase::Committed && file.is_published() {
+            result.map_err(|source| TxError::CommittedSyncUncertain {
+                id: id.to_owned(),
+                source: Box::new(source),
+            })
+        } else {
+            result
+        }
     }
     fn read(root: &SafeDir, tx: &SafeDir, id: &str) -> Result<Self, TxError> {
         let bytes = read_bounded(&mut tx.open_file(&format!("{id}.journal"))?, MAX_JOURNAL)?;
@@ -1049,6 +1064,7 @@ enum TxFaultPoint {
     AfterBackup(usize),
     AfterPayload(usize),
     BeforeJournalPublish(TxPhase),
+    VerifyJournalPublish(TxPhase),
     AfterJournalRemoval,
     AfterRestore(usize),
     AfterStage,

@@ -1141,17 +1141,21 @@ fn ancestor_sync_does_not_open_directories_above_storage_root() {
         .into_path_buf();
     let root = above.join("storage");
     fs::create_dir(&root).unwrap();
-    let calls = Arc::new(AtomicUsize::new(1));
-    let mut backend = FileSaveBackend::in_dir(root.join("app/saves"));
-    backend.sync_fault = Some(super::file::SyncFault {
-        path: above,
-        remaining: calls.clone(),
-    });
-    let receipt = SaveStore::with_backend(backend)
-        .save("slot", &Progress { checkpoint: 1 })
-        .unwrap();
-    assert_eq!(receipt.durability, SaveDurability::Strict);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    for mut backend in [
+        FileSaveBackend::in_dir(root.join("app/saves")),
+        FileSaveBackend::in_dir_under(&root, root.join("other/saves")).unwrap(),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(1));
+        backend.sync_fault = Some(super::file::SyncFault {
+            path: above.clone(),
+            remaining: calls.clone(),
+        });
+        let receipt = SaveStore::with_backend(backend)
+            .save("slot", &Progress { checkpoint: 1 })
+            .unwrap();
+        assert_eq!(receipt.durability, SaveDurability::Strict);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[test]
@@ -1176,6 +1180,63 @@ fn stale_backup_migration_cannot_replace_a_restored_primary() {
         matches!(result, Err(SaveError::Conflict { current_revision: Some(current) }) if current == latest.revision)
     );
     assert_eq!(fs::read(&path).unwrap(), restored);
+}
+
+#[test]
+fn explicit_storage_root_must_exist_and_contain_the_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("storage");
+    assert!(matches!(
+        Store::in_dir_under(&root, root.join("app")),
+        Err(SaveError::NotFound(_))
+    ));
+    fs::create_dir(&root).unwrap();
+    for outside in [temp.path().join("other"), root.join("../other")] {
+        assert!(matches!(
+            Store::in_dir_under(&root, outside),
+            Err(SaveError::UnsafePath(_))
+        ));
+    }
+    let store = Store::in_dir_under(&root, root.join("app/saves")).unwrap();
+    store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    assert_eq!(store.load::<Progress>("slot").unwrap().checkpoint, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn late_writer_syncs_shared_root_while_intermediate_mkdir_is_unflushed() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let app = root.join("app");
+    let directory = app.join("saves");
+    let pause = FilePause::new(app.clone(), 1);
+    let mut creator = FileSaveBackend::in_dir_under(&root, &directory).unwrap();
+    creator.create_pause = Some(pause.clone());
+    let first = SaveStore::with_backend(creator);
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || first.save("first", &Progress { checkpoint: 1 }));
+        pause.wait_until_paused();
+        assert!(app.is_dir() && !directory.exists());
+        let mut late = FileSaveBackend::in_dir_under(&root, &directory).unwrap();
+        late.sync_fault = Some(super::file::SyncFault {
+            path: root.clone(),
+            remaining: Arc::new(AtomicUsize::new(1)),
+        });
+        let second = SaveStore::with_backend(late);
+        let value = Progress { checkpoint: 2 };
+        let failed = second.save("second", &value);
+        let published = slot_path(&second, "second", ".slot.nsav").exists();
+        let retry = second.save("second", &value);
+        pause.resume();
+        assert!(matches!(failed, Err(SaveError::Io { path, .. }) if path == root));
+        assert!(!published);
+        assert_eq!(retry.unwrap().durability, SaveDurability::Strict);
+        assert_eq!(
+            writer.join().unwrap().unwrap().durability,
+            SaveDurability::Strict
+        );
+    });
 }
 
 #[cfg(unix)]

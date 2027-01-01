@@ -117,6 +117,26 @@ pub(super) fn payload_byte_len(
     color: ImageColorSpace,
     mip_level_count: u32,
 ) -> Result<usize, ImageAssetCreateError> {
+    packed_layout(
+        extent,
+        format,
+        color,
+        mip_level_count,
+        0,
+        isize::MAX as usize,
+    )
+}
+
+/// Validate the complete layout in u64, but bound only individual mip buffers
+/// and the contiguous resident suffix. A fully resident image starts at mip 0.
+pub(super) fn packed_layout(
+    extent: ImageExtent,
+    format: ImageFormat,
+    color: ImageColorSpace,
+    mip_level_count: u32,
+    tail_base_mip: u32,
+    capacity: usize,
+) -> Result<usize, ImageAssetCreateError> {
     if extent.width == 0 || extent.height == 0 {
         return Err(ImageAssetCreateError::ZeroExtent { extent });
     }
@@ -143,13 +163,30 @@ pub(super) fn payload_byte_len(
             count: mip_level_count,
         });
     }
-    (0..mip_level_count).try_fold(0_usize, |total, level| {
+    if tail_base_mip >= mip_level_count {
+        return Err(ImageAssetCreateError::InvalidMipCount {
+            extent,
+            count: tail_base_mip.saturating_add(1),
+        });
+    }
+    let overflow = || ImageAssetCreateError::ByteLengthOverflow { extent };
+    let mut total = 0u64;
+    let mut tail_start = 0;
+    for level in 0..mip_level_count {
+        if level == tail_base_mip {
+            tail_start = total;
+        }
         let mip = extent.mip_extent(level).expect("validated mip count");
-        total
-            .checked_add(mip_byte_len(mip, format)?)
-            .filter(|&bytes| bytes <= isize::MAX as usize)
-            .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })
-    })
+        let bytes = mip_byte_len(mip, format)?;
+        if bytes > capacity {
+            return Err(overflow());
+        }
+        total = total.checked_add(bytes as u64).ok_or_else(overflow)?;
+    }
+    usize::try_from(total - tail_start)
+        .ok()
+        .filter(|&len| len <= capacity)
+        .ok_or_else(overflow)
 }
 
 #[test]
@@ -160,4 +197,40 @@ fn payload_must_fit_a_contiguous_byte_buffer() {
         payload_byte_len(extent, ImageFormat::Rgba8, ImageColorSpace::Linear, 1),
         Err(ImageAssetCreateError::ByteLengthOverflow { .. })
     ));
+}
+
+#[test]
+fn streaming_does_not_require_a_contiguous_full_image_on_32_bit_targets() {
+    use super::{
+        ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+        StreamableImageDescriptor,
+    };
+    struct Unread;
+    impl ImageMipProvider for Unread {
+        fn load_mip(&self, _: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            panic!("layout validation must not load a mip")
+        }
+    }
+    let extent = ImageExtent::new(16384, 14336);
+    let format = ImageFormat::Rgba16Float;
+    let color = ImageColorSpace::Linear;
+    let layout = |base| packed_layout(extent, format, color, 15, base, i32::MAX as usize);
+    assert_eq!(layout(14).unwrap(), 8);
+    assert!(matches!(
+        layout(0),
+        Err(ImageAssetCreateError::ByteLengthOverflow { .. })
+    ));
+    let descriptor = StreamableImageDescriptor::new(
+        extent,
+        format,
+        color,
+        ImageFlags::empty(),
+        15,
+        14,
+        ImageContentHash([0; 32]),
+        vec![0; 8],
+        std::sync::Arc::new(Unread),
+    )
+    .unwrap();
+    assert_eq!(descriptor.tail_packed_bytes().len(), 8);
 }

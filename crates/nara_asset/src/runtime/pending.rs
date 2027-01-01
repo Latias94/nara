@@ -764,30 +764,35 @@ pub(super) fn publish_ready(world: &mut World) {
             })
             .collect::<Vec<_>>()
     });
-    for (handle, mut load) in completed {
-        world.flush();
-        if !load.is_current(world) || !load.request.current_or_requeue(world) {
-            continue;
-        }
-        let Some(outcome) = super::poll_task(&mut load.task) else {
-            world
-                .resource_mut::<PendingLoads>()
-                .loads
-                .entry(handle)
-                .or_insert(load);
-            continue;
-        };
-        #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-        if outcome
-            .project
-            .as_ref()
-            .is_some_and(|project| project.check_current().is_err() || project.is_pending(world))
-        {
-            requeue(world, load.request);
-            continue;
-        }
-        super::finish_async(world, load.request, outcome);
+    for (_, load) in completed {
+        publish_one(world, load);
     }
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+fn publish_one(world: &mut World, mut load: PendingLoad) {
+    world.flush();
+    if !load.is_current(world) || !load.request.current_or_requeue(world) {
+        return;
+    }
+    let Some(outcome) = super::poll_task(&mut load.task) else {
+        world
+            .resource_mut::<PendingLoads>()
+            .loads
+            .entry(load.request.handle)
+            .or_insert(load);
+        return;
+    };
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    if outcome
+        .project
+        .as_ref()
+        .is_some_and(|project| project.check_current().is_err() || project.is_pending(world))
+    {
+        requeue(world, load.request);
+        return;
+    }
+    super::finish_async(world, load.request, outcome);
 }
 
 #[cfg(all(test, feature = "tasks", not(target_arch = "wasm32")))]

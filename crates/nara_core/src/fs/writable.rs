@@ -334,6 +334,7 @@ mod tests {
                 Err(io::ErrorKind::StorageFull.into())
             })
             .unwrap_err();
+        assert!(staged.is_published());
         assert_eq!(verify.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(sync.kind(), io::ErrorKind::StorageFull);
         for error in [verify, sync] {

@@ -208,25 +208,22 @@ impl ActiveSyncRequest {
         let product_failure = receipt
             .products
             .iter()
-            .find(|p| p.status != ReloadSyncStatus::Ok);
-        let consumer_failure = receipt.consumers.iter().find(|c| !c.accepted);
-        let any_product = receipt
-            .products
-            .iter()
-            .any(|p| p.status == ReloadSyncStatus::Ok);
-        let any_consumer = receipt.consumers.iter().any(|c| c.accepted);
-        if product_failure.is_some() || consumer_failure.is_some() {
-            receipt.reason = product_failure
-                .and_then(|p| p.reason)
-                .or_else(|| consumer_failure.and_then(|c| c.reason))
-                .or(Some(ReloadSyncReason::ConsumerRejected));
-            receipt.status = if (product_failure.is_some() && any_product)
-                || (consumer_failure.is_some() && any_consumer)
-            {
-                ReloadSyncStatus::Partial
-            } else {
-                ReloadSyncStatus::Rejected
-            };
+            .any(|p| p.status != ReloadSyncStatus::Ok);
+        let consumer_failure = receipt.consumers.iter().any(|c| !c.accepted);
+        if product_failure || consumer_failure {
+            // Select the reason from canonical proof order at completion.
+            receipt.reason = None;
+            let any_product = receipt
+                .products
+                .iter()
+                .any(|p| p.status == ReloadSyncStatus::Ok);
+            let any_consumer = receipt.consumers.iter().any(|c| c.accepted);
+            receipt.status =
+                if (product_failure && any_product) || (consumer_failure && any_consumer) {
+                    ReloadSyncStatus::Partial
+                } else {
+                    ReloadSyncStatus::Rejected
+                };
             return true;
         }
         if receipt
@@ -281,11 +278,38 @@ impl ReloadSyncCoordinator {
         self.active.is_none()
     }
 
-    fn finish(&mut self, receipt: ReloadSyncReceipt) {
+    fn finish(&mut self, mut receipt: ReloadSyncReceipt) -> &ReloadSyncReceipt {
+        receipt.consumers.sort_unstable_by(|a, b| {
+            (a.consumer_id, &a.product_ref).cmp(&(b.consumer_id, &b.product_ref))
+        });
+        receipt.products.sort_unstable_by(|a, b| {
+            (&a.product_ref, a.source_id).cmp(&(&b.product_ref, b.source_id))
+        });
+        if receipt.reason.is_none()
+            && matches!(
+                receipt.status,
+                ReloadSyncStatus::Partial | ReloadSyncStatus::Rejected
+            )
+        {
+            receipt.reason = receipt
+                .products
+                .iter()
+                .find(|p| p.status != ReloadSyncStatus::Ok)
+                .and_then(|p| p.reason)
+                .or_else(|| {
+                    receipt
+                        .consumers
+                        .iter()
+                        .find(|c| !c.accepted)
+                        .and_then(|c| c.reason)
+                })
+                .or(Some(ReloadSyncReason::ConsumerRejected));
+        }
         if self.receipts.len() == 64 {
             self.receipts.pop_front();
         }
         self.receipts.push_back(receipt);
+        self.receipts.back().expect("just inserted receipt")
     }
 
     /// Starts a request for an already observed batch. Use [`begin_sync`] to force
@@ -460,14 +484,7 @@ impl ReloadSyncCoordinator {
         let mut receipt = active.receipt;
         receipt.renderer_generation = presentation.renderer_generation;
         receipt.output_frame_index = presentation.output_frame_index;
-        receipt.consumers.sort_unstable_by(|a, b| {
-            (a.consumer_id, &a.product_ref).cmp(&(b.consumer_id, &b.product_ref))
-        });
-        receipt.products.sort_unstable_by(|a, b| {
-            (&a.product_ref, a.source_id).cmp(&(&b.product_ref, b.source_id))
-        });
-        self.finish(receipt.clone());
-        ReloadSyncPoll::Complete(receipt)
+        ReloadSyncPoll::Complete(self.finish(receipt).clone())
     }
 }
 
