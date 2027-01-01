@@ -591,12 +591,15 @@ impl BaryxWorld3d {
             }
         }
         // Publish contact transitions and handle changes only after the native commit.
-        if !created && (remount || plan.type_changed) {
+        if !created && remount {
             self.scratch.contacts.retiring.insert(entity);
         } else if let Some(sensor) = old_sensor
-            && sensor != input.sensor
+            && (plan.type_changed || sensor != input.sensor)
         {
-            self.close_entity_contacts(entity, Some(sensor));
+            self.scratch
+                .contacts
+                .old_motion
+                .insert(entity, self.state.bodies[&entity].motion);
         }
 
         if plan.target.body_type == BodyType::Kinematic {

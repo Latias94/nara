@@ -622,6 +622,9 @@ impl PhysicsPose2d {
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 #[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum PhysicsError2d {
+    #[cfg(feature = "baryx")]
+    #[error("Baryx simulation failed: {0:?}")]
+    SimulationFailed(baryx_2d::PhysicsError),
     #[cfg(feature = "reelback")]
     #[error("networked Baryx requires a unique, registered entity incarnation")]
     NetworkIdentity,

@@ -191,26 +191,11 @@ impl BaryxWorld2d {
                 shape_key_map.insert(shape_key_2d(sid), (ord, self.shape_part_index(sid)));
             }
         }
-        let mut active_shape_pairs: Vec<(u64, u32, u64, u32, bool)> = Vec::new();
-        for (&(_, _, is_sensor), pairs) in self.state.active_shape_pairs.iter() {
-            for &(sa, sb) in pairs {
-                let (Some(&ka), Some(&kb)) = (shape_key_map.get(&sa), shape_key_map.get(&sb))
-                else {
-                    continue;
-                };
-                let (lo, hi) = if ka <= kb { (ka, kb) } else { (kb, ka) };
-                active_shape_pairs.push((lo.0, lo.1, hi.0, hi.1, is_sensor));
-            }
-        }
-        active_shape_pairs.sort_unstable();
-        out.len_prefix(active_shape_pairs.len());
-        for (ea, pa, eb, pb, is_sensor) in active_shape_pairs {
-            out.u64(ea);
-            out.u64(u64::from(pa));
-            out.u64(eb);
-            out.u64(u64::from(pb));
-            out.flag(is_sensor);
-        }
+        self.state.active_shape_pairs.encode_parts(
+            out,
+            nara_physics::contacts::PartMultiplicity::Preserve,
+            |shape, _| shape_key_map.get(&shape).copied(),
+        );
 
         // Native solver contact latches (explicit & natural one-way states), mapped canonically.
         let mut latches: Vec<(u64, u32, u64, u32, u64)> = Vec::new();

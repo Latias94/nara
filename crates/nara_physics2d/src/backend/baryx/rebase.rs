@@ -27,37 +27,141 @@ impl BaryxWorld2d {
         inputs: &mut RebaseInputs,
         contacts: &mut Messages<ContactEvent2d>,
         impacts: &mut Messages<ImpactEvent2d>,
-    ) {
+    ) -> Result<(), PhysicsError2d> {
         #[cfg(feature = "reelback")]
         let backup = match self.begin_rebase() {
             Ok(slot) => slot,
             Err(e) => {
                 self.failure = Some(e);
-                return;
+                return Err(e);
             }
         };
+        let result = self.apply_rebase(context, roots, inputs);
+        #[cfg(feature = "reelback")]
+        {
+            if let Err(error) = result
+                && backup.is_some()
+            {
+                self.failure.get_or_insert(error);
+            }
+            self.finish_step(backup);
+            if let Some(error) = self.failure {
+                return Err(error);
+            }
+        }
+        result?;
+        context.translate_outputs(inputs, contacts, impacts);
+        Ok(())
+    }
+
+    fn apply_rebase(
+        &mut self,
+        context: &RebaseContext,
+        roots: &mut SpatialRoots,
+        inputs: &mut RebaseInputs,
+    ) -> Result<(), PhysicsError2d> {
         let event = context.event;
+        let native_delta = self.to_world_vec(event.delta.truncate());
+        if !event.delta.is_finite() || !native_delta.is_finite() {
+            return Err(PhysicsError2d::InvalidPose);
+        }
         let mut scratch = std::mem::take(&mut self.scratch.rebase);
         scratch.corrections.clear();
         scratch.adjusted.clear();
         scratch.sleepers.clear();
-        self.state
-            .one_way_passages
-            .retain(|&e, _| inputs.entities.contains_spawned(e));
-        let native_delta = self.to_world_vec(event.delta.truncate());
         let entries = self.state.bodies.iter();
         #[cfg(feature = "reelback")]
         let entries = entries.chain(&self.network.parked);
         for (&entity, entry) in entries {
-            let Some(mut tf) = self.storage.world().body_transform(entry.body_id) else {
-                continue;
-            };
+            let mut tf = self
+                .storage
+                .world()
+                .body_transform(entry.body_id)
+                .ok_or(PhysicsError2d::InvalidPose)?;
             #[cfg(feature = "reelback")]
             if let Some(p) = entry.deferred_position {
                 tf.p = to_bx_vec2(p);
             }
             let scene = self.from_world_vec(tf.p);
             let desired = context.translate(entity, scene);
+            let target = context.translate(entity, entry.world_target.translation);
+            if !scene.is_finite()
+                || !desired.is_finite()
+                || !tf.q.is_finite()
+                || !(tf.p - native_delta).is_finite()
+                || !self.to_world_vec(desired).is_finite()
+                || !self.to_world_vec(target).is_finite()
+                || [
+                    entry.pose.previous.translation,
+                    entry.pose.current.translation,
+                    entry.local_target.translation,
+                ]
+                .into_iter()
+                .any(|p| !context.translate(entity, p).is_finite())
+            {
+                return Err(PhysicsError2d::InvalidPose);
+            }
+            if roots.contains(entity) {
+                let valid = |snapshot: &Transform| {
+                    context
+                        .poses
+                        .translate_position(entity, snapshot.translation, -event.delta)
+                        .is_finite()
+                };
+                if !valid(&entry.accepted)
+                    || entry.written.as_ref().is_some_and(|w| !valid(&w.snapshot))
+                    || entry.pose.visual.as_ref().is_some_and(|s| !valid(s))
+                    || entry.pose.character_target.as_ref().is_some_and(|m| {
+                        !valid(&m.before)
+                            || !valid(&m.written)
+                            || !context.translate(entity, m.target.translation).is_finite()
+                    })
+                {
+                    return Err(PhysicsError2d::InvalidPose);
+                }
+            }
+            if let Some(col) = &entry.collider {
+                let pose = Transform2 {
+                    p: to_bx_vec2(desired),
+                    ..tf
+                };
+                match &col.spec {
+                    ColliderSpec::Primitive(_) => col
+                        .primitive
+                        .as_ref()
+                        .ok_or(PhysicsError2d::InvalidCollider)?
+                        .validate_pose(pose)?,
+                    ColliderSpec::Compound(spec) => spec
+                        .inner
+                        .baryx_compound(spec.parts())?
+                        .validate_pose(pose)?,
+                }
+            }
+            // Validate the query bounds of corrections as well as the uniform shift
+            // checked by the native solver. A finite centre can still collapse a shape.
+            if let Some(col) = &entry.collider
+                && desired != scene - event.delta.truncate()
+            {
+                let correction = Transform2 {
+                    p: if desired == scene {
+                        tf.p
+                    } else {
+                        self.to_world_vec(desired)
+                    },
+                    ..tf
+                };
+                for mounted in &col.shapes {
+                    let desc = self
+                        .storage
+                        .world()
+                        .shape(mounted.id)
+                        .ok_or(PhysicsError2d::InvalidCollider)?;
+                    shapes::checked_bounds(std::iter::once((
+                        compose_tf2(correction, desc.local_transform),
+                        &desc.shape,
+                    )))?;
+                }
+            }
             // Keep the native uniform shift bit-exact, including its warm starts.
             if desired != scene - event.delta.truncate() {
                 if desired != scene {
@@ -78,18 +182,18 @@ impl BaryxWorld2d {
             }
         }
         match &mut self.storage {
-            BaryxStorage::Standalone(w) => {
-                let _ = w.shift_origin(native_delta);
-            }
+            BaryxStorage::Standalone(w) => w
+                .shift_origin(native_delta)
+                .map_err(PhysicsError2d::SimulationFailed)?,
             #[cfg(feature = "reelback")]
             BaryxStorage::Networked(h) => {
-                if let Err(e) = h.shift_origin(native_delta) {
-                    self.failure = Some(network::network_error(e));
-                    self.finish_step(backup);
-                    return;
-                }
+                h.shift_origin(native_delta)
+                    .map_err(network::network_error)?;
             }
         }
+        self.state
+            .one_way_passages
+            .retain(|&e, _| inputs.entities.contains_spawned(e));
 
         // Quarantined bodies share the native origin, never the active query index.
         let bodies = self.state.bodies.iter_mut();
@@ -114,6 +218,7 @@ impl BaryxWorld2d {
             .sleepers
             .sort_unstable_by_key(|&e| (self.body_order_key(e), e));
         self.restore_rebase_sleep(&scratch.sleepers);
+        self.sync_native_queries()?;
         for pair in self.state.active_contacts.values_mut() {
             pair.point = context.translate_contact(pair.a, pair.b, pair.point);
         }
@@ -128,14 +233,7 @@ impl BaryxWorld2d {
                 .is_ok_and(|pass| pass.ignores(platform))
         });
         self.scratch.rebase = scratch;
-        #[cfg(feature = "reelback")]
-        {
-            self.finish_step(backup);
-            if self.failure.is_some() {
-                return;
-            }
-        }
-        context.translate_outputs(inputs, contacts, impacts);
+        Ok(())
     }
 
     fn adjust_native_poses(&mut self, scratch: &mut RebaseScratch) {
@@ -199,7 +297,6 @@ impl BaryxWorld2d {
                 );
             }
         }
-        checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
     }
 
     pub(super) fn body_native_aabb(&self, entry: &BaryxBodyEntry) -> Option<Aabb2> {

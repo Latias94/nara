@@ -454,7 +454,7 @@ impl BaryxWorld2d {
             }
         }
         candidates.extend(self.zero_mask_shapes(filter).map(|(_, sid, _, _)| sid));
-        let mut best: Option<PointProjection2d> = None;
+        let mut best = None;
         for sid in candidates {
             let Some(&entity) = self.state.shape_entities.get(&sid) else {
                 continue;
@@ -485,18 +485,15 @@ impl BaryxWorld2d {
                 distance,
                 is_inside: h.inside,
             };
-            best = Some(match best {
-                Some(prev)
-                    if !self
-                        .compare_hits(prev.distance, prev.entity, cand.distance, cand.entity)
-                        .is_gt() =>
-                {
-                    prev
-                }
-                _ => cand,
-            });
+            let rank = self.shape_hit_rank(entity, sid, distance, 0.);
+            if best
+                .as_ref()
+                .is_none_or(|(_, prior)| rank.compare(prior).is_lt())
+            {
+                best = Some((cand, rank));
+            }
         }
-        Ok(best)
+        Ok(best.map(|(hit, _)| hit))
     }
 
     pub(crate) fn cast_prepared(

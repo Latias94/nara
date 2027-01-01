@@ -1,5 +1,5 @@
 use super::*;
-type ShapePartKey = (u64, u32);
+use nara_physics::contacts::ContactPartKey;
 
 /// Snapshot captured for [`crate::PhysicsCheckpoint3d`] when running on Baryx 3D.
 pub(crate) struct BaryxCheckpoint3d {
@@ -10,11 +10,16 @@ pub(crate) struct BaryxCheckpoint3d {
 }
 
 impl BaryxWorld3d {
-    pub(crate) fn try_capture_checkpoint(&self) -> Result<BaryxCheckpoint3d, PhysicsError3d> {
+    pub(crate) fn preflight_plain_checkpoint(&self) -> Result<(), PhysicsError3d> {
         #[cfg(feature = "reelback")]
         if self.storage.host().is_some() {
             return Err(PhysicsError3d::CheckpointFailed);
         }
+        Ok(())
+    }
+
+    pub(crate) fn try_capture_checkpoint(&self) -> Result<BaryxCheckpoint3d, PhysicsError3d> {
+        self.preflight_plain_checkpoint()?;
         let binary_state = self
             .encode_binary_state()
             .map_err(|_| PhysicsError3d::CheckpointFailed)?;
@@ -87,10 +92,7 @@ impl BaryxWorld3d {
         &mut self,
         cp: &BaryxCheckpoint3d,
     ) -> Result<(), PhysicsError3d> {
-        #[cfg(feature = "reelback")]
-        if self.storage.host().is_some() {
-            return Err(PhysicsError3d::CheckpointFailed);
-        }
+        self.preflight_plain_checkpoint()?;
         let limits = cp.limits;
 
         // Decode and verify into a fresh temporary world before mutating `self`.
@@ -191,35 +193,14 @@ impl BaryxWorld3d {
     fn encode_pairs(&self, out: &mut FixedBytes<'_>) {
         // Canonical active compound/primitive shape-pair contact sets (zero native handle IDs).
 
-        let mut active_pairs: Vec<(ShapePartKey, ShapePartKey, bool)> = Vec::new();
-        for (&(_, _, is_sensor), shape_pairs) in self.state.active_shape_pairs.iter() {
-            for &(sa, sb) in shape_pairs {
-                let (Some(&ea), Some(&eb)) = (
-                    self.state.shape_entities.get(&sa),
-                    self.state.shape_entities.get(&sb),
-                ) else {
-                    continue;
-                };
-                let (oa, ob) = (out.order(ea), out.order(eb));
-                if oa == u64::MAX || ob == u64::MAX {
-                    continue;
-                }
-                let ka = (oa, self.shape_part_index(ea, sa));
-                let kb = (ob, self.shape_part_index(eb, sb));
-                let (first, second) = if ka <= kb { (ka, kb) } else { (kb, ka) };
-                active_pairs.push((first, second, is_sensor));
-            }
-        }
-        active_pairs.sort_unstable();
-        active_pairs.dedup();
-        out.len_prefix(active_pairs.len());
-        for ((oa, pa), (ob, pb), is_sensor) in active_pairs {
-            out.u64(oa);
-            out.u64(u64::from(pa));
-            out.u64(ob);
-            out.u64(u64::from(pb));
-            out.flag(is_sensor);
-        }
+        self.state.active_shape_pairs.encode_parts(
+            out,
+            nara_physics::contacts::PartMultiplicity::Unique,
+            |shape, out| {
+                let entity = *self.state.shape_entities.get(&shape)?;
+                Some((out.order(entity), self.shape_part_index(entity, shape)))
+            },
+        );
     }
 
     fn encode_entities(
@@ -231,7 +212,14 @@ impl BaryxWorld3d {
     ) {
         if include_native {
             for e in entities {
-                out.option(self.state.vehicle_supports.get(e), |o, s| s.encode(o));
+                if out.order(*e) == u64::MAX {
+                    continue;
+                }
+                let support = self.state.vehicle_supports.get(e).filter(|s| {
+                    out.order(s.chassis) != u64::MAX
+                        && s.ground.is_none_or(|g| out.order(g) != u64::MAX)
+                });
+                out.option(support, |o, s| s.encode(o));
             }
         }
 
@@ -400,7 +388,7 @@ impl BaryxWorld3d {
                 f32,
                 f32,
             );
-            type CanonContactEntry = ((ShapePartKey, ShapePartKey), bool, bool, Vec<CanonWarm>);
+            type CanonContactEntry = ((ContactPartKey, ContactPartKey), bool, bool, Vec<CanonWarm>);
             let mut canonical_contacts: Vec<CanonContactEntry> = Vec::new();
             for pair in native_caches.contact_warms {
                 let (Some(&ea), Some(&eb)) = (
@@ -600,5 +588,35 @@ impl BaryxWorld3d {
             .joints
             .get(&e)
             .map(|entry| (entry.spec, entry.motor))
+    }
+}
+
+#[test]
+fn fixed_support_omits_untracked_endpoints() {
+    let mut world = BaryxWorld3d::default();
+    let mut ecs = nara_ecs::World::new();
+    let [wheel, chassis, ground] = std::array::from_fn(|_| ecs.spawn_empty().id());
+    let encode = |w: &BaryxWorld3d, omitted| {
+        let order = |e| (e != omitted).then_some(0);
+        let mut bytes = FixedBytes::new(&order);
+        w.encode_solver_state(&[wheel], &mut bytes);
+        bytes.try_finish().unwrap()
+    };
+    for omitted in [wheel, chassis, ground] {
+        world.state.vehicle_supports.clear();
+        let before = encode(&world, omitted);
+        world.state.vehicle_supports.insert(
+            wheel,
+            Support {
+                chassis,
+                ground: Some(ground),
+                ground_velocity: Vec3::ZERO,
+                normal: Vec3::Y,
+                length: 1.,
+                normal_load: 1.,
+                input: Default::default(),
+            },
+        );
+        assert_eq!(encode(&world, omitted), before);
     }
 }

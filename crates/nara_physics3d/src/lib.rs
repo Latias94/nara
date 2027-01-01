@@ -49,7 +49,7 @@ use nara_app::{
     PluginError, PluginId,
 };
 #[cfg(any(feature = "rapier", feature = "baryx"))]
-use nara_core::{Quat, Vec3, Vec4};
+use nara_core::{Quat, Vec3};
 #[cfg(any(feature = "rapier", feature = "baryx"))]
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, SystemSet,
@@ -698,13 +698,7 @@ pub(crate) fn normalize_rotation(rotation: Quat) -> Quat {
     if rotation.is_normalized() {
         return rotation;
     }
-    let channels = Vec4::from(rotation);
-    let maximum = channels.abs().max_element();
-    if maximum > 0.0 {
-        Quat::from_array((channels / maximum).normalize().to_array())
-    } else {
-        Quat::IDENTITY
-    }
+    nara_physics::numeric::unit_rotation(rotation).unwrap_or(Quat::IDENTITY)
 }
 
 #[cfg(feature = "rapier")]

@@ -184,6 +184,7 @@ pub(super) struct BaryxWorldState2d {
 /// Reusable workspace. Each phase resets its buffers before reading them after a restore.
 #[derive(Default)]
 pub(super) struct BaryxStepScratch2d {
+    writeback_ready: bool,
     areas: areas::AreaScratch,
     refresh: rebase::RefreshScratch,
     rebase: rebase::RebaseScratch,
@@ -216,6 +217,20 @@ pub(crate) struct BaryxWorld2d {
 }
 
 impl BaryxWorld2d {
+    fn sync_native_queries(&mut self) -> Result<(), PhysicsError2d> {
+        self.storage
+            .world_mut()
+            .sync_queries()
+            .map(|_| ())
+            .map_err(|error| {
+                #[cfg(feature = "reelback")]
+                if self.storage.host().is_some() {
+                    return PhysicsError2d::NetworkNative(error);
+                }
+                PhysicsError2d::SimulationFailed(error)
+            })
+    }
+
     pub(crate) fn new() -> Self {
         let mut world = World2d::new();
         let gravity = Vec2::new(0.0, -GRAVITY_METERS_PER_SECOND_SQUARED);

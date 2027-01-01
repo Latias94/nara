@@ -14,37 +14,16 @@ impl StaticFixture {
     }
 }
 
-/// Contact completeness is per authored collider. An invalid witness on one
-/// fixture prevents reporting a misleading best contact from another fixture.
-#[derive(Default)]
-struct StaticContacts(BTreeMap<StaticColliderId, Option<StaticShapeContact<Vec2>>>);
+type StaticContacts = nara_physics::static_query::StaticContactAccumulator<Vec2>;
 
-impl StaticContacts {
-    fn record(&mut self, id: StaticColliderId, contact: Option<StaticShapeContact<Vec2>>) {
-        self.0
-            .entry(id)
-            .and_modify(|best| {
-                if let Some(previous) = best
-                    && contact.is_none_or(|candidate| {
-                        candidate.surface_clearance < previous.surface_clearance
-                    })
-                {
-                    *best = contact;
-                }
-            })
-            .or_insert(contact);
-    }
-
-    fn finish(self) -> StaticShapeContacts<Vec2> {
-        let mut results = StaticShapeContacts::default();
-        for (id, contact) in self.0 {
-            if let Some(hit) = contact {
-                results.contacts.push(hit);
-            } else {
-                results.unsupported_ids.push(id);
-            }
-        }
-        results
+fn record_contact(
+    contacts: &mut StaticContacts,
+    id: StaticColliderId,
+    contact: Option<StaticShapeContact<Vec2>>,
+) {
+    match contact {
+        Some(hit) => contacts.record(hit, |a, b| a.surface_clearance < b.surface_clearance),
+        None => contacts.unsupported(id),
     }
 }
 
@@ -335,7 +314,7 @@ impl BaryxStaticScene2d {
                     from_bx_vec2(hit.contact_normal),
                     hit.separation,
                 );
-                contacts.record(id, contact);
+                record_contact(&mut contacts, id, contact);
             }
         }
         Ok(contacts.finish())
@@ -520,7 +499,8 @@ fn invalid_normals_mark_the_whole_collider_unsupported_in_either_order() {
         (1, Vec2::X),
         (3, Vec2::X),
     ] {
-        contacts.record(
+        record_contact(
+            &mut contacts,
             id,
             crate::stateless::checked_contact(id, Vec2::ZERO, Vec2::ZERO, normal, 0.0),
         );

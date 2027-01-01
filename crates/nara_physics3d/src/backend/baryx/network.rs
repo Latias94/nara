@@ -216,7 +216,7 @@ impl BaryxWorld3d {
                     .map_err(PhysicsError3d::NetworkNative)?;
             }
         }
-        let entry = self
+        let mut entry = self
             .network
             .parked
             .remove(&e)
@@ -241,6 +241,14 @@ impl BaryxWorld3d {
             RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
         ) {
             self.state.kinematics.insert(e);
+        }
+        // Quarantine removes the interpolation work item. Restore only the
+        // current step's samples, expiring motion while the body was parked.
+        if entry.pose.tick != self.storage.world().step_index() {
+            entry.pose.previous = entry.pose.current;
+            entry.pose.tick = 0;
+        } else if entry.pose.tick != 0 && entry.motion != RigidBodyMode::Static {
+            self.state.moving_bodies.push(e);
         }
         self.state.bodies.insert(e, entry);
         self.state.index_loads(e);

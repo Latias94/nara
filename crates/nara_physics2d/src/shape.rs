@@ -231,7 +231,10 @@ fn has_nondegenerate_triangle(points: &[Vec2]) -> bool {
 }
 
 #[derive(Component)]
-pub(crate) struct GeneratedShape(Collider2d);
+pub(crate) struct GeneratedShape {
+    collider: Collider2d,
+    source_tick: nara_ecs::bevy_ecs::change_detection::Tick,
+}
 
 type AuthoredShapes<'w, 's> = nara_ecs::Query<
     'w,
@@ -253,7 +256,7 @@ type AuthoredShapes<'w, 's> = nara_ecs::Query<
 pub(crate) fn hydrate_shapes(mut commands: nara_ecs::Commands, shapes: AuthoredShapes) {
     use nara_ecs::DetectChanges;
     for (entity, source, pose, current, generated) in &shapes {
-        if current.is_some() && current != generated.map(|g| &g.0) {
+        if current.is_some() && current != generated.map(|g| &g.collider) {
             if generated.is_some() {
                 commands.entity(entity).try_remove::<GeneratedShape>();
             }
@@ -265,14 +268,18 @@ pub(crate) fn hydrate_shapes(mut commands: nara_ecs::Commands, shapes: AuthoredS
                 .try_remove::<(GeneratedShape, Collider2d)>();
             continue;
         };
-        if current.is_some() && !source.is_changed() {
+        if current.is_some() && generated.is_some_and(|g| g.source_tick == source.last_changed()) {
             continue;
         }
         if let Ok(shape) = resolve_authored_shape(&source.shape, &pose.copied().unwrap_or_default())
         {
-            commands
-                .entity(entity)
-                .try_insert((GeneratedShape(shape.clone()), shape));
+            commands.entity(entity).try_insert((
+                GeneratedShape {
+                    collider: shape.clone(),
+                    source_tick: source.last_changed(),
+                },
+                shape,
+            ));
         }
     }
 }
