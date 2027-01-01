@@ -36,6 +36,7 @@ impl BaryxWorld2d {
                 return Err(e);
             }
         };
+        let standalone_backup = self.capture_standalone_backup();
         let result = self.apply_rebase(context, roots, inputs);
         #[cfg(feature = "reelback")]
         {
@@ -49,6 +50,7 @@ impl BaryxWorld2d {
                 return Err(error);
             }
         }
+        self.restore_standalone_backup(standalone_backup, result.is_err());
         result?;
         context.translate_outputs(inputs, contacts, impacts);
         Ok(())
@@ -66,6 +68,20 @@ impl BaryxWorld2d {
             return Err(PhysicsError2d::InvalidPose);
         }
         let mut scratch = std::mem::take(&mut self.scratch.rebase);
+        let result = self.apply_rebase_inner(context, roots, inputs, &mut scratch, native_delta);
+        self.scratch.rebase = scratch;
+        result
+    }
+
+    fn apply_rebase_inner(
+        &mut self,
+        context: &RebaseContext,
+        roots: &mut SpatialRoots,
+        inputs: &mut RebaseInputs,
+        scratch: &mut RebaseScratch,
+        native_delta: BxVec2,
+    ) -> Result<(), PhysicsError2d> {
+        let event = context.event;
         scratch.corrections.clear();
         scratch.adjusted.clear();
         scratch.sleepers.clear();
@@ -213,7 +229,7 @@ impl BaryxWorld2d {
         scratch
             .corrections
             .sort_unstable_by_key(|&(e, _)| (self.body_order_key(e), e));
-        self.adjust_native_poses(&mut scratch);
+        self.adjust_native_poses(scratch);
         scratch
             .sleepers
             .sort_unstable_by_key(|&e| (self.body_order_key(e), e));
@@ -232,7 +248,6 @@ impl BaryxWorld2d {
                 .get(mover)
                 .is_ok_and(|pass| pass.ignores(platform))
         });
-        self.scratch.rebase = scratch;
         Ok(())
     }
 

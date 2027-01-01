@@ -10,8 +10,6 @@ mod tests;
 mod types;
 
 pub(crate) use domains::OriginDomains;
-#[cfg(feature = "2d")]
-pub(crate) use domains::structural;
 pub(crate) use shift::{PresentationShift, add, subtract};
 pub(crate) use systems::{CaptureRebase, install};
 pub use types::{PickOriginLease, PickUnavailable};

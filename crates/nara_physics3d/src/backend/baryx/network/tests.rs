@@ -1175,13 +1175,13 @@ fn reconcile_rejects_overflow_before_mutating_the_host() {
     let ecs = app.world_mut().unwrap();
     let mut p = ecs.remove_resource::<PhysicsWorld3d>().unwrap();
     let before = p.networked_full_digest().unwrap();
-    for i in 0..3 {
+    for i in 0..4 {
         let mut t = target();
         match i {
             0 => t.rotation = [f32::MAX; 4],
             1 => t.position[0] = f64::MAX,
             2 => t.linear_velocity[0] = f32::MAX,
-            _ => t.rotation = [0.00009, 0., 0., 0.001],
+            _ => t.rotation = [1e-5, 0., 0., 1e-5],
         }
         assert_eq!(
             p.reconcile_committed_body(ecs, ids[0], key(0), 2, &t),

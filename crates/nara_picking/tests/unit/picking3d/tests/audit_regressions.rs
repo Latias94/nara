@@ -430,6 +430,7 @@ fn default_query_follows_disabled_ancestors_and_composes_with_writers() {
     let root = world.spawn((Hidden, OriginExempt)).id();
     let relay = world.spawn((Hidden, ChildOf(root))).id();
     let child = world.spawn(ChildOf(relay)).id();
+    let entities_before = world.entities().len();
     let mut state = SystemState::<(
         RayPickQuery3d,
         ResMut<Answer>,
@@ -437,6 +438,7 @@ fn default_query_follows_disabled_ancestors_and_composes_with_writers() {
         Local<u32>,
         Query<Entity>,
     )>::new(&mut world);
+    assert_eq!(world.entities().len(), entities_before);
     let mut check = |world: &mut World, expected| {
         let (query, mut result, mut writer, mut runs, enabled) = state.get_mut(world).unwrap();
         result.0 = query.meshes.origins.is_exempt(child);
@@ -456,4 +458,34 @@ fn default_query_follows_disabled_ancestors_and_composes_with_writers() {
     world.entity_mut(relay).insert(OriginExempt);
     check(&mut world, true);
     assert_eq!(world.resource::<Messages<Signal>>().len(), 5);
+
+    // InclusiveQuery spawns zero observer entities, supports later custom disabling
+    // components cleanly, and never panics on world.clear_resources().
+    #[derive(nara_ecs::Component)]
+    struct HiddenB;
+    world.register_disabling_component::<HiddenB>();
+    let root_b = world.spawn((HiddenB, OriginExempt)).id();
+    let relay_b = world.spawn((HiddenB, ChildOf(root_b))).id();
+    let child_b = world.spawn(ChildOf(relay_b)).id();
+    world.clear_resources();
+    let entities_before_b = world.entities().len();
+    let mut state_b = SystemState::<RayPickQuery3d>::new(&mut world);
+    assert_eq!(world.entities().len(), entities_before_b);
+    assert!(
+        state_b
+            .get(&world)
+            .unwrap()
+            .meshes
+            .origins
+            .is_exempt(child_b)
+    );
+    world.entity_mut(relay_b).remove::<ChildOf>();
+    assert!(
+        !state_b
+            .get(&world)
+            .unwrap()
+            .meshes
+            .origins
+            .is_exempt(child_b)
+    );
 }

@@ -102,6 +102,13 @@ pub struct VolumetricGodraysFeature3d {
     atmospheres: VolumeAtmospheres,
     gpu: Option<GodrayGpu>,
     history: nara_render_core::gpu::ViewHistory<u64>,
+    presentations: HashMap<
+        nara_render_core::RenderViewId,
+        (
+            nara_render_core::RenderTarget,
+            nara_render_core::RenderPresentationStamp,
+        ),
+    >,
     world: Option<nara_ecs::bevy_ecs::world::WorldId>,
 }
 
@@ -136,6 +143,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
     ) {
         if self.world.replace(world.id()) != Some(world.id()) {
             self.history = Default::default();
+            self.presentations.clear();
         }
         self.history.stage_retirements_retaining(
             |camera| world.get_entity(camera).is_ok(),
@@ -149,7 +157,43 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         );
     }
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        self.history.finish(frame, submitted);
+        if submitted
+            && frame
+                .image_registration()
+                .is_some_and(|image| !image.is_live())
+        {
+            self.history.retire_target(frame.temporal_target(), None);
+        } else {
+            self.history.finish(frame, submitted);
+        }
+        if submitted {
+            let target = frame.temporal_target();
+            self.presentations
+                .retain(|_, (previous, _)| *previous != target);
+            for view in frame.views() {
+                if self.history.submitted(view.id).is_some() {
+                    self.presentations
+                        .insert(view.id, (target, frame.presentation_stamp()));
+                }
+            }
+        }
+    }
+    fn retire_targets(
+        &mut self,
+        retired: &dyn Fn(
+            nara_render_core::RenderTarget,
+            nara_render_core::RenderPresentationStamp,
+        ) -> bool,
+    ) {
+        let targets: std::collections::HashSet<_> = self
+            .presentations
+            .values()
+            .filter_map(|&(target, stamp)| retired(target, stamp).then_some(target))
+            .collect();
+        self.history
+            .retire_matching(|target| targets.contains(&target));
+        self.presentations
+            .retain(|_, (target, _)| !targets.contains(target));
     }
     fn finish_frame_extraction(&mut self, submitted: bool) {
         if submitted {

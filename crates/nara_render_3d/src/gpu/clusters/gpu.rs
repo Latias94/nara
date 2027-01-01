@@ -1,4 +1,3 @@
-use super::ClusterGrid;
 use crate::gpu::GpuResult;
 use crate::gpu::bindings;
 use crate::shader::builtin::culling::{
@@ -91,30 +90,30 @@ pub(in crate::gpu) struct ClusterInput {
 impl ClusterInput {
     pub(in crate::gpu) fn new(
         camera: CameraGeometry3d,
-        origin: Vec3,
         jitter: ViewJitter3d,
-        grid: &ClusterGrid,
+        grid: &super::RelativeGrid,
         directional: usize,
         lights: impl ExactSizeIterator<Item = (Vec3, f32)>,
     ) -> GpuResult<Self> {
         let prefix = u32::try_from(CELLS + 1 + CELLS.checked_mul(lights.len()).ok_or(CAPACITY)?)
             .map_err(|_| CAPACITY)?;
+        let origin = grid.origin;
         let clip = jitter.raster_clip(camera.relative_clip(origin));
         let far = clip.row(2).as_dvec4();
+        // Use the exact camera-relative near center, near unit, and logarithmic scale from RelativeGrid.
+        let [_, near, depth]: [[f32; 4]; 3] = bytemuck::cast(grid.grid.view);
+        let near_center = Vec3::from_slice(&near[..3]).as_dvec3();
         let axis = camera.depth_axis.as_dvec3();
         let scale = -far.truncate().dot(axis) / axis.length_squared();
-        let near_center = camera.near_center.as_dvec3() - origin.as_dvec3();
         let span = (far.truncate().dot(near_center) + far.w) / scale;
         let finite = if scale > 0. && span.is_finite() && span > 0. {
             span as f32
         } else {
             -1.
         };
-        // Use the exact near unit and logarithmic scale supplied to fragment lookup.
-        let [_, near, depth]: [[f32; 4]; 3] = bytemuck::cast(grid.view);
         let mut data = Vec::with_capacity(HEADER + lights.len());
         data.extend([
-            near_center.as_vec3().extend(near[3]).to_array(),
+            near,
             depth,
             far.as_vec4().to_array(),
             [finite, directional as f32, 0., 0.],

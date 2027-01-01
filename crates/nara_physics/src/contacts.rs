@@ -45,8 +45,10 @@ impl<K: Ord> HitRank<K> {
     }
 
     pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        (self.distance + 0.)
-            .total_cmp(&(other.distance + 0.))
+        (!self.distance.is_finite())
+            .cmp(&(!other.distance.is_finite()))
+            .then_with(|| (self.distance + 0.).total_cmp(&(other.distance + 0.)))
+            .then_with(|| (!self.quality.is_finite()).cmp(&(!other.quality.is_finite())))
             .then_with(|| (other.quality + 0.).total_cmp(&(self.quality + 0.)))
             .then_with(|| self.order.cmp(&other.order))
             .then_with(|| self.part.cmp(&other.part))
@@ -827,4 +829,42 @@ fn swapping_motion_authority_preserves_compound_references_until_source_changes(
     );
     assert_eq!(events, [(pair, false)]);
     assert!(!shapes.is_active(a, b, false));
+}
+
+#[test]
+fn hit_rank_orders_non_finite_distance_and_quality_strictly_last() {
+    let finite = HitRank {
+        distance: 5.0,
+        quality: 1.0,
+        order: 1u32,
+        part: 0,
+    };
+    let neg_nan_dist = HitRank {
+        distance: -f32::NAN,
+        quality: 1.0,
+        order: 0u32,
+        part: 0,
+    };
+    let inf_dist = HitRank {
+        distance: f32::INFINITY,
+        quality: 1.0,
+        order: 0u32,
+        part: 0,
+    };
+    let nan_quality = HitRank {
+        distance: 5.0,
+        quality: f32::NAN,
+        order: 0u32,
+        part: 0,
+    };
+    let inf_quality = HitRank {
+        distance: 5.0,
+        quality: f32::INFINITY,
+        order: 0u32,
+        part: 0,
+    };
+    for invalid in [neg_nan_dist, inf_dist, nan_quality, inf_quality] {
+        assert_eq!(finite.compare(&invalid), std::cmp::Ordering::Less);
+        assert_eq!(invalid.compare(&finite), std::cmp::Ordering::Greater);
+    }
 }

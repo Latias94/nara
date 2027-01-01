@@ -6,10 +6,7 @@ use super::query::in_viewport;
 use super::{Pick2dPolicy, PickTileLayer2d, PickTilemapLayer2d, Pickable2d, RayPickHit2d};
 use nara_asset::tilemap::TilemapMutationLog;
 use nara_core::Vec2;
-use nara_ecs::bevy_ecs::{
-    system::{ParamBuilder, SystemParamBuilder, SystemState},
-    world::FromWorld,
-};
+use nara_ecs::bevy_ecs::{system::SystemState, world::FromWorld};
 use nara_ecs::{
     Entity, Query, Resource, SystemParam, With, World, bevy_ecs::entity::EntityHashMap,
 };
@@ -27,7 +24,7 @@ use std::sync::{Mutex, OnceLock};
 pub(super) struct ManualCapture(Mutex<SystemState<TileCapture<'static, 'static>>>);
 impl FromWorld for ManualCapture {
     fn from_world(world: &mut World) -> Self {
-        Self(Mutex::new(TileCapture::builder().build_state(world)))
+        Self(Mutex::new(SystemState::new(world)))
     }
 }
 
@@ -74,7 +71,6 @@ type Layers<'w, 's> = Query<
 >;
 
 #[derive(SystemParam)]
-#[system_param(builder)]
 pub(crate) struct TileCapture<'w, 's> {
     tiles: Layers<'w, 's>,
     sprites: Query<'w, 's, (Entity, &'static Sprite, &'static GlobalTransform)>,
@@ -93,8 +89,19 @@ impl FlatFrame {
     }
 
     pub(crate) fn freeze(&self, sources: &TileCapture) {
-        self.snapshot
-            .get_or_init(|| sources.capture(&self.view, self.parallax, |_| true));
+        self.snapshot.get_or_init(|| {
+            let has_parallax = self.parallax && !sources.parallax.is_empty();
+            sources.capture(
+                &self.view,
+                &sources.hierarchy,
+                |_| true,
+                |e, mapping| {
+                    has_parallax
+                        .then(|| sources.parallax.placement(e, mapping))
+                        .flatten()
+                },
+            )
+        });
     }
 
     pub(super) fn observe(&self, world: &World) {
@@ -107,11 +114,18 @@ impl FlatFrame {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Ok(sources) = state.get(world) {
                 // This cached state predates filters registered between plugin build
-                // and the first schedule. Check live eligibility before freezing.
+                // and the first schedule. Check live eligibility, hierarchy, and parallax.
                 self.snapshot.get_or_init(|| {
-                    sources.capture(&self.view, self.parallax, |entity| {
-                        crate::enabled_entity(world, entity).is_some()
-                    })
+                    sources.capture(
+                        &self.view,
+                        world,
+                        |entity| crate::enabled_entity(world, entity).is_some(),
+                        |entity, mapping| {
+                            self.parallax
+                                .then(|| parallax::world_placement(world, entity, mapping))
+                                .flatten()
+                        },
+                    )
                 });
             }
         }
@@ -195,22 +209,12 @@ impl FlatFrame {
 }
 
 impl TileCapture<'_, '_> {
-    pub(crate) fn builder() -> impl SystemParamBuilder<TileCapture<'static, 'static>> + Send + Sync
-    {
-        TileCaptureBuilder {
-            tiles: ParamBuilder,
-            sprites: ParamBuilder,
-            meshes: ParamBuilder,
-            hierarchy: super::hierarchy::PickHierarchy::builder(),
-            parallax: ParamBuilder,
-        }
-    }
-
     fn capture(
         &self,
         view: &ExtractedView,
-        parallax: bool,
+        hierarchy: &impl Hierarchy,
         enabled: impl Fn(Entity) -> bool,
+        placement: impl Fn(Entity, nara_render_frame::ViewMapping2d) -> Placement,
     ) -> Snapshot {
         let mut snapshot = Snapshot::default();
         if self.tiles.is_empty() {
@@ -218,17 +222,12 @@ impl TileCapture<'_, '_> {
         }
         let layers = RenderLayers::from(view.view_layers);
         let mapping = view.mapping_2d().expect("flat view");
-        let depth = self.hierarchy.depth_bound();
-        let parent = |e| self.hierarchy.parent(e);
-        let scene = |e| self.hierarchy.scene_order(e);
-        let has_parallax = parallax && !self.parallax.is_empty();
-        let pose = |e| {
-            has_parallax
-                .then(|| self.parallax.placement(e, mapping))
-                .flatten()
-        };
+        let depth = hierarchy.depth_bound();
+        let parent = |e| hierarchy.parent(e);
+        let scene = |e| hierarchy.scene_order(e);
+        let pose = |e| placement(e, mapping);
         let mut index = PainterHierarchyIndex::default();
-        let mut hierarchy = |e| self.hierarchy.path(&mut index, e);
+        let mut path = |e| hierarchy.path(&mut index, e);
         for (entity, layer, global, visible, mask, link, log) in &self.tiles {
             if !enabled(entity) || !visible_on(layers, visible, mask) {
                 continue;
@@ -237,7 +236,7 @@ impl TileCapture<'_, '_> {
                 continue;
             };
             let mut masks = Vec::new();
-            self.hierarchy.visit_masks(entity, |node, clip, global| {
+            hierarchy.visit_masks(entity, |node, clip, global| {
                 masks.push((clip, *global, pose(node)));
                 true
             });
@@ -248,7 +247,7 @@ impl TileCapture<'_, '_> {
                 pose: pose(entity),
                 masks,
                 scene: scene(entity),
-                hierarchy: hierarchy(entity),
+                hierarchy: path(entity),
             });
         }
         if snapshot.tiles.is_empty() {
@@ -275,7 +274,7 @@ impl TileCapture<'_, '_> {
                 },
             );
             if let Some(order) = order {
-                snapshot.draws.insert(entity, (order, hierarchy(entity)));
+                snapshot.draws.insert(entity, (order, path(entity)));
             }
         }
         for (entity, mesh, global) in &self.meshes {
@@ -297,7 +296,7 @@ impl TileCapture<'_, '_> {
                 None,
                 0.,
             ) {
-                snapshot.draws.insert(entity, (order, hierarchy(entity)));
+                snapshot.draws.insert(entity, (order, path(entity)));
             }
         }
         snapshot

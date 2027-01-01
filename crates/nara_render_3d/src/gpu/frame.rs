@@ -482,9 +482,8 @@ impl FrameData {
                 if use_gpu {
                     let input = ClusterInput::new(
                         camera,
-                        origin,
                         jitter,
-                        &grid.grid,
+                        &grid,
                         lights.directional_count(),
                         local_lights.iter().map(LightData::sphere),
                     )?;
@@ -699,11 +698,11 @@ impl FrameData {
     ) -> GpuResult<wgpu::BindGroup> {
         let view = self.view_bindings(id)?;
         let mut entries = ViewEntries::new(view.main.entry(0, &self.buffer));
-        let mut residency = [None; 11];
+        let mut residency = [None; 13];
         let mut cloud_fallback = None;
         if key.lit() {
             let light = lighting.required("missing 3D view lighting")?;
-            residency[10] = view
+            residency[9] = view
                 .lighting
                 .gpu_clusters
                 .as_ref()
@@ -739,7 +738,7 @@ impl FrameData {
         if key.mrt_velocity() {
             let geometry = motion.required("missing opaque motion history")?;
             entries.extend(geometry.entries());
-            residency[9] = Some(geometry.residency());
+            residency[10..13].copy_from_slice(&geometry.residencies());
         }
         if key.shading() {
             residency[2] = fog.1;
@@ -767,7 +766,7 @@ impl FrameData {
                 wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
             ));
         }
-        Ok(self.bind_view(device, pipelines, key, entries, [None; 11]))
+        Ok(self.bind_view(device, pipelines, key, entries, [None; 13]))
     }
 
     fn bind_view<'a>(
@@ -776,7 +775,7 @@ impl FrameData {
         pipelines: &Pipelines,
         key: PbrViewLayoutKey,
         mut entries: ViewEntries<'a>,
-        mut residency: [Option<GpuAllocationId>; 11],
+        mut residency: [Option<GpuAllocationId>; 13],
     ) -> wgpu::BindGroup {
         residency[0] = Some(self.buffer_residency);
         if key.wind_field {

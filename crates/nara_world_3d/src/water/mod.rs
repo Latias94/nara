@@ -177,6 +177,8 @@ impl WaterFeature3d {
             self.previous_budget.park(gpu.epoch, gpu.ocean_budget);
         }
         self.device = WaterDeviceState::default();
+        self.reflections
+            .retain(|_, (_, reflection)| !reflection.retains_published_output());
         if let Some(history) = &self.reflection_history {
             let retired = std::mem::take(&mut *crate::gpu::cache_lock(history));
             drop(retired);

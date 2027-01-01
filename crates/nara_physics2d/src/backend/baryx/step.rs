@@ -40,6 +40,19 @@ impl BaryxWorld2d {
                 return Err(e);
             }
         };
+        if self.storage.standalone().is_some() {
+            if !dt.is_finite() {
+                return Err(PhysicsError2d::SimulationFailed(
+                    baryx_2d::PhysicsError::NonFinite,
+                ));
+            }
+            if !(1.0e-8..=1.0e3).contains(&dt) {
+                return Err(PhysicsError2d::SimulationFailed(
+                    baryx_2d::PhysicsError::InvalidParameter,
+                ));
+            }
+        }
+        let standalone_backup = self.capture_standalone_backup();
 
         self.state
             .one_way_passages
@@ -90,6 +103,7 @@ impl BaryxWorld2d {
                 return Err(error);
             }
         }
+        self.restore_standalone_backup(standalone_backup, result.is_err());
         result?;
         messages
             .areas
@@ -875,6 +889,7 @@ mod tests {
                     RigidBody2d::Dynamic,
                     Collider2d::circle(0.5),
                     Transform::IDENTITY,
+                    Velocity2d::default(),
                     Teleport2d,
                     impulse,
                     pass.clone(),
@@ -918,6 +933,62 @@ mod tests {
                     .is_empty()
             );
             assert!(app.world().resource::<Messages<ImpactEvent2d>>().is_empty());
+            // A subsequent valid step must apply the unconsumed impulse exactly once (never 2x).
+            let mut valid_clock = App::new();
+            valid_clock.step_fixed(Duration::from_millis(16)).unwrap();
+            let world = app.world_mut().unwrap();
+            world.insert_resource(*valid_clock.world().resource::<FixedTime>());
+            let step_ok: Result<(), _> = world.run_system_once(crate::simulation::step_physics);
+            step_ok.unwrap();
+            world
+                .run_system_once(crate::simulation::write_back_dynamic_state)
+                .unwrap();
+            let vx_after_retry = app.world().get::<Velocity2d>(id).unwrap().linear.x;
+            assert_eq!(
+                app.world().get::<ExternalImpulse2d>(id),
+                Some(&ExternalImpulse2d::default())
+            );
+
+            let mut baseline = App::new();
+            baseline.add_plugin(Physics2dPlugin::baryx()).unwrap();
+            let base_id = baseline
+                .world_mut()
+                .unwrap()
+                .spawn((
+                    RigidBody2d::Dynamic,
+                    Collider2d::circle(0.5),
+                    Transform::IDENTITY,
+                    Velocity2d::default(),
+                    Teleport2d,
+                    impulse,
+                    pass.clone(),
+                ))
+                .id();
+            if hooks {
+                baseline.world_mut().unwrap().spawn((
+                    Collider2d::circle(0.5),
+                    OneWayCollider2d::default(),
+                    Transform::from_xy(0., -1.),
+                ));
+            }
+            let base_world = baseline.world_mut().unwrap();
+            base_world.insert_resource(*valid_clock.world().resource::<FixedTime>());
+            let base_ok: Result<(), _> =
+                base_world.run_system_once(crate::simulation::step_physics);
+            base_ok.unwrap();
+            base_world
+                .run_system_once(crate::simulation::write_back_dynamic_state)
+                .unwrap();
+            let vx_baseline = baseline
+                .world()
+                .get::<Velocity2d>(base_id)
+                .unwrap()
+                .linear
+                .x;
+            assert!(
+                (vx_after_retry - vx_baseline).abs() < 1e-5,
+                "{vx_after_retry} vs {vx_baseline}"
+            );
         }
     }
 

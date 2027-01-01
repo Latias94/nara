@@ -4,12 +4,8 @@ use super::{
     receipts::{Receipts, reconcile},
     types::Capture,
 };
-#[cfg(feature = "2d")]
-use crate::picking2d::presented::TileCapture;
 use nara_app::{App, PluginError};
 use nara_core::Vec3;
-#[cfg(feature = "2d")]
-use nara_ecs::bevy_ecs::system::{ParamBuilder, SystemParamBuilder};
 use nara_ecs::{
     Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, bevy_ecs::entity::Entities,
 };
@@ -28,22 +24,6 @@ struct Installed;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     if !app.world().contains_resource::<Installed>() {
-        #[cfg(feature = "2d")]
-        let reconcile_system =
-            || (ParamBuilder, ParamBuilder, TileCapture::builder()).build_system(reconcile);
-        #[cfg(not(feature = "2d"))]
-        let reconcile_system = || reconcile;
-        #[cfg(feature = "2d")]
-        let mark_pending = (
-            ParamBuilder,
-            ParamBuilder,
-            ParamBuilder,
-            ParamBuilder,
-            ParamBuilder,
-            ParamBuilder,
-            (TileCapture::builder(), ParamBuilder, ParamBuilder),
-        )
-            .build_system(mark_pending);
         let freeze = mark_pending
             .in_set(CameraCanvasSet::Freeze)
             .after(CameraCanvasSet::Merge)
@@ -55,11 +35,11 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             .init_resource::<ViewOverrides<Arc<Capture>>>()?
             .add_systems(
                 nara_app::CoreStage::First,
-                reconcile_system().before(nara_app::FrameIngress),
+                reconcile.before(nara_app::FrameIngress),
             )?
             .add_systems(
                 nara_app::FrameIntent,
-                reconcile_system().before(nara_input::InputSet::ProjectInput),
+                reconcile.before(nara_input::InputSet::ProjectInput),
             )?
             .add_systems(
                 nara_app::CoreStage::FixedUpdate,

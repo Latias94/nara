@@ -5,10 +5,7 @@ use nara_asset::{
     model::{AlphaMode, Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
-use nara_ecs::{
-    Entity, Has, Query, Res, SystemParam,
-    bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
-};
+use nara_ecs::{Entity, Has, Query, Res, SystemParam};
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
 use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshPick3d, PresentedMeshes3d, PresentedRay3d,
@@ -43,7 +40,6 @@ type MultiMeshHost = (
 );
 
 #[derive(SystemParam)]
-#[system_param(builder)]
 pub(super) struct MeshPicker<'w, 's> {
     meshes: Query<'w, 's, MeshInstance>,
     multi_meshes: Query<'w, 's, MultiMeshHost>,
@@ -73,22 +69,6 @@ struct Candidate<'a> {
 }
 
 impl MeshPicker<'_, '_> {
-    pub(super) fn builder() -> impl SystemParamBuilder<MeshPicker<'static, 'static>> + Send + Sync {
-        MeshPickerBuilder {
-            meshes: ParamBuilder,
-            multi_meshes: ParamBuilder,
-            mesh_assets: ParamBuilder,
-            material_assets: ParamBuilder,
-            asset_server: ParamBuilder,
-            asset_states: ParamBuilder,
-            pickable: ParamBuilder,
-            enabled: ParamBuilder,
-            presented: ParamBuilder,
-            presentation: ParamBuilder,
-            origins: OriginDomains::builder(),
-        }
-    }
-
     pub(super) fn instance_revision(&self, entity: Entity, index: usize) -> Option<u64> {
         let (_, multi, ..) = self.multi_meshes.get(entity).ok()?;
         (index < multi.visible_instances().len()).then(|| multi.instances.revision())

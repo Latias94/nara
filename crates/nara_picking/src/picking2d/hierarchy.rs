@@ -1,10 +1,5 @@
-use crate::origin;
 use nara_ecs::{
-    Children, Entity, Query, SystemParam, With, World,
-    bevy_ecs::{
-        entity::Entities,
-        system::{ParamBuilder, SystemParamBuilder},
-    },
+    Children, Entity, InclusiveQuery, SystemParam, With, World, bevy_ecs::entity::Entities,
 };
 use nara_render_2d::sprite::PainterHierarchyIndex;
 use nara_render_data::{CanvasGroup2d, ClipMask2d, RenderLayers};
@@ -12,7 +7,7 @@ use nara_scene::spatial::{
     ChildOf, GlobalRenderOrder2d, GlobalTransform, InheritedVisibility, RenderOrder2d,
 };
 
-type AncestorStateQuery<'w, 's> = Query<
+type AncestorStateQuery<'w, 's> = InclusiveQuery<
     'w,
     's,
     (
@@ -23,26 +18,12 @@ type AncestorStateQuery<'w, 's> = Query<
 >;
 
 #[derive(SystemParam)]
-#[system_param(builder)]
 pub(super) struct PickHierarchy<'w, 's> {
-    parents: Query<'w, 's, &'static ChildOf>,
-    children: Query<'w, 's, &'static Children>,
+    parents: InclusiveQuery<'w, 's, &'static ChildOf>,
+    children: InclusiveQuery<'w, 's, &'static Children>,
     entities: &'w Entities,
     ancestors: AncestorStateQuery<'w, 's>,
-    orders: Query<'w, 's, &'static GlobalRenderOrder2d, With<RenderOrder2d>>,
-}
-
-impl PickHierarchy<'_, '_> {
-    pub(super) fn builder() -> impl SystemParamBuilder<PickHierarchy<'static, 'static>> + Send + Sync
-    {
-        PickHierarchyBuilder {
-            entities: ParamBuilder,
-            parents: origin::structural(),
-            children: origin::structural(),
-            ancestors: origin::structural(),
-            orders: origin::structural(),
-        }
-    }
+    orders: InclusiveQuery<'w, 's, &'static GlobalRenderOrder2d, With<RenderOrder2d>>,
 }
 
 /// Structural traversal ignores candidate filters. Disabled display objects are

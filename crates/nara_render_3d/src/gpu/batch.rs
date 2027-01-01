@@ -384,7 +384,13 @@ impl ViewDraws {
                             },
                             |all| {
                                 all.iter().any(|bounds| {
-                                    bounds.aabb().is_some_and(|aabb| cull.intersects_aabb(aabb))
+                                    mip_demand::dense_instance_bounds(
+                                        bounds,
+                                        &cull,
+                                        camera.forward,
+                                        draw.route.screen_outline_width,
+                                    )
+                                    .is_none_or(|aabb| cull.frustum.intersects_aabb(aabb))
                                 })
                             },
                         ));

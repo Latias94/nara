@@ -160,9 +160,12 @@ impl WaterFeature3d {
             let anchor = if grid.clipmap { eye } else { [0.0; 2] };
             let [x, z] = anchor;
             let phase_at = |a: f32, b: f32| x * f64::from(a) + z * f64::from(b);
-            let mut band_phase = patches.to_array().map(|inverse| {
-                let cycle = |axis: f64| (axis * f64::from(inverse)).rem_euclid(1.0) as f32;
-                [cycle(x), cycle(z), 0.0, 0.0]
+            let mut band_phase = spectrum.map_or([[0.0; 4]; 3], |config| {
+                config.bands().map(|[patch, _, _, _]| {
+                    let patch = f64::from(patch);
+                    let cycle = |axis: f64| (axis.rem_euclid(patch) / patch) as f32;
+                    [cycle(x), cycle(z), 0.0, 0.0]
+                })
             });
             // Anchor the periodic caustic lattice when the ocean clipmap recenters.
             band_phase[0][2] = (x * 2.9).rem_euclid(256.0) as f32;

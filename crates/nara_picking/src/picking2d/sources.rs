@@ -11,13 +11,7 @@ use crate::origin::{OriginDomains, OriginHistory, PresentationShift};
 use nara_asset::image::ImageAsset;
 use nara_asset::{AssetServer, Assets};
 use nara_core::Vec2;
-use nara_ecs::{
-    Entity, Has, Query, Res, SystemParam, With,
-    bevy_ecs::{
-        entity::Entities,
-        system::{ParamBuilder, SystemParamBuilder},
-    },
-};
+use nara_ecs::{Entity, Has, Query, Res, SystemParam, With, bevy_ecs::entity::Entities};
 use nara_render_2d::sprite::{PainterHierarchyIndex, Sprite};
 use nara_render_2d::{
     camera::parallax::ParallaxScene,
@@ -65,7 +59,6 @@ struct PickAssets<'w> {
 }
 
 #[derive(SystemParam)]
-#[system_param(builder)]
 pub(super) struct PickSources<'w, 's> {
     pub(super) cameras: Query<
         'w,
@@ -93,28 +86,6 @@ pub(super) struct PickSources<'w, 's> {
 }
 
 impl PickSources<'_, '_> {
-    pub(super) fn builder() -> impl SystemParamBuilder<PickSources<'static, 'static>> + Send + Sync
-    {
-        PickSourcesBuilder {
-            cameras: ParamBuilder,
-            sprites: ParamBuilder,
-            sprite_parents: ParamBuilder,
-            locked: ParamBuilder,
-            tile_layers: ParamBuilder,
-            meshes: ParamBuilder,
-            assets: ParamBuilder,
-            skin_scene: ParamBuilder,
-            hierarchy: PickHierarchy::builder(),
-            entities: ParamBuilder,
-            enabled: ParamBuilder,
-            parallax: ParamBuilder,
-            presented: ParamBuilder,
-            origins: OriginDomains::builder(),
-            history: ParamBuilder,
-            world_origin: ParamBuilder,
-        }
-    }
-
     fn masks_allow(
         &self,
         entity: Entity,

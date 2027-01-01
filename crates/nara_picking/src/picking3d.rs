@@ -7,11 +7,7 @@ use nara_app::{
 use nara_core::{Ray3d, Vec3};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, MessageWriter, Query, Res, ResMut, Resource,
-    SystemParam,
-    bevy_ecs::{
-        entity::Entities,
-        system::{ParamBuilder, SystemParamBuilder},
-    },
+    SystemParam, bevy_ecs::entity::Entities,
 };
 use nara_input::{INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet, InputWindowEvent};
 #[cfg(feature = "physics-3d")]
@@ -124,10 +120,8 @@ impl Default for RayPick3d {
 }
 
 /// Direct 3D scene queries for tools and hosts that supply their own rays.
-/// Register custom disabling components before initializing the query. In such worlds
-/// the default system parameter shares a per-world parent index for disabled ancestors.
+/// Register custom disabling components before initializing the query.
 #[derive(SystemParam)]
-#[system_param(builder)]
 pub struct RayPickQuery3d<'w, 's> {
     submitted: Option<Res<'w, nara_render_data_3d::PresentedSpriteQuads<RenderPresentationStamp>>>,
     sprites: Option<Res<'w, nara_render_data_3d::Sprite3dPickSnapshot>>,
@@ -173,21 +167,6 @@ fn merge_collider_hits(
 }
 
 impl RayPickQuery3d<'_, '_> {
-    fn builder() -> impl SystemParamBuilder<RayPickQuery3d<'static, 'static>> + Send + Sync {
-        RayPickQuery3dBuilder {
-            submitted: ParamBuilder,
-            sprites: ParamBuilder,
-            meshes: MeshPicker::builder(),
-            pointer: ParamBuilder,
-            origin: ParamBuilder,
-            history: ParamBuilder,
-            #[cfg(feature = "physics-3d")]
-            physics: ParamBuilder,
-            #[cfg(feature = "physics-3d")]
-            colliders: ParamBuilder,
-        }
-    }
-
     /// Finds the closest allowed collider, mesh or alpha-tested sprite. Tied sprites prefer the largest
     /// sort key. Collider ties use the physics world's support normal and committed order.
     /// Remaining equal distances prefer the first entity
@@ -345,8 +324,8 @@ impl RayPickQuery3d<'_, '_> {
             .into_iter()
             .flatten()
             .min_by(|a, b| {
-                a.distance
-                    .total_cmp(&b.distance)
+                (a.distance + 0.0)
+                    .total_cmp(&(b.distance + 0.0))
                     .then_with(|| a.entity.cmp(&b.entity))
             })
     }
@@ -372,18 +351,19 @@ impl RayPickQuery3d<'_, '_> {
                 {
                     return None;
                 }
-                let hit = batch.intersect(index, ray, limit)?;
+                let (mut hit, distance_f64) = batch.intersect_precise(index, ray, limit)?;
+                hit.distance = (hit.distance + 0.0).abs();
                 let point = if let Some(view) = presented {
                     let shift = view.shift.for_entity(quad.entity, &self.meshes.origins);
-                    shifted_point(ray, f64::from(hit.distance), shift)
+                    shifted_point(ray, distance_f64, shift)
                 } else {
                     hit.point
                 };
                 point.is_finite().then_some((hit, point))
             })
             .min_by(|(a, _), (b, _)| {
-                a.distance
-                    .total_cmp(&b.distance)
+                (a.distance + 0.0)
+                    .total_cmp(&(b.distance + 0.0))
                     .then_with(|| b.sort_key.total_cmp(&a.sort_key))
                     .then_with(|| a.entity.cmp(&b.entity))
             })
@@ -528,28 +508,6 @@ impl Plugin for RayPick3dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         origin::install(app)?;
-        let query = || {
-            (
-                ParamBuilder,
-                ParamBuilder,
-                PresentedScene::builder(),
-                ParamBuilder,
-                ParamBuilder,
-            )
-                .build_system(query_world_pointer)
-        };
-        let dispatch = || {
-            (
-                ParamBuilder,
-                ParamBuilder,
-                PresentedScene::builder(),
-                ParamBuilder,
-                ParamBuilder,
-                ParamBuilder,
-                ParamBuilder,
-            )
-                .build_system(dispatch_scene_picks)
-        };
         app.init_resource::<PresentedMeshes3d>()?
             .init_resource::<WorldPointerHits3d>()?
             .init_resource::<PickWindows3d>()?
@@ -568,16 +526,16 @@ impl Plugin for RayPick3dPlugin {
                     capture_window_focus
                         .before(FrameIngress)
                         .before(InputSet::ProjectInput),
-                    query().in_set(InputSet::QueryWorldPointer),
-                    dispatch().in_set(InputSet::PickWorld),
+                    query_world_pointer.in_set(InputSet::QueryWorldPointer),
+                    dispatch_scene_picks.in_set(InputSet::PickWorld),
                 ),
             )?
             .add_systems(
                 FrameIntent,
                 (
                     capture_window_focus.before(InputSet::ProjectInput),
-                    query().in_set(InputSet::QueryWorldPointer),
-                    dispatch().in_set(InputSet::PickWorld),
+                    query_world_pointer.in_set(InputSet::QueryWorldPointer),
+                    dispatch_scene_picks.in_set(InputSet::PickWorld),
                 ),
             )?;
         Ok(())
@@ -724,7 +682,6 @@ fn capture_window_focus(
 }
 
 #[derive(SystemParam)]
-#[system_param(builder)]
 struct PresentedScene<'w, 's> {
     cameras: Query<
         'w,
@@ -739,14 +696,6 @@ struct PresentedScene<'w, 's> {
 }
 
 impl PresentedScene<'_, '_> {
-    fn builder() -> impl SystemParamBuilder<PresentedScene<'static, 'static>> + Send + Sync {
-        PresentedSceneBuilder {
-            cameras: ParamBuilder,
-            panels: ParamBuilder,
-            query: RayPickQuery3d::builder(),
-        }
-    }
-
     fn camera(&self, entity: Entity) -> Option<RayPick3d> {
         let (options, camera) = self.cameras.get(entity).ok()?;
         // Manual views may have a producer without a physical camera.

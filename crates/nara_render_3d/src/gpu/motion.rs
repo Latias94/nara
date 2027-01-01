@@ -100,7 +100,7 @@ pub(super) struct Snapshot {
     materials: HashMap<super::instances::MaterialId, Option<MotionMaterial>>,
     skin: SkinUniforms,
     // Only views with custom vertex displacement need a submitted appearance snapshot.
-    displacement: Option<wgpu::Buffer>,
+    displacement: Option<(wgpu::Buffer, Arc<nara_render_core::gpu::GpuAllocation>)>,
     morph_weights: Vec<u32>,
     globals: nara_render_data::GlobalShaderParams,
     material_origin: Vec3,
@@ -183,16 +183,19 @@ impl Snapshot {
         if self
             .displacement
             .as_ref()
-            .is_some_and(|b| b.size() < needed)
+            .is_some_and(|(b, _)| b.size() < needed)
         {
             self.displacement = None;
         }
-        let buffer = self.displacement.get_or_insert_with(|| {
-            crate::gpu::bindings::buffer(
-                context,
-                "nara_3d_displacement_history",
-                needed.next_power_of_two().min(limit),
-                crate::gpu::bindings::STORAGE_UPLOAD,
+        let (buffer, _) = self.displacement.get_or_insert_with(|| {
+            (
+                crate::gpu::bindings::buffer(
+                    context,
+                    "nara_3d_displacement_history",
+                    needed.next_power_of_two().min(limit),
+                    crate::gpu::bindings::STORAGE_UPLOAD,
+                ),
+                Arc::new(nara_render_core::gpu::GpuAllocation::default()),
             )
         });
         if !joints.is_empty() {
@@ -374,13 +377,13 @@ struct MotionUpload {
 #[derive(Clone)]
 enum MotionPalette {
     Frame(Binding),
-    Displaced(wgpu::Buffer),
+    Displaced(wgpu::Buffer, GpuAllocationId),
 }
 
 #[derive(Clone)]
 pub(super) struct MotionGeometry {
     upload: MotionUpload,
-    poses: Option<(wgpu::Buffer, u64)>,
+    poses: Option<(wgpu::Buffer, u64, Option<GpuAllocationId>)>,
 }
 
 impl MotionGeometry {
@@ -392,12 +395,23 @@ impl MotionGeometry {
         self.upload.residency
     }
 
+    pub(super) fn residencies(&self) -> [Option<GpuAllocationId>; 3] {
+        [
+            Some(self.upload.residency),
+            self.poses.as_ref().and_then(|(_, _, id)| *id),
+            match &self.upload.joints {
+                Some(MotionPalette::Displaced(_, id)) => Some(*id),
+                _ => None,
+            },
+        ]
+    }
+
     pub(super) fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
         let upload = &self.upload;
         // On reset the vertex shader skips both history reads. Bind valid read-only ranges
         // from the same upload so the pipeline and layout stay resident across cuts.
         let pose = match &self.poses {
-            Some((buffer, size)) => {
+            Some((buffer, size, _)) => {
                 buffer_binding(POSE_BINDING, buffer, 0, wgpu::BufferSize::new(*size))
             }
             None => upload.uniform.entry(POSE_BINDING, &upload.buffer),
@@ -406,7 +420,7 @@ impl MotionGeometry {
             upload.uniform.entry(VIEW_BINDING, &upload.buffer),
             pose,
             match &upload.joints {
-                Some(MotionPalette::Displaced(buffer)) => {
+                Some(MotionPalette::Displaced(buffer, _)) => {
                     buffer_binding(JOINT_BINDING, buffer, 0, None)
                 }
                 Some(MotionPalette::Frame(binding)) => binding.entry(JOINT_BINDING, &upload.buffer),
@@ -691,8 +705,8 @@ impl MotionFrame {
             }
             if inputs.temporal.reset_geometry {
                 None
-            } else if let Some(buffer) = previous.and_then(|p| p.displacement.as_ref()) {
-                Some(MotionPalette::Displaced(buffer.clone()))
+            } else if let Some((buffer, alloc)) = previous.and_then(|p| p.displacement.as_ref()) {
+                Some(MotionPalette::Displaced(buffer.clone(), alloc.id()))
             } else {
                 let palette = previous.map_or(&[][..], |frame| frame.skin.matrices.as_slice());
                 replay_bytes = std::mem::size_of_val(palette);
@@ -818,7 +832,7 @@ impl PoseBuffer {
         frame: u64,
         data: &[DrawData],
         revisions: &[u64],
-    ) -> GpuResult<&wgpu::Buffer> {
+    ) -> GpuResult<(&wgpu::Buffer, Option<GpuAllocationId>)> {
         self.used = frame;
         let bytes = std::mem::size_of_val(data) as u64;
         let limits = context.device.limits();
@@ -847,7 +861,10 @@ impl PoseBuffer {
             self.dirty.mark(start..start + bytes.len());
         })?;
         buffer.upload(context, data, &mut self.dirty)?;
-        buffer.buffer().ok_or(HISTORY_CAPACITY)
+        Ok((
+            buffer.buffer().ok_or(HISTORY_CAPACITY)?,
+            buffer.allocation_id(),
+        ))
     }
 }
 
@@ -1047,7 +1064,7 @@ impl DeviceData {
                 record.frame,
             );
             let buffer = self.motion.poses.entry(key).or_default();
-            let poses = buffer.upload(
+            let (poses, pose_residency) = buffer.upload(
                 context,
                 record.frame,
                 &motion.previous_poses,
@@ -1058,6 +1075,7 @@ impl DeviceData {
             Some((
                 poses,
                 std::mem::size_of_val(motion.previous_poses.as_slice()) as u64,
+                pose_residency,
             ))
         } else {
             None
@@ -1114,7 +1132,7 @@ impl DeviceData {
                     self.pipelines.view_layout(key),
                     (BindGroupKind::Geometry, "nara_3d_motion_geometry", entries),
                     geometry_residencies(
-                        upload.residency,
+                        geometry.residencies(),
                         record.data.buffer_residency,
                         key.wind_field.then_some(wind.residency),
                     ),
@@ -1217,23 +1235,32 @@ fn draw_fullscreen(
 mod tests;
 
 fn geometry_residencies(
-    upload: GpuAllocationId,
+    motion: [Option<GpuAllocationId>; 3],
     view: GpuAllocationId,
     wind: Option<GpuAllocationId>,
-) -> [Option<GpuAllocationId>; 3] {
-    [Some(upload), Some(view), wind]
+) -> [Option<GpuAllocationId>; 5] {
+    [motion[0], motion[1], motion[2], Some(view), wind]
 }
 
 #[test]
 fn geometry_tracks_external_residencies() {
     use nara_render_core::gpu::GpuAllocation;
     let upload = GpuAllocation::default();
+    let pose = GpuAllocation::default();
+    let displaced = GpuAllocation::default();
     let view = GpuAllocation::default();
     let wind = GpuAllocation::default();
+    let motion = [Some(upload.id()), Some(pose.id()), Some(displaced.id())];
     for field in [None, Some(wind.id())] {
         assert_eq!(
-            geometry_residencies(upload.id(), view.id(), field),
-            [Some(upload.id()), Some(view.id()), field]
+            geometry_residencies(motion, view.id(), field),
+            [
+                Some(upload.id()),
+                Some(pose.id()),
+                Some(displaced.id()),
+                Some(view.id()),
+                field,
+            ]
         );
     }
 }

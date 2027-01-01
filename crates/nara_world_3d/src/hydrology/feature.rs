@@ -183,7 +183,7 @@ impl RenderFeature3d for HydrologyFeature3d {
             .unwrap_or_default();
         let environment = EnvironmentSnapshot3d::capture(world)
             .current(crate::gpu::virtual_elapsed(world, frames));
-        self.exclusions.capture(
+        self.exclusions.capture_all(
             self.volumes.iter(world),
             world.get_resource::<nara_render_data::CameraPresentationPoses>(),
         );

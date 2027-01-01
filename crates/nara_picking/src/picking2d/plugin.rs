@@ -1,7 +1,6 @@
 use super::{
     PointerPickEvent2d, RayPickHit2d,
     dispatch::{PickWindows2d, capture_window_focus, dispatch_2d_picks, rebase_pointer_routes},
-    sources::PickSources,
 };
 use crate::{
     origin::{self, CaptureRebase},
@@ -12,10 +11,7 @@ use nara_app::{
     CoreStage::{Extract, First},
     FrameIngress, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
 };
-use nara_ecs::{
-    IntoScheduleConfigs, Res, ResMut,
-    bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
-};
+use nara_ecs::{IntoScheduleConfigs, Res, ResMut};
 use nara_input::{INPUT_PLUGIN_ID, InputSet};
 use nara_render_frame::PresentedSpritePicks2d;
 use nara_render_frame::view::{AdditionalViews, RenderExtractSet, ViewDimension};
@@ -42,17 +38,6 @@ impl Plugin for RayPick2dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         origin::install(app)?;
-        let dispatch = || {
-            (
-                ParamBuilder,
-                ParamBuilder,
-                PickSources::builder(),
-                ParamBuilder,
-                ParamBuilder,
-                ParamBuilder,
-            )
-                .build_system(dispatch_2d_picks)
-        };
         app.init_resource::<PickWindows2d>()?
             .init_resource::<PointerRoutes<RayPickHit2d>>()?
             .init_resource::<PresentedSpritePicks2d>()?
@@ -82,7 +67,7 @@ impl Plugin for RayPick2dPlugin {
                     capture_window_focus
                         .before(FrameIngress)
                         .before(InputSet::ProjectInput),
-                    (super::tilemap::sync_layers, dispatch())
+                    (super::tilemap::sync_layers, dispatch_2d_picks)
                         .chain()
                         .in_set(InputSet::PickWorld),
                 ),
@@ -91,7 +76,7 @@ impl Plugin for RayPick2dPlugin {
                 FrameIntent,
                 (
                     capture_window_focus.before(InputSet::ProjectInput),
-                    (super::tilemap::sync_layers, dispatch())
+                    (super::tilemap::sync_layers, dispatch_2d_picks)
                         .chain()
                         .in_set(InputSet::PickWorld),
                 ),

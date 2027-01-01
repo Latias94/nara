@@ -121,6 +121,67 @@ pub fn query_including_disabled<D: QueryData, F: QueryFilter>(
     builder.build()
 }
 
+/// Read-only query parameter that includes entities with built-in or custom disabling components
+/// registered in [`DefaultQueryFilters`] when the system parameter state initializes.
+pub struct InclusiveQuery<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData, F: QueryFilter = ()>(
+    pub Query<'w, 's, D, F>,
+);
+
+impl<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData, F: QueryFilter> std::ops::Deref
+    for InclusiveQuery<'w, 's, D, F>
+{
+    type Target = Query<'w, 's, D, F>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'w, 's, D: bevy_ecs::query::ReadOnlyQueryData, F: QueryFilter> std::ops::DerefMut
+    for InclusiveQuery<'w, 's, D, F>
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+// SAFETY: Query registers and checks access for the inclusive QueryState used for every fetch.
+unsafe impl<D: bevy_ecs::query::ReadOnlyQueryData + 'static, F: QueryFilter + 'static>
+    bevy_ecs::system::SystemParam for InclusiveQuery<'_, '_, D, F>
+{
+    type State = QueryState<D, F>;
+    type Item<'w, 's> = InclusiveQuery<'w, 's, D, F>;
+
+    fn init_state(world: &mut World) -> Self::State {
+        query_including_disabled(world)
+    }
+
+    fn init_access(
+        state: &Self::State,
+        meta: &mut bevy_ecs::system::SystemMeta,
+        access: &mut bevy_ecs::system::SystemAccess,
+        world: &mut World,
+    ) {
+        Query::<D, F>::init_access(state, meta, access, world);
+    }
+
+    unsafe fn get_param<'w, 's>(
+        state: &'s mut Self::State,
+        meta: &bevy_ecs::system::SystemMeta,
+        world: bevy_ecs::world::unsafe_world_cell::UnsafeWorldCell<'w>,
+        tick: bevy_ecs::change_detection::Tick,
+    ) -> Result<Self::Item<'w, 's>, bevy_ecs::system::SystemParamValidationError> {
+        // SAFETY: The caller provides the access registered for this query state.
+        unsafe { Query::<D, F>::get_param(state, meta, world, tick) }.map(InclusiveQuery)
+    }
+}
+
+// SAFETY: Both the data and filter delegate to the read-only Query implementation.
+unsafe impl<D: bevy_ecs::query::ReadOnlyQueryData + 'static, F: QueryFilter + 'static>
+    bevy_ecs::system::ReadOnlySystemParam for InclusiveQuery<'_, '_, D, F>
+{
+}
+
 /// Bundles and their facade-aware derive.
 pub mod bundle {
     pub use crate::Bundle;

@@ -12,11 +12,11 @@ fn small_light_planes_and_positions_are_translation_invariant() {
     use super::ClusterInput;
     use nara_core::Mat4;
     use nara_render_data_3d::view_geometry::CameraGeometry3d;
-    let packed = |origin| {
+    let packed = |origin, near| {
         let viewport = ViewportRect::new(0, 0, 1280, 720).unwrap();
         let projection = CameraProjection::Perspective {
             fov_y: 1.1,
-            near: 0.25,
+            near,
             far: Some(64.),
         };
         let camera = CameraGeometry3d::new(
@@ -26,20 +26,19 @@ fn small_light_planes_and_positions_are_translation_invariant() {
         )
         .unwrap();
         let jitter = Default::default();
-        let grid = super::RelativeGrid::new(camera, origin, viewport, jitter).grid;
+        let grid = super::RelativeGrid::new(camera, origin, viewport, jitter);
         let lights = [(origin + Vec3::new(2., 1., -5.), 0.5)];
-        ClusterInput::new(
-            camera,
-            camera.relative_origin(None),
-            jitter,
-            &grid,
-            0,
-            lights.into_iter(),
-        )
-        .unwrap()
-        .data
+        ClusterInput::new(camera, jitter, &grid, 0, lights.into_iter())
+            .unwrap()
+            .data
     };
-    assert_eq!(packed(Vec3::ZERO), packed(Vec3::splat(1_000_000.)));
+    for (near, offset) in [(0.25, 1_000_000.), (0.1, 1_000_000.), (0.05, 2_097_152.)] {
+        assert_eq!(
+            packed(Vec3::ZERO, near),
+            packed(Vec3::splat(offset), near),
+            "near={near} offset={offset}"
+        );
+    }
 }
 
 #[test]

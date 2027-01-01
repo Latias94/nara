@@ -63,6 +63,24 @@ pub(super) fn material_slot_uv_scale(material: &Material, slot_index: usize) -> 
     })
 }
 
+pub(super) fn dense_instance_bounds(
+    bounds: &crate::gpu::gpu_driven::InstanceBounds,
+    cull: &RelativeViewCull,
+    camera_forward: Vec3,
+    screen_outline_width: f32,
+) -> Option<nara_core::Aabb3d> {
+    let aabb = bounds.aabb().and_then(|b| cull.relative(b))?;
+    Some(
+        crate::gpu::instances::screen_outline_bounds(
+            aabb,
+            cull.clip,
+            camera_forward,
+            screen_outline_width,
+        )
+        .unwrap_or(aabb),
+    )
+}
+
 pub(super) fn record_draw_mip_demands(
     draw: &Draw,
     dense_bounds: Option<&[crate::gpu::gpu_driven::InstanceBounds]>,
@@ -78,16 +96,14 @@ pub(super) fn record_draw_mip_demands(
         .into_iter()
         .flatten()
         .map(|bounds| {
-            let Some(aabb) = bounds.aabb().and_then(|b| cull.relative(b)) else {
-                return fallback_px;
-            };
-            let bounds = crate::gpu::instances::screen_outline_bounds(
-                aabb,
-                cull.clip,
+            let Some(bounds) = dense_instance_bounds(
+                bounds,
+                cull,
                 camera_forward,
                 draw.route.screen_outline_width,
-            )
-            .unwrap_or(aabb);
+            ) else {
+                return fallback_px;
+            };
             if cull.frustum.intersects_aabb(bounds) {
                 extent(bounds)
             } else {

@@ -270,6 +270,8 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
         self.lighting = None;
+        self.field_trails.clear();
+        self.pending_trails.clear();
         if let Some(gpu) = &mut self.gpu {
             gpu.lighting.finish_frame();
             gpu.settle(self.clock.settle(submitted));
@@ -609,11 +611,12 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn clear_caches(&mut self) {
         self.heightfield_buffers.clear();
-        self.stamp = None;
         self.recording_stamp = None;
         self.next_slot = 0;
         self.draws = 0..0;
         self.depth_draws.clear();
+        self.field_trails.clear();
+        self.pending_trails.clear();
         self.pipeline = None;
         self.coverage_pipeline = None;
         if let Some(gpu) = self.gpu.take() {
@@ -828,7 +831,7 @@ impl FoliageFeature3d {
             .pending
             .iter()
             .zip(&self.uniforms)
-            .zip(pending_trails.iter())
+            .zip(pending_trails.drain(..))
             .enumerate()
         {
             let field = self.fields[index].resolve(mask);
@@ -841,7 +844,7 @@ impl FoliageFeature3d {
                 gpu,
                 (view.view.id, shadow, offsets[ordinal]),
                 wind,
-                trail_binding,
+                &trail_binding,
             );
             state.prepare_draw(
                 gpu,
