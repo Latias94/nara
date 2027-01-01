@@ -15,9 +15,6 @@ mod authored;
 pub use atmosphere::{PbrViewInheritance, fog_for_view, global_godrays};
 #[cfg(feature = "runtime")]
 pub mod camera;
-#[cfg(all(test, feature = "wgpu"))]
-#[path = "../tests/unit/camera/selection.rs"]
-mod camera_selection_tests;
 #[cfg(feature = "wgpu")]
 mod components;
 #[cfg(all(feature = "debug-draw", feature = "wgpu"))]
@@ -50,8 +47,6 @@ mod render_effects;
 mod render_feature;
 #[cfg(feature = "wgpu")]
 mod shadow;
-#[cfg(feature = "wgpu")]
-mod skin;
 #[cfg(feature = "wgpu")]
 mod sky;
 #[cfg(feature = "wgpu")]

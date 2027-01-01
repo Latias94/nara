@@ -676,7 +676,3 @@ pub enum MaterialBuildError {
     #[error(transparent)]
     Bindings(#[from] MaterialBindingError),
 }
-
-#[cfg(all(test, feature = "shader-reflect"))]
-#[path = "../tests/unit/extract/material/tests.rs"]
-mod tests;

@@ -79,18 +79,12 @@ mod reflection_probe;
 mod selection;
 pub use binding_budget::assert_webgpu_core_layout;
 pub use reflection_probe::ReflectionProbe3d;
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../tests/unit/gpu/auto_exposure.rs"]
-mod auto_exposure_tests;
 mod batch;
 #[cfg(test)]
 #[path = "../tests/unit/extract/camera/presentation.rs"]
 mod camera_presentation;
 pub mod clusters;
 mod custom_bindings;
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../tests/unit/gpu/detail_showcase.rs"]
-mod detail_showcase;
 mod draw;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/extension_render_tests.rs"]
@@ -130,9 +124,6 @@ mod raster;
 mod readback;
 mod record;
 mod reflectance;
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../tests/unit/gpu/reflections/tests.rs"]
-mod reflection_tests;
 pub mod rt_scene;
 mod scene;
 pub use nara_render_data_3d::ViewVisibility;

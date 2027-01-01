@@ -34,20 +34,6 @@ const ORTHOGRAPHIC: CameraProjection = CameraProjection::Orthographic {
     far: 8.0,
 };
 
-fn request_gpu() -> GpuContext {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    let adapter = gpu.adapter().get_info();
-    println!(
-        "3D extension readback on {:?} ({})",
-        adapter.backend, adapter.name
-    );
-    gpu
-}
-
 fn renderer(gpu: &GpuContext, pass: Gpu3dPass) -> Renderer {
     let mut renderer = Renderer::new(gpu.clone());
     register_stock_post_process(renderer.passes_mut());
@@ -111,25 +97,7 @@ fn unlit(base_color: Color, alpha_mode: AlphaMode) -> StandardMaterial {
     ))
 }
 
-fn quad(half: Vec2) -> Mesh3d {
-    let positions = [
-        -half,
-        Vec2::new(half.x, -half.y),
-        half,
-        Vec2::new(-half.x, half.y),
-    ];
-    Mesh3d::from_mesh(Arc::new(
-        MeshAsset::new(
-            positions.map(|position| position.extend(0.0)).to_vec(),
-            vec![0, 1, 2, 0, 2, 3],
-            MeshAttributes {
-                tex_coords_0: Some(vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO]),
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    ))
-}
+include!("quad.rs");
 
 fn propagate_scene(world: &mut World) {
     register_spatial(world);

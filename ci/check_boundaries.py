@@ -1837,9 +1837,19 @@ def gpu_rule_body(line):
     return rule
 
 
-def gpu_selector_ids(selector):
-    # nextest rejects references to binaries absent from the checkout. Accept
-    # only finite, anchored alternatives for staged cross-track targets.
+GPU_BINARY_SELECTOR = "binary_id(/_gpu$/)"
+GPU_MODULE_SELECTOR = "test(/(^|::)gpu_native::/)"
+
+
+def gpu_selector_ids(selector, binaries=()):
+    # Resolve conventions against the same inventory used for coverage or
+    # memory-heavy priority. Keep all other selectors finite and anchored.
+    if selector == GPU_BINARY_SELECTOR:
+        return tuple(binary for binary in binaries if binary.endswith("_gpu"))
+    if selector in (GPU_MODULE_SELECTOR, "all()"):
+        return tuple(binaries)
+    if match := re.fullmatch(r"package\(=?([\w-]+)\)", selector):
+        return tuple(binary for binary in binaries if binary.partition("::")[0] == match[1])
     if match := re.fullmatch(r"binary_id\(=([\w:/-]+)\)", selector):
         return (match[1],)
     if match := re.fullmatch(r"binary_id\(/\^\(([\w:-]+(?:\|[\w:-]+)+)\)\$/\)", selector):
@@ -1847,20 +1857,26 @@ def gpu_selector_ids(selector):
     raise SystemExit(f"unsupported nextest GPU selector: {selector}")
 
 
-def nextest_rule_binaries(line):
+def nextest_rule_binaries(line, binaries=()):
     selector, separator, predicate = gpu_rule_body(line).partition(" & ")
-    if separator and not re.fullmatch(r"test\((?:=[\w:]+|/[^/]+/)\)", predicate):
+    if separator and (
+        selector == GPU_MODULE_SELECTOR or not re.fullmatch(r"test\((?:=?[\w:]+|/[^/]+/)\)", predicate)
+    ):
         raise SystemExit(f"unsupported nextest GPU selector: {line}")
-    return gpu_selector_ids(selector)
+    return gpu_selector_ids(selector, binaries)
 
 
 def gpu_rule_matches(line, binary, test):
     """Match one positive disjunct in the repository's line-oriented nextest filters."""
     selector, _, predicate = gpu_rule_body(line).partition(" & ")
-    if binary not in gpu_selector_ids(selector):
+    if binary not in gpu_selector_ids(selector, (binary,)):
         return False
+    if selector == GPU_MODULE_SELECTOR:
+        predicate = selector
     if not predicate or predicate == f"test(={test})":
         return True
+    if substring := re.fullmatch(r"test\(([\w:]+)\)", predicate):
+        return substring[1] in test
     pattern = re.fullmatch(r"test\(/(.+)/\)", predicate)
     return bool(pattern and re.search(pattern[1], test))
 
@@ -1869,11 +1885,11 @@ GPU_REASON = re.compile(r"wgpu|vulkan|gpu|adapter|metal|dx12", re.I)
 
 
 def rust_test_cases(path, binary, prefix="", ancestors=()):
-    """Follow Rust module declarations, including #[path] unit tests and inline modules."""
+    """Follow Rust modules and literal include! calls without adding a module for an include."""
     if not path.is_file() or path in ancestors:
         return
     source = path.read_text(encoding="utf-8")
-    if not any(marker in source for marker in ("mod ", "#[test]", "#[ignore")):
+    if not any(marker in source for marker in ("mod ", "test", "ignore", "include")):
         return
     tokens = [token for token, _ in rust_tokens(source)]
     base = path.parent if not ancestors or path.name == "mod.rs" else path.with_suffix("")
@@ -1893,7 +1909,16 @@ def rust_test_cases(path, binary, prefix="", ancestors=()):
                 if token == "pub" and tokens[index:index + 1] == ["("]:
                     index = rust_group_end(tokens, index) + 1
                 continue
-            if token == "mod" and index + 2 < end:
+            if tokens[index:index + 3] == ["include", "!", "("]:
+                stop = rust_group_end(tokens, index + 2)
+                args = tokens[index + 3:stop]
+                if args and args[1:] in ([], [","]):
+                    literal = rust_string_value(args[0])
+                    if literal and not Path(literal).is_absolute():
+                        target = (path.parent / literal).resolve()
+                        yield from rust_test_cases(target, binary, names, ancestors + (path,))
+                index = stop + 1
+            elif token == "mod" and index + 2 < end:
                 name, delimiter = tokens[index + 1:index + 3]
                 child = names + name + "::"
                 override = attrs.get("path")
@@ -1910,12 +1935,31 @@ def rust_test_cases(path, binary, prefix="", ancestors=()):
                     index += 3
             else:
                 if token == "fn" and ("test" in attrs or "ignore" in attrs):
-                    reason = "".join(attrs.get("ignore", []))
+                    reason = rust_ignore_reason(attrs["ignore"], path) if "ignore" in attrs else ""
                     yield binary, names + tokens[index + 1], "ignore" in attrs, bool(GPU_REASON.search(reason)), path
                 index = rust_group_end(tokens, index) + 1 if token in _RUST_DELIMITERS else index + 1
             attrs.clear()
 
     yield from walk(0, len(tokens), base, prefix, path.parent)
+
+
+def rust_ignore_reason(args, path):
+    reason = rust_string_value(args[1]) if len(args) == 2 and args[0] == "=" else None
+    if not reason or not reason.strip():
+        raise SystemExit(f"{path}: #[ignore] requires a non-empty reason string")
+    return reason
+
+
+def rust_ignore_reasons(path):
+    """Check even files outside the module inventory, excluding comments and string contents."""
+    source = path.read_text(encoding="utf-8")
+    if "ignore" not in source:
+        return
+    tokens = [token for token, _ in rust_tokens(source)]
+    for index, token in enumerate(tokens):
+        if token == "ignore" and tokens[index - 2:index] == ["#", "["]:
+            stop = rust_group_end(tokens, index - 1)
+            yield rust_ignore_reason(tokens[index + 1:stop], path)
 
 
 def integration_targets(package):
@@ -1976,7 +2020,7 @@ def check_memory_group_priority(profiles, memory_rule, cases):
                 if not line.strip():
                     continue
                 try:
-                    binaries = nextest_rule_binaries(line)
+                    binaries = nextest_rule_binaries(line, cases)
                 except SystemExit:
                     raise SystemExit(reason) from None
                 for binary in binaries:
@@ -2010,6 +2054,46 @@ def check_nextest_memory_heavy(data, root=Path(".")):
     check_memory_group_priority(data["profile"], rules[0], cases)
 
 
+def nextest_group_overrides(profiles, profile):
+    """Child overrides take precedence. Other override fields do not assign a group."""
+    visited = set()
+    while profile:
+        if profile in visited:
+            raise SystemExit(f"cyclic nextest profile inheritance: {profile}")
+        visited.add(profile)
+        config = profiles.get(profile, {})
+        for entry in config.get("overrides", []):
+            if "test-group" in entry:
+                yield entry
+        profile = config.get("inherits", "default" if profile != "default" else None)
+
+
+def check_gpu_group_priority(profiles, required):
+    """Retire each GPU test on its first unconditional group assignment."""
+    for profile, expected in (("default", "gpu"), ("ci", "gpu"), ("ci-sw-gpu", "gpu-sw")):
+        pending = defaultdict(set)
+        for binary, test in required:
+            pending[binary].add(test)
+        for entry in nextest_group_overrides(profiles, profile):
+            if not pending:
+                break
+            # The subprocess filter uses spaced ORs on one line as well as regex alternation.
+            for line in re.split(r"\s+\|\s+", entry.get("filter", "all()").strip()):
+                for binary in nextest_rule_binaries(line, pending):
+                    matched = {t for t in pending.get(binary, ()) if gpu_rule_matches(line, binary, t)}
+                    if not matched:
+                        continue
+                    if entry["test-group"] != expected:
+                        raise SystemExit(
+                            f"nextest {profile}: group '{entry['test-group']}' would preempt "
+                            f"{expected} for {binary} {min(matched)}"
+                        )
+                    if "platform" not in entry:
+                        pending[binary] -= matched
+                        if not pending[binary]:
+                            del pending[binary]
+
+
 def check_nextest_gpu_coverage(root=Path(".")):
     """Ensure GPU-ignored tests stay bounded by .config/nextest.toml gpu/gpu-sw groups."""
     root = root.resolve()
@@ -2018,12 +2102,10 @@ def check_nextest_gpu_coverage(root=Path(".")):
     group_filters = {}
     for profile_name, group_name in (("default", "gpu"), ("ci-sw-gpu", "gpu-sw")):
         overrides = data.get("profile", {}).get(profile_name, {}).get("overrides", [])
-        combined = "\n".join(
-            entry.get("filter", "")
-            for entry in overrides
-            if entry.get("test-group") == group_name
-        )
-        group_filters[group_name] = combined
+        entries = [entry for entry in overrides if entry.get("test-group") == group_name]
+        if any("platform" in entry for entry in entries):
+            raise SystemExit(f"nextest {group_name} must apply on every platform")
+        group_filters[group_name] = "\n".join(entry.get("filter", "") for entry in entries)
 
     if group_filters["gpu"].strip() != group_filters["gpu-sw"].strip():
         raise SystemExit("nextest gpu and gpu-sw must cover the same tests")
@@ -2034,33 +2116,35 @@ def check_nextest_gpu_coverage(root=Path(".")):
     errors = []
     # Fail closed if a new target or module layout escapes the source inventory.
     discovered = Counter(path for _, _, _, gpu, path in cases if gpu)
-    ignore = re.compile(r'#\[ignore\s*=\s*"([^"]+)"\s*\]')
     for base in ("crates", "src", "tests", "tools"):
         for path in (root / base).rglob("*.rs"):
             if "target" in path.parts:
                 continue
-            reasons = ignore.findall(path.read_text(encoding="utf-8"))
+            reasons = rust_ignore_reasons(path)
             if sum(bool(GPU_REASON.search(reason)) for reason in reasons) > discovered[path]:
                 errors.append(f"{path.relative_to(root)} has GPU #[ignore] tests outside the nextest inventory")
 
+    binaries = {binary for binary, *_ in cases} | set(CAMERA_GPU_TESTS)
     for group, flt in group_filters.items():
         rules = defaultdict(list)
         for line in flt.splitlines():
             if not line.strip():
                 continue
-            for binary in nextest_rule_binaries(line):
+            for binary in nextest_rule_binaries(line, binaries):
                 rules[binary].append(line)
         for binary, test in sorted(required):
             if not any(gpu_rule_matches(line, binary, test) for line in rules[binary]):
                 errors.append(f"{binary} {test} missing from nextest test-group '{group}'")
         for binary, test, ignored, _, _ in cases:
-            if not ignored and (binary, test) not in required and any(
+            if (binary, test) not in required and any(
                 gpu_rule_matches(line, binary, test) for line in rules[binary]
             ):
-                errors.append(f"{binary} {test} is non-ignored but trapped in nextest test-group '{group}'")
+                kind = "ignored non-GPU" if ignored else "non-ignored"
+                errors.append(f"{binary} {test} is {kind} but trapped in nextest test-group '{group}'")
 
     if errors:
         raise SystemExit("\n".join(sorted(errors)))
+    check_gpu_group_priority(data.get("profile", {}), required)
 
 
 RETIRED_SPATIAL_SYMBOLS = (

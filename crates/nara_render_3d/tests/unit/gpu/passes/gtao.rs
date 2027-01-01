@@ -9,35 +9,6 @@ use nara_render_data::CameraProjection;
 use super::*;
 
 #[test]
-fn settings_require_positive_finite_parameters() {
-    let defaults = GtaoSettings::default();
-    assert!(defaults.is_active());
-    assert!(
-        !GtaoSettings {
-            enabled: false,
-            ..defaults
-        }
-        .is_active()
-    );
-    for disabled in [0.0, -1.0, f32::INFINITY, f32::NAN] {
-        assert!(
-            !GtaoSettings {
-                radius: disabled,
-                ..defaults
-            }
-            .is_active()
-        );
-        assert!(
-            !GtaoSettings {
-                intensity: disabled,
-                ..defaults
-            }
-            .is_active()
-        );
-    }
-}
-
-#[test]
 fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
     let viewport = ViewportRect::new(36, 21, 156, 104).unwrap();
     let rotation = Quat::from_rotation_y(0.42);

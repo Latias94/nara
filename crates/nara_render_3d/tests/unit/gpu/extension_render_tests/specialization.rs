@@ -33,7 +33,7 @@ fn policy_change_rebuilds_pipeline_cache_and_prewarm_inventory() {
     let gpu = request_gpu();
     let mut p = Gpu3dPass::default();
     assert_eq!(p.specialization_policy(), FineGrained);
-    let mut row = super::pso::stock();
+    let mut row = stock();
     row.passes = PsoPassMask::MESH;
     p.set_pso_manifest_with_shaders(PsoManifest::new([row]).unwrap(), []);
     for d in [
@@ -76,10 +76,10 @@ fn policy_change_rebuilds_pipeline_cache_and_prewarm_inventory() {
 #[ignore = "requires a native WGPU adapter"]
 fn prewarm_lanes_deduplicate_fixed_tier_rows_before_expansion() {
     let gpu = request_gpu();
-    let mut lean = super::pso::stock();
+    let mut lean = stock();
     lean.passes = PsoPassMask::MESH;
     lean.tier = MaterialLayoutTier::LeanPbr;
-    let mut transmission = super::pso::stock();
+    let mut transmission = stock();
     transmission.passes = PsoPassMask::MESH;
     transmission.uses_scene_color = true;
     let rows = [lean, transmission];
