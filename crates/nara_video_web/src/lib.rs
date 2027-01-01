@@ -39,7 +39,7 @@ mod tests {
             .split_once('}')
             .unwrap()
             .0;
-        assert!(credit.contains("s.outputLimit=n") && !credit.contains("started"));
+        assert!(credit.contains("s.credit=n") && credit.contains("if(!s.started)s.outputLimit=n"));
         let decode = js.find("s.decoder.decode(chunk)").unwrap();
         for mark in ["s.awaitKey=false", "s.started=true"] {
             assert!(js.find(mark).unwrap() > decode);

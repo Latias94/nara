@@ -552,14 +552,18 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     }
                     self.scale = n
                 }
-                0x4489 if parent != INFO => return Err(bad()),
+                0x4489 if parent != INFO || self.duration_ticks.is_some() => return Err(bad()),
                 0x4489 => {
-                    self.duration_ticks = Some(match size {
+                    let ticks = match size {
                         0 => 0.,
                         4 => f32::from_bits(n as u32) as f64,
                         8 => f64::from_bits(n),
                         _ => return Err(bad()),
-                    });
+                    };
+                    if !ticks.is_finite() || ticks < 0.0 {
+                        return Err(bad());
+                    }
+                    self.duration_ticks = Some(ticks);
                 }
                 0x9b | 0xfb | 0x75a2 if parent != 0xa0 => return Err(bad()),
                 0xe7 if parent != CLUSTER || self.local.time.is_some() => return Err(bad()),

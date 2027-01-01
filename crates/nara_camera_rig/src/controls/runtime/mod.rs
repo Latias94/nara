@@ -19,9 +19,9 @@ pub(super) fn view_rotation(yaw: f32, pitch: f32) -> Quat {
     Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
 }
 
-// A zero rig setting disables damping, including during paused pose edits.
+// A non-positive rig setting disables damping, including during paused pose edits.
 pub(super) fn damping_weight(damping: f32, seconds: f32) -> f32 {
-    if damping == 0.0 && seconds.is_finite() && seconds >= 0.0 {
+    if damping <= 0.0 && seconds.is_finite() && seconds >= 0.0 {
         1.0
     } else {
         crate::exp_decay_weight(damping, seconds)

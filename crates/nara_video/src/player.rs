@@ -41,6 +41,7 @@ pub struct VideoPlayer<D: VideoDecoder> {
     decoder: D,
     capacity: usize,
     playing: bool,
+    paused: bool,
     eos: bool,
     drained: bool,
     stalled_polls: u16,
@@ -70,6 +71,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             frames: VecDeque::new(),
             capacity: 0,
             playing: false,
+            paused: false,
             eos: false,
             drained: false,
             stalled_polls: 0,
@@ -83,6 +85,9 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             preroll: None,
             loop_start: None,
         }
+    }
+    pub fn limits(&self) -> VideoLimits {
+        self.limits
     }
     pub fn state(&self) -> VideoState {
         self.state
@@ -150,6 +155,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         let _ = self.decoder.reset(self.generation);
         self.preroll = None;
         self.playing = false;
+        self.paused = false;
         self.poster = true;
         e
     }
@@ -201,6 +207,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         self.position = MediaTime(0);
         self.preroll = None;
         self.playing = false;
+        self.paused = false;
         self.suspended = false;
         self.pressure = None;
         self.poster = false;
@@ -217,6 +224,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             self.preroll = None;
             self.poster = false;
             self.playing = false;
+            self.paused = false;
             self.state = VideoState::Closed;
             return result;
         }
@@ -228,6 +236,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             return Err(VideoError::InvalidState);
         }
         self.playing = true;
+        self.paused = false;
         if matches!(self.state, VideoState::Ready | VideoState::Paused) {
             self.state = if self.frames.is_empty() {
                 VideoState::Buffering
@@ -243,6 +252,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             return Err(VideoError::InvalidState);
         }
         self.playing = false;
+        self.paused = true;
         self.state = VideoState::Paused;
         Ok(())
     }
@@ -251,6 +261,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         if self.suspended || self.poster {
             return Err(VideoError::InvalidState);
         }
+        self.paused = false;
         self.restart_at(target, VideoState::Seeking)
     }
     fn restart_at(
@@ -302,7 +313,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             self.flush().map_err(|e| self.fail(e))?;
             self.state = VideoState::Paused;
         } else {
-            let state = if self.state == VideoState::Paused && !self.playing {
+            let state = if self.paused {
                 VideoState::Paused
             } else {
                 VideoState::Seeking
@@ -437,6 +448,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             } else {
                 self.state = VideoState::Ended;
                 self.playing = false;
+                self.paused = false;
             }
         } else if self.frames.len() >= self.capacity.min(2)
             || self.drained

@@ -52,7 +52,7 @@ export function create(codec,w,h) {
 // Credits limit decoded frames only. Shrinking a live window cannot revoke leases.
 export function credit(s,n){
   s.credit=n;
-  s.outputLimit=n;
+  if(!s.started)s.outputLimit=n;
 }
 export function waiting(s){
   // Reorder reservations can still be settled by output or keyframe flush.

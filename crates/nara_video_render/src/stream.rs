@@ -38,9 +38,8 @@ impl Lookahead {
     fn bytes(&self) -> usize {
         self.0.iter().map(|p| p.data.len()).sum()
     }
-    fn push(&mut self, mut packet: Packet) -> Result<(), StreamError> {
+    fn push(&mut self, mut packet: Packet, limits: VideoLimits) -> Result<(), StreamError> {
         if packet.invisible {
-            let limits = VideoLimits::default();
             if self.0.len() >= limits.max_encoded_packets
                 || self.bytes().saturating_add(packet.data.len()) > limits.encoded_bytes
             {
@@ -192,7 +191,7 @@ impl VideoStream {
                         }
                         DemuxStep::Packet(p) if p.track != self.track => continue,
                         DemuxStep::Packet(p) => {
-                            self.lookahead.push(p)?;
+                            self.lookahead.push(p, player.limits())?;
                             let Some(ready) = self.lookahead.ready() else {
                                 continue;
                             };
@@ -242,17 +241,27 @@ mod tests {
             data: vec![1],
             cluster_offset: 0,
         };
-        pending.push(packet(10, false)).unwrap();
-        pending.push(packet(10, true)).unwrap();
-        pending.push(packet(5, true)).unwrap();
+        let limits = VideoLimits::default();
+        pending.push(packet(10, false), limits).unwrap();
+        pending.push(packet(10, true), limits).unwrap();
+        pending.push(packet(5, true), limits).unwrap();
         assert!(pending.ready().is_none());
-        pending.push(packet(40, false)).unwrap();
+        pending.push(packet(40, false), limits).unwrap();
         for expected in [(10, false, 30), (10, true, 0), (5, true, 0)] {
             let (p, d) = pending.ready().unwrap();
             assert_eq!((p.pts_us, p.invisible, d), expected);
         }
         assert_eq!(pending.bytes(), 1);
         assert!(pending.ready().is_none());
+        let tight = VideoLimits {
+            max_encoded_packets: 2,
+            ..limits
+        };
+        pending.push(packet(50, true), tight).unwrap();
+        assert!(matches!(
+            pending.push(packet(60, true), tight),
+            Err(StreamError::Playback(VideoError::Budget))
+        ));
     }
     #[test]
     fn terminal_span_excludes_preroll_and_codec_selection_is_explicit() {

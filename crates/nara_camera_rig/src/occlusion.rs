@@ -100,7 +100,7 @@ pub fn step_camera_occlusion_fades(
 #[derive(Default, Resource)]
 pub(crate) struct ManagedCameras {
     cameras: EntityHashSet,
-    last_frame: Option<u64>,
+    last_step: Option<(u64, u64)>,
 }
 
 type ProbeCameras<'w, 's> = Query<
@@ -135,7 +135,8 @@ pub(crate) fn update_fades(
         false
     });
     // Resampling still retires invalid hits and cameras, without spending time twice.
-    let dt = if managed.last_frame.replace(now.frame) == Some(now.frame) {
+    let step = (now.frame, fixed.tick());
+    let dt = if managed.last_step.replace(step) == Some(step) {
         0.
     } else if fixed.is_exact_frame() {
         fixed.delta().as_secs_f32()

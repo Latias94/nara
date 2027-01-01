@@ -256,9 +256,23 @@ fn generations_and_budgets() {
     assert_eq!(player.generation(), stopped);
     player.relieve_memory_pressure().unwrap();
     assert!(!player.poster());
+    assert_eq!(player.state(), Seeking);
     assert_eq!(player.preroll_target(), Some(MediaTime(5)));
     player.close().unwrap();
-    assert!(player.open(config()).unwrap() > g);
+    let g_open = player.open(config()).unwrap();
+    assert!(g_open > g);
+    assert_eq!(player.state(), Buffering);
+    player.background(true).unwrap();
+    assert_eq!(player.state(), Paused);
+    player.background(false).unwrap();
+    assert_eq!(player.state(), Seeking);
+    let g_recover = player.generation();
+    player.enqueue(packet(g_recover, 0)).unwrap();
+    player.enqueue(packet(g_recover, 1)).unwrap();
+    player.pump().unwrap();
+    assert_eq!(player.state(), Ready);
+    player.close().unwrap();
+    assert!(player.open(config()).unwrap() > g_recover);
     assert!(StreamGeneration(u64::MAX).next().is_err());
     let mut limited = VideoPlayer::new(
         MockVideoDecoder::default(),
