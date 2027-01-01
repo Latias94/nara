@@ -288,33 +288,16 @@ pub(crate) fn validate(
 ) -> Result<(), ComponentCodecError> {
     match id.as_str() {
         ColliderGeometrySource::COMPONENT_ID => {
-            ColliderGeometrySource::decode_component(value.into())?
-                .shape
-                .validate()?;
+            ColliderGeometrySource::decode_component(value.into())?;
         }
         ColliderSource::COMPONENT_ID => {
-            let c = ColliderSource::decode_component(value.into())?;
-            if let Some(r) = c.radius {
-                if !r.is_finite() || r <= 0. {
-                    return Err(ComponentCodecError::invalid_field(
-                        "radius",
-                        "a positive finite radius",
-                    ));
-                }
-            } else if !c.half_extents.is_finite() || c.half_extents.min_element() <= 0. {
-                return Err(ComponentCodecError::invalid_field(
-                    "half_extents",
-                    "positive finite box dimensions",
-                ));
-            }
+            ColliderSource::decode_component(value.into())?;
         }
         Collider3dSource::COMPONENT_ID => {
             let c = Collider3dSource::decode_component(value.into())?;
-            c.validate()?;
-            let vertices = &c.vertices;
             if c.shape == "trimesh" {
                 for tri in c.indices.0.as_chunks::<3>().0 {
-                    let [a, b, d] = tri.map(|i| vertices[i as usize]);
+                    let [a, b, d] = tri.map(|i| c.vertices[i as usize]);
                     let area = (b - a).cross(d - a).length_squared();
                     if !area.is_finite() || area <= 0. {
                         return Err(ComponentCodecError::invalid_field(
@@ -322,28 +305,6 @@ pub(crate) fn validate(
                             "non-degenerate triangles",
                         ));
                     }
-                }
-            } else if c.shape == "convex_hull" {
-                // Find a line, plane and a point outside it in linear time.
-                let origin = vertices[0].as_dvec3();
-                let offsets = || vertices.iter().map(|v| v.as_dvec3() - origin);
-                let full = offsets()
-                    .find(|v| v.length_squared() > 0.)
-                    .and_then(|axis| {
-                        offsets()
-                            .map(|v| axis.cross(v))
-                            .find(|v| v.length_squared() > 0.)
-                    })
-                    .is_some_and(|normal| {
-                        offsets().any(|v| {
-                            normal.dot(v).abs() > f64::EPSILON * 8. * normal.length() * v.length()
-                        })
-                    });
-                if !full {
-                    return Err(ComponentCodecError::invalid_field(
-                        "vertices",
-                        "non-coplanar convex hull vertices",
-                    ));
                 }
             }
         }
