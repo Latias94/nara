@@ -56,7 +56,11 @@ struct Stick {
 
 impl Stick {
     fn update_vector(&mut self, vector: Vec2) -> bool {
-        self.axes = vector;
+        self.axes = if vector.is_finite() {
+            vector
+        } else {
+            Vec2::ZERO
+        };
         const ENGAGE: f32 = 0.55;
         const RELEASE: f32 = 0.40;
         const OCTANT_RATIO: f32 = 0.414_213_57; // tan(22.5°)

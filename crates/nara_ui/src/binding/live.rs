@@ -83,6 +83,7 @@ impl LiveAction {
 }
 
 struct LiveBaseline {
+    sequence: u64,
     tx: TransactionId,
     path_name: Option<Arc<str>>,
     binding: BoundEdit,
@@ -205,6 +206,7 @@ impl RetiredTransactions {
 pub(super) struct LiveEdits {
     pending: Vec<LiveAction>,
     active: HashMap<EditControl, LiveBaseline>,
+    sequence: u64,
     // Each mounted UI keeps a bounded reorder window for terminal edit messages.
     // Older gestures with a live baseline can still complete after the watermark advances.
     retired: HashMap<UiId, RetiredTransactions>,
@@ -239,6 +241,19 @@ impl LiveEdits {
             .entry(key.ui)
             .or_default()
             .record(key, tx, Retirement::Settled);
+    }
+
+    fn take_matching(
+        &mut self,
+        mut predicate: impl FnMut(EditControl, &LiveBaseline) -> bool,
+    ) -> Vec<(EditControl, LiveBaseline)> {
+        let mut removed: Vec<_> = self
+            .active
+            .extract_if(|key, edit| predicate(*key, edit))
+            .collect();
+        // A transaction can cover multiple controls, including multiple channels of a field.
+        removed.sort_unstable_by_key(|(key, edit)| (key.ui, edit.tx.0, key.path, edit.sequence));
+        removed
     }
 
     fn cancel(
@@ -288,9 +303,11 @@ impl LiveEdits {
             return Err(UiCommitError::ConflictingLiveEdit);
         }
         let value = read_leaf(world, action, target)?;
+        self.sequence += 1;
         self.active.insert(
             key,
             LiveBaseline {
+                sequence: self.sequence,
                 tx,
                 path_name: action.path_name.clone(),
                 binding: action.binding.clone(),
@@ -458,7 +475,7 @@ pub fn cancel_all_live_edits(world: &mut World) -> Result<(), UiCommitError> {
     world
         .try_resource_scope(|world, mut edits: nara_ecs::Mut<LiveEdits>| {
             let mut result = Ok(());
-            for (key, baseline) in std::mem::take(&mut edits.active) {
+            for (key, baseline) in edits.take_matching(|_, _| true) {
                 result = result.and(edits.cancel(world, key, baseline).map(|_| ()));
             }
             for action in std::mem::take(&mut edits.pending) {
@@ -481,13 +498,9 @@ pub(super) fn flush_live_edits(world: &mut World) {
                 .retired
                 .retain(|&ui, _| host.surface_mode(ui).is_some());
         }
-        for (key, baseline) in edits
-            .active
-            .extract_if(|key, baseline| {
-                !is_live(world, *key, baseline.occupant, baseline.generation)
-            })
-            .collect::<Vec<_>>()
-        {
+        for (key, baseline) in edits.take_matching(|key, baseline| {
+            !is_live(world, key, baseline.occupant, baseline.generation)
+        }) {
             let _ = edits.cancel(world, key, baseline);
         }
         let pending = std::mem::take(&mut edits.pending);

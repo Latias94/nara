@@ -144,7 +144,7 @@ pub async fn run_indexed_db_browser_tests() {
     )
     .unwrap();
     assert!(matches!(
-        tight
+        indexed_db
             .commit_notifying(
                 request,
                 Some(Box::new(|| panic!("unexpected IndexedDB publication")))
@@ -152,7 +152,34 @@ pub async fn run_indexed_db_browser_tests() {
             .await,
         Err(SaveError::ElementBudgetExceeded { .. })
     ));
+    tight.set_limits(Default::default());
     assert_progress(&indexed_db.load_slot(&key).await.unwrap().unwrap(), receipt);
+    for mut writer in [
+        backend.clone(),
+        ResilientWebSaveBackend::memory_fallback(SaveError::PermissionDenied),
+    ] {
+        let sibling = writer.clone();
+        writer.set_limits(crate::SaveLimits::new(128, 1).unwrap());
+        let request = SaveCommitRequest::put(
+            key.clone(),
+            None,
+            sibling.new_operation_id().unwrap(),
+            &Chapters(vec![1, 2]),
+        )
+        .unwrap();
+        assert!(matches!(
+            sibling.commit(request).await,
+            Err(SaveError::ElementBudgetExceeded { .. })
+        ));
+        writer.set_limits(Default::default());
+    }
+    let restore = deny_probe_write(&indexed_db.database, "QuotaExceededError");
+    let mut retry = indexed_db.clone().probe().await.unwrap();
+    restore.call0(&JsValue::UNDEFINED).unwrap();
+    assert!(!indexed_db.capabilities().writable);
+    retry.retry_access().await.unwrap();
+    assert!(indexed_db.capabilities().writable);
+    assert!(indexed_db.write_unavailable_reason().is_none());
 
     for exception in ["ReadOnlyError", "QuotaExceededError"] {
         let restore = deny_probe_write(&indexed_db.database, exception);
@@ -271,6 +298,7 @@ pub async fn run_indexed_db_browser_tests() {
     }
     // Live failures and re-probes retain their exact classification.
     for initial in ["ReadOnlyError", "QuotaExceededError"] {
+        let backend = ResilientWebSaveBackend::open(project, ROLE).await.unwrap();
         let mut managed = crate::SaveManager::<Progress>::open_named_with_store(
             crate::SaveStore::with_backend(backend.clone()),
             key.as_str(),
@@ -306,6 +334,12 @@ pub async fn run_indexed_db_browser_tests() {
     let slot = live.get_mut(key.as_str()).unwrap();
     let identity = slot.storage_identity();
     let restore = deny_slot_write(&indexed_db.database, "QuotaExceededError");
+    slot.checkpoint(Progress { checkpoint: 99 }).unwrap();
+    settle_write(slot, &indexed_db, &key).await;
+    restore.call0(&JsValue::UNDEFINED).unwrap();
+    // The managed write latched the failure for every handle, even after the
+    // injected storage fault was removed. Only a successful probe may clear it.
+    assert!(!backend.capabilities().writable);
     let failed = backend
         .commit(SaveCommitRequest::new(
             key.clone(),
@@ -314,9 +348,6 @@ pub async fn run_indexed_db_browser_tests() {
             SaveMutation::Delete,
         ))
         .await;
-    slot.checkpoint(Progress { checkpoint: 99 }).unwrap();
-    settle_write(slot, &indexed_db, &key).await;
-    restore.call0(&JsValue::UNDEFINED).unwrap();
     assert!(matches!(failed, Err(SaveError::QuotaExceeded { .. })));
     assert!(matches!(
         slot.request_state(),
@@ -336,6 +367,8 @@ pub async fn run_indexed_db_browser_tests() {
     ));
     restore.call0(&JsValue::UNDEFINED).unwrap();
     slot.retry_access().await.unwrap();
+    assert!(backend.capabilities().writable);
+    assert!(backend.write_unavailable_reason().is_none());
     assert!(matches!(
         slot.request_state(),
         crate::manager::SaveRequestState::Rejected(_)
@@ -371,6 +404,18 @@ pub async fn run_indexed_db_browser_tests() {
     )
     .await
     .unwrap();
+    // Establish a new quota failure before testing a permanent version change.
+    let restore = deny_slot_write(name, "QuotaExceededError");
+    let failed = backend
+        .commit(SaveCommitRequest::new(
+            key.clone(),
+            Some(receipt.revision),
+            backend.new_operation_id().unwrap(),
+            SaveMutation::Delete,
+        ))
+        .await;
+    restore.call0(&JsValue::UNDEFINED).unwrap();
+    assert!(matches!(failed, Err(SaveError::QuotaExceeded { .. })));
     assert!(matches!(
         backend.write_unavailable_reason(),
         Some(SaveError::QuotaExceeded { .. })
@@ -475,6 +520,7 @@ pub async fn run_indexed_db_browser_tests() {
             database,
             &indexed_db.slot_name(&key),
             Transaction::Read,
+            indexed_db.limits.get(),
             |_, record, _, _| Ok(record),
         )
         .await
@@ -488,10 +534,15 @@ pub async fn run_indexed_db_browser_tests() {
 
     let backend = IndexedDbSaveBackend::new(project, ROLE).unwrap();
     backend
-        .transact(PROBE_KEY, Transaction::Probe, |store, _, _, _| {
-            store.delete(&JsValue::from_str(INCARNATION_KEY)).unwrap();
-            Ok(())
-        })
+        .transact(
+            PROBE_KEY,
+            Transaction::Probe,
+            backend.limits.get(),
+            |store, _, _, _| {
+                store.delete(&JsValue::from_str(INCARNATION_KEY)).unwrap();
+                Ok(())
+            },
+        )
         .await
         .unwrap();
     assert!(matches!(

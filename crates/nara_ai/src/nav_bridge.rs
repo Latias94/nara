@@ -44,18 +44,83 @@ struct Source<'a> {
 }
 impl NavFlowGridMapping {
     fn cell(&self, s: &SpatialEdit<'_>, p: DVec3) -> Option<CellKey> {
+        let [floor, row, col] = self.indices(p)?;
+        s.flow.local_to_cell(floor, row, col)
+    }
+
+    fn indices(&self, p: DVec3) -> Option<[usize; 3]> {
+        if !p.is_finite() {
+            return None;
+        }
         let [x, y, z] = self.origin;
         let (floor, row, col) = (
             ((p.y - y) / self.floor_height).round(),
             ((p.z - z) / self.cell_size).floor(),
             ((p.x - x) / self.cell_size).floor(),
         );
-        if floor < 0. || row < 0. || col < 0. {
-            return None;
-        }
-        s.flow
-            .local_to_cell(floor as usize, row as usize, col as usize)
+        const MAX_USIZE_EXCLUSIVE: f64 = (1u128 << usize::BITS) as f64;
+        let indices = [floor, row, col];
+        indices
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0. && *v < MAX_USIZE_EXCLUSIVE)
+            .then(|| indices.map(|v| v as usize))
     }
+
+    // None requires a full raster. An empty range is known to miss the grid.
+    fn tile_ranges(
+        &self,
+        bounds: Option<[[f64; 2]; 2]>,
+        vertices: impl Iterator<Item = DVec3>,
+        dimensions: [usize; 2],
+    ) -> Option<[std::ops::Range<usize>; 2]> {
+        let [min, max] = if let Some(bounds) = bounds {
+            bounds
+        } else {
+            let mut min = [f64::INFINITY; 2];
+            let mut max = [f64::NEG_INFINITY; 2];
+            for p in vertices {
+                if !p.is_finite() {
+                    return None;
+                }
+                for (i, v) in [p.x, p.z].into_iter().enumerate() {
+                    min[i] = min[i].min(v);
+                    max[i] = max[i].max(v);
+                }
+            }
+            [min, max]
+        };
+        let mut ranges = [0..0, 0..0];
+        for (i, origin) in [self.origin[0], self.origin[2]].into_iter().enumerate() {
+            let lo = min[i] - origin;
+            let hi = max[i] - origin;
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return None;
+            }
+            if hi >= 0. {
+                const MAX_USIZE_EXCLUSIVE: f64 = (1u128 << usize::BITS) as f64;
+                let index = |v: f64| {
+                    let q = (v / self.cell_size).floor();
+                    if !q.is_finite() || q >= MAX_USIZE_EXCLUSIVE {
+                        usize::MAX
+                    } else {
+                        q.max(0.) as usize
+                    }
+                };
+                let start = index(lo.max(0.)).min(dimensions[i]);
+                let end = index(hi).saturating_add(1).min(dimensions[i]).max(start);
+                ranges[i] = start..end;
+            }
+        }
+        Some(ranges)
+    }
+
+    fn traversal_cost(&self, rate: f64) -> u8 {
+        if !rate.is_finite() || rate <= 0. {
+            return self.open_cost;
+        }
+        (f64::from(self.open_cost) * rate).round().clamp(1., 255.) as u8
+    }
+
     fn project<V: SurfacePoint>(
         &self,
         rt: &mut AiRuntime,
@@ -108,22 +173,21 @@ impl NavFlowGridMapping {
                     .island(island)
                     .ok_or(AiError::InvalidConfiguration)?
                     .pose;
-                let mut min = [f64::INFINITY; 2];
-                let mut max = [f64::NEG_INFINITY; 2];
-                for &v in tile.vertices() {
-                    let p = pose.local_to_world(v).xyz();
-                    for (i, x) in [p.x - ox, p.z - oz].into_iter().enumerate() {
-                        min[i] = min[i].min(x);
-                        max[i] = max[i].max(x)
-                    }
+                let Some([columns, rows]) = self.tile_ranges(
+                    source.bounds.and_then(|bounds| bounds(coord)),
+                    tile.vertices()
+                        .iter()
+                        .map(|&v| pose.local_to_world(v).xyz()),
+                    [cfg.width(), cfg.height()],
+                ) else {
+                    full = true;
+                    break;
+                };
+                if columns.is_empty() {
+                    continue;
                 }
-                if let Some(bounds) = source.bounds.and_then(|bounds| bounds(coord)) {
-                    min = [bounds[0][0] - ox, bounds[0][1] - oz];
-                    max = [bounds[1][0] - ox, bounds[1][1] - oz];
-                }
-                let index = |v: f64| (v / self.cell_size).floor() as usize;
-                for y in index(min[1])..=index(max[1]).min(cfg.height() - 1) {
-                    for x in index(min[0])..=index(max[0]).min(cfg.width() - 1) {
+                for y in rows {
+                    for x in columns.clone() {
                         cells.insert((y, x));
                     }
                 }
@@ -183,7 +247,7 @@ impl NavFlowGridMapping {
                         // Zero is solid. Quantize the effective cooked or overridden
                         // cost in units of the configured open-cell price.
                         let rate = filter.effective_cost(face.area, face.tile.cooked_costs());
-                        (f64::from(self.open_cost) * rate).round().clamp(1., 255.) as u8
+                        self.traversal_cost(rate)
                     });
                 let cell = s
                     .flow
@@ -302,4 +366,69 @@ fn project3(
         Err(AiError::InvalidConfiguration)
     }
     .map_err(BevyError::error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_endpoints_must_have_finite_nonnegative_indices() {
+        let grid = NavFlowGridMapping::default();
+        assert_eq!(grid.indices(DVec3::ZERO), Some([0; 3]));
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -3.] {
+            for p in [
+                DVec3::new(v, 0., 0.),
+                DVec3::new(0., v, 0.),
+                DVec3::new(0., 0., v),
+            ] {
+                assert_eq!(grid.indices(p), None);
+            }
+        }
+        let tiny = NavFlowGridMapping {
+            cell_size: 0.5,
+            ..grid
+        };
+        assert_eq!(tiny.indices(DVec3::splat(f64::MAX)), None);
+    }
+
+    #[test]
+    fn tiles_before_either_origin_axis_do_not_touch_cell_zero() {
+        let grid = NavFlowGridMapping {
+            origin: [2., 0., 3.],
+            ..Default::default()
+        };
+        for max in [[1.9, 4.], [3., 2.9]] {
+            let ranges = grid
+                .tile_ranges(Some([[0.; 2], max]), std::iter::empty(), [4; 2])
+                .unwrap();
+            assert!(ranges.iter().any(|r| r.is_empty()));
+        }
+        assert_eq!(
+            grid.tile_ranges(Some([[0.; 2], [2., 3.]]), std::iter::empty(), [4; 2]),
+            Some([0..1, 0..1])
+        );
+    }
+
+    #[test]
+    fn empty_dirty_tile_needs_explicit_coverage_or_full_raster() {
+        let grid = NavFlowGridMapping::default();
+        let ranges = |bounds| grid.tile_ranges(bounds, std::iter::empty(), [4; 2]);
+        assert_eq!(ranges(None), None);
+        assert_eq!(ranges(Some([[1.; 2], [2.; 2]])), Some([1..3, 1..3]));
+        assert_eq!(ranges(Some([[-2.; 2], [-1., f64::NAN]])), None);
+    }
+
+    #[test]
+    fn invalid_surface_rates_keep_the_open_cost() {
+        let grid = NavFlowGridMapping {
+            open_cost: 7,
+            ..Default::default()
+        };
+        for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0., -1.] {
+            assert_eq!(grid.traversal_cost(rate), 7);
+        }
+        assert_eq!(grid.traversal_cost(0.5), 4);
+        assert_eq!(grid.traversal_cost(f64::MAX), 255);
+    }
 }

@@ -298,7 +298,17 @@ fn why(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveRe
         .ok_or("no active camera")?;
     let (c, v, m, source) = resolve_camera(w, camera, c);
     let m = m.ok_or("camera pose unavailable")?;
-    let view = m.inverse();
+    let view = m
+        .is_finite()
+        .then(|| {
+            m.determinant()
+                .is_finite()
+                .then(|| m.try_inverse())
+                .flatten()
+        })
+        .flatten()
+        .filter(Mat4::is_finite)
+        .ok_or("camera pose is singular or non-finite")?;
     let mut items = vec![];
     for id in q
         .filter
@@ -386,6 +396,23 @@ mod tests {
     use super::*;
     use nara_core::Affine3A;
     use nara_render_data_3d::{Mesh3d, StandardMaterial};
+
+    #[test]
+    fn why_rejects_a_singular_camera_before_processing_targets() {
+        let mut world = World::new();
+        let cam = world.spawn(Camera::pbr_3d()).id();
+        let mut poses = CameraPresentationPoses::default();
+        poses.insert_pose(cam, Affine3A::from_scale(Vec3::new(1.0, 0.0, 1.0)));
+        world.insert_resource(poses);
+        let request = ObserveRequest {
+            view: ObserveView::Why,
+            filter: Default::default(),
+            fence: None,
+            max_bytes: None,
+        };
+        let err = why(&world, &request, SessionSampleStamp::default()).unwrap_err();
+        assert!(err.contains("singular"));
+    }
 
     #[test]
     fn render_data_3d_without_scene_observes_inline_materials_and_mesh_bounds() {

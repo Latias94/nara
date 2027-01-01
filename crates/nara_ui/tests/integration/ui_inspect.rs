@@ -423,3 +423,22 @@ frame(key: "z{i}",w: 0px,h: 1px)
         observe_ui_summary(&ui).layout_blame_count
     );
 }
+
+#[test]
+fn nonfinite_inspection_coordinates_never_hit_or_dispatch() {
+    let mut ui = Ui::default();
+    let id = ui.mount_overlay(prepared(PANEL, 2.));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        for point in [[bad, 10.], [10., bad]] {
+            assert!(ui_hit_test(&ui, id, point, 2., None).is_none());
+            assert!(dispatch_synthetic_click(&mut ui, id, point, 2., None).is_none());
+        }
+    }
+    assert_eq!(
+        dispatch_synthetic_click(&mut ui, id, [10., 10.], 2., None)
+            .unwrap()
+            .emitted_actions
+            .len(),
+        1
+    );
+}

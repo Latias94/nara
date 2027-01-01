@@ -401,9 +401,28 @@ impl SceneManager {
             Some(PersistentPlacementId::new(region, uuid))
         });
 
+        let entity_uuids: Vec<_> = snapshot.rows.iter().map(|r| (r.entity, r.uuid())).collect();
+        let mut descendant_placements: Vec<(PersistentPlacementId, Entity)> = Vec::new();
+        for &(entity, uuid) in &entity_uuids {
+            if entity == root {
+                continue;
+            }
+            let desc_placement = world
+                .get::<PersistentPlacement>(entity)
+                .map(|p| p.0)
+                .or_else(|| {
+                    let uuid = uuid?;
+                    let region = source_region.or_else(|| placement.map(|p| p.home_region))?;
+                    Some(PersistentPlacementId::new(region, uuid))
+                });
+            if let Some(desc_p) = desc_placement {
+                descendant_placements.push((desc_p, entity));
+            }
+        }
+
         if let MigrationTarget::Scene(instance) = target
             && dest_region.is_none()
-            && placement.is_some()
+            && (placement.is_some() || !descendant_placements.is_empty())
         {
             return Err(SceneError::InvalidMigrationTarget { instance });
         }
@@ -434,24 +453,6 @@ impl SceneManager {
         };
         let rotation = local_transform.rotation;
         let scale = local_transform.scale;
-        let entity_uuids: Vec<_> = snapshot.rows.iter().map(|r| (r.entity, r.uuid())).collect();
-        let mut descendant_placements: Vec<(PersistentPlacementId, Entity)> = Vec::new();
-        for &(entity, uuid) in &entity_uuids {
-            if entity == root {
-                continue;
-            }
-            let desc_placement = world
-                .get::<PersistentPlacement>(entity)
-                .map(|p| p.0)
-                .or_else(|| {
-                    let uuid = uuid?;
-                    let region = source_region.or_else(|| placement.map(|p| p.home_region))?;
-                    Some(PersistentPlacementId::new(region, uuid))
-                });
-            if let Some(desc_p) = desc_placement {
-                descendant_placements.push((desc_p, entity));
-            }
-        }
 
         let mut transferred_leases = PlacementLeases::new();
         let mut transferred_prefab_targets = EntityHashMap::default();
@@ -512,15 +513,9 @@ impl SceneManager {
                 }
             }
         }
-        let transfer = if let (Some(p), Some(ledger)) =
-            (placement, world.get_resource::<PartitionChunkLedger>())
+        let transfer = if (placement.is_some() || !descendant_placements.is_empty())
+            && let Some(ledger) = world.get_resource::<PartitionChunkLedger>()
         {
-            let (template_scene, template_entity) = source_region
-                .and_then(|r| ledger.inbound_record(r, p))
-                .or_else(|| ledger.persistent_world_record(p))
-                .map_or((p.home_region.scene, p.entity), |record| {
-                    (record.template_scene, record.template_entity)
-                });
             let (owner, dest_inst) = match target {
                 MigrationTarget::Scene(dest) => (
                     OwnershipTarget::Region(
@@ -530,41 +525,62 @@ impl SceneManager {
                 ),
                 MigrationTarget::PersistentWorld => (OwnershipTarget::PersistentWorld, None),
             };
-            let plan = ledger.plan_migration(
-                owner,
-                MigratedInboundRecord {
-                    placement: p,
-                    template_scene,
-                    template_entity,
-                    absolute_translation: abs_translation.into(),
-                    rotation,
-                    scale,
-                    persisted_state: None,
-                },
-            )?;
-            let mut independent = Vec::new();
-            for &(p, entity) in &descendant_placements {
-                if let Some(record) = source_region
+            let plan = if let Some(p) = placement {
+                let (template_scene, template_entity) = source_region
                     .and_then(|r| ledger.inbound_record(r, p))
                     .or_else(|| ledger.persistent_world_record(p))
-                {
+                    .map_or((p.home_region.scene, p.entity), |record| {
+                        (record.template_scene, record.template_entity)
+                    });
+                Some(ledger.plan_migration(
+                    owner,
+                    MigratedInboundRecord {
+                        placement: p,
+                        template_scene,
+                        template_entity,
+                        absolute_translation: abs_translation.into(),
+                        rotation,
+                        scale,
+                        persisted_state: None,
+                    },
+                )?)
+            } else {
+                None
+            };
+            let mut independent = Vec::new();
+            for &(p, entity) in &descendant_placements {
+                let existing = source_region
+                    .and_then(|r| ledger.inbound_record(r, p))
+                    .or_else(|| ledger.persistent_world_record(p));
+                if existing.is_some() || placement.is_none() {
                     let (pose, exempt) = extract_local_origin_pose(world, entity)?;
                     let position = if exempt {
                         pose.translation.as_dvec3().to_array()
                     } else {
                         origin.local_to_world_f64(pose.translation)
                     };
-                    let record = MigratedInboundRecord {
-                        absolute_translation: position.into(),
-                        rotation: pose.rotation,
-                        scale: pose.scale,
-                        ..record.clone()
+                    let record = match existing {
+                        Some(record) => MigratedInboundRecord {
+                            absolute_translation: position.into(),
+                            rotation: pose.rotation,
+                            scale: pose.scale,
+                            ..record.clone()
+                        },
+                        None => MigratedInboundRecord {
+                            placement: p,
+                            template_scene: p.home_region.scene,
+                            template_entity: p.entity,
+                            absolute_translation: position.into(),
+                            rotation: pose.rotation,
+                            scale: pose.scale,
+                            persisted_state: None,
+                        },
                     };
                     ledger.plan_migration(owner, record.clone())?;
                     independent.push((entity, record));
                 }
             }
-            Some((plan, dest_inst, independent))
+            Some((plan, owner, dest_inst, independent))
         } else {
             None
         };
@@ -586,11 +602,18 @@ impl SceneManager {
                     return Err(SceneError::MigrationSourceMissing { entity: root });
                 }
             }
-            if let Some((plan, dest_inst, independent)) = transfer {
+            if let Some((plan, owner, dest_inst, independent)) = transfer {
                 world
                     .get_resource_mut::<PartitionChunkLedger>()
                     .ok_or(SceneError::MigrationSourceMissing { entity: root })?
-                    .migrate_subtree(root, plan, dest_inst, &descendant_placements, independent)?;
+                    .migrate_subtree(
+                        root,
+                        plan,
+                        owner,
+                        dest_inst,
+                        &descendant_placements,
+                        independent,
+                    )?;
             }
             Ok(())
         })();
@@ -599,17 +622,6 @@ impl SceneManager {
                 snapshot.restore(world, root)?;
             }
             return Err(error);
-        }
-        if placement.is_some() {
-            for &entity in &migrated_entities {
-                if let Some(&PersistentPlacement(p)) = world.get::<PersistentPlacement>(entity)
-                    && let Some(mut persisted) = world.get_mut::<ChunkEntityPersistedState>(entity)
-                {
-                    let region = dest_region.unwrap_or(p.home_region);
-                    persisted.region = region;
-                    persisted.chunk = ChunkCoord2d::from_grid_coord(region.coord());
-                }
-            }
         }
         for &(entity, uuid) in &entity_uuids {
             if let Some(src) = source_instance {
@@ -670,14 +682,18 @@ impl SceneManager {
             }
         }
 
-        if let Some(p) = placement
-            && let Ok(mut root_mut) = world.get_entity_mut(root)
+        for (id, entity) in placement
+            .into_iter()
+            .map(|id| (id, root))
+            .chain(descendant_placements)
         {
-            root_mut.insert(PersistentPlacement(p));
-        }
-        for &(desc_p, desc_entity) in &descendant_placements {
-            if let Ok(mut desc_mut) = world.get_entity_mut(desc_entity) {
-                desc_mut.insert(PersistentPlacement(desc_p));
+            if let Ok(mut live) = world.get_entity_mut(entity) {
+                if let Some(mut persisted) = live.get_mut::<ChunkEntityPersistedState>() {
+                    let region = dest_region.unwrap_or(id.home_region);
+                    persisted.region = region;
+                    persisted.chunk = ChunkCoord2d::from_grid_coord(region.coord());
+                }
+                live.insert(PersistentPlacement(id));
             }
         }
 

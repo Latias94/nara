@@ -198,6 +198,8 @@ fn dispatch(
     primary: Option<Res<PrimaryWindowId>>,
     mut state: ResMut<WindowAccessibilityState>,
     projections: NonSend<Projections>,
+    menus: Option<Res<crate::navigation::MenuScopes>>,
+    #[cfg(feature = "wgpu")] seats: crate::native_ui::ActiveUiSeats,
     #[cfg(feature = "wgpu")] mut output: crate::native_ui::Output,
     #[cfg(not(feature = "wgpu"))] mut actions: nara_ecs::bevy_ecs::message::MessageWriter<
         crate::UiActionEvent,
@@ -214,21 +216,51 @@ fn dispatch(
             continue;
         };
         let node = NodeId(event.node_id);
-        let Some((&id, entry)) = projection
-            .documents
-            .iter()
-            .find(|(id, entry)| entry.tree.published_node(tree_id(**id), node).is_some())
-        else {
-            continue;
-        };
-        let mut surfaces = ui.surfaces.borrow_mut();
-        let Some(surface) = surfaces.get_mut(&id).filter(|s| {
-            !s.is_internal_world_hud()
-                && s.world.visible
-                && window_for(s.mode, primary) == Some(event.window)
+        let Some((id, entry, target)) = projection.documents.iter().find_map(|(&id, entry)| {
+            entry
+                .tree
+                .published_node(tree_id(id), node)
+                .map(|target| (id, entry, target))
         }) else {
             continue;
         };
+        let mut surfaces = ui.surfaces.borrow_mut();
+        let in_window = |s: &crate::surface::Surface| {
+            !s.is_internal_world_hud()
+                && s.world.visible
+                && window_for(s.mode, primary) == Some(event.window)
+        };
+        let Some(surface) = surfaces.get(&id).filter(|s| in_window(s)) else {
+            continue;
+        };
+        // Seat assignments can change before the next presentation or tree update.
+        #[cfg(feature = "wgpu")]
+        let owner = |id| seats.pointer_seat(id);
+        #[cfg(not(feature = "wgpu"))]
+        let owner = |_: UiId| Some(nara_input::InputSeatId::PRIMARY);
+        let Some(seat) = owner(id) else {
+            continue;
+        };
+        if menus
+            .as_ref()
+            .is_some_and(|menus| !menus.admits(event.window, seat, id, false))
+            || !surface
+                .document
+                .tree()
+                .modal_allows(surface.document.root(), target)
+            || surfaces.iter().any(|(&other_id, other)| {
+                other.overlay_order() > surface.overlay_order()
+                    && in_window(other)
+                    && owner(other_id) == Some(seat)
+                    && menus
+                        .as_ref()
+                        .is_none_or(|menus| menus.admits(event.window, seat, other_id, false))
+                    && other.has_interactive_modal()
+            })
+        {
+            continue;
+        }
+        let surface = surfaces.get_mut(&id).expect("checked mounted overlay");
         let (action, data) = match event.action {
             Request::Focus => (Action::Focus, None),
             Request::Click => (Action::Click, None),

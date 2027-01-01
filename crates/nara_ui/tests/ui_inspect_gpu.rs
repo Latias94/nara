@@ -172,7 +172,11 @@ fn preview(
         .non_send_mut::<Ui>()
         .mount_overlay(document);
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::VULKAN;
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
     let gpu = GpuContext::request_with_requirements(
         wgpu::Instance::new(descriptor),
         None,
@@ -199,7 +203,7 @@ fn preview(
 }
 
 #[test]
-#[ignore = "requires a Vulkan adapter"]
+#[ignore = "requires a native WGPU adapter"]
 fn offscreen_hud_preview_and_input_at_two_scales() {
     for scale in [1., 2.] {
         let document = UiDocument::new(parse_blueprint(HUD).unwrap(), "Hud").unwrap();

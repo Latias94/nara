@@ -761,6 +761,76 @@ fn accessibility_routes_only_live_grafts_in_the_target_window() -> Result<(), Bl
             .collect::<Vec<_>>(),
         [upper]
     );
+    // An already published background button must respect both forms of modal trapping.
+    use nara_ui::{FocusKey, MenuFocusCoordinator, MenuFocusScope, MenuScopeId};
+    #[cfg(feature = "wgpu")]
+    let seat = {
+        let seat = nara_input::InputSeatId::new(2);
+        world.insert_resource(nara_ui::UiInputSeats::new([seat]));
+        seat
+    };
+    #[cfg(not(feature = "wgpu"))]
+    let seat = nara_input::InputSeatId::PRIMARY;
+    let blocker = world.non_send_mut::<Ui>().mount_overlay(make()?);
+    let mut menus = nara_ecs::bevy_ecs::system::SystemState::<MenuFocusCoordinator>::new(world);
+    menus
+        .get_mut(world)
+        .unwrap()
+        .open(MenuFocusScope {
+            id: MenuScopeId(10),
+            window: first,
+            surface: blocker,
+            seat,
+            modal: true,
+            priority: 200,
+            context: nara_input::ActionContext::navigation(),
+            initial_focus: FocusKey {
+                scope: "dialog".into(),
+                item: "callsign".into(),
+            },
+            return_focus: None,
+        })
+        .unwrap();
+    click(&mut app, first);
+    tick(&mut app);
+    assert!(app.world().resource::<Messages<UiActionEvent>>().is_empty());
+    let world = app.world_mut().unwrap();
+    assert!(menus.get_mut(world).unwrap().close(MenuScopeId(10)));
+    world.non_send_mut::<Ui>().unmount(blocker).unwrap();
+    let mut modal = UiDocument::new(
+        blueprint(
+            r#"@fret(1)
+export component Hud() {
+    dialog(default_open: true, w: 100px, h: 100px) {
+        row(w: 100px, h: 100px) @wire(headless::Dialog::Content) as part content {
+            button(key: "confirm", w: 100px, h: 100px, label: "Confirm")
+        }
+    }
+}"#,
+        )?,
+        "Hud",
+    )?;
+    modal.prepare(metrics(), 1.5, 0.)?;
+    let modal = world.non_send_mut::<Ui>().mount_overlay(modal);
+    click(&mut app, first);
+    tick(&mut app);
+    assert!(app.world().resource::<Messages<UiActionEvent>>().is_empty());
+    app.world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .set_overlay_z_order(modal, -1);
+    click(&mut app, first);
+    tick(&mut app);
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world
+            .resource_mut::<Messages<UiActionEvent>>()
+            .drain()
+            .map(|e| e.ui)
+            .collect::<Vec<_>>(),
+        [upper]
+    );
+    world.non_send_mut::<Ui>().unmount(modal).unwrap();
     world.non_send_mut::<Ui>().unmount(upper).unwrap();
     click(&mut app, first);
     tick(&mut app);

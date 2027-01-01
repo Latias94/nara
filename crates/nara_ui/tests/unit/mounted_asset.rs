@@ -158,7 +158,8 @@ fn one_bundle_revision_remains_pending_until_all_image_strips_are_ready() {
     );
     let doc = UiDocument::from_bundle(&initial.program.image, "Panel").unwrap();
     let mut assets = Assets::default();
-    let handle = assets.add(&mut AssetServer::new(), initial).unwrap();
+    let mut server = AssetServer::new();
+    let handle = assets.add(&mut server, initial).unwrap();
     let mut ui = Ui::default();
     let id = ui.mount(
         doc,
@@ -203,7 +204,7 @@ fn one_bundle_revision_remains_pending_until_all_image_strips_are_ready() {
         vec![64; 4096 * 3072 / 2],
     )
     .unwrap();
-    world.resource_mut::<Assets<UiDocumentAsset>>().insert(
+    let previous = world.resource_mut::<Assets<UiDocumentAsset>>().insert(
         handle,
         bundle(
             include_bytes!("../fixtures/panel_reloaded.fretb").as_slice(),
@@ -216,6 +217,7 @@ fn one_bundle_revision_remains_pending_until_all_image_strips_are_ready() {
             },
         ),
     );
+    assert!(previous.is_some());
     for index in 2..=5 {
         extract.run(&mut world);
         render(&world, index);

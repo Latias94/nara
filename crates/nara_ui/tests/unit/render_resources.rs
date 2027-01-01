@@ -513,3 +513,125 @@ impl SurfaceGpu {
         assert!(self.resources.refresh_frames(snapshot, target));
     }
 }
+
+#[cfg(any(unix, windows))]
+fn noop_context() -> nara_render_core::gpu::GpuContext {
+    use nara_render_core::gpu::GpuContext;
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    desc.backend_options.noop.features = Some(wgpu::Features::empty());
+    GpuContext::request(wgpu::Instance::new(desc), None).unwrap()
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn replacing_renderer_preserves_colliding_material_ids() {
+    let context = noop_context();
+    let budget = crate::overlay::FretBudget::for_adapter(context.adapter());
+    let mut gpu = SurfaceGpu::new(&context, budget, Default::default()).unwrap();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let (old_id, original) = gpu.publish_test_material(target);
+    let mut next = UiResources::default();
+    next.shaders.insert(
+        REPLACEMENT_SHADER.into(),
+        original.shaders[ORIGINAL_SHADER].clone(),
+    );
+    let renderer = budget
+        .create_renderer(context.device(), context.adapter())
+        .unwrap();
+    let mut staged = StagedResources {
+        reset_materials: true,
+        snapshot: Arc::new(next),
+        targets: HashSet::from([target]),
+        pipelines: vec![],
+        textures: Some(StagedTextures::default()),
+        renderer: Some(renderer),
+    };
+    staged.pipelines = staged.create_pipelines(
+        context.device(),
+        staged.renderer.as_ref().unwrap().material_layout(),
+    );
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/overlay_text.fretb"), "Hud").unwrap();
+    gpu.publish_resources(&mut doc, Some(staged), None).unwrap();
+    assert_eq!(gpu.renderer.material_id(REPLACEMENT_SHADER), Some(old_id));
+    assert!(gpu.renderer.material_id(ORIGINAL_SHADER).is_none());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn shader_only_probe_is_isolated_and_commit_retires_old_pipelines() {
+    let context = noop_context();
+    let budget = crate::overlay::FretBudget::for_adapter(context.adapter());
+    let mut gpu = SurfaceGpu::new(&context, budget, Default::default()).unwrap();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let (old_id, original) = gpu.publish_test_material(target);
+    let mut next = (*original).clone();
+    let shader = next.shaders.remove(ORIGINAL_SHADER).unwrap();
+    next.shaders.insert(REPLACEMENT_SHADER.into(), shader);
+    next.material_version = Arc::new(());
+    let mut staged = StagedResources {
+        reset_materials: true,
+        snapshot: Arc::new(next),
+        targets: material_targets(&gpu.renderer, target),
+        pipelines: vec![],
+        textures: None,
+        renderer: None,
+    };
+    staged.pipelines = staged.create_pipelines(context.device(), gpu.renderer.material_layout());
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/overlay_text.fretb"), "Hud").unwrap();
+    let mut candidate = doc.detached().unwrap();
+    let old = material_path(candidate.data_mut(), ORIGINAL_SHADER);
+    let new = material_path(candidate.data_mut(), REPLACEMENT_SHADER);
+    let probe_id = {
+        let probe = gpu
+            .resources
+            .probe_materials(
+                &mut gpu.renderer,
+                &mut candidate,
+                &staged.pipelines,
+                staged.reset_materials,
+            )
+            .unwrap();
+        let id = probe.ids[REPLACEMENT_SHADER];
+        assert_ne!(id, old_id);
+        assert_eq!(candidate.data().get(old), Some(&UiValue::I64(0)));
+        assert_eq!(
+            candidate.data().get(new),
+            Some(&UiValue::I64(i64::from(id.0)))
+        );
+        assert_eq!(probe.renderer.material_id(ORIGINAL_SHADER), Some(old_id));
+        id
+    };
+    // Dropping a rejected probe must leave only the live material registered.
+    assert!(!gpu.renderer.unregister_material(probe_id));
+    assert_eq!(gpu.renderer.material_id(REPLACEMENT_SHADER), None);
+    assert_eq!(gpu.renderer.material_id(ORIGINAL_SHADER), Some(old_id));
+    gpu.publish_resources(&mut doc, Some(staged), None).unwrap();
+    assert_eq!(gpu.renderer.material_id(ORIGINAL_SHADER), None);
+    assert!(!gpu.renderer.unregister_material(old_id));
+    let current = gpu.renderer.material_id(REPLACEMENT_SHADER).unwrap();
+    assert_eq!(gpu.resources.material_ids[REPLACEMENT_SHADER].0, current);
+    // Removing the last shader is a revision even though no pipelines were compiled.
+    let empty = StagedResources {
+        reset_materials: true,
+        snapshot: Arc::new(UiResources::default()),
+        targets: HashSet::from([target]),
+        pipelines: vec![],
+        textures: None,
+        renderer: None,
+    };
+    let mut candidate = doc.detached().unwrap();
+    let path = material_path(candidate.data_mut(), REPLACEMENT_SHADER);
+    drop(
+        gpu.resources
+            .probe_materials(&mut gpu.renderer, &mut candidate, &[], true)
+            .unwrap(),
+    );
+    assert_eq!(candidate.data().get(path), Some(&UiValue::I64(0)));
+    gpu.publish_resources(&mut doc, Some(empty), None).unwrap();
+    assert!(gpu.resources.material_ids.is_empty());
+    assert!(gpu.renderer.material_id(REPLACEMENT_SHADER).is_none());
+}

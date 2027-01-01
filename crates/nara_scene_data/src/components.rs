@@ -1,6 +1,7 @@
 //! Authored scene components with typed runtime codecs.
 
 use nara_core::Vec4;
+#[cfg(feature = "cooked")]
 use nara_ecs::Component;
 use nara_reflect::{
     ComponentCapability, ComponentCodecError, ComponentFieldId, ComponentFieldPath,

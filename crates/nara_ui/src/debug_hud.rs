@@ -25,7 +25,7 @@ use nara_ecs::{
 };
 use nara_input::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputSeatId, InputSet, InputWindowEvent,
-    InputWindowId, KeyCode,
+    InputWindowId, KeyCode, KeyboardContext,
 };
 use nara_render_core::gpu::{DebugDrawLayers, RenderDiagnostics};
 use nara_window::WindowId;
@@ -309,10 +309,12 @@ fn shortcuts(
             WindowId::new(edge.window.get())
         };
         if let InputEdgeKind::Window(event) = edge.kind {
-            if matches!(
+            if matches!(event, InputWindowEvent::ApplicationSuspended) {
+                hud.modifiers.clear();
+                hud.pointer = None;
+            } else if matches!(
                 event,
-                InputWindowEvent::ApplicationSuspended
-                    | InputWindowEvent::Focused(false)
+                InputWindowEvent::Focused(false)
                     | InputWindowEvent::CloseRequested
                     | InputWindowEvent::SurfaceRetired
             ) {
@@ -322,7 +324,9 @@ fn shortcuts(
             continue;
         }
         match edge.kind {
-            InputEdgeKind::PointerMoved { position, .. } if edge.seat == seat.0 => {
+            InputEdgeKind::PointerMoved { position, .. }
+                if edge.seat == seat.0 && position.is_finite() =>
+            {
                 hud.pointer = Some((window, position));
             }
             InputEdgeKind::PointerLeft { .. } | InputEdgeKind::PointerCaptureLost { .. }
@@ -331,8 +335,23 @@ fn shortcuts(
                 hud.clear_pointer(window);
             }
             InputEdgeKind::Key { key, phase } => {
-                let modifiers = hud.modifiers.entry((window, edge.seat)).or_default();
-                let modifier = modifiers.update(key, phase, false, false);
+                let endpoint = (window, edge.seat);
+                // Physical loss emits synthetic releases after the endpoint is cleared.
+                let modifiers = match phase {
+                    ButtonTransitionPhase::Pressed => hud.modifiers.entry(endpoint).or_default(),
+                    ButtonTransitionPhase::Released => {
+                        let Some(modifiers) = hud.modifiers.get_mut(&endpoint) else {
+                            continue;
+                        };
+                        modifiers
+                    }
+                };
+                let modifier = modifiers.update(
+                    key,
+                    phase,
+                    edge.keyboard_context == Some(KeyboardContext::AltGraph),
+                    false,
+                );
                 if modifier
                     || phase != ButtonTransitionPhase::Pressed
                     || edge.seat != seat.0

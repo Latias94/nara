@@ -531,3 +531,75 @@ fn rebind_first_receipt_precedes_delayed_retirement_in_one_poll() {
     assert!(!route_events(&mut route, &edge(motion())).is_empty());
     assert!(!route_events(&mut route, &edge(key(KeyCode::Backspace, Pressed))).is_empty());
 }
+
+#[test]
+fn invalid_coordinates_leave_mouse_and_touch_history_intact() {
+    let mut route = route_state();
+    route_events(&mut route, &edge(motion()));
+    route_events(&mut route, &edge(touch(TouchPhase::Started)));
+    let pointer = InputPointerId::PRIMARY;
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let position = Vec2::new(bad, 1.);
+        for kind in [
+            InputEdgeKind::PointerMoved { pointer, position },
+            InputEdgeKind::PointerButton {
+                pointer,
+                button: MouseButton::Left,
+                phase: Pressed,
+                position: Some(position),
+            },
+            InputEdgeKind::Wheel {
+                pointer,
+                position: Some(position),
+                delta: Vec2::Y,
+                unit: MouseWheelUnit::Lines,
+                phase: TouchPhase::Moved,
+            },
+            InputEdgeKind::Wheel {
+                pointer,
+                position: Some(Vec2::ZERO),
+                delta: position,
+                unit: MouseWheelUnit::Pixels,
+                phase: TouchPhase::Moved,
+            },
+        ] {
+            assert!(route_events(&mut route, &edge(kind)).is_empty());
+        }
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+            let event = edge(InputEdgeKind::Touch {
+                id: 11,
+                position,
+                phase,
+                force: None,
+            });
+            assert!(route_events(&mut route, &event).is_empty());
+        }
+        assert_eq!(route.mouse, Some(POINT));
+        assert_eq!(route.touches.get(&11), Some(&POINT));
+        // Coordinate-free TouchPhase::Cancelled must still release touch capture cleanly.
+        let cancel = edge(InputEdgeKind::Touch {
+            id: 11,
+            position,
+            phase: TouchPhase::Cancelled,
+            force: None,
+        });
+        assert_eq!(
+            route_events(&mut route, &cancel),
+            vec![InputEvent::PointerCancel {
+                id: PointerId::Touch(11)
+            }]
+        );
+        assert!(route.touches.is_empty());
+        // Restore active touch 11 for the next invalid-coordinate sample.
+        let _ = route_events(
+            &mut route,
+            &edge(InputEdgeKind::Touch {
+                id: 11,
+                position: POINT,
+                phase: TouchPhase::Started,
+                force: None,
+            }),
+        );
+        assert_eq!(route.touches.get(&11), Some(&POINT));
+    }
+}

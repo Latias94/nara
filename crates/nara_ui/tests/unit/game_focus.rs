@@ -314,6 +314,7 @@ fn lifecycle_retires_exact_scope() {
                 .is_empty()
         );
         assert!(!focused(&app, id, A));
+        assert!(app.world().non_send::<Ui>().active_scopes.is_empty());
     }
 }
 
@@ -531,6 +532,13 @@ fn empty_stack_never_resurrects_a_lease_and_seats_keep_independent_focus() {
         Err(crate::UiCollectionError::StaleLease)
     );
     assert!(list.lease(&doc, &1).is_some());
+    assert!(app.world().non_send::<Ui>().active_scopes.is_empty());
+    assert_eq!(doc.inner.collections.scopes.len(), 1);
+    drop(doc);
+    let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+    let mut doc = ui.document_mut(ids[0]).unwrap();
+    assert!(doc.detach_collection(list.id()));
+    assert!(doc.inner.collections.scopes.is_empty());
 }
 
 #[test]

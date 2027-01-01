@@ -202,6 +202,10 @@ impl RouteState {
             return false;
         }
 
+        // Reject malformed samples before consumed events can clear hover or paired text.
+        if !self.valid_pointer_sample(&edge.kind, consumed) {
+            return false;
+        }
         let previous_key_accepts_text = self.last_key_accepts_text.take();
         if matches!(edge.kind, InputEdgeKind::Text(_))
             && let Some(KeyboardContext::TextFromPress(key)) = edge.keyboard_context
@@ -318,6 +322,45 @@ impl RouteState {
     fn clear_mouse(&mut self) {
         self.mouse = None;
         self.set_cursor(WindowCursorHint::Inherit);
+    }
+
+    fn valid_pointer_sample(&self, kind: &InputEdgeKind, consumed: bool) -> bool {
+        match *kind {
+            InputEdgeKind::PointerMoved { position, .. } => {
+                position.is_finite()
+                    && self
+                        .mouse
+                        .is_none_or(|previous| (position - previous).is_finite())
+            }
+            InputEdgeKind::PointerButton {
+                phase, position, ..
+            } => (consumed && phase == Released) || position.is_none_or(Vec2::is_finite),
+            InputEdgeKind::Wheel {
+                position,
+                delta,
+                unit,
+                ..
+            } => {
+                position.is_none_or(Vec2::is_finite)
+                    && wheel_delta(delta, unit).into_iter().all(f32::is_finite)
+            }
+            InputEdgeKind::Touch {
+                id,
+                position,
+                phase,
+                ..
+            } => {
+                phase == TouchPhase::Cancelled
+                    || (consumed && phase == TouchPhase::Ended)
+                    || (position.is_finite()
+                        && (phase != TouchPhase::Moved
+                            || self
+                                .touches
+                                .get(&id)
+                                .is_none_or(|previous| (position - *previous).is_finite())))
+            }
+            _ => true,
+        }
     }
 
     fn translate(

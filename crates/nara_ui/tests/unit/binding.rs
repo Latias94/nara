@@ -2585,3 +2585,53 @@ fn register_fallback_font_applies_to_existing_and_future_documents_and_deduplica
     let second_id = ui.mount_overlay(second);
     assert!(ui.document(second_id).is_some());
 }
+
+#[test]
+fn rollback_and_eviction_cancel_in_transaction_order() {
+    for unmount in [false, true] {
+        let mut app = App::new();
+        let ui = mount(&mut app);
+        for path in ["season", "day"] {
+            declare_path(&mut app, ui, path, PathOrigin::Host);
+        }
+        app.insert_resource(Scrubber {
+            season: 1,
+            day: 2,
+            writes: Vec::new(),
+        })
+        .unwrap()
+        .bind_ui_resource_with_mode::<Scrubber>(ui, "", UiLivePreviewMode::Live)
+        .unwrap();
+        let first = TransactionId::allocate();
+        let second = TransactionId::allocate();
+        for (tx, path) in [(second, "day"), (first, "season")] {
+            for phase in [EditPhase::Begin, EditPhase::Live] {
+                send_edit(
+                    &mut app,
+                    ui,
+                    path,
+                    tx,
+                    phase,
+                    EditMode::Absolute(UiValue::I64(9)),
+                );
+            }
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world_mut().unwrap();
+        if unmount {
+            world.non_send_mut::<Ui>().unmount(ui).unwrap();
+            live::flush_live_edits(world);
+        } else {
+            cancel_all_live_edits(world).unwrap();
+        }
+        let order: Vec<_> = world
+            .resource_mut::<Messages<UiTransactionOutcome>>()
+            .drain()
+            .filter(|event| event.phase == UiEditPhase::Cancel)
+            .map(|event| event.transaction)
+            .collect();
+        assert_eq!(order, [first, second]);
+        let model = world.resource::<Scrubber>();
+        assert_eq!((model.season, model.day), (1, 2));
+    }
+}

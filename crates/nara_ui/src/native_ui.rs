@@ -71,7 +71,7 @@ impl UiInputSeats {
 }
 
 #[derive(SystemParam)]
-struct ActiveUiSeats<'w> {
+pub(crate) struct ActiveUiSeats<'w> {
     single: Res<'w, UiInputSeat>,
     multiple: Res<'w, UiInputSeats>,
 }
@@ -88,7 +88,7 @@ impl ActiveUiSeats<'_> {
         self.multiple.seats.as_ref()?.get(&seat).copied().flatten()
     }
 
-    fn pointer_seat(&self, ui: UiId) -> Option<InputSeatId> {
+    pub(crate) fn pointer_seat(&self, ui: UiId) -> Option<InputSeatId> {
         match &self.multiple.seats {
             None => Some(self.single.0),
             Some(seats) => seats
