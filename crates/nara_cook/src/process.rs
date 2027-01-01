@@ -8,6 +8,8 @@ mod native;
 #[path = "process/windows.rs"]
 mod native;
 mod output;
+#[cfg(any(unix, test))]
+mod reaper;
 
 use std::{
     ffi::{OsStr, OsString},
@@ -118,8 +120,8 @@ pub fn capture_stdout_with_timeout(
             interruption.is_some()
         },
         emit_stderr,
-    )?;
-    interruption.map_or(Ok(result), Err)
+    );
+    interruption.map_or(result, Err)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -163,8 +165,8 @@ pub fn run_tool_with_env(
                 interruption.is_some()
             },
             &mut emit,
-        )?;
-    interruption.map_or(Ok(result), Err)
+        );
+    interruption.map_or_else(|| result.map_err(ToolWaitError::Io), Err)
 }
 
 pub fn run_tool(
@@ -455,28 +457,8 @@ pub fn exchange_isolated(
     limits: &ProcessLimits,
     mut stop: impl FnMut() -> bool,
 ) -> io::Result<IsolatedRun> {
-    exchange_worker(
-        directory,
-        executable,
-        arguments,
-        environment,
-        input,
-        limits,
-        &mut stop,
-    )
-}
-
-fn exchange_worker(
-    directory: &Path,
-    executable: &Path,
-    arguments: &[OsString],
-    environment: &[(&str, &OsStr)],
-    input: &[u8],
-    limits: &ProcessLimits,
-    stop: &mut dyn FnMut() -> bool,
-) -> io::Result<IsolatedRun> {
     let started = Instant::now();
-    let mut breach = if stop() {
+    let breach = if stop() {
         Some(IsolatedBreach::Cancelled)
     } else if limits.wall_time.is_zero() {
         Some(IsolatedBreach::WallTime)
@@ -493,14 +475,30 @@ fn exchange_worker(
             cpu_time_ms: None,
         });
     }
-    let (mut process, writer) = SupervisedProcess::spawn_piped(
+    let (process, writer) = SupervisedProcess::spawn_piped(
         directory,
         executable,
         arguments,
         environment,
         Some(limits),
     )?;
-    let mut request = RequestPipe::new(writer, input)?;
+    exchange_worker(
+        process,
+        RequestPipe::new(writer, input)?,
+        started,
+        limits,
+        &mut stop,
+    )
+}
+
+fn exchange_worker(
+    mut process: SupervisedProcess,
+    mut request: RequestPipe<'_>,
+    started: Instant,
+    limits: &ProcessLimits,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<IsolatedRun> {
+    let mut breach = None;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
@@ -534,8 +532,10 @@ fn exchange_worker(
     let usage = process.resource_usage();
     let status = match wait_result {
         Ok(status) => Some(status),
+        // A late pipe error cannot change why the supervisor stopped the worker.
+        Err(_) if breach.is_some() => process.exit.map(|(status, _)| status),
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-            breach.get_or_insert(IsolatedBreach::OutputCap);
+            breach = Some(IsolatedBreach::OutputCap);
             None
         }
         Err(error) => return Err(error),

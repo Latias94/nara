@@ -140,6 +140,54 @@ fn cancellation_reaps_a_worker_that_never_reads_stdin() {
 }
 
 #[test]
+fn drain_timeout_preserves_a_confirmed_breach_and_measurements() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = ProcessLimits {
+        wall_time: Duration::from_secs(10),
+        max_stdout_bytes: 64 << 10,
+        ..test_limits()
+    };
+    for cause in [
+        Some(IsolatedBreach::WallTime),
+        Some(IsolatedBreach::Cancelled),
+        None,
+    ] {
+        let (mut process, writer) = SupervisedProcess::spawn_piped(
+            dir.path(),
+            &std::env::current_exe().unwrap(),
+            &["--list".into(), "--exact".into(), "__no_test__".into()],
+            &[],
+            Some(&limits),
+        )
+        .unwrap();
+        // Keep a writer outside the supervised group, just like an inherited pipe.
+        let (stderr, held_writer) = LinePipe::new(OutputStream::Stderr).unwrap();
+        process.stderr = stderr;
+        let started = if cause == Some(IsolatedBreach::WallTime) {
+            Instant::now() - limits.wall_time
+        } else {
+            Instant::now()
+        };
+        let result = exchange_worker(
+            process,
+            RequestPipe::new(writer, b"").unwrap(),
+            started,
+            &limits,
+            &mut || cause == Some(IsolatedBreach::Cancelled),
+        );
+        drop(held_writer);
+        if cause.is_some() {
+            let run = result.unwrap();
+            assert_eq!(run.breach, cause);
+            assert!(run.status.is_some());
+            assert!(run.cpu_time_ms.is_some());
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+}
+
+#[test]
 fn process_resource_usage_distinguishes_unavailable_from_measured_zero() {
     let mut usage = ProcessResourceUsage::default();
     assert_eq!(usage.peak_memory_bytes, None);

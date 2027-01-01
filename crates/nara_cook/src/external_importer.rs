@@ -112,8 +112,7 @@ fn valid(s: &str, max: usize) -> bool {
 
 #[derive(Clone, Default)]
 pub(crate) struct ToolRun {
-    pub(crate) cancel: Arc<AtomicBool>,
-    pub(crate) ids: BTreeSet<String>,
+    pub(crate) bridges: BTreeMap<String, Arc<ExternalImporterBridge>>,
     pub(crate) fingerprints: BTreeMap<String, ExternalImporterFingerprint>,
     diagnostics: ToolDiagnostics,
 }
@@ -217,7 +216,7 @@ impl ExternalImporterBridge {
             scratch_dir: scratch_dir.map(Path::to_path_buf),
             fingerprint,
             extensions,
-            cancel: run.cancel.clone(),
+            cancel: Arc::default(),
             diagnostics: run.diagnostics.clone(),
         })
     }
@@ -241,6 +240,14 @@ impl ExternalImporterBridge {
     #[must_use]
     pub fn snapshot_executable(&self) -> &Path {
         &self.snapshot.executable
+    }
+
+    /// Bind the pinned executable to this cook or validation without modifying the session.
+    pub(crate) fn for_operation(&self, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            ..self.clone()
+        }
     }
 
     pub fn cancellation(&self) -> Arc<AtomicBool> {
@@ -378,7 +385,6 @@ pub(crate) fn register(
     let mut run = ToolRun::default();
     for spec in specs {
         let tool_id = spec.tool_id.clone();
-        run.ids.insert(tool_id.clone());
         let bridge = ExternalImporterBridge::prepare(project, &spec, &run, None)?;
         run.fingerprints.insert(
             tool_id,
@@ -388,6 +394,8 @@ pub(crate) fn register(
                 spec,
             },
         );
+        run.bridges
+            .insert(bridge.id().to_owned(), Arc::new(bridge.clone()));
         registry.register(bridge)?;
     }
     Ok(run)

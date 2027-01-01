@@ -1513,20 +1513,40 @@ fn previous_map_importer_caches_are_rebuilt_once() {
     let root = dir.path();
     png(root, "world.png", 255);
     write_json(root, "maps/map.tmj", &tiled("../world.png"));
-    write_json(root, "maps/world.ldtk", &ldtk());
+    let mut world = ldtk();
+    let layer = &mut world["levels"][0]["layerInstances"][0];
+    layer["pxOffsetX"] = json!(1);
+    layer["pxTotalOffsetX"] = json!(4);
+    write_json(root, "maps/world.ldtk", &world);
     let mut old = ImporterRegistry::new();
     register_png_importer(&mut old).unwrap();
     let current = default_importers().unwrap();
-    for id in [TILED_IMPORTER, LDTK_IMPORTER] {
+    for (id, revision) in [(TILED_IMPORTER, 3), (LDTK_IMPORTER, 4)] {
         let registry = current.clone();
         let version = current.get(id).unwrap().version();
         let fingerprint = version
-            .strip_prefix(&format!("{id}.ntls-nscn.v3."))
+            .strip_prefix(&format!("{id}.ntls-nscn.v{revision}."))
             .unwrap();
         old.register_adapter(
             id,
-            format!("{id}.ntls-nscn.v2.{fingerprint}"),
-            move |bytes, ctx| registry.get(id).unwrap().import(bytes, ctx),
+            format!("{id}.ntls-nscn.v{}.{fingerprint}", revision - 1),
+            move |bytes, ctx| {
+                let adapter = registry.get(id).unwrap();
+                if id == TILED_IMPORTER {
+                    return adapter.import(bytes, ctx);
+                }
+                // Seed NIC1 under the original bytes with the scene produced by v3.
+                let mut doc: Value = serde_json::from_slice(bytes).unwrap();
+                let layer = doc["levels"][0]["layerInstances"][0]
+                    .as_object_mut()
+                    .unwrap();
+                for key in ["pxTotalOffsetX", "identifier"] {
+                    if let Some(value) = layer.remove(key) {
+                        layer.insert(format!("__{key}"), value);
+                    }
+                }
+                adapter.import(&serde_json::to_vec(&doc).unwrap(), ctx)
+            },
         )
         .unwrap();
     }
@@ -1535,9 +1555,48 @@ fn previous_map_importer_caches_are_rebuilt_once() {
             .unwrap()
     };
     assert_eq!(previous().cache_misses, 3);
-    assert_eq!(previous().cache_hits, 3);
+    let layer_x = |report: &DeliveryReport| {
+        let pack = NpakArchive::from_bytes(fs::read(&report.archive).unwrap()).unwrap();
+        let id = meta(root, "maps/world.ldtk", LDTK_IMPORTER);
+        let key = AssetProductRef::named(id, "tilemap").unwrap();
+        let bytes = pack.read_product_kind(key, NpakEntryKind::Scene).unwrap();
+        let scene = CookedScene::parse(&bytes).unwrap();
+        let mut registry = CookedRegistry::new();
+        registry.register_builtins().unwrap();
+        let prepared = scene.prepare(&registry).unwrap();
+        prepared
+            .rows()
+            .next()
+            .unwrap()
+            .get::<Transform>()
+            .unwrap()
+            .xy()
+            .x
+    };
+    let cached = previous();
+    assert_eq!(cached.cache_hits, 3);
+    assert_eq!(layer_x(&cached), 20.0); // worldX + v3 total offset
     let rebuilt = cook(root);
     assert_eq!((rebuilt.cache_hits, rebuilt.cache_misses), (1, 2));
+    assert_eq!(layer_x(&rebuilt), 17.0); // worldX + local offset
     let warm = cook(root);
     assert_eq!((warm.cache_hits, warm.cache_misses), (3, 0));
+    assert_eq!(layer_x(&warm), 17.0);
+
+    let layer = world["levels"][0]["layerInstances"][0]
+        .as_object_mut()
+        .unwrap();
+    let name = layer.remove("__identifier").unwrap();
+    layer.insert("identifier".into(), name);
+    write_json(root, "maps/world.ldtk", &world);
+    let reject = || {
+        cook_project(root, ProjectTrust::Untrusted, || false, |_| {})
+            .unwrap_err()
+            .to_string()
+    };
+    let cold = reject();
+    assert!(cold.contains("__identifier"), "{cold}");
+    assert_eq!(previous().cache_misses, 1);
+    assert_eq!(previous().cache_hits, 3);
+    assert_eq!(reject(), cold);
 }

@@ -8,6 +8,7 @@ use std::{
     },
     path::Path,
     process::{Child, Command, ExitStatus},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +18,7 @@ use libc::{SIGKILL, SIGTERM, pid_t};
 pub(super) struct Process {
     group: pid_t,
     child: Option<Child>,
+    reaper: mpsc::Sender<Child>,
     usage: super::ProcessResourceUsage,
 }
 
@@ -183,19 +185,9 @@ impl Drop for Process {
                 ),
             }
         }
-        // SIGKILL can remain pending during uninterruptible kernel I/O.
-        // If spawning fails the closure is dropped on this thread, so the
-        // waitable child still has an owner even under thread exhaustion.
-        struct Reap(Child);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                let _ = self.0.wait();
-            }
-        }
-        let reaper = Reap(child);
-        let _ = thread::Builder::new()
-            .name("nara-child-reaper".into())
-            .spawn(move || drop(reaper));
+        // SIGKILL can remain pending during uninterruptible kernel I/O. The
+        // process-wide sender keeps the receiver alive for the host lifetime.
+        let _ = self.reaper.send(child);
     }
 }
 
@@ -263,10 +255,11 @@ pub(super) fn spawn(
             Ok(())
         });
     }
-    let child = command.spawn()?;
+    let (child, reaper) = super::reaper::spawn(&mut command)?;
     Ok(Process {
         group: child.id() as pid_t,
         child: Some(child),
+        reaper,
         usage: super::ProcessResourceUsage::default(),
     })
 }

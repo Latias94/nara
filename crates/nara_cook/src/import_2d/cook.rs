@@ -54,7 +54,7 @@ const FORMATS: &[Format] = &[
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
-        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v3"),
+        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v4"),
     },
 ];
 

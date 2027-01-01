@@ -140,7 +140,7 @@ impl Cooker {
     /// constructed from a trusted `AuthoringSession`. Verify confinement and source size only.
     pub(super) fn inspect_external_tool(&self, source: Source<'_>) -> Result<bool, DeliveryError> {
         let importer = source.meta.importer();
-        if !self.tools.ids.contains(importer) {
+        if !self.tools.bridges.contains_key(importer) {
             return Ok(false);
         }
         let adapter = self
@@ -231,8 +231,8 @@ impl Cooker {
             context.with_source(&source)
         };
         let cache = &self.cache;
-        let registry = &self.importers;
-        let import = |options: &mut ImportCacheOptions<'_>| match cache {
+        let import = |registry: &nara_asset::ImporterRegistry,
+                      options: &mut ImportCacheOptions<'_>| match cache {
             Some(cache) => cache
                 .get_or_import_bundle_bounded(registry, &bytes, &context, options)
                 .map_err(|error| match error {
@@ -251,10 +251,14 @@ impl Cooker {
         };
         // AssetImporter is 'static. Keep the caller's borrowed cancellation callback
         // on this thread while an external import (including its cache lookup) runs.
-        let (bundle, dependencies, hit) = if self.tools.ids.contains(importer) {
-            run_external_import(&self.tools.cancel, options, import)?
+        let (bundle, dependencies, hit) = if let Some(bridge) = self.tools.bridges.get(importer) {
+            let mut registry = nara_asset::ImporterRegistry::new();
+            registry.register(bridge.for_operation(self.external_cancel.clone()))?;
+            run_external_import(&self.external_cancel, options, |options| {
+                import(&registry, options)
+            })?
         } else {
-            import(options)?
+            import(&self.importers, options)?
         };
         crate::delivery::product_validation::check_primary(importer, bundle.primary().kind)
             .map_err(|message| asset.error(message))?;
