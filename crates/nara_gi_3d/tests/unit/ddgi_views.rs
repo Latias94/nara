@@ -368,3 +368,104 @@ fn scene_bounce_rejects_ten_centimeters_in_both_projections() {
         }
     }
 }
+
+#[test]
+fn ambient_diagnostics_yield_to_probes_only_on_the_same_submission() {
+    let mut world = World::new();
+    let active = world
+        .spawn((
+            Camera::pbr_3d(),
+            DdgiVolume3d {
+                enabled: true,
+                intensity: 1.,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let debug = world
+        .spawn((Camera::pbr_3d(), GiDebugViewMode::FallbackOnly))
+        .id();
+    let status = DdgiRuntimeStatus::default();
+    world.insert_resource(status.clone());
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let target = RenderTarget::Image(image.image());
+    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+    let mapping = CameraProjection::default()
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let hardware = DdgiTracingBackend::HardwareRayQuery {
+        instance_count: 1,
+        blas_count: 1,
+    };
+    let disabled = DdgiTracingBackend::ScreenAndProxyFallback {
+        reason: "probe updates disabled",
+    };
+    let states = Layout::pair(DdgiVolume3d::default())
+        .map(|layout| State::advance(layout, [0.0; 3], Vec3::ZERO, Vec3::ZERO, None, 0.9).0);
+    let mut features = [DiffuseProbes::default(), DiffuseProbes::ambient()];
+    for (index, cameras) in [[active, debug].as_slice(), &[debug], &[debug, active]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut views = ExtractedViews::default();
+        for (order, &camera) in cameras.iter().enumerate() {
+            views.push(ExtractedView::from_camera(
+                RenderViewId::try_acquire().unwrap(),
+                camera,
+                nara_render_core::RenderLayerMask::DEFAULT,
+                target,
+                viewport,
+                mapping,
+                order as i32,
+                Some(Color::BLACK),
+            ));
+        }
+        let mut builder = RenderFrameBuilder::new(source, index as u64, &views);
+        builder.add_image(image);
+        let packets = builder.build().unwrap();
+        let frame = &packets.packets()[0];
+        let stamp = frame.presentation_stamp();
+        if index == 2 {
+            features.reverse();
+        }
+        for feature in &mut features {
+            feature.begin_frame_extraction(&world, &[frame], false);
+            feature.extract(&world, &[frame]);
+            for view in frame.views() {
+                if !feature.is_active_for_view(view) {
+                    continue;
+                }
+                let camera = view.camera_entity;
+                assert_eq!(feature.ambient_only, camera == debug);
+                let backend = if camera == active { hardware } else { disabled };
+                feature.committed.prepare(
+                    (target, view.id),
+                    stamp,
+                    |_| false,
+                    || Committed {
+                        backend,
+                        mode: feature.settings[&view.id].mode,
+                        camera,
+                        stamp,
+                        states,
+                    },
+                );
+            }
+            feature.finish_frame_extraction(true);
+            feature.finish_target(frame, true);
+        }
+        assert_eq!(
+            status.backend(),
+            Some(if cameras.contains(&active) {
+                hardware
+            } else {
+                disabled
+            })
+        );
+    }
+}

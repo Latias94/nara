@@ -498,6 +498,8 @@ impl Gpu3dPass {
         keys: HashSet<PipelineKey>,
     ) -> GpuResult {
         let frame = self.frame;
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        PipelineKey::order_prewarm(&mut keys);
         if !self.starting_pso() {
             let pipelines = &mut self.device_data(gpu)?.pipelines;
             for key in keys {
@@ -728,25 +730,33 @@ impl Gpu3dPass {
                     .pipelines
                     .probe_demands(self.target_captures.probe_demands());
             }
-            for requests in self.target_captures.concrete() {
-                requests.enqueue_for(
-                    self.gpu.as_ref().map(|gpu| &gpu.pipelines),
-                    &mut lane.capacity,
-                    &mut lane.queue,
-                );
-            }
+            super::pipeline::Concrete::enqueue_for(
+                self.target_captures.concrete(),
+                self.gpu.as_ref().map(|gpu| &gpu.pipelines),
+                &mut lane.capacity,
+                &mut lane.queue,
+            );
         }
         if let Some(device) = self.gpu.as_mut()
             && (!prewarm.submitted || priority != Priority::DrawRequired)
         {
-            lane.capacity.resident.retain(|key, &mut hit| {
-                if device.pipelines.is_resident(key, self.frame) {
-                    return true;
-                }
+            let mut evicted: Vec<_> = lane
+                .capacity
+                .resident
+                .keys()
+                .filter(|key| !device.pipelines.is_resident(key, self.frame))
+                .cloned()
+                .collect();
+            PipelineKey::order_prewarm(&mut evicted);
+            for key in evicted {
+                let hit = lane
+                    .capacity
+                    .resident
+                    .remove(&key)
+                    .expect("evicted resident");
                 lane.queue
-                    .requeue_resident(PrewarmKey3d::Mesh(key.1.clone(), key.0), hit);
-                false
-            });
+                    .requeue_resident(PrewarmKey3d::Mesh(key.1, key.0), hit);
+            }
         }
         for &key in lane.auxiliary.get_mut().iter() {
             if (!matches!(key, Auxiliary::Driven(_)) || self.driven.supports_indirect())
