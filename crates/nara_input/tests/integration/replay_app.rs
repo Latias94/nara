@@ -778,10 +778,10 @@ fn loaded_discard_only_snapshot_survives_fixed_capture_once() {
         .unwrap();
         snapshot.load_input(&mut state);
         assert_eq!(RecordedActions::from_state(&state), snapshot);
-        let captured = state.capture_fixed_input(&maps, step, 1).unwrap();
+        let captured = state.capture_fixed_input(&maps, None, step, 1).unwrap();
         assert_eq!(captured.buffer_discards(), [seat]);
         assert_eq!(captured.edges(), snapshot.edges());
-        let next = state.capture_fixed_input(&maps, step * 2, 2).unwrap();
+        let next = state.capture_fixed_input(&maps, None, step * 2, 2).unwrap();
         assert!(next.buffer_discards().is_empty() && next.edges().is_empty());
     }
 }

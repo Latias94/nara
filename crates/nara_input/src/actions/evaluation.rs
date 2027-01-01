@@ -93,7 +93,7 @@ pub struct BindingCandidate<'a> {
     pub binding: &'a ActionBinding,
     pub binding_id: Option<&'a BindingId>,
     pub revision: BindingRevision,
-    pub(crate) token: &'a Arc<()>,
+    pub(crate) token: BindingRevision,
 }
 pub type EffectiveBinding<'a> = BindingCandidate<'a>;
 #[derive(Clone, Copy, Debug)]
@@ -147,7 +147,7 @@ impl<'a> BindingEvaluator<'a> {
             return None;
         }
         let token = if inactive {
-            &map.revision
+            map.generation
         } else if navigation {
             if self.maps.blocked(seat, &binding.context) {
                 return None;

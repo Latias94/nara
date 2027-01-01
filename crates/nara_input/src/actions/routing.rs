@@ -1,11 +1,11 @@
 use super::evaluation::PressedControls;
 use super::*;
-pub(super) fn token<'a>(
-    maps: &'a ActionMaps,
+pub(super) fn token(
+    maps: &ActionMaps,
     seat: InputSeatId,
-    map: &'a ActionMap,
+    map: &ActionMap,
     slot: usize,
-) -> Option<&'a Arc<()>> {
+) -> Option<BindingRevision> {
     if maps.policy_blocks(seat) {
         return None;
     }

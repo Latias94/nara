@@ -3,7 +3,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{Hash, Hasher},
-    sync::{Arc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,8 +12,8 @@ use nara_ecs::Resource;
 
 use crate::{
     ActionBinding, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase, ActionTransform,
-    ActionTrigger, ActionValue, ActionValueKind, AxisValue, InputBinding, InputSeatId,
-    MAX_SEAT_ACTION_MAPS, PausePolicy,
+    ActionTrigger, ActionValue, ActionValueKind, AxisValue, BindingRevision, InputBinding,
+    InputSeatId, MAX_SEAT_ACTION_MAPS, PausePolicy,
     control::Control,
     fixed::{MAX_FIXED_EDGES, RecordedActions},
     trigger::TriggerTiming,
@@ -52,7 +52,7 @@ pub struct ActionState {
     edges: ActionEdges,
     pressed_controls: BTreeSet<(InputSeatId, Control)>,
     paused_real_time: Duration,
-    generations: BTreeMap<InputSeatId, crate::BindingRevision>,
+    generations: BTreeMap<InputSeatId, BindingRevision>,
     last_barrier: u64,
     fixed_barrier: u64,
     // Standalone capture submits presses to a buffer owned by the rollback driver.
@@ -326,7 +326,7 @@ impl ActionState {
                     key,
                     HeldAction {
                         visible: true,
-                        ..HeldAction::new(*value, Weak::new(), Weak::new())
+                        ..HeldAction::recorded(*value)
                     },
                 )
             }));
@@ -338,9 +338,7 @@ impl ActionState {
             };
             self.held
                 .entry(key)
-                .or_insert_with(|| {
-                    HeldAction::new(ActionValue::released(), Weak::new(), Weak::new())
-                })
+                .or_insert_with(|| HeldAction::recorded(ActionValue::released()))
                 .progress = *progress;
         }
         self.clear_edges();
@@ -674,14 +672,23 @@ struct HeldAction {
     value: ActionValue,
     visible: bool,
     progress: f32,
-    map: Weak<()>,
-    context: Weak<()>,
+    map: BindingRevision,
+    context: BindingRevision,
     contributions: BTreeMap<ActionSource, Contribution>,
     continuous: ActionTotals,
 }
 
 impl HeldAction {
-    fn new(value: ActionValue, map: Weak<()>, context: Weak<()>) -> Self {
+    fn recorded(value: ActionValue) -> Self {
+        // Live generations start at one. Replay has no live map or context.
+        Self::new(
+            value,
+            BindingRevision::default(),
+            BindingRevision::default(),
+        )
+    }
+
+    fn new(value: ActionValue, map: BindingRevision, context: BindingRevision) -> Self {
         Self {
             value,
             visible: false,
@@ -694,10 +701,8 @@ impl HeldAction {
     }
 
     fn matches_map(&self, key: &ActionKey, map: &ActionMap, maps: &ActionMaps) -> bool {
-        matches_token(&self.map, &map.revision)
-            && maps
-                .effective_token(key.seat, &key.context)
-                .is_some_and(|context| matches_token(&self.context, context))
+        self.map == map.generation
+            && maps.effective_token(key.seat, &key.context) == Some(self.context)
     }
 
     fn publish(&mut self, edges: &mut ActionEdges, key: &ActionKey, binding: Option<InputBinding>) {
@@ -912,8 +917,4 @@ fn action_edge(
         value,
         binding,
     })
-}
-
-fn matches_token(weak: &Weak<()>, live: &Arc<()>) -> bool {
-    std::ptr::eq(weak.as_ptr(), Arc::as_ptr(live))
 }
