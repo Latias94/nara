@@ -22,7 +22,7 @@ import package::pbr::fragment::{
     MaterialGradients, material_gradients, material_gradients_with_bias, material_surface,
 };
 @if(PBR_FULL) import package::pbr::fragment::parallax_varyings;
-@if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative, punctual_light_relative};
+@if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light_relative, punctual_light_relative};
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
 import package::pbr::numeric::{hdr_output, surface_ior};
@@ -587,7 +587,7 @@ fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, surface_index: u32, g: 
     let base_alpha = base_color(mapped, surface_index, g, facing).a;
     let cutoff = surfaces[surface_index].emissive_cutoff.w;
     let alpha = shadow_coverage(ShadowCoverageInput(
-        mapped.world, raw_uv.xy, raw_uv.zw, mapped.color, base_alpha, cutoff, front,
+        mapped.world, mapped.relative, raw_uv.xy, raw_uv.zw, mapped.color, base_alpha, cutoff, front,
         view.globals.wind_motion.z, mapped.instance_custom, mapped.instance_color,
     ));
     if coverage_value(alpha, 0.0) < coverage_value(cutoff, 1.0) {
@@ -606,12 +606,10 @@ fn clip_depth_coverage(input: Varyings, front: bool) {
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     let surface_index = draws[input.draw_index].surface_index;
     let g = material_gradients_with_bias(input, 0.0);
-    // Only the parallax ray is light-relative. Keep the hook on the camera baseline.
-    @if(PBR_FULL && MATERIAL_HOOKS) let shadow_relative = input.relative +
-        (view.camera_world_origin.xyz - shadow_camera.world_origin.xyz);
-    @if(PBR_FULL && !MATERIAL_HOOKS) let shadow_relative = input.relative;
+    // Local shadow cameras use the raster origin. Directional shadows may use a
+    // cached projection origin, but their light vector is independent of position.
     @if(PBR_FULL) let mapped = parallax_varyings(input, surface_index, g, front,
-        shadow_camera.light_source.xyz - shadow_relative * shadow_camera.light_source.w);
+        shadow_camera.light_source.xyz - input.relative * shadow_camera.light_source.w);
     @if(!PBR_FULL) let mapped = input;
     // Transmissive shadows also need the authored metallic value for attenuation.
     @if(CUSTOM_SHADOW_COVERAGE && !PBR_TRANSMISSION) clip_custom_coverage(mapped, input.uv, surface_index, g, front);

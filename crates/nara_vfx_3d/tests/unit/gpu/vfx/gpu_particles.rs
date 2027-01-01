@@ -191,7 +191,10 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
         ("sdf_from_relative", offset_of!(Params, sdf_from_relative)),
         ("trail", offset_of!(Params, trail)),
         ("trail_counts", offset_of!(Params, trail_counts)),
-        ("scene_origin", offset_of!(Params, scene_origin)),
+        (
+            "emitter_minus_anchor",
+            offset_of!(Params, emitter_minus_anchor),
+        ),
         ("atlas", offset_of!(Params, atlas)),
     ];
     assert!(
@@ -1560,8 +1563,14 @@ fn verify_lighting_and_mask(msaa: MsaaSamples) {
 #[ignore = "requires a native Vulkan adapter"]
 fn analytical_and_scaled_sdf_planes_bounce_particles_without_depth() {
     let gpu = vulkan_without_bc();
-    for sdf in [false, true] {
-        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut reference = None;
+    for (sdf, base) in [
+        (true, Vec3::ZERO),
+        (false, Vec3::ZERO),
+        (false, Vec3::new(100_000.0, 250.25, -100_000.0)),
+        (false, Vec3::new(1_000_000.0, 0.0, 1_000_000.0)),
+    ] {
+        let mut scene = BounceScene::new(MsaaSamples::Off, base);
         let mut renderer = particle_renderer(&gpu);
         let w = scene.app.world_mut().unwrap();
         w.get_mut::<GpuParticleEmitter3d>(scene.bounce)
@@ -1583,7 +1592,12 @@ fn analytical_and_scaled_sdf_planes_bounce_particles_without_depth() {
             w.spawn(crate::ParticleInteractions3d {
                 colliders: vec![crate::ParticleCollider3d::Plane {
                     normal: Vec3::Z,
-                    distance: -1.5,
+                    distance: base.z - 1.5,
+                }],
+                attractors: vec![crate::ParticleAttractor3d::Point {
+                    position: base - Vec3::Z,
+                    radius: 2.0,
+                    strength: 2.0,
                 }],
                 ..Default::default()
             });
@@ -1602,6 +1616,17 @@ fn analytical_and_scaled_sdf_planes_bounce_particles_without_depth() {
                     .1;
                 let pixels = read_image(&gpu, image);
                 assert!(pixels[32 * 64 + 16][0] > 100, "sdf={sdf}");
+                if !sdf {
+                    // The two emitters share the plane and accelerate toward each other.
+                    assert!(pixels[32 * 64 + 24][0] > 100 && pixels[32 * 64 + 39][1] > 100);
+                    let expected = reference.get_or_insert_with(|| pixels.clone());
+                    for (i, (a, b)) in pixels.iter().zip(expected.iter()).enumerate() {
+                        assert!(
+                            a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1),
+                            "pixel {i} at {base:?}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
                 capture_pixels(
                     if sdf { "sdf-plane" } else { "analytical-plane" },
                     MsaaSamples::Off,

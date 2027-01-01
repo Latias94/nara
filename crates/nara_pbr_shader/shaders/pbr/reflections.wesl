@@ -3,20 +3,16 @@ import package::pbr::bindings::{cluster_words, view};
 import package::pbr::clusters::cluster_index;
 
 import package::pbr::reflection_probe::{
-    ProbeData, REFLECTION_PROBE_WORDS, ReflectionProbeData, box_project, decode_reflection_probe, reflection_probe_weight,
+    ProbeData, REFLECTION_PROBE_WORDS, ReflectionProbeData, box_project, decode_reflection_probe, probe_center_word_index, reflection_probe_weight,
 };
 
 @group(0) @binding(10) var ibl_specular_cube: texture_cube_array<f32>;
 @group(0) @binding(12) var ibl_sampler: sampler;
 @group(0) @binding(16) var<storage, read> probe_data: ProbeData;
 
-const IRRADIANCE_STRIDE = 14u;
-
-// A compact block of relative centers follows the shared probe records per view.
 fn probe_center(index: u32) -> vec3f {
-    let base = probe_data.header.irradiance_offset + probe_data.header.irradiance_count * IRRADIANCE_STRIDE;
-    let count = probe_data.header.reflection_count + probe_data.header.irradiance_count;
-    return bitcast<vec3f>(probe_data.words[base + view.reflection_view.x * count + index].xyz);
+    let word = probe_center_word_index(probe_data.header, view.reflection_view.x, index);
+    return bitcast<vec3f>(probe_data.words[word].xyz);
 }
 
 fn reflection_probe(index: u32) -> ReflectionProbeData {

@@ -5,7 +5,7 @@ struct ViewFog {
     profile: vec4f,
     sun_color: vec4f,
     sun_direction: vec4f,
-    near_center: vec4f, // World-space near center and linear exposure multiplier.
+    near_center: vec4f, // Raster-relative near center and linear exposure multiplier.
 }
 
 struct FogCamera {

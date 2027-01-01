@@ -293,6 +293,14 @@ impl ProjectedLightMask {
         self
     }
 
+    /// Rebase before packing, preserving the zero sentinel for invalid projections.
+    #[must_use]
+    pub fn relative_to(mut self, origin: Vec3) -> Self {
+        self.origin_xz =
+            (self.origin_xz.as_dvec2() - Vec2::new(origin.x, origin.z).as_dvec2()).as_vec2();
+        self
+    }
+
     pub fn uniform(self) -> [f32; 4] {
         if self.origin_xz.is_finite()
             && self.inv_extent.is_finite()
@@ -649,11 +657,30 @@ pub struct RenderFeature3dCascades<'a> {
     pub texel_sizes: [f32; 3],
     /// Inverse light-space depth span for each cascade (`0..3`).
     pub inverse_depth_spans: [f32; 3],
+    /// Split near-plane anchor, kept separate to preserve sub-pixel offsets.
+    pub origin: Vec3,
+    pub near_center_relative: Vec3,
     /// Camera depth axis (`xyz`) and near-plane offset (`w`): `dot(world_pos, xyz) + w`.
     pub depth_axis: Vec4,
 }
 
+pub(crate) fn cascade_depth_axis(axis: Vec3, anchor: Vec3, near: Vec3, origin: Vec3) -> Vec4 {
+    let offset = (origin.as_dvec3() - anchor.as_dvec3()) - near.as_dvec3();
+    axis.extend(offset.dot(axis.as_dvec3()) as f32)
+}
+
 impl RenderFeature3dCascades<'_> {
+    /// Receiver depth plane for positions measured from the raster origin.
+    #[must_use]
+    pub fn depth_axis_relative_to(&self, origin: Vec3) -> Vec4 {
+        cascade_depth_axis(
+            self.depth_axis.truncate(),
+            self.origin,
+            self.near_center_relative,
+            origin,
+        )
+    }
+
     /// Cascade light-clip matrices expressed relative to `origin` without an absolute f32 round-trip.
     #[must_use]
     pub fn matrices_relative_to(&self, origin: Vec3) -> [Mat4; 3] {

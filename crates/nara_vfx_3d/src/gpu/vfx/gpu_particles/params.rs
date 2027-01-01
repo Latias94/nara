@@ -47,7 +47,7 @@ pub(super) struct Params {
     pub(super) sdf_from_relative: [[f32; 4]; 4],
     pub(super) trail: [f32; 4],
     pub(super) trail_counts: [u32; 4],
-    pub(super) scene_origin: [f32; 4],
+    pub(super) emitter_minus_anchor: [f32; 4],
     pub(super) atlas: [u32; 4],
 }
 
@@ -235,9 +235,7 @@ impl Params {
             sdf_from_relative: [[0.; 4]; 4],
             trail: [0.; 4],
             trail_counts: [0; 4],
-            scene_origin: emitter
-                .transform
-                .translation()
+            emitter_minus_anchor: Vec3::ZERO
                 .extend(emitter.options.family.map_or(0., |f| f.radius))
                 .to_array(),
             atlas,
@@ -248,6 +246,15 @@ impl Params {
             .extend(0.0)
             .to_array(),
         }
+    }
+
+    pub(super) fn set_interaction_origin(
+        &mut self,
+        snapshot: &interactions::Snapshot,
+        emitter: Vec3,
+    ) {
+        self.emitter_minus_anchor[..3]
+            .copy_from_slice(&snapshot.emitter_offset(emitter).to_array());
     }
 
     pub(super) fn world_fields(

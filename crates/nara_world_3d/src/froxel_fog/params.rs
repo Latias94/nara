@@ -52,12 +52,7 @@ impl FogParameters {
                 && prev_axis != nara_core::Vec3::ZERO
         });
         let viewport = view.viewport;
-        let cloud_bounds = projection.map_or([0.0; 4], |cloud| {
-            let mut bounds = cloud.uniform();
-            bounds[0] -= origin.x;
-            bounds[1] -= origin.z;
-            bounds
-        });
+        let cloud_bounds = projection.map_or([0.0; 4], |cloud| cloud.relative_to(origin).uniform());
         // Halton base 2 gives a sub-slice position. Wrap the index while retaining the
         // prior sample's exact offset for reprojection across the wrap.
         let jitter = if settings.temporal_blend > 0.0 {
@@ -79,7 +74,7 @@ impl FogParameters {
             prev_depth_axis: prev_axis
                 .extend(prev_axis.as_dvec3().dot(origin_delta) as f32)
                 .to_array(),
-            origin_exposure: origin.extend(view.fog_uniform[4][3]).to_array(),
+            origin_exposure: [0.0, 0.0, 0.0, view.fog_uniform[4][3]],
             distance: fog.range(),
             density: [
                 settings.base_density,

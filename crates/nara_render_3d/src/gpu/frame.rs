@@ -436,7 +436,7 @@ impl FrameData {
             let inverse_clip = clip.inverse();
             data.clip_to_world = jitter.raster_clip_inverse(inverse_clip).to_cols_array_2d();
             // Preserve true world-space `data.eye` for custom materials reading `view.eye.xyz`;
-            // stock PBR computes view vector directly from `-input.relative` in camera-relative space.
+            // stock PBR derives the relative eye from the inverse raster projection.
             data.set_relative_fog(origin);
             data.prev_world_to_clip = if temporal.reset_geometry {
                 clip
@@ -473,7 +473,7 @@ impl FrameData {
                 || !scratch.planned.is_empty()
             {
                 let grid = RelativeGrid::new(camera, origin, view.viewport, jitter);
-                data.cluster = grid.world_view();
+                data.cluster = grid.relative_view(origin);
                 data.fog.set_near_center(grid.near_center(origin));
                 let use_gpu = cluster_lists.plan_gpu(
                     context.gpu_context(),
@@ -562,10 +562,7 @@ impl FrameData {
                 .copied()
             {
                 let projection = projection.with_default_direction(-lights.sun_direction());
-                let mut bounds = projection.uniform();
-                bounds[0] = (f64::from(bounds[0]) - f64::from(origin.x)) as f32;
-                bounds[1] = (f64::from(bounds[1]) - f64::from(origin.z)) as f32;
-                data.cloud_shadow_bounds = bounds;
+                data.cloud_shadow_bounds = projection.relative_to(origin).uniform();
                 data.cloud_shadow_direction = projection.light_direction.extend(0.0).to_array();
             }
             let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;

@@ -71,8 +71,7 @@ fn blossom_coverage(uv: vec2f, seed: f32) -> f32 {
         * (1.0 - smoothstep(0.72, 0.97, outline));
 }
 
-fn tree_screen_ign(world_pos: vec3f) -> f32 {
-    let rel = world_pos - view.camera_world_origin.xyz;
+fn tree_screen_ign(rel: vec3f) -> f32 {
     let clip = view.world_to_clip * vec4f(rel, 1.0);
     let ndc = clip.xy / max(abs(clip.w), 1.0e-5);
     let inv = max(view.attachment_inverse_size.xy, vec2f(1.0 / 4096.0));
@@ -80,7 +79,7 @@ fn tree_screen_ign(world_pos: vec3f) -> f32 {
     return tree_noise(floor(pixel));
 }
 
-fn tree_foliage_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, base_alpha: f32) -> f32 {
+fn tree_foliage_alpha(camera_relative: vec3f, uv0: vec2f, uv1: vec2f, base_alpha: f32) -> f32 {
     let part = u32(max(uv1.y, 0.0));
     let flower = (part & 4u) != 0u;
     let p = material_parameters;
@@ -97,10 +96,10 @@ fn tree_foliage_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, base_alpha: f32)
     }
     // Blend fine UV micro-erosion near the camera into screen-space IGN on distant cards,
     // using analytical camera distance so depth, color, motion, and shadow coverage stay identical.
-    let dist = distance(world_pos, view.eye.xyz);
+    let dist = length(camera_relative);
     let far = smoothstep(26.0, 92.0, dist);
     let uv_micro = tree_noise(floor(uv0 * 88.0) + cluster * 29.0);
-    let ign = tree_screen_ign(world_pos);
+    let ign = tree_screen_ign(camera_relative);
     let micro = mix(uv_micro, ign, far);
     let cluster_weight = 1.0 - far * 0.42;
     let spread = mix(0.22, 0.62, far);
@@ -119,7 +118,7 @@ fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
     if (part & 6u) == 0u {
         return input.base_color_alpha;
     }
-    return tree_foliage_alpha(input.world_position, input.uv0, input.uv1, input.base_color_alpha);
+    return tree_foliage_alpha(input.camera_relative, input.uv0, input.uv1, input.base_color_alpha);
 }
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
@@ -138,7 +137,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         let cluster = floor(input.uv1.x) / 4096.0;
         let micro = tree_noise(floor(input.uv0 * 88.0) + cluster * 29.0);
         let color = select(base.rgb * season.rgb, season.rgb * (0.68 + 0.32 * micro), flower);
-        let alpha = tree_foliage_alpha(input.world_position, input.uv0, input.uv1, base.a);
+        let alpha = tree_foliage_alpha(input.camera_relative, input.uv0, input.uv1, base.a);
         base = vec4f(color, alpha);
         normal *= select(-1.0, 1.0, input.front_facing);
     }

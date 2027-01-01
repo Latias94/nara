@@ -37,6 +37,27 @@ pub(super) struct Interactor {
 }
 const _: () = assert!(size_of::<Interactor>() == 64);
 impl Interactor {
+    // Translate only points and plane offsets. Extents, axes, radii and forces stay invariant.
+    fn rebase(&mut self, anchor: Vec3) {
+        let offset = |row: &mut [f32; 4]| {
+            let local = (Vec3::from_slice(row).as_dvec3() - anchor.as_dvec3()).as_vec3();
+            row[..3].copy_from_slice(&local.to_array());
+        };
+        match self.kind[0] {
+            1 => {
+                let normal = Vec3::from_slice(&self.a);
+                self.a[3] =
+                    (f64::from(self.a[3]) - normal.as_dvec3().dot(anchor.as_dvec3())) as f32;
+            }
+            5 => {}
+            3 => {
+                offset(&mut self.a);
+                offset(&mut self.b);
+            }
+            _ => offset(&mut self.a),
+        }
+    }
+
     fn collider(item: Collider) -> Option<Self> {
         // Check inputs that clamping or normalization could turn into finite values.
         match item {
@@ -114,11 +135,16 @@ pub(super) struct Snapshot {
     query: CachedQuery<(Entity, &'static ParticleInteractions3d)>,
     owners: Vec<Entity>,
     pub records: Vec<Interactor>,
+    anchor: Vec3,
     pub sdf: Option<StaticSdfVolume3d>,
     pub sdf_basis: crate::vfx::rebase::SdfBasis,
 }
 impl Snapshot {
-    pub fn capture(&mut self, w: &World) -> ParticleInteractionStats {
+    pub(super) fn emitter_offset(&self, emitter: Vec3) -> Vec3 {
+        (emitter.as_dvec3() - self.anchor.as_dvec3()).as_vec3()
+    }
+
+    pub fn capture(&mut self, w: &World, anchor: Vec3) -> ParticleInteractionStats {
         self.sdf = w.get_resource::<StaticSdfVolume3d>().cloned();
         if let Some(sdf) = &self.sdf {
             self.sdf_basis = crate::vfx::rebase::SdfBasis::capture(w, sdf);
@@ -127,6 +153,7 @@ impl Snapshot {
         self.owners.extend(self.query.iter(w).map(|r| r.0));
         self.owners.sort_unstable();
         self.records.clear();
+        self.anchor = anchor;
         let mut stats = ParticleInteractionStats::default();
         // Shared simulation order is entity, then colliders, then attractors.
         // Continue validation past the cap so invalid and dropped stay disjoint.
@@ -142,7 +169,8 @@ impl Snapshot {
                 stats.submitted += 1;
                 match record {
                     None => stats.invalid += 1,
-                    Some(record) if self.records.len() < MAX_PARTICLE_INTERACTORS => {
+                    Some(mut record) if self.records.len() < MAX_PARTICLE_INTERACTORS => {
+                        record.rebase(anchor);
                         self.records.push(record)
                     }
                     Some(_) => stats.dropped += 1,
@@ -381,6 +409,67 @@ mod tests {
     }
 
     #[test]
+    fn shared_interactors_and_emitter_uniform_are_translation_invariant() {
+        let capture = |anchor: Vec3| {
+            let mut world = World::new();
+            let center = anchor + Vec3::new(0.125, 0.25, -0.5);
+            world.spawn(ParticleInteractions3d {
+                colliders: vec![
+                    Collider::Sphere {
+                        center,
+                        radius: 0.0005,
+                    },
+                    Collider::Plane {
+                        normal: Vec3::Y,
+                        distance: center.y,
+                    },
+                    Collider::Box {
+                        center,
+                        half_extents: Vec3::splat(0.2),
+                    },
+                    Collider::Capsule {
+                        start: center,
+                        end: center + Vec3::Z,
+                        radius: 0.25,
+                    },
+                ],
+                attractors: vec![
+                    Attractor::Point {
+                        position: center,
+                        radius: 1.0,
+                        strength: 2.0,
+                    },
+                    Attractor::Directional {
+                        direction: Vec3::Z,
+                        strength: 3.0,
+                    },
+                    Attractor::Vortex {
+                        center,
+                        axis: Vec3::Y,
+                        radius: 0.5,
+                        strength: 4.0,
+                    },
+                ],
+                ..Default::default()
+            });
+            let mut snapshot = Snapshot::default();
+            assert_eq!(snapshot.capture(&world, anchor).applied, 7);
+            let mut params = Params::zeroed();
+            params.emitter_minus_anchor[3] = 0.00025;
+            params.set_interaction_origin(&snapshot, center);
+            assert_eq!(params.emitter_minus_anchor, [0.125, 0.25, -0.5, 0.00025]);
+            assert_eq!(snapshot.records[1].a, [0.0, 1.0, 0.0, 0.25]);
+            assert_eq!(snapshot.records[3].b, [0.125, 0.25, 0.5, 0.0]);
+            let bytes: &[u8] = bytemuck::cast_slice(&snapshot.records);
+            bytes.to_vec()
+        };
+        let reference = capture(Vec3::ZERO);
+        for anchor in [Vec3::splat(100_000.0), Vec3::splat(1_000_000.0)] {
+            assert_eq!(capture(anchor), reference);
+        }
+    }
+
+    #[test]
     fn valid_counts_and_retained_records_match_across_the_cap() {
         let mut world = World::new();
         let owner = world.spawn(ParticleInteractions3d::default()).id();
@@ -390,7 +479,7 @@ mod tests {
                 .get_mut::<ParticleInteractions3d>(owner)
                 .unwrap()
                 .colliders = (0..submitted).map(|i| sphere(i as f32)).collect();
-            let stats = snapshot.capture(&world);
+            let stats = snapshot.capture(&world, Vec3::ZERO);
             let applied = submitted.min(128);
             assert_eq!(
                 stats,
@@ -450,7 +539,7 @@ mod tests {
         });
         let mut snapshot = Snapshot::default();
         assert_eq!(
-            snapshot.capture(&world),
+            snapshot.capture(&world, Vec3::ZERO),
             ParticleInteractionStats {
                 submitted: 136,
                 applied: 128,

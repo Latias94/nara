@@ -431,6 +431,7 @@ impl GpuParticles {
                 }
                 params.counts[2] = baseline;
                 params.stream = stream;
+                params.set_interaction_origin(&self.interactions, emitter.transform.translation());
                 params.interaction = [
                     self.interactions.records.len() as u32,
                     emitter.options.rule_count,

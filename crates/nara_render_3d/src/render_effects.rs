@@ -8,6 +8,21 @@ use nara_scene::spatial::Frustum;
 
 use crate::{ViewJitter3d, view_fog::ViewFog};
 
+/// Camera-relative receiver frustum used during decal extraction and pass planning.
+#[derive(Clone, Copy)]
+pub struct DecalFrustum3d {
+    pub origin: nara_core::Vec3,
+    pub frustum: Frustum,
+}
+
+impl DecalFrustum3d {
+    pub fn intersects_sphere(&self, bounds: nara_core::BoundingSphere) -> bool {
+        let center = (bounds.center().as_dvec3() - self.origin.as_dvec3()).as_vec3();
+        nara_core::BoundingSphere::new(center, bounds.radius())
+            .is_none_or(|sphere| self.frustum.intersects_sphere(sphere))
+    }
+}
+
 /// Transparency rendering strategy for stock alpha-blended 3D meshes.
 /// Insert as a world resource. Defaults to back-to-front sorted blending.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::Resource)]
@@ -176,12 +191,12 @@ pub trait RenderEffects3d: Send + Sync + 'static {
             RenderLayers,
             Option<nara_core::BoundingSphere>,
         ) -> bool,
-        receivers: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
+        receivers: &mut dyn Iterator<Item = (RenderLayers, DecalFrustum3d)>,
     );
 
     /// Select a capture for graph planning or recording.
     fn select_target(&mut self, target: RenderTarget);
-    fn has_decals(&self, visibility: &crate::ViewVisibility, frustum: &Frustum) -> bool;
+    fn has_decals(&self, visibility: &crate::ViewVisibility, frustum: &DecalFrustum3d) -> bool;
     fn has_transparency(&self, visibility: &crate::ViewVisibility) -> bool;
     fn record_decals(
         &mut self,

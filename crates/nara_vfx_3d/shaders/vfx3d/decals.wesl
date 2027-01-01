@@ -77,11 +77,10 @@ struct Receiver {
     pixel: vec2i,
     depth: f32,
     ndc_per_pixel: vec2f,
-    homogeneous: vec4f,
-    relative: vec3f,
-    world: vec3f,
     start: u32,
     end: u32,
+    // Keep this vector aligned for matrix operations in the Metal backend.
+    relative: vec3f,
 }
 
 fn surface_tangent(receiver: Receiver, axis: vec2i, before: f32, after: f32, outer: vec2f) -> vec3f {
@@ -173,14 +172,13 @@ fn fs_decals_msaa(fragment: DecalVertex, @builtin(sample_index) sample: u32) -> 
 }
 
 fn receiver(pixel: vec2i, depth: f32, ndc_per_pixel: vec2f, clip: vec2f, raster: vec2f) -> Receiver {
-    let empty = Receiver(pixel, depth, ndc_per_pixel, vec4f(0.0, 0.0, 0.0, 1.0), vec3f(0.0), vec3f(0.0), 0u, 0u);
+    let empty = Receiver(pixel, depth, ndc_per_pixel, 0u, 0u, vec3f(0.0));
     let homogeneous = decal_view.clip_to_relative * vec4f(clip, depth, 1.0);
     if !(homogeneous.w > 0.0) {
         return empty;
     }
     let relative = homogeneous.xyz / homogeneous.w;
-    let world = relative + decal_view.fog_camera.eye.xyz;
-    let cell = cluster_cell(raster, world, decal_view.cluster);
+    let cell = cluster_cell(raster, relative, decal_view.cluster);
     let start = decal_clusters[cell];
     var end = decal_clusters[cell + 1u];
     // Reject empty clusters and missed projectors before sampling neighboring depths.
@@ -188,7 +186,7 @@ fn receiver(pixel: vec2i, depth: f32, ndc_per_pixel: vec2f, clip: vec2f, raster:
         let decal = decals[decal_clusters[end - 1u]];
         let local = decal.local_from_center * (relative - decal.center.xyz);
         if decal_footprint(decal, abs(local)) != 0.0 {
-            return Receiver(pixel, depth, ndc_per_pixel, homogeneous, relative, world, start, end);
+            return Receiver(pixel, depth, ndc_per_pixel, start, end, relative);
         }
         end -= 1u;
     }
@@ -200,7 +198,6 @@ fn shade_decals(r: Receiver, tangent_x: vec3f, tangent_y: vec3f) -> vec4f {
     let direction_y = unit(tangent_y, vec3f(0.0));
     let normal = unit(cross(direction_y, direction_x), vec3f(0.0));
     if all(normal == vec3f(0.0)) { discard; }
-    let world = r.world;
     var end = r.end;
     // Lists are ordered bottom to top. Accumulate premultiplied color from the top down.
     var result = vec4f(0.0);
@@ -217,7 +214,7 @@ fn shade_decals(r: Receiver, tangent_x: vec3f, tangent_y: vec3f) -> vec4f {
         let projector = unit(vec3f(inverse[0].z, inverse[1].z, inverse[2].z), vec3f(0.0));
         var angle_fade = smoothstep(decal.angle_fade.x, max(decal.angle_fade.x + 1e-6, decal.angle_fade.y), abs(dot(normal, projector)));
         if decal.distance_fade.y > decal.distance_fade.x {
-            angle_fade *= 1.0 - smoothstep(decal.distance_fade.x, decal.distance_fade.y, length(r.relative));
+            angle_fade *= 1.0 - smoothstep(decal.distance_fade.x, decal.distance_fade.y, length(r.relative - decal_view.fog_camera.eye.xyz));
         }
         var texel = vec4f(1.0);
         if decal.flags != 0u {
@@ -237,12 +234,12 @@ fn shade_decals(r: Receiver, tangent_x: vec3f, tangent_y: vec3f) -> vec4f {
     let fog_camera = decal_view.fog_camera;
     if fog_camera.settings.color_mode.w == 0.0 {
         // Exposure is linear, so it can act on the premultiplied color directly.
-        let exposed = apply_fog_with(result.rgb, world, fog_camera.settings,
+        let exposed = apply_fog_with(result.rgb, r.relative, fog_camera.settings,
             fog_camera.eye, fog_camera.forward.xyz);
         return vec4f(exposed, result.a);
     }
     // All accumulated layers lie on the same receiver. Fog the straight composite once.
-    let shaded = apply_fog_with(result.rgb / result.a, world, fog_camera.settings,
+    let shaded = apply_fog_with(result.rgb / result.a, r.relative, fog_camera.settings,
         fog_camera.eye, fog_camera.forward.xyz);
     return vec4f(shaded * result.a, result.a);
 }

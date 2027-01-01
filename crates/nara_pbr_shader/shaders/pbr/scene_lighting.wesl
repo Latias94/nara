@@ -33,9 +33,7 @@ fn scene_lighting_surface(pixel: vec2f, relative: vec3f, geometric_normal: vec3f
 }
 
 fn scene_cluster_cell(pixel: vec2f, relative: vec3f) -> u32 {
-    var grid = pbr_view.cluster;
-    grid.near = vec4f(pbr_view.fog.near_center.xyz, grid.near.w);
-    return cluster_cell(pixel, relative, grid);
+    return cluster_cell(pixel, relative, pbr_view.cluster);
 }
 
 fn scene_local_range(pixel: vec2f, relative: vec3f) -> vec2u {

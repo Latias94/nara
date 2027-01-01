@@ -175,7 +175,7 @@ pub(super) fn append_table(
 // Three inverse linear rows, camera-relative center/feather, tint, UV frame, fades,
 // three physical atlas rectangles and four packed layer, mask and factor words.
 fn record(item: &LitDecalItem3d, origin: Vec3, atlas: &LightmapCache) -> [u32; RECORD] {
-    let center = Vec3::from(item.world.translation) - origin;
+    let center = (Vec3::from(item.world.translation).as_dvec3() - origin.as_dvec3()).as_vec3();
     let rows = inverse_rows(item.world, item.half_extents).expect("validated decal snapshot");
     let mut out = [0u32; RECORD];
     out[..12].copy_from_slice(&rows.map(f32::to_bits)[..12]);

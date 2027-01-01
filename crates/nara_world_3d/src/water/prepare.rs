@@ -52,10 +52,9 @@ impl WaterFeature3d {
         let (cloud_shadow_bounds, cloud_shadow_direction) = board
             .get::<nara_render_3d::ProjectedLightMask>()
             .copied()
-            .map_or(([0.0; 4], [0.0; 4]), |mut cloud| {
-                cloud.origin_xz -= Vec2::new(origin.x, origin.z);
+            .map_or(([0.0; 4], [0.0; 4]), |cloud| {
                 (
-                    cloud.uniform(),
+                    cloud.relative_to(origin).uniform(),
                     (-cloud.light_direction).extend(0.0).to_array(),
                 )
             });
@@ -176,6 +175,11 @@ impl WaterFeature3d {
             anchored.w_axis -= origin.as_dvec3().extend(0.0);
             anchored.w_axis += anchored.x_axis * x + anchored.z_axis * z;
             let relative_from_local = anchored.as_mat4().to_cols_array_2d();
+            let mut absolute_anchor = anchored.w_axis.to_array();
+            for (axis, world) in absolute_anchor.iter_mut().zip(absolute_origin) {
+                *axis += world;
+            }
+            absolute_anchor[3] = 0.0;
             let normal_from_local = Mat3::from(surface.local_from_world.matrix3).transpose();
             let up = normal_from_local.y_axis.normalize_or(Vec3::Y);
             let wakes = select_layered_interactors(
@@ -302,12 +306,7 @@ impl WaterFeature3d {
                 cloud_shadow_bounds,
                 cloud_shadow_direction,
                 hydrology,
-                origin_count: [
-                    absolute_origin[0] as f32,
-                    absolute_origin[1] as f32,
-                    absolute_origin[2] as f32,
-                    0.0,
-                ],
+                origin_count: absolute_anchor.map(|axis| axis as f32),
                 custom_params: hook.map_or([0.0; 4], |(_, params)| {
                     params.custom_params.to_array().map(|v| finite(v, 0.0))
                 }),

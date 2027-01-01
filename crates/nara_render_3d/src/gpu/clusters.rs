@@ -34,17 +34,18 @@ impl RelativeGrid {
         .as_vec3()
     }
 
-    /// World fog still consumes the absolute plane through the shared view ABI.
-    pub(super) fn world_view(&self) -> ClusterView {
+    /// Match the raster basis even when the culling grid uses a different origin.
+    pub(super) fn relative_view(&self, raster_origin: Vec3) -> ClusterView {
         let mut rows: [[f32; 4]; 3] = bytemuck::cast(self.grid.view);
-        for (value, offset) in rows[1].iter_mut().zip(self.origin.to_array()) {
-            *value += offset;
-        }
+        rows[1][..3].copy_from_slice(&self.near_center(raster_origin).to_array());
         bytemuck::cast(rows)
     }
 
     pub(super) fn sphere(&self, center: Vec3, radius: f32) -> Option<ClusterSpan> {
-        self.grid.sphere(center - self.origin, radius)
+        self.grid.sphere(
+            (center.as_dvec3() - self.origin.as_dvec3()).as_vec3(),
+            radius,
+        )
     }
 
     pub(super) fn assign(
@@ -52,8 +53,10 @@ impl RelativeGrid {
         offset: usize,
         spheres: impl Iterator<Item = (Vec3, f32)>,
     ) -> impl Iterator<Item = (u32, ClusterSpan)> {
-        self.grid
-            .assign(offset, spheres.map(|(p, r)| (p - self.origin, r)))
+        self.grid.assign(
+            offset,
+            spheres.map(|(p, r)| ((p.as_dvec3() - self.origin.as_dvec3()).as_vec3(), r)),
+        )
     }
 }
 
@@ -189,8 +192,11 @@ mod parity_tests {
         rows[1][..3].copy_from_slice(&near.to_array());
         grid.view = bytemuck::cast(rows);
         let relative = RelativeGrid { grid, origin };
-        let absolute: [[f32; 4]; 3] = bytemuck::cast(relative.world_view());
-        assert_eq!(Vec3::from_slice(&absolute[1]), origin);
+        let uploaded: [[f32; 4]; 3] = bytemuck::cast(relative.relative_view(origin));
+        assert_eq!(
+            uploaded.map(|r| r.map(f32::to_bits)),
+            rows.map(|r| r.map(f32::to_bits))
+        );
         assert_eq!(relative.near_center(origin), near);
     }
 

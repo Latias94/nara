@@ -253,9 +253,13 @@ fn orthographic_view_at(x: f32) -> ExtractedView {
     }
 }
 
-fn frustum_at(x: f32) -> Frustum {
-    let view = orthographic_view_at(x);
-    Frustum::from_clip_matrix(view.mapping_3d().unwrap().world_to_clip_matrix()).unwrap()
+fn frustum_at(x: f32) -> DecalFrustum3d {
+    let camera = Camera::new(orthographic_view_at(x).mapping_3d().unwrap()).unwrap();
+    let origin = camera.relative_origin(None);
+    DecalFrustum3d {
+        origin,
+        frustum: Frustum::from_clip_matrix(camera.relative_clip(origin)).unwrap(),
+    }
 }
 
 #[test]
@@ -400,7 +404,7 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
         let ndc = uv * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
         let world =
             Mat4::from_cols_array_2d(&uniform.clip_to_relative) * ndc.extend(raster.z).extend(1.0);
-        let world = world.truncate() / world.w + uniform.fog_camera.origin();
+        let world = world.truncate() / world.w + world_from_camera.w_axis.truncate();
         assert!(point.abs_diff_eq(world, 2e-5));
 
         let words: Vec<u32> = gpu.bytes[clusters]
@@ -416,6 +420,94 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
         assert!(nonempty.clone().count() < header - 1);
         for run in nonempty {
             assert_eq!(&words[run[0] as usize..run[1] as usize], &[0, 1]);
+        }
+    }
+}
+
+#[test]
+fn projected_decals_preserve_depth_clusters_scissor_and_fog_at_large_origins() {
+    let viewport = ViewportRect::new(7, 13, 192, 128).unwrap();
+    let center = Vec3::new(0.125, 0.0625, -0.5);
+    let upload = |origin: Vec3, far| {
+        let projection = CameraProjection::Perspective {
+            fov_y: 1.0,
+            near: 0.05,
+            far,
+        };
+        let mapping = projection
+            .view_mapping(Mat4::from_translation(origin), viewport)
+            .unwrap();
+        let view = ExtractedView {
+            viewport,
+            mapping: mapping.into(),
+            ..orthographic_view_at(0.0)
+        };
+        let decal = Decal::new(
+            Entity::PLACEHOLDER,
+            Decal3d {
+                half_extents: Vec3::new(0.02, 0.015, 0.00025),
+                ..Default::default()
+            },
+            Mat4::from_translation(origin + center),
+            RenderLayers::DEFAULT,
+        )
+        .unwrap();
+        let scene = DecalScene {
+            items: vec![decal],
+            ..Default::default()
+        };
+        let mut gpu = GpuDecals::default();
+        let mut fog = [[0.0f32; 4]; 5];
+        fog[0] = [0.1, 0.2, 0.3, 2.0];
+        fog[1] = [origin.y - 0.25, 0.5, 0.2, 0.0];
+        fog[4] = Camera::new(mapping)
+            .unwrap()
+            .near_center
+            .extend(1.5)
+            .to_array();
+        let jitter = ViewJitter3d {
+            current_ndc: Vec2::new(0.003, -0.002),
+            ..Default::default()
+        };
+        let layout = gpu
+            .prepare(
+                &scene,
+                (&view, &RenderLayers::DEFAULT.into(), jitter),
+                bytemuck::cast(fog),
+                false,
+                wgpu::Backend::Vulkan,
+                &wgpu::Limits::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let uniform: DecalView = bytemuck::pod_read_unaligned(&gpu.bytes[layout.view]);
+        let relative_clip = jitter.raster_clip(Camera::new(mapping).unwrap().relative_clip(origin));
+        let projected = relative_clip.project_point3(center);
+        let recovered =
+            Mat4::from_cols_array_2d(&uniform.clip_to_relative).project_point3(projected);
+        assert!(recovered.abs_diff_eq(center, 1e-6));
+        assert_eq!(gpu.data[0].center, center.extend(1.0).to_array());
+        let packed: [[f32; 4]; 7] = bytemuck::cast(uniform.fog_camera);
+        assert_eq!(packed[3][0], -0.25);
+        assert!((packed[6][2] + 0.05).abs() < 1e-6);
+        assert_eq!(packed[6][3], 1.5);
+        let cluster: [[f32; 4]; 3] = bytemuck::cast(uniform.cluster);
+        assert_eq!(cluster[1][..3], packed[6][..3]);
+        assert!(gpu.runs[0].clusters.len() > (16 * 9 * 24 + 1) * 4);
+        (gpu.runs[0].scissor, gpu.bytes)
+    };
+    for far in [Some(64.0), None] {
+        let reference = upload(Vec3::ZERO, far);
+        for origin in [
+            Vec3::new(100_000.0, 250.25, -100_000.0),
+            Vec3::splat(1_000_000.0),
+        ] {
+            let shifted = upload(origin, far);
+            assert_eq!(shifted.0, reference.0);
+            assert!(
+                shifted.1 == reference.1,
+                "decal upload changed at {origin:?}, far={far:?}"
+            );
         }
     }
 }
@@ -1024,11 +1116,6 @@ fn oversized_decal_preserves_tint_and_uploads_camera_relative_center() {
     .unwrap();
     assert_eq!(gpu.stats.oversized_textures, 1);
     assert_eq!(gpu.data[0].flags, 0);
-    let origin = FogCamera::new(
-        Camera::new(view.mapping_3d().unwrap()).unwrap(),
-        ViewFog::default(),
-    )
-    .origin();
-    assert_eq!(gpu.data[0].center, [0.25, 0., -origin.z, 1.]);
+    assert_eq!(gpu.data[0].center, [0.25, 0., -2., 1.]);
     assert_eq!(gpu.data[0].color, scene.items[0].data.color);
 }

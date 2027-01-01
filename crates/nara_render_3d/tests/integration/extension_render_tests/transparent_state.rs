@@ -1,10 +1,10 @@
 use super::*;
+use nara_render_3d::DecalFrustum3d;
 use nara_render_3d::{
     DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d, ViewVisibility,
 };
 use nara_render_core::gpu::{GpuAllocationId, RenderTargetView};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::Frustum;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct EmptyEffect {
@@ -43,11 +43,11 @@ impl RenderEffects3d for EmptyEffect {
         _: RenderTarget,
         _: RenderLayers,
         _: &dyn Fn(nara_ecs::Entity, RenderLayers, Option<nara_core::BoundingSphere>) -> bool,
-        _: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
+        _: &mut dyn Iterator<Item = (RenderLayers, DecalFrustum3d)>,
     ) {
     }
     fn select_target(&mut self, _: RenderTarget) {}
-    fn has_decals(&self, _: &ViewVisibility, _: &Frustum) -> bool {
+    fn has_decals(&self, _: &ViewVisibility, _: &DecalFrustum3d) -> bool {
         false
     }
     fn has_transparency(&self, _: &ViewVisibility) -> bool {

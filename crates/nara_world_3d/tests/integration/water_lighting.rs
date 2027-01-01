@@ -803,6 +803,80 @@ fn a_wall_shadows_the_water_specular_highlight_of_a_spotlight() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn water_probe_centers_and_view_masks_match_at_large_world_coordinates() {
+    const EDGE: usize = 96;
+    let mut render = Offscreen::new(2 * EDGE as u32, EDGE as u32).without_post_processing();
+    let maps = [[1.6, 0.0, 0.0], [0.0, 0.0, 1.6]]
+        .map(|rgb| EnvironmentMap::try_equirectangular(2, 1, vec![rgb; 2]).unwrap());
+    let mut draw = |shift: Vec3| {
+        let mut world = World::new();
+        let at =
+            |local| GlobalTransform::from_transform(Transform::from_translation(shift + local));
+        world.spawn((
+            Water3d {
+                render_layers: RenderLayers::ALL,
+                fresnel_f0: 0.4,
+                deep_color: Color::BLACK,
+                shallow_color: Color::BLACK,
+                ..flat_water()
+            },
+            at(Vec3::ZERO),
+        ));
+        // Both probe boxes overlap. The two eyes straddle their common center,
+        // so selecting the wrong center row also moves the blend boundary.
+        let cameras = [0, 1].map(|i| {
+            let layers = RenderLayers::layer(i as u8 + 1);
+            world.spawn((
+                ReflectionProbe3d::new(maps[i].clone(), Vec3::splat(1.25)).with_edge_blend(0.35),
+                at(Vec3::X * 0.25),
+                layers,
+            ));
+            let camera = world
+                .spawn(Camera::pbr_3d().with_render_layers(layers))
+                .id();
+            let mut pose = overhead_camera();
+            pose.translation += shift + Vec3::X * (i as f32 - 0.25);
+            (camera, pose)
+        });
+        let projection = CameraProjection::Orthographic {
+            height: 4.0,
+            zoom: 1.0,
+            near: 0.05,
+            far: 32.0,
+        };
+        render.render_views(&world, cameras, projection).0
+    };
+    let reference = draw(Vec3::ZERO);
+    for (i, channel) in [(0, 0), (1, 2)] {
+        let row = EDGE * EDGE + i * EDGE;
+        let center = reference[row + EDGE / 2];
+        assert!(
+            center[channel] > 100 && center[2 - channel] < 8,
+            "view {i}: {center:?}"
+        );
+        assert!(reference[row + 4][channel] < 8 && reference[row + EDGE - 5][channel] < 8);
+        // Swapping the per-view center rows would mirror each footprint.
+        let [inside, outside] = if i == 0 { [76, 19] } else { [19, 76] };
+        assert!(reference[row + inside][channel] > 100);
+        assert!(reference[row + outside][channel] < 8);
+    }
+    for shift in [
+        Vec3::new(100_000.0, 250.25, -100_000.0),
+        Vec3::new(1_000_000.0, 0.0, 1_000_000.0),
+    ] {
+        let shifted = draw(shift);
+        for (index, (a, b)) in reference.iter().zip(&shifted).enumerate() {
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1),
+                "pixel {index} at {shift:?}: {a:?} vs {b:?}"
+            );
+        }
+    }
+    render.capture("water-layered-probes", &reference);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
     let mut world = World::new();
     let camera = world
