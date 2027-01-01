@@ -1,5 +1,6 @@
 #[cfg(feature = "serde")]
 mod catalog_format;
+mod contracts;
 mod creation_templates;
 mod derive_asset_demand;
 mod derive_nested;

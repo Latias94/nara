@@ -1,8 +1,8 @@
 //! Field-only transactions. The world stays exclusively borrowed through the last setter.
 use super::*;
-use crate::{authoring::validate_field_value, same_representation, validate_component_value};
+use crate::{authoring::stage_component_field, same_representation, validate_component_value};
 use nara_ecs::bevy_ecs::world::WorldId;
-use std::collections::btree_map::Entry;
+use std::collections::{HashSet, btree_map::Entry};
 
 type Setter = Box<dyn FnOnce(&mut World)>;
 type Prepare = fn(
@@ -59,20 +59,6 @@ pub struct RuntimeTransactionError {
     pub error: RuntimeAccessError,
 }
 
-impl RegisteredComponent {
-    // Handwritten codecs can include arbitrary candidate data in diagnostic strings.
-    // A scoped caller may only see the error category, including during inverse writes.
-    fn transaction_error(&self, mut error: RuntimeAccessError) -> RuntimeAccessError {
-        if !matches!(self.permissions.read, FieldScope::All)
-            && let RuntimeAccessError::Codec { message, .. }
-            | RuntimeAccessError::Validation { message, .. } = &mut error
-        {
-            *message = "component details require full read access".into();
-        }
-        error
-    }
-}
-
 struct Candidate<'a> {
     entry: &'a RegisteredComponent,
     staged: Option<ComponentValue>,
@@ -84,9 +70,26 @@ struct UndoWrite {
     entity: Entity,
     component: ComponentTypeId,
     native: TypeId,
+    // Keep the granted path for access and replay. Only overlap checks use staged indices.
     path: ComponentFieldPath,
+    resolved: Option<ComponentFieldPath>,
     previous: ComponentValue,
     post: Option<ComponentValue>,
+}
+
+impl UndoWrite {
+    fn resolved_path(&self) -> &ComponentFieldPath {
+        self.resolved.as_ref().unwrap_or(&self.path)
+    }
+
+    fn covered_by(&self, later: &Self) -> bool {
+        self.entity == later.entity
+            && self.component == later.component
+            && self
+                .resolved_path()
+                .segments()
+                .starts_with(later.resolved_path().segments())
+    }
 }
 
 /// Same-world inverse writes. Values are private even for write-only grants.
@@ -129,29 +132,44 @@ impl RuntimeUndo {
     }
 
     fn capture(&mut self, caps: &RuntimeCapabilities, world: &World, limit: usize) {
-        for i in 0..self.writes.len() {
-            let write = &mut self.writes[i];
-            if write.post.is_some() {
+        // Visit newest first. Each surviving guard covers every earlier descendant.
+        let mut guards = HashSet::new();
+        let mut retained = self.retained_bytes();
+        for write in self.writes.iter_mut().rev() {
+            let segments = write.resolved_path().segments();
+            if (0..=segments.len())
+                .any(|len| guards.contains(&(write.entity, &write.component, &segments[..len])))
+            {
+                debug_assert!(write.post.is_none());
                 continue;
             }
-            // Only native values after the last setter reflect narrowing and overlapping writes.
-            let Some(value) = caps
-                .components
-                .get(&write.component)
-                .and_then(|entry| entry.native(world, write.entity).ok())
-                .and_then(|native| native.read_field(&write.path).ok())
-            else {
-                self.discard();
-                return;
-            };
-            self.payload = self
-                .payload
-                .saturating_add(value.retained_bytes() - size_of::<ComponentValue>());
-            write.post = Some(value);
-            if self.retained_bytes() > limit {
-                self.discard();
-                return;
+            if write.post.is_none() {
+                // Only native values after the last setter reflect narrowing and overlapping writes.
+                let Some(value) = caps
+                    .components
+                    .get(&write.component)
+                    .and_then(|entry| entry.native(world, write.entity).ok())
+                    .and_then(|native| native.read_field(&write.path).ok())
+                else {
+                    self.discard();
+                    return;
+                };
+                let bytes = value
+                    .retained_bytes()
+                    .saturating_sub(size_of::<ComponentValue>());
+                self.payload = self.payload.saturating_add(bytes);
+                retained = retained.saturating_add(bytes);
+                write.post = Some(value);
+                if retained > limit {
+                    self.discard();
+                    return;
+                }
             }
+            guards.insert((
+                write.entity,
+                &write.component,
+                write.resolved_path().segments(),
+            ));
         }
     }
 
@@ -173,14 +191,17 @@ impl RuntimeUndo {
             return;
         }
         for old in &mut self.writes {
-            if later.writes.iter().any(|new| {
-                old.entity == new.entity
-                    && old.component == new.component
-                    && (old.path.segments().starts_with(new.path.segments())
-                        || new.path.segments().starts_with(old.path.segments()))
-            }) && let Some(value) = old.post.take()
+            if later
+                .writes
+                .iter()
+                .any(|new| old.covered_by(new) || new.covered_by(old))
+                && let Some(value) = old.post.take()
             {
-                self.payload -= value.retained_bytes() - size_of::<ComponentValue>();
+                self.payload = self.payload.saturating_sub(
+                    value
+                        .retained_bytes()
+                        .saturating_sub(size_of::<ComponentValue>()),
+                );
             }
         }
         self.payload = self.payload.saturating_add(later.payload);
@@ -213,12 +234,11 @@ impl RuntimeUndo {
                 return Ok(false);
             }
             let native = entry.native(world, write.entity)?;
-            if !native.read_field(&write.path).is_ok_and(|value| {
-                write
-                    .post
-                    .as_ref()
-                    .is_some_and(|post| same_representation(post, &value))
-            }) {
+            if let Some(post) = &write.post
+                && !native
+                    .read_field(&write.path)
+                    .is_ok_and(|value| same_representation(post, &value))
+            {
                 return Ok(false);
             }
         }
@@ -372,7 +392,7 @@ impl RuntimeTransaction<'_> {
                 let encoded = entry
                     .native(self.world, entity)?
                     .encode()
-                    .map_err(|e| entry.transaction_error(codec_error(schema, e)))?;
+                    .map_err(|e| entry.redact_error(codec_error(schema, e)))?;
                 slot.insert(Candidate {
                     entry,
                     staged: Some(encoded),
@@ -383,18 +403,30 @@ impl RuntimeTransaction<'_> {
         };
         candidate.last = index;
         let encoded = candidate.staged.as_mut().expect("complete candidate");
-        let invalid = |e| entry.transaction_error(write_error(schema, path, e));
-        let previous = encoded.path_value(path).map_err(|e| invalid(e.into()))?;
+        let invalid = |e| entry.redact_error(write_error(schema, path, e));
+        let resolved = encoded
+            .resolve_replace_path(path, schema)
+            .map_err(|e| invalid(e.into()))?;
+        let previous = encoded
+            .path_value(&resolved)
+            .map_err(|e| invalid(e.into()))?;
         if same_representation(&previous, &value) {
             self.setters.push(None);
             return Ok(false);
         }
+        let is_alias = self.undo.available && resolved != *path;
+        let mut inverse = None;
         if self.undo.available {
+            let path_bytes = |path: &ComponentFieldPath| {
+                path.retained_bytes()
+                    .saturating_sub(size_of::<ComponentFieldPath>())
+            };
             let payload = previous
                 .retained_bytes()
                 .saturating_sub(size_of::<ComponentValue>())
                 .saturating_add(component.as_str().len())
-                .saturating_add(path.retained_bytes() - size_of::<ComponentFieldPath>());
+                .saturating_add(path_bytes(path))
+                .saturating_add(if is_alias { path_bytes(&resolved) } else { 0 });
             self.undo.payload = self.undo.payload.saturating_add(payload);
             if self
                 .undo
@@ -404,15 +436,7 @@ impl RuntimeTransaction<'_> {
             {
                 self.undo.discard();
             } else {
-                self.undo.writes.reserve_exact(1);
-                self.undo.writes.push(UndoWrite {
-                    entity,
-                    component: component.clone(),
-                    native: entry.type_id,
-                    path: path.clone(),
-                    previous: previous.into_owned(),
-                    post: None,
-                });
+                inverse = Some(previous.into_owned());
             }
         }
         let setter = match entry.transaction {
@@ -426,17 +450,22 @@ impl RuntimeTransaction<'_> {
             )
             .map_err(invalid)?,
             Codec::Whole(_) => {
-                encoded
-                    .replace_path(path, value)
-                    .map_err(|e| invalid(e.into()))?;
-                let field = declared_field(schema, path)?;
-                let updated = encoded
-                    .get_path(field.path())
-                    .map_err(|e| invalid(e.into()))?;
-                validate_field_value(field, updated).map_err(invalid)?;
+                stage_component_field(encoded, schema, path, &resolved, value).map_err(invalid)?;
                 None
             }
         };
+        if let Some(previous) = inverse {
+            self.undo.writes.reserve_exact(1);
+            self.undo.writes.push(UndoWrite {
+                entity,
+                component: component.clone(),
+                native: entry.type_id,
+                path: path.clone(),
+                resolved: is_alias.then_some(resolved),
+                previous,
+                post: None,
+            });
+        }
         self.setters.push(setter);
         candidate.changed = true;
 
@@ -453,9 +482,7 @@ impl RuntimeTransaction<'_> {
             let schema = &candidate.entry.schema;
             let invalid = |e| RuntimeTransactionError {
                 index: candidate.last,
-                error: candidate
-                    .entry
-                    .transaction_error(validation_error(schema, e)),
+                error: candidate.entry.redact_error(validation_error(schema, e)),
             };
             let value = candidate.staged.as_ref().expect("complete candidate");
             validate_component_value(schema, value).map_err(invalid)?;

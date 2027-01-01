@@ -266,7 +266,13 @@ fn validate_arguments(
                     actual: value.kind(),
                 });
             }
-            _ => {}
+            Some(value) => value.validate().map_err(|error| {
+                RuntimeActionError::Handler(format!(
+                    "invalid argument '{}' for '{}': {error}",
+                    param.name, descriptor.id
+                ))
+            })?,
+            None => {}
         }
     }
     for name in args.keys() {

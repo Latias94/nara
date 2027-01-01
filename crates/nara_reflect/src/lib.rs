@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Component Schema metadata, dynamic field access, and typed codecs.
 //!
 //! The default `runtime` feature adds app registration, live access and actions.
@@ -146,6 +148,8 @@ pub mod __macro_support {
         write_postcard_field, write_postcard_field_with_budget,
     };
     pub use crate::descriptors::*;
+    pub use crate::registry::validate_component_structure;
+    pub use crate::schema::ValidatedShape;
     pub use crate::{
         AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,
         ComponentFieldEditorHint, ComponentFieldId, ComponentFieldPath, ComponentFieldPathSegment,

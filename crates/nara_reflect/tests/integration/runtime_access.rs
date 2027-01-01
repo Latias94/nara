@@ -418,3 +418,229 @@ fn undo_budget_discards_the_entire_prefix_during_staging() {
     );
     assert!(nested.retained_bytes() >= 6027);
 }
+
+#[test]
+fn direct_validation_errors_follow_scoped_transaction_policy() {
+    let mut world = World::new();
+    let entity = world
+        .spawn(Interval(Bounds { min: 1, max: 12345 }, Default::default()))
+        .id();
+    let id = ComponentTypeId::new(Interval::COMPONENT_ID);
+    let min: ComponentFieldPath = "min".parse().unwrap();
+    for scoped in [true, false] {
+        let mut caps = RuntimeCapabilities::default();
+        caps.register::<Interval>(if scoped {
+            RuntimeComponentPermissions::write_fields([min.clone()])
+        } else {
+            RuntimeComponentPermissions::read_write()
+        })
+        .unwrap();
+        let err = caps
+            .write_field(&mut world, entity, &id, &min, ComponentValue::U64(20000))
+            .unwrap_err();
+        assert!(matches!(err, RuntimeAccessError::Validation { .. }));
+        assert_eq!(err.to_string().contains("12345"), !scoped);
+    }
+}
+
+#[test]
+fn erased_batch_defers_handwritten_invariants() {
+    let mut world = World::new();
+    let entity = world
+        .spawn(Interval(Bounds { min: 1, max: 5 }, Default::default()))
+        .id();
+    let ops = nara_reflect::SchemaPropertyOps::of::<Interval>();
+    let min: ComponentFieldPath = "min".parse().unwrap();
+    ops.values(&world, entity)
+        .unwrap()
+        .stage_field(&min, 8u32.into(), &mut None, true)
+        .unwrap();
+    ops.write_fields(
+        &mut world,
+        entity,
+        &[(min, 8u32.into()), ("max".parse().unwrap(), 9u32.into())],
+    )
+    .unwrap();
+    let b = &world.get::<Interval>(entity).unwrap().0;
+    assert_eq!((b.min, b.max), (8, 9));
+}
+
+#[test]
+fn typed_structural_grants_accept_only_empty_field_sets() {
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Local>(RuntimeComponentPermissions::full())
+        .unwrap();
+    for op in [
+        RuntimeAccessOperation::Insert,
+        RuntimeAccessOperation::Remove,
+    ] {
+        assert!(caps.check_typed_access::<Local>(op, &[]).is_ok());
+        assert!(
+            caps.check_typed_access::<Local>(op, &["amount".parse().unwrap()])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn ancestor_overwrite_guards_the_subtree_and_keeps_all_inverses() {
+    #[derive(Component, Schema)]
+    #[schema(id = "game.Items", version = 1)]
+    struct Items {
+        items: Vec<u32>,
+    }
+    let id = ComponentTypeId::new(Items::COMPONENT_ID);
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Items>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    for append in [false, true] {
+        let mut world = World::new();
+        let entity = world.spawn(Items { items: vec![1, 2] }).id();
+        let mut tx = caps.begin_transaction(&mut world);
+        tx.write_field(entity, &id, &"items[1]".parse().unwrap(), 7u32.into())
+            .unwrap();
+        let first = if append {
+            let undo = tx.commit().unwrap();
+            tx = caps.begin_transaction(&mut world);
+            Some(undo)
+        } else {
+            None
+        };
+        tx.write_field(
+            entity,
+            &id,
+            &"items".parse().unwrap(),
+            ComponentValue::List(vec![]),
+        )
+        .unwrap();
+        let last = tx.commit().unwrap();
+        let undo = if let Some(mut first) = first {
+            first.append(last, &caps, &world, usize::MAX);
+            first
+        } else {
+            last
+        };
+        assert!(undo.is_available());
+        assert!(undo.matches_current(&caps, &world).unwrap());
+        world.get_mut::<Items>(entity).unwrap().items.push(5);
+        assert!(!undo.matches_current(&caps, &world).unwrap());
+        world.get_mut::<Items>(entity).unwrap().items.clear();
+        let redo = undo.replay(&caps, &mut world).unwrap();
+        assert_eq!(world.get::<Items>(entity).unwrap().items, [1, 2]);
+        redo.replay(&caps, &mut world).unwrap();
+        assert!(world.get::<Items>(entity).unwrap().items.is_empty());
+    }
+}
+
+#[test]
+fn appended_index_and_key_writes_share_one_guard() {
+    use super::contracts::{Rack, loaded};
+    let id = ComponentTypeId::new(Rack::COMPONENT_ID);
+    let index: ComponentFieldPath = "slots[0].damage".parse().unwrap();
+    let key: ComponentFieldPath = r#"slots[key="A"].damage"#.parse().unwrap();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Rack>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let mut world = World::new();
+    let entity = world.spawn(loaded()).id();
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &index, 2u32.into()).unwrap();
+    let mut undo = tx.commit().unwrap();
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &key, 3u32.into()).unwrap();
+    undo.append(tx.commit().unwrap(), &caps, &world, usize::MAX);
+    assert!(undo.is_available());
+    assert_eq!(undo.matches_current(&caps, &world), Ok(true));
+    assert_eq!(caps.read_field(&world, entity, &id, &key), Ok(3u32.into()));
+    let redo = undo.replay(&caps, &mut world).unwrap();
+    assert_eq!(caps.read_field(&world, entity, &id, &key), Ok(1u32.into()));
+    assert_eq!(redo.matches_current(&caps, &world), Ok(true));
+    redo.replay(&caps, &mut world).unwrap();
+    assert_eq!(
+        caps.read_field(&world, entity, &id, &index),
+        Ok(3u32.into())
+    );
+}
+
+#[test]
+fn indexed_replacement_covers_keyed_descendant_before_undo() {
+    use super::contracts::{Rack, loaded};
+    let id = ComponentTypeId::new(Rack::COMPONENT_ID);
+    let key: ComponentFieldPath = r#"slots[key="A"].damage"#.parse().unwrap();
+    let slot: ComponentFieldPath = "slots[0]".parse().unwrap();
+    let replacement = ComponentValue::map([("id", "B".into()), ("damage", 9u32.into())]);
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Rack>(
+        RuntimeComponentPermissions::default()
+            .with_write(FieldScope::AllowList([key.clone(), slot.clone()].into())),
+    )
+    .unwrap();
+    for append in [false, true] {
+        let mut world = World::new();
+        let entity = world.spawn(loaded()).id();
+        let mut tx = caps.begin_transaction(&mut world);
+        tx.write_field(entity, &id, &key, 2u32.into()).unwrap();
+        let first = if append {
+            let undo = tx.commit().unwrap();
+            tx = caps.begin_transaction(&mut world);
+            Some(undo)
+        } else {
+            None
+        };
+        tx.write_field(entity, &id, &slot, replacement.clone())
+            .unwrap();
+        let last = tx.commit().unwrap();
+        let undo = if let Some(mut first) = first {
+            first.append(last, &caps, &world, usize::MAX);
+            first
+        } else {
+            last
+        };
+        assert!(undo.is_available());
+        assert_eq!(undo.matches_current(&caps, &world), Ok(true));
+        assert_eq!(
+            world.get::<Rack>(entity).unwrap().get_field(&slot).unwrap(),
+            replacement
+        );
+        let redo = undo.replay(&caps, &mut world).unwrap();
+        assert_eq!(
+            world
+                .get::<Rack>(entity)
+                .unwrap()
+                .encode_component()
+                .unwrap(),
+            loaded().encode_component().unwrap()
+        );
+        assert_eq!(redo.matches_current(&caps, &world), Ok(true));
+        redo.replay(&caps, &mut world).unwrap();
+        assert_eq!(
+            world.get::<Rack>(entity).unwrap().get_field(&slot).unwrap(),
+            replacement
+        );
+    }
+}
+
+#[test]
+fn keyed_undo_budget_includes_resolved_path_storage() {
+    use super::contracts::{Rack, loaded};
+    let id = ComponentTypeId::new(Rack::COMPONENT_ID);
+    let index: ComponentFieldPath = "slots[0].damage".parse().unwrap();
+    let key: ComponentFieldPath = r#"slots[key="A"].damage"#.parse().unwrap();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Rack>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let mut world = World::new();
+    let entity = world.spawn(loaded()).id();
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &index, 2u32.into()).unwrap();
+    let fixed = tx.undo_retained_bytes() - index.retained_bytes();
+    drop(tx);
+    let raw_only = fixed + key.retained_bytes();
+    let mut tx = caps
+        .begin_transaction(&mut world)
+        .with_undo_budget(raw_only);
+    tx.write_field(entity, &id, &key, 2u32.into()).unwrap();
+    assert!(!tx.undo_available());
+    assert!(!tx.commit().unwrap().is_available());
+    assert_eq!(caps.read_field(&world, entity, &id, &key), Ok(2u32.into()));
+}

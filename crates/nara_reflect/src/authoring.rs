@@ -48,10 +48,13 @@ pub trait Schema: Send + Sync + Sized + 'static {
 
     /// Reads a field by its path relative to this component.
     fn get_field(&self, path: &ComponentFieldPath) -> Result<ComponentValue, ComponentCodecError> {
-        if !path.is_empty() && Self::cached_type_schema()?.field_at_path(path).is_none() {
+        let schema = Self::cached_type_schema()?;
+        if !path.is_empty() && schema.field_at_path(path).is_none() {
             return Err(ComponentCodecError::missing_field(path.to_string()));
         }
-        Ok(self.encode_component()?.read_path(path)?)
+        Ok(self
+            .encode_component()?
+            .read_path_with_schema(path, &schema)?)
     }
 
     /// Replaces an editable field by its path relative to this component.
@@ -66,7 +69,7 @@ pub trait Schema: Send + Sync + Sized + 'static {
             .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
         ensure_editable(field, path)?;
         let mut encoded = self.encode_component()?;
-        encoded.replace_path(path, value)?;
+        encoded.replace_path_with_schema(path, value, &schema)?;
         validate_component_value(&schema, &encoded)?;
         *self = Self::decode_component((&encoded).into())?;
         Ok(())
@@ -92,7 +95,8 @@ pub trait Schema: Send + Sync + Sized + 'static {
             Some(value) => Cow::Borrowed(value),
             None => Cow::Owned(self.encode_component()?),
         };
-        let changed = stage_path(&mut encoded, path, value)?;
+        let resolved = encoded.resolve_replace_path(path, schema)?;
+        let changed = stage_path(&mut encoded, &resolved, value)?;
         validate_component_value(schema, encoded.as_ref())?;
         let write = if changed {
             let decoded = Self::decode_component(encoded.as_ref().into())?;
@@ -117,7 +121,22 @@ pub trait Schema: Send + Sync + Sized + 'static {
         schema: &TypeSchema,
         staged: &mut Option<ComponentValue>,
     ) -> Result<PreparedFieldWrite<Self>, ComponentCodecError> {
-        self.prepare_field_write(path, value, schema, staged)
+        if Self::NATIVE_TRANSACTION_FIELDS {
+            return self.prepare_field_write(path, value, schema, staged);
+        }
+        let stage = |encoded: &mut ComponentValue| {
+            let resolved = encoded.resolve_replace_path(path, schema)?;
+            stage_component_field(encoded, schema, path, &resolved, value)
+        };
+        if let Some(encoded) = staged {
+            stage(encoded)?;
+        } else {
+            let mut encoded = self.encode_component()?;
+            stage(&mut encoded)?;
+            *staged = Some(encoded);
+        }
+        // Whole-value codecs prepare one replacement only after the batch validates.
+        Ok(None)
     }
 
     #[doc(hidden)]
@@ -128,7 +147,7 @@ pub trait Schema: Send + Sync + Sized + 'static {
         field: &ComponentFieldSchema,
         staged: &mut Option<ComponentValue>,
     ) -> Result<PreparedFieldWrite<T>, ComponentCodecError> {
-        let Some(encoded) = stage_native_field(
+        let Some((encoded, resolved)) = stage_native_field(
             native,
             T::HAS_NESTED_OPTION,
             path,
@@ -140,7 +159,7 @@ pub trait Schema: Send + Sync + Sized + 'static {
             return Ok(None);
         };
         let id = field.id().as_str();
-        let prepared = T::prepare_update_path(&encoded, path.segments(), id)?;
+        let prepared = T::prepare_update_path(&encoded, resolved.segments(), id)?;
         if field.path().is_empty() {
             // Transparent records and top-level enums encode the field as the root value.
             *staged = Some(encoded);
@@ -211,7 +230,7 @@ fn stage_native_field(
     value: ComponentValue,
     field: &ComponentFieldSchema,
     staged: Option<&ComponentValue>,
-) -> Result<Option<ComponentValue>, ComponentCodecError> {
+) -> Result<Option<(ComponentValue, ComponentFieldPath)>, ComponentCodecError> {
     ensure_editable(field, field.path())?;
     check_optional_nesting(nested)?;
     field.shape().path_kind(path.segments())?;
@@ -229,11 +248,38 @@ fn stage_native_field(
         Some(value) => Cow::Borrowed(value),
         None => Cow::Owned(native.encode_field()?),
     };
-    if !stage_path(&mut encoded, path, value)? {
+    let resolved = encoded.resolve_field_write(path, field.shape())?;
+    if !stage_path(&mut encoded, &resolved, value)? {
         return Ok(None);
     }
     validate_field_value(field, &encoded)?;
-    Ok(Some(encoded.into_owned()))
+    Ok(Some((encoded.into_owned(), resolved)))
+}
+
+pub(crate) fn stage_component_field(
+    encoded: &mut ComponentValue,
+    schema: &TypeSchema,
+    path: &ComponentFieldPath,
+    resolved: &ComponentFieldPath,
+    value: ComponentValue,
+) -> Result<bool, ComponentCodecError> {
+    let field = schema
+        .field_at_path(path)
+        .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
+    ensure_editable(field, path)?;
+    if same_representation(encoded.path_value(resolved)?.as_ref(), &value) {
+        return Ok(false);
+    }
+    let previous = encoded.replace_path(resolved, value)?;
+    if let Err(error) = encoded
+        .get_path(field.path())
+        .map_err(ComponentCodecError::from)
+        .and_then(|updated| validate_field_value(field, updated))
+    {
+        encoded.replace_path(resolved, previous)?;
+        return Err(error);
+    }
+    Ok(true)
 }
 
 fn stage_path(
@@ -300,6 +346,12 @@ pub trait SchemaValue: Sized + 'static {
     }
 
     fn value_shape() -> Result<ComponentValueShape, ComponentCodecError>;
+
+    #[doc(hidden)]
+    fn cached_value_shape()
+    -> Result<Cow<'static, crate::schema::ValidatedShape>, ComponentCodecError> {
+        crate::schema::ValidatedShape::new(Self::value_shape()?).map(Cow::Owned)
+    }
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError>;
 
@@ -531,7 +583,17 @@ pub fn read_persistent_field<T: SchemaValue>(
     path: &ComponentFieldPath,
 ) -> Result<ComponentValue, ComponentCodecError> {
     check_optional_nesting(T::HAS_NESTED_OPTION)?;
-    T::value_shape()?.path_kind(path.segments())?;
+    let cached = T::cached_value_shape()?;
+    let shape = cached.shape();
+    shape.path_kind(path.segments())?;
+    if path
+        .segments()
+        .iter()
+        .any(|segment| matches!(segment, ComponentFieldPathSegment::Key(_)))
+    {
+        let resolved = value.encode()?.resolve_path_with_shape(path, shape)?;
+        return value.read_path(&resolved, 0);
+    }
     value.read_path(path, 0)
 }
 
@@ -551,8 +613,8 @@ pub fn update_schema_field<T: SchemaValue>(
     value: ComponentValue,
     field: &ComponentFieldSchema,
 ) -> Result<(), ComponentCodecError> {
-    let value = updated_value(native, T::HAS_NESTED_OPTION, path, value, field)?;
-    T::prepare_update_path(&value, path.segments(), field.id().as_str())?(native);
+    let (value, resolved) = updated_value(native, T::HAS_NESTED_OPTION, path, value, field)?;
+    T::prepare_update_path(&value, resolved.segments(), field.id().as_str())?(native);
     Ok(())
 }
 
@@ -563,19 +625,20 @@ fn updated_value(
     path: &ComponentFieldPath,
     value: ComponentValue,
     field: &ComponentFieldSchema,
-) -> Result<ComponentValue, ComponentCodecError> {
+) -> Result<(ComponentValue, ComponentFieldPath), ComponentCodecError> {
     ensure_editable(field, field.path())?;
     check_optional_nesting(nested)?;
     field.shape().path_kind(path.segments())?;
-    let value = if path.is_empty() {
-        value
+    let (value, resolved) = if path.is_empty() {
+        (value, path.clone())
     } else {
         let mut current = native.encode_field()?;
-        current.replace_path(path, value)?;
-        current
+        let resolved = current.resolve_field_write(path, field.shape())?;
+        current.replace_path(&resolved, value)?;
+        (current, resolved)
     };
     validate_field_value(field, &value)?;
-    Ok(value)
+    Ok((value, resolved))
 }
 
 pub(crate) fn validate_field_value(
@@ -609,7 +672,11 @@ pub fn split_field_path(
         Some((ComponentFieldPathSegment::Field(id), rest)) => {
             Ok((id, ComponentFieldPath::new(rest.iter().cloned())))
         }
-        _ => Err(ComponentFieldPathError::EmptyPath.into()),
+        None => Err(ComponentFieldPathError::EmptyPath.into()),
+        Some(_) => Err(ComponentFieldPathError::ExpectedMap {
+            path: ComponentFieldPath::empty(),
+        }
+        .into()),
     }
 }
 
@@ -1059,7 +1126,13 @@ impl<T: SchemaValue> SchemaValue for Vec<T> {
                     len: self.len(),
                 })?
                 .read_path(path, depth + 1),
-            Some(_) => Err(ComponentFieldPathError::ExpectedMap {
+            Some(ComponentFieldPathSegment::Key(_)) => {
+                Err(ComponentFieldPathError::KeyRequiresSchema {
+                    path: ComponentFieldPath::new(path.segments()[..=depth].iter().cloned()),
+                }
+                .into())
+            }
+            Some(_) => Err(ComponentFieldPathError::ExpectedList {
                 path: ComponentFieldPath::new(path.segments()[..depth].iter().cloned()),
             }
             .into()),
@@ -1176,7 +1249,7 @@ fn read_map_entry<'a, T>(
 ) -> Result<&'a T, ComponentFieldPathError> {
     let segments = path.segments();
     let ComponentFieldPathSegment::Field(key) = &segments[depth] else {
-        return Err(ComponentFieldPathError::ExpectedList {
+        return Err(ComponentFieldPathError::ExpectedMap {
             path: ComponentFieldPath::new(segments[..depth].iter().cloned()),
         });
     };
@@ -1290,6 +1363,11 @@ fn decode_f32_component(
     field: &str,
     axis: &str,
 ) -> Result<f32, ComponentCodecError> {
-    <f32 as SchemaValue>::decode(value.field(axis)?, axis)
-        .map_err(|_| ComponentCodecError::invalid_field(format!("{field}.{axis}"), "finite f32"))
+    <f32 as SchemaValue>::decode(
+        value
+            .field(axis)
+            .map_err(|_| ComponentCodecError::missing_field(format!("{field}.{axis}")))?,
+        axis,
+    )
+    .map_err(|_| ComponentCodecError::invalid_field(format!("{field}.{axis}"), "finite f32"))
 }
