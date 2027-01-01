@@ -36,6 +36,10 @@ struct AtmosphereInput {
     medium: AtmosphereLut,
 }
 impl nara_render_3d::RenderFeature3d for CpuAtmosphere {
+    fn name(&self) -> &'static str {
+        "3d.vfx.atmosphere"
+    }
+
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             shared_reads: &[nara_render_3d::FeatureTextureRead {
@@ -667,6 +671,10 @@ struct ReplayPackets {
     packets: Arc<PacketMailbox<nara_render_core::RenderViewId, MaskPacket>>,
 }
 impl nara_render_3d::RenderFeature3d for ReactiveReplay {
+    fn name(&self) -> &'static str {
+        "3d.vfx.reactive"
+    }
+
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK,

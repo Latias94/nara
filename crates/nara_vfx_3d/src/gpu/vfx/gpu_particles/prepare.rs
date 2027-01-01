@@ -342,12 +342,11 @@ impl GpuParticles {
                 },
             )?;
             view_state.used = self.capture;
-            // A cut invalidates depth, but the live camera will need this uniform again.
-            if simulate
-                && collision.is_none()
-                && !self.collision.has_active_camera(emitter)
+            // A cut invalidates depth temporarily. Camera loss retires even a paused view's buffer.
+            if !self.collision.has_active_camera(emitter)
                 && view_state.collision_uniform.take().is_some()
             {
+                debug_assert!(collision.is_none());
                 view_state.bindings.clear();
             }
             if collision.is_some() && view_state.collision_uniform.is_none() {

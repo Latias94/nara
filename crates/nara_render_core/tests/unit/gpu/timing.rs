@@ -1015,6 +1015,26 @@ fn samples(owners: &[u16]) -> Vec<PassSample> {
 }
 
 #[test]
+fn dropped_pass_marks_all_ancestors_incomplete_but_not_siblings() {
+    let mut scopes = scope_tree(&[None, Some(0), Some(1), Some(0)]);
+    scopes[2].dropped_children = 1;
+    let rolled = roll_up_passes(
+        &ticks(&[(10, 20), (30, 40)]),
+        &samples(&[2, 3]),
+        &mut scopes,
+        &mut TickFloor::Unseen,
+        1.0,
+    )
+    .unwrap();
+    for scope in &scopes {
+        assert_eq!(
+            rolled.incomplete_scopes.contains(scope.index),
+            scope.index != 3
+        );
+    }
+}
+
+#[test]
 fn full_scope_budget_keeps_pass_presence_and_failures_in_separate_words() {
     assert_eq!(MAX_PROFILED_SCOPES, 256);
     let mut parents = [Some(0); MAX_PROFILED_SCOPES];
@@ -1034,7 +1054,10 @@ fn full_scope_budget_keeps_pass_presence_and_failures_in_separate_words() {
             rolled.empty_scopes.contains(i),
             !matches!(i, 0 | 127 | 128 | 255)
         );
-        assert_eq!(rolled.incomplete_scopes.contains(i), matches!(i, 128 | 255));
+        assert_eq!(
+            rolled.incomplete_scopes.contains(i),
+            matches!(i, 0 | 128 | 255)
+        );
     }
     assert_eq!(scopes[127].gpu_duration, Some(Duration::from_nanos(10)));
     assert_eq!(scopes[128].gpu_duration, Some(Duration::from_nanos(10)));

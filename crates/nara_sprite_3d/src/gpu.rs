@@ -88,6 +88,10 @@ impl Silhouettes {
     }
 }
 impl RenderFeature3d for Silhouettes {
+    fn name(&self) -> &'static str {
+        "3d.sprites.silhouettes"
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor::new(RenderFeature3dStage::AfterTransparent)
     }
@@ -216,6 +220,10 @@ impl Sprite3dFeature {
     }
 }
 impl RenderFeature3d for Sprite3dFeature {
+    fn name(&self) -> &'static str {
+        "3d.sprites"
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
             flags: FeatureFlags::DEPTH_PREPASS

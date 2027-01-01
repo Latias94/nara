@@ -34,6 +34,10 @@ impl SsrCommits {
     }
 }
 impl RenderFeature3d for SsrCommits {
+    fn name(&self) -> &'static str {
+        "3d.post.ssr_commits"
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
     }

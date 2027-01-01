@@ -40,6 +40,10 @@ struct DepthRequests {
 // (no HDR scene) or recorder (no resolved depth producer). Check only submitted
 // targets and share the warning latch with that pipeline's pass instance.
 impl RenderFeature3d for DofWarning {
+    fn name(&self) -> &'static str {
+        "3d.post.dof_warning"
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
     }

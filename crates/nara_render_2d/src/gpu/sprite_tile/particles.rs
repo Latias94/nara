@@ -561,35 +561,37 @@ impl SimulationFrame {
             // Claim the target before any fallible encoding so a discarded encoder rolls back
             // earlier emitters too.
             self.target = Some(super::pick_key(ctx.frame));
-            ctx.insert_debug_marker("2d.particles.simulate");
-            if recorded.reset {
-                resident.record_reset(ctx.encoder);
-            }
-            match self.uniforms.as_slice() {
-                [] => {}
-                [params] => {
-                    ctx.write_buffer(resident.params.buffer(), 0, bytemuck::bytes_of(params));
-                    resident.graph.record_into(gpu, ctx)?;
+            ctx.record_scope("2d.particles.simulate", |ctx| {
+                if recorded.reset {
+                    resident.record_reset(ctx.encoder);
                 }
-                replay => {
-                    let uniforms = ctx.upload_buffer(
-                        "nara_particle_replay_uniforms",
-                        wgpu::BufferUsages::COPY_SRC,
-                        bytemuck::cast_slice(replay),
-                    )?;
-                    let stride = size_of::<SimulationParams>() as u64;
-                    for index in 0..replay.len() as u64 {
-                        ctx.encoder.copy_buffer_to_buffer(
-                            &uniforms,
-                            index * stride,
-                            resident.params.buffer(),
-                            0,
-                            stride,
-                        );
+                match self.uniforms.as_slice() {
+                    [] => {}
+                    [params] => {
+                        ctx.write_buffer(resident.params.buffer(), 0, bytemuck::bytes_of(params));
                         resident.graph.record_into(gpu, ctx)?;
                     }
+                    replay => {
+                        let uniforms = ctx.upload_buffer(
+                            "nara_particle_replay_uniforms",
+                            wgpu::BufferUsages::COPY_SRC,
+                            bytemuck::cast_slice(replay),
+                        )?;
+                        let stride = size_of::<SimulationParams>() as u64;
+                        for index in 0..replay.len() as u64 {
+                            ctx.encoder.copy_buffer_to_buffer(
+                                &uniforms,
+                                index * stride,
+                                resident.params.buffer(),
+                                0,
+                                stride,
+                            );
+                            resident.graph.record_into(gpu, ctx)?;
+                        }
+                    }
                 }
-            }
+                Ok::<_, WgpuRenderError>(())
+            })?;
             self.advanced
                 .push((Arc::clone(&emitter.playback), recorded));
         }

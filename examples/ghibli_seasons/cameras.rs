@@ -165,7 +165,7 @@ pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
             let mut brain = world
                 .get_mut::<CameraBrain>(camera)
                 .expect("showcase brain");
-            if changed || brain.active() != Some(shot) {
+            if changed || brain.active() != Some(shot) || brain.transition().is_some() {
                 brain.blend_state_mut().queue_cut(shot, 0.0);
             }
             if changed {
@@ -181,4 +181,35 @@ pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
                 .clear_timeline_override();
         }
     });
+}
+
+#[test]
+fn snap_interrupts_a_blend_to_the_already_active_shot() {
+    let mut world = World::new();
+    world.insert_resource(crate::ShowcaseQuality::default());
+    let ctrl = SeasonController {
+        active_shot: CameraShotKind::CreekWalk,
+        ..Default::default()
+    };
+    let camera = spawn_cameras(&mut world, RenderTarget::PrimaryWindow, &ctrl);
+    world
+        .entity_mut(camera)
+        .insert(DepthOfFieldSettings::default());
+    let target = world.resource::<ShowcaseCameraRig>().shots[ctrl.active_shot as usize];
+    {
+        let mut brain = world.get_mut::<CameraBrain>(camera).unwrap();
+        let state = brain.blend_state_mut();
+        let from = authored_shot(CameraShotKind::HeroPanorama).1;
+        state.retarget(Some(target), from, 1.0, Easing::Linear, true);
+        state.advance(0.5, authored_shot(ctrl.active_shot).1, CameraShot::mix);
+        assert_eq!(brain.active(), Some(target));
+        assert_eq!(brain.blend_progress(), 0.5);
+    }
+
+    sync_cameras(&mut world, &ctrl, true);
+    let mut brain = world.get_mut::<CameraBrain>(camera).unwrap();
+    assert_eq!(
+        brain.blend_state_mut().timeline_shot(Some),
+        Some((target, Some(0.0)))
+    );
 }

@@ -213,7 +213,9 @@ impl Pipelines {
             [cols, rows, TILE_WORDS],
             TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE,
         );
-        kernel.dispatch(ctx, [None; 2], groups, &entries);
+        ctx.record_scope("2d.lighting.bin", |ctx| {
+            kernel.dispatch(ctx, [None; 2], groups, &entries);
+        });
         Ok(())
     }
 
@@ -227,50 +229,52 @@ impl Pipelines {
         let kernels = self.shadows.get_or_insert_with(|| ShadowKernels::new(ctx));
         let pixels = [grid.extent.width, grid.extent.height];
         let [a, b] = &field.seeds;
-        kernels.seed.dispatch(
-            ctx,
-            field.residency,
-            dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE),
-            &[
-                view.seeds.binding(0)?,
-                view.uniform.binding(1)?,
-                texture(3, a),
-            ],
-        );
-        let mut seeds = [a, b];
-        let flood_groups = dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE);
-        for step in grid.jumps() {
-            kernels.flood.dispatch(
+        ctx.record_scope("2d.lighting.shadow", |ctx| {
+            kernels.seed.dispatch(
                 ctx,
                 field.residency,
-                flood_groups,
+                dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE),
                 &[
+                    view.seeds.binding(0)?,
                     view.uniform.binding(1)?,
-                    texture(3, seeds[1]),
-                    texture(4, seeds[0]),
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &kernels.jumps,
-                            offset: u64::from(step.ilog2()) * kernels.jump_stride,
-                            size: wgpu::BufferSize::new(4),
-                        }),
-                    },
+                    texture(3, a),
                 ],
             );
-            seeds.swap(0, 1);
-        }
-        kernels.evaluate.dispatch(
-            ctx,
-            [field.residency[0], field.residency[1], view.distance_id()],
-            dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE),
-            &[
-                view.uniform.binding(1)?,
-                texture(4, seeds[0]),
-                texture(6, &field.distance),
-            ],
-        );
-        Ok(())
+            let mut seeds = [a, b];
+            let flood_groups = dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE);
+            for step in grid.jumps() {
+                kernels.flood.dispatch(
+                    ctx,
+                    field.residency,
+                    flood_groups,
+                    &[
+                        view.uniform.binding(1)?,
+                        texture(3, seeds[1]),
+                        texture(4, seeds[0]),
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &kernels.jumps,
+                                offset: u64::from(step.ilog2()) * kernels.jump_stride,
+                                size: wgpu::BufferSize::new(4),
+                            }),
+                        },
+                    ],
+                );
+                seeds.swap(0, 1);
+            }
+            kernels.evaluate.dispatch(
+                ctx,
+                [field.residency[0], field.residency[1], view.distance_id()],
+                dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE),
+                &[
+                    view.uniform.binding(1)?,
+                    texture(4, seeds[0]),
+                    texture(6, &field.distance),
+                ],
+            );
+            Ok(())
+        })
     }
 
     pub(super) fn composite(
@@ -535,7 +539,6 @@ impl ComputeKernel {
         let group = self
             .groups
             .get(ctx.device, &self.layout, residency, entries);
-        ctx.insert_debug_marker("2d.lighting.compute");
         let mut pass = ctx.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(self.label),
             timestamp_writes: None,
