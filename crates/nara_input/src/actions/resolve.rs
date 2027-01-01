@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ButtonTransitionPhase, InputFrame,
+    ActionBuffer, ButtonTransitionPhase, InputFrame,
     calibration::pipeline::{CalibratedEdge, CalibratedInput, CalibratedSample},
 };
 use nara_app::{
@@ -168,11 +168,7 @@ impl ActionState {
             action: binding.action.clone(),
         };
         let held = self.held.entry(key.clone()).or_insert_with(|| {
-            HeldAction::new(
-                ActionValue::neutral(value.kind()),
-                Arc::downgrade(&map.revision),
-                Arc::downgrade(context),
-            )
+            HeldAction::new(ActionValue::neutral(value.kind()), map.generation, context)
         });
         let contribution = held
             .contributions
@@ -387,7 +383,12 @@ impl ActionState {
         true
     }
 
-    pub(crate) fn advance_fixed(&mut self, maps: &ActionMaps, now: Duration) {
+    pub(crate) fn advance_fixed(
+        &mut self,
+        maps: &ActionMaps,
+        buffer: Option<&ActionBuffer>,
+        now: Duration,
+    ) {
         if self.restored {
             return;
         }
@@ -401,11 +402,9 @@ impl ActionState {
                 |seat: &InputSeatId| maps.cancellation_fence(*seat) > self.fixed_barrier;
             pending.discard_buffers(self.submitted_seats.iter().copied().filter(cancelled));
             self.submitted_seats.retain(|seat| !cancelled(seat));
-            maps.buffered.visit(|seat| {
-                if cancelled(&seat) {
-                    pending.discard_buffers([seat]);
-                }
-            });
+            if let Some(buffer) = buffer {
+                pending.discard_buffers(buffer.pending_seats().filter(cancelled));
+            }
             // A standalone consumer may also have seeded its own buffer. Include
             // retired seats after known presses so idle seat churn cannot crowd them out.
             for seat in maps.retired_seats().filter(cancelled) {
@@ -661,13 +660,9 @@ impl ActionState {
             }
             let neutral = ActionValue::neutral(binding.value_kind());
             let held = if value.is_active() || vector != Vec2::ZERO {
-                self.held.entry(key.clone()).or_insert_with(|| {
-                    HeldAction::new(
-                        neutral,
-                        Arc::downgrade(&map.revision),
-                        Arc::downgrade(context),
-                    )
-                })
+                self.held
+                    .entry(key.clone())
+                    .or_insert_with(|| HeldAction::new(neutral, map.generation, context))
             } else if let Some(held) = self.held.get_mut(&key) {
                 held
             } else {
@@ -959,13 +954,10 @@ impl ActionState {
             touch: s.touch,
         };
         let neutral = ActionValue::neutral(s.value.kind());
-        let held = self.held.entry(key.clone()).or_insert_with(|| {
-            HeldAction::new(
-                neutral,
-                Arc::downgrade(&map.revision),
-                Arc::downgrade(context),
-            )
-        });
+        let held = self
+            .held
+            .entry(key.clone())
+            .or_insert_with(|| HeldAction::new(neutral, map.generation, context));
         if s.relative
             && let ActionValue::Axis2d(delta) = s.value
         {

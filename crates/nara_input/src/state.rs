@@ -1,10 +1,7 @@
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use nara_core::ByteLimit;
@@ -12,9 +9,9 @@ use nara_ecs::Resource;
 
 use crate::{
     ActionBinding, ActionContext, ActionMapBindings, ActionMapBuilder, ActionMapDefinition,
-    ActionMapError, ActionMapLimitKind, InputBinding, InputSeatId, MAX_ACTION_CONTEXTS,
-    PausePolicy,
-    definition::{RebindPolicy, check_limit},
+    ActionMapError, ActionMapLimitKind, BindingRevision, InputBinding, InputSeatId,
+    MAX_ACTION_CONTEXTS, PausePolicy,
+    definition::{RebindPolicy, RetentionOwner, check_limit},
 };
 
 /// Independently mutable context and mapping state for one seat. It is deliberately not cloneable
@@ -22,16 +19,15 @@ use crate::{
 pub struct ActionMap {
     bindings: ActionMapBindings,
     pub(crate) routing: std::sync::OnceLock<Box<RoutingIndex>>,
-    enabled: Box<[Option<Arc<()>>]>,
-    pub(crate) revision: Arc<()>,
-    pub(crate) generation: crate::BindingRevision,
-    pub(crate) flags_revision: crate::BindingRevision,
-    _state_owner: Option<Arc<dyn Any + Send + Sync>>,
+    enabled: Box<[Option<BindingRevision>]>,
+    pub(crate) generation: BindingRevision,
+    pub(crate) flags_revision: BindingRevision,
+    _state_owner: Option<RetentionOwner>,
 }
 
 pub(crate) struct RoutingIndex {
-    pub(crate) owner: crate::BindingRevision,
-    pub(crate) epoch: crate::BindingRevision,
+    pub(crate) owner: BindingRevision,
+    pub(crate) epoch: BindingRevision,
     pub(crate) slots: Vec<usize>,
     pub(crate) rank: Vec<usize>,
 }
@@ -44,20 +40,18 @@ pub const MAX_SEAT_ACTION_MAPS: usize = 64;
 /// An unconfigured seat has no gameplay mapping. Raw button observations and UI routing remain
 /// independent of this policy. The default map occupies [`InputSeatId::PRIMARY`].
 #[derive(Debug, Resource)]
-#[component(on_insert = crate::buffer::attach_maps)]
 pub struct ActionMaps {
-    pub(crate) buffered: crate::buffer::BufferedSeats,
-    pub(crate) routing_owner: crate::BindingRevision,
+    pub(crate) routing_owner: BindingRevision,
     maps: BTreeMap<InputSeatId, ActionMap>,
     pub(crate) input_block: Option<nara_app::SessionPauseMode>,
     stack: InputContextStack,
     effective: EffectiveContexts,
     pub(crate) navigation: crate::navigation::NavigationBindings,
     pub(crate) barriers: BTreeMap<InputSeatId, InputCancellationBarrier>,
-    context_revision: crate::BindingRevision,
+    context_revision: BindingRevision,
     global_modal: ModalFence,
     retired: RetiredSeats,
-    seat_revisions: BTreeMap<InputSeatId, crate::BindingRevision>,
+    seat_revisions: BTreeMap<InputSeatId, BindingRevision>,
 }
 
 impl Default for ActionMaps {
@@ -73,7 +67,6 @@ impl ActionMaps {
         let routing_owner = next_revision();
         Self {
             routing_owner,
-            buffered: Default::default(),
             input_block: None,
             maps: BTreeMap::from([(InputSeatId::PRIMARY, primary)]),
             stack: InputContextStack {
@@ -143,7 +136,6 @@ impl ActionMaps {
         // Even reinstalling the same owned map starts a new seat lifetime.
         let mut map = map;
         map.routing.take();
-        map.revision = Arc::new(());
         map.generation = next_revision();
         let mut old = self.maps.insert(seat, map);
         if let Some(previous) = &mut old {
@@ -232,8 +224,8 @@ impl ActionMap {
     pub const fn required_state_bytes() -> usize {
         size_of::<Self>()
             + size_of::<RoutingIndex>()
-            + (3 * MAX_ACTION_CONTEXTS + 2 + 2 * crate::definition::MAX_ACTION_BINDINGS)
-                * size_of::<usize>()
+            + MAX_ACTION_CONTEXTS * size_of::<Option<BindingRevision>>()
+            + 2 * crate::definition::MAX_ACTION_BINDINGS * size_of::<usize>()
     }
 
     pub fn new(
@@ -246,19 +238,24 @@ impl ActionMap {
     fn create(
         bindings: ActionMapBindings,
         state_limit: ByteLimit,
-        state_owner: Option<Arc<dyn Any + Send + Sync>>,
+        state_owner: Option<RetentionOwner>,
     ) -> Result<Self, ActionMapError> {
         check_limit(
             ActionMapLimitKind::RuntimeStateBytes,
             Self::required_state_bytes(),
             state_limit.get(),
         )?;
+        let generation = next_revision();
         Ok(Self {
             routing: Default::default(),
-            enabled: enabled_contexts(&bindings),
+            enabled: bindings
+                .definition()
+                .contexts()
+                .iter()
+                .map(|entry| entry.enabled.then_some(generation))
+                .collect(),
             bindings,
-            revision: Arc::new(()),
-            generation: next_revision(),
+            generation,
             flags_revision: Default::default(),
             _state_owner: state_owner,
         })
@@ -269,7 +266,7 @@ impl ActionMap {
     pub fn new_with_retention_owner<T: Any + Send + Sync>(
         bindings: ActionMapBindings,
         state_limit: ByteLimit,
-        owner: Arc<T>,
+        owner: RetentionOwner<T>,
     ) -> Result<Self, ActionMapError> {
         Self::create(bindings, state_limit, Some(owner))
     }
@@ -288,21 +285,21 @@ impl ActionMap {
     /// the same bindings return. Existing context flags follow their names. New contexts use
     /// their declared defaults.
     pub fn replace_bindings(&mut self, bindings: ActionMapBindings) {
+        let generation = next_revision();
         self.enabled = bindings
             .definition()
             .contexts()
             .iter()
             .map(
                 |entry| match self.definition().context_index(&entry.context) {
-                    Some(slot) => self.enabled[slot].clone(),
-                    None => entry.enabled.then(|| Arc::new(())),
+                    Some(slot) => self.enabled[slot],
+                    None => entry.enabled.then_some(generation),
                 },
             )
             .collect();
         self.routing.take();
         self.bindings = bindings;
-        self.revision = Arc::new(());
-        self.generation = next_revision();
+        self.generation = generation;
     }
 
     /// Compiles and installs a rebind while preserving the current context flags.
@@ -346,8 +343,8 @@ impl ActionMap {
         if self.enabled[slot].is_some() == enabled {
             return Ok(false);
         }
-        self.enabled[slot] = enabled.then(|| Arc::new(()));
         self.flags_revision = next_revision();
+        self.enabled[slot] = enabled.then_some(self.flags_revision);
         Ok(true)
     }
 
@@ -369,12 +366,12 @@ impl ActionMap {
             })
     }
 
-    pub(crate) fn context_token(&self, context: &ActionContext) -> Option<&Arc<()>> {
-        self.enabled[self.definition().context_index(context)?].as_ref()
+    pub(crate) fn context_token(&self, context: &ActionContext) -> Option<BindingRevision> {
+        self.enabled[self.definition().context_index(context)?]
     }
 
-    pub(crate) fn binding_context_token(&self, index: usize) -> Option<&Arc<()>> {
-        self.enabled[self.definition().binding_context_index(index)?].as_ref()
+    pub(crate) fn binding_context_token(&self, index: usize) -> Option<BindingRevision> {
+        self.enabled[self.definition().binding_context_index(index)?]
     }
 
     /// Returns all declarations in slot order, including unbound slots.
@@ -397,15 +394,6 @@ impl ActionMap {
             .get(index)
             .filter(|_| self.definition().is_binding_active(index))
     }
-}
-
-fn enabled_contexts(bindings: &ActionMapBindings) -> Box<[Option<Arc<()>>]> {
-    bindings
-        .definition()
-        .contexts()
-        .iter()
-        .map(|entry| entry.enabled.then(|| Arc::new(())))
-        .collect()
 }
 
 /// Routing applied after UI capture, independently for each configured seat.
@@ -449,20 +437,20 @@ impl InputContextLayer {
 
 /// Opaque handle scoped to one action map collection and its timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InputContextToken(crate::BindingRevision, u64);
+pub struct InputContextToken(BindingRevision, u64);
 
 #[derive(Debug, Clone)]
 struct Entry {
     layer: InputContextLayer,
     token: InputContextToken,
-    lifetime: Arc<()>,
+    lifetime: BindingRevision,
     navigation_scope: bool,
 }
 
 /// Cloneable routing checkpoint. Bindings and live hardware stay with their seat maps.
 #[derive(Debug, Clone, Default)]
 pub struct InputContextStack {
-    owner: crate::BindingRevision,
+    owner: BindingRevision,
     entries: Vec<Entry>,
     next: u64,
 }
@@ -595,7 +583,7 @@ impl ActionMaps {
         self.stack.entries.push(Entry {
             layer,
             token,
-            lifetime: Arc::new(()),
+            lifetime: next_revision(),
             navigation_scope,
         });
         self.routing_changed(scope);
@@ -636,7 +624,7 @@ impl ActionMaps {
     pub(crate) fn seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
         self.maps.keys().copied()
     }
-    pub(crate) fn context_revision(&self, seat: InputSeatId) -> crate::BindingRevision {
+    pub(crate) fn context_revision(&self, seat: InputSeatId) -> BindingRevision {
         self.seat_revisions
             .get(&seat)
             .copied()
@@ -829,7 +817,7 @@ impl ActionMaps {
         &self,
         seat: InputSeatId,
         context: &ActionContext,
-    ) -> Option<&Arc<()>> {
+    ) -> Option<BindingRevision> {
         let map = self.get(seat)?;
         if self.blocked(seat, context) {
             return None;
@@ -837,7 +825,7 @@ impl ActionMaps {
         map.context_token(context).or_else(|| {
             map.definition().context_index(context)?;
             let slot = self.effective.slots(Some(seat)).get(context)?;
-            Some(&self.stack.entries[slot.first].lifetime)
+            Some(self.stack.entries[slot.first].lifetime)
         })
     }
 }
@@ -895,10 +883,10 @@ pub struct InputCancellationBarrier {
 }
 
 // Shared by independently owned maps and live input. Never persisted in replay data.
-pub(crate) fn next_revision() -> crate::BindingRevision {
+pub(crate) fn next_revision() -> BindingRevision {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    crate::BindingRevision(
+    BindingRevision(
         NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .expect("input revision exhausted"),
     )
@@ -947,7 +935,7 @@ fn retired_fences_survive_display_frames_and_are_reclaimed_after_capture() {
     }
     assert!(maps.retired.sequences.contains_key(&seat));
     let tick = state
-        .capture_fixed_input(&maps, std::time::Duration::ZERO, 1)
+        .capture_fixed_input(&maps, None, std::time::Duration::ZERO, 1)
         .unwrap();
     assert_eq!(tick.edges().len(), 1);
     retire(&mut maps, InputSeatId::new(200));

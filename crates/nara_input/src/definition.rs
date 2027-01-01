@@ -267,6 +267,9 @@ impl ActionMapDefinition {
     }
 }
 
+/// Keeps the original reservation alive for a definition or an admitted seat.
+pub(crate) type RetentionOwner<T = dyn Any + Send + Sync> = Arc<T>;
+
 /// A cheap shared handle that captures one immutable definition and its actual owner together.
 ///
 /// Source owners keep their definition and original reservation together. Processed owners can
@@ -274,7 +277,7 @@ impl ActionMapDefinition {
 /// these bindings. The compiled allocation and its sharing operation remain private.
 pub struct ActionMapBindings {
     definition: ActionMapDefinition,
-    owner: Option<Arc<dyn Any + Send + Sync>>,
+    owner: Option<RetentionOwner>,
 }
 
 impl Clone for ActionMapBindings {
@@ -298,7 +301,7 @@ impl fmt::Debug for ActionMapBindings {
 
 impl ActionMapBindings {
     #[must_use]
-    pub fn from_owner<T>(owner: Arc<T>) -> Self
+    pub fn from_owner<T>(owner: RetentionOwner<T>) -> Self
     where
         T: AsRef<ActionMapDefinition> + Send + Sync + 'static,
     {
