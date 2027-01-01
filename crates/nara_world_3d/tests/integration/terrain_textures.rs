@@ -286,8 +286,26 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_ao_roughness_height_arrays() {
         probe.pixel(&triplanar, 1.0, -1.0),
         "untextured splat slice should retain its tint"
     );
-    world.get_mut::<Terrain3d>(terrain).unwrap().settings.layers[3].triplanar_slope_threshold =
-        0.35;
+    {
+        let settings = &mut world.get_mut::<Terrain3d>(terrain).unwrap().settings;
+        settings.steep_triplanar_start = 0.2;
+        settings.steep_triplanar_end = 0.4;
+        settings.layers[3].uv_scale = 64.0;
+        settings.macro_uv_scale = 0.25;
+        settings.macro_blend_strength = 1.0;
+    }
+    let (distant, _) = probe.render(&world);
+    probe.capture("terrain-macro-cliff", &distant);
+    assert_eq!(probe.pixel(&distant, 1.0, 1.0), upper);
+    assert_eq!(probe.pixel(&distant, -1.0, 1.0), lower);
+    {
+        let settings = &mut world.get_mut::<Terrain3d>(terrain).unwrap().settings;
+        settings.steep_triplanar_start = 1.0;
+        settings.steep_triplanar_end = 1.0;
+        settings.layers[3].uv_scale = 0.25;
+        settings.macro_blend_strength = 0.0;
+        settings.layers[3].triplanar_slope_threshold = 0.35;
+    }
 
     set_texel(&mut world, ao_roughness_height_handle, [38, 255, 255, 255]);
     let (occluded, _) = probe.render(&world);

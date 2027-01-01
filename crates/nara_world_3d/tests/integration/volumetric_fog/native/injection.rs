@@ -85,7 +85,7 @@ fn inject(gpu: &GpuContext, clip: Mat4, exponent: f32, source: &str, tiled: bool
         cache: None,
     });
     let [width, height, slices] = GRID;
-    let mut params = [[0.0f32; 4]; 23];
+    let mut params = [[0.0f32; 4]; 576 / 16];
     params[..4].copy_from_slice(&clip.inverse().to_cols_array_2d());
     params[9] = [width, height, slices, 64].map(f32::from_bits);
     params[10][2] = -1.0;

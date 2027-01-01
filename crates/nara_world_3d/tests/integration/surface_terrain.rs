@@ -1036,3 +1036,76 @@ fn terrain_and_foliage_features_reuse_far_csm_cascade_until_mutated() {
     scene.render(16).unwrap();
     assert_eq!(stats(&mut scene).reused_cascades, [0, 0, 1]);
 }
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn vista_cutout_reveals_foreground_through_depth_and_color() {
+    let mut scene = Scene::new(vulkan(), None);
+    let anchor = [16384.1234567, 0., -4096.1234567];
+    scene.world.insert_resource(WorldOriginOffset3d {
+        accumulated_offset: anchor,
+        ..Default::default()
+    });
+    let mut vista = terrain();
+    vista.settings.is_vista = true;
+    vista.settings.layers[0].base_color = Color::rgb(0.8, 0.02, 0.01);
+    vista.settings.vista_cutout_rect = Some(nara_render_data_3d::WorldRectXz3d {
+        min_x: anchor[0] - 4.,
+        max_x: anchor[0] + 4.,
+        min_z: anchor[2] - 4.,
+        max_z: anchor[2] + 4.,
+    });
+    let entity = scene.world.spawn((vista, GlobalTransform::IDENTITY)).id();
+    let mut foreground =
+        Terrain3d::new(Heightfield3dAsset::flat(5, 5, Vec2::splat(12.), -1.0).unwrap());
+    foreground.settings.layers[0].base_color = Color::rgb(0.01, 0.8, 0.01);
+    scene.world.spawn((foreground, GlobalTransform::IDENTITY));
+    let cut = scene.render(1).unwrap().0;
+    save("vista-cutout.png", &cut);
+    let center = scene.pixel(&cut, Vec3::ZERO);
+    assert!(center[1] > center[0], "{center:?}");
+    let rim = scene.pixel(&cut, Vec3::X * 5.);
+    assert!(rim[0] > rim[1], "{rim:?}");
+    scene
+        .world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .vista_cutout_rect = None;
+    let solid = scene.render(2).unwrap().0;
+    let center = scene.pixel(&solid, Vec3::ZERO);
+    assert!(center[0] > center[1], "{center:?}");
+}
+
+#[test]
+#[ignore = "requires a native GPU adapter"]
+fn shared_border_survives_mixed_ring_resolutions_without_skirts() {
+    let mut scene = Scene::new(vulkan(), None);
+    for (x, resolution) in [(-5., 16), (5., 64)] {
+        let field = Heightfield3dAsset::from_fn(65, 33, Vec2::new(10., 20.), 1., |u, z| {
+            (0.5 * z).sin() + 0.2 * (0.8 * (x + u)).sin()
+        })
+        .unwrap();
+        let mut tile = Terrain3d::new(field);
+        tile.settings.skirt_depth = 0.;
+        tile.settings.ring_grid_resolution = resolution;
+        tile.settings.layers[0].base_color = Color::rgb(0.12, 0.72, 0.025);
+        tile.settings.layers[0].uv_scale = 0.29;
+        tile.settings.far_shadow_steps = 16;
+        tile.settings.far_shadow_max_distance = 8.;
+        scene.world.spawn((
+            tile,
+            GlobalTransform::from_transform(Transform::from_xyz(x, 0., 0.)),
+        ));
+    }
+    let pixels = scene.render(1).unwrap().0;
+    save("shared-border.png", &pixels);
+    for y in 128..384 {
+        for x in 254..258 {
+            let offset = 4 * (y * SIZE + x) as usize;
+            let pixel = &pixels[offset..offset + 3];
+            assert!(pixel[1] > pixel[2], "crack at ({x}, {y}) {pixel:?}");
+        }
+    }
+    assert_eq!(scene.render(2).unwrap().1.created_buffer_calls, 0);
+}

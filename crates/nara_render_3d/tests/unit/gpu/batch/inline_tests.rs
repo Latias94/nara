@@ -418,6 +418,7 @@ fn local_atlas_sharing_compares_effective_caster_lods() {
             MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
         );
         multi.lods.push(MultiMeshLod3d {
+            material: None,
             mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(0.2)).unwrap()),
             min_distance: 8.,
             max_screen_fraction: None,
@@ -450,6 +451,77 @@ fn local_atlas_sharing_compares_effective_caster_lods() {
             draws.shared_atlas_owner(&scene).is_some(),
             share,
             "{eyes:?} scale={scale}"
+        );
+    }
+}
+
+#[test]
+fn shared_atlas_owner_respects_unadmitted_compound_replacement_cutoffs() {
+    use crate::{
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, PointLight,
+    };
+
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    for (eyes, share) in [(&[2., 12.][..], false), (&[2., 4.][..], true)] {
+        let mut world = World::new();
+        let packet = shadow_packet(&mut world, image, eyes);
+        let quad = geometry::quad(Vec2::splat(0.5)).unwrap();
+        let lod_mat = crate::StandardMaterial::from_color(nara_core::Color::rgb(0.0, 1.0, 0.0));
+        let mut canopy = MultiMesh3d::from_mesh(
+            Arc::clone(&quad),
+            MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+        );
+        canopy.lods.push(MultiMeshLod3d {
+            mesh: nara_asset::AssetSlot::inline(Arc::clone(&quad)),
+            material: Some(lod_mat.0.clone()),
+            min_distance: 8.,
+            max_screen_fraction: None,
+        });
+        let canopy_entity = world
+            .spawn((canopy, crate::StandardMaterial::default()))
+            .id();
+        let trunk = MultiMesh3d::from_mesh(
+            quad,
+            MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+        )
+        .with_max_distance(8.);
+        world.spawn((
+            trunk,
+            crate::MultiMeshDistanceLink(canopy_entity),
+            crate::StandardMaterial::default(),
+        ));
+        world.spawn((
+            PointLight {
+                shadows_enabled: true,
+                range: 20.,
+                ..Default::default()
+            },
+            GlobalTransform::from_transform(Transform::from_translation(Vec3::Z)),
+        ));
+        world.insert_resource(ShadowConfig3d {
+            lod_distance_scale: 0.0,
+            ..Default::default()
+        });
+        let mut fixture = BatchFixture::default();
+        let scene = fixture.capture(&world, &packet, false);
+        let mut draws = ViewDraws::default();
+        draws.prepare(&scene, &packet, None, 0.0);
+        draws.plan_shadows(&scene, packet.views(), [&[]; 4], 4096, |_| false);
+        assert!(
+            packet
+                .views()
+                .iter()
+                .all(|v| draws.view(v.id).unwrap().shadows.local.is_some())
+        );
+        // Query before `admit_lods` populates `replacements`, matching graph planning order.
+        assert_eq!(
+            draws.shared_atlas_owner(&scene).is_some(),
+            share,
+            "compound replacement eyes={eyes:?}"
         );
     }
 }
@@ -1163,6 +1235,7 @@ fn dense_multi_lod_bounds_are_view_local_after_sparse_transform_updates() {
     let mut multi = multi_quads(&[Affine3A::IDENTITY; 64]);
     for distance in [8., 16.] {
         multi.lods.push(crate::MultiMeshLod3d {
+            material: None,
             mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(distance)).unwrap()),
             min_distance: distance,
             max_screen_fraction: None,
@@ -1460,6 +1533,7 @@ fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_cover
     ]);
     for (distance, fraction, width) in [(6., None, 0.5), (10., Some(0.3), 0.125)] {
         multi.lods.push(crate::MultiMeshLod3d {
+            material: None,
             mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::new(width, 1.)).unwrap()),
             min_distance: distance,
             max_screen_fraction: fraction,
@@ -1498,7 +1572,7 @@ fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_cover
             let bounds = draw.mesh().bounds();
             widths[draw.instance_index().unwrap() as usize] = bounds.max().x - bounds.min().x;
         }
-        assert_eq!(widths, if indirect { [1., 0.5, 0.125] } else { [1.; 3] });
+        assert_eq!(widths, [1., 0.5, 0.125]);
     }
 }
 
@@ -2233,6 +2307,7 @@ fn translated_scene(origin: Vec3, indirect: bool) -> (Vec<u32>, PresentedWidths,
     .unwrap();
     let mut multi = MultiMesh3d::from_mesh(mesh, instances);
     multi.lods.push(crate::MultiMeshLod3d {
+        material: None,
         mesh: geometry::quad(Vec2::new(0.5, 1.)).unwrap().into(),
         min_distance: 10.,
         max_screen_fraction: Some(0.1),
@@ -2353,7 +2428,7 @@ fn translated_scene(origin: Vec3, indirect: bool) -> (Vec<u32>, PresentedWidths,
     assert_eq!(probes, [1; 4]);
     assert!(!batches.mtoon_outlines.is_empty());
     assert!(widths.contains(&(Some(1), 1.)));
-    assert!(widths.contains(&(Some(0), if indirect { 0.5 } else { 1. })));
+    assert!(widths.contains(&(Some(0), 0.5)));
     assert!(!widths.iter().any(|(index, _)| *index == Some(2)));
     (draws.instances, widths, probes, demand.desired_mip())
 }

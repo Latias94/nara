@@ -784,6 +784,7 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
     let mut multi = MultiMesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.6)).unwrap(), instances);
     multi.lods = vec![
         MultiMeshLod3d {
+            material: None,
             mesh: geometry::cuboid(Vec3::new(0.45, 0.95, 0.45))
                 .unwrap()
                 .into(),
@@ -791,11 +792,45 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
             max_screen_fraction: None,
         },
         MultiMeshLod3d {
+            material: None,
             mesh: geometry::cuboid(Vec3::splat(0.4)).unwrap().into(),
             min_distance: 14.0,
             max_screen_fraction: None,
         },
     ];
+    // Consecutive groups exercise the 64-byte host stride and all five choices.
+    // Distinct masked overrides also exercise direct shadow surface indirection.
+    for y in [-1.4, -0.8, 1.1] {
+        let instances = [3., 5., 7., 9.].map(|d| MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new((d - 6.) * 0.38, y, -d)),
+            ..Default::default()
+        });
+        let levels = [4., 6., 8.].map(|min_distance| MultiMeshLod3d {
+            mesh: geometry::cuboid(Vec3::new(0.25, min_distance * 0.05, 0.3))
+                .unwrap()
+                .into(),
+            material: Some(
+                Arc::new(
+                    Material3dAsset::new(Material3dDescriptor {
+                        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                        base_color: Color::rgb(0.1 * min_distance, 0.5, 0.4),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .into(),
+            ),
+            min_distance,
+            max_screen_fraction: None,
+        });
+        let host = MultiMesh3d::from_mesh(
+            geometry::cuboid(Vec3::splat(0.35)).unwrap(),
+            MultiMesh3dInstances::new(instances.to_vec()).unwrap(),
+        )
+        .with_lods(levels)
+        .with_shadow_proxy(geometry::cuboid(Vec3::new(0.6, 0.15, 0.3)).unwrap());
+        world.spawn((host, matte.clone()));
+    }
     world.spawn((multi, matte));
     world.spawn((
         DirectionalLight {
@@ -850,7 +885,7 @@ fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
     assert_pixel_parity(
         &direct_shadow,
         &indirect_shadow,
-        "GPU indirect shadow culling vs CPU direct shadow pass (CSM + Local Atlas + 3-LOD MultiMesh)",
+        "GPU indirect shadow culling vs CPU direct shadow pass (CSM + Local Atlas + mixed MultiMesh LODs and proxies)",
     );
 }
 
@@ -1285,11 +1320,13 @@ fn multi_mesh_gpu_lod_cross_fade_hysteresis_recovery_and_reset() {
     let mut multi = MultiMesh3d::from_mesh(Arc::clone(&mesh_lod0), make_records(-3.0));
     multi.lods = vec![
         MultiMeshLod3d {
+            material: None,
             mesh: Arc::clone(&mesh_lod1).into(),
             min_distance: 6.0,
             max_screen_fraction: None,
         },
         MultiMeshLod3d {
+            material: None,
             mesh: Arc::clone(&mesh_lod2).into(),
             min_distance: 14.0,
             max_screen_fraction: None,
@@ -1508,11 +1545,13 @@ fn multi_mesh_gpu_lod_clamps_overlapping_and_equal_cutoffs_and_respects_zero_wid
             );
             multi.lods = vec![
                 MultiMeshLod3d {
+                    material: None,
                     mesh: Arc::clone(&q1).into(),
                     min_distance: d1,
                     max_screen_fraction: f1,
                 },
                 MultiMeshLod3d {
+                    material: None,
                     mesh: Arc::clone(&q2).into(),
                     min_distance: d2,
                     max_screen_fraction: f2,
@@ -1651,11 +1690,13 @@ fn stationary_lod_multimesh_preserves_hysteresis_when_non_lod_multimesh_moves_an
     );
     tree.lods = vec![
         MultiMeshLod3d {
+            material: None,
             mesh: Arc::clone(&tree_mesh).into(),
             min_distance: 6.0,
             max_screen_fraction: None,
         },
         MultiMeshLod3d {
+            material: None,
             mesh: Arc::clone(&tree_mesh).into(),
             min_distance: 14.0,
             max_screen_fraction: None,
@@ -1771,11 +1812,13 @@ fn lod_history_buffer_realloc_then_abort_frame_never_reads_zeroed_buffer() {
     );
     multi.lods = vec![
         MultiMeshLod3d {
+            material: None,
             mesh: Arc::clone(&quad).into(),
             min_distance: 6.0,
             max_screen_fraction: None,
         },
         MultiMeshLod3d {
+            material: None,
             mesh: Arc::clone(&quad).into(),
             min_distance: 14.0,
             max_screen_fraction: None,
@@ -1872,6 +1915,7 @@ fn orthographic_hard_cut_lod_hysteresis_transitions_when_screen_fraction_is_cons
         .unwrap(),
     );
     multi.lods = vec![MultiMeshLod3d {
+        material: None,
         mesh: Arc::clone(&small_quad).into(),
         min_distance: 10.0,
         max_screen_fraction: Some(0.10),
@@ -1945,6 +1989,7 @@ fn orthographic_hard_cut_lod_hysteresis_transitions_when_screen_fraction_is_cons
         .unwrap(),
     );
     large.lods = vec![MultiMeshLod3d {
+        material: None,
         mesh: Arc::clone(&large_quad).into(),
         min_distance: 10.0,
         max_screen_fraction: Some(0.10),
@@ -1980,11 +2025,13 @@ fn multi_mesh_gpu_lod_near_coincident_cutoffs_stay_continuous_without_lod1_spike
         );
         multi.lods = vec![
             MultiMeshLod3d {
+                material: None,
                 mesh: Arc::clone(&quad).into(),
                 min_distance: 6.0,
                 max_screen_fraction: Some(0.9),
             },
             MultiMeshLod3d {
+                material: None,
                 mesh: Arc::clone(&quad).into(),
                 min_distance: 6.0 + gap,
                 max_screen_fraction: Some(0.5),
@@ -2131,6 +2178,7 @@ fn translated_cull(origin: Vec3) -> Vec<CullSnapshot> {
         MultiMesh3dInstances::new(records.to_vec()).unwrap(),
     );
     multi.lods.push(MultiMeshLod3d {
+        material: None,
         mesh: mesh.into(),
         min_distance: 12.,
         max_screen_fraction: Some(0.15),

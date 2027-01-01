@@ -2594,6 +2594,136 @@ mod gpu {
         world.insert_resource(images);
     }
 
+    mod gpu_native {
+        use super::*;
+        use nara_render_data_3d::{
+            MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, OctahedralImpostorBakeConfig,
+        };
+
+        #[test]
+        #[ignore = "requires a native WGPU adapter"]
+        fn octahedral_grove_restores_both_meshes_on_atlas_eviction() {
+            let tree =
+                ProceduralTree3d::new(&TreeParams::from_species(TreeSpecies3d::Oak, 42)).unwrap();
+            let atlas = tree
+                .lods()
+                .bake_impostor(OctahedralImpostorBakeConfig {
+                    grid_size: 5,
+                    cell_size: 128,
+                    gutter_px: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut capture = Capture::new(384, 256);
+            let mut world = scene();
+            world.init_resource::<AssetServer>();
+            let prepared = tree.prepare(&mut world).unwrap();
+            let grove = prepared
+                .spawn_grove_with_atlas(
+                    &mut world,
+                    MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+                    [2., 4., 6.],
+                    &atlas,
+                )
+                .unwrap();
+            let terminal = world.get::<MultiMesh3d>(grove.canopy).unwrap().lods[2].clone();
+            let material = nara_asset::AssetResolver::resolve(&world, terminal.material.as_ref())
+                .handle
+                .unwrap();
+            let mat = world
+                .resource::<Assets<Material3dAsset>>()
+                .get(material)
+                .unwrap();
+            let handles: Vec<_> = mat
+                .textures()
+                .map(|t| {
+                    let nara_asset::TextureRef::Image(slot) = t else {
+                        panic!("atlas texture")
+                    };
+                    nara_asset::AssetResolver::resolve(&world, Some(slot))
+                        .handle
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(handles.len(), 2);
+            let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+            let image = capture.image();
+            let view = view(
+                image,
+                camera,
+                ViewportRect::from_extent(capture.extent).unwrap(),
+                Vec3::new(10., 6.5, 13.),
+                Vec3::new(0., 4.7, 0.),
+                CameraProjection::Perspective {
+                    fov_y: FRAC_PI_4,
+                    near: 0.1,
+                    far: Some(100.),
+                },
+            );
+            let mut render = |world: &World| {
+                for _ in 0..3 {
+                    capture.draw(world, &[image], &[view]);
+                }
+                capture.draw(world, &[image], &[view]).0.remove(0)
+            };
+            let billboard = render(&world);
+            save_capture("oak-impostor", image.extent(), &billboard);
+            assert!(billboard.iter().filter(|&&p| green(p)).count() > 300);
+            assert!(billboard.iter().filter(|&&p| brown(p)).count() > 30);
+            let mut fallback = None;
+            for handle in handles {
+                world.increment_change_tick();
+                let removed = world
+                    .resource_mut::<Assets<ImageAsset>>()
+                    .remove(handle)
+                    .unwrap();
+                let meshes = render(&world);
+                save_capture("oak-fallback", image.extent(), &meshes);
+                assert!(meshes.iter().filter(|&&p| green(p)).count() > 300);
+                assert!(meshes.iter().filter(|&&p| brown(p)).count() > 30);
+                assert!(meshes != billboard);
+                assert!(fallback.as_ref().is_none_or(|expected| *expected == meshes));
+                fallback = Some(meshes);
+                world.increment_change_tick();
+                world
+                    .resource_mut::<Assets<ImageAsset>>()
+                    .insert(handle, removed);
+                assert!(render(&world) == billboard);
+            }
+            let fallback = fallback.unwrap();
+            let mesh = nara_asset::AssetResolver::resolve(&world, Some(&terminal.mesh))
+                .handle
+                .unwrap();
+            world.increment_change_tick();
+            let removed = world
+                .resource_mut::<Assets<MeshAsset>>()
+                .remove(mesh)
+                .unwrap();
+            assert!(render(&world) == fallback);
+            world.increment_change_tick();
+            world
+                .resource_mut::<Assets<MeshAsset>>()
+                .insert(mesh, removed);
+            assert!(render(&world) == billboard);
+            world.increment_change_tick();
+            let removed = world
+                .resource_mut::<Assets<Material3dAsset>>()
+                .remove(material)
+                .unwrap();
+            assert!(render(&world) == fallback);
+            world.increment_change_tick();
+            world
+                .resource_mut::<Assets<Material3dAsset>>()
+                .insert(material, Material3dAsset::default());
+            assert!(render(&world) == fallback);
+            world.increment_change_tick();
+            world
+                .resource_mut::<Assets<Material3dAsset>>()
+                .insert(material, removed);
+            assert!(render(&world) == billboard);
+        }
+    }
+
     fn save_capture(name: &str, extent: Extent2d, pixels: &[[u8; 4]]) {
         if let Some(dir) = std::env::var_os("NARA_10C3_CAPTURE") {
             let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
@@ -2606,4 +2736,65 @@ mod gpu {
             .unwrap();
         }
     }
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn impostor_grove_uses_shared_bounds_and_a_resolvable_masked_descriptor() {
+    use nara_ecs::World;
+    use nara_render_3d::{MultiMeshDistanceLink, MultiMeshLodBounds, ShaderMaterial3d};
+    use nara_render_data_3d::{
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, OctahedralImpostorBakeConfig,
+    };
+    let tree = ProceduralTree3d::new(&TreeParams::from_species(TreeSpecies3d::Pine, 6)).unwrap();
+    let atlas = tree
+        .lods()
+        .bake_impostor(OctahedralImpostorBakeConfig {
+            grid_size: 3,
+            cell_size: 32,
+            gutter_px: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    let prepared = tree.prepare(&mut world).unwrap();
+    let records = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap();
+    let grove = prepared
+        .spawn_grove_with_atlas(&mut world, records, [10., 20., 21.], &atlas)
+        .unwrap();
+    assert_eq!(
+        world.get::<MultiMeshDistanceLink>(grove.bark).unwrap().0,
+        grove.canopy
+    );
+    let bounds = |e| world.get::<MultiMeshLodBounds>(e).unwrap().0;
+    assert_eq!(bounds(grove.bark), bounds(grove.canopy));
+    let bark = world.get::<MultiMesh3d>(grove.bark).unwrap();
+    let crown = world.get::<MultiMesh3d>(grove.canopy).unwrap();
+    bark.validate().unwrap();
+    crown.validate().unwrap();
+    assert_eq!(bark.max_distance, Some(crown.lods[2].min_distance));
+    assert_eq!(bark.lod_transition_width, crown.lod_transition_width);
+    let material_slot = crown.lods[2].material.as_ref().unwrap();
+    let handle = nara_asset::AssetResolver::resolve(&world, Some(material_slot))
+        .handle
+        .unwrap();
+    let mat = world
+        .resource::<Assets<nara_asset::model::Material3dAsset>>()
+        .get(handle)
+        .unwrap();
+    let shader = ShaderMaterial3d::descriptor_candidate(
+        &world,
+        mat.descriptor().custom_shader.as_ref().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        shader
+            .shared_shader()
+            .previous_parameters_binding()
+            .is_none()
+    );
+    assert_eq!(shader.textures().count(), 2);
+    assert!(shader.textures().all(|t| t.resolve(&world).is_some()));
 }

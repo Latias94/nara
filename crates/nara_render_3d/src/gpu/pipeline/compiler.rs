@@ -481,7 +481,7 @@ impl PassPipeline {
                 indirect.then_some(wgpu::VertexBufferLayout {
                     array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
+                    attributes: &wgpu::vertex_attr_array![8 => Uint32x4],
                 })
             },
             has_aux.then_some(AuxVertex::LAYOUT),

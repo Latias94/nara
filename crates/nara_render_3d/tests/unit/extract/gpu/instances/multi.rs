@@ -129,6 +129,7 @@ fn lod_layout_generation_ignores_host_transform_material_origin_and_skinned_pale
         .spawn((
             MultiMesh3d::from_mesh(Arc::clone(&lod0), instances)
                 .with_lods([MultiMeshLod3d {
+                    material: None,
                     mesh: lod1.into(),
                     min_distance: 15.0,
                     max_screen_fraction: None,

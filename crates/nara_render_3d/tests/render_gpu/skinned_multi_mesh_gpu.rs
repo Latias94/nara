@@ -361,6 +361,7 @@ fn skinned_crowd_10000_agents_indirect_draws_and_visual_png() {
         .spawn((
             MultiMesh3d::from_mesh(lod0_mesh, MultiMesh3dInstances::new(instances_vec).unwrap())
                 .with_lods([MultiMeshLod3d {
+                    material: None,
                     mesh: lod1_mesh.into(),
                     min_distance: 32.0,
                     max_screen_fraction: None,

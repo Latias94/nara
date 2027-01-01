@@ -68,3 +68,22 @@ fn descriptor_interleaved_grouped_and_shared_sampler_pinning() {
         }
     }
 }
+
+#[test]
+fn atlas_derivatives_use_one_frame_and_stop_at_the_last_baked_mip() {
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    let bytes = (0..=4).map(|mip| 4 * (128 >> mip) * (128 >> mip)).sum();
+    let atlas = ImageAsset::with_mips(
+        ImageExtent::new(128, 128),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        5,
+        vec![0; bytes],
+    )
+    .unwrap();
+    let cell = 1. / 8.;
+    assert_eq!(image_demand(&atlas, false, cell, 8.).desired_mip(), 1);
+    assert_eq!(image_demand(&atlas, false, 1., 8.).desired_mip(), 4);
+    assert_eq!(image_demand(&atlas, false, cell, 0.25).desired_mip(), 4);
+    assert_eq!(image_demand(&atlas, false, cell, 16.).desired_mip(), 0);
+}

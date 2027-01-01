@@ -35,14 +35,13 @@ pub(super) fn declare(
         let view = draws.view(id)?;
         let wireframe = view.shading == CameraShading3d::Wireframe;
         for batch in view.all() {
-            let material = scene
-                .instances
-                .materials
-                .get(scene.instances.draws[batch.draw].material);
-            if !wireframe || material.alpha == PsoAlphaMode::Mask {
-                material.images.targets().for_each(&mut *read);
+            let draw = &scene.instances.draws[batch.draw];
+            for (material, _) in scene.instances.draw_materials(draw) {
+                if !wireframe || material.alpha == PsoAlphaMode::Mask {
+                    material.images.targets().for_each(&mut *read);
+                }
+                custom_targets(material).for_each(&mut *read);
             }
-            custom_targets(material).for_each(&mut *read);
         }
         if wireframe {
             for batch in &view.outlines {
@@ -61,9 +60,9 @@ pub(super) fn declare(
         }
         let frusta: Vec<_> = plan.frusta(false).collect();
         for (draw, slots) in scene.instances.host_spans() {
-            let material = scene.instances.materials.get(draw.material);
-            let masked = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
-                == PsoAlphaMode::Mask;
+            let needs_target = scene.instances.draw_materials(draw).any(|(m, tx)| {
+                shadows::coverage_alpha(m.alpha, tx) == PsoAlphaMode::Mask || m.custom.is_some()
+            });
             let padding = if plan.cascades.is_some() && draw.multi.is_some() {
                 scene
                     .instances
@@ -72,17 +71,19 @@ pub(super) fn declare(
             } else {
                 0.0
             };
-            if (masked || material.custom.is_some())
+            if needs_target
                 && view.visibility.sees(draw.entity, draw.layers)
                 && shadows::casts_shadow(scene, draw)
                 && slots
                     .iter()
                     .any(|&slot| plan.intersects(&scene.instances.draws[slot], &frusta, padding))
             {
-                if masked {
-                    material.images.targets().for_each(&mut *read);
+                for (material, tx) in scene.instances.draw_materials(draw) {
+                    if shadows::coverage_alpha(material.alpha, tx) == PsoAlphaMode::Mask {
+                        material.images.targets().for_each(&mut *read);
+                    }
+                    custom_targets(material).for_each(&mut *read);
                 }
-                custom_targets(material).for_each(&mut *read);
             }
         }
     }

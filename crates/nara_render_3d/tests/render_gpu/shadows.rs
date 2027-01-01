@@ -255,6 +255,7 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
             .unwrap()
             .lods
             .push(nara_render_3d::MultiMeshLod3d {
+                material: None,
                 mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(0.05)).unwrap()),
                 min_distance: 0.1,
                 max_screen_fraction: None,
@@ -527,6 +528,7 @@ fn csm_feature_stability_compacts_dirty_layers_and_renders_far_shadow_proxy() {
     };
     let mesh = geometry::cuboid(Vec3::splat(0.18)).unwrap();
     let levels = [1., 2.].map(|min_distance| MultiMeshLod3d {
+        material: None,
         mesh: mesh.clone().into(),
         min_distance,
         max_screen_fraction: None,

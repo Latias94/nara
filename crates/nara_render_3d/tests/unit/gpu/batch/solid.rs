@@ -241,6 +241,7 @@ fn multi_hosts_do_not_share_lods_or_shadow_proxies() {
             multi = multi.with_shadow_proxy(variant);
         } else {
             multi.lods.push(MultiMeshLod3d {
+                material: None,
                 mesh: variant.into(),
                 min_distance: 8.,
                 max_screen_fraction: None,

@@ -121,7 +121,7 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
         "{}\n{}",
         super::TERRAIN_3D(),
         r#"
-@group(0) @binding(8) var<storage, read_write> result: array<vec4f, 5>;
+@group(0) @binding(8) var<storage, read_write> result: array<vec4f, 8>;
 @compute @workgroup_size(1) fn test_blend() {
     let weights = array<f32, 16>(0.05, 0.2, 0.1, 0.0, 0.25, 0.2, 0.15, 0.05,
         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -132,6 +132,15 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
     result[2] = height_weights(selected.weights, heights, 8.0);
     result[3] = height_weights(vec4f(0.5, 0.0, 0.5, 0.0), vec4f(0.0, 1.0, 0.0, 1.0), 32.0);
     result[4] = top_layers(array<f32, 16>(), 16u).weights;
+    let split = vec4f(2.0, 6.0, 10.0, 0.5);
+    let w = far_weight(split, 9.0);
+    result[5] = vec4f(w, sun_visibility(0.625, w, 0.25) * 0.5 * 0.25,
+        far_weight(vec4f(split.xyz, 0.0), 9.9), far_weight(vec4f(split.xyz, 0.0), 10.0));
+    let east = vec3f(1.0, 0.0, 0.0);
+    result[6] = vec4f(far_visibility(vec3f(0.0), east), far_visibility(vec3f(0.0), -east),
+        far_visibility(vec3f(0.0), vec3f(0.0, 1.0, 0.0)), far_visibility(vec3f(3.5, 0.0, 0.0), east));
+    result[7] = vec4f(snap_edge(2.0, 13.0, 4.0), snap_edge(4.0, 13.0, 4.0),
+        snap_edge(7.0, 13.0, 4.0), snap_edge(13.0, 13.0, 4.0));
 }
 "#
     );
@@ -145,10 +154,37 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
     let buffer = ComputeBuffer::new(
         &gpu,
         "terrain blend readback",
-        80,
+        128,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     )
     .unwrap();
+    let mut terrain = <TerrainUniform as bytemuck::Zeroable>::zeroed();
+    terrain.grid = [9, 9, 16, 1];
+    terrain.terrain = [8., 8., 1., 0.];
+    terrain.material_grid[3] = 8;
+    terrain.macro_phase[3] = 8.;
+    terrain.normal_from_local = super::padded_mat3(nara_core::Mat3::IDENTITY);
+    let uniform = ComputeBuffer::new(
+        &gpu,
+        "terrain probe",
+        size_of::<TerrainUniform>() as u64,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    )
+    .unwrap();
+    uniform.write_pod(&gpu, 0, &[terrain]).unwrap();
+    let heights = ComputeBuffer::new(
+        &gpu,
+        "east ridge",
+        81 * 4,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    )
+    .unwrap();
+    let mut samples = [0f32; 81];
+    for row in samples.as_chunks_mut::<9>().0 {
+        row[6] = 2.;
+        row[8] = 2.;
+    }
+    heights.write_pod(&gpu, 0, &samples).unwrap();
     let mut graph = GpuComputeGraph::new();
     graph
         .add_pass(
@@ -159,19 +195,41 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
                 workgroups: [1, 1, 1],
                 bind_groups: &[ComputeBindGroup {
                     group: 0,
-                    bindings: &[ComputeBinding::StorageBuffer {
-                        binding: 8,
-                        buffer: &buffer,
-                        read_only: false,
-                    }],
+                    bindings: &[
+                        ComputeBinding::UniformBuffer {
+                            binding: 0,
+                            buffer: &uniform,
+                        },
+                        ComputeBinding::StorageBuffer {
+                            binding: 1,
+                            buffer: &heights,
+                            read_only: true,
+                        },
+                        ComputeBinding::StorageBuffer {
+                            binding: 8,
+                            buffer: &buffer,
+                            read_only: false,
+                        },
+                    ],
                 }],
             },
         )
         .unwrap();
     graph.submit(&gpu).unwrap();
     let bytes = readback_compute_buffer(&gpu, &buffer, Duration::from_secs(10)).unwrap();
-    let [indices, splat, height, zero_weights, fallback]: [[f32; 4]; 5] =
-        bytemuck::pod_read_unaligned(&bytes);
+    let [
+        indices,
+        splat,
+        height,
+        zero_weights,
+        fallback,
+        shadow,
+        visibility,
+        seam,
+    ]: [[f32; 4]; 8] = bytemuck::pod_read_unaligned(&bytes);
+    assert_eq!(shadow, [0.5, 0.03125, 0., 1.]);
+    assert_eq!(visibility, [0., 1., 1., 1.]);
+    assert_eq!(seam, [4., 4., 8., 13.]);
     assert_eq!(indices, [4.0, 1.0, 5.0, 6.0]);
     let weights = [0.25f32, 0.2, 0.2, 0.15];
     let raised =
@@ -608,7 +666,6 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
         let observed = observed.lock().unwrap();
         assert!(observed.cache_cleared_after_extract);
         assert_eq!(observed.terrain.draws.len(), 1);
-        assert!(observed.terrain.pipeline.is_some());
         assert!(observed.terrain.lighting.is_some());
         observed.terrain.draws[0].bindings.clone()
     };
@@ -623,7 +680,6 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
     let terrain = &observed.lock().unwrap().terrain;
     assert!(terrain.draws.is_empty());
     assert!(terrain.pending.is_empty());
-    assert!(terrain.pipeline.is_none());
     assert!(terrain.lighting.is_none());
     assert!(terrain.gpu.as_ref().unwrap().bindings.is_empty());
 }

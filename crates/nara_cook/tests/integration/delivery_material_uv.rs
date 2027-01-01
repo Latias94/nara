@@ -68,6 +68,7 @@ fn cook_checks_multimesh_lod_kinds_and_includes_lod_only_products() {
         .into_iter()
         .zip([10.0, 30.0])
         .map(|(mesh, min_distance)| MultiMeshLod3d {
+            material: None,
             mesh: mesh.into(),
             min_distance,
             max_screen_fraction: None,
@@ -284,6 +285,7 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
     let mut multi = MultiMesh3d::new(with_uv, Default::default());
     multi.material = Some(textured.into());
     multi.lods.push(MultiMeshLod3d {
+        material: None,
         mesh: without_uv.into(),
         min_distance: 8.0,
         max_screen_fraction: None,
@@ -291,6 +293,13 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
     let mut lod_row = row();
     lod_row.set(&multi).unwrap();
     check(lod_row, true);
+    for (base, level, needs_uv1) in [(plain, textured, true), (textured, plain, false)] {
+        multi.material = Some(base.into());
+        multi.lods[0].material = Some(level.into());
+        let mut lod_row = row();
+        lod_row.set(&multi).unwrap();
+        check(lod_row, needs_uv1);
+    }
     multi.lods.clear();
     multi.shadow_proxy = Some(without_uv.into());
     let mut proxy_row = row();

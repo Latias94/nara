@@ -226,6 +226,9 @@ impl ViewDraws {
                     visibility: ViewVisibility::default(),
                     batches: Vec::new(),
                     materials: Vec::new(),
+                    lod_history: Default::default(),
+                    lod_limits: HashMap::new(),
+                    replacements: HashSet::new(),
                     shadow_materials: Vec::new(),
                     outline_materials: HashMap::new(),
                     viewport: view.viewport,
@@ -257,6 +260,8 @@ impl ViewDraws {
             batches.view_reflected = super::pipeline::view_reflected(camera.mapping);
             batches.viewport = view.viewport;
             batches.min_screen_pixels = min_screen_pixels;
+            batches.lod_limits.clear();
+            batches.replacements.clear();
             batches.frustum = frustum;
             batches.cull = cull;
             batches.shading = shading;
@@ -396,13 +401,37 @@ impl ViewDraws {
                         ));
                 batches.lit_decal_receiver |= mip_visible && route.pbr && !draw.no_decal_receiver;
                 if mip_visible {
+                    if draw.multi.is_some() {
+                        for level in scene
+                            .instances
+                            .multi_lods(draw.entity)
+                            .filter(|level| level.surface_override() != 0)
+                        {
+                            let lod = level.draw(draw);
+                            batches.has_pbr |= lod.route.pbr;
+                            batches.has_visible_pbr |= lod.route.pbr;
+                            batches.lit_decal_receiver |= lod.route.pbr && !draw.no_decal_receiver;
+                            batches.has_unlit |= lod.route.unlit;
+                            let (margin, width, _) = scene.instances.multi_lod_params(draw.entity);
+                            let earliest = level.transition[0] - margin - width * 0.5;
+                            record_draw_mip_demands(
+                                &lod,
+                                dense_bounds,
+                                &cull,
+                                scene.instances.materials.get(lod.material),
+                                camera.forward,
+                                (viewport_size, earliest),
+                                &mut self.mip_demands,
+                            );
+                        }
+                    }
                     record_draw_mip_demands(
                         draw,
                         dense_bounds,
                         &cull,
                         scene.instances.materials.get(draw.material),
                         camera.forward,
-                        viewport_size,
+                        (viewport_size, 0.),
                         &mut self.mip_demands,
                     );
                 }
@@ -612,6 +641,53 @@ impl ViewDraws {
         changed
     }
 
+    /// Admit both halves of a compound replacement only after PSO and texture selection.
+    /// A previous shader revision or a stock fallback cannot render the new billboard.
+    pub(super) fn admit_lods(
+        &mut self,
+        scene: &Scene,
+        pipelines: &super::pipeline::Pipelines,
+        presentation: bool,
+    ) {
+        for (&id, &slot) in &self.views {
+            let view = &mut self.batches[slot];
+            for (draw, _) in scene
+                .instances
+                .host_spans()
+                .filter(|(draw, _)| draw.multi.is_some())
+            {
+                for (index, level) in scene.instances.multi_lods(draw.entity).enumerate() {
+                    if level.surface_override() == 0 {
+                        continue;
+                    }
+                    let lod = level.draw(draw);
+                    if let Some(custom) = &scene.instances.materials.get(lod.material).custom
+                        && !pipelines.lod_material_ready(&lod.material_id, custom)
+                    {
+                        view.lod_limits.insert(draw.entity, index);
+                        break;
+                    }
+                }
+                if let Some(target) = draw.multi.and_then(|m| m.distance_link)
+                    && scene.instances.replacement_ready(draw, target)
+                {
+                    view.replacements.insert(target);
+                }
+            }
+            view.replacements
+                .retain(|target| !view.lod_limits.contains_key(target));
+            let mut history = std::mem::take(&mut view.lod_history);
+            history.prepare(
+                (id, scene.views.get(&id).and_then(|v| v.cut)),
+                scene.instances,
+                view,
+                &self.instances,
+                presentation,
+            );
+            view.lod_history = history;
+        }
+    }
+
     /// Regroups the captured visible draws. Their layers and graph inputs come from planning.
     pub(super) fn select_materials(
         &mut self,
@@ -782,10 +858,7 @@ fn mtoon_outline_batches(
 ) -> Result<(), &'static str> {
     for batch in opaque_batches {
         let draw = &scene.instances.draws[batch.draw];
-        let material = scene.instances.materials.get(draw.material);
-        if !material.has_mtoon_outline()
-            || draw.mesh.0.topology() != nara_asset::model::MeshTopology::TriangleList
-        {
+        if !crate::gpu::draw::draw_has_mtoon_outline(scene, draw) {
             continue;
         }
         outlines

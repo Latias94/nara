@@ -189,6 +189,11 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
         self.history.prune(world.id());
         self.surfaces
             .capture_with(world, frames, |_, terrain| HeightSource::from(&*terrain));
+        self.surfaces.surfaces.retain(|surface| {
+            world
+                .get::<Terrain3d>(surface.entity)
+                .is_some_and(|t| !t.settings.is_vista)
+        });
         self.dormant.begin(&mut self.scopes);
         let mut views: Vec<_> = frames
             .iter()
@@ -790,6 +795,40 @@ impl SourceQueries {
 }
 fn unit(value: f32) -> f32 {
     finite(value, 0.0).clamp(0.0, 1.0)
+}
+
+#[test]
+fn vista_never_enters_height_export_selection() {
+    use nara_scene::spatial::InheritedVisibility;
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let field = crate::Heightfield3dAsset::flat(3, 3, nara_core::Vec2::ONE, 0.).unwrap();
+    let mut terrain = Terrain3d::new(field);
+    terrain.settings.is_vista = true;
+    let entity = world
+        .spawn((
+            terrain,
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let packet = crate::gpu::test_frame(
+        &world,
+        [(
+            camera,
+            nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        )],
+    );
+    let mut producer = SurfaceAccumulationFeature3d::default();
+    producer.extract(&world, &[&packet]);
+    assert!(producer.surfaces.surfaces.is_empty());
+    world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .is_vista = false;
+    producer.extract(&world, &[&packet]);
+    assert_eq!(producer.surfaces.surfaces.len(), 1);
 }
 
 #[cfg(test)]

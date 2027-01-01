@@ -12,7 +12,7 @@ use super::{DrawLayer, DrawPass, MeshPsoDemand, PassPipeline};
 #[derive(Clone, PartialEq)]
 struct RequestInput {
     id: MaterialId,
-    index: usize,
+    material_slot: usize,
     generation: u64,
     reload_failed: bool,
     #[cfg(not(target_family = "wasm"))]
@@ -50,7 +50,7 @@ pub(in crate::gpu) struct MaterialRequests {
 }
 
 pub(super) struct MaterialRequest {
-    pub(super) index: usize,
+    pub(super) material_slot: usize,
     pub(super) uses_tier2: bool,
     pub(super) material: ShaderMaterial3d,
     pub(super) recorded: HashSet<PassPipeline>,
@@ -179,32 +179,33 @@ impl MaterialRequests {
         let outline = DrawPass::Outline(samples);
         if self.concrete.is_some() {
             let toon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
-            let mut stock = |batch, pass, flags| self.add_stock(scene, batch, pass, flags);
             for batch in view.all() {
                 if batch.layer == DrawLayer::Opaque {
-                    stock(batch, depth, flags);
+                    self.add_stock(scene, batch, depth, flags);
                 }
-                stock(batch, color_pass(batch.layer), flags);
+                self.add_stock(scene, batch, color_pass(batch.layer), flags);
                 if toon
                     && batch.layer >= DrawLayer::TransparentWithZWrite
                     && crate::gpu::draw::has_mtoon_outline_draw(scene, view.shading, batch)
                 {
-                    stock(
-                        batch,
+                    self.add(
+                        scene,
+                        batch.draw,
                         DrawPass::outline(format, samples, batch.layer),
                         flags,
+                        batch.indirect.is_some(),
                     );
                 }
             }
             if toon {
                 let pass = DrawPass::outline(format, samples, DrawLayer::Opaque);
                 for batch in &view.mtoon_outlines {
-                    stock(batch, pass, flags);
+                    self.add(scene, batch.draw, pass, flags, batch.indirect.is_some());
                 }
             }
             if outlines {
                 for batch in &view.outlines {
-                    stock(batch, outline, plain);
+                    self.add_stock(scene, batch, outline, plain);
                 }
             }
         }
@@ -247,6 +248,48 @@ impl MaterialRequests {
         indirect: bool,
     ) {
         let draw = &scene.instances.draws[index];
+        let slots = indirect || pass.cpu_slots(scene, draw);
+        let outline = matches!(pass, DrawPass::MToonOutline(..));
+        if !outline
+            || scene
+                .instances
+                .materials
+                .get(draw.material)
+                .has_mtoon_outline()
+        {
+            self.add_level(scene, (index, draw), pass, flags, slots);
+        }
+        if draw.multi.is_some() && (slots || pass == DrawPass::Shadow) {
+            for level in scene.instances.multi_lods(draw.entity) {
+                let lod = level.draw(draw);
+                if outline
+                    && !scene
+                        .instances
+                        .materials
+                        .get(lod.material)
+                        .has_mtoon_outline()
+                {
+                    continue;
+                }
+                self.add_level(
+                    scene,
+                    (index, &lod),
+                    pass,
+                    flags,
+                    slots || (pass == DrawPass::Shadow && level.surface_override() != 0),
+                );
+            }
+        }
+    }
+
+    fn add_level(
+        &mut self,
+        scene: &Scene,
+        (index, draw): (usize, &crate::gpu::instances::Draw),
+        pass: DrawPass,
+        flags: (bool, bool, bool),
+        indirect: bool,
+    ) {
         let material = scene.instances.materials.get(draw.material);
         let spec = if matches!(pass, DrawPass::Probe) {
             self.probe_specialization
@@ -258,7 +301,7 @@ impl MaterialRequests {
             deformable: draw.multi.is_none()
                 && (draw.mesh.0.attributes().skin.is_some()
                     || !draw.mesh.0.morph_targets().is_empty()),
-            demand: MeshPsoDemand::for_draw(scene, index, pass, flags, indirect),
+            demand: MeshPsoDemand::for_draw(scene, (index, draw), pass, flags, indirect),
             spec,
             uses_tier2: material.uses_tier2,
         };
@@ -303,7 +346,7 @@ impl MaterialRequests {
             let live = &scene.instances.live_materials;
             self.inputs.push(RequestInput {
                 id: draw.material_id.clone(),
-                index,
+                material_slot: draw.material,
                 generation: custom.material_gen(),
                 reload_failed: live.reload_failed(custom),
                 #[cfg(not(target_family = "wasm"))]
@@ -342,10 +385,9 @@ impl MaterialRequests {
         for input in &self.inputs {
             let request = self.by_material.entry(input.id.clone()).or_insert_with(|| {
                 let (recorded, candidate) = self.spare.pop().unwrap_or_default();
-                let draw = &scene.instances.draws[input.index];
-                let material = scene.instances.materials.get(draw.material);
+                let material = scene.instances.materials.get(input.material_slot);
                 MaterialRequest {
-                    index: input.index,
+                    material_slot: input.material_slot,
                     uses_tier2: input.shape.uses_tier2,
                     material: material
                         .custom

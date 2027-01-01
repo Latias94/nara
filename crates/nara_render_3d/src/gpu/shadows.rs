@@ -408,13 +408,13 @@ impl Cache {
                     let animated = if use_static_cache {
                         !is_static_shadow_caster(scene, draw)
                     } else {
-                        let material = scene.instances.materials.get(draw.material);
-                        let alpha = coverage_alpha(material.alpha, draw.route.stock_transmission);
-                        material.custom.is_some()
-                            || (alpha == PsoAlphaMode::Mask
-                                && (material.images.targets().next().is_some()
-                                    || material.has_animated_mtoon_uv()))
-                            || draw.dithered
+                        scene.instances.draw_materials(draw).any(|(material, tx)| {
+                            let alpha = coverage_alpha(material.alpha, tx);
+                            material.custom.is_some()
+                                || (alpha == PsoAlphaMode::Mask
+                                    && (material.images.targets().next().is_some()
+                                        || material.has_animated_mtoon_uv()))
+                        }) || draw.dithered
                             || draw.mesh.0.attributes().skin.is_some()
                             || !draw.mesh.0.morph_targets().is_empty()
                     };

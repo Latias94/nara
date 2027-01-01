@@ -137,6 +137,9 @@ struct DrawTemplate {
     lod_transition_width: f32,
     lod1_transition: [f32; 2],
     lod2_transition: [f32; 2],
+    lod3_transition: [f32; 2],
+    max_distance: f32,
+    surface_index_override: u32,
 }
 
 #[derive(Default)]
@@ -151,7 +154,9 @@ pub(in crate::gpu) struct CullScratch {
 pub(in crate::gpu) struct LodTemplateConfig {
     pub(in crate::gpu) level: u32,
     pub(in crate::gpu) count: u32,
-    pub(in crate::gpu) transitions: [[f32; 2]; 2],
+    pub(in crate::gpu) transitions: [[f32; 2]; 3],
+    pub(in crate::gpu) max_distance: f32,
+    pub(in crate::gpu) surface_index_override: u32,
     pub(in crate::gpu) hysteresis: f32,
     pub(in crate::gpu) transition_width: f32,
 }
@@ -198,6 +203,9 @@ impl CullScratch {
                 lod_transition_width: lod.transition_width,
                 lod1_transition: lod.transitions[0],
                 lod2_transition: lod.transitions[1],
+                lod3_transition: lod.transitions[2],
+                max_distance: lod.max_distance,
+                surface_index_override: lod.surface_index_override,
             };
         }
     }

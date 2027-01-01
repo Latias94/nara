@@ -1,6 +1,7 @@
 //! Seeded tree geometry in meters, rooted at the local origin with Y up.
 
 mod geometry;
+mod impostor;
 mod phenology;
 #[cfg(all(test, feature = "render"))]
 #[path = "../tests/unit/tree_wind.rs"]
@@ -586,6 +587,7 @@ pub struct PreparedTreeAssets<'a> {
     lods: &'a GeneratedTreeLods,
     default_lods: (LodGroup3d, LodGroup3d),
     wind_hook: ShaderMaterial3d,
+    impostor: OnceLock<nara_render_data_3d::OctahedralImpostorAtlas>,
 }
 
 #[cfg(feature = "render")]
@@ -594,6 +596,10 @@ pub struct PreparedTreeAssets<'a> {
 pub enum TreeSpawnError {
     #[error("spawning a procedural tree requires the AssetPlugin")]
     MissingAssetServer,
+    #[error(transparent)]
+    Impostor(#[from] nara_render_data_3d::ImpostorBakeError),
+    #[error(transparent)]
+    ImpostorShader(#[from] nara_pbr_shader::Shader3dAssetError),
     #[error("tree draw entity {0} no longer exists")]
     MissingDrawEntity(Entity),
     #[error("tree draw entity {0} is missing ShaderMaterial3d")]
@@ -685,6 +691,7 @@ impl ProceduralTree3d {
             lods,
             default_lods,
             wind_hook,
+            impostor: OnceLock::new(),
         })
     }
 
@@ -927,6 +934,7 @@ impl PreparedTreeAssets<'_> {
                 .into_iter()
                 .zip(lod_distances)
                 .map(|(mesh, min_distance)| MultiMeshLod3d {
+                    material: None,
                     mesh: Arc::clone(mesh).into(),
                     min_distance,
                     max_screen_fraction: None,

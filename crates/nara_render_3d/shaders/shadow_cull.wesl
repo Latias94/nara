@@ -33,9 +33,12 @@ struct ShadowInstanceBounds {
 struct ShadowHostGroup {
     lod_commands: vec4u,
     lod_slot_bases: vec4u,
-    lod_thresholds: vec2f,
+    lod_thresholds: vec3f,
+    max_lod_flags: u32,
     // Zero means absent. The base command always precedes the proxy.
     proxy_command: u32,
+    proxy_slot_base: u32,
+    max_distance: f32,
     proxy_padding: f32,
 }
 
@@ -45,6 +48,7 @@ struct ShadowDrawTemplate {
     base_vertex: i32,
     submesh_count: u32,
     slot_base: u32,
+    surface_index_override: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: ShadowCullParams;
@@ -82,8 +86,8 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
     if slot >= params.instance_count { return; }
     let aabb = bounds[slot];
     let group = groups[aabb.group_index];
-    let max_lod = group.lod_commands.w & 0xffu;
-    let is_static = (group.lod_commands.w & 0x100u) != 0u;
+    let max_lod = group.max_lod_flags & 0xffu;
+    let is_static = (group.max_lod_flags & 0x100u) != 0u;
     let group_bit = select(2u, 1u, is_static);
 
     let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
@@ -106,6 +110,7 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
             continue;
         }
         var base_lod = 0u;
+        if group.max_distance > 0.0 && distance(params.camera_origin, center) >= group.max_distance { continue; }
         if max_lod > 0u && params.lod_distance_scale > 0.0 {
             let freeze_lod = (layer.lod_bias & 0x400u) != 0u;
             let lod_eye = select(params.camera_origin, layer.origin, freeze_lod);
@@ -114,16 +119,23 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
                 base_lod = 1u;
                 if max_lod > 1u && dist >= group.lod_thresholds.y {
                     base_lod = 2u;
+                    if max_lod > 2u && dist >= group.lod_thresholds.z { base_lod = 3u; }
                 }
             }
         }
         let layer_lod_bias = layer.lod_bias & 0xffu;
-        let effective_lod = select(min(max(base_lod, layer_lod_bias), max_lod), 3u, proxy);
+        var effective_lod = min(max(base_lod, layer_lod_bias), max_lod);
+        // A compound replacement must switch exactly when its companion stops casting,
+        // even when cascade LOD bias would otherwise promote a near instance onto the impostor.
+        if (group.max_lod_flags & 0x200u) != 0u && max_lod > 0u {
+            let replace = distance(params.camera_origin, center) >= group.lod_thresholds[max_lod - 1u];
+            effective_lod = select(min(effective_lod, max_lod - 1u), max_lod, replace);
+        }
         let cmd = select(group.lod_commands[effective_lod], group.proxy_command, proxy);
         let flat_cmd = layer_index * params.command_count + cmd;
         let local_idx = atomicAdd(&indirect[flat_cmd * 5u + 1u], 1u);
-        let out_slot = layer_index * params.slots_per_layer + group.lod_slot_bases[effective_lod] + local_idx;
-        draw_slots[out_slot] = vec4u(aabb.draw_slot, 0u, 0u, 0u);
+        let out_slot = layer_index * params.slots_per_layer + select(group.lod_slot_bases[effective_lod], group.proxy_slot_base, proxy) + local_idx;
+        draw_slots[out_slot] = vec4u(aabb.draw_slot, 0u, 0u, templates[cmd].surface_index_override);
     }
 }
 

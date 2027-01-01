@@ -72,7 +72,6 @@ impl DeviceData {
         indirect: bool,
     ) -> GpuResult<DrawCommand> {
         let draw = &scene.instances.draws[index];
-        let material = scene.instances.materials.get(draw.material);
         let motion = matches!(pass, DrawPass::Motion(..))
             || matches!(pass, DrawPass::Scene(_, _, mrt) if mrt.velocity);
         let streams = if pass == DrawPass::Probe && self.instances.probe_uses_rest(index) {
@@ -81,47 +80,79 @@ impl DeviceData {
             self.pre_skin.streams(index, motion)
         };
         debug_assert!(!indirect || streams.is_none());
-        let variants = MeshPsoDemand::for_draw(
-            scene,
-            index,
-            pass,
-            (wireframe, cloud, view_reflected),
-            indirect,
-        )
-        .with_stream(streams.as_ref().map(|s| s.layout()).unwrap_or_default())
-        .resolve(draw.route.scene_color);
-        let key = variants.key;
-        let kind = variants.primary;
-        let bindless = scene.bindless.contains(draw.material);
-        let (prepared, custom_group) = self.material_pipeline(
-            context,
-            kind,
-            draw,
-            (material, bindless),
-            scene_color,
-            frame,
-        )?;
-        let tier = prepared.tier;
-        let textures = kind
-            .uses_material_group()
-            .then(|| {
-                if bindless {
-                    return self.images.bindless_group();
-                }
-                self.images.material(
-                    context,
-                    (tier, self.pipelines.material_layout(tier)),
-                    draw.material,
-                    &material.images,
-                    material.mtoon.as_ref(),
-                    frame,
-                )
-            })
-            .transpose()?;
+        let mut prepare = |context: &mut RenderPassContext<'_>,
+                           draw: &super::instances::Draw,
+                           indirect|
+         -> GpuResult<_> {
+            let material = scene.instances.materials.get(draw.material);
+            let variants = MeshPsoDemand::for_draw(
+                scene,
+                (index, draw),
+                pass,
+                (wireframe, cloud, view_reflected),
+                indirect,
+            )
+            .with_stream(streams.as_ref().map(|s| s.layout()).unwrap_or_default())
+            .resolve(draw.route.scene_color);
+            let key = variants.key;
+            let kind = variants.primary;
+            let bindless = scene.bindless.contains(draw.material);
+            let (prepared, custom_group) = self.material_pipeline(
+                context,
+                kind,
+                draw,
+                (material, bindless),
+                scene_color,
+                frame,
+            )?;
+            let tier = prepared.tier;
+            let textures = kind
+                .uses_material_group()
+                .then(|| {
+                    if bindless {
+                        return self.images.bindless_group();
+                    }
+                    self.images.material(
+                        context,
+                        (tier, self.pipelines.material_layout(tier)),
+                        draw.material,
+                        &material.images,
+                        material.mtoon.as_ref(),
+                        frame,
+                    )
+                })
+                .transpose()?;
+            Ok((
+                key,
+                LevelBindings {
+                    pipeline: prepared.pipeline,
+                    textures,
+                    custom_group,
+                    view: prepared.view,
+                },
+            ))
+        };
+        let outline_pass = matches!(pass, DrawPass::MToonOutline(..));
+        let base_active = !outline_pass
+            || scene
+                .instances
+                .materials
+                .get(draw.material)
+                .has_mtoon_outline();
+        let (key_topology, key_has_aux, bindings) = if base_active {
+            let (key, bindings) = prepare(context, draw, indirect)?;
+            (key.topology, key.has_aux, Some(bindings))
+        } else {
+            let key = super::pipeline::MeshPipeline::for_draw(
+                draw,
+                scene.instances.materials.get(draw.material).alpha,
+            );
+            (key.topology, key.has_aux, None)
+        };
         let wireframe_edges = matches!(pass, DrawPass::Wireframe(..) | DrawPass::Motion(_, true))
-            && key.topology == wgpu::PrimitiveTopology::TriangleList;
+            && key_topology == wgpu::PrimitiveTopology::TriangleList;
         let pooled =
-            if wireframe_edges || key.has_aux || (indirect && standalone_indirect(scene, draw)) {
+            if wireframe_edges || key_has_aux || (indirect && standalone_indirect(scene, draw)) {
                 None
             } else {
                 pool.and_then(|pool| pool.resident(&draw.mesh))
@@ -136,22 +167,45 @@ impl DeviceData {
             CommandMesh::Standalone(mesh)
         };
         let mut lods = [None, None, None];
+        let mut run_levels = 1usize;
         if draw.multi.is_some() && (indirect || matches!(pass, DrawPass::Shadow)) {
             for (slot, lod) in lods.iter_mut().zip(scene.instances.multi_lods(draw.entity)) {
-                *slot = Some((context.mesh_buffers(&lod.mesh.0)?, lod.mesh.clone()));
+                run_levels += 1;
+                let level_draw = lod.draw(draw);
+                if outline_pass
+                    && !scene
+                        .instances
+                        .materials
+                        .get(level_draw.material)
+                        .has_mtoon_outline()
+                {
+                    continue;
+                }
+                let surface = lod.surface_override();
+                let (_, bindings) = prepare(context, &level_draw, indirect || surface != 0)?;
+                *slot = Some(PreparedMultiLod {
+                    geometry: (context.mesh_buffers(&lod.mesh.0)?, lod.mesh.clone()),
+                    bindings,
+                    surface,
+                    direct_shadow: if !indirect && surface != 0 {
+                        Some(cpu::ShadowSlots::new(context, scene, draw, surface)?)
+                    } else {
+                        None
+                    },
+                });
             }
         }
         Ok(DrawCommand {
             index,
             batch: 0,
             run: 0,
+            run_levels,
             mesh,
             streams,
             split: None,
-            pipeline: prepared.pipeline,
-            textures,
-            custom_group,
-            view: prepared.view,
+            bindings,
+            shadow_proxy: None,
+            cpu: None,
             wireframe_edges,
             lods,
         })
@@ -164,10 +218,29 @@ impl DeviceData {
         batch: &DrawBatch,
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
+        keep_cpu_slot: &impl Fn(u32) -> bool,
     ) -> GpuResult<DrawCommand> {
         let indirect = batch.indirect.is_some() && record.indirect.is_some();
         let draw = record.mesh_draw_context();
-        let mut command = self.command(context, draw, batch.draw, pass, scene_color, indirect)?;
+        let cpu =
+            !indirect && pass.cpu_slots(record.scene, &record.scene.instances.draws[batch.draw]);
+        let mut command = self.command(
+            context,
+            draw,
+            batch.draw,
+            pass,
+            scene_color,
+            indirect || cpu,
+        )?;
+        if cpu {
+            command.cpu = Some(cpu::CpuSlots::camera_filtered(
+                context,
+                record,
+                batch,
+                &command,
+                keep_cpu_slot,
+            )?);
+        }
         // Direct morph-only batches can group independent hosts with different
         // weights, history availability, or even arena admission. Preserve the
         // original instance indices for the camera and motion indirection tables.
@@ -203,6 +276,18 @@ impl DeviceData {
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
     ) -> GpuResult {
+        self.prepare_commands_filtered(context, record, batches, pass, scene_color, |_| true)
+    }
+
+    pub(super) fn prepare_commands_filtered<'a>(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        batches: impl IntoIterator<Item = &'a DrawBatch>,
+        pass: DrawPass,
+        scene_color: SceneColorViews<'_>,
+        keep_cpu_slot: impl Fn(u32) -> bool,
+    ) -> GpuResult {
         let batches = batches.into_iter();
         self.commands.clear();
         self.commands
@@ -211,7 +296,8 @@ impl DeviceData {
         let mut batches = batches.enumerate();
         let mut cursor = 0;
         while let Some((batch_index, batch)) = batches.next() {
-            let mut command = self.batch_command(context, record, batch, pass, scene_color)?;
+            let mut command =
+                self.batch_command(context, record, batch, pass, scene_color, &keep_cpu_slot)?;
             command.batch = batch_index;
             if let Some((view, first)) = record.indirect.zip(batch.indirect) {
                 // A filtered replay (MToon outlines) may omit whole runs.
@@ -276,7 +362,8 @@ impl DeviceData {
         for (batch_index, batch) in batches.iter().enumerate() {
             let has_outline = has_mtoon_outline_draw(record.scene, record.batches.shading, batch);
             let mut push = |kind| -> GpuResult {
-                let mut command = self.batch_command(context, record, batch, kind, scene_color)?;
+                let mut command =
+                    self.batch_command(context, record, batch, kind, scene_color, &|_| true)?;
                 command.batch = batch_index;
                 self.commands.push(command);
                 Ok(())
@@ -293,6 +380,16 @@ impl DeviceData {
     }
 }
 
+pub(super) fn draw_has_mtoon_outline(scene: &Scene, draw: &super::instances::Draw) -> bool {
+    if draw.mesh.0.topology() != nara_asset::model::MeshTopology::TriangleList {
+        return false;
+    }
+    scene
+        .instances
+        .draw_materials(draw)
+        .any(|(material, _)| material.has_mtoon_outline())
+}
+
 pub(super) fn has_mtoon_outline_draw(
     scene: &Scene,
     shading: crate::CameraShading3d,
@@ -301,13 +398,7 @@ pub(super) fn has_mtoon_outline_draw(
     if !super::batch::draws_mtoon_outlines(shading) {
         return false;
     }
-    let draw = &scene.instances.draws[batch.draw];
-    scene
-        .instances
-        .materials
-        .get(draw.material)
-        .has_mtoon_outline()
-        && draw.mesh.0.topology() == nara_asset::model::MeshTopology::TriangleList
+    draw_has_mtoon_outline(scene, &scene.instances.draws[batch.draw])
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -333,21 +424,38 @@ pub(super) struct DrawCommand {
     index: usize,
     pub(super) batch: usize,
     run: usize,
+    run_levels: usize,
     mesh: CommandMesh,
     streams: Option<super::skinning::Streams>,
     split: Option<Box<(u32, Vec<DrawCommand>)>>,
+    bindings: Option<LevelBindings>,
+    wireframe_edges: bool,
+    lods: [Option<PreparedMultiLod>; 3],
+    shadow_proxy: Option<LevelGeometry>,
+    pub(super) cpu: Option<cpu::CpuSlots>,
+}
+
+pub(super) mod cpu;
+type LevelGeometry = (GpuMesh, nara_render_core::gpu::mesh_asset::MeshKey);
+struct PreparedMultiLod {
+    geometry: LevelGeometry,
+    bindings: LevelBindings,
+    surface: u32,
+    direct_shadow: Option<cpu::ShadowSlots>,
+}
+
+struct LevelBindings {
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
     custom_group: Option<wgpu::BindGroup>,
-    pub(super) view: PbrViewLayoutKey,
-    wireframe_edges: bool,
-    lods: [Option<(GpuMesh, nara_render_core::gpu::mesh_asset::MeshKey)>; 3],
+    view: PbrViewLayoutKey,
 }
 
 /// Scope this state to one contiguous run of mesh commands in a render pass.
 #[derive(Default)]
 pub(super) struct DrawState<'a> {
     pub(super) stats: super::MaterialSubmissionStats,
+    view: Option<PbrViewLayoutKey>,
     page: Option<&'a PooledMesh>,
     indirect_slots: Option<&'a wgpu::Buffer>,
     pipeline: Option<&'a wgpu::RenderPipeline>,
@@ -370,6 +478,18 @@ impl<'a> DrawState<'a> {
             stats: record.recording.submission.get(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn bind_view(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        views: &super::frame::PbrViewGroups,
+        key: PbrViewLayoutKey,
+    ) -> GpuResult {
+        if binding_changed(&mut self.view, key) {
+            pass.set_bind_group(0, views.get(key)?, &[]);
+        }
+        Ok(())
     }
 
     pub(super) fn bind_indirect_slots(
@@ -413,10 +533,17 @@ impl<'a> DrawState<'a> {
 
 impl DrawCommand {
     pub(super) fn shares_state(&self, other: &Self) -> bool {
-        self.view == other.view
-            && self.pipeline == other.pipeline
-            && self.textures == other.textures
-            && self.custom_group == other.custom_group
+        self.bindings
+            .as_ref()
+            .zip(other.bindings.as_ref())
+            .is_some_and(|(a, b)| {
+                a.view == b.view
+                    && a.pipeline == b.pipeline
+                    && a.textures == b.textures
+                    && a.custom_group == b.custom_group
+            })
+            && self.run_levels == 1
+            && other.run_levels == 1
             && self.lods.iter().chain(&other.lods).all(Option::is_none)
             && matches!((&self.mesh,&other.mesh), (CommandMesh::Pooled(a),CommandMesh::Pooled(b)) if a.shares_page(b))
     }
@@ -467,10 +594,13 @@ impl DrawCommand {
         scene: &Scene,
         instances: Range<u32>,
     ) -> usize {
+        let Some(bindings) = &self.bindings else {
+            return 0;
+        };
         state.clear_indirect_slots(pass);
         // Direct draws bind allocation slices and use mesh-local vertex indices.
         state.page = None;
-        self.bind_pipeline(state, pass, false);
+        bindings.bind_pipeline(state, pass, false);
         if let Some(streams) = &self.streams {
             streams.bind(pass);
         }
@@ -504,7 +634,36 @@ impl DrawCommand {
         self.draw_bound_lod(state, pass, scene, instances, 0)
     }
 
-    // The third extra mesh is reserved for C2 and never participates in distance LOD.
+    pub(super) fn views(&self) -> impl Iterator<Item = PbrViewLayoutKey> + '_ {
+        self.bindings
+            .iter()
+            .map(|b| b.view)
+            .chain(self.lods.iter().flatten().map(|l| l.bindings.view))
+    }
+    fn level(&self, level: usize) -> Option<&PreparedMultiLod> {
+        self.lods.get(level.checked_sub(1)?)?.as_ref()
+    }
+    fn geometry(&self, level: usize) -> Option<&LevelGeometry> {
+        if level == 4 {
+            self.shadow_proxy.as_ref()
+        } else {
+            self.level(level).map(|l| &l.geometry)
+        }
+    }
+    pub(super) fn surface_override(&self, level: usize) -> u32 {
+        self.level(level).map_or(0, |lod| lod.surface)
+    }
+    fn bindings(&self, level: usize) -> Option<&LevelBindings> {
+        if level == 0 || level == 4 {
+            self.bindings.as_ref()
+        } else {
+            self.level(level).map(|lod| &lod.bindings)
+        }
+    }
+    pub(super) fn view(&self, level: usize) -> Option<PbrViewLayoutKey> {
+        self.bindings(level).map(|b| b.view)
+    }
+
     pub(super) fn prepare_proxy(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -514,23 +673,40 @@ impl DrawCommand {
         if draw.multi.is_some()
             && let Some(proxy) = scene.instances.shadow_proxy(draw.entity)
         {
-            self.lods[2] = Some((context.mesh_buffers(&proxy.mesh.0)?, proxy.mesh.clone()));
+            self.shadow_proxy = Some((context.mesh_buffers(&proxy.mesh.0)?, proxy.mesh.clone()));
             return Ok(proxy.padding);
         }
         Ok(0.0)
     }
-    pub(super) fn has_proxy(&self) -> bool {
-        self.lods[2].is_some()
-    }
-    pub(super) fn effective_lod(&self, level: usize, layer: usize) -> usize {
-        if layer == 2 && self.has_proxy() {
-            return 3;
+    pub(super) fn truncate_shadow_lods(&mut self, count: usize) {
+        for lod in self.lods.iter_mut().skip(count) {
+            *lod = None;
         }
-        level.min(self.lods[..2].iter().flatten().count())
+        self.run_levels = self.run_levels.min(1 + count);
+    }
+    pub(super) fn has_proxy(&self) -> bool {
+        self.shadow_proxy.is_some()
+    }
+    pub(super) fn effective_lod(
+        &self,
+        level: usize,
+        layer: usize,
+        hold_replacement: bool,
+    ) -> usize {
+        if layer == 2 && self.has_proxy() {
+            return 4;
+        }
+        let max = self.lods.iter().flatten().count();
+        let cap = if hold_replacement && max > 0 {
+            max - 1
+        } else {
+            max
+        };
+        level.min(cap)
     }
 
     pub(super) fn lod_count(&self) -> usize {
-        1 + self.lods[..2].iter().flatten().count()
+        self.run_levels
     }
 
     pub(super) fn lod_mesh_offsets<'a>(
@@ -538,11 +714,7 @@ impl DrawCommand {
         scene: &'a Scene<'a>,
         level: usize,
     ) -> (&'a std::sync::Arc<nara_asset::model::MeshAsset>, u32, i32) {
-        if let Some((_, key)) = level
-            .checked_sub(1)
-            .and_then(|i| self.lods.get(i))
-            .and_then(Option::as_ref)
-        {
+        if let Some((_, key)) = self.geometry(level) {
             (&key.0, 0, 0)
         } else {
             let offsets = match &self.mesh {
@@ -564,14 +736,17 @@ impl DrawCommand {
         level: usize,
         indirect: Option<bool>,
     ) -> bool {
-        self.bind_pipeline(state, pass, indirect.unwrap_or(false));
+        let Some(bindings) = self.bindings(level) else {
+            return false;
+        };
+        bindings.bind_pipeline(state, pass, indirect.unwrap_or(false));
         if let Some(streams) = &self.streams {
             state.clear_indirect_slots(pass);
             streams.bind(pass);
         }
         if level != 0 {
             state.page = None;
-            let Some(Some((mesh, _))) = self.lods.get(level - 1) else {
+            let Some((mesh, _)) = self.geometry(level) else {
                 return false;
             };
             bind_indirect_mesh(state, pass, mesh);
@@ -600,24 +775,30 @@ impl DrawCommand {
     }
 
     pub(super) fn unbind_aux(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some()) {
+        if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some())
+            || self
+                .lods
+                .iter()
+                .flatten()
+                .any(|lod| lod.geometry.0.aux_buffer.is_some())
+        {
             pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, None);
         }
     }
 
-    pub(super) fn draw_bound_lod(
-        &self,
-        state: &mut DrawState<'_>,
+    pub(super) fn draw_bound_lod<'a>(
+        &'a self,
+        state: &mut DrawState<'a>,
         pass: &mut wgpu::RenderPass<'_>,
         scene: &Scene,
         instances: Range<u32>,
         level: usize,
     ) -> usize {
-        state.clear_indirect_slots(pass);
+        let instances = self.direct_shadow_range(state, pass, level, instances);
         let key = if level == 0 {
             &scene.instances.draws[self.index].mesh
         } else {
-            let Some(Some((_, key))) = self.lods.get(level - 1) else {
+            let Some((_, key)) = self.geometry(level) else {
                 return 0;
             };
             key
@@ -638,12 +819,30 @@ impl DrawCommand {
         record: ViewRecord<'a>,
         batch: &DrawBatch,
         recovery: bool,
-    ) -> usize {
+        views: &super::frame::PbrViewGroups,
+    ) -> GpuResult<usize> {
+        if let Some(cpu) = &self.cpu {
+            return cpu.draw(
+                self,
+                state,
+                pass,
+                &record.scene.instances.draws[self.index].mesh.0,
+                views,
+            );
+        }
         let Some((indirect, _)) = record.indirect.zip(batch.indirect) else {
-            return self.draw(state, pass, record.scene, batch.instances.clone());
+            let Some(view_key) = self.view(0) else {
+                return Ok(0);
+            };
+            state.bind_view(pass, views, view_key)?;
+            return Ok(self.draw(state, pass, record.scene, batch.instances.clone()));
         };
         let mut draws = 0;
         for level in 0..self.lod_count() {
+            let Some(view_key) = self.view(level) else {
+                continue;
+            };
+            state.bind_view(pass, views, view_key)?;
             if self.bind_mesh_level(state, pass, level, Some(indirect.clear_custom_group)) {
                 draws += indirect.draw_run(
                     state,
@@ -655,9 +854,11 @@ impl DrawCommand {
             }
         }
         self.unbind_aux(pass);
-        draws
+        Ok(draws)
     }
+}
 
+impl LevelBindings {
     fn bind_pipeline<'a>(
         &'a self,
         state: &mut DrawState<'a>,

@@ -120,11 +120,13 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
     multi.displacement_margin = 1.25;
     multi.lods = vec![
         MultiMeshLod3d {
+            material: None,
             mesh: AssetSlot::inline(middle),
             min_distance: 14.0,
             max_screen_fraction: Some(0.75),
         },
         MultiMeshLod3d {
+            material: None,
             mesh: AssetSlot::inline(far),
             min_distance: 34.0,
             max_screen_fraction: Some(0.75),
@@ -264,4 +266,284 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
         5,
     );
     renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn four_lod_material_and_terminal_fade_match_direct_and_indirect() {
+    let gpu = crate::request_gpu();
+    let image = image_target(96, 96).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let view = full_view(image, camera, Mat4::IDENTITY);
+    let plain = quad(Vec2::splat(0.75)).0;
+    let mesh = plain
+        .inline_asset()
+        .unwrap()
+        .as_ref()
+        .clone()
+        .with_aux(Some(vec![MeshAuxVertex::default(); 4]))
+        .unwrap();
+    let base = Arc::new(mesh);
+    let green = unlit(Color::rgb(0., 1., 0.), AlphaMode::Opaque);
+    let levels = [1., 2., 3.].map(|min_distance| MultiMeshLod3d {
+        mesh: if min_distance == 3. {
+            plain.clone()
+        } else {
+            base.clone().into()
+        },
+        material: (min_distance == 3.).then(|| green.0.clone()),
+        min_distance,
+        max_screen_fraction: None,
+    });
+    let shader = ShaderMaterial3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.,0.,0.); }",
+    )
+    .unwrap();
+    let records = |d| {
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::NEG_Z * d),
+            ..Default::default()
+        }])
+        .unwrap()
+    };
+    let multi = MultiMesh3d::from_mesh(base, records(4.))
+        .with_lods(levels)
+        .with_max_distance(5.)
+        .with_lod_transition_width(1.);
+    let host = world
+        .spawn((
+            multi,
+            shader,
+            unlit(Color::rgb(1., 0., 0.), AlphaMode::Opaque),
+        ))
+        .id();
+    propagate_scene(&mut world);
+    for mode in [GpuDrivenMode::CpuDirect, GpuDrivenMode::Indirect] {
+        let mut renderer = renderer(&gpu, Gpu3dPass::default());
+        world.insert_resource(GpuDrivenConfig::new(mode));
+        for (d, min, max) in [
+            (4., 5000, 5500),
+            (4.5, 5000, 5500),
+            (5., 2400, 2800),
+            (5.5, 0, 0),
+        ] {
+            world.get_mut::<MultiMesh3d>(host).unwrap().instances = records(d);
+            let mut green = 0;
+            for _ in 0..3 {
+                let packet = single_target(image, [view]);
+                let (output, _) = renderer
+                    .render_to_image(&world, &RenderInput::capture(&world, packet))
+                    .unwrap();
+                green = readback
+                    .read(&gpu, &output)
+                    .iter()
+                    .filter(|p| p[1] > 200 && p[0] < 20)
+                    .count();
+                renderer.check_errors().unwrap();
+            }
+            assert!(
+                (min..=max).contains(&green),
+                "{mode:?} distance {d} green pixels {green}"
+            );
+        }
+        // A terminal cutoff also drives compaction without any additional geometry.
+        let levels = std::mem::take(&mut world.get_mut::<MultiMesh3d>(host).unwrap().lods);
+        for (distance, width, min, max) in [
+            (4.5, 1., 5184, 5184),
+            (5., 1., 2400, 2800),
+            (5.5, 1., 0, 0),
+            (5., 0., 0, 0),
+        ] {
+            world.increment_change_tick();
+            {
+                let mut multi = world.get_mut::<MultiMesh3d>(host).unwrap();
+                multi.instances = records(distance);
+                multi.lod_transition_width = width;
+            }
+            let packet = single_target(image, [view]);
+            let (output, _) = renderer
+                .render_to_image(&world, &RenderInput::capture(&world, packet))
+                .unwrap();
+            let red = readback
+                .read(&gpu, &output)
+                .iter()
+                .filter(|p| p[0] > 200 && p[1] < 20)
+                .count();
+            renderer.check_errors().unwrap();
+            assert!(
+                (min..=max).contains(&red),
+                "{mode:?} standalone {distance} width {width} red pixels {red}"
+            );
+        }
+        let mut multi = world.get_mut::<MultiMesh3d>(host).unwrap();
+        multi.lods = levels;
+        multi.lod_transition_width = 1.;
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn decal_exclusions_render_multimesh_lod_without_slot1_panic() {
+    use nara_render_data_3d::NotDecalReceiver;
+    use nara_vfx_3d::{Decal3d, DecalCoverage3d, install_vfx_3d};
+
+    let gpu = crate::request_gpu();
+    let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let view = full_view(image, camera, Mat4::IDENTITY);
+    let mesh = Arc::clone(quad(Vec2::splat(1.2)).0.inline_asset().unwrap());
+    let lod1_mat = unlit(Color::rgb(0.0, 0.2, 0.9), AlphaMode::Opaque);
+    let multi = MultiMesh3d::from_mesh(
+        Arc::clone(&mesh),
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::NEG_Z * 3.0),
+            ..Default::default()
+        }])
+        .unwrap(),
+    )
+    .with_lods([MultiMeshLod3d {
+        mesh: mesh.into(),
+        material: Some(lod1_mat.0.clone()),
+        min_distance: 2.0,
+        max_screen_fraction: None,
+    }])
+    .with_max_distance(10.0);
+    world.spawn((
+        multi,
+        NotDecalReceiver,
+        unlit(Color::WHITE, AlphaMode::Opaque),
+    ));
+    world.spawn((
+        Decal3d {
+            half_extents: Vec3::new(1.5, 1.5, 0.5),
+            color: Color::rgb(1.0, 0.0, 0.0),
+            coverage: DecalCoverage3d::Box { feather: 0.0 },
+            order: 0,
+            ..Default::default()
+        },
+        Transform::from_translation(Vec3::NEG_Z * 3.0),
+    ));
+    propagate_scene(&mut world);
+    for mode in [GpuDrivenMode::CpuDirect, GpuDrivenMode::Indirect] {
+        world.insert_resource(GpuDrivenConfig::new(mode));
+        let mut pass = Gpu3dPass::default();
+        install_vfx_3d(&mut pass);
+        let mut renderer = renderer(&gpu, pass);
+        let packet = single_target(image, [view]);
+        let (output, _) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        renderer.check_errors().unwrap();
+        let pixels = readback.read(&gpu, &output);
+        let center = raster_pixel(&pixels, image.extent(), 32, 32);
+        // Excluded from red decal -> must remain blue (LOD1) with low red channel.
+        assert!(
+            center[2] > 150 && center[0] < 40,
+            "{mode:?} center pixel {center:?} should be blue LOD1 without red decal"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn mtoon_outline_with_custom_impostor_lod_renders_cleanly() {
+    use nara_asset::model::{
+        MToonDescriptor, MToonOutlineWidthMode, Material3dAsset, Material3dDescriptor,
+        ShadingModel3d,
+    };
+    use nara_core::LinearRgb;
+
+    let gpu = crate::request_gpu();
+    let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let view = full_view(image, camera, Mat4::IDENTITY);
+    let mesh = Arc::clone(quad(Vec2::splat(0.8)).0.inline_asset().unwrap());
+
+    let mtoon_mat = StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::rgb(0.1, 0.8, 0.2),
+            shading_model: ShadingModel3d::MToon,
+            mtoon: Some(Box::new(MToonDescriptor {
+                outline_width_mode: MToonOutlineWidthMode::WorldCoordinates,
+                outline_width_factor: 0.05,
+                outline_color: LinearRgb::new(1.0, 0.0, 0.0),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    let pbr_non_mtoon_lod = unlit(Color::rgb(0.0, 0.2, 1.0), AlphaMode::Opaque);
+    let custom_lod0_shader = ShaderMaterial3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 0.8, 0.2); }",
+    )
+    .unwrap();
+    let instances = |d| {
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::NEG_Z * d),
+            ..Default::default()
+        }])
+        .unwrap()
+    };
+    // Host A: MToon outline on LOD0, non-MToon PBR on LOD1.
+    let host_a = world
+        .spawn((
+            MultiMesh3d::from_mesh(Arc::clone(&mesh), instances(2.0)).with_lods([MultiMeshLod3d {
+                mesh: Arc::clone(&mesh).into(),
+                material: Some(pbr_non_mtoon_lod.0.clone()),
+                min_distance: 4.0,
+                max_screen_fraction: None,
+            }]),
+            mtoon_mat.clone(),
+        ))
+        .id();
+    // Host B: Custom shader without MToon outline on LOD0, MToon outline on LOD1.
+    let host_b = world
+        .spawn((
+            MultiMesh3d::from_mesh(Arc::clone(&mesh), instances(2.0)).with_lods([MultiMeshLod3d {
+                mesh: mesh.into(),
+                material: Some(mtoon_mat.0.clone()),
+                min_distance: 4.0,
+                max_screen_fraction: None,
+            }]),
+            custom_lod0_shader,
+            unlit(Color::rgb(0.0, 0.8, 0.2), AlphaMode::Opaque),
+        ))
+        .id();
+    propagate_scene(&mut world);
+    for mode in [GpuDrivenMode::CpuDirect, GpuDrivenMode::Indirect] {
+        world.insert_resource(GpuDrivenConfig::new(mode));
+        let mut renderer = renderer(&gpu, Gpu3dPass::default());
+        for d in [2.0_f32, 5.0] {
+            world.increment_change_tick();
+            world.get_mut::<MultiMesh3d>(host_a).unwrap().instances = instances(d);
+            world.get_mut::<MultiMesh3d>(host_b).unwrap().instances =
+                MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(Vec3::new(0.9, 0.0, -d)),
+                    ..Default::default()
+                }])
+                .unwrap();
+            let packet = single_target(image, [view]);
+            let (output, _) = renderer
+                .render_to_image(&world, &RenderInput::capture(&world, packet))
+                .unwrap();
+            renderer.check_errors().unwrap();
+            let pixels = readback.read(&gpu, &output);
+            let center = raster_pixel(&pixels, image.extent(), 32, 32);
+            if d > 4.0 {
+                // Host A LOD1 is non-MToon blue; must render blue with zero MToon outline bleed.
+                assert!(
+                    center[2] > 150 && center[0] < 40,
+                    "{mode:?} far LOD1 pixel {center:?} should be clean blue"
+                );
+            }
+        }
+    }
 }

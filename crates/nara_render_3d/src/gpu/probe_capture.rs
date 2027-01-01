@@ -392,16 +392,19 @@ impl DeviceData {
                 self.commands.push(command);
             }
             let mut views = PbrViewGroups::default();
-            views.prepare(self.commands.iter().map(|command| command.view), |key| {
-                data.material_view(
-                    context,
-                    &self.pipelines,
-                    view,
-                    key,
-                    (self.empty_froxel_lut.as_ref(), None),
-                    (Some(&lighting), None),
-                )
-            })?;
+            views.prepare(
+                self.commands.iter().flat_map(|command| command.views()),
+                |key| {
+                    data.material_view(
+                        context,
+                        &self.pipelines,
+                        view,
+                        key,
+                        (self.empty_froxel_lut.as_ref(), None),
+                        (Some(&lighting), None),
+                    )
+                },
+            )?;
             context.insert_debug_marker("3d.ibl.probe_capture");
             let mut pass = begin_raster_pass(
                 context,
@@ -420,11 +423,9 @@ impl DeviceData {
             pass.set_bind_group(1, data.geometry.as_ref(), &[]);
             let mut calls = 0;
             let mut state = crate::gpu::draw::DrawState::default();
-            let mut bound_view = None;
             for (command, batch) in self.commands.iter().zip(face.batches) {
-                if bound_view != Some(command.view) {
-                    pass.set_bind_group(0, views.get(command.view)?, &[]);
-                    bound_view = Some(command.view);
+                if let Some(view_key) = command.view(0) {
+                    state.bind_view(&mut pass, &views, view_key)?;
                 }
                 calls += command.draw(&mut state, &mut pass, scene, batch.instances);
             }

@@ -81,17 +81,41 @@ pub(super) fn dense_instance_bounds(
     )
 }
 
+fn image_demand(
+    image: &nara_asset::image::ImageAsset,
+    pinned: bool,
+    scale: f32,
+    screen_px: f32,
+) -> ImageMipDemand {
+    let hash = image.content_hash();
+    if pinned || image.mip_level_count() <= 1 {
+        return ImageMipDemand::pinned(hash);
+    }
+    let extent = image.extent();
+    let pixels = extent.width.max(extent.height) as f32 * scale;
+    let lod = (pixels / screen_px).max(1.0).log2();
+    let priority = screen_px.clamp(1.0, 65_535.0) as u32;
+    ImageMipDemand::from_lod(hash, lod, image.mip_level_count() - 1, priority)
+}
+
 pub(super) fn record_draw_mip_demands(
     draw: &Draw,
     dense_bounds: Option<&[crate::gpu::gpu_driven::InstanceBounds]>,
     cull: &RelativeViewCull,
     material: &Material,
     camera_forward: Vec3,
-    viewport: [f32; 2],
+    (viewport, min_distance): ([f32; 2], f32),
     demands: &mut HashMap<ImageContentHash, ImageMipDemand>,
 ) {
     let fallback_px = viewport[0].max(viewport[1]).max(1.0);
-    let extent = |bounds| projected_screen_extent_px(bounds, cull.clip, viewport);
+    // A near instance of the high-detail mesh must not pin the atlas of the distant instances.
+    let extent = |bounds: Aabb3d| {
+        if min_distance > 0. && bounds.center().length() < min_distance {
+            0.
+        } else {
+            projected_screen_extent_px(bounds, cull.clip, viewport)
+        }
+    };
     let dense_px = dense_bounds
         .into_iter()
         .flatten()
@@ -111,23 +135,18 @@ pub(super) fn record_draw_mip_demands(
             }
         })
         .fold(0.0, f32::max);
-    let screen_px = if dense_px > 0.0 {
+    let screen_px = if dense_bounds.is_some() {
         dense_px
     } else {
         draw.effective_bounds(cull, camera_forward)
             .map_or(fallback_px, extent)
     };
+    if screen_px == 0. {
+        return;
+    }
     let mut request = |image: &nara_asset::image::ImageAsset, pinned, scale: f32| {
         let hash = image.content_hash();
-        let demand = if pinned || image.mip_level_count() <= 1 {
-            ImageMipDemand::pinned(hash)
-        } else {
-            let extent = image.extent();
-            let pixels = extent.width.max(extent.height) as f32 * scale;
-            let lod = (pixels / screen_px).max(1.0).log2();
-            let priority = screen_px.clamp(1.0, 65_535.0) as u32;
-            ImageMipDemand::from_lod(hash, lod, image.mip_level_count() - 1, priority)
-        };
+        let demand = image_demand(image, pinned, scale, screen_px);
         demands
             .entry(hash)
             .and_modify(|d| *d = d.merge(demand))
@@ -146,12 +165,18 @@ pub(super) fn record_draw_mip_demands(
         request(image, pinned, material_slot_uv_scale(material, slot_index));
     }
     if let Some(custom) = material.custom.as_ref() {
+        let scale = material
+            .source
+            .as_ref()
+            .and_then(|m| m.descriptor().custom_shader.as_deref())
+            .and_then(nara_pbr_shader::OctahedralImpostorParameters::from_binding)
+            .map_or(1., |layout| (layout.grid_size as f32).recip());
         for entry in custom.resource_layout().bindings() {
             let Some(resource) = custom.resource(entry.binding) else {
                 continue;
             };
             let mut push_custom = |image: &nara_asset::image::ImageAsset| {
-                request(image, custom_base_only(custom, entry.binding), 1.0)
+                request(image, custom_base_only(custom, entry.binding), scale)
             };
             match resource {
                 crate::material::CustomResource::Texture { source, resident } => {

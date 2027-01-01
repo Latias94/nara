@@ -61,15 +61,16 @@ pub(super) struct PendingIndirectGroup {
 }
 
 pub(super) struct IndirectShadowGroup {
-    meshes: [Option<std::sync::Weak<nara_asset::model::MeshAsset>>; 4],
+    meshes: [Option<std::sync::Weak<nara_asset::model::MeshAsset>>; 5],
     offsets: (u32, i32),
     command: u32,
     lod_count: usize,
-    lod_commands: [u32; 4],
-    lod_submeshes: [u32; 4],
-    lod_slot_bases: [u32; 4],
+    lod_commands: [u32; 5],
+    lod_submeshes: [u32; 5],
+    lod_slot_bases: [u32; 5],
     instance_count: u32,
     is_static: bool,
+    is_replacement: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -331,7 +332,7 @@ impl DeviceData {
             }
         }
         let mut views = PbrViewGroups::default();
-        views.prepare(self.commands.iter().map(|c| c.view), |key| {
+        views.prepare(self.commands.iter().flat_map(|c| c.views()), |key| {
             record
                 .data
                 .camera_view(context.device, &self.pipelines, view.id, key)
@@ -484,7 +485,9 @@ impl DeviceData {
                                 i,
                                 bias,
                                 filter,
-                                |id, lod| self.commands[id as usize].effective_lod(lod, i),
+                                |id, lod, hold| {
+                                    self.commands[id as usize].effective_lod(lod, i, hold)
+                                },
                             )
                             .count();
                             if let Some((args, _)) = indirect.zip(compact) {
@@ -510,7 +513,7 @@ impl DeviceData {
                         .iter()
                         .map(|command| {
                             std::array::from_fn(|lod| {
-                                (lod < command.lod_count() || (lod == 3 && command.has_proxy()))
+                                (lod < command.lod_count() || (lod == 4 && command.has_proxy()))
                                     .then(|| &**command.lod_mesh_offsets(record.scene, lod).0)
                             })
                         })

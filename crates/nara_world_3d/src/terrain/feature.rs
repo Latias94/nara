@@ -41,6 +41,7 @@ use super::{
 };
 use crate::{SurfaceAccumulation3d, SurfaceAccumulationOverrides3d};
 
+mod apron;
 mod clipmap;
 mod prepare;
 mod resources;
@@ -65,6 +66,12 @@ struct TerrainUniform {
     grid: [u32; 4],
     terrain: [f32; 4],
     slope: [f32; 4],
+    projection: [f32; 4],
+    macro_phase: [f32; 4],
+    cutout: [f32; 4],
+    edge_steps: [f32; 4],
+    edge_half: [f32; 4],
+    edge_camera: [f32; 4],
     rings: [[f32; 4]; MAX_RINGS],
     layers: [LayerUniform; MAX_LAYERS],
     texture_masks: [[u32; 4]; MAX_LAYERS / 4],
@@ -79,7 +86,7 @@ struct LayerUniform {
     color_roughness: [f32; 4],
     params: [f32; 4],
     receptivity_bias: [f32; 4],
-    projection: [f32; 4],
+    phase_cliff: [f32; 4],
 }
 
 #[repr(C)]
@@ -129,6 +136,7 @@ struct TerrainBinding {
 }
 
 struct TerrainDraw {
+    pipeline: wgpu::RenderPipeline,
     bindings: wgpu::BindGroup,
     uniform_offset: u32,
     index: wgpu::Buffer,
@@ -138,6 +146,8 @@ struct TerrainDraw {
 }
 
 struct PendingDraw {
+    pipeline: wgpu::RenderPipeline,
+    samples: Arc<[f32]>,
     surface_index: usize,
     uniform_offset: u32,
     quadrants: [u8; MAX_RINGS],
@@ -185,6 +195,7 @@ pub struct TerrainFeature3d {
     // Metadata publication and cascade planning both take &self.
     views: Mutex<HashMap<RenderViewId, TerrainView>>,
     snapshots: HashMap<Entity, TerrainSnapshot>,
+    geometry: HashMap<Entity, apron::TileGeometry>,
     snapshot_world: Option<WorldId>,
     warned_splats: HashSet<Entity>,
     textures: Vec<TerrainTextures>,
@@ -192,12 +203,10 @@ pub struct TerrainFeature3d {
     heightfield_buffers: SharedHeightfieldBuffers,
     gpu: Option<TerrainGpu>,
     submission: Option<NonZeroU64>,
-    pipeline: Option<wgpu::RenderPipeline>,
     lighting: Option<wgpu::BindGroup>,
     bytes: Vec<u8>,
     pending: Vec<PendingDraw>,
     draws: Vec<TerrainDraw>,
-    local_shadow_pipeline: Option<wgpu::RenderPipeline>,
     local_shadow_bytes: Vec<u8>,
     local_shadow_tiles: Vec<Range<usize>>,
     local_shadow_draws: Vec<TerrainDraw>,
@@ -215,12 +224,10 @@ impl TerrainFeature3d {
     fn clear_draws(&mut self) {
         self.pending.clear();
         self.draws.clear();
-        self.pipeline = None;
         self.lighting = None;
     }
 
     fn clear_local_shadows(&mut self) {
-        self.local_shadow_pipeline = None;
         self.local_shadow_bytes.clear();
         self.local_shadow_tiles.clear();
         self.local_shadow_draws.clear();
@@ -232,6 +239,7 @@ impl TerrainFeature3d {
             self.snapshot_world = Some(world.id());
             self.warned_splats.clear();
             self.snapshots.clear();
+            self.geometry.clear();
         }
         self.warned_splats
             .retain(|&entity| world.get::<Terrain3d>(entity).is_some());
@@ -421,6 +429,12 @@ impl RenderFeature3d for TerrainFeature3d {
             .first()
             .and_then(|frame| frame.presentation_stamp().submission_id);
 
+        apron::refresh(
+            world,
+            &mut self.geometry,
+            &self.extraction.surfaces,
+            frames.first().map_or([0.; 3], |f| f.world_origin_offset()),
+        );
         self.textures.clear();
         self.textures.extend(
             self.extraction.surfaces.iter().map(|surface| {
@@ -480,11 +494,10 @@ impl RenderFeature3d for TerrainFeature3d {
         let Some(mask) = self.extraction.view_layers.get(&view.id) else {
             return;
         };
-        for surface in
-            self.extraction.surfaces.iter().filter(|surface| {
-                mask.sees(surface.entity, surface.component.settings.render_layers)
-            })
-        {
+        for surface in self.extraction.surfaces.iter().filter(|surface| {
+            surface.component.settings.cast_shadows
+                && mask.sees(surface.entity, surface.component.settings.render_layers)
+        }) {
             if let Some(bounds) = terrain_bounds(surface)
                 .and_then(|bounds| bounds.transformed(surface.world_from_local))
             {
@@ -560,15 +573,8 @@ impl RenderFeature3d for TerrainFeature3d {
         let Some(range) = self.local_shadow_tiles.get(tile.tile_index()).cloned() else {
             return Ok(());
         };
-        if let Some(pipeline) = &self.local_shadow_pipeline
-            && !range.is_empty()
-        {
-            pass.set_pipeline(pipeline);
-            for draw in &self.local_shadow_draws[range] {
-                pass.set_bind_group(0, &draw.bindings, &[draw.uniform_offset]);
-                pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                draw.ranges(|indices, levels| pass.draw_indexed(indices, 0, levels));
-            }
+        for draw in &self.local_shadow_draws[range] {
+            draw.record(pass);
         }
         Ok(())
     }
@@ -655,6 +661,20 @@ impl TerrainFeature3d {
         let mut hash = DefaultHasher::new();
         for (index, tiles) in visible {
             let surface = &self.extraction.surfaces[*index];
+            let settings = &surface.component.settings;
+            if !settings.cast_shadows {
+                continue;
+            }
+            settings.cast_shadows.hash(&mut hash);
+            let geometry = &self.geometry[&surface.entity];
+            geometry.revision.hash(&mut hash);
+            settings
+                .vista_cutout_rect
+                .map(|rect| [rect.min_x, rect.min_z, rect.max_x, rect.max_z].map(f64::to_bits))
+                .hash(&mut hash);
+            if settings.vista_cutout_rect.is_some() {
+                geometry.anchor.map(f64::to_bits).hash(&mut hash);
+            }
             let Some(bounds) = terrain_bounds(surface)
                 .and_then(|bounds| bounds.transformed(surface.world_from_local))
             else {
@@ -787,6 +807,30 @@ fn cascade_revision_tracks_snow_displacement_and_terrain_geometry() {
     feature.extract(&world, &[&frame]);
     feature.publish_view_metadata(view, &mut metadata);
     assert_ne!(bare, revision(&feature));
+    let solid = revision(&feature);
+    world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .vista_cutout_rect = Some(nara_render_data_3d::WorldRectXz3d {
+        min_x: -0.5,
+        min_z: -0.5,
+        max_x: 0.5,
+        max_z: 0.5,
+    });
+    feature.extract(&world, &[&frame]);
+    assert_ne!(solid, revision(&feature));
+    world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .cast_shadows = false;
+    feature.extract(&world, &[&frame]);
+    assert_eq!(
+        feature.cascade_stability(view.id, Vec3::ZERO, Mat4::IDENTITY),
+        ShadowStability::Inactive
+    );
+    feature.shadow_caster_bounds(view, &mut |_| panic!("disabled caster"));
 }
 
 #[test]

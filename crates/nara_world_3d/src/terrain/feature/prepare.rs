@@ -86,16 +86,13 @@ impl TerrainFeature3d {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if let Some(pipeline) = &self.pipeline {
+        if !self.draws.is_empty() {
             pass.insert_debug_marker("world.terrain");
-            pass.set_pipeline(pipeline);
             if let Some(lighting) = &self.lighting {
                 pass.set_bind_group(1, lighting, &[]);
             }
             for draw in &self.draws {
-                pass.set_bind_group(0, &draw.bindings, &[draw.uniform_offset]);
-                pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                draw.ranges(|indices, levels| pass.draw_indexed(indices, 0, levels));
+                draw.record(pass);
             }
         }
         Ok(())
@@ -131,11 +128,19 @@ impl TerrainFeature3d {
         if surfaces.is_empty() {
             return Ok(());
         }
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|state| !state.pipeline.resident(key.with_lighting(shade)))
-        {
+        let needs_admit = self.gpu.as_ref().is_none_or(|state| {
+            surfaces.iter().any(|(index, _)| {
+                let surface = &self.extraction.surfaces[*index];
+                if key.is_shadow() && !surface.component.settings.cast_shadows {
+                    return false;
+                }
+                let variant = key
+                    .with_lighting(shade)
+                    .with_depth_coverage(surface.component.settings.vista_cutout_rect.is_some());
+                !state.pipeline.resident(variant)
+            })
+        });
+        if needs_admit {
             resources::admit(gpu, key, shade)?;
         }
         let state = self
@@ -151,51 +156,17 @@ impl TerrainFeature3d {
             .get::<SurfaceAccumulation3d>()
             .copied()
             .unwrap_or_default();
-        let origin = gpu.frame_packet().world_origin_offset();
         let alignment = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
         let view_uniform = ViewUniform::new(
             view,
             view.raster_relative_world_to_clip,
             board.get::<nara_render_3d::ProjectedLightMask>().copied(),
         );
-        for (index, tiles) in surfaces {
-            let index = *index;
-            let surface = &self.extraction.surfaces[index];
-            let texture_request = shade.then(|| {
-                (
-                    &self.textures[index],
-                    surface.component.material_layers(),
-                    terrain_pixels_per_local_unit(view, surface),
-                )
-            });
-            let (textures, texture_masks) = state.textures.views(gpu, texture_request)?;
-            let uniform = TerrainUniform::build(
-                view,
-                view_uniform,
-                surface,
-                tiles,
-                texture_masks,
-                origin,
-                accumulation,
-                settings,
-                self.overrides[index],
-            );
-            let offset = self.bytes.len().next_multiple_of(alignment);
-            self.bytes.resize(offset, 0);
-            self.bytes.extend_from_slice(bytemuck::bytes_of(&uniform));
-            self.pending.push(PendingDraw {
-                surface_index: index,
-                uniform_offset: u32::try_from(offset)
-                    .map_err(|_| WgpuRenderError::Capacity("terrain uniforms"))?,
-                quadrants: tiles.quadrants,
-                textures,
-            });
-        }
-        let uniforms = state.upload_uniforms(gpu, &self.bytes)?;
         let scene_lighting = if shade {
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
             Some(
                 gpu.scene_lighting_layout()
+                    .cloned()
                     .ok_or(WgpuRenderError::InvalidTarget(
                         "TerrainFeature3d requires the scene lighting layout",
                     ))?,
@@ -203,12 +174,59 @@ impl TerrainFeature3d {
         } else {
             None
         };
-        self.pipeline = Some(state.pipeline.pipeline_with_scene_lighting(
-            gpu.device(),
-            TERRAIN_LABEL,
-            key,
-            scene_lighting,
-        ));
+        for (index, tiles) in surfaces {
+            let index = *index;
+            let surface = &self.extraction.surfaces[index];
+            if key.is_shadow() && !surface.component.settings.cast_shadows {
+                continue;
+            }
+            let texture_request = shade.then(|| {
+                (
+                    &self.textures[index],
+                    surface.component.as_ref(),
+                    terrain_pixels_per_local_unit(view, surface),
+                )
+            });
+            let (textures, texture_masks) = state.textures.views(gpu, texture_request)?;
+            let geometry = &self.geometry[&surface.entity];
+            let uniform = TerrainUniform::build(
+                view,
+                view_uniform,
+                surface,
+                tiles,
+                texture_masks,
+                geometry,
+                AccumulationUniform::new(
+                    accumulation,
+                    settings,
+                    self.overrides[index],
+                    geometry.anchor,
+                ),
+            );
+            let offset = self.bytes.len().next_multiple_of(alignment);
+            self.bytes.resize(offset, 0);
+            self.bytes.extend_from_slice(bytemuck::bytes_of(&uniform));
+            let variant =
+                key.with_depth_coverage(surface.component.settings.vista_cutout_rect.is_some());
+            self.pending.push(PendingDraw {
+                pipeline: state.pipeline.pipeline_with_scene_lighting(
+                    gpu.device(),
+                    TERRAIN_LABEL,
+                    variant,
+                    scene_lighting.as_ref(),
+                ),
+                samples: geometry.samples(&surface.component),
+                surface_index: index,
+                uniform_offset: u32::try_from(offset)
+                    .map_err(|_| WgpuRenderError::Capacity("terrain uniforms"))?,
+                quadrants: tiles.quadrants,
+                textures,
+            });
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let uniforms = state.upload_uniforms(gpu, &self.bytes)?;
         for draw in self.pending.drain(..) {
             let (draw, _) = state.prepare_draw(
                 gpu,
@@ -238,13 +256,15 @@ impl TerrainFeature3d {
         };
         let frustum =
             SurfaceFrustum::relative(view.raster_relative_world_to_clip, view.raster_origin());
-        let mut surfaces = self
+        let surfaces = self
             .extraction
             .surfaces
             .iter()
             .enumerate()
             .filter_map(|(index, surface)| {
-                if !mask.sees(surface.entity, surface.component.settings.render_layers) {
+                if !surface.component.settings.cast_shadows
+                    || !mask.sees(surface.entity, surface.component.settings.render_layers)
+                {
                     return None;
                 }
                 let local_eye = surface.local_eye(view.raster_origin());
@@ -254,16 +274,19 @@ impl TerrainFeature3d {
                 let tiles = visible_tiles(surface, local_eye, frustum.as_ref())?;
                 Some((index, surface, tiles))
             })
-            .peekable();
-        if surfaces.peek().is_none() {
+            .collect::<Vec<_>>();
+        if surfaces.is_empty() {
             self.local_shadow_tiles.push(draw_start..draw_start);
             return Ok(());
         }
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|state| !state.pipeline.resident(key))
-        {
+        let needs_admit = self.gpu.as_ref().is_none_or(|state| {
+            surfaces.iter().any(|(_, surface, _)| {
+                let variant =
+                    key.with_depth_coverage(surface.component.settings.vista_cutout_rect.is_some());
+                !state.pipeline.resident(variant)
+            })
+        });
+        if needs_admit {
             resources::admit(gpu, key, false)?;
         }
         let state = self
@@ -279,7 +302,6 @@ impl TerrainFeature3d {
             .get::<SurfaceAccumulation3d>()
             .copied()
             .unwrap_or_default();
-        let origin = gpu.frame_packet().world_origin_offset();
         let alignment = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
         let view_uniform = ViewUniform::new(
             view,
@@ -290,22 +312,32 @@ impl TerrainFeature3d {
         self.pending.clear();
         for (index, surface, tiles) in surfaces {
             let (textures, texture_masks) = state.textures.views(gpu, None)?;
+            let geometry = &self.geometry[&surface.entity];
             let uniform = TerrainUniform::build(
                 view,
                 view_uniform,
                 surface,
                 &tiles,
                 texture_masks,
-                origin,
-                accumulation,
-                settings,
-                self.overrides[index],
+                geometry,
+                AccumulationUniform::new(
+                    accumulation,
+                    settings,
+                    self.overrides[index],
+                    geometry.anchor,
+                ),
             );
             let offset = self.local_shadow_bytes.len().next_multiple_of(alignment);
             self.local_shadow_bytes.resize(offset, 0);
             self.local_shadow_bytes
                 .extend_from_slice(bytemuck::bytes_of(&uniform));
+            let variant =
+                key.with_depth_coverage(surface.component.settings.vista_cutout_rect.is_some());
             self.pending.push(PendingDraw {
+                pipeline: state
+                    .pipeline
+                    .pipeline(gpu.device(), TERRAIN_LABEL, variant),
+                samples: geometry.samples(&surface.component),
                 surface_index: index,
                 uniform_offset: u32::try_from(offset)
                     .map_err(|_| WgpuRenderError::Capacity("terrain local shadow uniforms"))?,
@@ -325,8 +357,6 @@ impl TerrainFeature3d {
                 draw.bindings = state.bind(gpu.device(), key.clone());
             }
         }
-        self.local_shadow_pipeline =
-            Some(state.pipeline.pipeline(gpu.device(), TERRAIN_LABEL, key));
         for draw in self.pending.drain(..) {
             let (draw, key) = state.prepare_draw(
                 gpu,
@@ -370,7 +400,8 @@ impl TerrainGpu {
         let index_buffer = grid.indices.clone();
         let total_indices = grid.total_indices;
         let center_indices = grid.center_indices;
-        let (heights, mut splats) = heightfields.get(gpu, &terrain.heightfield)?;
+        let (heights, mut splats) =
+            heightfields.terrain_samples(gpu, &terrain.heightfield, &draw.samples)?;
         if let Some(source) = &terrain.settings.material_splat {
             splats = self.material_splat(gpu, heightfields, surface.entity, terrain, source)?;
         }
@@ -386,6 +417,7 @@ impl TerrainGpu {
 
         Ok((
             TerrainDraw {
+                pipeline: draw.pipeline,
                 bindings,
                 uniform_offset: draw.uniform_offset,
                 index: index_buffer,
@@ -395,5 +427,14 @@ impl TerrainGpu {
             },
             binding_key,
         ))
+    }
+}
+
+impl TerrainDraw {
+    pub(super) fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bindings, &[self.uniform_offset]);
+        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        self.ranges(|indices, levels| pass.draw_indexed(indices, 0, levels));
     }
 }

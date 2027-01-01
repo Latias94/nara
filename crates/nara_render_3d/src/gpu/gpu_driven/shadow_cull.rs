@@ -108,13 +108,16 @@ impl ShadowInstanceBounds {
     }
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::gpu) struct ShadowHostGroup {
     pub(in crate::gpu) lod_commands: [u32; 4],
     pub(in crate::gpu) lod_slot_bases: [u32; 4],
-    pub(in crate::gpu) lod_thresholds: [f32; 2],
+    pub(in crate::gpu) lod_thresholds: [f32; 3],
+    pub(in crate::gpu) max_lod_flags: u32,
     pub(in crate::gpu) proxy_command: u32,
+    pub(in crate::gpu) proxy_slot_base: u32,
+    pub(in crate::gpu) max_distance: f32,
     pub(in crate::gpu) proxy_padding: f32,
 }
 
@@ -126,6 +129,7 @@ pub(in crate::gpu) struct ShadowDrawTemplate {
     pub(in crate::gpu) base_vertex: i32,
     pub(in crate::gpu) submesh_count: u32,
     pub(in crate::gpu) slot_base: u32,
+    pub(in crate::gpu) surface_index_override: u32,
 }
 
 #[derive(Default)]

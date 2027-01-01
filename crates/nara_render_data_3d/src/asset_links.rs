@@ -44,6 +44,9 @@ impl SceneAssetLinks for MultiMesh3d {
             visit("material", material, NpakEntryKind::Material3d);
         }
         for lod in &self.lods {
+            if let Some(material) = lod.material.as_ref().and_then(AssetSlot::product_ref) {
+                visit("lods.material", material, NpakEntryKind::Material3d);
+            }
             if let Some(mesh) = lod.mesh.product_ref() {
                 visit("lods.mesh", mesh, Mesh);
             }
@@ -206,6 +209,7 @@ mod tests {
         );
         let multi = MultiMesh3d::new(a, Default::default())
             .with_lods([MultiMeshLod3d {
+                material: Some(a.into()),
                 mesh: b.into(),
                 min_distance: 4.,
                 max_screen_fraction: None,
@@ -215,6 +219,7 @@ mod tests {
             links(&multi),
             [
                 ("mesh", a, Mesh),
+                ("lods.material", a, NpakEntryKind::Material3d),
                 ("lods.mesh", b, Mesh),
                 ("shadow_proxy", c, Mesh)
             ]

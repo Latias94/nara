@@ -1006,6 +1006,7 @@ fn mtoon_indirect_outline_respects_gpu_culling_and_multimesh_lods() {
         .unwrap(),
     );
     multi.lods = vec![MultiMeshLod3d {
+        material: None,
         mesh: lod1.into(),
         min_distance: 4.0,
         max_screen_fraction: None,

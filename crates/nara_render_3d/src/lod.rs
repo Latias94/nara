@@ -114,11 +114,18 @@ fn hydrate_lod_products(
             .entity(entity)
             .get_ref::<LodGroup3d>()
             .map(|g| g.last_changed());
+        let allow_host_shader = world.get::<crate::ShaderMaterial3d>(entity).is_none();
         let levels = group.levels.clone();
         for level in &levels {
             prep.mesh(world, entity, &level.mesh);
             if let Some(slot) = &level.material {
-                crate::authored::request_material(&mut prep, world, entity, slot);
+                crate::authored::request_material(
+                    &mut prep,
+                    world,
+                    entity,
+                    slot,
+                    allow_host_shader,
+                );
             }
         }
         let levels = levels

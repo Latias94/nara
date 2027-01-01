@@ -268,7 +268,7 @@ fn mtoon_shade_lit(
     screen: vec4f,
     opaque_depth: bool,
 ) -> MToonLitResult {
-    let draw = draws[input.draw_index];
+    let draw = draws[input.draw_surface.x];
     let n = surface.world_normal;
     let geometric = geometric_normal(g);
     let lit_color = surface.base_color.rgb;

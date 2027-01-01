@@ -19,17 +19,25 @@ pub(super) fn record_indirect_shadow_groups<'a>(
             continue;
         }
         let draw = &commands[group.command as usize];
-        if bound_view != Some(draw.view) {
-            pass.set_bind_group(0, views.get(draw.view)?, &[offset]);
-            bound_view = Some(draw.view);
+        let level = run.level;
+        let Some(view_key) = draw.view(level) else {
+            continue;
+        };
+        if bound_view != Some(view_key) {
+            pass.set_bind_group(0, views.get(view_key)?, &[offset]);
+            bound_view = Some(view_key);
         }
-        let first_lod = min_lod_bias.min(group.lod_count - 1);
+        let cap = if group.is_replacement && group.lod_count >= 2 {
+            group.lod_count - 2
+        } else {
+            group.lod_count - 1
+        };
+        let first_lod = min_lod_bias.min(cap);
         let levels = if far && draw.has_proxy() {
-            3..4
+            4..5
         } else {
             first_lod..group.lod_count
         };
-        let level = run.level;
         if levels.contains(&level) {
             if !draw.bind_mesh_level(state, pass, level, Some(indirect.clear_custom_group)) {
                 continue;
@@ -44,7 +52,7 @@ pub(super) fn record_indirect_shadow_groups<'a>(
 pub(super) enum ShadowSource<'a> {
     Scene(&'a crate::gpu::Scene<'a>),
     #[cfg(not(target_family = "wasm"))]
-    Prepared(&'a [[Option<&'a nara_asset::model::MeshAsset>; 4]]),
+    Prepared(&'a [[Option<&'a nara_asset::model::MeshAsset>; 5]]),
 }
 
 pub(super) fn record_spans<'a>(
@@ -59,14 +67,20 @@ pub(super) fn record_spans<'a>(
     let mut bound_view = None;
     let mut bound = None;
     let mut draws = 0;
-    for (command, lod, slots) in layer_spans_filtered(spans, layer, bias, pass_static, |id, lod| {
-        commands[id as usize].effective_lod(lod, layer)
-    }) {
+    for (command, lod, slots) in
+        layer_spans_filtered(spans, layer, bias, pass_static, |id, lod, hold| {
+            commands[id as usize].effective_lod(lod, layer, hold)
+        })
+    {
         let draw = &commands[command as usize];
         if bound != Some((command, lod)) {
-            if bound_view != Some(draw.view) {
-                pass.set_bind_group(0, views.get(draw.view)?, &[offset]);
-                bound_view = Some(draw.view);
+            let Some(view_key) = draw.view(lod) else {
+                bound = None;
+                continue;
+            };
+            if bound_view != Some(view_key) {
+                pass.set_bind_group(0, views.get(view_key)?, &[offset]);
+                bound_view = Some(view_key);
             }
             if !draw.bind_mesh_level(state, pass, lod, None) {
                 bound = None;
@@ -80,7 +94,7 @@ pub(super) fn record_spans<'a>(
             }
             #[cfg(not(target_family = "wasm"))]
             ShadowSource::Prepared(meshes) => {
-                state.clear_indirect_slots(pass);
+                let slots = draw.direct_shadow_range(state, pass, lod, slots);
                 let mesh = meshes[command as usize][lod].expect("prepared shadow LOD");
                 for range in index_ranges(mesh) {
                     state.stats.direct_draw_calls += 1;

@@ -118,6 +118,11 @@ fn webgpu_core_froxel_layouts() {
     for shader in [FROXEL_LIGHT(), FROXEL_TEMPORAL_INTEGRATE(), FROXEL_APPLY()] {
         assert!(!assert_webgpu_core("Froxel", shader, false).is_empty());
     }
+    for (entry, counts) in assert_webgpu_core("apply", FROXEL_APPLY(), false) {
+        if entry.starts_with("apply/fs_") {
+            assert_eq!(counts, [2, 1, 0, 0, 1], "{entry}");
+        }
+    }
     let module = naga::front::wgsl::parse_str(FROXEL_INJECT()).unwrap();
     for (binding, bytes) in [
         (1, size_of::<GpuFogVolume>()),

@@ -25,7 +25,7 @@ fn command_capacity_fits_both_templates_and_active_indirect_regions() {
         ..Default::default()
     };
     for (layout, regions, max) in [
-        (CommandLayout::Raw, 2, 100),
+        (CommandLayout::Raw, 2, 80),
         (CommandLayout::BatchCounts, 4, 80),
         (CommandLayout::RunCounts, 6, 53),
     ] {
@@ -71,5 +71,61 @@ fn multi_draw_flag_is_independent_of_hiz_and_lod_history() {
         nara_render_core::ComputeBindingKind::UniformBuffer {
             min_size: size_of::<Params>() as u32
         }
+    );
+}
+
+#[test]
+fn storage_array_layout_matches_every_rust_offset() {
+    use std::mem::offset_of;
+    let expected = [
+        0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 72, 76,
+    ];
+    assert_eq!(size_of::<DrawTemplate>(), 80);
+    assert_eq!(
+        [
+            offset_of!(DrawTemplate, index_count),
+            offset_of!(DrawTemplate, first_index),
+            offset_of!(DrawTemplate, base_vertex),
+            offset_of!(DrawTemplate, bounds_base),
+            offset_of!(DrawTemplate, slot_base),
+            offset_of!(DrawTemplate, instance_count),
+            offset_of!(DrawTemplate, submesh_count),
+            offset_of!(DrawTemplate, view_instance_base),
+            offset_of!(DrawTemplate, lod_level),
+            offset_of!(DrawTemplate, lod_count),
+            offset_of!(DrawTemplate, lod_hysteresis),
+            offset_of!(DrawTemplate, lod_transition_width),
+            offset_of!(DrawTemplate, lod1_transition),
+            offset_of!(DrawTemplate, lod2_transition),
+            offset_of!(DrawTemplate, lod3_transition),
+            offset_of!(DrawTemplate, max_distance),
+            offset_of!(DrawTemplate, surface_index_override)
+        ],
+        expected
+    );
+    let module = naga::front::wgsl::parse_str(crate::shader::builtin::culling::PBR_CULL()).unwrap();
+    let (_, var) = module
+        .global_variables
+        .iter()
+        .find(|(_, v)| {
+            v.binding
+                .as_ref()
+                .is_some_and(|b| b.group == 0 && b.binding == 2)
+        })
+        .unwrap();
+    let naga::TypeInner::Array { base, stride, .. } = module.types[var.ty].inner else {
+        panic!("storage array")
+    };
+    assert_eq!(stride, 80);
+    let naga::TypeInner::Struct { members, span } = &module.types[base].inner else {
+        panic!("storage struct")
+    };
+    assert_eq!(*span, stride);
+    assert_eq!(
+        members
+            .iter()
+            .map(|m| m.offset as usize)
+            .collect::<Vec<_>>(),
+        expected
     );
 }

@@ -473,7 +473,7 @@ impl DeviceData {
             context,
             &self.pipelines,
             record,
-            self.commands.iter().map(|command| command.view),
+            self.commands.iter().flat_map(|command| command.views()),
         )?;
         if let Some((features, view, graph, metadata)) = &mut features {
             let layout = view
@@ -550,7 +550,6 @@ impl DeviceData {
         let mut previous_mask = None;
         pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
         let mut state = crate::gpu::draw::DrawState::resume(record);
-        let mut bound_view = None;
         let mut last_batch = None;
         let mut vfx_flushed = false;
         for command in &self.commands {
@@ -586,14 +585,19 @@ impl DeviceData {
                     draws += vfx.draw_before(&mut pass, cursor);
                     // External encoders may change bindings even when they emit no draws.
                     pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
-                    bound_view = None;
                 }
             }
-            if bound_view != Some(command.view) {
-                pass.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
-                bound_view = Some(command.view);
+            if let Some(view_key) = command.view(0) {
+                state.bind_view(&mut pass, &bindings.groups, view_key)?;
             }
-            draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
+            draws += command.draw_batch(
+                &mut state,
+                &mut pass,
+                record,
+                batch,
+                false,
+                &bindings.groups,
+            )?;
         }
         state.finish(&mut pass, record);
         if !vfx_flushed

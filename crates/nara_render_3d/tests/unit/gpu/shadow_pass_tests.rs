@@ -137,7 +137,34 @@ fn static_direct_lod_splits_staggered_reanchored_cascades_per_layer() {
     }
     for (layer, expected_lod) in [(0, 0), (1, 1), (2, 2)] {
         let collected: Vec<_> =
-            layer_spans_filtered(&spans, layer, false, Some(true), |_, l| l).collect();
+            layer_spans_filtered(&spans, layer, false, Some(true), |_, l, _| l).collect();
         assert_eq!(collected, vec![(0, expected_lod, 0..2)]);
     }
+}
+
+#[test]
+fn replacement_hold_caps_cascade_bias_below_terminal_lod() {
+    let spans = [
+        ShadowCommand {
+            command: 0,
+            visible_in: 0b111,
+            // Near instance: companion still casts, so hold_replacement keeps cascade bias
+            // below the terminal impostor LOD (level 2).
+            base_lod: pack_span_lod_with_hold(0, false, true),
+            slots: 0..1,
+        },
+        ShadowCommand {
+            command: 0,
+            visible_in: 0b111,
+            // Far instance: companion stopped casting, so terminal impostor LOD (level 2) casts.
+            base_lod: pack_span_lod_with_hold(2, false, false),
+            slots: 1..2,
+        },
+    ];
+    let effective = |_, lod: usize, hold: bool| {
+        let max = 2usize;
+        lod.min(if hold { max - 1 } else { max })
+    };
+    let cascade2: Vec<_> = layer_spans_filtered(&spans, 2, true, None, effective).collect();
+    assert_eq!(cascade2, vec![(0, 1, 0..1), (0, 2, 1..2)]);
 }

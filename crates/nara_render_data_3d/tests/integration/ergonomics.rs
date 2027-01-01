@@ -99,6 +99,7 @@ fn mesh_builders_use_renderer_markers_and_preserve_lod_validation() {
     assert!(entity.contains::<NotShadowReceiver>());
     assert!(!entity.contains::<NotShadowCaster>());
     let lod = MultiMeshLod3d {
+        material: None,
         mesh: product.into(),
         min_distance: 12.,
         max_screen_fraction: None,

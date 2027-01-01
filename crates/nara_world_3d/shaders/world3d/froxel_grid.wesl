@@ -1,5 +1,13 @@
 import package::pbr::froxel_lut::{nara_surface_depth_slice, nara_surface_slice_depth};
 
+import package::pbr::atmosphere::{AtmosphereParams, Scattering, atmosphere_diffuse};
+import package::pbr::view_lighting::hemisphere_radiance;
+
+struct AerialMedium {
+    extinction: vec4f, // Rayleigh RGB and Mie per metre.
+    horizon: vec4f, // Angular thresholds, strength and axial froxel limit.
+}
+
 struct FogParameters {
     clip_to_relative: mat4x4f,
     relative_to_prev_clip: mat4x4f,
@@ -18,9 +26,35 @@ struct FogParameters {
     temporal: vec4f, // Current and previous jitter, history weight, atlas columns.
     cloud_bounds: vec4f,
     cloud_direction: vec4f,
+    atmosphere: AtmosphereParams,
+    aerial: AerialMedium,
+    sky_flags: vec4f, // Atmospheric background, aerial enabled, sky intensity, reserved.
+
 }
 
 const HALF_FLOAT_MAX: f32 = 65504.0;
+
+// The blend target only has scalar opacity. Use photopic extinction throughout.
+fn aerial_transmission(medium: AerialMedium, direction: vec3f, ds: f32) -> f32 {
+    let sigma = dot(medium.extinction.rgb, vec3f(0.2126, 0.7152, 0.0722)) + medium.extinction.w;
+    if sigma <= 0.0 || ds <= 0.0 { return 1.0; }
+    let h = medium.horizon;
+    let haze = h.z * (1.0 - smoothstep(h.x, h.y, abs(direction.y)));
+    return exp(-sigma * ds * (1.0 + haze));
+}
+
+fn aerial_sky(fog: FogParameters, direction: vec3f) -> vec3f {
+    let intensity = min(max(fog.sky_flags.z, 0.0), HALF_FLOAT_MAX);
+    if fog.sky_flags.x == 0.0 {
+        return min(hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction) * intensity, vec3f(HALF_FLOAT_MAX));
+    }
+    let sky = fog.atmosphere;
+    let scatter = Scattering(sky.rayleigh_mie.xyz,
+        sky.rayleigh_mie.w * sky.ground_turbidity.w * (1.0 + sky.appearance.y),
+        sky.ozone_anisotropy.xyz, sky.ozone_anisotropy.w);
+    let moon_fraction = 0.5 * (1.0 - cos(6.28318530718 * sky.appearance.x));
+    return min(atmosphere_diffuse(direction, sky, scatter, moon_fraction) * exp2(sky.appearance.w) * intensity, vec3f(HALF_FLOAT_MAX));
+}
 
 struct FogRay {
     base: vec3f,

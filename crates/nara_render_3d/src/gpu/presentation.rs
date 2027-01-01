@@ -15,7 +15,7 @@ type TargetStamp = (RenderTarget, RenderPresentationStamp);
 
 #[derive(Default)]
 pub(super) struct MeshPresentation {
-    enabled: bool,
+    pub(super) enabled: bool,
     markers: CachedQuery<(Entity, &'static Pickable3d)>,
     pickable: EntityHashMap<PresentedMeshPick3d>,
     recorded: HashMap<TargetStamp, ViewDraws>,
@@ -63,8 +63,8 @@ impl MeshPresentation {
             batches.viewport.physical_height as f32,
         ];
 
-        let projection_scale = clip.row(1).truncate().length() * 0.5;
-        let draws = batches.mesh_slots(indices).filter_map(|(slot, indirect)| {
+        let mut draws = Vec::new();
+        for (slot, indirect) in batches.mesh_slots(indices) {
             let draw = &instances.draws[slot];
             // Indirect draws may have deferred this test to the GPU.
             let bounds = draw.effective_bounds(cull, batches.camera.forward);
@@ -73,45 +73,50 @@ impl MeshPresentation {
                     || (batches.min_screen_pixels > 0.
                         && too_small_projected(bounds, clip, viewport, batches.min_screen_pixels))
             }) {
-                return None;
+                continue;
             }
-            // Mirror cull_main in cull.wesl. Direct batches always submit the base mesh.
-            let mut geometry = &draw.mesh;
-            if indirect
-                && draw.multi.is_some_and(|multi| multi.lod_count > 0)
-                && let Some(bounds) = bounds
+            let choices = if draw.multi.is_some()
+                && (indirect
+                    || (batches.shading != crate::CameraShading3d::Wireframe
+                        && super::draw::cpu::supports_cpu_lod(instances, draw)))
             {
-                let center = bounds.min() * 0.5 + bounds.max() * 0.5;
-                let distance = center.length();
-                let w = (clip * center.extend(1.)).w.max(1e-6);
-                let footprint = (bounds.max() - bounds.min()).length() * projection_scale / w;
-                for level in instances.multi_lods(draw.entity) {
-                    let [min_distance, max_fraction] = level.transition;
-                    if !(distance >= min_distance && footprint <= max_fraction) {
-                        break;
-                    }
-                    geometry = &level.mesh;
-                }
-            }
-            let mesh = PresentedMeshDraw::new(
-                draw.entity,
-                Arc::clone(&geometry.0),
-                draw.transform,
-                draw.layers,
-                instances.materials.get(draw.material).alpha_mode(),
-                draw.double_sided,
-                instances.data[slot].lod_fade(),
-            );
-            let mesh = match draw.instance_ordinal() {
-                Some(index) => mesh.with_instance(
-                    u32::try_from(index).ok()?,
-                    instances.instance_revision(draw.entity),
-                ),
-                None => mesh,
+                super::draw::cpu::selection(instances, draw, bounds, batches)
+            } else {
+                [Some((0, instances.data[slot].lod_fade())), None]
             };
-            Some(mesh.with_pickable(self.pickable.get(&draw.entity).copied()))
-        });
-        views.insert(view, draws.collect());
+            for (level, fade) in choices.into_iter().flatten() {
+                let selected;
+                let draw = if level > 0 {
+                    let Some(lod) = instances.multi_lods(draw.entity).nth(level - 1) else {
+                        continue;
+                    };
+                    selected = lod.draw(draw);
+                    &selected
+                } else {
+                    draw
+                };
+                let mesh = PresentedMeshDraw::new(
+                    draw.entity,
+                    Arc::clone(&draw.mesh.0),
+                    draw.transform,
+                    draw.layers,
+                    instances.materials.get(draw.material).alpha_mode(),
+                    draw.double_sided,
+                    fade,
+                );
+                let mesh = match draw.instance_ordinal() {
+                    Some(index) => {
+                        let Ok(ordinal) = u32::try_from(index) else {
+                            continue;
+                        };
+                        mesh.with_instance(ordinal, instances.instance_revision(draw.entity))
+                    }
+                    None => mesh,
+                };
+                draws.push(mesh.with_pickable(self.pickable.get(&draw.entity).copied()));
+            }
+        }
+        views.insert(view, draws);
     }
 
     pub(super) fn collect(

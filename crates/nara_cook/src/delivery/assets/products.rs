@@ -209,6 +209,10 @@ impl Cooker {
                 record_component_links(asset, reference, &prepared, links, stop)?;
             }
             Decoded::Image(image) => {
+                #[cfg(feature = "3d")]
+                if crate::delivery::impostor::is_atlas(reference) {
+                    links.require_rgba8(reference);
+                }
                 let extent = image.extent();
                 let mut final_format = image.format();
                 let color_space = image.color_space();

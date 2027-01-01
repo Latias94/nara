@@ -144,6 +144,12 @@ pub(super) fn request_mesh_products(
                     .chain(batch.shadow_proxy.clone())
                     .collect::<Vec<_>>(),
                 batch.material.clone(),
+                batch
+                    .lods
+                    .iter()
+                    .filter_map(|lod| lod.material.as_ref())
+                    .cloned()
+                    .collect::<Vec<_>>(),
             )
         });
         let images = row
@@ -161,15 +167,20 @@ pub(super) fn request_mesh_products(
         if let Some(slot) = mesh {
             prep.mesh(world, entity, &slot);
         }
+        let allow_host_shader = world.get::<crate::ShaderMaterial3d>(entity).is_none();
         if let Some(slot) = material {
-            request_material(&mut prep, world, entity, &slot);
+            request_material(&mut prep, world, entity, &slot, allow_host_shader);
         }
-        if let Some((slots, material)) = batch {
+        if let Some((slots, host_material, lod_materials)) = batch {
             for slot in slots {
                 prep.mesh(world, entity, &slot);
             }
-            if let Some(slot) = material {
-                request_material(&mut prep, world, entity, &slot);
+            if let Some(slot) = host_material {
+                request_material(&mut prep, world, entity, &slot, allow_host_shader);
+            }
+            // Per-LOD materials are not overridden by an ECS ShaderMaterial3d on LOD0.
+            for slot in lod_materials {
+                request_material(&mut prep, world, entity, &slot, true);
             }
         }
         for slot in images {
@@ -187,9 +198,10 @@ pub(super) fn request_material(
     world: &mut World,
     entity: Entity,
     slot: &AssetSlot<nara_asset::model::Material3dAsset>,
+    allow_shader: bool,
 ) {
     prep.material(world, entity, slot);
-    if world.get::<crate::ShaderMaterial3d>(entity).is_none()
+    if allow_shader
         && let Some(product) =
             nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
     {

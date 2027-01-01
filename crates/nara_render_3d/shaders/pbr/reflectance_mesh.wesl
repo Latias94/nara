@@ -52,7 +52,7 @@ struct nara_surface_Lobe {
 
 @if(PBR_LIT)
 fn nara_surface_reflectance(input: Varyings, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool) -> nara_surface_Reflectance {
-    let draw = draws[input.draw_index];
+    let draw = draws[input.draw_surface.x];
     if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) != 0u {
         return nara_surface_Reflectance(vec4f(0.0), vec4f(0.0), vec4f(0.0));
     }
@@ -92,7 +92,7 @@ fn nara_surface_reflectance(input: Varyings, surface_index: u32, surface: Surfac
 }
 
 fn nara_surface_replay(input: Varyings, front: bool, masked: bool, dithered: bool) -> nara_surface_Reflectance {
-    let surface_index = draws[input.draw_index].surface_index;
+    let surface_index = input.draw_surface.y;
     let gradients = material_gradients(input);
     let mapped = material_varyings(input, surface_index, gradients, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, gradients, front);

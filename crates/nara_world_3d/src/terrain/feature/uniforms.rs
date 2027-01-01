@@ -1,17 +1,14 @@
 use super::*;
 
 impl TerrainUniform {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         view: &RenderFeature3dView<'_>,
         view_uniform: ViewUniform,
         surface: &crate::gpu::Surface<Arc<Terrain3d>>,
         tiles: &VisibleTiles,
         texture_masks: [u32; MAX_LAYERS],
-        origin: [f64; 3],
-        accumulation: Option<&WorldAccumulationFieldMetadata>,
-        settings: SurfaceAccumulation3d,
-        overrides: SurfaceAccumulationOverrides3d,
+        geometry: &apron::TileGeometry,
+        accumulation: AccumulationUniform,
     ) -> Self {
         let terrain = &surface.component;
         let field = &terrain.heightfield;
@@ -32,8 +29,33 @@ impl TerrainUniform {
         let start = terrain.settings.slope_start;
         let end = terrain.settings.slope_end;
         let world_from_local = Mat4::from(surface.world_from_local);
-        let absolute = crate::coordinates::WorldCoordResolver::new(origin, surface.origin_exempt)
-            .absolute(world_from_local.w_axis.truncate());
+        let absolute = geometry.anchor;
+        // Shader UVs scale local coordinates; express anchor in local units for scaled tiles.
+        let axis_scales = [
+            f64::from(surface.world_from_local.matrix3.x_axis.length()),
+            f64::from(surface.world_from_local.matrix3.y_axis.length()),
+            f64::from(surface.world_from_local.matrix3.z_axis.length()),
+        ];
+        let phase_anchor = std::array::from_fn(|i| {
+            if axis_scales[i].is_finite() && axis_scales[i] > 1e-6 {
+                absolute[i] / axis_scales[i]
+            } else {
+                absolute[i]
+            }
+        });
+        let eye = surface.local_eye(view.raster_origin());
+        let edge_camera = [
+            ((eye[0] / f64::from(field.size().x) + 0.5) * f64::from((field.columns() - 1) as u32))
+                as f32,
+            ((eye[2] / f64::from(field.size().y) + 0.5) * f64::from((field.rows() - 1) as u32))
+                as f32,
+            0.0,
+            0.0,
+        ];
+        let config = &terrain.settings;
+        let macro_scale = finite(config.macro_uv_scale, 0.01).max(0.0);
+        let start_steep = finite(config.steep_triplanar_start, 1.).clamp(0., 1.);
+        let padded = geometry.steps.iter().any(|&v| v > 0.);
         let mut relative = world_from_local;
         relative.w_axis -= view.raster_origin().extend(0.0);
         Self {
@@ -52,7 +74,7 @@ impl TerrainUniform {
             terrain: [
                 field.size().x,
                 field.size().y,
-                field.height_scale(),
+                if padded { 1. } else { field.height_scale() },
                 terrain.settings.skirt_depth,
             ],
             slope: [
@@ -61,34 +83,65 @@ impl TerrainUniform {
                 end,
                 f32::from(field.splat_weights().is_some()),
             ],
+            projection: [
+                start_steep,
+                finite(config.steep_triplanar_end, 1.).clamp(start_steep, 1.),
+                macro_scale,
+                finite(config.macro_blend_strength, 0.).clamp(0., 1.),
+            ],
+            macro_phase: phase(
+                phase_anchor,
+                macro_scale,
+                finite(config.far_shadow_max_distance, 0.).max(0.),
+            ),
+            cutout: config.vista_cutout_rect.map_or([0.; 4], |r| {
+                [
+                    (r.min_x - absolute[0]) as f32,
+                    (r.min_z - absolute[2]) as f32,
+                    (r.max_x - absolute[0]) as f32,
+                    (r.max_z - absolute[2]) as f32,
+                ]
+            }),
+            edge_steps: geometry.steps,
+            edge_half: geometry.half_grids,
+            edge_camera,
             rings: tiles.transforms,
             layers: std::array::from_fn(|i| {
-                LayerUniform::new(layers.get(i).unwrap_or(&fallback_layer))
+                LayerUniform::new(layers.get(i).unwrap_or(&fallback_layer), phase_anchor)
             }),
             texture_masks: std::array::from_fn(|i| texture_masks[i * 4..][..4].try_into().unwrap()),
             material_grid: [
                 material_grid[0],
                 material_grid[1],
                 layers.len().max(1) as u32,
-                0,
+                config.far_shadow_steps.min(64),
             ],
-            blend: [terrain.settings.height_blend_sharpness, 0.0, 0.0, 0.0],
-            accumulation: accumulation.map_or_else(AccumulationUniform::zeroed, |field| {
-                AccumulationUniform::new(field, settings, overrides, absolute)
-            }),
+            blend: [
+                terrain.settings.height_blend_sharpness,
+                f32::from(padded),
+                f32::from(config.vista_cutout_rect.is_some()),
+                0.0,
+            ],
+            accumulation,
         }
     }
 }
 
+fn phase(anchor: [f64; 3], scale: f32, w: f32) -> [f32; 4] {
+    let [x, y, z] = anchor.map(|p| (p * f64::from(scale)).rem_euclid(1.) as f32);
+    [x, y, z, w]
+}
+
 impl LayerUniform {
-    fn new(layer: &TerrainLayer3d) -> Self {
+    fn new(layer: &TerrainLayer3d, anchor: [f64; 3]) -> Self {
+        let scale = finite(layer.uv_scale, 1.0).max(0.0);
         Self {
             color_roughness: rgb(layer.base_color)
                 .extend(finite(layer.roughness, 0.85).clamp(0.045, 1.0))
                 .to_array(),
             params: [
                 finite(layer.metallic, 0.0).clamp(0.0, 1.0),
-                finite(layer.uv_scale, 1.0).clamp(0.0, 16_384.0),
+                scale,
                 finite(layer.triplanar_blend_sharpness, 4.0).clamp(1.0, 16.0),
                 finite(layer.triplanar_slope_threshold, 0.35).clamp(0.0, 1.0),
             ],
@@ -98,23 +151,25 @@ impl LayerUniform {
                 finite(layer.litter_receptivity, 1.0).clamp(0.0, 1.0),
                 finite(layer.height_blend_bias, 0.0).clamp(-1.0, 1.0),
             ],
-            projection: [
+            phase_cliff: phase(
+                anchor,
+                scale,
                 finite(layer.triplanar_cliff_weight, 1.0).clamp(0.0, 1.0),
-                0.0,
-                0.0,
-                0.0,
-            ],
+            ),
         }
     }
 }
 
 impl AccumulationUniform {
-    fn new(
-        metadata: &WorldAccumulationFieldMetadata,
+    pub(super) fn new(
+        metadata: Option<&WorldAccumulationFieldMetadata>,
         settings: SurfaceAccumulation3d,
         overrides: SurfaceAccumulationOverrides3d,
         origin: [f64; 3],
     ) -> Self {
+        let Some(metadata) = metadata else {
+            return Self::zeroed();
+        };
         let color =
             |color: nara_core::LinearRgb| color.to_vec3().map(|v| finite(v, 0.0).clamp(0.0, 1.0));
         Self {
@@ -139,6 +194,22 @@ impl AccumulationUniform {
                 overrides.frost_scale,
             ]
             .map(|v| finite(v, 1.0).clamp(0.0, 16.0)),
+        }
+    }
+}
+
+#[test]
+fn absolute_phases_match_across_cliff_tiles_and_rebases() {
+    let a = [-4096.03125, 12345.0123456, 16384.0123456];
+    let delta = [128., -7., 128.];
+    let b = std::array::from_fn(|i| a[i] + delta[i]);
+    for scale in [0.29, 0.01, 0.17125] {
+        let left = phase(a, scale, 0.);
+        let right = phase(b, scale, 0.);
+        for i in 0..3 {
+            assert_eq!(left[i], (a[i] * f64::from(scale)).rem_euclid(1.) as f32);
+            let difference = f64::from(right[i]) - f64::from(left[i]) - delta[i] * f64::from(scale);
+            assert!((difference - difference.round()).abs() < 1e-7);
         }
     }
 }

@@ -16,6 +16,8 @@ use caster_summary::{CASTER_CHUNK_SIZE, CasterSummary};
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct MultiDraw {
+    pub(in crate::gpu) max_distance: f32,
+    pub(in crate::gpu) distance_link: Option<Entity>,
     pub(in crate::gpu) lod_count: u32,
     pub(in crate::gpu) lod_arguments: usize,
     pub(super) ordinal: usize,
@@ -57,6 +59,7 @@ pub(super) struct CachedHost {
     lod_layout_generation: u64,
     // The order slice is the stable ordinal -> dense slot mapping. Compaction repairs
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
+    order_start: usize,
     start: Option<usize>,
     count: usize,
     pub(super) dense: Option<Vec<InstanceBounds>>,
@@ -69,13 +72,17 @@ pub(super) struct CachedHost {
 struct Fingerprint {
     host: super::Host,
     mesh: MeshKey,
-    levels: [Option<ResolvedLod>; 2],
+    levels: [Option<ResolvedMultiLod>; 3],
     proxy: Option<MeshKey>,
     transform: Affine3A,
     deformation: Option<Deformation>,
     skinned_multi: SkinnedMultiFingerprint,
     layers: RenderLayers,
     padding: f32,
+    max_distance: f32,
+    distance_link: Option<Entity>,
+    logical_bounds: Option<Aabb3d>,
+    authored_levels: usize,
     lod_hysteresis_bits: u32,
     lod_transition_width_bits: u32,
     history: (usize, usize, u64),
@@ -83,9 +90,128 @@ struct Fingerprint {
 }
 
 #[derive(PartialEq)]
-pub(in crate::gpu) struct ResolvedLod {
+pub(in crate::gpu) struct ResolvedMultiLod {
     pub(in crate::gpu) mesh: MeshKey,
     pub(in crate::gpu) transition: [f32; 2],
+    material: Option<LodMaterial>,
+}
+
+// The material table owns the corresponding surface, coverage and texture snapshot.
+#[derive(PartialEq)]
+struct LodMaterial {
+    slot: usize,
+    id: super::MaterialId,
+    key: super::materials::MaterialKey,
+    route: super::MaterialRoute,
+    double_sided: bool,
+}
+
+impl ResolvedMultiLod {
+    pub(in crate::gpu) fn material_id(&self) -> Option<&super::MaterialId> {
+        self.material.as_ref().map(|material| &material.id)
+    }
+
+    pub(in crate::gpu) fn surface_override(&self) -> u32 {
+        self.material.as_ref().map_or(0, |m| m.slot as u32 + 1)
+    }
+
+    pub(in crate::gpu) fn draw(&self, base: &super::Draw) -> super::Draw {
+        let mut draw = base.clone();
+        draw.mesh = self.mesh.clone();
+        if let Some(material) = &self.material {
+            draw.material = material.slot;
+            draw.material_id = material.id.clone();
+            draw.route = material.route;
+            draw.double_sided = material.double_sided || draw.uncertain_winding;
+        }
+        draw
+    }
+}
+
+impl InstanceTable {
+    fn resolve_lod_material(
+        &mut self,
+        world: &World,
+        entity: EntityRef<'_>,
+        slot: &nara_asset::AssetSlot<nara_asset::model::Material3dAsset>,
+        revision: Option<&crate::MultiMeshImpostorRevision>,
+    ) -> Result<Option<LodMaterial>, &'static str> {
+        let Some(base) = self.material_snapshots.resolve(world, slot) else {
+            return Ok(None);
+        };
+        let descriptor = base.descriptor();
+        if matches!(
+            descriptor.alpha_mode,
+            nara_asset::model::AlphaMode::Blend(_)
+        ) || descriptor.transmission_factor > 0.
+            || base.textures().any(|image| image.resolve(world).is_none())
+        {
+            return Ok(None);
+        }
+        let id = (entity.id(), super::MaterialVariantKey::for_slot(slot));
+        let shader = self
+            .descriptor_shaders
+            .resolve(
+                world,
+                entity,
+                Some(&base),
+                &id,
+                &mut self.live_materials,
+                &self.last_good,
+            )
+            .cloned();
+        if descriptor.custom_shader.is_some()
+            && (shader
+                .as_ref()
+                .is_none_or(|s| self.live_materials.reload_failed(s))
+                || self.descriptor_shaders.blocked.contains_key(&id))
+        {
+            return Ok(None);
+        }
+        if let Some(expected) = revision
+            && (base != expected.material
+                || shader
+                    .as_ref()
+                    .is_none_or(|s| s.digest() != expected.shader_digest)
+                || !base
+                    .textures()
+                    .map(|t| t.resolve(world).map(|image| image.content_hash()))
+                    .eq(expected.images.map(Some)))
+        {
+            return Ok(None);
+        }
+        let inputs =
+            super::MaterialInputs::from_entity(world, entity, Some(&base), shader.as_ref());
+        let route = super::MaterialRoute::new(&inputs, None);
+        if route.scene_color {
+            return Ok(None);
+        }
+        let key = inputs.key();
+        let slot = self.materials.acquire(world, inputs)?;
+        Ok(Some(LodMaterial {
+            slot,
+            id,
+            key,
+            route,
+            double_sided: descriptor.double_sided,
+        }))
+    }
+
+    pub(super) fn remap_multi_materials(&mut self, remapped: &HashMap<usize, usize>) {
+        for host in self.multi.hosts.values_mut() {
+            for material in host
+                .fingerprint
+                .levels
+                .iter_mut()
+                .flatten()
+                .filter_map(|lod| lod.material.as_mut())
+            {
+                if let Some(&slot) = remapped.get(&material.slot) {
+                    material.slot = slot;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +226,33 @@ impl InstanceTable {
         self.multi.hosts[&entity].revision
     }
 
+    pub(in crate::gpu) fn replacement_ready(&self, draw: &super::Draw, target: Entity) -> bool {
+        let Some(other) = self.multi.hosts.get(&target) else {
+            return false;
+        };
+        let host = &self.multi.hosts[&draw.entity];
+        let (source, replacement) = (&host.fingerprint, &other.fingerprint);
+        let Some(last) = replacement
+            .authored_levels
+            .checked_sub(1)
+            .and_then(|index| replacement.levels.get(index))
+            .and_then(Option::as_ref)
+        else {
+            return false;
+        };
+        host.count == other.count
+            && source.transform == replacement.transform
+            && source.logical_bounds == replacement.logical_bounds
+            && source.lod_transition_width_bits == replacement.lod_transition_width_bits
+            && source.lod_hysteresis_bits == replacement.lod_hysteresis_bits
+            && last.transition == [source.max_distance, f32::INFINITY]
+            && last.material.is_some()
+    }
+
+    pub(in crate::gpu) fn multi_slots(&self, draw: &super::Draw) -> &[usize] {
+        let start = self.multi.hosts[&draw.entity].order_start;
+        &self.order[start..start + self.host_len(draw)]
+    }
     pub(super) fn host_len(&self, draw: &super::Draw) -> usize {
         draw.multi
             .map_or(1, |_| self.multi.hosts[&draw.entity].count)
@@ -157,13 +310,45 @@ impl InstanceTable {
         })
     }
 
-    pub(in crate::gpu) fn multi_lods(&self, entity: Entity) -> impl Iterator<Item = &ResolvedLod> {
+    pub(in crate::gpu) fn multi_lods(
+        &self,
+        entity: Entity,
+    ) -> impl Iterator<Item = &ResolvedMultiLod> {
         self.multi
             .hosts
             .get(&entity)
             .into_iter()
             .flat_map(|cached| &cached.fingerprint.levels)
             .flatten()
+    }
+
+    /// Visits LOD0 and every resolved per-LOD material override for `draw`, paired
+    /// with each level's `stock_transmission` flag.
+    pub(in crate::gpu) fn draw_materials<'a>(
+        &'a self,
+        draw: &'a super::Draw,
+    ) -> impl Iterator<Item = (&'a super::materials::Material, bool)> + 'a {
+        let base = std::iter::once((
+            self.materials.get(draw.material),
+            draw.route.stock_transmission,
+        ));
+        let lods = draw
+            .multi
+            .into_iter()
+            .flat_map(move |_| self.multi_lods(draw.entity))
+            .filter_map(move |level| {
+                let mat = level.material.as_ref()?;
+                Some((self.materials.get(mat.slot), mat.route.stock_transmission))
+            });
+        base.chain(lods)
+    }
+
+    pub(in crate::gpu) fn draw_has_aux(&self, draw: &super::Draw) -> bool {
+        draw.mesh.0.aux().is_some()
+            || (draw.multi.is_some()
+                && self
+                    .multi_lods(draw.entity)
+                    .any(|level| level.mesh.0.aux().is_some()))
     }
 
     pub(in crate::gpu) fn multi_lod_params(&self, entity: Entity) -> (f32, f32, u64) {
@@ -187,7 +372,32 @@ impl InstanceTable {
     }
 }
 
+impl CachedHost {
+    fn release_lods(&self, table: &mut InstanceTable) {
+        for material in self
+            .fingerprint
+            .levels
+            .iter()
+            .flatten()
+            .filter_map(|lod| lod.material.as_ref())
+        {
+            table.materials.release(material.slot);
+        }
+    }
+}
+
 impl MultiExtractor {
+    pub(super) fn lod_shadow_materials(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.hosts
+            .values()
+            .filter(|host| host.count > 0 && !host.fingerprint.host.no_shadow_caster)
+            .flat_map(|host| host.fingerprint.levels.iter().flatten())
+            .filter_map(|lod| {
+                let mat = lod.material.as_ref()?;
+                Some((mat.slot, mat.route.stock_transmission))
+            })
+    }
+
     pub(super) fn extract(
         &mut self,
         world: &World,
@@ -206,15 +416,16 @@ impl MultiExtractor {
             let Some(mesh) = table.mesh_snapshots.resolve(world, &multi.mesh) else {
                 continue;
             };
-            let mut bounds = mesh.bounds();
+            let logical_bounds = entity.get::<crate::MultiMeshLodBounds>().map(|b| b.0);
+            let mut bounds = logical_bounds.map_or(mesh.bounds(), |b| b.union(mesh.bounds()));
             let skinned_companion = entity.get::<SkinnedMultiMesh3d>().filter(|_| {
                 mesh.attributes().skin.is_some() && mesh.default_morph_weights().is_empty()
             });
-            let mut levels = [None, None];
+            let mut levels = [None, None, None];
             let allow_lods = (!has_deformation(&mesh) || skinned_companion.is_some())
                 && MultiMeshLod3d::valid_levels(&multi.lods);
             if allow_lods {
-                for (slot, level) in levels.iter_mut().zip(&multi.lods) {
+                for (index, (slot, level)) in levels.iter_mut().zip(&multi.lods).enumerate() {
                     let Some(lod) =
                         table
                             .mesh_snapshots
@@ -226,14 +437,40 @@ impl MultiExtractor {
                                     !has_deformation(lod)
                                 }) && !lod.indices().is_empty()
                                     && lod.topology() == mesh.topology()
-                                    && lod.aux().is_some() == mesh.aux().is_some()
+                                    && (skinned_companion.is_none()
+                                        || lod.aux().is_some() == mesh.aux().is_some())
                             })
                     else {
                         break;
                     };
+                    let revision = entity
+                        .get::<crate::MultiMeshImpostorRevision>()
+                        .filter(|_| index + 1 == multi.lods.len());
+                    if revision
+                        .is_some_and(|expected| expected.mesh != lod || level.material.is_none())
+                    {
+                        break;
+                    }
+                    let material = if let Some(slot) = &level.material {
+                        if skinned_companion.is_some()
+                            || mesh.indices().is_empty()
+                            || mesh.topology() != nara_asset::model::MeshTopology::TriangleList
+                        {
+                            break;
+                        }
+                        let Some(material) =
+                            table.resolve_lod_material(world, entity, slot, revision)?
+                        else {
+                            break;
+                        };
+                        Some(material)
+                    } else {
+                        None
+                    };
                     bounds = union_bounds(bounds, lod.bounds());
-                    *slot = Some(ResolvedLod {
+                    *slot = Some(ResolvedMultiLod {
                         mesh: MeshKey(lod),
+                        material,
                         transition: [
                             level.min_distance,
                             level.max_screen_fraction.unwrap_or(f32::INFINITY),
@@ -316,7 +553,34 @@ impl MultiExtractor {
                 multi.cast_shadows,
                 multi.receive_shadows,
             );
+            let max_distance = multi
+                .max_distance
+                .filter(|_| {
+                    !has_deformation(&mesh)
+                        && !mesh.indices().is_empty()
+                        && mesh.topology() == nara_asset::model::MeshTopology::TriangleList
+                        && multi.validate().is_ok()
+                })
+                .unwrap_or_default();
+            let mut resolved = resolved;
+            for material in levels
+                .iter()
+                .flatten()
+                .filter_map(|lod| lod.material.as_ref())
+            {
+                resolved.route.padding = resolved.route.padding.max(material.route.padding);
+                resolved.has_custom_shader |= table.materials.get(material.slot).custom.is_some();
+            }
+            // Camera cutoffs and changing per-level coverage cannot use a frozen cascade.
+            if max_distance > 0. || levels.iter().flatten().any(|l| l.material.is_some()) {
+                resolved.shadow_mobility = Some(crate::ShadowMobility3d::Dynamic);
+            }
+            let distance_link = entity.get::<crate::MultiMeshDistanceLink>().map(|l| l.0);
             let fingerprint = Fingerprint {
+                logical_bounds,
+                authored_levels: multi.lods.len(),
+                distance_link,
+                max_distance,
                 host: resolved,
                 mesh: MeshKey(mesh.clone()),
                 levels,
@@ -341,6 +605,9 @@ impl MultiExtractor {
             };
             let start = table.live;
             let previous = self.hosts.remove(&entity.id());
+            if let Some(old) = &previous {
+                old.release_lods(table);
+            }
             // An explicitly static host must invalidate cached depth when its palette
             // changes, even when the new pose has identical conservative bounds.
             table.static_caster_changed |= fingerprint.host.shadow_mobility
@@ -366,6 +633,7 @@ impl MultiExtractor {
                     && cached.count == records.len()
                     && cached.fingerprint.mesh == fingerprint.mesh
                     && cached.fingerprint.levels == fingerprint.levels
+                    && cached.fingerprint.max_distance == max_distance
                     && cached.fingerprint.lod_hysteresis_bits == fingerprint.lod_hysteresis_bits
                     && cached.fingerprint.lod_transition_width_bits
                         == fingerprint.lod_transition_width_bits
@@ -525,7 +793,7 @@ impl MultiExtractor {
                                 .map_or(combined, |custom| union_bounds(combined, custom));
                             super::pad_vertex_bounds(combined, padding)
                         })
-                    } else if padding > 0.0 || has_lods {
+                    } else if padding > 0.0 || has_lods || logical_bounds.is_some() {
                         let bounds = record
                             .bounds
                             .map_or(bounds, |custom| union_bounds(bounds, custom));
@@ -552,6 +820,8 @@ impl MultiExtractor {
                                     ordinal,
                                     lod_arguments,
                                     lod_count,
+                                    max_distance,
+                                    distance_link,
                                     local_bounds,
                                     history,
                                     skinned: prepared_skinned.is_some(),
@@ -652,6 +922,7 @@ impl MultiExtractor {
                     sparse_commits: dirty_stats.sparse_commits,
                     full_fallbacks: dirty_stats.full_fallbacks,
                     lod_layout_generation,
+                    order_start: start,
                     start: stable.then_some(start),
                     count: table.live - start,
                     dense,
@@ -661,7 +932,12 @@ impl MultiExtractor {
                 },
             );
         }
-        self.hosts.retain(|_, host| host.seen);
+        self.hosts.retain(|_, host| {
+            if !host.seen {
+                host.release_lods(table);
+            }
+            host.seen
+        });
         Ok(())
     }
 }

@@ -7,7 +7,7 @@ use nara_render_data_3d::{
     skinning::{SkinWinding, skin_joint_range, skinned_bounds},
 };
 
-use super::{Deformation, InstanceTable, MeshKey, multi::ResolvedLod, pad_vertex_bounds};
+use super::{Deformation, InstanceTable, MeshKey, multi::ResolvedMultiLod, pad_vertex_bounds};
 
 const SKIN_CAPACITY: &str = "3D skin palette";
 
@@ -39,7 +39,7 @@ impl PreparedSkinnedMulti {
     pub(super) fn prepare(
         table: &mut InstanceTable,
         mesh: &Arc<MeshAsset>,
-        levels: &[Option<ResolvedLod>; 2],
+        levels: &[Option<ResolvedMultiLod>; 3],
         skinned: &SkinnedMultiMesh3d,
         visible_count: usize,
         total_instances: usize,
@@ -222,7 +222,7 @@ impl PreparedSkinnedMulti {
 fn combined_skin_joint_range(
     table: &mut InstanceTable,
     base_mesh: &Arc<MeshAsset>,
-    levels: &[Option<ResolvedLod>; 2],
+    levels: &[Option<ResolvedMultiLod>; 3],
 ) -> Range<usize> {
     let mut first = usize::MAX;
     let mut end = 0usize;
@@ -440,6 +440,7 @@ mod tests {
                 MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
             )
             .with_lods([MultiMeshLod3d {
+                material: None,
                 mesh: lod_skinned.into(),
                 min_distance: 10.0,
                 max_screen_fraction: None,
@@ -470,6 +471,7 @@ mod tests {
                 MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
             )
             .with_lods([MultiMeshLod3d {
+                material: None,
                 mesh: lod_rigid.into(),
                 min_distance: 10.0,
                 max_screen_fraction: None,

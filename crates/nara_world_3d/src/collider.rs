@@ -47,7 +47,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 
 fn sync_terrain_colliders(mut commands: Commands, terrains: Terrains<'_, '_>) {
     for (entity, terrain, enabled, collider, synced) in &terrains {
-        let Some(terrain) = terrain.filter(|_| enabled) else {
+        let Some(terrain) = terrain.filter(|t| enabled && !t.settings.is_vista) else {
             if let Some(synced) = synced {
                 let mut entity = commands.entity(entity);
                 entity.remove::<SyncedTerrainCollider>();
@@ -101,5 +101,25 @@ fn heightfield_collider(field: &Heightfield3dAsset) -> Collider3d {
         columns: field.columns(),
         heights: Arc::clone(field.heights()),
         scale: Vec3::new(field.size().x, field.height_scale(), field.size().y),
+    }
+}
+
+#[test]
+fn switching_to_vista_retires_the_generated_collider() {
+    use nara_ecs::bevy_ecs::schedule::Schedule;
+    let mut world = nara_ecs::World::new();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(sync_terrain_colliders);
+    let terrain = Terrain3d::new(Heightfield3dAsset::flat(3, 3, nara_core::Vec2::ONE, 0.).unwrap());
+    let entity = world.spawn((terrain, TerrainCollider3d)).id();
+    for vista in [false, true, false] {
+        world
+            .get_mut::<Terrain3d>(entity)
+            .unwrap()
+            .settings
+            .is_vista = vista;
+        schedule.run(&mut world);
+        assert_eq!(world.get::<Collider3d>(entity).is_some(), !vista);
+        assert_eq!(world.get::<SyncedTerrainCollider>(entity).is_some(), !vista);
     }
 }

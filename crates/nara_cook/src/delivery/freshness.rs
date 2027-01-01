@@ -36,6 +36,16 @@ type ExternalImporters = BTreeMap<String, crate::external_importer::ExternalImpo
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
 const COOK_ABI: &str = "nara.cook.texture-target.v5";
+fn cook_abi() -> String {
+    #[cfg(feature = "schema-3d")]
+    return format!(
+        "{COOK_ABI}.biome{}.impostor{}",
+        super::assets::biome::SOLVER_VERSION,
+        nara_render_data_3d::IMPOSTOR_BAKER_VERSION
+    );
+    #[cfg(not(feature = "schema-3d"))]
+    COOK_ABI.to_owned()
+}
 const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -143,7 +153,7 @@ impl CookReceipt {
             import_target: plan.import_target.clone(),
             texture_profile: plan.profile.texture_profile.unwrap_or_default(),
             compatibility: Some(CookCompatibility {
-                abi: COOK_ABI.to_owned(),
+                abi: cook_abi(),
                 schema_fingerprint,
             }),
             external_importers,
@@ -297,7 +307,7 @@ pub(super) fn verify(
         .compatibility
         .as_ref()
         .ok_or_else(|| invalid("the Cook receipt is missing its ABI and Schema fingerprint"))?;
-    if compatibility.abi != COOK_ABI {
+    if compatibility.abi != cook_abi() {
         return Err(invalid("the Cook ABI changed since Cook"));
     }
     let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;

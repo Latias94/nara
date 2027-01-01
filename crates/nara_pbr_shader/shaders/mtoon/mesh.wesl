@@ -97,9 +97,10 @@ fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(inst
 
 @if(!MTOON_OUTLINE)
 @vertex
-fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
     return out;
 }
 
@@ -111,9 +112,10 @@ fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index
 
 @if(!MTOON_OUTLINE)
 @vertex
-fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, aux, true, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
     return out;
 }
 
@@ -125,9 +127,10 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 
 @if(!MTOON_OUTLINE)
 @vertex
-fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
     return out;
 }
 
@@ -139,9 +142,10 @@ fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_ind
 
 @if(!MTOON_OUTLINE)
 @vertex
-fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
     return out;
 }
 
@@ -153,9 +157,10 @@ fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(inst
 
 @if(MTOON_OUTLINE)
 @vertex
-fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mtoon_outline_varyings(base, vertex_index, slot_data.x, AuxVertex(), false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
     return out;
 }
 
@@ -167,9 +172,10 @@ fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index
 
 @if(MTOON_OUTLINE)
 @vertex
-fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mtoon_outline_varyings(base, vertex_index, slot_data.x, aux, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
     return out;
 }
 
@@ -232,22 +238,22 @@ fn clip_alpha(surface: SurfaceOverrideOutput) {
 }
 
 fn coverage_surface(input: Varyings, front: bool) -> SurfaceOverrideOutput {
-    let surface_index = draws[input.draw_index].surface_index;
+    let surface_index = input.draw_surface.y;
     let g = material_gradients(input);
     return material_surface(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
 }
 
 fn opaque_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
-    let draw = draws[input.draw_index];
-    let surface_index = draw.surface_index;
+    let draw = draws[input.draw_surface.x];
+    let surface_index = input.draw_surface.y;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     return vec4f(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
 }
 
 fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
-    let draw = draws[input.draw_index];
-    let surface_index = draw.surface_index;
+    let draw = draws[input.draw_surface.x];
+    let surface_index = input.draw_surface.y;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     clip_alpha(surface);
@@ -255,9 +261,18 @@ fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
 }
 
 fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
-    let surface_index = draws[input.draw_index].surface_index;
+    let surface_index = input.draw_surface.y;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    let alpha = surface.base_color.a;
+    return vec4f(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
+}
+
+fn blended_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
+    let surface_index = input.draw_surface.y;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    clip_lod(input);
     let alpha = surface.base_color.a;
     return vec4f(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
 }
@@ -301,14 +316,13 @@ fn fs_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location
 @fragment
 fn fs_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let g = material_gradients(input);
-    clip_lod(input);
-    return nara_blend_output(input, blended_color(input, front, g));
+    return nara_blend_output(input, blended_color_lod(input, front, g));
 }
 
 @if(!MTOON_OUTLINE)
 @fragment
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
-    let surface_index = draws[input.draw_index].surface_index;
+    let surface_index = input.draw_surface.y;
     let g = animated_gradients(input, 0.0);
     let surface = material_surface(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
     clip_alpha(surface);
