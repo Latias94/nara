@@ -233,6 +233,12 @@ impl PostProcessPass for PainterlyPostProcess {
             self.effect.record(context, pass, &bytes)
         }
     }
+
+    fn abort_frame(&mut self) {
+        self.effect.abort_frame();
+        self.divider.abort_frame();
+    }
+
     fn clear_caches(&mut self) {
         self.effect.clear_caches();
         self.divider.clear_caches();
