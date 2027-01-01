@@ -343,7 +343,8 @@ impl MotionFrame {
                         .or_insert_with(|| draw.mesh.clone());
                     last_mesh = Some(key.1);
                 }
-                if last_entity != Some(&draw.material_id) {
+                let entity_key = (&draw.material_id, draw.multi.is_some());
+                if last_entity != Some(entity_key) {
                     let material = next
                         .materials
                         .entry(draw.material_id.clone())
@@ -378,7 +379,7 @@ impl MotionFrame {
                             }
                         }
                     }
-                    last_entity = Some(&draw.material_id);
+                    last_entity = Some(entity_key);
                 }
                 if displaced {
                     appearance_slots = appearance_slots.max(index as usize + 1);

@@ -322,6 +322,35 @@ impl InstanceTable {
             .flatten()
     }
 
+    /// Visits LOD0 and every resolved per-LOD material override for `draw`, paired
+    /// with each level's `stock_transmission` flag.
+    pub(in crate::gpu) fn draw_materials<'a>(
+        &'a self,
+        draw: &'a super::Draw,
+    ) -> impl Iterator<Item = (&'a super::materials::Material, bool)> + 'a {
+        let base = std::iter::once((
+            self.materials.get(draw.material),
+            draw.route.stock_transmission,
+        ));
+        let lods = draw
+            .multi
+            .into_iter()
+            .flat_map(move |_| self.multi_lods(draw.entity))
+            .filter_map(move |level| {
+                let mat = level.material.as_ref()?;
+                Some((self.materials.get(mat.slot), mat.route.stock_transmission))
+            });
+        base.chain(lods)
+    }
+
+    pub(in crate::gpu) fn draw_has_aux(&self, draw: &super::Draw) -> bool {
+        draw.mesh.0.aux().is_some()
+            || (draw.multi.is_some()
+                && self
+                    .multi_lods(draw.entity)
+                    .any(|level| level.mesh.0.aux().is_some()))
+    }
+
     pub(in crate::gpu) fn multi_lod_params(&self, entity: Entity) -> (f32, f32, u64) {
         self.multi
             .hosts
@@ -358,6 +387,17 @@ impl CachedHost {
 }
 
 impl MultiExtractor {
+    pub(super) fn lod_shadow_materials(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.hosts
+            .values()
+            .filter(|host| host.count > 0 && !host.fingerprint.host.no_shadow_caster)
+            .flat_map(|host| host.fingerprint.levels.iter().flatten())
+            .filter_map(|lod| {
+                let mat = lod.material.as_ref()?;
+                Some((mat.slot, mat.route.stock_transmission))
+            })
+    }
+
     pub(super) fn extract(
         &mut self,
         world: &World,

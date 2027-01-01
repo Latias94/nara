@@ -3,10 +3,23 @@
 use super::*;
 
 pub(super) const STATIC_SPAN_BIT: u8 = 0x80;
+pub(super) const REPLACEMENT_HOLD_BIT: u8 = 0x40;
 
+#[cfg(test)]
 #[inline]
 pub(super) fn pack_span_lod(base_lod: u8, is_static: bool) -> u8 {
-    (base_lod & 0x7f) | if is_static { STATIC_SPAN_BIT } else { 0 }
+    pack_span_lod_with_hold(base_lod, is_static, false)
+}
+
+#[inline]
+pub(super) fn pack_span_lod_with_hold(base_lod: u8, is_static: bool, hold_replacement: bool) -> u8 {
+    (base_lod & 0x3f)
+        | if is_static { STATIC_SPAN_BIT } else { 0 }
+        | if hold_replacement {
+            REPLACEMENT_HOLD_BIT
+        } else {
+            0
+        }
 }
 
 #[inline]
@@ -15,8 +28,13 @@ pub(super) fn span_is_static(base_lod: u8) -> bool {
 }
 
 #[inline]
+pub(super) fn span_holds_replacement(base_lod: u8) -> bool {
+    (base_lod & REPLACEMENT_HOLD_BIT) != 0
+}
+
+#[inline]
 pub(super) fn unpack_span_lod(base_lod: u8) -> u8 {
-    base_lod & 0x7f
+    base_lod & 0x3f
 }
 
 #[cfg(test)]
@@ -26,7 +44,9 @@ pub(super) fn layer_spans(
     bias: bool,
     effective: impl Fn(u32, usize) -> usize,
 ) -> impl Iterator<Item = (u32, usize, Range<u32>)> {
-    layer_spans_filtered(spans, layer, bias, None, effective)
+    layer_spans_filtered(spans, layer, bias, None, move |id, lod, _| {
+        effective(id, lod)
+    })
 }
 
 pub(super) fn layer_spans_filtered(
@@ -34,7 +54,7 @@ pub(super) fn layer_spans_filtered(
     layer: usize,
     bias: bool,
     pass_static: Option<bool>,
-    effective: impl Fn(u32, usize) -> usize,
+    effective: impl Fn(u32, usize, bool) -> usize,
 ) -> impl Iterator<Item = (u32, usize, Range<u32>)> {
     let mut visible = spans
         .iter()
@@ -48,6 +68,7 @@ pub(super) fn layer_spans_filtered(
                 effective(
                     span.command,
                     cascade_lod(unpack_span_lod(span.base_lod), layer, bias),
+                    span_holds_replacement(span.base_lod),
                 ),
                 span.slots.clone(),
             )

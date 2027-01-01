@@ -190,16 +190,14 @@ pub(super) fn record_camera_depth(
             }
             pass.set_bind_group(1, geometry.as_ref(), &[]);
             let mut state = crate::gpu::draw::DrawState::default();
-            let mut bound = None;
             for command in &commands {
-                if bound != Some(command.view(0)) {
-                    pass.set_bind_group(0, groups.get(command.view(0))?, &[]);
-                    bound = Some(command.view(0));
-                }
                 let (mesh, instances) = &meshes[command.batch];
                 if let Some(cpu) = &command.cpu {
                     draws += cpu.draw(command, &mut state, &mut pass, mesh, &groups)?;
                     continue;
+                }
+                if let Some(view_key) = command.view(0) {
+                    state.bind_view(&mut pass, &groups, view_key)?;
                 }
                 for (command, instances) in command.direct_commands(instances.clone()) {
                     if !command.bind_mesh_level(&mut state, &mut pass, 0, None) {

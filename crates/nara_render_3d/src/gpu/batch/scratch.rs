@@ -408,7 +408,12 @@ impl BatchScratch {
                     && shading != CameraShading3d::Wireframe
                     && layer == DrawLayer::Opaque
                     && !draw.route.stock_transmission
-                    && material.images.targets().next().is_none()
+                    && !scene.instances.draw_materials(draw).any(|(m, _)| {
+                        m.images.targets().next().is_some()
+                            || m.custom
+                                .as_ref()
+                                .is_some_and(|c| c.textures().any(|image| image.target().is_some()))
+                    })
                 {
                     #[cfg(test)]
                     {
@@ -424,12 +429,13 @@ impl BatchScratch {
                                     || draw.multi.is_some_and(|m| m.skinned))
                                 && mesh.morph_targets().is_empty()
                                 && !mesh.indices().is_empty()
-                                && admission
-                                    .limits
-                                    .standalone(mesh.aux().is_some(), material.custom.is_some())
-                                && material.custom.as_ref().is_none_or(|m| {
-                                    m.textures().all(|image| image.target().is_none())
-                                })
+                                && admission.limits.standalone(
+                                    scene.instances.draw_has_aux(draw),
+                                    scene
+                                        .instances
+                                        .draw_materials(draw)
+                                        .any(|(m, _)| m.custom.is_some()),
+                                )
                         } else {
                             admission.pool.admit(
                                 &draw.mesh,

@@ -239,7 +239,9 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
             }
             lod_bits = encode_transition(a, b, weights[b] / (weights[a] + weights[b]));
             if head.max_distance > 0.0 {
-                let q = u32(round(clamp((d_eff - head.max_distance) / width + 0.5, 0.0, 1.0) * 65535.0));
+                let start = head.max_distance - min(width, head.max_distance) * 0.5;
+                let t = (d_eff - start) / max(head.max_distance + width * 0.5 - start, 1e-6);
+                let q = u32(round(clamp(t, 0.0, 1.0) * 65535.0));
                 if q == 65535u { flags[slot] = 0u; return; }
                 if q > 0u {
                     // A projected threshold can move into the fade band. Fade one mesh to empty.

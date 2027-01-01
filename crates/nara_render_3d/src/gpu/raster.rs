@@ -550,7 +550,6 @@ impl DeviceData {
         let mut previous_mask = None;
         pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
         let mut state = crate::gpu::draw::DrawState::resume(record);
-        let mut bound_view = None;
         let mut last_batch = None;
         let mut vfx_flushed = false;
         for command in &self.commands {
@@ -586,12 +585,10 @@ impl DeviceData {
                     draws += vfx.draw_before(&mut pass, cursor);
                     // External encoders may change bindings even when they emit no draws.
                     pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
-                    bound_view = None;
                 }
             }
-            if bound_view != Some(command.view(0)) {
-                pass.set_bind_group(0, bindings.groups.get(command.view(0))?, &[]);
-                bound_view = Some(command.view(0));
+            if let Some(view_key) = command.view(0) {
+                state.bind_view(&mut pass, &bindings.groups, view_key)?;
             }
             draws += command.draw_batch(
                 &mut state,

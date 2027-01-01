@@ -61,13 +61,21 @@ struct ImpostorFootprint {
     dy: vec2f,
     inset: f32,
 }
+fn impostor_tex_inset(tex: texture_2d<f32>, grid: f32, grad: f32) -> f32 {
+    let size = max(f32(textureDimensions(tex).x) / grid, 1.0);
+    let lod = min(ceil(log2(max(1.0, grad * size))), f32(textureNumLevels(tex) - 1u));
+    return exp2(lod) * 0.5 / size;
+}
 fn impostor_footprint(dx: vec2f, dy: vec2f) -> ImpostorFootprint {
     let grid = material_parameters.impostor_layout.x;
-    // Use the physical mip-zero size. Streaming may have dropped the finest levels.
-    let size = f32(textureDimensions(impostor_albedo).x) / grid;
-    let footprint = max(length(dx), length(dy)) * size;
-    let lod = min(ceil(log2(max(1.0, footprint))), f32(textureNumLevels(impostor_albedo)-1u));
-    return ImpostorFootprint(dx/grid, dy/grid, min(0.5, exp2(lod)*0.5/size));
+    // Use each map's physical mip-zero size and mip count independently so mismatched
+    // streaming levels between albedo and normal_depth never bleed across cell borders.
+    let grad = max(length(dx), length(dy));
+    let inset = max(
+        impostor_tex_inset(impostor_albedo, grid, grad),
+        impostor_tex_inset(impostor_normal_depth, grid, grad),
+    );
+    return ImpostorFootprint(dx / grid, dy / grid, min(0.5, inset));
 }
 fn impostor_uv(cell: vec2f, uv: vec2f, inset: f32) -> vec2f {
     return (cell + clamp(uv, vec2f(inset), vec2f(1.0-inset))) / material_parameters.impostor_layout.x;

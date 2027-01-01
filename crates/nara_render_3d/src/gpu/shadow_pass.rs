@@ -70,6 +70,7 @@ pub(super) struct IndirectShadowGroup {
     lod_slot_bases: [u32; 5],
     instance_count: u32,
     is_static: bool,
+    is_replacement: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -484,7 +485,9 @@ impl DeviceData {
                                 i,
                                 bias,
                                 filter,
-                                |id, lod| self.commands[id as usize].effective_lod(lod, i),
+                                |id, lod, hold| {
+                                    self.commands[id as usize].effective_lod(lod, i, hold)
+                                },
                             )
                             .count();
                             if let Some((args, _)) = indirect.zip(compact) {

@@ -228,7 +228,8 @@ fn verify(
         let anchor = world.get::<Transform>(entity).unwrap().translation;
         assert_eq!(anchor.x.abs(), 32.);
         assert_eq!(anchor.z.abs(), 32.);
-        let far = &world.get::<LodGroup3d>(entity).unwrap().levels[1];
+        assert!(world.get::<LodGroup3d>(entity).is_none());
+        let far = &batch.lods[2];
         let meshes = [
             batch.mesh.product_ref(),
             batch.lods[0].mesh.product_ref(),
@@ -254,12 +255,19 @@ fn verify(
         for key in materials.into_iter().flatten() {
             assert!(scene.asset_dependencies().contains(&key));
             let handle = load_asset_product_sync::<Material3dAsset>(world, key).unwrap();
-            assert!(
-                world
-                    .resource::<Assets<Material3dAsset>>()
-                    .get(handle)
-                    .is_some()
-            );
+            let loaded = world
+                .resource::<Assets<Material3dAsset>>()
+                .get(handle)
+                .unwrap();
+            if key == baked.material {
+                let binding = loaded.descriptor().custom_shader.as_ref().unwrap();
+                assert_eq!(binding.shader, baked.shader);
+                let params = nara_pbr_shader::OctahedralImpostorParameters::from_binding(binding)
+                    .expect("valid octahedral impostor shader binding");
+                assert_eq!(params.grid_size, baked.manifest.config.grid_size);
+                assert_eq!(params.cell_size, baked.manifest.config.cell_size);
+                assert_eq!(params.gutter_px, baked.manifest.config.gutter_px);
+            }
         }
     }
     for key in [baked.base_color_alpha, baked.normal_depth_roughness] {

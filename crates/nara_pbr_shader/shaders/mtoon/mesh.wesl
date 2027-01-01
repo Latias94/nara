@@ -268,6 +268,15 @@ fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     return vec4f(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
 }
 
+fn blended_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
+    let surface_index = input.draw_surface.y;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    clip_lod(input);
+    let alpha = surface.base_color.a;
+    return vec4f(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
+}
+
 fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
     return blend_output(color, mtoon.flags.w);
 }
@@ -307,8 +316,7 @@ fn fs_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location
 @fragment
 fn fs_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let g = material_gradients(input);
-    clip_lod(input);
-    return nara_blend_output(input, blended_color(input, front, g));
+    return nara_blend_output(input, blended_color_lod(input, front, g));
 }
 
 @if(!MTOON_OUTLINE)

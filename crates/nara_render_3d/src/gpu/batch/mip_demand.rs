@@ -135,7 +135,7 @@ pub(super) fn record_draw_mip_demands(
             }
         })
         .fold(0.0, f32::max);
-    let screen_px = if dense_px > 0.0 {
+    let screen_px = if dense_bounds.is_some() {
         dense_px
     } else {
         draw.effective_bounds(cull, camera_forward)

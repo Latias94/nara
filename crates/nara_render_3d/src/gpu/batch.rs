@@ -409,7 +409,8 @@ impl ViewDraws {
                         {
                             let lod = level.draw(draw);
                             batches.has_pbr |= lod.route.pbr;
-                            batches.has_visible_pbr |= lod.route.pbr && in_frustum;
+                            batches.has_visible_pbr |= lod.route.pbr;
+                            batches.lit_decal_receiver |= lod.route.pbr && !draw.no_decal_receiver;
                             batches.has_unlit |= lod.route.unlit;
                             let (margin, width, _) = scene.instances.multi_lod_params(draw.entity);
                             let earliest = level.transition[0] - margin - width * 0.5;
@@ -857,10 +858,7 @@ fn mtoon_outline_batches(
 ) -> Result<(), &'static str> {
     for batch in opaque_batches {
         let draw = &scene.instances.draws[batch.draw];
-        let material = scene.instances.materials.get(draw.material);
-        if !material.has_mtoon_outline()
-            || draw.mesh.0.topology() != nara_asset::model::MeshTopology::TriangleList
-        {
+        if !crate::gpu::draw::draw_has_mtoon_outline(scene, draw) {
             continue;
         }
         outlines

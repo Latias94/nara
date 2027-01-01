@@ -3,13 +3,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{
     AssetProductRef, ImportedBundle, ImportedProduct, NpakEntryKind, TextureRef,
-    image::{ImageAsset, ImageFormat},
-    model::{AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, TextureBinding3d},
+    image::{ImageAsset, ImageFormat, SamplerDescriptor},
+    model::{
+        AlphaMode, CustomShaderBinding3d, CustomShaderTexture3d, Material3dAsset,
+        Material3dDescriptor, MeshAsset, TextureBinding3d,
+    },
 };
 use nara_core::{AssetId, Vec4};
+use nara_pbr_shader::{
+    OctahedralImpostorParameters, Shader3dAssetError, builtin_octahedral_impostor_material,
+};
 use nara_render_data_3d::{
     IMPOSTOR_BAKER_VERSION, ImpostorSubMesh, OctahedralImpostorBakeConfig,
-    OctahedralImpostorManifest, bake_octahedral_impostor, build_impostor_billboard_mesh,
+    OctahedralImpostorFrameMode, OctahedralImpostorManifest, bake_octahedral_impostor,
+    build_impostor_billboard_mesh,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +40,8 @@ pub enum ImpostorCookError {
     #[error(transparent)]
     Material(#[from] nara_asset::model::Material3dAssetError),
     #[error(transparent)]
+    Shader(#[from] Shader3dAssetError),
+    #[error(transparent)]
     Bundle(#[from] nara_asset::ImportError),
 }
 
@@ -42,6 +51,7 @@ pub struct ImpostorProducts {
     pub bundle: ImportedBundle,
     pub manifest: OctahedralImpostorManifest,
     pub material: AssetProductRef,
+    pub shader: AssetProductRef,
     pub base_color_alpha: AssetProductRef,
     pub normal_depth_roughness: AssetProductRef,
     pub digest: [u8; 32],
@@ -184,10 +194,32 @@ pub fn cook_impostor_meshes(
         .encode_cooked()?;
     let [base_color_alpha, normal_depth_roughness] = image_refs(id);
     let material = AssetProductRef::named(id, "impostor/material").expect("static product name");
+    let shader = AssetProductRef::named(id, "impostor/shader").expect("static product name");
+    let shader_bytes = builtin_octahedral_impostor_material()?.encode_cooked()?;
+    digest.update(blake3::hash(&shader_bytes).as_bytes());
+    let parameters = OctahedralImpostorParameters {
+        grid_size: atlas.manifest.config.grid_size,
+        cell_size: atlas.manifest.config.cell_size,
+        gutter_px: atlas.manifest.config.gutter_px,
+        full_sphere: atlas.manifest.config.mode == OctahedralImpostorFrameMode::FullOctahedron,
+    };
+    let binding = CustomShaderBinding3d {
+        shader,
+        parameters: parameters.parameters(),
+        textures: [base_color_alpha, normal_depth_roughness]
+            .into_iter()
+            .enumerate()
+            .map(|(slot, texture)| CustomShaderTexture3d {
+                slot: slot as u32,
+                texture: TextureRef::product(texture),
+                sampler: SamplerDescriptor::LINEAR_CLAMP,
+            })
+            .collect(),
+        interface_digest: None,
+    };
     let descriptor = Material3dDescriptor {
-        base_color_texture: TextureRef::product(base_color_alpha).into(),
-        normal_texture: TextureRef::product(normal_depth_roughness).into(),
         alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+        custom_shader: Some(Box::new(binding)),
         ..Default::default()
     };
     let bundle = ImportedBundle::new(
@@ -202,8 +234,9 @@ pub fn cook_impostor_meshes(
                 material,
                 NpakEntryKind::Material3d,
                 Material3dAsset::new(descriptor)?.encode_cooked()?,
-                vec![base_color_alpha, normal_depth_roughness],
+                vec![shader, base_color_alpha, normal_depth_roughness],
             ),
+            ImportedProduct::new(shader, NpakEntryKind::Shader3d, shader_bytes, vec![]),
             ImportedProduct::new(
                 base_color_alpha,
                 NpakEntryKind::Image,
@@ -222,6 +255,7 @@ pub fn cook_impostor_meshes(
         bundle,
         manifest: atlas.manifest,
         material,
+        shader,
         base_color_alpha,
         normal_depth_roughness,
         digest: *digest.finalize().as_bytes(),

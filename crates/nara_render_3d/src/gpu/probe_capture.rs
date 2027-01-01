@@ -423,11 +423,9 @@ impl DeviceData {
             pass.set_bind_group(1, data.geometry.as_ref(), &[]);
             let mut calls = 0;
             let mut state = crate::gpu::draw::DrawState::default();
-            let mut bound_view = None;
             for (command, batch) in self.commands.iter().zip(face.batches) {
-                if bound_view != Some(command.view(0)) {
-                    pass.set_bind_group(0, views.get(command.view(0))?, &[]);
-                    bound_view = Some(command.view(0));
+                if let Some(view_key) = command.view(0) {
+                    state.bind_view(&mut pass, &views, view_key)?;
                 }
                 calls += command.draw(&mut state, &mut pass, scene, batch.instances);
             }

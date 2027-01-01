@@ -483,3 +483,86 @@ fn lod_exclusive_shader_retries_until_resident_and_retires_on_removal() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(app.world().get::<nara_render_3d::LodState>(id).is_none());
 }
+
+#[test]
+fn multimesh_lod_material_requests_shader_product_even_with_ecs_shader_material() {
+    use nara_asset::model::{CustomShaderBinding3d, Material3dAsset, Material3dDescriptor};
+    use nara_render_data_3d::{
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
+    };
+
+    let product = AssetProductRef::from_bytes([43; 32]).unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Render3dCorePlugin))
+        .unwrap();
+    let bytes = include_bytes!("../fixtures/tint.nm3s");
+    let input = NpakInput::for_product(
+        product,
+        NpakEntryKind::Shader3d,
+        bytes,
+        NpakCompression::None,
+    );
+    nara_asset::set_runtime_asset_source(
+        app.world_mut().unwrap(),
+        RuntimeAssetSource::from_npak_bytes(encode_npak(&[input]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let lod_material = Material3dAsset::new(Material3dDescriptor {
+        custom_shader: Some(Box::new(CustomShaderBinding3d {
+            shader: product,
+            interface_digest: None,
+            parameters: Default::default(),
+            textures: vec![],
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    let mesh = nara_render_3d::geometry::quad(nara_core::Vec2::ONE).unwrap();
+    let host_shader = {
+        let world = app.world_mut().unwrap();
+        let handle = world.resource_scope(|world, mut server: nara_ecs::Mut<AssetServer>| {
+            world
+                .resource_mut::<Assets<nara_render_3d::Shader3dAsset>>()
+                .add(
+                    &mut server,
+                    nara_render_3d::Shader3dAsset::from_cooked(bytes).unwrap(),
+                )
+                .unwrap()
+        });
+        let shaders = world.resource::<Assets<nara_render_3d::Shader3dAsset>>();
+        nara_render_3d::ShaderMaterial3d::from_live_asset(handle, shaders).unwrap()
+    };
+    let multi = MultiMesh3d::from_mesh(
+        Arc::clone(&mesh),
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+    )
+    .with_lods([MultiMeshLod3d {
+        mesh: nara_asset::AssetSlot::Inline(mesh),
+        material: Some(nara_asset::AssetSlot::Inline(Arc::new(lod_material))),
+        min_distance: 10.0,
+        max_screen_fraction: None,
+    }]);
+    app.world_mut().unwrap().spawn((multi, host_shader));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        if world
+            .resource::<AssetServer>()
+            .get_product_handle::<nara_render_3d::Shader3dAsset>(product)
+            .is_some_and(|h| {
+                world
+                    .resource::<Assets<nara_render_3d::Shader3dAsset>>()
+                    .get(h)
+                    .is_some()
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "LOD custom shader product was never requested when host has ECS ShaderMaterial3d"
+        );
+    }
+}

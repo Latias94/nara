@@ -41,7 +41,7 @@ impl DeviceData {
                 && (!exclusions_only
                     || batch.has_decal_exclusions(record.scene, record.draw_indices))
         });
-        let views = self.prepare_camera_replay(
+        let views = self.prepare_camera_replay_filtered(
             context,
             record,
             recorded.clone(),
@@ -50,6 +50,9 @@ impl DeviceData {
                 record.batches.shading == CameraShading3d::Wireframe,
             ),
             (None, None),
+            |slot| {
+                !exclusions_only || record.scene.instances.draws[slot as usize].no_decal_receiver
+            },
         )?;
 
         let camera = features
@@ -101,16 +104,26 @@ impl DeviceData {
         draws += executor.draw_with(&mut pass, recorded, |command, state, pass, batch| {
             let mut draws = 0;
             if exclusions_only {
-                let slots = batch.slots(record.draw_indices);
-                let excludes =
-                    |slot: u32| record.scene.instances.draws[slot as usize].no_decal_receiver;
-                let mut start = batch.instances.start;
-                for run in slots.chunk_by(|&a, &b| excludes(a) == excludes(b)) {
-                    let end = start + run.len() as u32;
-                    if excludes(run[0]) {
-                        draws += command.draw(state, pass, record.scene, start..end);
+                if let Some(cpu) = &command.cpu {
+                    draws += cpu.draw(
+                        command,
+                        state,
+                        pass,
+                        &record.scene.instances.draws[batch.draw].mesh.0,
+                        &views,
+                    )?;
+                } else {
+                    let slots = batch.slots(record.draw_indices);
+                    let excludes =
+                        |slot: u32| record.scene.instances.draws[slot as usize].no_decal_receiver;
+                    let mut start = batch.instances.start;
+                    for run in slots.chunk_by(|&a, &b| excludes(a) == excludes(b)) {
+                        let end = start + run.len() as u32;
+                        if excludes(run[0]) {
+                            draws += command.draw(state, pass, record.scene, start..end);
+                        }
+                        start = end;
                     }
-                    start = end;
                 }
             } else {
                 draws += command.draw_batch(state, pass, record, batch, recovery, &views)?;

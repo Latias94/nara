@@ -20,11 +20,19 @@ pub(super) fn record_indirect_shadow_groups<'a>(
         }
         let draw = &commands[group.command as usize];
         let level = run.level;
-        if bound_view != Some(draw.view(level)) {
-            pass.set_bind_group(0, views.get(draw.view(level))?, &[offset]);
-            bound_view = Some(draw.view(level));
+        let Some(view_key) = draw.view(level) else {
+            continue;
+        };
+        if bound_view != Some(view_key) {
+            pass.set_bind_group(0, views.get(view_key)?, &[offset]);
+            bound_view = Some(view_key);
         }
-        let first_lod = min_lod_bias.min(group.lod_count - 1);
+        let cap = if group.is_replacement && group.lod_count >= 2 {
+            group.lod_count - 2
+        } else {
+            group.lod_count - 1
+        };
+        let first_lod = min_lod_bias.min(cap);
         let levels = if far && draw.has_proxy() {
             4..5
         } else {
@@ -59,14 +67,20 @@ pub(super) fn record_spans<'a>(
     let mut bound_view = None;
     let mut bound = None;
     let mut draws = 0;
-    for (command, lod, slots) in layer_spans_filtered(spans, layer, bias, pass_static, |id, lod| {
-        commands[id as usize].effective_lod(lod, layer)
-    }) {
+    for (command, lod, slots) in
+        layer_spans_filtered(spans, layer, bias, pass_static, |id, lod, hold| {
+            commands[id as usize].effective_lod(lod, layer, hold)
+        })
+    {
         let draw = &commands[command as usize];
         if bound != Some((command, lod)) {
-            if bound_view != Some(draw.view(lod)) {
-                pass.set_bind_group(0, views.get(draw.view(lod))?, &[offset]);
-                bound_view = Some(draw.view(lod));
+            let Some(view_key) = draw.view(lod) else {
+                bound = None;
+                continue;
+            };
+            if bound_view != Some(view_key) {
+                pass.set_bind_group(0, views.get(view_key)?, &[offset]);
+                bound_view = Some(view_key);
             }
             if !draw.bind_mesh_level(state, pass, lod, None) {
                 bound = None;

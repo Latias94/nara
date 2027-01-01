@@ -510,6 +510,15 @@ fn opaque_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     return vec4(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
 }
 
+fn opaque_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
+    let draw = draws[input.draw_surface.x];
+    let surface_index = input.draw_surface.y;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
+    clip_lod(input);
+    return vec4(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
+}
+
 fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_surface.x];
     let surface_index = input.draw_surface.y;
@@ -520,10 +529,30 @@ fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     return vec4(shaded, 1.0);
 }
 
+fn masked_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
+    let draw = draws[input.draw_surface.x];
+    let surface_index = input.draw_surface.y;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
+    clip_alpha(surface);
+    clip_lod(input);
+    let shaded = shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u);
+    return vec4(shaded, 1.0);
+}
+
 fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let surface_index = input.draw_surface.y;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    let alpha = surface.base_color.a;
+    return vec4(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
+}
+
+fn blended_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
+    let surface_index = input.draw_surface.y;
+    let mapped = material_varyings(input, surface_index, g, front);
+    let surface = material_surface(mapped, input.uv, surface_index, g, front);
+    clip_lod(input);
     let alpha = surface.base_color.a;
     return vec4(shade_radiance(mapped, input.uv, surface_index, surface, g, front, false) * alpha, alpha);
 }
@@ -553,22 +582,19 @@ fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0)
 @fragment
 fn fs_opaque_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let g = material_gradients(input);
-    clip_lod(input);
-    return opaque_color(input, front, g);
+    return opaque_color_lod(input, front, g);
 }
 
 @fragment
 fn fs_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let g = material_gradients(input);
-    clip_lod(input);
-    return masked_color(input, front, g);
+    return masked_color_lod(input, front, g);
 }
 
 @fragment
 fn fs_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let g = material_gradients(input);
-    clip_lod(input);
-    return nara_blend_output(input, blended_color(input, front, g));
+    return nara_blend_output(input, blended_color_lod(input, front, g));
 }
 
 fn clip_alpha(surface: SurfaceOverrideOutput) {

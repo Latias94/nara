@@ -109,16 +109,24 @@ impl DeviceData {
             // Custom displacement, live render targets and host-wide deforming meshes
             // can change without an ECS transform edit; SkinnedMultiMesh3d crowds use
             // per-instance palettes and qualify for GPU-driven indirect shadows.
-            let live_targets = material.images.targets().next().is_some();
+            let live_targets = record.scene.instances.draw_materials(draw).any(|(m, _)| {
+                m.images.targets().next().is_some()
+                    || m.custom
+                        .as_ref()
+                        .is_some_and(|c| c.textures().any(|image| image.target().is_some()))
+            });
+            let any_custom = record
+                .scene
+                .instances
+                .draw_materials(draw)
+                .any(|(m, _)| m.custom.is_some());
+            let any_aux = record.scene.instances.draw_has_aux(draw);
             let eligible_indirect = limits.is_some_and(|limits| {
                 (mesh.attributes().skin.is_none() || draw.multi.is_some_and(|m| m.skinned))
                     && mesh.morph_targets().is_empty()
                     && !mesh.indices().is_empty()
                     && !live_targets
-                    && material.custom.as_ref().is_none_or(|custom| {
-                        custom.textures().all(|image| image.target().is_none())
-                    })
-                    && limits.standalone(mesh.aux().is_some(), material.custom.is_some())
+                    && limits.standalone(any_aux, any_custom)
             });
 
             let proxy = draw
@@ -300,8 +308,14 @@ impl DeviceData {
                         } else {
                             ([(visible_in, base_lod), (0, 0), (0, 0), (0, 0)], 1)
                         };
+                    let is_replacement = record.batches.replacements.contains(&draw.entity);
                     for &(layer_mask, base_lod) in &lod_masks[..bucket_count] {
-                        let packed_lod = pack_span_lod(base_lod, is_static);
+                        let hold_replacement = is_replacement
+                            && draw
+                                .multi
+                                .is_some_and(|m| usize::from(base_lod) < m.lod_count as usize);
+                        let packed_lod =
+                            pack_span_lod_with_hold(base_lod, is_static, hold_replacement);
                         let tail_start = self.shadow_commands.len().saturating_sub(bucket_count);
                         if let Some(previous) = self.shadow_commands[tail_start..]
                             .iter_mut()
@@ -416,8 +430,9 @@ impl DeviceData {
                 }
                 let levels = (0..lod_count).chain(prepared.has_proxy().then_some(4));
                 let (_, first, base) = prepared.lod_mesh_offsets(record.scene, 0);
+                let is_replacement = record.batches.replacements.contains(&draw.entity);
                 let packed_lod_meta = ((lod_count - 1) as u32)
-                    | (u32::from(record.batches.replacements.contains(&draw.entity)) << 9)
+                    | (u32::from(is_replacement) << 9)
                     | if is_static {
                         SHADOW_GROUP_STATIC_BIT
                     } else {
@@ -439,6 +454,7 @@ impl DeviceData {
                         })
                     {
                         old.command = command_index;
+                        old.is_replacement = is_replacement;
                         let group = &mut scratch.groups[pending_index];
                         group.max_lod_flags = packed_lod_meta;
                         group.max_distance = record.batches.max_distance(draw);
@@ -505,6 +521,7 @@ impl DeviceData {
                     lod_slot_bases,
                     instance_count,
                     is_static,
+                    is_replacement,
                 });
             }
             let mut previous = None;

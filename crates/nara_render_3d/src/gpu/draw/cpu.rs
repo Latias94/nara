@@ -8,6 +8,16 @@ use crate::gpu::{
 use nara_core::Aabb3d;
 use wgpu::util::DeviceExt;
 
+pub(in crate::gpu) fn supports_cpu_lod(table: &InstanceTable, draw: &Draw) -> bool {
+    draw.multi
+        .is_some_and(|m| !m.skinned && (m.lod_count > 0 || m.max_distance > 0.))
+        && !draw.route.scene_color
+        && table.materials.get(draw.material).alpha.blend().is_none()
+        && draw.mesh.0.attributes().skin.is_none()
+        && draw.mesh.0.morph_targets().is_empty()
+        && !draw.mesh.0.indices().is_empty()
+}
+
 impl DrawPass {
     pub(in crate::gpu) fn cpu_slots(self, scene: &Scene, draw: &Draw) -> bool {
         matches!(
@@ -16,20 +26,8 @@ impl DrawPass {
                 | Self::Depth(_, false)
                 | Self::Motion(_, false)
                 | Self::SurfaceReplay(..)
-        ) && draw
-            .multi
-            .is_some_and(|m| !m.skinned && (m.lod_count > 0 || m.max_distance > 0.))
-            && !draw.route.scene_color
-            && scene
-                .instances
-                .materials
-                .get(draw.material)
-                .alpha
-                .blend()
-                .is_none()
-            && draw.mesh.0.attributes().skin.is_none()
-            && draw.mesh.0.morph_targets().is_empty()
-            && !draw.mesh.0.indices().is_empty()
+                | Self::MToonOutline(_, _, DrawLayer::Opaque)
+        ) && supports_cpu_lod(scene.instances, draw)
     }
 }
 
@@ -196,7 +194,8 @@ fn dominant_pair(
     let quantize = |t: f32| (t.clamp(0., 1.) * 65535.).round_ties_even() / 65535.;
     if max > 0. {
         let q = if width > 0. {
-            quantize((distance - max) / width + 0.5)
+            let start = max - width.min(max) * 0.5;
+            quantize((distance - start) / (max + width * 0.5 - start).max(1e-6))
         } else {
             f32::from(distance >= max)
         };
@@ -233,11 +232,12 @@ fn upload(context: &RenderPassContext<'_>, rows: &[[u32; 4]]) -> GpuResult<wgpu:
 }
 
 impl CpuSlots {
-    pub(super) fn camera(
+    pub(super) fn camera_filtered(
         context: &RenderPassContext<'_>,
         record: ViewRecord<'_>,
         batch: &DrawBatch,
         command: &DrawCommand,
+        keep: impl Fn(u32) -> bool,
     ) -> GpuResult<Self> {
         let mut grouped: [Vec<[u32; 4]>; 4] = Default::default();
         let table = &record.scene.instances;
@@ -247,6 +247,9 @@ impl CpuSlots {
             .clone()
             .zip(batch.slots(record.draw_indices))
         {
+            if !keep(slot) {
+                continue;
+            }
             let draw = &table.draws[slot as usize];
             let bounds = draw.effective_bounds(&view.cull, view.camera.forward);
             for (level, fade) in selection(table, draw, bounds, view).into_iter().flatten() {
@@ -289,7 +292,10 @@ impl CpuSlots {
             .enumerate()
             .filter(|(_, r)| !r.is_empty())
         {
-            pass.set_bind_group(0, views.get(command.view(level))?, &[]);
+            let Some(view_key) = command.view(level) else {
+                continue;
+            };
+            state.bind_view(pass, views, view_key)?;
             if !command.bind_mesh_level(state, pass, level, None) {
                 continue;
             }
@@ -300,7 +306,6 @@ impl CpuSlots {
             }
         }
         command.unbind_aux(pass);
-        pass.set_bind_group(0, views.get(command.view(0))?, &[]);
         state.stats.direct_draw_calls += count;
         Ok(count)
     }
@@ -320,6 +325,11 @@ fn terminal_fade_quantizes_endpoints_and_never_emits_three_levels() {
         dominant_pair([0.4, 0.1, 0.1, 0.4], 3, 10., 0., 2.).map(|p| p.unwrap().0),
         [0, 3]
     );
+    // Large fade width relative to max_distance must clamp the fade start cleanly,
+    // never pre-fading an instance right at the camera (distance == 0).
+    assert_eq!(dominant_pair(lone, 0, 0., 5., 20.), [Some((0, 0.)), None]);
+    assert_eq!(dominant_pair(lone, 0, 2.5, 5., 20.), [Some((0, 0.)), None]);
+    assert_eq!(dominant_pair(lone, 0, 15., 5., 20.), [None, None]);
 }
 
 pub(super) struct ShadowSlots {

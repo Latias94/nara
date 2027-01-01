@@ -445,6 +445,7 @@ impl MaterialTable {
         world: &World,
         inspect: bool,
         draws: &[super::Draw],
+        extra_casters: impl IntoIterator<Item = (usize, bool)>,
     ) -> bool {
         let revision = super::store_revision::<ImageAsset>(world);
         if !inspect && self.images == revision {
@@ -481,23 +482,26 @@ impl MaterialTable {
         const MTOON_UV_ANIM_MASK: u16 = 1 << 7;
         const TRANSMISSION: u16 = 1 << 10;
         const HEIGHT: u16 = 1 << 14;
+        let affects_shadow_mask = |slot: usize, transmission: bool| {
+            let material = self.get(slot);
+            let delta = material.image_delta;
+            // fs_shadow_mask uses parallax-adjusted UVs, MToon UV animation masks,
+            // and attenuates transmitted coverage by the sampled metallic factor.
+            (delta & BASE_COLOR != 0
+                || material.mtoon.is_some() && delta & MTOON_UV_ANIM_MASK != 0
+                || transmission && delta & (TRANSMISSION | METALLIC_ROUGHNESS) != 0
+                || delta & HEIGHT != 0
+                    && material
+                        .source
+                        .as_ref()
+                        .is_some_and(|asset| asset.descriptor().height_scale > 0.0))
+                && coverage_alpha(material.alpha, transmission) == PsoAlphaMode::Mask
+        };
         changed
-            && draws.iter().any(|d| {
-                let material = self.get(d.material);
-                let delta = material.image_delta;
-                let transmission = d.route.stock_transmission;
-                // fs_shadow_mask uses parallax-adjusted UVs, MToon UV animation masks,
-                // and attenuates transmitted coverage by the sampled metallic factor.
-                (delta & BASE_COLOR != 0
-                    || material.mtoon.is_some() && delta & MTOON_UV_ANIM_MASK != 0
-                    || transmission && delta & (TRANSMISSION | METALLIC_ROUGHNESS) != 0
-                    || delta & HEIGHT != 0
-                        && material
-                            .source
-                            .as_ref()
-                            .is_some_and(|asset| asset.descriptor().height_scale > 0.0))
-                    && caster_geometry(d)
-                    && coverage_alpha(material.alpha, transmission) == PsoAlphaMode::Mask
-            })
+            && (draws.iter().any(|d| {
+                caster_geometry(d) && affects_shadow_mask(d.material, d.route.stock_transmission)
+            }) || extra_casters
+                .into_iter()
+                .any(|(slot, transmission)| affects_shadow_mask(slot, transmission)))
     }
 }

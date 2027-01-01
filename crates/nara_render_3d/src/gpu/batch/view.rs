@@ -205,7 +205,10 @@ impl ViewBatches {
         if max > 0. && distance >= max {
             return None;
         }
-        let lod = self.shadows.lod(scene, draw);
+        let lod = self
+            .shadows
+            .lod(scene, draw)
+            .min(self.lod_limit(draw) as u8);
         if self.replacements.contains(&draw.entity)
             && let Some(last) = scene.instances.multi_lods(draw.entity).last()
         {
@@ -234,7 +237,38 @@ impl ViewBatches {
                     && crate::gpu::shadows::casts_shadow(scene, draw)
                     && self.shadows.intersects(draw, &frusta, 0.0)
             })
-            .all(|draw| self.shadow_lod(scene, draw) == other.shadow_lod(scene, draw))
+            .all(|draw| {
+                if self.shadow_lod(scene, draw) != other.shadow_lod(scene, draw) {
+                    return false;
+                }
+                // `shared_atlas_owner` can be queried during graph planning before
+                // `admit_lods` populates `replacements`. Also check the post-admission
+                // compound-replacement cutoffs so two views on opposite sides of a linked
+                // `max_distance` or terminal replacement distance never share an atlas.
+                let Some(multi) = draw.multi else {
+                    return true;
+                };
+                let self_dist = draw
+                    .bounds
+                    .map_or(0., |b| b.center().distance(self.shadows.eye));
+                let other_dist = draw
+                    .bounds
+                    .map_or(0., |b| b.center().distance(other.shadows.eye));
+                if multi.distance_link.is_some()
+                    && multi.max_distance > 0.
+                    && (self_dist >= multi.max_distance) != (other_dist >= multi.max_distance)
+                {
+                    return false;
+                }
+                if multi.lod_count > 0
+                    && let Some(last) = scene.instances.multi_lods(draw.entity).last()
+                    && last.surface_override() != 0
+                    && (self_dist >= last.transition[0]) != (other_dist >= last.transition[0])
+                {
+                    return false;
+                }
+                true
+            })
     }
     pub(super) fn finish_layers(
         &mut self,

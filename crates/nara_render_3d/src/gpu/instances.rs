@@ -384,7 +384,12 @@ impl InstanceTable {
             || present != self.catalog
             || ticks.into_iter().flatten().any(|t| touched(t.changed));
         self.catalog = present;
-        self.caster_changed = self.materials.refresh_images(world, inspect, &self.draws);
+        self.caster_changed = self.materials.refresh_images(
+            world,
+            inspect,
+            &self.draws,
+            self.multi.lod_shadow_materials(),
+        );
         self.static_caster_changed = self.caster_changed;
         meshes.extract(world, since, inspect, self)?;
         let mut lods = std::mem::take(&mut self.lods);

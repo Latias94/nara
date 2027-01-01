@@ -179,32 +179,33 @@ impl MaterialRequests {
         let outline = DrawPass::Outline(samples);
         if self.concrete.is_some() {
             let toon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
-            let mut stock = |batch, pass, flags| self.add_stock(scene, batch, pass, flags);
             for batch in view.all() {
                 if batch.layer == DrawLayer::Opaque {
-                    stock(batch, depth, flags);
+                    self.add_stock(scene, batch, depth, flags);
                 }
-                stock(batch, color_pass(batch.layer), flags);
+                self.add_stock(scene, batch, color_pass(batch.layer), flags);
                 if toon
                     && batch.layer >= DrawLayer::TransparentWithZWrite
                     && crate::gpu::draw::has_mtoon_outline_draw(scene, view.shading, batch)
                 {
-                    stock(
-                        batch,
+                    self.add(
+                        scene,
+                        batch.draw,
                         DrawPass::outline(format, samples, batch.layer),
                         flags,
+                        batch.indirect.is_some(),
                     );
                 }
             }
             if toon {
                 let pass = DrawPass::outline(format, samples, DrawLayer::Opaque);
                 for batch in &view.mtoon_outlines {
-                    stock(batch, pass, flags);
+                    self.add(scene, batch.draw, pass, flags, batch.indirect.is_some());
                 }
             }
             if outlines {
                 for batch in &view.outlines {
-                    stock(batch, outline, plain);
+                    self.add_stock(scene, batch, outline, plain);
                 }
             }
         }
@@ -248,10 +249,28 @@ impl MaterialRequests {
     ) {
         let draw = &scene.instances.draws[index];
         let slots = indirect || pass.cpu_slots(scene, draw);
-        self.add_level(scene, (index, draw), pass, flags, slots);
+        let outline = matches!(pass, DrawPass::MToonOutline(..));
+        if !outline
+            || scene
+                .instances
+                .materials
+                .get(draw.material)
+                .has_mtoon_outline()
+        {
+            self.add_level(scene, (index, draw), pass, flags, slots);
+        }
         if draw.multi.is_some() && (slots || pass == DrawPass::Shadow) {
             for level in scene.instances.multi_lods(draw.entity) {
                 let lod = level.draw(draw);
+                if outline
+                    && !scene
+                        .instances
+                        .materials
+                        .get(lod.material)
+                        .has_mtoon_outline()
+                {
+                    continue;
+                }
                 self.add_level(
                     scene,
                     (index, &lod),

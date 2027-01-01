@@ -11,8 +11,8 @@ use nara_core::{Affine3A, EntityUuid, Quat, Vec3};
 use nara_reflect::Schema;
 use nara_render_data_3d::{
     BiomePlacement3d, BiomeScatter3d, BiomeSpeciesRule3d, HydrologyField3d, HydrologyWaterBody3d,
-    LodGroup3d, LodLevel3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
-    River3d, Terrain3dSource, Water3d, WorldRectXz3d,
+    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, River3d,
+    Terrain3dSource, Water3d, WorldRectXz3d,
 };
 use nara_scene::{
     WorldPartitionGridSource,
@@ -402,34 +402,21 @@ fn emit(
     let mut batch = MultiMesh3d::new(rule.mesh.expect("validated mesh"), instances);
     batch.material = rule.material.map(Into::into);
     batch.displacement_margin = (rule.wind.sway + rule.wind.flutter).max(0.0);
-    // Species v1 supplies products only. Use fixed world-metre cutoffs for rigid LODs and
-    // a separate material-bearing far band on the same entity for the billboard.
-    for (mesh, min_distance) in [(rule.lod1, 32.), (rule.lod2, 64.)] {
+    // Species v1 supplies products only. Use fixed world-metre cutoffs across all 4 rigid LODs,
+    // binding the impostor billboard and its per-LOD material directly on `MultiMesh3d.lods`.
+    for (mesh, material, min_distance) in [
+        (rule.lod1, None, 32.),
+        (rule.lod2, None, 64.),
+        (rule.impostor, rule.impostor_material, 128.),
+    ] {
         if let Some(mesh) = mesh {
             batch.lods.push(MultiMeshLod3d {
                 mesh: mesh.into(),
+                material: material.map(Into::into),
                 min_distance,
                 max_screen_fraction: None,
             });
         }
-    }
-    if let Some(mesh) = rule.impostor {
-        row.set(&LodGroup3d {
-            levels: vec![
-                LodLevel3d {
-                    max_distance: Some(128.),
-                    mesh: batch.mesh.clone(),
-                    material: batch.material.clone(),
-                },
-                LodLevel3d {
-                    max_distance: None,
-                    mesh: mesh.into(),
-                    material: rule.impostor_material.map(Into::into),
-                },
-            ],
-            ..Default::default()
-        })
-        .map_err(|e| asset.error(e))?;
     }
     row.set(&batch).map_err(|e| asset.error(e))
 }

@@ -75,7 +75,11 @@ impl MeshPresentation {
             }) {
                 continue;
             }
-            let choices = if draw.multi.is_some() {
+            let choices = if draw.multi.is_some()
+                && (indirect
+                    || (batches.shading != crate::CameraShading3d::Wireframe
+                        && super::draw::cpu::supports_cpu_lod(instances, draw)))
+            {
                 super::draw::cpu::selection(instances, draw, bounds, batches)
             } else {
                 [Some((0, instances.data[slot].lod_fade())), None]

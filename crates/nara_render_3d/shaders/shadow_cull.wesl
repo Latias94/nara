@@ -123,13 +123,14 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
                 }
             }
         }
-        // A compound replacement must switch exactly when its companion stops casting.
+        let layer_lod_bias = layer.lod_bias & 0xffu;
+        var effective_lod = min(max(base_lod, layer_lod_bias), max_lod);
+        // A compound replacement must switch exactly when its companion stops casting,
+        // even when cascade LOD bias would otherwise promote a near instance onto the impostor.
         if (group.max_lod_flags & 0x200u) != 0u && max_lod > 0u {
             let replace = distance(params.camera_origin, center) >= group.lod_thresholds[max_lod - 1u];
-            base_lod = select(min(base_lod, max_lod - 1u), max_lod, replace);
+            effective_lod = select(min(effective_lod, max_lod - 1u), max_lod, replace);
         }
-        let layer_lod_bias = layer.lod_bias & 0xffu;
-        let effective_lod = min(max(base_lod, layer_lod_bias), max_lod);
         let cmd = select(group.lod_commands[effective_lod], group.proxy_command, proxy);
         let flat_cmd = layer_index * params.command_count + cmd;
         let local_idx = atomicAdd(&indirect[flat_cmd * 5u + 1u], 1u);
