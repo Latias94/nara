@@ -1,6 +1,8 @@
-use std::{fs, thread};
+use std::{fs, sync::atomic::AtomicUsize, thread};
 
+use super::key::{COOKED_PRODUCT_FORMAT_VERSION, NIC1_CODEC_VERSION, hash_field};
 use super::*;
+use crate::AssetSourcePath;
 use crate::{
     NpakEntryKind,
     importer::project_dependencies::{ContentFingerprint, DependencyFingerprint, StemProbe},

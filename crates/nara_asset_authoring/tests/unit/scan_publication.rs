@@ -152,3 +152,37 @@ fn wide_directory_visits_every_sibling_in_deterministic_order() {
         assert_eq!(path.as_str(), format!("assets/d{i:04}/x.bin"));
     }
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn ignored_directory_links_are_skipped_even_with_an_unrelated_exception() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let assets = project.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let link = assets.join("ignored");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir(outside.path(), &link) {
+        if error.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{error}");
+    }
+    fs::write(outside.path().join("keep.txt"), b"outside").unwrap();
+    fs::write(assets.join("keep.png"), []).unwrap();
+    let rules = assets.join(".naraignore");
+    fs::write(&rules, "ignored/\n!keep.txt\n").unwrap();
+    let roots = [AssetSourcePath::new("assets").unwrap()];
+    let scan = || ProjectAssetDatabase::scan(project.path(), &roots, AssetScanMode::Discover);
+    let database = scan().unwrap();
+    assert!(
+        database
+            .record_for_path(&AssetSourcePath::new("assets/keep.png").unwrap())
+            .is_some()
+    );
+    assert!(!outside.path().join("keep.txt.meta").exists());
+    fs::remove_file(rules).unwrap();
+    assert!(matches!(scan(), Err(AssetScanError::InvalidEntry { .. })));
+}

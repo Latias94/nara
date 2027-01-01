@@ -16,7 +16,34 @@ use nara_dev_protocol::editor_ipc::{
     EditorIpcErrorCode, MAX_PROPOSAL_ID_BYTES,
     transport::{ControlTransport, DiscoveredEndpoint, ReplyPort},
 };
-use std::{cell::RefCell, path::Path, sync::mpsc};
+use std::{cell::RefCell, io, path::Path, sync::mpsc, thread::JoinHandle};
+
+// The IPC closure owns both ends of the worker lifecycle. If spawning it fails,
+// dropping the unstarted closure must still disconnect and join the wake thread.
+struct WakeWorker {
+    notify: Option<mpsc::SyncSender<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl WakeWorker {
+    fn notify(&self) -> bool {
+        self.notify.as_ref().is_some_and(|sender| {
+            !matches!(
+                sender.try_send(()),
+                Err(mpsc::TrySendError::Disconnected(_))
+            )
+        })
+    }
+}
+
+impl Drop for WakeWorker {
+    fn drop(&mut self) {
+        drop(self.notify.take());
+        if let Some(wake_handle) = self.handle.take() {
+            let _ = wake_handle.join();
+        }
+    }
+}
 
 impl From<ProposalError> for EditorIpcError {
     fn from(error: ProposalError) -> Self {
@@ -119,16 +146,21 @@ impl EditorControlServer {
         let (stop, shutdown) = mpsc::channel::<()>();
         // At most one additional wake is needed while the host is being notified.
         let (notify, notifications) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let wake_handle = std::thread::Builder::new()
             .name("nara-editor-wake".into())
             .spawn(move || {
                 while notifications.recv().is_ok() {
                     wake();
                 }
             })?;
+        let worker = WakeWorker {
+            notify: Some(notify),
+            handle: Some(wake_handle),
+        };
         let mut transport = self.transport;
         let discovery = path.clone();
         let published = endpoint.clone();
+        let (unpublished, removed) = mpsc::channel();
         let (released, stopped) = mpsc::channel();
         std::thread::Builder::new()
             .name("nara-editor-ipc".into())
@@ -142,9 +174,7 @@ impl EditorControlServer {
                         last_request = Some(std::time::Instant::now());
                         match tx.try_send(batch) {
                             Ok(()) => {
-                                if let Err(mpsc::TrySendError::Disconnected(_)) =
-                                    notify.try_send(())
-                                {
+                                if !worker.notify() {
                                     break;
                                 }
                             }
@@ -178,17 +208,28 @@ impl EditorControlServer {
                 }
                 drop(transport);
                 // Publication::drop is best effort. A successor may already own the path.
-                let cleanup = discovery.try_exists().and_then(|exists| {
-                    if exists
-                        && !DiscoveredEndpoint::discover(&self.runtime_dir, &self.workspace_root)
+                let cleanup = match nara_core::fs::is_link_at(&discovery) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
+                    Ok(false) => {
+                        if DiscoveredEndpoint::discover(&self.runtime_dir, &self.workspace_root)
                             .is_ok_and(|current| current.record() != &published)
-                    {
-                        return Err(std::io::Error::other(
-                            "could not verify editor endpoint removal",
-                        ));
+                        {
+                            Ok(())
+                        } else if matches!(
+                            nara_core::fs::is_link_at(&discovery),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound
+                        ) {
+                            // A successor exited and removed the discovery file during verification.
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("could not verify editor endpoint removal"))
+                        }
                     }
-                    Ok(())
-                });
+                    Ok(true) => Err(io::Error::other("could not verify editor endpoint removal")),
+                };
+                let _ = unpublished.send(cleanup.as_ref().err().map(ToString::to_string));
+                drop(worker);
                 let _ = released.send(cleanup);
             })?;
         Ok(EditorControlInbox {
@@ -197,6 +238,7 @@ impl EditorControlServer {
             rx,
             pending: RefCell::default(),
             stop,
+            removed,
             stopped: Some(stopped),
             authoring_leases: RefCell::new(self.authoring_leases),
         })
@@ -211,19 +253,27 @@ pub struct EditorControlInbox {
     rx: mpsc::Receiver<Batch>,
     pending: RefCell<Option<Batch>>,
     stop: mpsc::Sender<()>,
+    removed: mpsc::Receiver<Option<String>>,
     stopped: Option<mpsc::Receiver<std::io::Result<()>>>,
     authoring_leases: RefCell<AuthoringLeaseStore>,
 }
 impl Drop for EditorControlInbox {
     fn drop(&mut self) {
-        // Allow the discovery lock's two-second deadline plus scheduling slack.
-        if let Err(error) = self.shutdown_timeout(std::time::Duration::from_secs(3)) {
-            eprintln!("Editor IPC shutdown failed: {error}");
+        if self.stopped.is_none() {
+            return;
+        }
+        // A host wake may depend on the dropping thread. Wait only for removal,
+        // allowing the discovery lock's two-second deadline plus scheduling slack.
+        let _ = self.stop.send(());
+        match self.removed.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(None) => {}
+            Ok(Some(error)) => eprintln!("Editor IPC shutdown failed: {error}"),
+            Err(error) => eprintln!("Editor IPC cleanup was not acknowledged: {error}"),
         }
     }
 }
 impl EditorControlInbox {
-    /// Stop accepting requests and wait for endpoint cleanup, independently of host wakes.
+    /// Stop accepting requests and wait for endpoint cleanup and completion of all host wakes.
     /// A timeout leaves the completion available for a later wait.
     pub fn shutdown_timeout(&mut self, timeout: std::time::Duration) -> std::io::Result<()> {
         let Some(stopped) = &self.stopped else {
@@ -450,5 +500,64 @@ fn proposal_reply(result: Result<ProposalStatus, EditorIpcError>) -> EditorContr
             message: status.message,
         },
         Err(error) => error.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_ipc::EditorControlClient;
+    use std::{thread, time::Duration};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn shutdown_waits_for_a_slow_wake_and_can_be_retried() {
+        let root = tempfile::tempdir().unwrap();
+        let server = EditorControlServer::bind(root.path(), root.path(), 1).unwrap();
+        let (started, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let mut inbox = server
+            .into_background(move || {
+                started.send(()).unwrap();
+                resume.recv_timeout(TIMEOUT).unwrap();
+                finished.send(()).unwrap();
+            })
+            .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut client = EditorControlClient::connect(root.path(), root.path()).unwrap();
+                let _ = client.request(EditorControlEnvelope {
+                    request_id: 1,
+                    request: EditorControlRequest::Ping,
+                });
+            });
+            ready.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(
+                inbox
+                    .shutdown_timeout(Duration::from_millis(100))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            release.send(()).unwrap();
+            inbox.shutdown_timeout(TIMEOUT).unwrap();
+            done.try_recv()
+                .expect("shutdown returned before the wake finished");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_discovery_link_is_not_a_removed_endpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let server = EditorControlServer::bind(root.path(), root.path(), 1).unwrap();
+        let path = server.discovery_path().to_owned();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        let mut inbox = server.into_background(|| {}).unwrap();
+        assert!(inbox.shutdown_timeout(TIMEOUT).is_err());
+        assert!(nara_core::fs::is_link_at(&path).unwrap());
     }
 }

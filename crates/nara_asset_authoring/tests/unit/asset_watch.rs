@@ -77,6 +77,7 @@ fn only_the_asset_tree_and_its_mount_path_are_relevant() {
             Ok(Event::new(kind).add_path(path.into())),
             &root,
             None,
+            &mut BTreeSet::new(),
             |_, _| false,
         )
         .map(|change| change.kind)
@@ -126,6 +127,7 @@ fn only_the_asset_tree_and_its_mount_path_are_relevant() {
                 .add_path(root.join("ship.png"))),
             &root,
             None,
+            &mut BTreeSet::new(),
             |_, _| false,
         )
         .map(|change| change.kind),
@@ -142,12 +144,28 @@ fn ignore_file_edits_request_a_full_project_catalogue_scan() {
         let event = Event::new(edit)
             .add_path(directory.join(".naraignore"))
             .add_path(root.join("ship.png"));
-        let change = relevant_change(Ok(event), &root, Some(project), |_, _| true).unwrap();
+        let change = relevant_change(
+            Ok(event),
+            &root,
+            Some(project),
+            &mut BTreeSet::new(),
+            |_, _| true,
+        )
+        .unwrap();
         assert_eq!(change.kind, ChangeKind::Catalogue);
         assert!(change.paths.is_empty());
     }
     let nested = Event::new(edit).add_path(root.join("nested/.naraignore"));
-    assert!(relevant_change(Ok(nested), &root, Some(project), |_, _| false).is_none());
+    assert!(
+        relevant_change(
+            Ok(nested),
+            &root,
+            Some(project),
+            &mut BTreeSet::new(),
+            |_, _| false
+        )
+        .is_none()
+    );
 }
 
 fn wait_for_change(watcher: &AssetWatcher) -> notify::Result<()> {
@@ -264,6 +282,7 @@ fn watch_matches_portable_nested_dirs_and_mixed_verbatim_casing() {
             Ok(file_event),
             watcher.root(),
             Some(canonical_project.as_path()),
+            &mut BTreeSet::new(),
             |_, _| false,
         )
         .expect("mixed verbatim/ordinary cased asset change must match");
@@ -278,6 +297,7 @@ fn watch_matches_portable_nested_dirs_and_mixed_verbatim_casing() {
             Ok(ignore_event),
             watcher.root(),
             Some(canonical_project.as_path()),
+            &mut BTreeSet::new(),
             |_, _| false,
         )
         .expect("mixed verbatim/ordinary cased .naraignore change must match");
@@ -289,6 +309,7 @@ fn watch_matches_portable_nested_dirs_and_mixed_verbatim_casing() {
             Ok(remount_event),
             watcher.root(),
             Some(canonical_project.as_path()),
+            &mut BTreeSet::new(),
             |_, _| false,
         )
         .expect("mixed verbatim/ordinary cased ancestor create must trigger remount");
@@ -314,4 +335,67 @@ fn watch_suffix_tracks_real_directory_identity_with_missing_children() {
         Path::new("missing/assets")
     );
     assert!(directory_suffix(&temp.path().join("other/assets"), &root).is_err());
+}
+
+#[test]
+fn ambiguous_events_preserve_directory_filters_across_renames_and_removal() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let old = root.join("old");
+    let new = root.join("new");
+    let mut directories = BTreeSet::new();
+    let mut change =
+        |event| relevant_change(Ok(event), root, None, &mut directories, |_, folder| folder);
+    fs::create_dir(&old).unwrap();
+    let create = EventKind::Create(CreateKind::Any);
+    let remove = EventKind::Remove(RemoveKind::Any);
+    assert!(change(Event::new(create).add_path(old.clone())).is_none());
+    fs::rename(&old, &new).unwrap();
+    let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+    assert!(change(Event::new(rename).add_path(old).add_path(new.clone())).is_none());
+    assert!(
+        change(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(new.clone())
+        )
+        .is_none()
+    );
+    fs::remove_dir(&new).unwrap();
+    assert!(change(Event::new(remove).add_path(new.clone())).is_none());
+    fs::write(&new, []).unwrap();
+    assert!(change(Event::new(create).add_path(new.clone())).is_some());
+    fs::remove_file(&new).unwrap();
+    assert!(change(Event::new(remove).add_path(new)).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn polling_distinguishes_a_replacement_from_an_edit() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().join("assets");
+    fs::create_dir(&root).unwrap();
+    let identity = directory_identity(&root).unwrap();
+    fs::write(root.join("file"), []).unwrap();
+    assert_eq!(directory_identity(&root), Some(identity));
+    fs::rename(&root, project.path().join("old")).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert_ne!(directory_identity(&root).unwrap(), identity);
+}
+
+#[test]
+fn a_poisoned_watch_lock_does_not_block_the_next_batch() {
+    let project = tempfile::tempdir().unwrap();
+    let watcher = AssetWatcher::under(project.path(), &project.path().join("assets")).unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = watcher.watches.lock().unwrap();
+        panic!("interrupted watcher");
+    }));
+    assert!(watcher.watches.is_poisoned());
+    watcher.record_change(
+        Instant::now() - MAX_BATCH_INTERVAL,
+        ChangeKind::Remount.into(),
+    );
+    assert_eq!(
+        watcher.take_change().unwrap().unwrap().kind,
+        ChangeKind::Remount
+    );
 }

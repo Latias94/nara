@@ -245,11 +245,16 @@ pub fn trashed_assets(project: &Path) -> Result<Vec<TrashedAsset>, AssetFileErro
     Ok(entries)
 }
 
-fn read_backup(dir: &SafeDir, name: &str) -> io::Result<Vec<u8>> {
+const MAX_RESTORE_ASSET_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_backup(dir: &SafeDir, name: &str, limit: usize) -> io::Result<Vec<u8>> {
     let mut file = dir.open_file(name)?;
     let size = usize::try_from(file.metadata()?.len())
         .map_err(|_| io::Error::from(io::ErrorKind::FileTooLarge))?;
-    let bytes = nara_core::vfs::read_bounded(&mut file, size)?;
+    if size > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let bytes = nara_core::vfs::read_bounded(&mut file, limit)?;
     if bytes.len() != size {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
@@ -266,15 +271,19 @@ pub fn restore_trashed_asset(project: &Path, key: &str) -> Result<VfsPath, Asset
     let mut tx = AuthoringTransaction::new(project)?;
     check_destination(&tx, &dst, &item.path)?;
     let sidecar = format!("{dst}.meta");
+    let meta = item
+        .has_meta
+        .then(|| read_backup(&dir, "asset.meta", nara_asset::MAX_META_BYTES))
+        .transpose()?;
     tx.push(TxOp::WriteFile {
         rel_path: dst,
-        bytes: read_backup(&dir, "asset")?,
+        bytes: read_backup(&dir, "asset", MAX_RESTORE_ASSET_BYTES)?,
         overwrite: false,
     });
-    if item.has_meta {
+    if let Some(bytes) = meta {
         tx.push(TxOp::WriteFile {
             rel_path: sidecar,
-            bytes: read_backup(&dir, "asset.meta")?,
+            bytes,
             overwrite: false,
         });
     } else {
@@ -283,4 +292,41 @@ pub fn restore_trashed_asset(project: &Path, key: &str) -> Result<VfsPath, Asset
     tx.commit()?;
     discard(project, &trash, dir, key)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn oversized_backups_leave_the_trash_entry_and_destination_intact() {
+        for (name, limit) in [
+            ("asset.meta", nara_asset::MAX_META_BYTES),
+            ("asset", MAX_RESTORE_ASSET_BYTES),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let root = project.path();
+            let assets = root.join("assets");
+            fs::create_dir(&assets).unwrap();
+            fs::write(assets.join("a.png"), [1]).unwrap();
+            fs::write(assets.join("a.png.meta"), [2]).unwrap();
+            let entry = delete_project_asset(root, "a.png", true).unwrap();
+            let backup = ProjectWorkspaceLayout::new(root)
+                .trash_dir()
+                .join(&entry.key)
+                .join(name);
+            File::options()
+                .write(true)
+                .open(backup)
+                .unwrap()
+                .set_len(limit as u64 + 1)
+                .unwrap();
+            assert!(matches!(restore_trashed_asset(root, &entry.key),
+                Err(AssetFileError::Io(error)) if error.kind() == io::ErrorKind::FileTooLarge));
+            assert!(!assets.join("a.png").exists());
+            assert!(!assets.join("a.png.meta").exists());
+            assert_eq!(trashed_assets(root).unwrap(), [entry]);
+        }
+    }
 }

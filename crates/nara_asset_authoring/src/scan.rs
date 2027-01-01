@@ -555,11 +555,128 @@ fn inventory(
             } else {
                 path.as_str()
             };
-            if ignores.matches(source_path, directory)
-                && !(directory && !sidecar && ignores.has_exceptions())
-            {
+            let ignored = ignores.matches(source_path, directory);
+            if ignored && !(directory && !sidecar && ignores.has_exceptions()) {
                 continue;
             }
+            let linked = |error: &io::Error| {
+                error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<crate::source::LinkedSourceEntry>())
+            };
+            // On Unix, directory symlinks report `is_dir == false` in readdir; skip them
+            // before path normalization or case-collision tracking when they are ignored
+            // as a directory and not explicitly re-included by a `!` rule.
+            #[cfg(unix)]
+            let ignored_unix_dir_link = !directory
+                && !sidecar
+                && ignores.decision(source_path, false).is_none()
+                && ignores.matches(path.as_str(), true);
+            let mut register_entry = |path: &AssetSourcePath| -> Result<(), AssetScanError> {
+                let folded = name.to_lowercase();
+                if let Some(existing_path) = case_folded.get(&folded) {
+                    report(
+                        AssetDatabaseError::CaseInsensitivePathCollision {
+                            existing_path: existing_path.clone(),
+                            new_path: path.clone(),
+                        }
+                        .into(),
+                    )?;
+                    inventory
+                        .collisions
+                        .extend([existing_path.clone(), path.clone()]);
+                } else {
+                    case_folded.insert(folded, path.clone());
+                }
+                Ok(())
+            };
+            if directory {
+                let child = match parent.open_dir(name) {
+                    Ok(child) => child,
+                    // Exceptions justify visiting real directories, never following a link.
+                    Err(error) if ignored && linked(&error) => continue,
+                    Err(error) => {
+                        let path = match logical_path(path) {
+                            Ok(path) => path,
+                            Err(err) => {
+                                report(err)?;
+                                continue;
+                            }
+                        };
+                        register_entry(&path)?;
+                        if sidecar {
+                            report(invalid_entry(
+                                path.as_str(),
+                                "expected a regular file with the exact suffix '.meta'",
+                            ))?;
+                        } else if linked(&error) || error.kind() == io::ErrorKind::InvalidInput {
+                            report(invalid_entry(
+                                path.as_str(),
+                                "expected a regular file or directory without links",
+                            ))?;
+                        } else {
+                            report(io_error(
+                                "inspect asset entry",
+                                native_path(source, path.as_str()),
+                                error,
+                            ))?;
+                        }
+                        continue;
+                    }
+                };
+                let path = match logical_path(path) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        report(error)?;
+                        continue;
+                    }
+                };
+                register_entry(&path)?;
+                if sidecar {
+                    report(invalid_entry(
+                        path.as_str(),
+                        "expected a regular file with the exact suffix '.meta'",
+                    ))?;
+                    continue;
+                }
+                if directories.insert(path.clone()) {
+                    stack.push(ScanFrame::open(source, path, child)?);
+                }
+                continue;
+            }
+            let file = match parent.open_file(name) {
+                Ok(file) => file,
+                #[cfg(unix)]
+                Err(error) if linked(&error) && ignored_unix_dir_link => continue,
+                Err(error) => {
+                    let path = match logical_path(path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            report(err)?;
+                            continue;
+                        }
+                    };
+                    register_entry(&path)?;
+                    if sidecar && !name.ends_with(".meta") {
+                        report(invalid_entry(
+                            path.as_str(),
+                            "expected a regular file with the exact suffix '.meta'",
+                        ))?;
+                    } else if linked(&error) || error.kind() == io::ErrorKind::InvalidInput {
+                        report(invalid_entry(
+                            path.as_str(),
+                            "expected a regular file or directory without links",
+                        ))?;
+                    } else {
+                        report(io_error(
+                            "inspect asset entry",
+                            native_path(source, path.as_str()),
+                            error,
+                        ))?;
+                    }
+                    continue;
+                }
+            };
             let path = match logical_path(path) {
                 Ok(path) => path,
                 Err(error) => {
@@ -567,22 +684,8 @@ fn inventory(
                     continue;
                 }
             };
-            let folded = name.to_lowercase();
-            if let Some(existing_path) = case_folded.get(&folded) {
-                report(
-                    AssetDatabaseError::CaseInsensitivePathCollision {
-                        existing_path: existing_path.clone(),
-                        new_path: path.clone(),
-                    }
-                    .into(),
-                )?;
-                inventory
-                    .collisions
-                    .extend([existing_path.clone(), path.clone()]);
-            } else {
-                case_folded.insert(folded, path.clone());
-            }
-            if sidecar && (!name.ends_with(".meta") || directory) {
+            register_entry(&path)?;
+            if sidecar && !name.ends_with(".meta") {
                 report(invalid_entry(
                     path.as_str(),
                     "expected a regular file with the exact suffix '.meta'",
@@ -590,11 +693,7 @@ fn inventory(
                 continue;
             }
             let failure = |error: io::Error| {
-                if error
-                    .get_ref()
-                    .is_some_and(|e| e.is::<crate::source::LinkedSourceEntry>())
-                    || error.kind() == io::ErrorKind::InvalidInput
-                {
+                if linked(&error) || error.kind() == io::ErrorKind::InvalidInput {
                     invalid_entry(
                         path.as_str(),
                         "expected a regular file or directory without links",
@@ -605,24 +704,6 @@ fn inventory(
                         native_path(source, path.as_str()),
                         error,
                     )
-                }
-            };
-            if directory {
-                match parent.open_dir(name) {
-                    Ok(child) => {
-                        if directories.insert(path.clone()) {
-                            stack.push(ScanFrame::open(source, path, child)?);
-                        }
-                    }
-                    Err(error) => report(failure(error))?,
-                }
-                continue;
-            }
-            let file = match parent.open_file(name) {
-                Ok(file) => file,
-                Err(error) => {
-                    report(failure(error))?;
-                    continue;
                 }
             };
             let size = file.metadata().map_err(failure)?.len();

@@ -1,6 +1,6 @@
 use super::*;
 use crate::cooked::{AssetSegmentProduct, NpakCompression, NpakInput, encode_npak};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 
 #[path = "../support/segmented_assets.rs"]
 mod fixtures;
@@ -599,8 +599,7 @@ fn replacing_a_pending_waker_runs_its_destructor_outside_the_waiter_lock() {
     }
     impl Drop for CheckDrop {
         fn drop(&mut self) {
-            let waiter = self.cancel.0.lock().unwrap().waiters[0].upgrade().unwrap();
-            assert!(waiter.state.try_lock().is_ok());
+            self.cancel.assert_waiter_unlocked();
             self.dropped.store(true, Ordering::SeqCst);
         }
     }
@@ -803,4 +802,57 @@ fn verified_scratch_and_unrelated_pinned_residents_prevent_impossible_gets() {
         ));
     }
     assert_eq!(manual.gets.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn startup_releases_displaced_and_rejected_handles_outside_storage() {
+    use std::sync::OnceLock;
+
+    struct Probe {
+        archive: Weak<Inner>,
+        _handle: Box<dyn Send + Sync>,
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let inner = self.archive.upgrade().unwrap();
+            assert!(inner.storage.try_lock().is_ok());
+        }
+    }
+    struct Transport(Manual, Arc<OnceLock<Weak<Inner>>>);
+    impl SegmentTransport for Transport {
+        fn get(
+            &self,
+            request: SegmentGet,
+            sink: SegmentSink,
+        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            if self.0.dropped.load(Ordering::Relaxed) == 1 {
+                sink.complete(Err(SegmentError::Cancelled));
+            }
+            Ok(Box::new(Probe {
+                archive: self.1.get().unwrap().clone(),
+                _handle: self.0.get(request, sink)?,
+            }))
+        }
+    }
+    let manual = Manual::default();
+    let inner = Arc::new(OnceLock::new());
+    let archive = SegmentedArchive::new(
+        manifest(&pack(key(1), BOOT_BYTES), &pack(key(2), LATER_BYTES)),
+        Transport(manual.clone(), inner.clone()),
+        SegmentBudgetConfig::default(),
+    );
+    inner.set(Arc::downgrade(&archive.0)).unwrap();
+    let cancel = SegmentCancellation::default();
+    let mut request = std::pin::pin!(archive.request_segment(LATER, &cancel));
+    assert!(poll(request.as_mut()).is_pending());
+    let (get, sink) = manual.latest();
+    archive.start(get.clone(), sink.clone());
+    assert_eq!(manual.dropped.load(Ordering::Relaxed), 1);
+    // Synchronous completion retires the active handle and rejects the one returned by get.
+    archive.start(get, sink);
+    assert_eq!(manual.dropped.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        poll(request.as_mut()),
+        Poll::Ready(Err(SegmentError::Cancelled))
+    );
 }

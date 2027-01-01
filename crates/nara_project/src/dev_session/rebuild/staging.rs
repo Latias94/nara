@@ -7,7 +7,10 @@ use std::{
 
 use nara_core::{
     ProjectWorkspaceLayout,
-    fs::{CanonicalPath, SafeDir, is_link_at},
+    fs::{
+        CanonicalPath, FileAccess, SafeDir, is_link_at,
+        journal::{create_authored_directory, optional_not_found, remove_empty_directory},
+    },
 };
 
 /// Cross-process exclusion for rebuild generations and MCP play directories.
@@ -80,11 +83,11 @@ impl CleanupGuard {
     }
 }
 
-fn plain_dir(path: &Path) -> io::Result<()> {
+fn plain_dir(path: &Path) -> io::Result<SafeDir> {
     if is_link_at(path)? || CanonicalPath::resolve_existing(path)?.as_path() != path {
         return Err(io::Error::other("unsafe rebuild directory"));
     }
-    SafeDir::open_root(path).map(drop)
+    SafeDir::open_root(path)
 }
 fn root(project: &Path, _guard: &CleanupGuard) -> io::Result<PathBuf> {
     let mut path = CanonicalPath::resolve_existing(project)?.into_path_buf();
@@ -126,57 +129,97 @@ fn next(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<u64, DevSessionError> {
         .ok_or_else(|| io::Error::other("generation exhausted"))?)
 }
 
-// Bound cancellation latency even for large debug binaries and symbol files.
-fn transfer(
-    path: &Path,
-    output: &mut impl Write,
-    cancel: &dyn Fn() -> bool,
-) -> Result<(), DevSessionError> {
-    check_cancel(cancel)?;
-    let mut input = fs::File::open(path)?;
-    let mut buffer = vec![0; 256 * 1024];
-    loop {
-        check_cancel(cancel)?;
-        let len = input.read(&mut buffer)?;
-        if len == 0 {
-            return Ok(());
-        }
-        output.write_all(&buffer[..len])?;
-    }
-}
-
-fn hash(path: &Path, cancel: &dyn Fn() -> bool) -> Result<String, DevSessionError> {
-    let mut digest = blake3::Hasher::new();
-    transfer(path, &mut digest, cancel)?;
-    Ok(digest.finalize().to_hex().to_string())
-}
 pub(in crate::dev_session) struct Generation {
     pub path: PathBuf,
     pub digest: String,
     _lease: fs::File,
 }
-fn verified_copy(
-    source: &Path,
-    temp: &Path,
-    cancel: &dyn Fn() -> bool,
-) -> Result<String, DevSessionError> {
-    check_cancel(cancel)?;
-    let metadata = fs::symlink_metadata(source)?;
-    if !metadata.is_file() || is_link_at(source)? {
-        return Err(io::Error::other("expected regular build artifact").into());
+fn file_name(path: &Path) -> io::Result<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("invalid build artifact name"))
+}
+
+fn changed() -> io::Error {
+    io::Error::other("build artifact changed during staging")
+}
+
+// Keep the original handle alive through symbol staging so its identity cannot be recycled.
+struct Artifact {
+    file: fs::File,
+    before: fs::Metadata,
+}
+
+impl Artifact {
+    fn open(dir: &SafeDir, name: &str) -> io::Result<Self> {
+        let file = dir.open_file(name)?;
+        let before = file.metadata()?;
+        Ok(Self { file, before })
     }
-    let mut output = fs::File::create_new(temp)?;
-    transfer(source, &mut output, cancel)?;
-    #[cfg(unix)]
-    output.set_permissions(metadata.permissions())?;
-    check_cancel(cancel)?;
-    output.sync_all()?;
-    drop(output);
-    let digest = hash(temp, cancel)?;
-    if digest != hash(source, cancel)? {
-        return Err(io::Error::other("build artifact changed during staging").into());
+
+    fn verify(&self, source: &Path) -> io::Result<()> {
+        let after = self.file.metadata()?;
+        if after.len() != self.before.len() || after.modified()? != self.before.modified()? {
+            return Err(changed());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let named = fs::symlink_metadata(source)?;
+            if (named.dev(), named.ino()) != (after.dev(), after.ino())
+                || (after.ctime(), after.ctime_nsec())
+                    != (self.before.ctime(), self.before.ctime_nsec())
+            {
+                return Err(changed());
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Windows file IDs require a handle. Recheck the name without reading any bytes.
+            let named = nara_core::vfs::open_regular(source)?;
+            if !nara_core::fs::same_file(&self.file, &named)? {
+                return Err(changed());
+            }
+        }
+        Ok(())
     }
-    Ok(digest)
+
+    fn verified_copy(
+        &mut self,
+        source: &Path,
+        output: &mut fs::File,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, DevSessionError> {
+        let mut digest = blake3::Hasher::new();
+        let mut buffer = vec![0; 256 * 1024];
+        let expected = self.before.len();
+        let mut copied = 0u64;
+        loop {
+            check_cancel(cancel)?;
+            let len = match self.file.read(&mut buffer) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if len == 0 {
+                break;
+            }
+            copied = copied.checked_add(len as u64).ok_or_else(changed)?;
+            if copied > expected {
+                return Err(changed().into());
+            }
+            output.write_all(&buffer[..len])?;
+            digest.update(&buffer[..len]);
+        }
+        if copied != expected || output.metadata()?.len() != expected {
+            return Err(changed().into());
+        }
+        #[cfg(unix)]
+        output.set_permissions(self.before.permissions())?;
+        check_cancel(cancel)?;
+        output.sync_all()?;
+        self.verify(source)?;
+        Ok(digest.finalize().to_hex().to_string())
+    }
 }
 // The generation is exclusively reserved. Publish the executable last, and never
 // overwrite an existing generation even on filesystems where rename replaces files.
@@ -186,9 +229,7 @@ pub(super) fn stage(
     source: &Path,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(PathBuf, u64, Generation), DevSessionError> {
-    let name = source
-        .file_name()
-        .ok_or_else(|| io::Error::other("missing executable name"))?;
+    let name = file_name(source)?;
     let guard = CleanupGuard::acquire_until_cancelled(project, cancel).map_err(|error| {
         if error.kind() == io::ErrorKind::Interrupted {
             DevSessionError::Cancelled
@@ -200,41 +241,56 @@ pub(super) fn stage(
     let dir = root(project, &guard)?;
     let n = next(&dir, cancel)?.max(minimum);
     check_cancel(cancel)?;
-    let slot = dir.join(format!("gen-{n}"));
-    fs::create_dir(&slot)?;
+    let parent = plain_dir(&dir)?;
+    let slot_name = format!("gen-{n}");
+    let slot_path = dir.join(&slot_name);
+    let slot = create_authored_directory(&parent, &slot_name)?;
     let lease = (|| -> io::Result<_> {
-        plain_dir(&slot)?;
-        let lease = fs::File::create_new(slot.join(".active"))?;
+        let lease = slot.open_file_with(".active", FileAccess::Stage)?;
         lease.try_lock()?;
         Ok(lease)
     })();
-    if lease.is_err() {
-        let _ = fs::remove_dir_all(&slot);
-    }
-    let lease = lease?;
+    let lease = match lease {
+        Ok(lease) => lease,
+        Err(error) => {
+            let _ = clear_generation(slot);
+            let _ = remove_empty_directory(&parent, &slot_name, &slot_path);
+            return Err(error.into());
+        }
+    };
     drop(guard);
     let result = (|| -> Result<_, DevSessionError> {
-        let path = slot.join(name);
-        let temp = slot.join(".binary.partial");
-        let digest = verified_copy(source, &temp, cancel)?;
+        check_cancel(cancel)?;
+        let path = slot_path.join(name);
+        let source_dir = source
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let source_dir = nara_core::fs::CanonicalPath::resolve_existing(source_dir)?;
+        let inputs = SafeDir::open_for_lookup(source_dir.as_path())?;
+        let mut binary = Artifact::open(&inputs, name)?;
+        let mut temp = slot.open_file_with(".binary.partial", FileAccess::Stage)?;
+        let digest = binary.verified_copy(source, &mut temp, cancel)?;
         check_cancel(cancel)?;
         let pdb = source.with_extension("pdb");
-        if pdb != source && pdb.try_exists()? {
-            let symbols = slot.join(".symbols.partial");
-            verified_copy(&pdb, &symbols, cancel)?;
-            if digest != hash(source, cancel)? {
-                return Err(io::Error::other("executable changed during symbol staging").into());
-            }
-            fs::rename(symbols, path.with_extension("pdb"))?;
+        if pdb != source
+            && let Some(mut symbols) =
+                optional_not_found(Artifact::open(&inputs, file_name(&pdb)?))?
+        {
+            let mut output = slot.open_file_with(".symbols.partial", FileAccess::Stage)?;
+            symbols.verified_copy(&pdb, &mut output, cancel)?;
+            slot.publish_staging(&output, ".symbols.partial", file_name(&pdb)?, false)?;
         }
         check_cancel(cancel)?;
-        fs::rename(temp, &path)?;
+        binary.verify(source)?;
+        slot.publish_staging(&temp, ".binary.partial", name, false)?;
         Ok(Generation {
             path,
             digest,
             _lease: lease,
         })
     })();
+    drop(slot);
     if result.is_err() {
         remove(&dir, n, cancel)
     }
@@ -250,23 +306,30 @@ pub(super) fn remove(dir: &Path, n: u64, cancel: &dyn Fn() -> bool) {
 }
 
 fn remove_locked(dir: &Path, n: u64, _guard: &CleanupGuard) {
-    let path = dir.join(format!("gen-{n}"));
-    if plain_dir(dir).is_err() || plain_dir(&path).is_err() {
-        return;
+    let name = format!("gen-{n}");
+    let Ok(parent) = plain_dir(dir) else { return };
+    if parent.open_dir(&name).and_then(clear_generation).is_ok() {
+        let _ = remove_empty_directory(&parent, &name, &dir.join(&name));
     }
-    let Ok(slot) = SafeDir::open_root(&path) else {
-        return;
-    };
-    let lease = match slot.open_file(".active") {
-        Ok(file) if file.try_lock().is_ok() => Some(file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        _ => return,
-    };
-    // Drop both the `.active` lock handle and directory handle before removing `gen-{n}` so
-    // Windows does not leave the directory delete-pending/non-empty due to open handles.
-    drop(lease);
-    drop(slot);
-    let _ = fs::remove_dir_all(path);
+}
+
+fn clear_generation(mut slot: SafeDir) -> io::Result<()> {
+    let entries = slot.read_dir()?;
+    let lease = optional_not_found(slot.open_publish_file(".active"))?;
+    if let Some(lease) = &lease {
+        lease.try_lock()?;
+    }
+    // Generations are flat. Refuse unexpected directories and links, and retire the lease last.
+    for entry in entries {
+        let child = entry.name.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        if child != ".active" {
+            slot.open_publish_file(child)?.remove()?;
+        }
+    }
+    if let Some(lease) = lease {
+        lease.remove()?;
+    }
+    Ok(())
 }
 pub(super) fn prune(dir: &Path, previous: u64, cancel: &dyn Fn() -> bool) {
     let Ok(guard) = CleanupGuard::for_rebuild(dir, cancel) else {
@@ -303,6 +366,60 @@ pub(super) fn check_image(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_pass_staging_hashes_the_published_bytes_and_keeps_symbols() {
+        let project = tempfile::tempdir().unwrap();
+        let source = project.path().join("game.bin");
+        let bytes = vec![17; 513 * 1024];
+        fs::write(&source, &bytes).unwrap();
+        fs::write(source.with_extension("pdb"), b"symbols").unwrap();
+        let (_, _, generation) = stage(project.path(), 1, &source, &|| false).unwrap();
+        assert_eq!(generation.digest, blake3::hash(&bytes).to_hex().as_str());
+        assert_eq!(fs::read(&generation.path).unwrap(), bytes);
+        assert_eq!(
+            fs::read(generation.path.with_extension("pdb")).unwrap(),
+            b"symbols"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_refuses_linked_and_replaced_sources_and_linked_generations() {
+        use std::os::unix::fs::symlink;
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let source = project.path().join("game.bin");
+        let target = other.path().join("keep.bin");
+        fs::write(&target, b"keep").unwrap();
+        symlink(&target, &source).unwrap();
+        assert!(stage(project.path(), 1, &source, &|| false).is_err());
+        fs::remove_file(&source).unwrap();
+        fs::write(&source, vec![17; 512 * 1024]).unwrap();
+        let dir = project.path().join(ProjectWorkspaceLayout::REBUILD_DIR_REL);
+        let slot = dir.join("gen-1");
+        let swapped = std::cell::Cell::new(false);
+        let result = stage(project.path(), 1, &source, &|| {
+            if !swapped.get()
+                && slot
+                    .join(".binary.partial")
+                    .metadata()
+                    .is_ok_and(|m| m.len() > 0)
+            {
+                fs::rename(&source, source.with_extension("old")).unwrap();
+                symlink(&target, &source).unwrap();
+                swapped.set(true);
+            }
+            false
+        });
+        assert!(swapped.get() && result.is_err());
+        assert!(!slot.exists());
+        symlink(other.path(), &slot).unwrap();
+        let canonical = CanonicalPath::resolve_existing(&dir).unwrap();
+        remove(canonical.as_path(), 1, &|| false);
+        assert!(slot.is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
 
     #[test]
     fn cancellation_interrupts_lock_wait_and_partial_copy() {

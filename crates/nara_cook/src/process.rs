@@ -347,10 +347,16 @@ impl SupervisedProcess {
         self.resource_usage
     }
 
-    fn sample_resource_usage(&mut self) {
+    fn sample_resource_usage(&mut self) -> io::Result<()> {
         if let Some(child) = self.child.as_ref() {
             self.resource_usage.merge_max(child.resource_usage());
+            #[cfg(target_os = "macos")]
+            self.resource_usage.merge_max(ProcessResourceUsage {
+                peak_memory_bytes: child.sample_live_memory_bytes()?,
+                cpu_time_ms: None,
+            });
         }
+        Ok(())
     }
 
     fn advance(&mut self, stop: bool) -> io::Result<()> {
@@ -498,11 +504,14 @@ fn exchange_worker(
     limits: &ProcessLimits,
     stop: &mut dyn FnMut() -> bool,
 ) -> io::Result<IsolatedRun> {
-    let mut breach = None;
+    let breach = std::cell::Cell::new(None);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
         if chunk.len() > cap.saturating_sub(output.len()) {
+            if breach.get().is_none() {
+                breach.set(Some(IsolatedBreach::OutputCap));
+            }
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         output.extend_from_slice(chunk);
@@ -510,15 +519,34 @@ fn exchange_worker(
     };
     let wait_result = process.wait_with(
         || {
-            if stop() {
-                breach = Some(IsolatedBreach::Cancelled);
-            } else if started.elapsed() >= limits.wall_time {
-                breach = Some(IsolatedBreach::WallTime);
+            if breach.get().is_some() {
+                return true;
             }
-            breach.is_some()
+            if stop() {
+                breach.set(Some(IsolatedBreach::Cancelled));
+            } else if started.elapsed() >= limits.wall_time {
+                breach.set(Some(IsolatedBreach::WallTime));
+            }
+            breach.get().is_some()
         },
         |run| {
-            run.sample_resource_usage();
+            run.sample_resource_usage()?;
+            // Enforce macOS memory caps strictly while the child is still live (using
+            // `ri_phys_footprint`, never post-reap `ru_maxrss` which includes clean mappings).
+            #[cfg(target_os = "macos")]
+            if breach.get().is_none()
+                && let Some(cap) = limits.memory_bytes.filter(|&cap| cap > 0)
+                && let Some(child) = &mut run.child
+                && run
+                    .resource_usage
+                    .peak_memory_bytes
+                    .is_some_and(|bytes| bytes > cap)
+            {
+                breach.set(Some(IsolatedBreach::Memory));
+                // Do not give an over-budget allocator a termination grace period.
+                run.shutdown = Some(Shutdown::Killing(Instant::now() + KILL_TIMEOUT));
+                child.terminate(true)?;
+            }
             let out = run.stdout.drain_raw(run.exit, |chunk| {
                 append(&mut stdout, limits.max_stdout_bytes, chunk)
             });
@@ -529,9 +557,12 @@ fn exchange_worker(
             request.pump(run.shutdown.is_some() || run.exit.is_some())
         },
     );
+    let mut breach = breach.get();
     let usage = process.resource_usage();
     let status = match wait_result {
         Ok(status) => Some(status),
+        // Preserve `None` status on OutputCap; otherwise keep any observed exit status.
+        Err(_) if breach == Some(IsolatedBreach::OutputCap) => None,
         // A late pipe error cannot change why the supervisor stopped the worker.
         Err(_) if breach.is_some() => process.exit.map(|(status, _)| status),
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
@@ -564,20 +595,34 @@ fn classify_exit_breach(
     limits: &ProcessLimits,
     usage: ProcessResourceUsage,
 ) -> Option<IsolatedBreach> {
-    let near_memory_cap = limits.memory_bytes.is_some_and(|cap| {
-        usage
-            .peak_memory_bytes
-            .is_some_and(|peak| peak >= cap - cap / 10)
-    });
+    let near_cpu_cap = limits
+        .cpu_time_secs
+        .filter(|&secs| secs > 0)
+        .is_some_and(|secs| {
+            usage
+                .cpu_time_ms
+                .is_some_and(|ms| ms >= secs.saturating_mul(1000).saturating_sub(100))
+        });
+    let near_memory_cap = limits
+        .memory_bytes
+        .filter(|&cap| cap > 0)
+        .is_some_and(|cap| {
+            usage
+                .peak_memory_bytes
+                .is_some_and(|peak| peak >= cap - cap / 10)
+        });
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
-        if status.signal() == Some(libc::SIGXCPU) {
+        if status.signal() == Some(libc::SIGXCPU)
+            || (status.signal() == Some(libc::SIGKILL) && near_cpu_cap)
+        {
             return Some(IsolatedBreach::CpuTime);
         }
         // SIGABRT also covers assertions and panics. Require supporting RSS
         // evidence for aborts, retaining SIGKILL as the hard-limit fallback.
-        if (status.signal() == Some(libc::SIGKILL) && limits.memory_bytes.is_some())
+        if (status.signal() == Some(libc::SIGKILL)
+            && limits.memory_bytes.is_some_and(|cap| cap > 0))
             || (status.signal() == Some(libc::SIGABRT) && near_memory_cap)
         {
             return Some(IsolatedBreach::Memory);
@@ -586,13 +631,7 @@ fn classify_exit_breach(
     #[cfg(windows)]
     {
         // ERROR_NOT_ENOUGH_QUOTA (1816) is Windows Job Object CPU time termination code.
-        if status.code() == Some(1816)
-            || limits.cpu_time_secs.is_some_and(|secs| {
-                usage.cpu_time_ms.is_some_and(|cpu_time_ms| {
-                    cpu_time_ms >= secs.saturating_mul(1000).saturating_sub(100)
-                })
-            })
-        {
+        if status.code() == Some(1816) || near_cpu_cap {
             return Some(IsolatedBreach::CpuTime);
         }
         if near_memory_cap {

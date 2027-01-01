@@ -5,7 +5,6 @@ use std::{
     io,
     path::{self, Path, PathBuf},
     process::ExitStatus,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -65,6 +64,7 @@ pub struct PlayProcess {
     controlled: bool,
     channel: Option<PlayChannel>,
     run: SupervisedProcess,
+    draining_exit: Option<(ExitStatus, Instant)>,
 }
 
 impl PlayProcess {
@@ -118,6 +118,7 @@ impl PlayProcess {
             controlled,
             channel,
             run,
+            draining_exit: None,
         })
     }
 
@@ -179,6 +180,10 @@ impl PlayProcess {
         self.run.leader_exited()
     }
 
+    pub(crate) fn is_draining_exit(&self) -> bool {
+        self.draining_exit.is_some()
+    }
+
     /// Delivers a bounded batch of available development frames without waiting. A clean
     /// disconnect ends frame delivery. Use [`Self::poll`] to observe the process exit status.
     pub fn poll_channel_frames(&mut self, mut emit: impl FnMut(DevChannelFrame)) -> io::Result<()> {
@@ -186,7 +191,24 @@ impl PlayProcess {
             return Ok(());
         };
         if !channel.connected {
-            channel.connected = channel.host.is_connected()?;
+            match channel.host.is_connected() {
+                Ok(connected) => channel.connected = connected,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    self.channel = None;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.channel = None;
+                    return Err(error);
+                }
+            }
         }
         for _ in 0..16 {
             match channel.host.try_recv() {
@@ -225,17 +247,22 @@ impl PlayProcess {
         mut emit_output: impl FnMut(OutputLine),
         mut emit_frame: impl FnMut(DevChannelFrame),
     ) -> io::Result<Option<ExitStatus>> {
-        let status = self.run.poll(&mut emit_output)?;
-        self.poll_channel_frames(&mut emit_frame)?;
-        if status.is_some() {
-            let deadline = Instant::now() + CHANNEL_DRAIN_TIMEOUT;
-            while self.channel.is_some() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(1));
-                self.poll_channel_frames(&mut emit_frame)?;
-            }
-            self.channel = None;
+        // SupervisedProcess only reports exit once both output streams are closed.
+        if self.draining_exit.is_none()
+            && let Some(status) = self.run.poll(&mut emit_output)?
+        {
+            self.draining_exit = Some((status, Instant::now() + CHANNEL_DRAIN_TIMEOUT));
         }
-        Ok(status)
+        self.poll_channel_frames(&mut emit_frame)?;
+        let Some((status, deadline)) = self.draining_exit else {
+            return Ok(None);
+        };
+        if self.channel.is_some() && Instant::now() < deadline {
+            return Ok(None);
+        }
+        self.channel = None;
+        self.draining_exit = None;
+        Ok(Some(status))
     }
 
     /// Waits for the game to exit, delivering output as it arrives.
@@ -254,6 +281,10 @@ impl PlayProcess {
         mut stop: impl FnMut() -> bool,
         mut emit: impl FnMut(OutputLine),
     ) -> io::Result<ExitStatus> {
+        if let Some((status, _)) = self.draining_exit.take() {
+            self.channel = None;
+            return Ok(status);
+        }
         let mut disconnect_deadline = None;
         let status = self.run.wait(
             || {

@@ -1,12 +1,12 @@
 use std::{
     io::{self, Write},
-    sync::atomic::{AtomicBool, AtomicU8},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use nara_core::{
     ProjectWorkspaceLayout,
-    fs::SafeDir,
-    vfs::{read_bounded, to_slash_path},
+    fs::{CanonicalPath, SafeDir},
+    vfs::{join_native_path, read_bounded, strip_prefix_under, to_slash_path},
 };
 use nara_scene::authoring::document_digest;
 use serde::{Deserialize, Serialize};
@@ -241,7 +241,10 @@ pub fn detect_autosave_recovery(
     scene_rel_path: impl AsRef<Path>,
 ) -> Option<AutosaveRecovery> {
     let relative = VfsPath::new(to_slash_path(scene_rel_path)).ok()?;
-    read(project_root, &relative).ok().map(|(header, _)| header)
+    let root = CanonicalPath::resolve_existing(project_root).ok()?;
+    read(root.as_path(), &relative)
+        .ok()
+        .map(|(header, _)| header)
 }
 
 impl EditorSession {
@@ -249,17 +252,21 @@ impl EditorSession {
     pub fn enable_autosave(&mut self, root: &Path) -> Result<(), EditorError> {
         self.poll_gizmo_lease();
         let path = self.document.path().ok_or(EditorError::NoPath)?;
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| invalid("scene outside project"))?;
+        let canonical_root = CanonicalPath::resolve_existing(root)?;
+        // A directly opened document retains the caller's spelling, even across Save As.
+        let canonical_scene = CanonicalPath::resolve(path)?;
+        let relative = strip_prefix_under(canonical_root.as_path(), canonical_scene.as_path())
+            .ok_or_else(|| invalid("scene outside project"))?;
         let relative = VfsPath::new(to_slash_path(relative))?;
-        let state = match directory(root).and_then(|dir| dir.file_entry(&filename(&relative))) {
+        let state = match directory(canonical_root.as_path())
+            .and_then(|dir| dir.file_entry(&filename(&relative)))
+        {
             Ok(_) => PENDING,
             Err(error) if error.kind() == io::ErrorKind::NotFound => EMPTY,
             Err(error) => return Err(error.into()),
         };
         self.autosave = Some(AutosaveManager {
-            root: root.to_owned(),
+            root: canonical_root.into_path_buf(),
             relative,
             publication: Publication::new(state),
         });
@@ -278,7 +285,10 @@ impl EditorSession {
         self.durability_pending = true;
         if let Some(manager) = &self.autosave
             && self.document.path().is_some_and(|path| {
-                !disk::same_target_path(path, &manager.root.join(manager.relative.as_str()))
+                !disk::same_target_path(
+                    path,
+                    &join_native_path(&manager.root, manager.relative.as_str()),
+                )
             })
         {
             if manager.publication.state.load(Ordering::Acquire) == OWNED

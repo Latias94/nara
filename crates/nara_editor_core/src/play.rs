@@ -612,6 +612,9 @@ impl PlayModeSession {
     }
 
     fn awaiting_final_reply(&self, started: Instant) -> bool {
+        if self.process.is_draining_exit() {
+            return true;
+        }
         let Some(snapshot) = &self.snapshot else {
             return false;
         };

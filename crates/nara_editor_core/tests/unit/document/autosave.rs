@@ -24,6 +24,48 @@ fn add(session: &mut EditorSession) {
 }
 
 #[test]
+fn autosave_rejects_a_scene_outside_the_project_without_losing_its_binding() {
+    let project = setup();
+    let other = tempfile::tempdir().unwrap();
+    let mut session = open(project.path());
+    assert!(matches!(session.enable_autosave(other.path()),
+        Err(EditorError::Autosave(error)) if error.kind() == io::ErrorKind::InvalidData
+            && error.to_string() == "scene outside project"));
+    add(&mut session);
+    assert!(session.write_autosave().unwrap());
+    assert!(detect_autosave_recovery(project.path(), SCENE).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn autosave_binds_to_the_project_even_if_its_symlink_is_removed() {
+    let project = setup();
+    let aliases = tempfile::tempdir().unwrap();
+    let alias = aliases.path().join("project");
+    std::os::unix::fs::symlink(project.path(), &alias).unwrap();
+    let mut via_alias = open(&alias);
+    via_alias.enable_autosave(project.path()).unwrap();
+    drop(via_alias);
+    let mut session = open(project.path());
+    session.enable_autosave(&alias).unwrap();
+    add(&mut session);
+    assert!(session.write_autosave().unwrap());
+    assert_eq!(
+        detect_autosave_recovery(&alias, SCENE).unwrap().scene_path,
+        SCENE
+    );
+    fs::remove_file(alias).unwrap();
+    add(&mut session);
+    assert!(session.write_autosave().unwrap());
+    assert_eq!(
+        detect_autosave_recovery(project.path(), SCENE)
+            .unwrap()
+            .scene_path,
+        SCENE
+    );
+}
+
+#[test]
 fn recovery_accepts_one_cr_before_lf_and_hashes_the_exact_body() {
     let project = setup();
     let relative = VfsPath::new(SCENE).unwrap();

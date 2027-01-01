@@ -169,7 +169,7 @@ impl EditorSession {
                 next.set_path_with_schema(path.field(), value.clone(), schema)?;
                 if collider::discriminator(schema.id(), path.field()) {
                     let geometry = collider::geometry(schema.id(), instance_value);
-                    for (name, v) in geometry.as_map().expect("collider record") {
+                    for (name, v) in geometry.as_map().ok_or(EditorError::StalePrefabOverride)? {
                         let field = ComponentFieldPath::from_fields([name.as_str()]);
                         check_editable_field(schema, &field)?;
                         let shape = schema

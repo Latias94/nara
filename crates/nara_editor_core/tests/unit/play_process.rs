@@ -523,3 +523,115 @@ fn assert_reaped(pid: u32) {
         Some(libc::ECHILD)
     );
 }
+
+fn exited_with_open_channel(
+    project: &TestProject,
+) -> (
+    PlayProcess,
+    nara_dev_protocol::dev_channel::DevChannelClient,
+) {
+    use nara_dev_protocol::dev_channel::DevChannelClient;
+    // Keep the authenticated peer in this test so its lifetime is independent of the game.
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let peer = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    let mut process = PlayProcess::launch(
+        project.0.path(),
+        &env::current_exe().unwrap(),
+        &helper_arguments("early_exit_helper"),
+        ProjectTrust::Trusted,
+    )
+    .unwrap();
+    process.controlled = true;
+    process.channel = Some(PlayChannel {
+        host,
+        connected: false,
+    });
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut output = Vec::new();
+    loop {
+        let start = Instant::now();
+        let status = process
+            .poll_with_channel_frames(|line| output.push(line), |_| {})
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "exit blocked the editor tick"
+        );
+        assert!(status.is_none());
+        if process.draining_exit.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(POLL_INTERVAL);
+    }
+    assert!(
+        output
+            .iter()
+            .any(|line| line.text == "startup failed before authentication")
+    );
+    (process, peer)
+}
+
+#[test]
+fn exit_delivers_late_frames_across_polls_until_the_peer_disconnects() {
+    use nara_dev_protocol::dev_channel::DevControlEvent;
+    let project = TestProject::new("early_exit");
+    let (mut process, peer) = exited_with_open_channel(&project);
+    peer.sender()
+        .send_frame(DevControlEvent::Ready.into_frame(0))
+        .unwrap();
+    let mut frames = Vec::new();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while frames.is_empty() {
+        assert!(
+            process
+                .poll_with_channel_frames(
+                    |_| panic!("unexpected output"),
+                    |frame| frames.push(frame)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(Instant::now() < deadline);
+        thread::sleep(POLL_INTERVAL);
+    }
+    assert_eq!(
+        DevControlEvent::from_frame(&frames[0]).unwrap(),
+        DevControlEvent::Ready
+    );
+    drop(peer);
+    loop {
+        if let Some(status) = process.poll(|_| {}).unwrap() {
+            assert_eq!(status.code(), Some(42));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(POLL_INTERVAL);
+    }
+    assert_eq!(
+        process.channel_state(),
+        Some(PlayChannelState::Disconnected)
+    );
+    assert!(process.draining_exit.is_none());
+}
+
+#[test]
+fn drain_deadline_bounds_a_held_connection_and_restart_clears_the_exit() {
+    let project = TestProject::new("early_exit");
+    let (mut process, _peer) = exited_with_open_channel(&project);
+    let (_, deadline) = process.draining_exit.unwrap();
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(process.poll(|_| {}).unwrap().unwrap().code(), Some(42));
+    assert!(process.channel.is_none());
+    assert!(process.draining_exit.is_none());
+
+    let (mut process, _peer) = exited_with_open_channel(&project);
+    process.restart(|_| {}).unwrap();
+    assert!(process.draining_exit.is_none());
+    assert_eq!(process.channel_state(), Some(PlayChannelState::Pending));
+    process.stop(|_| {}).unwrap();
+}
