@@ -23,7 +23,7 @@ impl PreviewScene {
                 let id = track.target_child.map_or(*root, |child| {
                     document.animation_targets.resolve(*root, child)
                 });
-                if let Ok(index) = document.entities.binary_search_by_key(&id, |row| row.id) {
+                if let Some(index) = Self::find_scene_entity_index(&document.entities, id) {
                     let row = rows
                         .entry(id)
                         .or_insert_with(|| document.entities[index].clone());
@@ -267,14 +267,19 @@ impl PreviewScene {
         Ok(true)
     }
 
+    pub(super) fn discard_missing_flipbook_preview(&mut self) {
+        if let Some((entity, _)) = &self.flipbook_preview
+            && self.world().get::<Sprite3d>(*entity).is_none()
+        {
+            self.flipbook_preview = None;
+        }
+    }
+
     pub(super) fn apply_flipbook_preview(&mut self) -> Result<(), PreviewError> {
+        self.discard_missing_flipbook_preview();
         let Some((entity, frame)) = &self.flipbook_preview else {
             return Ok(());
         };
-        if self.world().get::<Sprite3d>(*entity).is_none() {
-            self.flipbook_preview = None;
-            return Ok(());
-        }
         self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 let mut object = world.entity_mut(*entity);

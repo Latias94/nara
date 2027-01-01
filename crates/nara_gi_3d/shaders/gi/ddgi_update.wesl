@@ -351,6 +351,18 @@ fn atlas_texel(value: vec4f, limit: f32) -> vec4f {
     return clamp(value, vec4f(0.0), vec4f(vec3f(limit), 1.0));
 }
 
+fn count_probe_backfaces() -> u32 {
+    var backfaces = 0u;
+    for (var r = 0u; r < RAYS; r += 1u) {
+        backfaces += u32(ray_results[r].w < 0.0);
+    }
+    return backfaces;
+}
+
+fn probe_is_invalid(backfaces: u32) -> bool {
+    return backfaces * 4u > RAYS;
+}
+
 fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
     if ray.refresh {
         ray_directions[lane] = vec4f(ray.direction, 0.0);
@@ -358,16 +370,10 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
     }
     workgroupBarrier();
     if lane == 0u {
-        var backfaces = 0u;
-        if ray.refresh {
-            for (var r = 0u; r < RAYS; r += 1u) {
-                backfaces += u32(ray_results[r].w < 0.0);
-            }
-        }
-        probe_backfaces = backfaces;
+        probe_backfaces = select(0u, count_probe_backfaces(), ray.refresh);
     }
     workgroupBarrier();
-    let probe_invalid = probe_backfaces * 4u > RAYS;
+    let probe_invalid = probe_is_invalid(probe_backfaces);
     let lattice = view.lattice;
     let counts = lattice.counts.xyz;
     let ir_oct = lattice.oct_phase_valid.x;

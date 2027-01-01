@@ -1,5 +1,19 @@
 use super::*;
 
+impl ManifoldSample {
+    fn sort_key(&self, reverse: bool) -> impl Ord + use<> {
+        use nara_physics::canon_f32_bits;
+        let normal = if reverse { -self.normal } else { self.normal };
+        (
+            canonical_shape_pair(self.shapes.0, self.shapes.1),
+            normal.to_array().map(canon_f32_bits),
+            self.best_point.to_array().map(canon_f32_bits),
+            [self.m_max_n, self.m_total_n, self.m_total_t, self.best_pen].map(canon_f32_bits),
+            self.deepest_point.to_array().map(canon_f32_bits),
+        )
+    }
+}
+
 impl PairTelemetry3d {
     pub(super) fn accumulate(&mut self, sample: ManifoldSample) {
         self.merge(Self {
@@ -147,21 +161,7 @@ impl BaryxWorld3d {
         // Sort patches within each shape pair before floating-point addition.
         scratch.manifold_geom.sort_by_key(|m| {
             let (a, b) = m.pair;
-            let normal = if self.entity_order(a) <= self.entity_order(b) {
-                m.normal
-            } else {
-                -m.normal
-            };
-            (
-                m.shapes,
-                normal.to_array().map(nara_physics::canon_f32_bits),
-                m.best_point.to_array().map(nara_physics::canon_f32_bits),
-                m.m_max_n.to_bits(),
-                m.m_total_n.to_bits(),
-                m.m_total_t.to_bits(),
-                m.best_pen.to_bits(),
-                m.deepest_point.to_array().map(nara_physics::canon_f32_bits),
-            )
+            m.sort_key(self.entity_order(a) > self.entity_order(b))
         });
         for sample in scratch.manifold_geom.drain(..) {
             let (sa, sb) = sample.shapes;
@@ -252,4 +252,29 @@ impl BaryxWorldState3d {
                 .merge(sample.data);
         }
     }
+}
+
+#[test]
+fn manifold_key_is_stable_across_direction_signed_zero_and_nan_payloads() {
+    let mut sample = ManifoldSample {
+        pair: (Entity::PLACEHOLDER, Entity::PLACEHOLDER),
+        shapes: (ShapeId::from_raw(1, 1), ShapeId::from_raw(2, 1)),
+        normal: Vec3::X,
+        best_point: Vec3::Y,
+        deepest_point: Vec3::Z,
+        best_pen: 0.,
+        m_max_n: 0.,
+        m_total_n: 0.,
+        m_total_t: f32::NAN,
+    };
+    let key = sample.sort_key(false);
+    sample.shapes = (sample.shapes.1, sample.shapes.0);
+    sample.normal = -sample.normal;
+    sample.best_pen = -0.;
+    sample.m_max_n = -0.;
+    sample.m_total_n = -0.;
+    sample.m_total_t = f32::from_bits(0x7fc0_0001);
+    assert!(key == sample.sort_key(true));
+    sample.m_total_n = 1.;
+    assert!(key != sample.sort_key(true));
 }

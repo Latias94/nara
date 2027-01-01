@@ -121,6 +121,14 @@ impl Backend {
         self.current.iter().map(|(&id, pad)| device_info(id, pad))
     }
 
+    pub(super) fn snapshot(
+        &self,
+        id: DeviceId,
+    ) -> impl Iterator<Item = crate::GamepadInputKind> + '_ {
+        let mut neutral = Samples::default();
+        std::iter::from_fn(move || neutral.next_change(&self.emitted.get(&id)?.samples, false))
+    }
+
     pub(super) fn collect(&mut self, pending: &mut super::dispatcher::Dispatcher, _budget: usize) {
         // Drain all observed transitions before the next snapshot overwrites them.
         pending.collect_from(
@@ -271,17 +279,37 @@ fn actuator(pad: &Gamepad) -> Result<JsValue, Capability> {
     }
     Ok(a)
 }
+type PromiseCallbacks =
+    Rc<RefCell<Option<(Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>)>>>;
+
 struct Effect {
     connection: u64,
     actuator: JsValue,
     status: Capability,
     motor: super::sampling::Motor,
     completion: Rc<Cell<Option<Result<(), Capability>>>>,
+    callbacks: Option<PromiseCallbacks>,
     retry: Retry,
 }
+impl Drop for Effect {
+    fn drop(&mut self) {
+        self.release_callbacks();
+    }
+}
 impl Effect {
+    fn release_callbacks(&mut self) {
+        if let Some(pair) = self.callbacks.take()
+            && let Some((resolve, reject)) = pair.take()
+        {
+            // Break the Rc self-cycle on supersede or drop while transferring JS
+            // ownership (mirroring `JsFuture::drop`) so a late settlement cannot trap.
+            let _ = resolve.into_js_value();
+            let _ = reject.into_js_value();
+        }
+    }
     fn send(&mut self, pulse: Option<Pulse>) {
         // Each command gets a new cell. A stale rejection can only reach its own generation.
+        self.release_callbacks();
         self.completion = Default::default();
         self.motor.submit(pulse.is_some());
         if let Err(error) = self.try_send(pulse) {
@@ -291,6 +319,7 @@ impl Effect {
     }
     fn settle(&mut self) {
         if let Some(result) = self.completion.take() {
+            self.callbacks = None;
             self.motor.settle(result.is_ok());
             self.status = match result {
                 Err(Capability::Failed) if self.motor.needs_reset() => {
@@ -307,7 +336,7 @@ impl Effect {
             self.send(None);
         }
     }
-    fn try_send(&self, pulse: Option<Pulse>) -> Result<(), Capability> {
+    fn try_send(&mut self, pulse: Option<Pulse>) -> Result<(), Capability> {
         let a = &self.actuator;
         let result = if pulse.is_none()
             && let Ok(reset) = method(a, "reset")
@@ -330,8 +359,14 @@ impl Effect {
         }
         .map_err(failure)?;
         if result.is_object() {
+            let then = method(&result, "then")?;
+            // Keep the pair alive only until the first settlement. The JS references
+            // passed to then do not own the Rust closures, even without weak refs.
+            let callbacks = Rc::new(RefCell::new(None));
+            let on_resolve = callbacks.clone();
             let pending = Rc::downgrade(&self.completion);
             let resolve = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                on_resolve.take();
                 if let Some(cell) = pending.upgrade() {
                     cell.set(Some(if value.as_string().as_deref() == Some("preempted") {
                         Err(Capability::TemporarilyUnavailable)
@@ -341,14 +376,24 @@ impl Effect {
                 }
             });
             let pending = Rc::downgrade(&self.completion);
+            let on_reject = callbacks.clone();
             let reject = Closure::<dyn FnMut(JsValue)>::new(move |error| {
+                on_reject.take();
                 if let Some(cell) = pending.upgrade() {
                     cell.set(Some(Err(failure(error))));
                 }
             });
-            method(&result, "then")?
-                .call2(&result, &resolve.into_js_value(), &reject.into_js_value())
-                .map_err(failure)?;
+            // Release the borrow before calling JS, including synchronous thenables.
+            let resolve_js: JsValue = resolve.as_ref().clone();
+            let reject_js: JsValue = reject.as_ref().clone();
+            callbacks.replace(Some((resolve, reject)));
+            if let Err(error) = then.call2(&result, &resolve_js, &reject_js) {
+                callbacks.take();
+                return Err(failure(error));
+            }
+            if callbacks.borrow().is_some() {
+                self.callbacks = Some(callbacks);
+            }
         } else {
             self.completion.set(Some(Ok(())));
         }
@@ -394,6 +439,7 @@ impl Backend {
                 status: Capability::Available,
                 motor: Default::default(),
                 completion: Default::default(),
+                callbacks: None,
                 retry: Retry::default(),
             },
         );

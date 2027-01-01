@@ -125,3 +125,37 @@ fn remove_view_pass_replaces_dimension_owner() {
         Some("custom")
     );
 }
+
+#[test]
+fn external_image_history_retires_oldest_outputs_once() {
+    use crate::{
+        Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
+        RenderImagePacket,
+    };
+    let world = World::new();
+    let mut registry = RenderPassRegistry::default();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let views = ExtractedViews::default();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let capacity = RenderPassRegistry::MAX_RETAINED_IMAGE_OUTPUTS;
+    let mut handles = Vec::new();
+    for index in 0..capacity + 3 {
+        let handle = RenderImage2d::allocate_handle().unwrap();
+        handles.push(handle);
+        let mut builder = RenderFrameBuilder::new(source, index as u64, &views);
+        builder.add_image(RenderImagePacket::new(handle, extent).unwrap());
+        registry.on_submitted(&world, &builder.build().unwrap().packets()[0], None);
+    }
+    let mut retired = Vec::new();
+    for _ in 0..2 {
+        registry.prune_image_presentations(&world, |image| retired.push(image));
+    }
+    assert_eq!(retired, handles[..3]);
+    assert!(
+        registry
+            .image_outputs
+            .iter()
+            .map(|p| p.image)
+            .eq(handles[3..].iter().copied())
+    );
+}

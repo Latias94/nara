@@ -35,14 +35,6 @@ fn check_headroom(
         .ok_or(NavTileError::GenerationExhausted(coord))
 }
 
-fn commit(grid: &mut TiledNavMesh3d) -> Result<(), NavTileError> {
-    if let Err(error) = grid.decide_batch(true) {
-        let _ = grid.decide_batch(false);
-        return Err(NavTileError::Publication(error));
-    }
-    Ok(())
-}
-
 pub(crate) struct RestoredNavigation {
     pub owners: GridMapNavOwners3d,
     pub degraded: Option<GridMapNavError>,
@@ -230,8 +222,8 @@ impl NavCheckpoint {
             };
             let tiles = coords.iter().map(|&c| (c, self.tiles[&c].clone()));
             if let Err(cause) = grid
-                .prepare_batch(tiles, saved)
-                .and_then(|()| commit(&mut grid))
+                .prepare_tile_replacement_at_origin(tiles, saved, [], &offset)
+                .and_then(|replacement| replacement.decide_batch(true))
             {
                 // A backend failure after the atomic geometry commit cannot be
                 // rolled back here. Keep all three domains aligned and report it.

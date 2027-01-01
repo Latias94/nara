@@ -562,11 +562,16 @@ fn unix_socket_proves_peer_and_rejects_non_private_discovery() {
         os::unix::{fs::PermissionsExt as _, net::UnixListener},
     };
 
-    let project = tempfile::Builder::new()
-        .prefix("m")
-        .rand_bytes(4)
-        .tempdir()
-        .unwrap();
+    // macOS's default `$TMPDIR` under `/var/folders/...` expands past the 104-byte
+    // `SUN_LEN` limit once canonicalized and joined with `<dir>/<32-hex>.sock`.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("m").rand_bytes(4);
+    let project = if cfg!(target_os = "macos") {
+        builder.tempdir_in("/tmp")
+    } else {
+        builder.tempdir()
+    }
+    .unwrap();
     let root = project.path();
     let socket = root
         .canonicalize()
@@ -615,7 +620,7 @@ fn unix_socket_proves_peer_and_rejects_non_private_discovery() {
         );
     });
     let report = mcp.call("nara_observe", json!({ "view": "status" }));
-    assert_eq!(report["ok"], true);
+    assert_eq!(report["ok"], true, "{report}");
     assert_eq!(report["active"], false);
     mcp.finish();
     peer.join().unwrap();

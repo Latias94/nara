@@ -14,10 +14,26 @@ use crate::AmbientCubeGrid3d;
 // or lighting energy is copied into the screen pass.
 #[derive(Default)]
 pub(super) struct Environment {
-    boxes: Vec<([f64; 3], Mat3, bool)>,
+    boxes: Vec<Volume>,
     camera_map: bool,
     baked: bool,
 }
+
+struct Volume {
+    entity: Entity,
+    center: [f64; 3],
+    inverse: Mat3,
+    kind: VolumeKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum VolumeKind {
+    Probe,
+    LocalGrid,
+    AbsoluteGrid,
+}
+
+const CAPACITY: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -25,7 +41,7 @@ pub(super) struct Coverage {
     // Volume count, global environment, low-tier fill, reserved.
     pub(super) info: [f32; 4],
     // Three inverse axes and a raster-relative center per volume.
-    volumes: [[[f32; 4]; 4]; 16],
+    volumes: [[[f32; 4]; 4]; CAPACITY],
 }
 
 fn indoor_fill(ambient: Vec3, static_diffuse: bool) -> f32 {
@@ -103,9 +119,12 @@ impl Environment {
                 if pose.translation().is_finite()
                     && let Some(inverse) = nara_render_3d::ObbInverseAxes::new(axes)
                 {
-                    result
-                        .boxes
-                        .push((pose.translation().as_dvec3().to_array(), inverse.0, false));
+                    result.boxes.push(Volume {
+                        entity,
+                        center: pose.translation().as_dvec3().to_array(),
+                        inverse: inverse.0,
+                        kind: VolumeKind::Probe,
+                    });
                 }
             }
         }
@@ -121,7 +140,16 @@ impl Environment {
                     }
                     let inverse = Mat3::from_diagonal(inv_half_extent);
                     let absolute = !nara_render_3d::is_origin_exempt(world, entity);
-                    result.boxes.push((center, inverse, absolute));
+                    result.boxes.push(Volume {
+                        entity,
+                        center,
+                        inverse,
+                        kind: if absolute {
+                            VolumeKind::AbsoluteGrid
+                        } else {
+                            VolumeKind::LocalGrid
+                        },
+                    });
                 }
             }
         }
@@ -135,12 +163,41 @@ impl Environment {
         // Baked receivers are known only to PBR. Conservatively skip extra fill in
         // baked views and when the compact coverage list cannot represent all probes.
         coverage.info[2] = indoor_fill(ambient, self.camera_map || self.baked || overflow);
-        for (&(center, inverse, absolute), slot) in self.boxes.iter().zip(&mut coverage.volumes) {
-            let basis = if absolute { offset } else { [0.; 3] };
-            let relative = Vec3::from_array(std::array::from_fn(|axis| {
-                (center[axis] - basis[axis] - f64::from(origin[axis])) as f32
-            }));
-            let [x, y, z] = inverse
+        // Keep a sorted, fixed-size prefix without allocating in the resolve pass.
+        // A single entity may provide both a probe and a grid.
+        let mut nearest = [((0_u64, 0_u64, VolumeKind::Probe), 0_usize, [0_f64; 3]); CAPACITY];
+        let mut count = 0;
+        for (index, volume) in self.boxes.iter().enumerate() {
+            let basis = if volume.kind == VolumeKind::AbsoluteGrid {
+                offset
+            } else {
+                [0.; 3]
+            };
+            let relative: [f64; 3] = std::array::from_fn(|axis| {
+                volume.center[axis] - basis[axis] - f64::from(origin[axis])
+            });
+            if !relative.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            // Nonnegative squared distances have the same bit and numeric ordering.
+            let distance = relative.iter().map(|v| v * v).sum::<f64>();
+            let distance_bits = if distance.is_nan() {
+                u64::MAX
+            } else {
+                (distance + 0.0).to_bits()
+            };
+            let key = (distance_bits, volume.entity.to_bits(), volume.kind);
+            let at = nearest[..count].partition_point(|entry| entry.0 < key);
+            if at < CAPACITY {
+                count = (count + 1).min(CAPACITY);
+                nearest.copy_within(at..count - 1, at + 1);
+                nearest[at] = (key, index, relative);
+            }
+        }
+        for (&(_, index, relative), slot) in nearest[..count].iter().zip(&mut coverage.volumes) {
+            let relative = Vec3::from_array(relative.map(|v| v as f32));
+            let [x, y, z] = self.boxes[index]
+                .inverse
                 .to_cols_array_2d()
                 .map(|axis| Vec3::from_array(axis).extend(0.).to_array());
             *slot = [x, y, z, relative.extend(0.).to_array()];
@@ -233,4 +290,39 @@ fn subnormal_grid_does_not_claim_environment_coverage() {
             .boxes
             .is_empty()
     );
+}
+
+#[test]
+fn closest_sixteen_volumes_win_across_rebases_and_archetype_orders() {
+    let mut world = World::new();
+    let mut environment = Environment::default();
+    for distance in (1..=24).rev() {
+        let absolute = distance % 2 == 0;
+        let x = 5.0 + f64::from(distance) + if absolute { 1000.0 } else { 0.0 };
+        environment.boxes.push(Volume {
+            entity: world.spawn_empty().id(),
+            center: [x, -0., 0.],
+            inverse: Mat3::IDENTITY,
+            kind: if absolute {
+                VolumeKind::AbsoluteGrid
+            } else {
+                VolumeKind::Probe
+            },
+        });
+    }
+    let pack =
+        |environment: &Environment| environment.pack(Vec3::X * 5., [1000., 0., 0.], Vec3::ZERO);
+    let first = pack(&environment);
+    assert_eq!(first.info, [16., 0., 0., 0.]);
+    assert_eq!(
+        first.volumes.map(|v| v[3][0]),
+        std::array::from_fn(|i| (i + 1) as f32)
+    );
+    environment.boxes.reverse();
+    assert_eq!(pack(&environment).volumes, first.volumes);
+    // Identical distances at the cutoff must not depend on the iteration order.
+    environment.boxes[16].center[0] = 5. - 16.;
+    let tied = pack(&environment);
+    environment.boxes.reverse();
+    assert_eq!(pack(&environment).volumes, tied.volumes);
 }

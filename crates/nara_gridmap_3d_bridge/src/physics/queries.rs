@@ -4,12 +4,15 @@ use nara_ecs::{BevyError, Changed, Local};
 
 type PublishedSlots = BTreeMap<Entity, (Transform, Vec<Entity>)>;
 
-pub(super) fn publish(world: &mut World) -> Result<(), BevyError> {
-    if !world.contains_resource::<PhysicsWorld3d>()
-        || world
+fn ready_for_tick(world: &World) -> bool {
+    world.contains_resource::<PhysicsWorld3d>()
+        && world
             .get_resource::<FixedTime>()
-            .is_none_or(|time| time.tick() == 0)
-    {
+            .is_some_and(|time| time.tick() != 0)
+}
+
+pub(super) fn publish(world: &mut World) -> Result<(), BevyError> {
+    if !ready_for_tick(world) {
         return Ok(());
     }
     // The early and late publications share the first rejection of this tick.
@@ -49,6 +52,9 @@ pub(super) fn publish(world: &mut World) -> Result<(), BevyError> {
 }
 
 pub(super) fn collect_late(world: &mut World) -> Result<(), BevyError> {
+    if !ready_for_tick(world) {
+        return Ok(());
+    }
     sync_gridmap_colliders(world);
     // A slot created after the sweep can disappear before the next early pass.
     // Share the cached system's Local with publish. The body step takes these edits.
@@ -125,12 +131,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_clock_or_solver_leaves_terrain_unpublished() {
+    fn both_passes_preserve_the_commit_gate_until_the_first_physics_tick() {
         let mut world = World::new();
         let owner = world.spawn(GridMap3d::default()).id();
-        publish(&mut world).unwrap();
+        world.init_resource::<GridColliderDiagnostics3d>();
+        world.init_resource::<GridMapSimCommitGate3d>();
+        world
+            .resource_mut::<GridMapSimCommitGate3d>()
+            .rejected
+            .insert(owner);
+        let check = |world: &mut World| {
+            for pass in [publish, collect_late] {
+                pass(world).unwrap();
+                assert!(world.resource::<GridMapSimCommitGate3d>().rejected(owner));
+                assert!(world.get::<GridMapColliders3d>(owner).is_none());
+            }
+        };
+        check(&mut world);
         world.insert_resource(PhysicsWorld3d::new());
-        publish(&mut world).unwrap();
-        assert!(world.get::<GridMapColliders3d>(owner).is_none());
+        check(&mut world);
+        world.init_resource::<FixedTime>();
+        check(&mut world);
     }
 }

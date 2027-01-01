@@ -516,6 +516,32 @@ fn subgroup_statements_require_uniform_control() {
 }
 
 #[test]
+fn subgroup_diagnostics_identify_the_scope_across_stages() {
+    let capabilities =
+        Capabilities::default() | Capabilities::SUBGROUP | Capabilities::SUBGROUP_BARRIER;
+    for source in [
+        compute(
+            "",
+            "if input.lane == 0u { let mask = subgroupBallot(true); }",
+        ),
+        compute("", "if input.lane == 0u { let sum = subgroupAdd(1u); }"),
+        compute(
+            "",
+            "if input.lane == 0u { let first = subgroupBroadcastFirst(1u); }",
+        ),
+        // Naga limits barriers to compute-like stages.
+        compute("", "if input.lane == 0u { subgroupBarrier(); }"),
+        fragment("", "if uv.x > 0.0 { let sum = subgroupAdd(uv.y); }"),
+    ] {
+        let error = check(&module_with_capabilities(&source, capabilities)).unwrap_err();
+        assert!(
+            error.to_string().contains("uniform subgroup control flow"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn subgroup_relative_gathers_require_uniform_offsets() {
     let capabilities = Capabilities::default() | Capabilities::SUBGROUP;
     for (operation, operand) in [

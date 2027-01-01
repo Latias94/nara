@@ -105,12 +105,13 @@ pub(super) fn prepare<'a>(
         || spring.joints.len() < 2
         || spring.joints.len() > crate::pose::chain::MAX_NODES
         || !spring.gravity.is_finite()
+        || !spring.gravity.length().is_finite()
+        || !spring.max_angle.is_finite()
         || ![
             spring.stiffness,
             spring.drag,
             spring.radius,
             spring.wind_sensitivity,
-            spring.max_angle,
             spring.teleport_distance,
         ]
         .into_iter()
@@ -157,6 +158,9 @@ pub(super) fn prepare<'a>(
         position[1] + origin_offset[1],
         position[2] + origin_offset[2],
     ];
+    if !absolute_position.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     parent.translation = Vec3::ZERO.as_dvec3();
     let parent_a = parent.as_affine3a();
     if !socket::invertible(parent_a) {
@@ -283,11 +287,13 @@ pub(super) fn prepare<'a>(
     }
 
     // Check if cached afterpose rig matches current topology & parameters (ZERO alloc on match!).
-    let gravity_bits = spring.gravity.to_array().map(f32::to_bits);
-    let stiffness_bits = spring.stiffness.max(0.0).to_bits();
-    let drag_bits = spring.drag.max(0.0).to_bits();
-    let radius_bits = spring.radius.max(0.0).to_bits();
-    let max_angle_bits = spring.max_angle.clamp(0.0, PI).to_bits();
+    let bits = |v: f32| (v + 0.0).to_bits();
+    let max_angle = spring.max_angle.clamp(0.0, PI);
+    let gravity_bits = spring.gravity.to_array().map(bits);
+    let stiffness_bits = bits(spring.stiffness.max(0.0));
+    let drag_bits = bits(spring.drag.max(0.0));
+    let radius_bits = bits(spring.radius.max(0.0));
+    let max_angle_bits = bits(max_angle);
 
     let matches_cache = history.cached.as_ref().is_some_and(|c| {
         c.signature.joints == work.joints
@@ -309,7 +315,7 @@ pub(super) fn prepare<'a>(
                 .offsets
                 .iter()
                 .zip(&work.offsets)
-                .all(|(a, b)| *a == b.to_array().map(f32::to_bits))
+                .all(|(a, b)| *a == b.to_array().map(bits))
     });
 
     if !matches_cache {
@@ -342,7 +348,6 @@ pub(super) fn prepare<'a>(
         } else {
             Vec3::NEG_Y
         };
-        let max_angle = spring.max_angle.clamp(0.0, PI);
         let limit = if max_angle < PI - 1e-4 {
             JointLimit::Cone {
                 max_angle: Radians(max_angle),
@@ -385,7 +390,7 @@ pub(super) fn prepare<'a>(
             offsets: work
                 .offsets
                 .iter()
-                .map(|o| o.to_array().map(f32::to_bits))
+                .map(|o| o.to_array().map(bits))
                 .collect(),
             stiffness_bits,
             drag_bits,
@@ -413,4 +418,35 @@ pub(super) fn prepare<'a>(
         absolute_position,
         max_chain_reach,
     })
+}
+
+#[test]
+fn signed_zero_preserves_spring_state_and_nonfinite_angles_are_rejected() {
+    let mut world = World::new();
+    let root = world.spawn(Transform::IDENTITY).id();
+    let tip = world
+        .spawn((Transform::from_translation(Vec3::X), ChildOf(root)))
+        .id();
+    let mut spring = SpringBone3d::new([root, tip]);
+    spring.gravity = Vec3::ZERO;
+    spring.max_angle = 0.;
+    let mut history = History::default();
+    let mut work = ChainWork::default();
+    prepare(&world, root, &spring, &mut history, &mut work)
+        .unwrap()
+        .cached
+        .restore_generation = 7;
+    spring.gravity = Vec3::splat(-0.);
+    spring.max_angle = -0.;
+    assert_eq!(
+        prepare(&world, root, &spring, &mut history, &mut work)
+            .unwrap()
+            .cached
+            .restore_generation,
+        7
+    );
+    for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        spring.max_angle = angle;
+        assert!(prepare(&world, root, &spring, &mut history, &mut work).is_none());
+    }
 }

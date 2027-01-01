@@ -10,8 +10,12 @@ pub(super) fn reverse_query(
 ) -> bool {
     let pose_key = |tf: Transform3| {
         (
-            from_bx_vec3(tf.p).to_array().map(f32::to_bits),
-            from_bx_quat(tf.q).to_array().map(f32::to_bits),
+            from_bx_vec3(tf.p)
+                .to_array()
+                .map(nara_physics::canon_f32_bits),
+            from_bx_quat(tf.q)
+                .to_array()
+                .map(nara_physics::canon_f32_bits),
         )
     };
     let authored = |entry: &BaryxBodyEntry| match entry.order {

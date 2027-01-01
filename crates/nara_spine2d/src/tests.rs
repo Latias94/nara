@@ -300,6 +300,13 @@ fn cooked_page_bindings_must_match_atlas_before_resolution() {
     let asset =
         SpineAsset::from_cooked(&cooked, LoadLimits::default(), |_| Some(texture())).unwrap();
     assert_eq!(asset.atlas().pages()[0].width, 4);
+    let binary = SpineAsset::from_binary(&cooked.skel_bytes, ATLAS, LoadLimits::default(), |_| {
+        Some(texture())
+    })
+    .unwrap();
+    assert!(asset.same_export(&binary));
+    assert_eq!(Arc::weak_count(asset.data()), 0);
+    assert_eq!(Arc::weak_count(binary.data()), 0);
     let reject = |cooked: &CookedSpine2d| {
         assert!(matches!(
             SpineAsset::from_cooked(cooked, LoadLimits::default(), |_| panic!(
@@ -335,6 +342,16 @@ fn live_slots_restore_named_tracks_and_skin_without_replacing_mesh_ownership() {
     swap(&mut app, first.clone());
     let mut player = SpinePlayer::new(first, SimClock::Virtual).with_source_handle(handle);
     player.skeleton_mut().set_skin("coat").unwrap();
+    player.skeleton_mut().set_position(3., 4.);
+    player.skeleton_mut().set_y_down(true);
+    player.skeleton_mut().set_scale(-1., 2.);
+    player.skeleton_mut().set_color([0.2, 0.4, 0.6, 0.8]);
+    player.mix_data_mut().set_default_mix(0.25).unwrap();
+    player
+        .mix_data_mut()
+        .set_mix("idle", "slide", 0.75)
+        .unwrap();
+    player.mix_data_mut().set_mix("idle", "idle", 0.25).unwrap();
     player.set_time_scale(0.5).unwrap();
     player.set_animation(0, "slide", true);
     player.set_animation(3, "idle", false);
@@ -356,7 +373,23 @@ fn live_slots_restore_named_tracks_and_skin_without_replacing_mesh_ownership() {
         assert_eq!(track.looped(), looped);
         near(track.track_time(), 0.05);
     }
-    near(player.skeleton().bones()[0].world_x(), 0.8);
+    let skeleton = player.skeleton();
+    assert_eq!(skeleton.position(), (3., 4.));
+    assert!(skeleton.is_y_down());
+    assert_eq!((skeleton.scale_x(), skeleton.scale_y()), (-1., -2.));
+    assert_eq!(skeleton.color(), [0.2, 0.4, 0.6, 0.8]);
+    near(skeleton.bones()[0].world_x(), 3. - 0.8);
+    let mixes = player.state().data();
+    near(mixes.default_mix(), 0.25);
+    near(mixes.mix_by_name("idle", "slide"), 0.75);
+    near(mixes.mix_by_name("slide", "idle"), 0.25);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpinePlayer>(id)
+        .unwrap()
+        .mix_data_mut()
+        .set_default_mix(0.5)
+        .unwrap();
     swap(
         &mut app,
         load(&export.replace("slide", "gone").replace("coat", "gone")),
@@ -366,6 +399,9 @@ fn live_slots_restore_named_tracks_and_skin_without_replacing_mesh_ownership() {
     assert!(player.state().track(0).is_none());
     assert!(player.state().track(3).is_some());
     assert!(player.skeleton().skin().is_none());
+    let mixes = player.state().data();
+    near(mixes.mix_by_name("idle", "slide"), 0.5);
+    near(mixes.mix_by_name("idle", "idle"), 0.25);
     app.world_mut()
         .unwrap()
         .entity_mut(id)

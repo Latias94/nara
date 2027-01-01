@@ -7,11 +7,12 @@ use nara_ecs::{Res, ResMut, Resource};
 use crate::{
     AxisValue, ButtonTransitionPhase, GamepadAxis, GamepadInputKind, InputBinding, InputDeviceKind,
     InputEdgeKind, InputFrame, InputSeatId, InputWindowId, PointerState,
+    axis::Motion,
     control::{Control, ControlLoss, Device, Sample},
     relative::RelativeInput,
 };
 
-use super::{DeviceCalibrationProfile, DeviceCalibrations, scale_delta};
+use super::{DeviceCalibrationProfile, DeviceCalibrations};
 
 /// Calibrated samples for the current input frame. Action resolution reads this resource.
 #[derive(Default, Resource)]
@@ -34,14 +35,14 @@ pub(crate) enum CalibratedEdge {
         consumed: bool,
     },
     Loss(ControlLoss),
-    Relative(InputSeatId, Control, Vec2),
+    Relative(InputSeatId, Control, Motion),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum CalibratedSample {
     Button(ButtonTransitionPhase),
     Axis(AxisValue, Option<CompanionAxis>),
-    Relative(Vec2),
+    Relative(Motion),
 }
 
 #[derive(Clone, Copy)]
@@ -201,9 +202,9 @@ impl CalibratedInput {
             if let CalibratedEdge::Relative(seat, control, delta) = edge
                 && matches!(control.binding, InputBinding::MouseMotionAxis(_))
             {
-                let mapped = map(*seat, *delta);
+                let mapped = map(*seat, delta.finite());
                 if mapped.is_finite() {
-                    *delta = mapped;
+                    *delta = mapped.into();
                 }
             }
         }
@@ -519,10 +520,7 @@ pub(crate) fn calibrate_input(params: CalibrationInputs<'_>) {
                         {
                             let frame_motion =
                                 motion.motion_at(control.window, seat, pointer, &pointers);
-                            scale_delta(
-                                delta,
-                                profile.pointer.gain(frame_motion, clock.delta_seconds()),
-                            )
+                            delta.scaled(profile.pointer.gain(frame_motion, clock.delta_seconds()))
                         } else {
                             delta
                         };

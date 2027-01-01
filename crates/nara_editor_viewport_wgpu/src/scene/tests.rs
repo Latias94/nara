@@ -10,6 +10,7 @@ use nara_scene::authoring::SceneAssetRecord;
 
 use super::*;
 
+mod document_updates;
 mod lighting_tier1;
 
 #[test]

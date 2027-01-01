@@ -241,6 +241,9 @@ impl BaryxWorld3d {
                             m,
                             &mut angle,
                         ) else {
+                            let id = entry.joint_id;
+                            self.state.joints.remove(&owner);
+                            checked_native!(self, self.storage.world_mut().destroy_joint(id));
                             self.state
                                 .joint_errors
                                 .insert(owner, PhysicsError3d::InvalidJoint);
@@ -549,4 +552,64 @@ impl BaryxWorldState3d {
                 .or_default() += 1;
         }
     }
+}
+
+#[test]
+fn invalid_recomputed_drive_retires_the_native_joint_and_allows_recovery() {
+    use super::unit_tests::{STEP, baryx_app, baryx_mut};
+    use nara_scene::spatial::Transform;
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    let a = world.spawn((RigidBody3d::Static, Transform::IDENTITY)).id();
+    let b = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let owner = world
+        .spawn((
+            Joint3d::new(a, b, JointKind3d::Revolute { limits: None }),
+            JointMotor3d {
+                target_pos: 1.,
+                stiffness: 10.,
+                damping: 1.,
+                max_force: 5.,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let id = {
+        let mut physics = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<crate::PhysicsWorld3d>();
+        let backend = baryx_mut(&mut physics);
+        let entry = backend.state.joints.get_mut(&owner).unwrap();
+        // Overflow the recomputed speed without changing the authored motor or endpoints.
+        entry.revolute_angle = f32::MAX;
+        entry.joint_id
+    };
+    app.step_fixed(STEP).unwrap();
+    {
+        let mut physics = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<crate::PhysicsWorld3d>();
+        let backend = baryx_mut(&mut physics);
+        assert_eq!(
+            backend.joint_error(owner),
+            Some(PhysicsError3d::InvalidJoint)
+        );
+        assert!(!backend.contains_joint(owner));
+        assert!(backend.storage.world().joint_desc(id).is_none());
+    }
+    app.step_fixed(STEP).unwrap();
+    let mut physics = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<crate::PhysicsWorld3d>();
+    assert!(baryx_mut(&mut physics).contains_joint(owner));
 }

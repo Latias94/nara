@@ -556,7 +556,11 @@ impl FrameData {
             } else {
                 None
             };
-            data.globals = wind.globals(temporal.world_position_f64(origin).to_array());
+            data.globals = wind.globals(crate::wind::wind_origin(
+                &temporal,
+                origin,
+                settings.is_some_and(|s| s.camera_origin_exempt),
+            ));
             if let Some(projection) = extensions(view)
                 .and_then(|board| board.get::<crate::ProjectedLightMask>())
                 .copied()

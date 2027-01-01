@@ -371,8 +371,7 @@ fn fixed_hold_crosses_threshold_inside_a_catch_up_frame() {
     );
 }
 
-#[test]
-fn paused_dual_axis_relative_motion_coalesces_without_overflow() {
+fn mouse_motion_app() -> App {
     let mut app = App::new();
     app.add_plugins(InputPlugin).unwrap();
     let mut map = ActionMapBuilder::gameplay();
@@ -388,6 +387,37 @@ fn paused_dual_axis_relative_motion_coalesces_without_overflow() {
     app.insert_resource(ActionMaps::new(map.build().unwrap()))
         .unwrap();
 
+    app
+}
+
+#[test]
+fn large_motion_preserves_direction_within_and_between_display_frames() {
+    let mut app = mouse_motion_app();
+    for y in [f32::MAX, 0.] {
+        for delta in [Vec2::new(f32::MAX, y), Vec2::new(f32::MAX, 0.)] {
+            app.world_mut()
+                .unwrap()
+                .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+                    pointer: InputPointerId::PRIMARY,
+                    delta,
+                }))
+                .unwrap();
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    app.step_fixed(STEP).unwrap();
+    let fixed = app.world().resource::<FixedActionState>();
+    assert!(
+        fixed
+            .axis_2d("look")
+            .abs_diff_eq(Vec2::new(4., 1.).normalize(), 1e-6)
+    );
+    fixed.snapshot().validate().unwrap();
+}
+
+#[test]
+fn paused_dual_axis_relative_motion_coalesces_without_overflow() {
+    let mut app = mouse_motion_app();
     // Pause simulation by sending >131,072 alternating X/Y motion events with zero fixed ticks.
     // Use exact power-of-two deltas whose sum stays inside the unit circle (no clamping or rounding).
     let dx = 1.0 / 262_144.0;

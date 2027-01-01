@@ -11,6 +11,26 @@ pub(crate) struct ExtractedWind3d {
     snapshot: EnvironmentSnapshot3d,
 }
 
+/// Exempt cameras already use the absolute basis, including during a rebase.
+pub fn wind_origin(
+    temporal: &crate::ViewTemporalContext,
+    origin: nara_core::Vec3,
+    camera_origin_exempt: bool,
+) -> [f64; 3] {
+    if camera_origin_exempt {
+        origin.as_dvec3()
+    } else {
+        temporal.world_position_f64(origin)
+    }
+    .to_array()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommittedWind {
+    pub(crate) environment: EnvironmentFrame3d,
+    pub(crate) view_origin: [f64; 3],
+}
+
 impl ExtractedWind3d {
     pub(crate) fn capture(world: &World) -> Self {
         Self {
@@ -30,7 +50,7 @@ impl ExtractedWind3d {
         GlobalShaderParams::from_environment(&self.current(), origin)
     }
 
-    fn current(self) -> EnvironmentFrame3d {
+    pub(crate) fn current(self) -> EnvironmentFrame3d {
         self.snapshot.current(self.time_seconds)
     }
 
@@ -58,6 +78,7 @@ pub struct WindField3d {
     pub noise: wgpu::TextureView,
     pub noise_residency: GpuAllocationId,
     wind: ExtractedWind3d,
+    previous_committed: Option<CommittedWind>,
 }
 
 impl WindField3d {
@@ -66,9 +87,40 @@ impl WindField3d {
         self.wind.current()
     }
 
+    /// Last submitted environment committed for this view, when temporal history is continuous.
+    pub fn previous_environment(&self) -> Option<EnvironmentFrame3d> {
+        self.previous_committed
+            .map(|committed| committed.environment)
+    }
+
     /// Packs the extracted environment at the supplied absolute view origin.
     pub fn globals(&self, origin: [f64; 3]) -> GlobalShaderParams {
         self.wind.globals(origin)
+    }
+
+    /// Packs the previous environment at the supplied absolute view origin.
+    /// Uses the view's committed previous-frame environment when available, otherwise
+    /// falls back to the submitted environment history or rewound virtual time.
+    pub fn previous_globals(&self, delta_seconds: f32, origin: [f64; 3]) -> GlobalShaderParams {
+        if let Some(committed) = self.previous_committed {
+            GlobalShaderParams::from_environment(&committed.environment, origin)
+        } else {
+            self.wind.previous_globals(delta_seconds, origin)
+        }
+    }
+
+    /// Packs the previous frame's view globals at its exact committed `f64` view origin,
+    /// avoiding `f32` rebase rounding loss when matching stock PBR motion replay.
+    pub fn previous_view_globals(
+        &self,
+        delta_seconds: f32,
+        fallback_origin: [f64; 3],
+    ) -> GlobalShaderParams {
+        if let Some(committed) = self.previous_committed {
+            GlobalShaderParams::from_environment(&committed.environment, committed.view_origin)
+        } else {
+            self.wind.previous_globals(delta_seconds, fallback_origin)
+        }
     }
 }
 
@@ -108,11 +160,20 @@ impl WindNoise {
     }
 
     pub(crate) fn view(&self, wind: ExtractedWind3d) -> WindField3d {
+        self.view_with_previous(wind, None)
+    }
+
+    pub(crate) fn view_with_previous(
+        &self,
+        wind: ExtractedWind3d,
+        previous_committed: Option<CommittedWind>,
+    ) -> WindField3d {
         WindField3d {
             params: wind.current().wind,
             authored: wind.snapshot.authored_wind().is_some(),
             time_seconds: wind.time_seconds as f32,
             wind,
+            previous_committed,
             noise: self.view.clone(),
             noise_residency: self.residency.id(),
         }

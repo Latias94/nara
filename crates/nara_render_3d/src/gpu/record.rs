@@ -243,9 +243,30 @@ impl Gpu3dPass {
         let cloud_shadow = shared_plan.metadata.get::<ProjectedLightMask>().is_some();
 
         if shared_plan.metadata.get::<WindField3d>().is_none() {
+            let extracted_wind = capture.wind.at_time(temporal.time_seconds);
+            let camera_origin_exempt =
+                settings.is_some_and(|settings| settings.camera_origin_exempt);
+            let view_origin = batches
+                .camera
+                .relative_origin(settings.and_then(|s| s.camera_position));
+            let view_wind_origin =
+                crate::wind::wind_origin(&temporal, view_origin, camera_origin_exempt);
+            let previous_wind = self
+                .wind_history
+                .previous(context.frame, view, temporal)
+                .copied();
+            self.wind_history.stage(
+                context.frame,
+                view,
+                temporal,
+                crate::wind::CommittedWind {
+                    environment: extracted_wind.current(),
+                    view_origin: view_wind_origin,
+                },
+            );
             shared_plan
                 .metadata
-                .insert(wind_noise.view(capture.wind.at_time(temporal.time_seconds)));
+                .insert(wind_noise.view_with_previous(extracted_wind, previous_wind));
             if let Some(mask) = shared_plan.metadata.get::<ProjectedLightMask>().copied() {
                 shared_plan
                     .metadata
