@@ -75,10 +75,10 @@ fn material_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, 
 }
 
 fn lit_material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
-    // MRT replay passes the flat varying directly, including its debug byte.
-    let surface = material_surface(input, raw_uv, surface_index & SURFACE_MASK, g, front);
+    let index = surface_index & SURFACE_MASK;
+    let surface = material_surface(input, raw_uv, index, g, front);
     if view.reflection_view.z >= SHADING_SHADOW_CASCADES { return surface; }
-    @if(PBR_LIT) if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {
+    @if(PBR_LIT) if (surfaces[index].flags.w & MATERIAL_UNLIT) == 0u {
         return apply_clustered_decals(input, g, surface);
     }
     return surface;

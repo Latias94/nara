@@ -373,7 +373,7 @@ fn mtoon_shade(
     let shading = view.reflection_view.z;
     if shading >= SHADING_SHADOW_CASCADES {
         // MToon forwards the one-based override minus one without indexing PBR surfaces.
-        return debug_color(input, surface.world_normal, (input.draw_surface.y + 1u) >> 24u);
+        return debug_color(input, surface.world_normal, input.draw_surface.y >> 24u);
     }
     if shading == SHADING_UNLIT {
         return surface.base_color.rgb;
@@ -402,7 +402,7 @@ fn mtoon_shade_outline(
     let shading = view.reflection_view.z;
     if shading >= SHADING_SHADOW_CASCADES {
         // MToon forwards the one-based override minus one without indexing PBR surfaces.
-        return debug_color(input, surface.world_normal, (input.draw_surface.y + 1u) >> 24u);
+        return debug_color(input, surface.world_normal, input.draw_surface.y >> 24u);
     }
     if shading == SHADING_UNLIT {
         return mtoon.outline_color.rgb;

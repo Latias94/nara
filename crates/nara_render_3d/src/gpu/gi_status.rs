@@ -6,7 +6,7 @@ use nara_ecs::{Entity, World};
 use nara_render_core::{RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId};
 use nara_render_data_3d::{DdgiVolume3d, SscsSettings};
 
-use crate::{Camera, CameraShading3d, Gpu3dPass, Render3dShared};
+use crate::{Gpu3dPass, Render3dShared};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -110,14 +110,13 @@ impl Gpu3dPass {
         };
         let has_contact = has_feature(Render3dShared::CONTACT_SHADOWS);
         let has_probes = has_feature(Render3dShared::SCREEN_INDIRECT);
-        for (i, &id) in self
-            .target_captures
-            .active()
-            .scene
-            .view_order
-            .iter()
-            .enumerate()
-        {
+        let scene = &self.target_captures.active().scene;
+        for (i, &id) in scene.view_order.iter().enumerate() {
+            if !scene.effective_shading(id).is_lit() {
+                // Retire any warnings from the previous lit frame on submission.
+                self.gi.pending.insert(id, Gi3dViewStatus::default());
+                continue;
+            }
             let Some(camera) = frame
                 .views()
                 .iter()
@@ -126,31 +125,25 @@ impl Gpu3dPass {
             else {
                 continue;
             };
-            let lit = world
-                .get::<Camera>(camera)
-                .and_then(Camera::pbr)
-                .is_none_or(|camera| camera.shading == CameraShading3d::Lit);
             let mut status = Gi3dViewStatus::default();
-            if lit
-                && !has_contact
+            if !has_contact
                 && world
                     .get::<SscsSettings>(camera)
                     .is_some_and(|settings| settings.is_active())
             {
                 status.degrade(Gi3dIssue::MissingContactShadowsFeature);
             }
-            if lit
-                && !has_probes
+            if !has_probes
                 && world
                     .get::<DdgiVolume3d>(camera)
                     .is_some_and(|volume| volume.enabled && volume.sanitized().intensity > 0.0)
             {
                 status.degrade(Gi3dIssue::MissingDiffuseProbesFeature);
             }
-            if self.target_captures.active().scene.ambient_issues.invalid & (1 << i) != 0 {
+            if scene.ambient_issues.invalid & (1 << i) != 0 {
                 status.degrade(Gi3dIssue::InvalidAmbientCubeGrid);
             }
-            if self.target_captures.active().scene.ambient_issues.capacity & (1 << i) != 0 {
+            if scene.ambient_issues.capacity & (1 << i) != 0 {
                 status.degrade(Gi3dIssue::AmbientCubeBudget);
             }
             self.gi.pending.insert(id, status);

@@ -267,13 +267,7 @@ impl ViewDraws {
             batches.frustum = frustum;
             batches.cull = cull;
             batches.debug = effective.debug;
-            // The clustered decal planner needs the Lit route to populate the count table.
-            // Surface shading and composited decals still follow the effective selector.
-            batches.shading = if effective.uses_clusters() {
-                CameraShading3d::Lit
-            } else {
-                shading
-            };
+            batches.shading = shading;
             batches.visibility = settings
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();

@@ -315,6 +315,88 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
 }
 
 #[test]
+fn stationary_morphed_lods_keep_packed_flags_without_uploads() {
+    use crate::{LodLevel3d, LodSettings3d, ShadowLodPolicy};
+    let mut world = World::new();
+    let mesh = Arc::new(
+        triangle(MeshAttributes::default())
+            .with_morph_targets(
+                vec![MeshMorphTarget {
+                    positions: Some(MorphDelta3d::Dense(vec![Vec3::Y; 3])),
+                    ..Default::default()
+                }],
+                vec![0.5],
+            )
+            .unwrap(),
+    );
+    // Fixed shadow selections exercise the same draw commits without a camera.
+    for index in 1..=3 {
+        world.spawn((
+            LodGroup3d {
+                levels: [Some(1.), Some(2.), Some(3.), None]
+                    .map(|max_distance| LodLevel3d {
+                        mesh: mesh.clone().into(),
+                        max_distance,
+                        material: None,
+                    })
+                    .to_vec(),
+                hysteresis: 0.,
+            },
+            LodSettings3d {
+                shadow_lod: ShadowLodPolicy::FixedLevel { index },
+                ..Default::default()
+            },
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+    }
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world).assert_slots(&[0, 1, 2], &[0, 1, 2]);
+    for _ in 0..3 {
+        let mut levels: Vec<_> = table
+            .data
+            .iter()
+            .map(|data| {
+                assert_eq!(data.morph[2], 1);
+                data.lod_debug_bits()
+            })
+            .collect();
+        levels.sort_unstable();
+        assert_eq!(levels, [1, 2, 3]);
+        assert!(refresh(&mut table, &world).is_empty());
+    }
+}
+
+#[test]
+fn switching_impostor_at_the_same_surface_index_dirties_only_the_changed_frame() {
+    let mut world = World::new();
+    let entity = world
+        .spawn(Mesh3d::from_mesh(Arc::new(triangle(
+            MeshAttributes::default(),
+        ))))
+        .id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let slot = table.authored_slot(entity).unwrap();
+    let initial = table.data[slot];
+    let shader = nara_pbr_shader::builtin_octahedral_impostor_material().unwrap();
+    world
+        .entity_mut(entity)
+        .insert(ShaderMaterial3d::from_cooked(&shader));
+    refresh(&mut table, &world).assert_slots(&[slot], &[]);
+    assert_eq!(table.data[slot].surface_index, initial.surface_index);
+    assert_eq!(
+        table.data[slot].flags ^ initial.flags,
+        pod::DRAW_IS_IMPOSTOR
+    );
+    assert!(refresh(&mut table, &world).is_empty());
+    world.entity_mut(entity).remove::<ShaderMaterial3d>();
+    refresh(&mut table, &world).assert_slots(&[slot], &[]);
+    assert_eq!(table.data[slot].flags, initial.flags);
+    assert!(refresh(&mut table, &world).is_empty());
+}
+
+#[test]
 fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     let mut world = World::new();
     world.spawn(Mesh3d::from_mesh(Arc::new(triangle(

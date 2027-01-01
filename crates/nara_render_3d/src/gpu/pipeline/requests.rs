@@ -276,7 +276,7 @@ impl MaterialRequests {
                     (index, &lod),
                     pass,
                     flags,
-                    slots || (pass == DrawPass::Shadow && level.surface_override() != 0),
+                    slots || (pass == DrawPass::Shadow && level.material_id().is_some()),
                 );
             }
         }

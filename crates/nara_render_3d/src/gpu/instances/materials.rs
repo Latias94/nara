@@ -96,6 +96,22 @@ struct ShaderKey {
     resources: [u8; 32],
 }
 
+impl MaterialKey {
+    pub(super) fn is_impostor(&self) -> bool {
+        static DIGEST: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+        self.shader.as_ref().is_some_and(|shader| {
+            DIGEST
+                .get_or_init(|| {
+                    nara_pbr_shader::builtin_octahedral_impostor_material()
+                        .ok()
+                        .map(|asset| asset.compiled().digest())
+                })
+                .as_ref()
+                == Some(&shader.digest)
+        })
+    }
+}
+
 pub(super) struct MaterialInputs<'a> {
     overrides: SurfaceOverrides,
     parameters: ShaderOverrides,

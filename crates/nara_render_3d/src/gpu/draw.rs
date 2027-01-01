@@ -182,13 +182,19 @@ impl DeviceData {
                     continue;
                 }
                 let surface = lod.surface_override();
-                let (_, bindings) = prepare(context, &level_draw, indirect || surface != 0)?;
+                let has_override = lod.material_id().is_some();
+                let (_, bindings) = prepare(context, &level_draw, indirect || has_override)?;
                 *slot = Some(PreparedMultiLod {
                     geometry: (context.mesh_buffers(&lod.mesh.0)?, lod.mesh.clone()),
                     bindings,
                     surface,
-                    direct_shadow: if !indirect && surface != 0 {
-                        Some(cpu::ShadowSlots::new(context, scene, draw, surface)?)
+                    direct_shadow: if !indirect && has_override {
+                        Some(cpu::ShadowSlots::new(
+                            context,
+                            scene,
+                            draw,
+                            surface & SURFACE_MASK,
+                        )?)
                     } else {
                         None
                     },
@@ -436,6 +442,8 @@ pub(super) struct DrawCommand {
 }
 
 pub(super) mod cpu;
+
+const SURFACE_MASK: u32 = 0x00ff_ffff;
 type LevelGeometry = (GpuMesh, nara_render_core::gpu::mesh_asset::MeshKey);
 struct PreparedMultiLod {
     geometry: LevelGeometry,
@@ -652,6 +660,9 @@ impl DrawCommand {
     }
     pub(super) fn surface_override(&self, level: usize) -> u32 {
         self.level(level).map_or(0, |lod| lod.surface)
+    }
+    pub(super) fn shadow_surface_override(&self, level: usize) -> u32 {
+        self.surface_override(level) & SURFACE_MASK
     }
     fn bindings(&self, level: usize) -> Option<&LevelBindings> {
         if level == 0 || level == 4 {

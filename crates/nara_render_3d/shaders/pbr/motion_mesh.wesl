@@ -5,7 +5,7 @@ import package::pbr::mesh::{clip_alpha, clip_lod, coverage_surface};
 import package::pbr::morph::morph_vertex;
 import package::pbr::relative_space::relative_translation;
 import package::pbr::motion_view::{nara_motion_surface_delta, nara_motion_view};
-import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings, projection_eye};
+import package::pbr::vertex::{AuxVertex, Varyings, indirect_surface, mesh_varyings, projection_eye};
 
 @group(0) @binding(19) var<storage, read> nara_motion_draws: array<DrawData>;
 @group(0) @binding(20) var<storage, read> nara_motion_joints: array<mat4x4f>;
@@ -130,25 +130,17 @@ fn nara_motion_vs_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) verte
     return nara_motion_vertex(base, base, false, vertex_index, instance_draws[instance], instance, 0.0, aux, true);
 }
 
-// Replay is appended to both PBR and MToon bases. Keep the optional surface
-// override independent from the LOD byte used by color + velocity MRT.
-fn nara_motion_indirect_surface(base: u32, packed: u32) -> u32 {
-    let index = packed & 0x00ffffffu;
-    let surface = select(base, index - 1u, index != 0u);
-    return surface | select(0u, packed & 0xff000000u, view.reflection_view.z == 7u);
-}
-
 @vertex
 fn nara_motion_vs_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
     var out = nara_motion_vertex(base, base, false, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), AuxVertex(), false);
-    out.draw_surface.y = nara_motion_indirect_surface(out.draw_surface.y, slot_data.w);
+    out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
 }
 
 @vertex
 fn nara_motion_vs_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
     var out = nara_motion_vertex(base, base, false, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), aux, true);
-    out.draw_surface.y = nara_motion_indirect_surface(out.draw_surface.y, slot_data.w);
+    out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
 }
 
