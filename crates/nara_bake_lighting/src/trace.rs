@@ -169,10 +169,10 @@ impl Tracer {
                 return Err(BakeError::Interrupted);
             }
             if include(mask) {
-                sum += rgb;
+                sum += crate::light::finite_non_neg_clamped(rgb);
             }
         }
-        Ok(sum)
+        Ok(crate::light::finite_non_neg_clamped(sum))
     }
 
     fn visible(

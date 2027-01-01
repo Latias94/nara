@@ -292,7 +292,7 @@ impl SurfaceGpu {
         if prepare_layout && let Some(patch) = &surface.pending_patch {
             match self
                 .resources
-                .stage(&self.renderer, context, admission, &patch.resources)
+                .stage(&self.renderer, context, admission, &patch.resources, true)
             {
                 Ok(mut staged) => {
                     // Keep the original patch pending until validation is conclusive.
@@ -337,7 +337,7 @@ impl SurfaceGpu {
             .is_some_and(|old| !old.same_static_resources(current));
         let result = self
             .resources
-            .stage(&self.renderer, context, admission, current)
+            .stage(&self.renderer, context, admission, current, replacing)
             .and_then(|mut staged| {
                 if replacing {
                     let mut candidate = document.detached().map_err(validation)?;
@@ -367,6 +367,7 @@ impl SurfaceGpu {
                     context,
                     admission,
                     document.resources(),
+                    false,
                 )?;
                 self.publish_resources(document, staged, None)
             }
@@ -530,6 +531,7 @@ impl RenderResources {
         context: &mut RenderPassContext<'_>,
         admission: RenderAdmission,
         current: &Arc<UiResources>,
+        probing: bool,
     ) -> Result<Option<StagedResources>, WgpuRenderError> {
         let target = admission.key;
         if self.refresh_frames(current, target) {
@@ -548,8 +550,10 @@ impl RenderResources {
         if reset_materials {
             // A revision is shared by all views, including the targets already using these shaders.
             targets.extend(self.targets.iter().copied());
-        } else {
+        } else if !probing {
             targets.retain(|key| !self.targets.contains(key));
+        } else if targets.iter().all(|key| self.targets.contains(key)) {
+            targets.clear();
         }
         #[cfg(target_family = "wasm")]
         {

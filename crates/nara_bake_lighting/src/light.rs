@@ -156,15 +156,21 @@ impl Light {
         if !range.is_finite() || range <= 0.0 {
             return None;
         }
-        let cone = cone.map(|(forward, inner, outer)| {
-            let (sin, cos) = outer.sin_cos();
-            Cone {
-                forward,
-                inner_cos: inner.cos(),
-                outer_cos: cos,
-                uv_scale: 0.5 * cos.max(0.0) / sin.max(1.0e-6),
+        let cone = match cone {
+            Some((forward, inner, outer)) => {
+                if !forward.is_finite() || !inner.is_finite() || !outer.is_finite() {
+                    return None;
+                }
+                let (sin, cos) = outer.sin_cos();
+                Some(Cone {
+                    forward,
+                    inner_cos: inner.cos(),
+                    outer_cos: cos,
+                    uv_scale: 0.5 * cos.max(0.0) / sin.max(1.0e-6),
+                })
             }
-        });
+            None => None,
+        };
         Some(Self {
             rgb: finite_non_neg_clamped(rgb),
             kind: LightKind::Local {
@@ -300,10 +306,15 @@ impl Light {
                 two_sided,
             } => {
                 let delta = center - origin + offsets[index];
-                let ratio = (delta / range).length();
+                let delta_d = delta.as_dvec3();
+                let distance_d = delta_d.length();
+                if !distance_d.is_finite() || distance_d <= 0.0 {
+                    return None;
+                }
+                let ratio = (distance_d / f64::from(range)) as f32;
                 let window = range_window(ratio)?;
-                let direction = delta.try_normalize()?;
-                let distance = ratio * range;
+                let direction = (delta_d / distance_d).as_vec3();
+                let distance = distance_d as f32;
                 let cosine = -direction.dot(normal);
                 let facing = if two_sided {
                     cosine.abs()
@@ -318,7 +329,7 @@ impl Light {
                 )
             }
         };
-        if attenuation <= 0.0 {
+        if !attenuation.is_finite() || attenuation <= 0.0 {
             return None;
         }
         let filter = self.cookie.as_ref().map_or(Vec3::ONE, |cookie| {
@@ -391,17 +402,27 @@ fn range_window(ratio: f32) -> Option<f32> {
 
 pub(super) fn scaled_radiance(color: Vec3, intensity: f32) -> Vec3 {
     if intensity.is_finite() && intensity > 0.0 {
-        finite_non_neg_clamped(color * intensity)
+        let scale = f64::from(intensity);
+        let max = f64::from(MAX_RADIANCE);
+        Vec3::from_array(color.to_array().map(|c| {
+            if c.is_finite() && c > 0.0 {
+                (f64::from(c) * scale).min(max) as f32
+            } else {
+                0.0
+            }
+        }))
     } else {
         Vec3::ZERO
     }
 }
 
-// Repair each lane before clamping so NaN never becomes a negative SH extremum.
+// Repair each lane before clamping so NaN never becomes a negative SH extremum,
+// and canonicalize signed zeros for deterministic bit-level output.
 pub(super) fn finite_signed_clamped(value: Vec3) -> Vec3 {
     value.map(|v| {
         if v.is_finite() {
-            v.clamp(-MAX_RADIANCE, MAX_RADIANCE)
+            let clamped = v.clamp(-MAX_RADIANCE, MAX_RADIANCE);
+            if clamped == 0.0 { 0.0 } else { clamped }
         } else {
             0.0
         }
@@ -409,7 +430,7 @@ pub(super) fn finite_signed_clamped(value: Vec3) -> Vec3 {
 }
 
 pub(super) fn finite_non_neg_clamped(value: Vec3) -> Vec3 {
-    finite_signed_clamped(value).max(Vec3::ZERO)
+    finite_signed_clamped(value).map(|v| if v <= 0.0 { 0.0 } else { v })
 }
 
 #[test]

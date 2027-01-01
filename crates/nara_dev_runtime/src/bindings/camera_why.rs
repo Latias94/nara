@@ -298,10 +298,17 @@ fn why(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveRe
         .ok_or("no active camera")?;
     let (c, v, m, source) = resolve_camera(w, camera, c);
     let m = m.ok_or("camera pose unavailable")?;
-    let view = m.inverse();
-    if !view.is_finite() {
-        return Err("camera pose is singular or non-finite".into());
-    }
+    let view = m
+        .is_finite()
+        .then(|| {
+            m.determinant()
+                .is_finite()
+                .then(|| m.try_inverse())
+                .flatten()
+        })
+        .flatten()
+        .filter(Mat4::is_finite)
+        .ok_or("camera pose is singular or non-finite")?;
     let mut items = vec![];
     for id in q
         .filter

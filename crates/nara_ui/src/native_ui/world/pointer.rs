@@ -103,16 +103,12 @@ pub(super) fn pointer_intent(
             unit,
             phase,
             position,
-        } if pointer == mouse
-            && phase != TouchPhase::Cancelled
-            && delta.is_finite()
-            && delta != Vec2::ZERO =>
-        {
-            (
-                Pointer::Mouse,
-                Intent::Wheel(wheel_delta(delta, unit), modifiers),
-                position,
-            )
+        } if pointer == mouse && phase != TouchPhase::Cancelled && delta != Vec2::ZERO => {
+            let scaled = wheel_delta(delta, unit);
+            if !scaled.into_iter().all(f32::is_finite) {
+                return None;
+            }
+            (Pointer::Mouse, Intent::Wheel(scaled, modifiers), position)
         }
         InputEdgeKind::Touch {
             id,

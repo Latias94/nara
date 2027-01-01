@@ -53,9 +53,16 @@ pub struct CapturedView {
 }
 
 fn perspective_depth(near: f32, far: f32, z: f32) -> f32 {
+    if !near.is_finite() || !far.is_finite() || !z.is_finite() {
+        return 1.0;
+    }
     let z = z.clamp(0.0, 1.0);
     let numerator = near * z;
-    numerator / (far * (1.0 - z) + numerator)
+    let denom = far * (1.0 - z) + numerator;
+    if denom == 0.0 || !denom.is_finite() {
+        return z;
+    }
+    (numerator / denom).clamp(0.0, 1.0)
 }
 
 #[test]

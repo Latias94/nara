@@ -121,10 +121,24 @@ fn inspection_schemas(
 }
 
 fn render_example(schema: &ComponentSchema) -> Result<String, String> {
-    let value = match schema.authoring_initial_value() {
-        Some(initial) => initial.clone(),
-        None => sample_component(schema)?,
-    };
+    if let Some(initial) = schema.authoring_initial_value() {
+        return render_example_value(schema, initial.clone());
+    }
+    let primary = sample_component(schema, false)?;
+    match render_example_value(schema, primary) {
+        Ok(ron) => Ok(ron),
+        Err(primary_err) => {
+            // Components that enforce cross-field length invariants (e.g. `cells.len() == width * height`)
+            // cannot validate when unconstrained integer counts default to 1 while collections are empty.
+            let Ok(zero_int) = sample_component(schema, true) else {
+                return Err(primary_err);
+            };
+            render_example_value(schema, zero_int).map_err(|_| primary_err)
+        }
+    }
+}
+
+fn render_example_value(schema: &ComponentSchema, value: Value) -> Result<String, String> {
     let value = schema
         .with_defaults(value)
         .map_err(|error| error.to_string())?;
@@ -147,7 +161,7 @@ fn example_id_error(error: nara_core::UuidIdError) -> String {
     error.to_string()
 }
 
-fn sample_component(schema: &ComponentSchema) -> Result<Value, String> {
+fn sample_component(schema: &ComponentSchema, zero_ints: bool) -> Result<Value, String> {
     let mut fields: Vec<_> = schema.fields().iter().collect();
     fields.sort_unstable_by(|left, right| left.path().segments().cmp(right.path().segments()));
     let mut result = if fields.is_empty() {
@@ -159,7 +173,7 @@ fn sample_component(schema: &ComponentSchema) -> Result<Value, String> {
         let value = field
             .default_value()
             .cloned()
-            .or_else(|| sample(field.shape(), field.choices()));
+            .or_else(|| sample(field.shape(), field.choices(), zero_ints));
         let Some(value) = value else {
             if field.is_required() {
                 return Err(format!("no authoring example for field {}", field.path()));
@@ -214,7 +228,7 @@ fn insert(root: &mut Value, path: &[Segment], value: Value) -> bool {
     }
 }
 
-fn sample(shape: &Shape, choices: &[String]) -> Option<Value> {
+fn sample(shape: &Shape, choices: &[String], zero_ints: bool) -> Option<Value> {
     Some(match shape {
         Shape::Scalar {
             kind,
@@ -226,8 +240,8 @@ fn sample(shape: &Shape, choices: &[String]) -> Option<Value> {
         Shape::Scalar { kind, .. } => match kind {
             Kind::Null => Value::Null,
             Kind::Bool => Value::Bool(false),
-            Kind::I64 => Value::I64(1),
-            Kind::U64 => Value::U64(1),
+            Kind::I64 => Value::I64(if zero_ints { 0 } else { 1 }),
+            Kind::U64 => Value::U64(if zero_ints { 0 } else { 1 }),
             Kind::F64 => Value::f64(1.0).ok()?,
             Kind::String => {
                 Value::String(choices.first().cloned().unwrap_or_else(|| "example".into()))
@@ -250,7 +264,7 @@ fn sample(shape: &Shape, choices: &[String]) -> Option<Value> {
                     let value = member
                         .default_value
                         .clone()
-                        .or_else(|| sample(&member.shape, &member.choices))?;
+                        .or_else(|| sample(&member.shape, &member.choices, zero_ints))?;
                     Some((member.name.clone(), value))
                 })
                 .collect::<Option<_>>()?,
@@ -260,7 +274,7 @@ fn sample(shape: &Shape, choices: &[String]) -> Option<Value> {
         Shape::Enum { variants } => {
             return variants.iter().find_map(|variant| {
                 let payload = match &variant.payload {
-                    Some(shape) => sample(shape, &[])?,
+                    Some(shape) => sample(shape, &[], zero_ints)?,
                     None => Value::Null,
                 };
                 Some(Value::map([(variant.name.as_str(), payload)]))

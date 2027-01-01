@@ -58,10 +58,11 @@ impl NavFlowGridMapping {
             ((p.z - z) / self.cell_size).floor(),
             ((p.x - x) / self.cell_size).floor(),
         );
+        const MAX_USIZE_EXCLUSIVE: f64 = (1u128 << usize::BITS) as f64;
         let indices = [floor, row, col];
         indices
             .iter()
-            .all(|v| v.is_finite() && *v >= 0.)
+            .all(|v| v.is_finite() && *v >= 0. && *v < MAX_USIZE_EXCLUSIVE)
             .then(|| indices.map(|v| v as usize))
     }
 
@@ -96,8 +97,18 @@ impl NavFlowGridMapping {
                 return None;
             }
             if hi >= 0. {
-                let index = |v: f64| (v / self.cell_size).floor() as usize;
-                ranges[i] = index(lo.max(0.))..index(hi).saturating_add(1).min(dimensions[i]);
+                const MAX_USIZE_EXCLUSIVE: f64 = (1u128 << usize::BITS) as f64;
+                let index = |v: f64| {
+                    let q = (v / self.cell_size).floor();
+                    if !q.is_finite() || q >= MAX_USIZE_EXCLUSIVE {
+                        usize::MAX
+                    } else {
+                        q.max(0.) as usize
+                    }
+                };
+                let start = index(lo.max(0.)).min(dimensions[i]);
+                let end = index(hi).saturating_add(1).min(dimensions[i]).max(start);
+                ranges[i] = start..end;
             }
         }
         Some(ranges)

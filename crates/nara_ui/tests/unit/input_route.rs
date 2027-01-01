@@ -565,12 +565,7 @@ fn invalid_coordinates_leave_mouse_and_touch_history_intact() {
         ] {
             assert!(route_events(&mut route, &edge(kind)).is_empty());
         }
-        for phase in [
-            TouchPhase::Started,
-            TouchPhase::Moved,
-            TouchPhase::Ended,
-            TouchPhase::Cancelled,
-        ] {
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
             let event = edge(InputEdgeKind::Touch {
                 id: 11,
                 position,
@@ -580,6 +575,31 @@ fn invalid_coordinates_leave_mouse_and_touch_history_intact() {
             assert!(route_events(&mut route, &event).is_empty());
         }
         assert_eq!(route.mouse, Some(POINT));
+        assert_eq!(route.touches.get(&11), Some(&POINT));
+        // Coordinate-free TouchPhase::Cancelled must still release touch capture cleanly.
+        let cancel = edge(InputEdgeKind::Touch {
+            id: 11,
+            position,
+            phase: TouchPhase::Cancelled,
+            force: None,
+        });
+        assert_eq!(
+            route_events(&mut route, &cancel),
+            vec![InputEvent::PointerCancel {
+                id: PointerId::Touch(11)
+            }]
+        );
+        assert!(route.touches.is_empty());
+        // Restore active touch 11 for the next invalid-coordinate sample.
+        let _ = route_events(
+            &mut route,
+            &edge(InputEdgeKind::Touch {
+                id: 11,
+                position: POINT,
+                phase: TouchPhase::Started,
+                force: None,
+            }),
+        );
         assert_eq!(route.touches.get(&11), Some(&POINT));
     }
 }

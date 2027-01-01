@@ -395,6 +395,20 @@ fn max_texel_alpha(
     lo: Vec2,
     hi: Vec2,
 ) -> f32 {
+    if extent.width == 0
+        || extent.height == 0
+        || !lo.is_finite()
+        || !hi.is_finite()
+        || lo.cmpgt(hi).any()
+    {
+        return 0.0;
+    }
+    let expected = (extent.width as usize)
+        .checked_mul(extent.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if expected.is_none_or(|len| bytes.len() < len) {
+        return 0.0;
+    }
     // A point on a texel boundary still samples a texel, including at UV 1.
     let span = |lo: f32, hi: f32, size: u32| {
         let start = ((lo * size as f32).floor() as usize).min(size as usize - 1);
@@ -450,10 +464,17 @@ impl Draw {
         let mut lo = Vec2::ONE;
         let mut hi = Vec2::ZERO;
         for v in self.geometry.triangles().flatten() {
+            if !v.uv.is_finite() {
+                return self.surface.max_alpha;
+            }
             lo = lo.min(v.uv);
             hi = hi.max(v.uv);
         }
-        if lo.min_element() < 0. || hi.max_element() > 1. || (lo == Vec2::ZERO && hi == Vec2::ONE) {
+        if lo.cmpgt(hi).any()
+            || lo.min_element() < 0.
+            || hi.max_element() > 1.
+            || (lo == Vec2::ZERO && hi == Vec2::ONE)
+        {
             return self.surface.max_alpha;
         }
         if image.format() != nara_asset::image::ImageFormat::Rgba8 {

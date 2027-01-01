@@ -306,7 +306,7 @@ impl<'a> Products<'a> {
             .texture
             .as_ref()
             .and_then(nara_asset::AssetSlot::product_ref)
-            .filter(|_| component.intensity > 0.0)
+            .filter(|_| component.intensity.is_finite() && component.intensity > 0.0)
         else {
             return Ok(None);
         };

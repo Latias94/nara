@@ -127,6 +127,9 @@ impl Batch<'_, '_> {
         keyboard::restore_window_focus(self.output, ui, surface);
         let id = self.pointer.id();
         let from = previous.map_or(point, |route| route.point);
+        if matches!(self.intent, Intent::Move) && !(point - from).is_finite() {
+            return previous;
+        }
         let binding_generation = surface.binding_generation;
         let response = self.output.dispatch(
             ui,

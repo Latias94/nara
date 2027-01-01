@@ -203,7 +203,7 @@ impl RouteState {
         }
 
         // Reject malformed samples before consumed events can clear hover or paired text.
-        if !self.valid_pointer_sample(&edge.kind) {
+        if !self.valid_pointer_sample(&edge.kind, consumed) {
             return false;
         }
         let previous_key_accepts_text = self.last_key_accepts_text.take();
@@ -324,7 +324,7 @@ impl RouteState {
         self.set_cursor(WindowCursorHint::Inherit);
     }
 
-    fn valid_pointer_sample(&self, kind: &InputEdgeKind) -> bool {
+    fn valid_pointer_sample(&self, kind: &InputEdgeKind, consumed: bool) -> bool {
         match *kind {
             InputEdgeKind::PointerMoved { position, .. } => {
                 position.is_finite()
@@ -332,7 +332,9 @@ impl RouteState {
                         .mouse
                         .is_none_or(|previous| (position - previous).is_finite())
             }
-            InputEdgeKind::PointerButton { position, .. } => position.is_none_or(Vec2::is_finite),
+            InputEdgeKind::PointerButton {
+                phase, position, ..
+            } => (consumed && phase == Released) || position.is_none_or(Vec2::is_finite),
             InputEdgeKind::Wheel {
                 position,
                 delta,
@@ -348,12 +350,14 @@ impl RouteState {
                 phase,
                 ..
             } => {
-                position.is_finite()
-                    && (phase != TouchPhase::Moved
-                        || self
-                            .touches
-                            .get(&id)
-                            .is_none_or(|previous| (position - *previous).is_finite()))
+                phase == TouchPhase::Cancelled
+                    || (consumed && phase == TouchPhase::Ended)
+                    || (position.is_finite()
+                        && (phase != TouchPhase::Moved
+                            || self
+                                .touches
+                                .get(&id)
+                                .is_none_or(|previous| (position - *previous).is_finite())))
             }
             _ => true,
         }

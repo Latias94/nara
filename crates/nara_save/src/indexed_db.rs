@@ -59,6 +59,12 @@ fn write_failure(error: &SaveError) -> Option<&'static SaveError> {
     }
 }
 
+#[derive(Debug, Default)]
+struct WriteAccessState {
+    failure: Option<&'static SaveError>,
+    epoch: u64,
+}
+
 /// Transactional browser storage scoped to an application or project namespace and role.
 ///
 /// Clones share write access and size limits. Each operation snapshots its limits before I/O.
@@ -71,7 +77,7 @@ pub struct IndexedDbSaveBackend {
     namespace: String,
     role: SaveSlotKey,
     persistence: SavePersistence,
-    write_unavailable: Arc<Mutex<Option<&'static SaveError>>>,
+    write_unavailable: Arc<Mutex<WriteAccessState>>,
 }
 
 impl IndexedDbSaveBackend {
@@ -108,6 +114,11 @@ impl IndexedDbSaveBackend {
     }
 
     async fn refresh_access(&self) -> Result<(), SaveError> {
+        let start_epoch = self
+            .write_unavailable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch;
         let location = self.location();
         let deadline = ProbeDeadline::start(web_sys::window().ok_or(SaveError::PermissionDenied)?)
             .map_err(|error| js_error(&location, error))?;
@@ -123,7 +134,7 @@ impl IndexedDbSaveBackend {
             })
             .await?
         };
-        self.update_access(reason.as_ref().and_then(write_failure));
+        self.update_access_after_probe(start_epoch, reason.as_ref().and_then(write_failure));
         Ok(())
     }
 
@@ -141,18 +152,31 @@ impl IndexedDbSaveBackend {
 
     fn latch_failure(&self, error: &SaveError) {
         if let Some(reason) = write_failure(error) {
-            self.update_access(Some(reason));
+            let mut state = self
+                .write_unavailable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(state.failure, None | Some(SaveError::QuotaExceeded { .. })) {
+                state.failure = Some(reason);
+                state.epoch = state.epoch.wrapping_add(1);
+            }
         }
     }
 
-    fn update_access(&self, failure: Option<&'static SaveError>) {
-        let mut blocked = self
+    fn update_access_after_probe(&self, start_epoch: u64, failure: Option<&'static SaveError>) {
+        let mut state = self
             .write_unavailable
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // A concurrent operation may have discovered a permanent failure during the probe.
-        if matches!(*blocked, None | Some(SaveError::QuotaExceeded { .. })) {
-            *blocked = failure;
+        // A concurrent operation may have latched a failure (including a fresh
+        // QuotaExceeded or a permanent error) while this probe was in flight.
+        if !matches!(state.failure, None | Some(SaveError::QuotaExceeded { .. })) {
+            return;
+        }
+        let permanent = failure.is_some_and(|e| !matches!(e, SaveError::QuotaExceeded { .. }));
+        if state.epoch == start_epoch || permanent {
+            state.failure = failure;
+            state.epoch = state.epoch.wrapping_add(1);
         }
     }
 
@@ -201,10 +225,10 @@ impl IndexedDbSaveBackend {
     }
 
     pub(super) fn write_unavailable_reason(&self) -> Option<&SaveError> {
-        *self
-            .write_unavailable
+        self.write_unavailable
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .failure
     }
 
     fn location(&self) -> SaveLocation {
@@ -380,7 +404,8 @@ impl IndexedDbSaveBackend {
                 self.transact(&slot_name, Transaction::Read, limits, |_, record, _, _| {
                     Ok(record)
                 })
-                .await?
+                .await
+                .inspect_err(|error| self.latch_failure(error))?
                 .as_ref()
                 .map(|record| prepared.verify_previous(record))
                 .transpose()?

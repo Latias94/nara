@@ -252,6 +252,9 @@ fn dispatch(
                 other.overlay_order() > surface.overlay_order()
                     && in_window(other)
                     && owner(other_id) == Some(seat)
+                    && menus
+                        .as_ref()
+                        .is_none_or(|menus| menus.admits(event.window, seat, other_id, false))
                     && other.has_interactive_modal()
             })
         {

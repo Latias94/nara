@@ -299,12 +299,17 @@ mod native {
     #[test]
     fn directory_source_rejects_fifo_reads() {
         let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("pipe");
         assert!(
             std::process::Command::new("mkfifo")
-                .arg(dir.path().join("pipe"))
+                .arg(&fifo_path)
                 .status()
                 .unwrap()
                 .success()
+        );
+        assert_eq!(
+            nara_core::vfs::open_regular(&fifo_path).unwrap_err().kind(),
+            ErrorKind::InvalidInput
         );
         let source = DirAssetSource::new(dir.path()).unwrap();
         assert_eq!(

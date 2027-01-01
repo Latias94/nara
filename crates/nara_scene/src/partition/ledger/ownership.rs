@@ -93,11 +93,28 @@ impl PartitionChunkLedger {
     pub(crate) fn migrate_subtree(
         &mut self,
         root: Entity,
-        plan: OwnershipTransferPlan,
+        plan: Option<OwnershipTransferPlan>,
+        owner: OwnershipTarget,
         destination: Option<(SceneInstanceId, u64)>,
         descendants: &[(PersistentPlacementId, Entity)],
         independent: Vec<(Entity, MigratedInboundRecord)>,
     ) -> Result<(), PartitionLedgerError> {
+        let Some(plan) = plan else {
+            if independent.is_empty() {
+                return Ok(());
+            }
+            let placements: Vec<_> = independent
+                .iter()
+                .map(|(_, record)| record.placement)
+                .collect();
+            return self.transaction(placements, Some(owner), |ledger| {
+                for (entity, record) in independent {
+                    let next = ledger.plan_migration(owner, record)?;
+                    ledger.record_migration(next, entity, destination, &[]);
+                }
+                Ok(())
+            });
+        };
         let owner = plan.destination;
         if independent.is_empty() {
             let plan = self.revalidate_migration(plan)?;

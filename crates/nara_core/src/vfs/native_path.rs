@@ -120,12 +120,21 @@ fn absolute_unresolved(path: &Path) -> io::Result<PathBuf> {
         Some(_) => (std::env::current_dir()?, path),
         None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path")),
     };
-    // PathBuf::push normalizes parent steps on verbatim bases.
+    // PathBuf::push normalizes parent steps on verbatim bases, and raw tail append
+    // leaves portable `/` unsplit when `base` carries a verbatim `\\?\` prefix.
     let mut absolute = base.into_os_string();
-    if !absolute.as_encoded_bytes().ends_with(b"\\") {
-        absolute.push(r"\");
+    for part in tail.components() {
+        let segment = match part {
+            Component::CurDir => continue,
+            Component::ParentDir => OsStr::new(".."),
+            Component::Normal(name) => name,
+            Component::Prefix(_) | Component::RootDir => part.as_os_str(),
+        };
+        if !absolute.as_encoded_bytes().ends_with(b"\\") {
+            absolute.push(r"\");
+        }
+        absolute.push(segment);
     }
-    absolute.push(tail);
     Ok(absolute.into())
 }
 
