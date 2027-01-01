@@ -75,7 +75,7 @@ fn shared_shader_math_matches_scalar_references() {
     let buffer = ComputeBuffer::new(
         &gpu,
         "shared shader math results",
-        ((2 * LANES + 9) * size_of::<[u32; 4]>()) as u64,
+        ((2 * LANES + 13) * size_of::<[u32; 4]>()) as u64,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     )
     .unwrap();
@@ -106,6 +106,25 @@ fn shared_shader_math_matches_scalar_references() {
         .iter()
         .map(|chunk| bytemuck::pod_read_unaligned(chunk))
         .collect();
+
+    let path = |i: usize| rows[2 * LANES + 9 + i].map(f32::from_bits);
+    for (i, depth) in [159.5, 160., 160.5, 600.].into_iter().enumerate() {
+        let t = [0.001_f32, 0.0015, 0.0025].map(|sigma| (-sigma * (depth - 0.25) * 1.25).exp());
+        for (actual, expected) in path(i).into_iter().zip([t[0], t[1], t[2], 1. - t[2]]) {
+            assert!(
+                (actual - expected).abs() < 2e-6,
+                "depth {depth}: {actual} vs {expected}"
+            );
+        }
+    }
+    for c in 0..4 {
+        let left = path(1)[c] - path(0)[c];
+        let right = path(2)[c] - path(1)[c];
+        assert!(
+            (left - right).abs() < 5e-6,
+            "channel {c}: {left} vs {right}"
+        );
+    }
 
     let mut prefix = 0;
     for lane in 0..LANES {

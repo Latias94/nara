@@ -12,7 +12,7 @@ pub(super) struct FogPipelines {
     pub(super) inject: Option<wgpu::ComputePipeline>,
     pub(super) light: Option<wgpu::RenderPipeline>,
     pub(super) integrate: Option<wgpu::ComputePipeline>,
-    pub(super) composites: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    pub(super) composites: HashMap<PipelineKey, [wgpu::RenderPipeline; 3]>,
     pub(super) linear: wgpu::Sampler,
     pub(super) periodic: wgpu::Sampler,
 }
@@ -336,15 +336,40 @@ impl FogPipelines {
             COMPOSITE => {
                 let key = key.expect("composite attachment key");
                 self.composites.entry(key).or_insert_with(|| {
-                    key.create(
-                        device,
-                        "froxel composite",
-                        &self.composite_shader,
-                        if samples == 1 { "fs_main" } else { "fs_msaa" },
-                        &self.apply[usize::from(samples > 1)].1,
-                        Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        cache,
-                    )
+                    use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+                    let scalar = BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+                    let multiply = BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::Zero,
+                            dst_factor: BlendFactor::Src,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: BlendComponent {
+                            src_factor: BlendFactor::Zero,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Add,
+                        },
+                    };
+                    let scatter = BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: scalar.alpha,
+                    };
+                    let fs = if samples == 1 { "fs_main" } else { "fs_msaa" };
+                    [scalar, multiply, scatter].map(|blend| {
+                        key.create(
+                            device,
+                            "froxel composite",
+                            &self.composite_shader,
+                            fs,
+                            &self.apply[usize::from(samples > 1)].1,
+                            Some(blend),
+                            cache,
+                        )
+                    })
                 });
             }
             _ => unreachable!(),

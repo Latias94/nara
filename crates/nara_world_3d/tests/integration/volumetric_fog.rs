@@ -95,6 +95,7 @@ fn fog_volume_sanitizes_shapes_scattering_and_anisotropy() {
 
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod native {
+    mod gpu_native;
     mod injection;
     use std::{ops::Range, path::Path};
 
@@ -744,7 +745,7 @@ mod native {
 
     #[test]
     #[ignore = "requires a native GPU adapter"]
-    fn aerial_only_preserves_sky_and_near_geometry_for_both_sample_counts() {
+    fn aerial_only_preserves_sky_and_attenuates_both_sides_of_grid_for_both_sample_counts() {
         for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
             let mut world = World::new();
             let camera = world
@@ -783,7 +784,7 @@ mod native {
             world.entity_mut(entity).insert(fog);
             let hazy = render.draw(&world, &views);
             hazy.save(&format!("aerial-{msaa:?}"));
-            hazy.assert_region_within_1lsb(&clear, 16..32, 36..60);
+            assert_ne!(hazy.pixel(24, 48), clear.pixel(24, 48));
             hazy.assert_region_within_1lsb(&clear, 8..88, 4..14);
             assert_ne!(hazy.pixel(72, 48), clear.pixel(72, 48));
         }

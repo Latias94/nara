@@ -431,6 +431,7 @@ mod compiled {
         fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
             metadata.insert(AtmosphereLut {
                 range: [1., 16., 1., 16f32.ln()],
+                ..Default::default()
             });
         }
         fn texture_descriptor(

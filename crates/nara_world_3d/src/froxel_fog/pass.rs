@@ -67,6 +67,7 @@ type ViewKey = (RenderTarget, RenderViewId);
 #[derive(Default)]
 pub struct VolumetricFogFeature3d {
     shared: WorldVolumeNoise,
+    reflection_shadows: Option<Box<crate::VolumetricCloudsFeature3d>>,
     compute_unavailable: bool,
     extraction: FogExtraction,
     binding_stats: Option<FroxelBindingStats>,
@@ -199,6 +200,9 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         _backend: wgpu::Backend,
     ) {
         self.compute_unavailable = !capabilities.supports_compute_storage_textures_count(2);
+        if self.compute_unavailable {
+            self.reflection_shadows = None;
+        }
     }
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
@@ -210,10 +214,16 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 hook: nara_render_3d::FeatureHook::Prepare,
                 optional: true,
             }],
-            shared_writes: &[nara_render_3d::FeatureTextureWrite {
-                key: AtmosphereLut::TEXTURE,
-                hook: nara_render_3d::FeatureHook::Prepare,
-            }],
+            shared_writes: &[
+                nara_render_3d::FeatureTextureWrite {
+                    key: crate::CLOUD_LIGHT_MASK,
+                    hook: nara_render_3d::FeatureHook::Compute,
+                },
+                nara_render_3d::FeatureTextureWrite {
+                    key: AtmosphereLut::TEXTURE,
+                    hook: nara_render_3d::FeatureHook::Prepare,
+                },
+            ],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::OpaqueComposite,
             )
@@ -285,6 +295,20 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             .max_active_texture_bytes
             .unwrap_or(u64::MAX);
         self.binding_stats = world.get_resource::<FroxelBindingStats>().cloned();
+        if frames.iter().flat_map(|frame| frame.views()).any(|view| {
+            world
+                .get::<crate::PlanarReflectionGuard>(view.camera_entity)
+                .is_some()
+        }) {
+            let clouds = self.reflection_shadows.get_or_insert_with(|| {
+                Box::new(crate::VolumetricCloudsFeature3d::with_noise(
+                    self.shared.clone(),
+                ))
+            });
+            clouds.extract(world, frames);
+        } else {
+            self.reflection_shadows = None;
+        }
         self.extraction.capture(world, frames);
         debug_assert!(self.extraction.views.is_empty() || self.extraction.has_demand(world));
         self.world = Some(world.id());
@@ -297,21 +321,28 @@ impl RenderFeature3d for VolumetricFogFeature3d {
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.extraction.views.contains_key(&view.id)
+            || self
+                .reflection_shadows
+                .as_ref()
+                .is_some_and(|clouds| clouds.reflection_projection(view).is_some())
     }
 
     fn texture_descriptor(
         &self,
         view: &ExtractedView,
-        _: nara_render_core::gpu::GraphResourceKey,
+        key: nara_render_core::gpu::GraphResourceKey,
     ) -> Option<PooledTextureDescriptor> {
-        let [width, height, slices] = self
-            .extraction
-            .views
-            .get(&view.id)?
-            .settings
-            .grid_dimensions
-            .0;
-        Some(volume_descriptor(width, height, slices))
+        if key == crate::CLOUD_LIGHT_MASK {
+            return self.reflection_shadows.as_ref()?.reflection_mask(view);
+        }
+        let fog = self.extraction.views.get(&view.id)?;
+        let [width, height, slices] = fog.settings.grid_dimensions.0;
+        let medium = fog.medium;
+        Some(volume_descriptor(
+            width,
+            height,
+            slices + medium.horizon[3] as u32,
+        ))
     }
 
     fn publish_view_metadata(
@@ -319,11 +350,18 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         view: &ExtractedView,
         metadata: &mut nara_render_3d::ViewMetadata,
     ) {
+        if let Some(mask) = self
+            .reflection_shadows
+            .as_ref()
+            .and_then(|clouds| clouds.reflection_projection(view))
+        {
+            metadata.insert(mask);
+        }
         if let Some(fog) = self.extraction.views.get(&view.id) {
             if fog.settings.aerial_perspective.enabled {
-                metadata.insert(crate::clouds::AerialMedium::from(fog.settings));
+                metadata.insert(crate::clouds::AerialMedium::from(fog.medium));
             }
-            metadata.insert(AtmosphereLut { range: fog.range() });
+            metadata.insert(fog.medium);
         }
     }
 
@@ -340,19 +378,30 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         Some(PooledTextureDescriptor::target(extent, FORMAT))
     }
 
+    fn compute(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        if let Some(clouds) = self.reflection_shadows.as_mut()
+            && clouds
+                .reflection_projection(board.attachments().view)
+                .is_some()
+        {
+            clouds.compute(gpu, board)?;
+        }
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        let fog =
-            self.extraction
-                .views
-                .get(&view.view.id)
-                .ok_or(WgpuRenderError::InvalidTarget(
-                    "missing extracted froxel fog view",
-                ))?;
+        let Some(fog) = self.extraction.views.get(&view.view.id) else {
+            return Ok(());
+        };
         let (
             Some(depth),
             Some(lights),
@@ -600,7 +649,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_CS_MAIN_WORKGROUP_SIZE,
             ),
         );
-        gpu.record_draw_calls(2);
+        gpu.record_draw_calls(if fog.medium.horizon[3] > 0.0 { 3 } else { 2 });
         resources.pending_sample = Some(HistorySample {
             settings: fog.settings,
             noise_revision: fog.noise_revision,
@@ -617,6 +666,9 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
+        let Some(fog) = self.extraction.views.get(&view.view.id) else {
+            return Ok(());
+        };
         let key = (view.temporal.target, view.view.id);
         let (pipeline, group) = self
             .gpu
@@ -630,13 +682,20 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "froxel fog was not prepared",
             ))?;
-        pass.set_pipeline(pipeline);
+        let spectral = fog.medium.horizon[3] > 0.;
         pass.set_bind_group(0, &group, &[]);
+        if spectral {
+            // The flat instance index selects RGB transmittance for the multiply pass.
+            pass.set_pipeline(&pipeline[1]);
+            pass.draw(0..3, 1..2);
+        }
+        pass.set_pipeline(&pipeline[if spectral { 2 } else { 0 }]);
         pass.draw(0..3, 0..1);
         Ok(())
     }
 
     fn clear_caches(&mut self) {
+        self.reflection_shadows = None;
         self.shared.clear();
         self.gpu = None;
     }

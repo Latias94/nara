@@ -323,12 +323,28 @@ impl ProjectedLightMask {
     }
 }
 
-/// Composite-stage volume of cumulative in-scattering (RGB) and optical depth (A).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Camera-relative media shared by composite and surface passes. The optional last
+/// LUT plane holds directional source radiance and path scale. Earlier planes store
+/// radiance relative to that source and local optical depth.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct AtmosphereLut {
     /// Near, far, slice exponent, and log(far / near) in view-axis coordinates.
     pub range: [f32; 4],
+    /// RGB Rayleigh (or water) extinction and achromatic Mie extinction per metre.
+    pub extinction: [f32; 4],
+    /// Horizon blend start, end, strength, and presence of the directional source plane.
+    pub horizon: [f32; 4],
+    /// Equilibrium water radiance and camera depth below the surface in metres.
+    pub water: [f32; 4],
 }
+
+const _: () = {
+    assert!(size_of::<AtmosphereLut>() == 64);
+    assert!(std::mem::offset_of!(AtmosphereLut, extinction) == 16);
+    assert!(std::mem::offset_of!(AtmosphereLut, horizon) == 32);
+    assert!(std::mem::offset_of!(AtmosphereLut, water) == 48);
+};
 
 impl AtmosphereLut {
     pub const TEXTURE: GraphResourceKey =

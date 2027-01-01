@@ -1,5 +1,16 @@
 use super::*;
 
+// Cloud coverage uses the same start plane and extinction as surface transport.
+impl From<nara_render_3d::AtmosphereLut> for AerialMedium {
+    fn from(medium: nara_render_3d::AtmosphereLut) -> Self {
+        let [start, end, strength, _] = medium.horizon;
+        Self {
+            extinction: medium.extinction,
+            horizon: [start, end, strength, medium.range[0]],
+        }
+    }
+}
+
 type DirectionalQuery = (
     EntityRef<'static>,
     &'static DirectionalLight,
@@ -30,12 +41,7 @@ impl CloudShadowProjections {
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
         }
         for view in frames.iter().flat_map(|frame| frame.views()) {
-            if world
-                .get::<crate::PlanarReflectionGuard>(view.camera_entity)
-                .is_some()
-            {
-                continue;
-            }
+            // Reflected cameras use the same absolute texel grid and light selection.
             let Some(eye) = camera_position(world, view) else {
                 continue;
             };
@@ -99,4 +105,80 @@ impl CloudShadowProjections {
             );
         }
     }
+}
+
+// A planar view excludes the cloud march and its temporal history. The shared
+// atmosphere feature schedules just the early projection for these views.
+impl VolumetricCloudsFeature3d {
+    pub(crate) fn reflection_projection(&self, view: &ExtractedView) -> Option<ProjectedLightMask> {
+        self.config?;
+        if !self.reflections.contains(&view.id) {
+            return None;
+        }
+        self.shadows.views.get(&view.id).copied()
+    }
+
+    pub(crate) fn reflection_mask(&self, view: &ExtractedView) -> Option<PooledTextureDescriptor> {
+        self.reflection_projection(view)?;
+        Some(PooledTextureDescriptor {
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            ..PooledTextureDescriptor::target(SHADOW_EXTENT, wgpu::TextureFormat::Rgba16Float)
+        })
+    }
+}
+
+#[test]
+fn reflection_receives_one_projected_mask_without_a_cloud_march_or_fog_grid() {
+    use nara_render_3d::{AtmosphereLut, ViewMetadata};
+    let mut world = World::new();
+    let main = world.spawn_empty().id();
+    let mirror = world.spawn(crate::PlanarReflectionGuard).id();
+    world.spawn(VolumetricClouds3d {
+        shadow_strength: 0.8,
+        ..Default::default()
+    });
+    world.spawn((DirectionalLight::default(), GlobalTransform::IDENTITY));
+    let mapping = |height| {
+        nara_render_3d::CameraProjection::default()
+            .view_mapping(
+                nara_core::Mat4::from_translation(Vec3::Y * height),
+                nara_render_core::ViewportRect::new(0, 0, 64, 64).unwrap(),
+            )
+            .unwrap()
+    };
+    let frame = crate::gpu::test_frame(&world, [(main, mapping(2.)), (mirror, mapping(-2.))]);
+    let noise = WorldVolumeNoise::default();
+    let mut clouds = VolumetricCloudsFeature3d::with_noise(noise.clone());
+    let mut atmosphere = crate::VolumetricFogFeature3d::with_noise(noise);
+    clouds.extract(&world, &[&frame]);
+    atmosphere.extract(&world, &[&frame]);
+    let mut masks = Vec::new();
+    for view in frame.views() {
+        let mut metadata = ViewMetadata::default();
+        let mut producers = 0;
+        for feature in [&clouds as &dyn RenderFeature3d, &atmosphere] {
+            if feature.is_active_for_view(view)
+                && feature
+                    .texture_descriptor(view, crate::CLOUD_LIGHT_MASK)
+                    .is_some()
+            {
+                producers += 1;
+                feature.publish_view_metadata(view, &mut metadata);
+            }
+        }
+        assert_eq!(producers, 1);
+        masks.push(*metadata.get::<ProjectedLightMask>().unwrap());
+        if view.camera_entity == mirror {
+            assert!(clouds.scratch_texture(view).is_none());
+            assert!(atmosphere.scratch_texture(view).is_none());
+            assert!(
+                atmosphere
+                    .texture_descriptor(view, AtmosphereLut::TEXTURE)
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(masks[0].origin_xz, masks[1].origin_xz);
+    assert_eq!(masks[0].light_direction, masks[1].light_direction);
+    assert_eq!(masks[1].strength, 0.8);
 }

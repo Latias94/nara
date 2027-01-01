@@ -80,6 +80,7 @@ pub(super) struct WaterUniform {
     pub(super) origin_count: [f32; 4],
     pub(super) custom_params: [f32; 4],
     pub(super) pixel: PixelWater,
+    pub(super) wind_tile: [f32; 4],
     pub(super) exclusions: [[[f32; 4]; 4]; MAX_WATER_EXCLUSIONS],
 }
 
@@ -88,8 +89,9 @@ const _: () = {
 
     assert!(size_of::<PixelWater>() == 16);
     assert!(offset_of!(WaterUniform, pixel) == 800);
-    assert!(offset_of!(WaterUniform, exclusions) == 816);
-    assert!(size_of::<WaterUniform>() == 816 + 64 * MAX_WATER_EXCLUSIONS);
+    assert!(offset_of!(WaterUniform, wind_tile) == 816);
+    assert!(offset_of!(WaterUniform, exclusions) == 832);
+    assert!(size_of::<WaterUniform>() == 832 + 64 * MAX_WATER_EXCLUSIONS);
     assert!(size_of::<WaterUniform>() <= 16 * 1024);
     assert!(offset_of!(WaterUniform, relative_from_local) == 0);
     assert!(offset_of!(WaterUniform, normal_from_local) == 64);

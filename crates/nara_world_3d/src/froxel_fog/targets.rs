@@ -130,7 +130,7 @@ impl FogTargets {
             self.dimensions,
             view.raster_relative_world_to_clip,
             nara_core::Vec3::from_slice(&parameters.view_depth_axis),
-            parameters.distance,
+            parameters.medium.range,
             fog.volumes.iter().map(|c| c.bounds),
         );
         let origin = crate::gpu::effective_temporal(view)
