@@ -42,7 +42,7 @@ impl DecalScratch {
     pub(super) fn prepare(
         &mut self,
         items: &[LitDecalItem3d],
-        grid: &ClusterGrid,
+        grid: &RelativeGrid,
         origin: Vec3,
         words: &[u32],
     ) {
@@ -73,15 +73,18 @@ impl DecalScratch {
         {
             return;
         }
-        let grid = ClusterGrid::new(batches.camera, view.viewport, Default::default());
+        let grid = RelativeGrid::new(
+            batches.camera,
+            batches.cull.origin,
+            view.viewport,
+            Default::default(),
+        );
         self.selected
             .extend(items.iter().enumerate().filter_map(|(i, item)| {
                 let bounds = item.bounds;
-                if !batches.visibility.sees_sphere(
-                    item.entity,
-                    item.layers,
-                    Some((&batches.frustum, bounds)),
-                ) {
+                if !batches.visibility.sees(item.entity, item.layers)
+                    || !batches.cull.intersects_sphere(bounds)
+                {
                     return None;
                 }
                 inverse_rows(item.world, item.half_extents)?;
@@ -186,17 +189,37 @@ fn record(item: &LitDecalItem3d, origin: Vec3, atlas: &LightmapCache) -> [u32; R
     };
     out[12..16].copy_from_slice(
         &center
-            .extend(feather.clamp(0., 1.))
+            .extend(finite_clamp(feather, 0., 1., 0.))
             .to_array()
             .map(f32::to_bits),
     );
     let c = item.color;
-    out[16..20].copy_from_slice(&[c.r, c.g, c.b, c.a].map(f32::to_bits));
-    out[20..24].copy_from_slice(&item.uv_rect.to_array().map(f32::to_bits));
+    let rgb = |v| finite_clamp(v, 0., 65504., 1.);
+    out[16..20].copy_from_slice(
+        &[rgb(c.r), rgb(c.g), rgb(c.b), finite_clamp(c.a, 0., 1., 1.)].map(f32::to_bits),
+    );
+    out[20..24].copy_from_slice(
+        &item
+            .uv_rect
+            .to_array()
+            .map(|v| finite_clamp(v, -65504., 65504., 0.).to_bits()),
+    );
     let angle = item
         .angle_fade
-        .map_or([0.; 2], |f| [f.end_radians.cos(), f.start_radians.cos()]);
-    let distance = item.distance_fade.map_or([0.; 2], |f| [f.start, f.end]);
+        .filter(|f| f.start_radians.is_finite() && f.end_radians.is_finite())
+        .map_or([0.; 2], |f| {
+            let cosine = |v| finite_clamp(v, 0., std::f32::consts::PI, 0.).cos();
+            [cosine(f.end_radians), cosine(f.start_radians)]
+        });
+    let distance = item
+        .distance_fade
+        .filter(|f| f.start.is_finite() && f.end.is_finite())
+        .map_or([0.; 2], |f| {
+            [
+                finite_clamp(f.start, 0., f32::MAX, 0.),
+                finite_clamp(f.end, 0., f32::MAX, 0.),
+            ]
+        });
     out[24..28].copy_from_slice(&[angle[0], angle[1], distance[0], distance[1]].map(f32::to_bits));
     let mut layers = [0xffff; 3];
     for (i, image) in decal_images(item).into_iter().enumerate() {
@@ -227,6 +250,14 @@ fn record(item: &LitDecalItem3d, origin: Vec3, atlas: &LightmapCache) -> [u32; R
     out
 }
 
+fn finite_clamp(value: f32, low: f32, high: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(low, high)
+    } else {
+        fallback
+    }
+}
+
 fn factor_pair(x: f32, y: f32) -> u32 {
     let half = |x: f32, default: f32| {
         let finite = if x.is_finite() { x } else { default };
@@ -243,6 +274,7 @@ fn factor_pair(x: f32, y: f32) -> u32 {
 fn finite_positive_decal_factors_and_checked_scaled_transforms() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(factor_pair(bad, bad), 0x3c00);
+        assert_eq!(finite_clamp(bad, 0., 1., 0.5), 0.5);
     }
     assert_eq!(factor_pair(-0., -0.), 0);
     for bad in [0., f32::MIN_POSITIVE, f32::MAX, f32::NAN] {

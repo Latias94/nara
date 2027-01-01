@@ -119,8 +119,7 @@ impl MeshPicker<'_, '_> {
             return None;
         }
         let mut closest = Closest {
-            ray,
-            hit_origin: ray.origin(),
+            ray: MeshRay::direct(ray),
             distance: max_distance,
             hit: None,
             trees: bvh::QueryBvhs::default(),
@@ -128,10 +127,12 @@ impl MeshPicker<'_, '_> {
         if let Some(PresentedSceneView {
             ray: ray_info,
             draws: Some(draws),
+            shift,
             ..
         }) = presented
         {
-            closest.ray = ray_info.ray;
+            closest.ray.source = ray_info.ray;
+            closest.ray.submitted = true;
             let candidates = draws.iter().filter_map(|draw| {
                 if (!depth && !self.enabled.contains(draw.entity()))
                     || layers.is_some_and(|layers| !draw.layers().intersects(layers.into()))
@@ -167,22 +168,17 @@ impl MeshPicker<'_, '_> {
                 ))
             });
             for (candidate, index) in candidates {
-                let Some(live) = self.live_ray(candidate.entity, ray, presented) else {
-                    continue;
-                };
-                closest.hit_origin = live.origin();
+                closest.ray.shift = shift.for_entity(candidate.entity, &self.origins);
                 closest.test(candidate, index);
             }
         } else {
             for candidate in self.authored(layers, depth, presented.is_some()) {
-                let Some(live) = self.live_ray(candidate.entity, ray, presented) else {
-                    continue;
-                };
-                closest.ray = live;
-                closest.hit_origin = closest.ray.origin();
+                closest.ray.shift = presented.map_or([0.; 3], |view| {
+                    view.shift.for_entity(candidate.entity, &self.origins)
+                });
                 closest.test(candidate, None);
             }
-            self.authored_instances(layers, depth, &mut closest, ray, presented);
+            self.authored_instances(layers, depth, &mut closest, presented);
         }
         closest.hit
     }
@@ -229,26 +225,11 @@ impl MeshPicker<'_, '_> {
         )
     }
 
-    pub(super) fn live_ray(
-        &self,
-        entity: Entity,
-        ray: Ray3d,
-        presented: Option<PresentedSceneView>,
-    ) -> Option<Ray3d> {
-        match presented {
-            Some(view) => view
-                .ray
-                .ray_in_world_origin(view.shift.for_entity(entity, &self.origins), [0.0; 3]),
-            None => Some(ray),
-        }
-    }
-
     fn authored_instances(
         &self,
         layers: Option<RenderLayers>,
         depth: bool,
         closest: &mut Closest,
-        ray: Ray3d,
         presented: Option<PresentedSceneView>,
     ) {
         for (entity, multi, global, visibility, standard, render_layers, weights, skin) in
@@ -309,11 +290,8 @@ impl MeshPicker<'_, '_> {
                 .filter(|_| !mesh.morph_targets().is_empty())
                 .zip(assets)
                 .map(|(handle, assets)| assets.slot_revision(handle));
-            let Some(live) = self.live_ray(entity, ray, presented) else {
-                continue;
-            };
-            closest.ray = live;
-            closest.hit_origin = closest.ray.origin();
+            closest.ray.shift =
+                presented.map_or([0.; 3], |view| view.shift.for_entity(entity, &self.origins));
             multi::visit(closest, host, multi, weights, skin, revision);
         }
     }
@@ -401,7 +379,7 @@ fn cast_multi_surface(
     if !max_distance.is_finite() || max_distance < 0. {
         return None;
     }
-    let multi = world.get::<MultiMesh3d>(entity)?;
+    let multi = crate::enabled_entity(world, entity)?.get::<MultiMesh3d>()?;
     let resolved = AssetResolver::resolve(world, Some(&multi.mesh));
     let mesh = resolved.value?;
     let revision = resolved
@@ -410,8 +388,7 @@ fn cast_multi_surface(
         .zip(world.get_resource::<Assets<MeshAsset>>())
         .map(|(handle, assets)| assets.slot_revision(handle));
     let mut closest = Closest {
-        ray,
-        hit_origin: ray.origin(),
+        ray: MeshRay::direct(ray),
         distance: max_distance,
         hit: None,
         trees: bvh::QueryBvhs::default(),
@@ -431,9 +408,37 @@ fn cast_multi_surface(
     );
     closest.hit
 }
+
+#[derive(Clone, Copy)]
+struct MeshRay {
+    source: Ray3d,
+    shift: [f64; 3],
+    submitted: bool,
+}
+
+impl MeshRay {
+    fn direct(source: Ray3d) -> Self {
+        Self {
+            source,
+            shift: [0.; 3],
+            submitted: false,
+        }
+    }
+
+    // Frozen draws intersect in the presentation basis. Authored geometry already
+    // lives in the new basis, including its broad-phase instance bounds.
+    fn geometry_origin(self) -> [f64; 3] {
+        let origin = self.source.origin().as_dvec3().to_array();
+        if self.submitted {
+            origin
+        } else {
+            crate::origin::add(origin, self.shift)
+        }
+    }
+}
+
 struct Closest {
-    ray: Ray3d,
-    hit_origin: Vec3,
+    ray: MeshRay,
     distance: f32,
     hit: Option<RayPickHit3d>,
     trees: bvh::QueryBvhs,
@@ -446,8 +451,8 @@ impl Closest {
         world.is_none_or(|bounds| {
             intersect_bounds(
                 bounds,
-                self.ray.origin().as_dvec3().to_array(),
-                self.ray.direction().as_dvec3().to_array(),
+                self.ray.geometry_origin(),
+                self.ray.source.direction().as_dvec3().to_array(),
                 f64::from(self.distance.next_up()),
             )
             .is_some()
@@ -463,13 +468,8 @@ impl Closest {
         if !self.overlaps(candidate.mesh.bounds().transformed(candidate.transform)) {
             return;
         }
-        let Some(mut hit) = cast_mesh(
-            candidate,
-            Some(&mut self.trees),
-            self.ray,
-            self.hit_origin,
-            self.distance,
-        ) else {
+        let Some(mut hit) = cast_mesh(candidate, Some(&mut self.trees), self.ray, self.distance)
+        else {
             return;
         };
         if let Some((index, revision)) = instance {
@@ -497,8 +497,7 @@ fn cast_mesh(
         transform: world_from_local,
     }: Candidate<'_>,
     trees: Option<&mut bvh::QueryBvhs>,
-    ray: Ray3d,
-    hit_origin: Vec3,
+    ray: MeshRay,
     max_distance: f32,
 ) -> Option<RayPickHit3d> {
     if !world_from_local.is_finite() {
@@ -516,9 +515,12 @@ fn cast_mesh(
         return None;
     }
 
-    let world_origin = ray.origin().as_dvec3();
-    let world_direction = ray.direction().as_dvec3();
-    let local_origin = local_from_world * (world_origin - world_from_local.translation.as_dvec3());
+    let world_direction = ray.source.direction().as_dvec3();
+    let relative = crate::origin::subtract(
+        ray.geometry_origin(),
+        world_from_local.translation.as_dvec3().to_array(),
+    );
+    let local_origin = local_from_world.mul_vec3(relative.into());
     // Preserve the ray parameter in world units through nonuniform scale and shear.
     let local_direction = local_from_world * world_direction;
     if !local_origin.is_finite()
@@ -606,7 +608,7 @@ fn cast_mesh(
     }
     let normal = (normal / max_component).normalize().as_vec3();
     let distance = distance.abs();
-    let point = (hit_origin.as_dvec3() + world_direction * distance).as_vec3();
+    let point = super::shifted_point(ray.source, distance, ray.shift);
     let distance = distance as f32;
     (distance <= max_distance && point.is_finite()).then_some(RayPickHit3d {
         entity,

@@ -472,7 +472,7 @@ fn validate_bounds(b: Aabb2, lines_only: bool) -> Result<(), PhysicsError2d> {
     }
 }
 
-fn checked_bounds<'a>(
+pub(super) fn checked_bounds<'a>(
     parts: impl Iterator<Item = (Transform2, &'a Shape2d)>,
 ) -> Result<Aabb2, PhysicsError2d> {
     let mut bounds = Aabb2::EMPTY;

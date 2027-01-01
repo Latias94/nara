@@ -2,27 +2,7 @@ use super::one_way::OneWayShape;
 use super::*;
 use nara_physics::{canonical_entity_pair, prefer_contact};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ContactSource {
-    Sensor,
-    Solver,
-    Kinematic,
-}
-
-pub(super) fn contact_source(
-    a: RigidBodyMode,
-    b: RigidBodyMode,
-    sensor: bool,
-) -> Option<ContactSource> {
-    use RigidBodyMode::{Dynamic, Static};
-    match (a, b) {
-        (Static, Static) => None,
-        _ if sensor => Some(ContactSource::Sensor),
-        (Dynamic, _) | (_, Dynamic) => Some(ContactSource::Solver),
-        _ => Some(ContactSource::Kinematic),
-    }
-}
-
+use nara_physics::contacts::{ContactSource, contact_source};
 pub(super) type ShapeKey2d = (u32, u32);
 pub(super) type ShapePairKey2d = (ShapeKey2d, ShapeKey2d);
 
@@ -127,6 +107,7 @@ impl ManifoldSample {
 #[derive(Default)]
 pub(super) struct ContactScratch {
     pub(super) retiring: EntityHashSet,
+    pub(super) old_motion: EntityHashMap<RigidBodyMode>,
     samples: Vec<ManifoldSample>,
     sample_by_shape: HashMap<ShapePairKey2d, usize>,
     force_pairs: Vec<((Entity, Entity), PairForceAccum2d)>,
@@ -167,6 +148,17 @@ impl BaryxWorld2d {
             &mut self.state.pending_rebase_contacts,
         );
         retiring.clear();
+        let edits = &mut self.scratch.contacts.old_motion;
+        self.state.active_contacts.retire_changed_sources(
+            edits,
+            |entity| {
+                let body = self.state.bodies.get(&entity)?;
+                Some((body.motion, body.collider.as_ref()?.sensor))
+            },
+            &mut self.state.active_shape_pairs,
+            &mut self.state.pending_rebase_contacts,
+        );
+        edits.clear();
     }
 
     pub(super) fn is_sensor_entity(&self, e: Entity) -> bool {
@@ -286,50 +278,6 @@ impl BaryxWorld2d {
                 pair.is_sensor,
             )
         });
-    }
-
-    pub(super) fn close_contacts_matching(
-        &mut self,
-        entity: Entity,
-        close: impl Fn(&BaryxBodyEntry, bool) -> bool,
-    ) {
-        let mut pairs: Vec<ContactPair<Vec2>> = self
-            .state
-            .active_contacts
-            .values()
-            .copied()
-            .filter(|pair| {
-                let other = if pair.a == entity {
-                    pair.b
-                } else if pair.b == entity {
-                    pair.a
-                } else {
-                    return false;
-                };
-                self.state
-                    .bodies
-                    .get(&other)
-                    .is_none_or(|entry| close(entry, pair.is_sensor))
-            })
-            .collect();
-        pairs.sort_unstable_by_key(|pair| {
-            (
-                self.body_order_key(pair.a),
-                self.body_order_key(pair.b),
-                pair.is_sensor,
-            )
-        });
-        for pair in pairs {
-            self.state.active_shape_pairs.replace_pairs(
-                pair.a,
-                pair.b,
-                pair.is_sensor,
-                BTreeSet::new(),
-            );
-            self.state
-                .pending_rebase_contacts
-                .extend(self.state.active_contacts.transition(pair, false));
-        }
     }
 
     pub(super) fn publish_events(&mut self, dt: f32, messages: &mut PhysicsMessages2d<'_>) {

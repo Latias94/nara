@@ -29,7 +29,7 @@ fn transform_vertex(draw: Draw, position: vec3f, ids: vec4u, weights: vec4f) -> 
     return vec4f(vertex.coverage, 0.0, 0.0, 1.0);
 }
 
-struct Cutout { u: vec4f, v: vec4f, alpha_cutoff: vec2f, uv1: u32, flags: u32, model: mat4x4f }
+struct Cutout { u: vec4f, v: vec4f, alpha_cutoff: vec2f, uv1: u32, flags: u32, model: mat4x4f, phase_u: vec4f, phase_v: vec4f }
 struct MaskVertex {
     @builtin(position) clip: vec4f,
     @location(0) coverage: f32,
@@ -80,7 +80,9 @@ fn sample_alpha(uv: vec2f, dx: vec2f, dy: vec2f, flags: u32) -> f32 {
 struct ProjectedVertex {
     @builtin(position) clip: vec4f,
     @location(0) coverage: f32,
-    @location(1) world: vec3f,
+    @location(1) relative: vec3f,
+    @location(7) @interpolate(flat) phase_u: vec3f,
+    @location(8) @interpolate(flat) phase_v: vec3f,
     @location(2) normal: vec3f,
     @location(3) alpha_cutoff: vec2f,
     @location(4) @interpolate(flat) u: vec4f,
@@ -120,27 +122,29 @@ fn mask_pose(draw: Draw, ids: vec4u, weights: vec4f) -> mat4x4f {
                             cross(model[2].xyz, model[0].xyz),
                             cross(model[0].xyz, model[1].xyz));
     let alpha = coverage_alpha(mask, color);
-    return ProjectedVertex(draw.clip * local, f32(draw.skin.z), (mask.model * local).xyz,
+    return ProjectedVertex(draw.clip * local, f32(draw.skin.z), (mask.model * vec4f(local.xyz, 0.0)).xyz,
+                           mask.phase_u.xyz, mask.phase_v.xyz,
                            unit(cofactors * normal, vec3f(0.0)), vec2f(alpha, mask.alpha_cutoff.y),
                            mask.u, mask.v, mask.flags);
 }
 
 fn project(vertex: ProjectedVertex, p: vec3f, axis: u32, offset: f32) -> vec2f {
     let pair = vec2f(p[(axis + 1u) % 3u], p[(axis + 2u) % 3u]);
-    let uv = vec3f(pair * vertex.u.w, offset);
-    return vec2f(dot(vertex.u.xyz, uv), dot(vertex.v.xyz, uv));
+    let uv = pair * vertex.u.w;
+    return vec2f(dot(vertex.u.xy, uv), dot(vertex.v.xy, uv))
+        + vec2f(vertex.phase_u[axis], vertex.phase_v[axis]) * offset;
 }
 
 @fragment fn fs_projected(vertex: ProjectedVertex) -> @location(0) vec4f {
-    let dx = dpdx(vertex.world);
-    let dy = dpdy(vertex.world);
+    let dx = dpdx(vertex.relative);
+    let dy = dpdy(vertex.relative);
     let geometric = unit(cross(dy, dx), vec3f(0.0, 1.0, 0.0));
     let n = unit(vertex.normal, geometric);
     let w = pow(abs(n), vec3f(vertex.v.w));
     let weights = w / dot(w, vec3f(1.0));
     var alpha = 0.0;
     for (var axis = 0u; axis < 3u; axis++) {
-        let uv = project(vertex, vertex.world, axis, 1.0);
+        let uv = project(vertex, vertex.relative, axis, 1.0);
         let gx = project(vertex, dx, axis, 0.0);
         let gy = project(vertex, dy, axis, 0.0);
         alpha += weights[axis] * sample_alpha(uv, gx, gy, vertex.flags);

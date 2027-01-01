@@ -142,6 +142,22 @@ impl BaryxStorage {
             Self::Networked(h) => h.world_mut(),
         }
     }
+
+    pub(super) fn standalone(&self) -> Option<&World2d> {
+        match self {
+            Self::Standalone(w) => Some(w),
+            #[cfg(feature = "reelback")]
+            Self::Networked(_) => None,
+        }
+    }
+
+    pub(super) fn standalone_mut(&mut self) -> Option<&mut World2d> {
+        match self {
+            Self::Standalone(w) => Some(w),
+            #[cfg(feature = "reelback")]
+            Self::Networked(_) => None,
+        }
+    }
 }
 
 /// Wrapper continuation shared by standalone checkpoints and network snapshots.
@@ -184,6 +200,7 @@ pub(super) struct BaryxWorldState2d {
 /// Reusable workspace. Each phase resets its buffers before reading them after a restore.
 #[derive(Default)]
 pub(super) struct BaryxStepScratch2d {
+    writeback_ready: bool,
     areas: areas::AreaScratch,
     refresh: rebase::RefreshScratch,
     rebase: rebase::RebaseScratch,
@@ -193,6 +210,7 @@ pub(super) struct BaryxStepScratch2d {
     consumed: Vec<(Entity, bool, crate::dynamics::ConsumedImpulses)>,
     area_events: Vec<PhysicsAreaEvent2d>,
     ordered: Vec<Entity>,
+    rollback_snapshot: World2dSnapshot,
 }
 
 /// Complete `baryx-2d` simulation world owned by [`crate::PhysicsWorld2d`].
@@ -216,6 +234,42 @@ pub(crate) struct BaryxWorld2d {
 }
 
 impl BaryxWorld2d {
+    fn capture_standalone_backup(&mut self) -> Option<BaryxWorldState2d> {
+        if let Some(w) = self.storage.standalone() {
+            let mut snapshot = std::mem::take(&mut self.scratch.rollback_snapshot);
+            let ok = w.capture_snapshot_read_only(&mut snapshot).is_ok();
+            self.scratch.rollback_snapshot = snapshot;
+            ok.then(|| self.state.clone())
+        } else {
+            None
+        }
+    }
+
+    fn restore_standalone_backup(&mut self, saved: Option<BaryxWorldState2d>, failed: bool) {
+        if failed
+            && let Some(saved_state) = saved
+            && let Some(w) = self.storage.standalone_mut()
+            && w.restore_snapshot(&self.scratch.rollback_snapshot).is_ok()
+        {
+            let _ = w.sync_queries();
+            self.state = saved_state;
+        }
+    }
+
+    fn sync_native_queries(&mut self) -> Result<(), PhysicsError2d> {
+        self.storage
+            .world_mut()
+            .sync_queries()
+            .map(|_| ())
+            .map_err(|error| {
+                #[cfg(feature = "reelback")]
+                if self.storage.host().is_some() {
+                    return PhysicsError2d::NetworkNative(error);
+                }
+                PhysicsError2d::SimulationFailed(error)
+            })
+    }
+
     pub(crate) fn new() -> Self {
         let mut world = World2d::new();
         let gravity = Vec2::new(0.0, -GRAVITY_METERS_PER_SECOND_SQUARED);

@@ -72,7 +72,7 @@ impl Gpu3dPass {
                 .lighting(batches.visibility.layers)
                 .visible_cookies(|center, radius| {
                     lit && BoundingSphere::new(center, radius)
-                        .is_none_or(|sphere| batches.frustum.intersects_sphere(sphere))
+                        .is_none_or(|sphere| batches.cull.intersects_sphere(sphere))
                 }),
             true,
         );
@@ -83,8 +83,8 @@ impl Gpu3dPass {
             let draw = &self.scene.instances.draws[index];
             if draw.has_lightmap_request()
                 && draw
-                    .bounds
-                    .is_none_or(|bounds| batches.frustum.intersects_aabb(bounds))
+                    .effective_bounds(&batches.cull, batches.camera.forward)
+                    .is_none_or(|bounds| batches.cull.frustum.intersects_aabb(bounds))
             {
                 lightmaps.add_draw(index, true);
             }

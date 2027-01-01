@@ -139,8 +139,8 @@ impl Auxiliary {
                 .auto_exposure
                 .get_or_insert_with(|| super::auto_exposure::Exposure::new(d, cache))
                 .prewarm(d, i),
-            FeatureSurface(n, v) => match device.normal.prewarm_feature(d, cache, n, v) {
-                Ok((_, hit)) => hit,
+            FeatureSurface(n, v) => match device.normal.ensure_feature(d, cache, n, v) {
+                Ok(feature) => feature.cache_hit,
                 Err(_) => return Outcome::Unsupported,
             },
             MrtClear(f, mrt) => match pipelines.mrt_clear_entry(f, mrt, frame) {

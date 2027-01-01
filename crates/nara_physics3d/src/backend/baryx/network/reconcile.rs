@@ -46,23 +46,29 @@ impl PhysicsWorld3d {
             .ok_or(PhysicsError3d::NetworkIdentity)?;
         let (lin, ang) = w.body_velocity(id).ok_or(PhysicsError3d::NetworkIdentity)?;
         let asleep = !w.is_body_awake(id).ok_or(PhysicsError3d::NetworkIdentity)?;
-        let local = h.origin().global_to_local(target.position);
-        let rotation = nara_core::Quat::from_array(target.rotation);
-        if !rotation.is_finite()
-            || rotation.length_squared() < 1e-8
-            || !local.iter().all(|x| x.is_finite())
-            || !target
-                .angular_velocity
-                .iter()
-                .chain(&target.linear_velocity)
-                .all(|x| x.is_finite())
+        let local =
+            nara_physics::numeric::local_coordinates(h.origin().global_to_local(target.position))
+                .ok_or(PhysicsError3d::InvalidPose)?;
+        let rotation = nara_physics::numeric::reconcile_rotation(target.rotation)
+            .ok_or(PhysicsError3d::InvalidPose)?;
+        if !target
+            .angular_velocity
+            .iter()
+            .chain(&target.linear_velocity)
+            .all(|x| x.is_finite())
         {
             return Err(PhysicsError3d::InvalidPose);
         }
-        let distance = from_bx_vec3(tf.p).distance(Vec3::from_array(local.map(|x| x as f32)));
-        let angle = from_bx_quat(tf.q).angle_between(rotation.normalize());
+        let distance = from_bx_vec3(tf.p).distance(Vec3::from_array(local));
+        let angle = from_bx_quat(tf.q).angle_between(rotation);
         let speed = from_bx_vec3(lin).distance(Vec3::from_array(target.linear_velocity));
         let angular = from_bx_vec3(ang).distance(Vec3::from_array(target.angular_velocity));
+        if ![distance, angle, speed, angular]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err(PhysicsError3d::InvalidPose);
+        }
         let policy = baryx_3d::ReconcilePolicy::default();
         let limits = ReconcileThresholds {
             hard_rollback_pos_m: policy.position_snap_threshold,
@@ -91,10 +97,12 @@ impl PhysicsWorld3d {
         {
             return Err(PhysicsError3d::InvalidPose);
         }
+        let mut normalized = *target;
+        normalized.rotation = rotation.to_array();
         let outcome = b
             .storage
             .host_mut()?
-            .reconcile_entity(key, target)
+            .reconcile_entity(key, &normalized)
             .map_err(network_error)?;
         match outcome {
             SkippedNoOp | SkippedDisabledOrStatic | RequiresHardRollback => return Ok(outcome),

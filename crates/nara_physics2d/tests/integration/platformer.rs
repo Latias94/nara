@@ -1439,3 +1439,38 @@ fn authored_capsule_passes_through_and_rides_a_one_way_lift() {
         "{ride:?}"
     );
 }
+
+#[test]
+fn authored_shape_retries_failed_edit_once_scale_recovers() {
+    use nara_scene::components::{ColliderGeometrySource, ColliderShapeSource};
+    let source = |radius| ColliderGeometrySource {
+        shape: ColliderShapeSource::Circle { radius },
+    };
+    let mut app = physics_app();
+    let id = app
+        .world_mut()
+        .unwrap()
+        .spawn((source(1.), Transform::IDENTITY))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .insert((source(2.), Transform::IDENTITY.with_uniform_scale(0.)));
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<Collider2d>(id),
+        Some(&Collider2d::circle(1.))
+    );
+    for scale in [3., 4.] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(id)
+            .insert(Transform::IDENTITY.with_uniform_scale(scale));
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(
+            app.world().get::<Collider2d>(id),
+            Some(&Collider2d::circle(6.))
+        );
+    }
+}

@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::BoundingSphere;
 use nara_ecs::{Entity, EntityRef, World};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use nara_render_data_3d::IrradianceProbe3d;
 
@@ -54,7 +54,7 @@ impl IrradianceExtractor {
     pub(in crate::gpu) fn capture(
         &mut self,
         world: &World,
-        views: &[Option<(RenderLayers, Frustum)>],
+        views: &[Option<(RenderLayers, crate::gpu::batch::RelativeViewCull)>],
         probes: &mut Vec<IrradianceProbe>,
     ) {
         for (entity_ref, transform, probe) in self.query.iter(world) {

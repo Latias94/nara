@@ -1,5 +1,21 @@
 //! Point and pointer picking through 2D and 3D scene views.
 
+#![forbid(unsafe_code)]
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+fn enabled_entity(
+    world: &nara_ecs::World,
+    entity: nara_ecs::Entity,
+) -> Option<nara_ecs::EntityRef<'_>> {
+    use nara_ecs::bevy_ecs::entity_disabling::DefaultQueryFilters;
+    let entity = world.get_entity(entity).ok()?;
+    let disabled = entity.contains::<nara_ecs::Disabled>()
+        || world
+            .get_resource::<DefaultQueryFilters>()
+            .is_some_and(|filters| filters.disabling_ids().any(|id| entity.contains_id(id)));
+    (!disabled).then_some(entity)
+}
+
 #[cfg(any(feature = "3d", test))]
 mod cache;
 #[cfg(any(feature = "2d", feature = "3d"))]

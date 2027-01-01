@@ -628,6 +628,7 @@ impl Gpu3dPass {
     }
 
     fn reset_device_state(&mut self) {
+        self.light_clusters.clear_gpu();
         if let Some(warm) = &mut self.startup_prewarm {
             warm.invalidate_epoch();
         }
@@ -922,6 +923,7 @@ struct ViewRecording {
 
 #[derive(Clone, Copy)]
 struct ViewRecord<'a> {
+    raster_clip: nara_core::Mat4,
     scene: &'a Scene<'a>,
     batches: &'a ViewBatches,
     draw_indices: &'a [u32],

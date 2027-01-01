@@ -352,6 +352,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         History {
             key,
             clip: Mat4::IDENTITY,
+            origin: Vec3::ZERO,
             basis: [0.0; 3],
         },
     ));
@@ -365,21 +366,28 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
             .views
             .prepare((target, id), stamp, |_| true, CullView::default);
         entry.history.pending = pending;
-        assert_eq!(entry.history.previous_clip(key, [0.0; 3]), None);
+        assert_eq!(entry.history.previous_clip(Vec3::ZERO, key, [0.0; 3]), None);
         entry.history.publish(stamp);
         assert_eq!(
-            entry.history.previous_clip(key, [0.0; 3]),
+            entry.history.previous_clip(Vec3::ZERO, key, [0.0; 3]),
             Some(Mat4::IDENTITY)
         );
         let delta = nara_core::Vec3::new(8192.25, -450.0, 22.0);
         assert_eq!(
             entry
                 .history
-                .previous_clip(key, delta.as_dvec3().to_array()),
+                .previous_clip(-delta, key, delta.as_dvec3().to_array()),
+            Some(Mat4::IDENTITY)
+        );
+        assert_eq!(
+            entry
+                .history
+                .previous_clip(Vec3::ZERO, key, delta.as_dvec3().to_array()),
             Some(Mat4::from_translation(delta))
         );
         assert_eq!(
             entry.history.previous_clip(
+                Vec3::ZERO,
                 HistoryKey {
                     extent: Extent2d { width: 8, ..extent },
                     ..key
@@ -392,6 +400,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
             entry
                 .history
                 .previous_clip(
+                    Vec3::ZERO,
                     HistoryKey {
                         camera_origin_exempt: true,
                         ..key
@@ -402,6 +411,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         );
         assert_eq!(
             entry.history.previous_clip(
+                Vec3::ZERO,
                 HistoryKey {
                     multisampled: true,
                     ..key
@@ -412,6 +422,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         );
         assert_eq!(
             entry.history.previous_clip(
+                Vec3::ZERO,
                 HistoryKey {
                     source: RenderFrameSourceGeneration::try_acquire().unwrap(),
                     ..key
@@ -422,6 +433,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         );
         assert_eq!(
             entry.history.previous_clip(
+                Vec3::ZERO,
                 HistoryKey {
                     viewport: ViewportRect {
                         physical_x: 1,
@@ -441,13 +453,13 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
     assert_eq!(
         renderer.views[&(first, id)]
             .history
-            .previous_clip(key, [0.0; 3]),
+            .previous_clip(Vec3::ZERO, key, [0.0; 3]),
         None
     );
     assert_eq!(
         renderer.views[&(second, id)]
             .history
-            .previous_clip(key, [0.0; 3]),
+            .previous_clip(Vec3::ZERO, key, [0.0; 3]),
         Some(Mat4::IDENTITY)
     );
     let entry = renderer.views.get_mut(&(second, id)).unwrap();
@@ -456,7 +468,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         frame_index: 2,
         ..stamp
     });
-    assert_eq!(entry.history.previous_clip(key, [0.0; 3]), None);
+    assert_eq!(entry.history.previous_clip(Vec3::ZERO, key, [0.0; 3]), None);
 }
 
 #[test]

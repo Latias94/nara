@@ -15,7 +15,7 @@ use nara_render_core::{
     ViewDimension, ViewMapping3d, ViewportRect,
     gpu::{
         BindGroupKind, GpuAllocationId, GpuContext, GpuEpoch, PooledTextureDescriptor,
-        RasterPipeline, RenderPass, RenderPassContext, begin_raster_pass, binding,
+        RasterPipeline, RenderPass, RenderPassContext, WgpuRenderError, begin_raster_pass, binding,
         color_attachment, depth_attachment, mesh_asset, sampler_binding, texture_binding,
     },
     view::AdditionalViews,
@@ -118,6 +118,52 @@ struct CutoutParameters {
     uv1: u32,
     flags: u32,
     model: [[f32; 4]; 4],
+    phase_u: [f32; 4],
+    phase_v: [f32; 4],
+}
+
+// Keep interpolation and derivatives on the linear part of the model. Apply the
+// projected translation after the UV transform so rotated and mirrored maps retain phase.
+fn projected_phase(
+    translation: nara_core::Vec3,
+    row: [f32; 4],
+    scale: f32,
+    address: nara_asset::image::AddressMode,
+) -> [f32; 4] {
+    use nara_asset::image::AddressMode;
+    let p = translation.as_dvec3() * f64::from(scale);
+    let mut phase = [0.; 4];
+    for (axis, value) in phase[..3].iter_mut().enumerate() {
+        let offset = p[(axis + 1) % 3] * f64::from(row[0])
+            + p[(axis + 2) % 3] * f64::from(row[1])
+            + f64::from(row[2]);
+        *value = match address {
+            AddressMode::Repeat => offset.rem_euclid(1.),
+            AddressMode::MirrorRepeat => offset.rem_euclid(2.),
+            AddressMode::ClampToEdge => offset,
+        } as f32;
+    }
+    phase
+}
+
+fn selection_alpha(alpha: f32) -> f32 {
+    if alpha.is_finite() {
+        alpha.clamp(0., 1.)
+    } else {
+        1.
+    }
+}
+
+#[test]
+fn invalid_selection_alpha_is_finite() {
+    assert!(selection_alpha(f32::NAN).is_finite());
+    let phase = projected_phase(
+        nara_core::Vec3::splat(2_097_152.),
+        [1., 0., 0.0625, 0.],
+        1.,
+        nara_asset::image::AddressMode::Repeat,
+    );
+    assert_eq!(phase, [0.0625, 0.0625, 0.0625, 0.]);
 }
 
 struct Cutout {
@@ -153,14 +199,20 @@ impl Cutout {
         let uv1 = map.is_some_and(|map| map.uv_set == TextureUvSet::Uv1);
         // Use the same finite scale and clamped/default exponent as stock PBR.
         let [.., scale, sharpness] = surface.procedural_key().map(f32::from_bits);
+        let sampler = map.map(|map| map.sampler).unwrap_or_default();
+        let u = [cos * uv.scale.x, sin * uv.scale.y, uv.offset.x, scale];
+        let v = [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, sharpness];
+        let translation = model.w_axis.truncate();
         Some(Self {
             image,
             target: map.and_then(|map| map.texture.target()),
-            sampler: map.map(|map| map.sampler).unwrap_or_default(),
+            sampler,
             parameters: CutoutParameters {
-                u: [cos * uv.scale.x, sin * uv.scale.y, uv.offset.x, scale],
-                v: [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, sharpness],
-                alpha_cutoff: [desc.base_color.a, cutoff],
+                u,
+                v,
+                phase_u: projected_phase(translation, u, scale, sampler.address_mode_u),
+                phase_v: projected_phase(translation, v, scale, sampler.address_mode_v),
+                alpha_cutoff: [selection_alpha(desc.base_color.a), cutoff],
                 uv1: u32::from(uv1),
                 // Match vertex tint, sharp sampling and vertex AO flags in pbr::bindings.
                 flags: (u32::from(desc.use_vertex_colors) << 2)
@@ -171,14 +223,22 @@ impl Cutout {
         })
     }
 
-    fn view(&self, ctx: &mut RenderPassContext<'_>) -> GpuResult<wgpu::TextureView> {
+    fn view(
+        &self,
+        ctx: &mut RenderPassContext<'_>,
+    ) -> GpuResult<(wgpu::TextureView, Option<GpuAllocationId>)> {
         if let Some(image) = &self.image {
-            ctx.sampled_image(image)
-        } else if let Some(view) = self.target.and_then(|target| ctx.frame_image(target)) {
-            Ok(view.clone())
-        } else {
-            ctx.white_image()
+            let (view, id, _) = ctx.sampled_image_with_residency(image)?;
+            return Ok((view, Some(id)));
         }
+        if let Some(output) = self
+            .target
+            .and_then(|target| ctx.frame_image_output(target))
+            && let Some(view) = output.native_view()
+        {
+            return Ok((view.clone(), Some(output.allocation_id())));
+        }
+        Ok((ctx.white_image()?, None))
     }
 }
 
@@ -361,7 +421,7 @@ impl CutoutBindings {
                 });
                 pipeline.raw.get_bind_group_layout(1)
             });
-            let view = mask.view(ctx)?;
+            let (view, image_id) = mask.view(ctx)?;
             let sampler = ctx.image_sampler(mask.sampler);
             bindings.push(self.groups.group(
                 ctx.device,
@@ -375,7 +435,7 @@ impl CutoutBindings {
                         sampler_binding(2, &sampler),
                     ],
                 ),
-                [Some(allocation)],
+                [Some(allocation), image_id],
             ));
         }
         Ok(bindings)
@@ -484,7 +544,8 @@ impl SelectionMask3dPass {
         for (entity, mesh, pose, visible) in query.iter(world) {
             let pose =
                 GlobalTransform::from_affine(crate::gpu::presentation_pose(world, entity, pose));
-            if !visible.get()
+            if !pose.matrix().is_finite()
+                || !visible.get()
                 || !visibility.sees(
                     entity,
                     world
@@ -549,7 +610,7 @@ impl SelectionMask3dPass {
                     .get::<nara_render_data::MaterialParameterOverrides>(entity)
                     .and_then(|o| o.base_color())
                 {
-                    mask.parameters.alpha_cutoff[0] = color.a.clamp(0.0, 1.0);
+                    mask.parameters.alpha_cutoff[0] = selection_alpha(color.a);
                 }
                 snapshot.cutouts.push(mask);
                 snapshot.cutouts.len() as u32
@@ -660,9 +721,12 @@ impl RenderPass for SelectionMask3dPass {
             .is_none_or(|(epoch, f, _)| *epoch != ctx.epoch || *f != format)
         {
             self.masked = CutoutBindings::default();
-            self.pipeline = Some((ctx.epoch, format, Pipeline::new(ctx, "vs", "fs")));
+            self.pipeline = None;
         }
-        let pipeline = &mut self.pipeline.as_mut().unwrap().2;
+        let pipeline = &mut self
+            .pipeline
+            .get_or_insert_with(|| (ctx.epoch, format, Pipeline::new(ctx, "vs", "fs")))
+            .2;
         let (opaque, group) = pipeline.bind(ctx.device, &draws, &joints);
         let textures = self.masked.prepare(ctx, &snapshot.cutouts)?;
         let masked = self.masked.pipelines.each_mut().map(|pipeline| {
@@ -702,10 +766,14 @@ impl RenderPass for SelectionMask3dPass {
                 let cutout = slot.checked_sub(1).map(|slot| slot as usize);
                 let kind = cutout.map(|slot| usize::from(snapshot.cutouts[slot].projected()));
                 if active_mask != kind {
-                    let (raw, bindings) = kind.map_or((opaque, &group), |k| {
-                        let (raw, group) = masked[k].as_ref().unwrap();
+                    let (raw, bindings) = if let Some(k) = kind {
+                        let (raw, group) = masked[k]
+                            .as_ref()
+                            .ok_or(WgpuRenderError::InvalidTarget("missing cutout pipeline"))?;
                         (*raw, group)
-                    });
+                    } else {
+                        (opaque, &group)
+                    };
                     pass.set_pipeline(raw);
                     pass.set_bind_group(0, bindings, &[]);
                     active_mask = kind;

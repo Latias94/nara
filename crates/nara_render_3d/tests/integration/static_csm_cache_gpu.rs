@@ -364,6 +364,32 @@ fn static_csm_all_six_state_machine_transitions_and_stale_shadow_clearing() {
     assert_eq!(s11.static_reasons[1], Some(CascadeRedraw::Casters));
     assert_eq!(s11.static_reasons[2], Some(CascadeRedraw::Casters));
 
+    // A moving animated mask must stay on the dynamic overlay even with explicit static mobility.
+    use nara_asset::model::{AlphaMode, MToonDescriptor, ShadingModel3d};
+    let mask = world
+        .spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+            Transform::default(),
+            ShadowMobility3d::Static,
+            StandardMaterial::from_asset(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    shading_model: ShadingModel3d::MToon,
+                    alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                    mtoon: Some(Box::new(MToonDescriptor {
+                        uv_animation_scroll_x_speed: 0.25,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )),
+        ))
+        .id();
+    render(&mut world);
+    world.get_mut::<Transform>(mask).unwrap().translation.x += 0.5;
+    let (_, animated, _, _) = render(&mut world);
+    assert_eq!(animated.static_reused_cascades, [1; 3]);
+
     renderer.check_errors().unwrap();
 }
 

@@ -4,13 +4,15 @@ mod area;
 mod body;
 mod character;
 mod collision_filter;
-mod contacts;
+pub mod contacts;
 mod interpolation;
 mod jumping;
 mod material;
+pub mod numeric;
 pub use material::PhysicsMaterial;
+pub mod portable;
 mod provenance;
-mod static_query;
+pub mod static_query;
 
 pub use area::{
     AreaOverlaps, AreaProperty, FluidEffects, PhysicsAreaOverrideMode, point_acceleration,
@@ -28,7 +30,9 @@ pub use contacts::{
     encode_contact_transitions, merge_contacts, nearest_hit, normalize_forces, prefer_contact,
     tracked_contact_pairs,
 };
-pub use interpolation::{collect_writeback_candidates, commit_pose, interpolation_weight};
+pub use interpolation::{
+    collect_writeback_candidates, commit_pose, interpolation_weight, validate_moving_bodies,
+};
 pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};
 pub use provenance::PhysicsProvenance;
 pub use static_query::{

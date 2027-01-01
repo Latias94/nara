@@ -615,7 +615,7 @@ fn downlevel_warmup_rejects_msaa_before_allocating_and_accepts_single_sample() {
         EffectPsoContext3d, EffectPsoPassKind, EffectPsoRecipeKey3d, EffectPsoView3d,
         PsoPrewarmOutcome,
     };
-    let (device, _) = wgpu::Device::noop(&Default::default());
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
     let ctx = EffectPsoContext3d {
         device: &device,
         per_sample_shading: false,
@@ -638,7 +638,7 @@ fn downlevel_warmup_rejects_msaa_before_allocating_and_accepts_single_sample() {
         effects.prewarm(&ctx, &recipe(4)),
         PsoPrewarmOutcome::Unsupported
     ));
-    assert!(effects.gpu.is_none());
+    assert!(effects.device.gpu.is_none());
     assert!(matches!(
         effects.prewarm(&ctx, &recipe(1)),
         PsoPrewarmOutcome::Resident { cache_hit: false }
@@ -702,6 +702,14 @@ fn reactive_replay_culls_offscreen_sources_and_clears_view_demand() {
     replay.extract(app.world(), &[&packet]);
     assert!(replay.is_active_for_view(view));
     replay.clear_caches();
+    assert!(replay.is_active_for_view(view));
+    let mut gpu = super::GpuVfx {
+        reactive: replay.clone(),
+        ..Default::default()
+    };
+    gpu.clear_caches();
+    assert!(gpu.reactive.is_active_for_view(view));
+    replay.extract(app.world(), &[]);
     assert!(!replay.is_active_for_view(view));
     app.world_mut()
         .unwrap()
@@ -712,4 +720,32 @@ fn reactive_replay_culls_offscreen_sources_and_clears_view_demand() {
     app.update_with_delta(Duration::ZERO).unwrap();
     replay.extract(app.world(), &[&packet]);
     assert!(!replay.is_active_for_view(view));
+}
+
+#[test]
+fn unprepared_cursor_draws_nothing() {
+    use nara_render_3d::SortedTransparency3d;
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d::default(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Default::default(),
+        })],
+        ..Default::default()
+    });
+    assert_eq!(super::GpuVfx::default().draw_before(&mut pass, 0.), 0);
 }

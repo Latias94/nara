@@ -268,7 +268,9 @@ impl BindlessMaterialState {
                 self.group = None;
             }
             context.write_buffer(
-                self.buffer.as_ref().unwrap(),
+                self.buffer
+                    .as_ref()
+                    .ok_or(WgpuRenderError::Capacity("missing bindless slot buffer"))?,
                 0,
                 bytemuck::cast_slice(&self.scratch),
             );
@@ -295,7 +297,13 @@ impl BindlessMaterialState {
                     1,
                     wgpu::BindingResource::SamplerArray(&self.samplers.sampler_refs()),
                 ),
-                binding(2, self.buffer.as_ref().unwrap().as_entire_binding()),
+                binding(
+                    2,
+                    self.buffer
+                        .as_ref()
+                        .ok_or(WgpuRenderError::Capacity("missing bindless slot buffer"))?
+                        .as_entire_binding(),
+                ),
             ],
         );
         self.group = Some((revisions.0, revisions.1, group));
@@ -320,10 +328,12 @@ impl ImageBindings {
             return Ok(());
         };
         let limits = bindless_limits(context.gpu_context()).ok_or(WgpuRenderError::DeviceLost)?;
-        if self.bindless.is_none() {
-            self.bindless = Some(BindlessMaterialState::new(context, limits)?);
-        }
-        let state = self.bindless.as_mut().unwrap();
+        let state = match &mut self.bindless {
+            Some(state) => state,
+            None => self
+                .bindless
+                .insert(BindlessMaterialState::new(context, limits)?),
+        };
         state.resolve(context, &mut self.views, materials, plan, frame)?;
         state.upload(context, layout, frame)
     }

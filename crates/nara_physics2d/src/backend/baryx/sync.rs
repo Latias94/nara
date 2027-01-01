@@ -11,7 +11,7 @@ pub(super) struct BaryxMountedShape {
 pub(super) struct BaryxBodyCollider {
     pub(super) spec: ColliderSpec,
     // Compounds already cache their expanded parts.
-    primitive: Option<Arc<BaryxShape2d>>,
+    pub(super) primitive: Option<Arc<BaryxShape2d>>,
     pub(super) unit_mass: f32,
     unit_com: Vec2,
     unit_inertia: f32,
@@ -523,14 +523,10 @@ impl BaryxWorld2d {
         } else if let Some(sensor) = old_sensor
             && (type_changed || sensor != input.sensor)
         {
-            let old_motion = self.state.bodies[&entity].motion;
-            let motion = plan.body.motion;
-            self.close_contacts_matching(entity, |other, is_sensor| {
-                let other_motion = other.motion;
-                let new_sensor = input.sensor || other.collider.as_ref().is_some_and(|c| c.sensor);
-                contacts::contact_source(old_motion, other_motion, is_sensor)
-                    != contacts::contact_source(motion, other_motion, new_sensor)
-            });
+            self.scratch
+                .contacts
+                .old_motion
+                .insert(entity, self.state.bodies[&entity].motion);
         }
         if collider_change == ColliderChange::Mount {
             for passages in self.state.one_way_passages.values_mut() {

@@ -89,6 +89,7 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             settings.intensity,
             jitter,
             prev_origin,
+            None,
         )
         .unwrap();
         let far = Vec3::new(524288., -262144., 131072.);
@@ -99,9 +100,15 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
                 .into(),
             ..view
         };
-        let distant =
-            GtaoView::for_reconstruction(&moved, settings.radius, settings.intensity, jitter, far)
-                .unwrap();
+        let distant = GtaoView::for_reconstruction(
+            &moved,
+            settings.radius,
+            settings.intensity,
+            jitter,
+            far,
+            None,
+        )
+        .unwrap();
         assert!(
             Mat4::from_cols_array_2d(&distant.clip_to_relative)
                 .abs_diff_eq(Mat4::from_cols_array_2d(&uniform.clip_to_relative), 1e-5)
@@ -208,5 +215,19 @@ fn webgpu_core_gtao_ssil_and_history_layouts() {
         "fs_opaque_history",
     ] {
         crate::assert_webgpu_core_layout(entry, &[&layout_entries(entry)]);
+    }
+}
+
+#[test]
+fn singular_ssil_history_disables_reprojection() {
+    for previous in [
+        Mat4::ZERO,
+        Mat4::NAN,
+        Mat4::from_scale(Vec3::new(1., 0., 1.)),
+    ] {
+        let mut view = GtaoView::zeroed();
+        view.set_history(previous, SsilSettings::default());
+        assert_eq!(view.ssil, [0.; 4]);
+        assert!(Mat4::from_cols_array_2d(&view.prev_clip_to_relative).is_finite());
     }
 }

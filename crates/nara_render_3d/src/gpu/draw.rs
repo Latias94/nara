@@ -538,7 +538,13 @@ impl DrawCommand {
         scene: &'a Scene<'a>,
         level: usize,
     ) -> (&'a std::sync::Arc<nara_asset::model::MeshAsset>, u32, i32) {
-        if level == 0 {
+        if let Some((_, key)) = level
+            .checked_sub(1)
+            .and_then(|i| self.lods.get(i))
+            .and_then(Option::as_ref)
+        {
+            (&key.0, 0, 0)
+        } else {
             let offsets = match &self.mesh {
                 CommandMesh::Pooled(mesh) => (mesh.first_index(), mesh.base_vertex()),
                 CommandMesh::Standalone(_) => (0, 0),
@@ -548,8 +554,6 @@ impl DrawCommand {
                 offsets.0,
                 offsets.1,
             )
-        } else {
-            (&self.lods[level - 1].as_ref().unwrap().1.0, 0, 0)
         }
     }
 
@@ -567,7 +571,10 @@ impl DrawCommand {
         }
         if level != 0 {
             state.page = None;
-            bind_indirect_mesh(state, pass, &self.lods[level - 1].as_ref().unwrap().0);
+            let Some(Some((mesh, _))) = self.lods.get(level - 1) else {
+                return false;
+            };
+            bind_indirect_mesh(state, pass, mesh);
         } else {
             match &self.mesh {
                 CommandMesh::Pooled(mesh) if indirect.is_some() => state.bind_page(pass, mesh),
@@ -610,7 +617,10 @@ impl DrawCommand {
         let key = if level == 0 {
             &scene.instances.draws[self.index].mesh
         } else {
-            &self.lods[level - 1].as_ref().unwrap().1
+            let Some(Some((_, key))) = self.lods.get(level - 1) else {
+                return 0;
+            };
+            key
         };
         let mut draws = 0;
         for range in index_ranges(&key.0) {

@@ -9,37 +9,7 @@ pub(crate) struct BaryxStaticScene3d {
     total_count: usize,
 }
 
-// None is sticky: one unsupported part invalidates the entire collider.
-#[derive(Default)]
-struct StaticContacts(BTreeMap<StaticColliderId, Option<StaticShapeContact<Vec3>>>);
-
-impl StaticContacts {
-    fn unsupported(&mut self, id: StaticColliderId) {
-        self.0.insert(id, None);
-    }
-    fn record(&mut self, candidate: StaticShapeContact<Vec3>) {
-        self.0
-            .entry(candidate.id)
-            .and_modify(|slot| {
-                if let Some(prior) = slot
-                    && prefer_contact(&candidate, prior)
-                {
-                    *prior = candidate;
-                }
-            })
-            .or_insert(Some(candidate));
-    }
-    fn finish(self) -> StaticShapeContacts<Vec3> {
-        let mut results = StaticShapeContacts::default();
-        for (id, slot) in self.0 {
-            match slot {
-                Some(contact) => results.contacts.push(contact),
-                None => results.unsupported_ids.push(id),
-            }
-        }
-        results
-    }
-}
+type StaticContacts = nara_physics::static_query::StaticContactAccumulator<Vec3>;
 
 impl BaryxStaticScene3d {
     pub(crate) fn build(
@@ -295,7 +265,7 @@ impl BaryxStaticScene3d {
                                     normal,
                                     sep,
                                 );
-                                results.record(candidate);
+                                results.record(candidate, prefer_contact);
                             }
                         },
                     );
@@ -338,7 +308,7 @@ impl BaryxStaticScene3d {
                     normal,
                     h.separation,
                 );
-                results.record(candidate);
+                results.record(candidate, prefer_contact);
             }
         }
         Ok(results.finish())
@@ -441,11 +411,11 @@ fn prefer_contact(a: &StaticShapeContact<Vec3>, b: &StaticShapeContact<Vec3>) ->
 fn unsupported_part_poisons_the_entire_static_collider_in_either_order() {
     let mut contacts = StaticContacts::default();
     let valid = |id| StaticShapeContact::new(id, Vec3::ZERO, Vec3::Y, Vec3::Y, 1.);
-    contacts.record(valid(1));
+    contacts.record(valid(1), prefer_contact);
     contacts.unsupported(1);
     contacts.unsupported(2);
-    contacts.record(valid(2));
-    contacts.record(valid(3));
+    contacts.record(valid(2), prefer_contact);
+    contacts.record(valid(3), prefer_contact);
     let result = contacts.finish();
     assert_eq!(result.unsupported_ids, [1, 2]);
     assert_eq!(result.contacts, [valid(3)]);

@@ -214,7 +214,7 @@ impl BatchScratch {
             target,
             view,
             camera,
-            frustum,
+            cull,
             min_screen_pixels,
             visibility,
             culling,
@@ -249,7 +249,7 @@ impl BatchScratch {
             let bytes = 2 * crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE;
             (admission.limits.max_storage_bytes / bytes).min(u64::from(u32::MAX / 2)) as usize
         });
-        let clip = camera.mapping.world_to_clip_matrix();
+        let clip = cull.clip;
         let viewport_size = [
             viewport.physical_width as f32,
             viewport.physical_height as f32,
@@ -268,13 +268,13 @@ impl BatchScratch {
         };
         let forward = camera.forward;
         let evaluate = |draw: &Draw| {
-            let bounds = draw.effective_bounds(clip, forward);
+            let bounds = draw.effective_bounds(&cull, forward);
             PrecomputedCull {
                 too_small: min_screen_pixels > 0.0
                     && bounds.is_some_and(|b| {
                         too_small_projected(b, clip, viewport_size, min_screen_pixels)
                     }),
-                in_frustum: bounds.is_none_or(|b| frustum.intersects_aabb(b)),
+                in_frustum: bounds.is_none_or(|b| cull.frustum.intersects_aabb(b)),
                 #[cfg(test)]
                 has_bounds: bounds.is_some(),
             }

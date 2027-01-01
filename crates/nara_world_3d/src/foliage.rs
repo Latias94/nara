@@ -245,9 +245,7 @@ impl FoliageLimits {
     }
 }
 
-fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
-}
+use crate::sanitize::finite;
 
 fn view_distance(settings: &FoliageSettings3d) -> f32 {
     finite(settings.view_distance, 85.0).clamp(0.1, 100_000.0)

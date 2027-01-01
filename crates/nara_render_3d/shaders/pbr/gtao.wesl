@@ -41,7 +41,9 @@ fn fs_opaque_history(@builtin(position) fragment: vec4f) -> OpaqueHistory {
     let pixel = vec2i(fragment.xy);
     let depth = textureLoad(view_depth, pixel, 0);
     let prior = textureLoad(raw_visibility, min(pixel, vec2i(textureDimensions(raw_visibility)) - 1), 0);
-    let radiance = clamp(textureLoad(opaque_color, pixel, 0).rgb * normalization.x, vec3f(0.0), vec3f(65504.0));
+    let color = textureLoad(opaque_color, pixel, 0).rgb * normalization.x;
+    let finite = (bitcast<vec3u>(color) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
+    let radiance = clamp(select(vec3f(0.0), color, finite), vec3f(0.0), vec3f(65504.0));
     return OpaqueHistory(vec4f(radiance, 1.0), depth, prior);
 }
 

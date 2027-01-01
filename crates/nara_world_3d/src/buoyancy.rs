@@ -124,11 +124,7 @@ fn apply_water_forces(
 }
 
 fn positive(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
+    crate::sanitize::finite(value, 0.).max(0.)
 }
 
 #[cfg(test)]

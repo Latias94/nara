@@ -1,6 +1,55 @@
 pub use super::skinning;
 use crate::gpu::GpuResult;
 mod gpu;
+use nara_core::{Vec3, ViewMapping3d, ViewportRect};
+use nara_render_data_3d::view_geometry::{CameraGeometry3d, ViewJitter3d};
+
+/// Construct the grid in the same basis as the compute planes. This also keeps
+/// the logarithmic scale independent of the absolute far-plane translation.
+pub(super) struct RelativeGrid {
+    pub(super) grid: ClusterGrid,
+    origin: Vec3,
+}
+
+impl RelativeGrid {
+    pub(super) fn new(
+        camera: CameraGeometry3d,
+        origin: Vec3,
+        viewport: ViewportRect,
+        jitter: ViewJitter3d,
+    ) -> Self {
+        let mapping = ViewMapping3d::new(camera.relative_clip(origin));
+        let relative = mapping.and_then(CameraGeometry3d::new);
+        let (camera, origin) = relative.map_or((camera, Vec3::ZERO), |local| (local, origin));
+        Self {
+            grid: ClusterGrid::new(camera, viewport, jitter),
+            origin,
+        }
+    }
+
+    /// The fragment ABI accepts absolute positions, but shares the CPU grid's slice scale.
+    pub(super) fn world_view(&self) -> ClusterView {
+        let mut rows: [[f32; 4]; 3] = bytemuck::cast(self.grid.view);
+        for (value, offset) in rows[1].iter_mut().zip(self.origin.to_array()) {
+            *value += offset;
+        }
+        bytemuck::cast(rows)
+    }
+
+    pub(super) fn sphere(&self, center: Vec3, radius: f32) -> Option<ClusterSpan> {
+        self.grid.sphere(center - self.origin, radius)
+    }
+
+    pub(super) fn assign(
+        &self,
+        offset: usize,
+        spheres: impl Iterator<Item = (Vec3, f32)>,
+    ) -> impl Iterator<Item = (u32, ClusterSpan)> {
+        self.grid
+            .assign(offset, spheres.map(|(p, r)| (p - self.origin, r)))
+    }
+}
+
 pub(super) use gpu::ClusterInput;
 pub use gpu::{GpuClusterBackendStatus, GpuClusterConfig, GpuClusterCuller, GpuClusterLists};
 use nara_render_core::gpu::WgpuRenderError;
@@ -49,6 +98,11 @@ pub struct ClusterLists {
     culler: Option<Box<GpuClusterCuller>>,
 }
 impl ClusterLists {
+    pub(super) fn clear_gpu(&mut self) {
+        self.culler = None;
+        self.status = GpuClusterBackendStatus::default();
+    }
+
     pub fn pack(
         &mut self,
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
@@ -90,6 +144,10 @@ impl ClusterLists {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/clusters/tests/render.rs"]
 mod render;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/gpu/clusters/lifecycle.rs"]
+mod lifecycle;
 
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/clusters/adapter.rs"]

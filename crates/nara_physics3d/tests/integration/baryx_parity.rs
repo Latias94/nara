@@ -3118,3 +3118,104 @@ fn separated_high_speed_bounce_preserves_impact_and_force_direction() {
     assert!(force.total_force_magnitude > 0. && force.total_force.dot(direction) > 0.);
     assert!(force.max_force_direction.dot(direction) > 0.99);
 }
+
+#[test]
+fn baryx_3d_motion_edits_preserve_native_contacts_without_duplicate_edges() {
+    for (from, to) in [
+        (RigidBody3d::Static, RigidBody3d::KinematicPosition),
+        (
+            RigidBody3d::KinematicPosition,
+            RigidBody3d::KinematicVelocity,
+        ),
+        (RigidBody3d::Dynamic, RigidBody3d::KinematicPosition),
+    ] {
+        for sensor in [false, true] {
+            let mut app = baryx_app();
+            let world = app.world_mut().unwrap();
+            world
+                .resource_mut::<PhysicsWorld3d>()
+                .set_gravity(Vec3::ZERO)
+                .unwrap();
+            let a = world
+                .spawn((
+                    from,
+                    Collider3d::Sphere { radius: 0.5 },
+                    Transform::IDENTITY,
+                ))
+                .id();
+            let b = world
+                .spawn((
+                    RigidBody3d::Dynamic,
+                    Collider3d::Sphere { radius: 0.5 },
+                    Transform::from_xyz(0.999, 0., 0.),
+                ))
+                .id();
+            if sensor {
+                world.entity_mut(b).insert(Sensor3d);
+            }
+            let mut collisions = nara_ecs::MessageCursor::default();
+            let mut sensors = nara_ecs::MessageCursor::default();
+            for step in 0..3 {
+                if step == 1 {
+                    app.world_mut().unwrap().entity_mut(a).insert(to);
+                }
+                app.step_fixed(STEP).unwrap();
+                let world = app.world();
+                let contacts = world.resource::<PhysicsWorld3d>().contacts_with(a);
+                assert_eq!(
+                    contacts.len(),
+                    1,
+                    "{from:?} -> {to:?}, sensor={sensor}, step={step}"
+                );
+                assert_eq!(contacts[0].is_sensor, sensor);
+                let solid: Vec<_> = collisions
+                    .read(world.resource::<Messages<CollisionEvent3d>>())
+                    .collect();
+                let overlaps: Vec<_> = sensors
+                    .read(world.resource::<Messages<SensorEvent3d>>())
+                    .collect();
+                assert_eq!(solid.len(), usize::from(step == 0 && !sensor));
+                assert_eq!(overlaps.len(), usize::from(step == 0 && sensor));
+                assert!(
+                    solid
+                        .iter()
+                        .all(|e| matches!(e, CollisionEvent3d::Started { .. })
+                            && e.matches_pair(a, b))
+                );
+                assert!(overlaps.iter().all(|e| matches!(e, SensorEvent3d::Entered { .. }) && e.matches_pair(a,b)));
+            }
+        }
+    }
+}
+
+#[test]
+fn projection_ties_follow_authored_part_order_even_for_masked_shapes() {
+    for first in [-2., 2.] {
+        for masked in [false, true] {
+            let mut app = baryx_app();
+            let parts = [first, -first].map(|x| {
+                (
+                    PhysicsPose3d::new(Vec3::X * x, Quat::IDENTITY),
+                    Collider3d::Sphere { radius: 0.5 },
+                )
+            });
+            let compound = CompoundCollider3d::new(parts.to_vec()).unwrap();
+            let mut body = app
+                .world_mut()
+                .unwrap()
+                .spawn((compound, Transform::IDENTITY));
+            if masked {
+                body.insert(CollisionGroups3d::new(1, 0));
+            }
+            app.step_fixed(STEP).unwrap();
+            let hit = app
+                .world()
+                .resource::<PhysicsWorld3d>()
+                .project_point(Vec3::ZERO, false, Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.point, Vec3::X * (first * 0.75));
+            assert_eq!(hit.distance, 1.5);
+        }
+    }
+}
