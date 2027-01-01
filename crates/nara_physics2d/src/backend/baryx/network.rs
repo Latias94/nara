@@ -796,6 +796,7 @@ impl PhysicsWorld2d {
         entry.pose.visual = None;
         entry.pose.snap = false;
         entry.pose.character_target = None;
+        entry.kinematic_vel = (Vec2::ZERO, 0.0);
         Ok(outcome)
     }
     /// Exact native state, adapter identity/origin and ordered Nara continuation data.

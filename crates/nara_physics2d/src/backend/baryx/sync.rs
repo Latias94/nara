@@ -44,6 +44,7 @@ pub(super) struct BaryxBodyEntry {
     pub(super) locked_axes: LockedAxes2d,
     pub(super) ccd: bool,
     pub(super) damping: (f32, f32),
+    pub(super) damping_dt: f32,
     pub(super) active_damping: (f32, f32),
     pub(super) gravity_scale: f32,
     pub(super) active_gravity_scale: f32,
@@ -124,6 +125,7 @@ struct BodyTransitionPlan<'a> {
     update_pose: bool,
     local_target: PhysicsPose2d,
     pose_tf: Transform2,
+    posture_tf: Option<Transform2>,
     order: BodyOrder,
     world_target: PhysicsPose2d,
     initial_pose: PhysicsPose2d,
@@ -441,7 +443,12 @@ impl BaryxWorld2d {
 
         let type_changed = prior.is_some_and(|e| e.motion != motion);
         let old_sensor = prior_collider.map(|c| c.sensor);
-        let transactional = collider_change != ColliderChange::Reuse
+        let posture_tf = motor
+            .and_then(|m| m.posture)
+            .map(|pose| self.to_world_tf(pose))
+            .transpose()?;
+        let transactional = posture_tf.is_some()
+            || collider_change != ColliderChange::Reuse
             || prior.is_some_and(|entry| entry.locked_axes != locks || entry.ccd != ccd)
             || resumed
             || type_changed
@@ -475,6 +482,7 @@ impl BaryxWorld2d {
             BodyLoads::default()
         };
         Ok(BodyTransitionPlan {
+            posture_tf,
             body,
             new_collider_data,
             loads,

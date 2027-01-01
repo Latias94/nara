@@ -47,6 +47,7 @@ use crate::{
 use nara_physics::GRAVITY_METERS_PER_SECOND_SQUARED;
 
 mod checkpoint;
+mod queries;
 mod rebase;
 mod step;
 mod sync;
@@ -315,19 +316,9 @@ impl RapierWorld2d {
         contacts
     }
 
-    pub(crate) fn record_character_target(
-        &mut self,
-        entity: Entity,
-        before: Transform,
-        target: PhysicsPose2d,
-        written: Transform,
-    ) {
+    pub(crate) fn record_character_target(&mut self, entity: Entity, target: MotorTarget) {
         if let Some(entry) = self.bodies.get_mut(&entity) {
-            entry.pose.character_target = Some(MotorTarget {
-                before,
-                target,
-                written,
-            });
+            entry.pose.character_target = Some(target);
         }
     }
 
@@ -339,18 +330,6 @@ impl RapierWorld2d {
         } else {
             PhysicsPose2d::from_transform(local)
         }
-    }
-
-    pub(crate) fn set_character_pose_immediate(
-        &mut self,
-        entity: Entity,
-        pose: PhysicsPose2d,
-    ) -> Result<(), PhysicsError2d> {
-        let native = pose.native()?;
-        if let Some(handle) = self.body_handle(entity) {
-            self.native.bodies[handle].set_position(native, true);
-        }
-        Ok(())
     }
 
     pub(crate) fn is_synchronized(&self) -> bool {

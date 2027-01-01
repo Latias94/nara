@@ -656,7 +656,12 @@ fn submitted_tiles_share_frozen_painter_order_and_live_eligibility_with_sprites(
             (view == self.0.view && eligible(self.0.entity)).then_some(self.0)
         }
     }
-    for (sort, front) in [(3, true), (-3, false)] {
+    for (sort, front, exempt) in [
+        (3, true, false),
+        (-3, false, false),
+        (3, true, true),
+        (-3, false, true),
+    ] {
         let (mut app, window) = app(Vec2::ONE);
         let world = app.world_mut().unwrap();
         let sprite = world
@@ -679,7 +684,22 @@ fn submitted_tiles_share_frozen_painter_order_and_live_eligibility_with_sprites(
                 ChildOf(mask),
             ))
             .id();
-        let mut packet = capture(&mut app, &window);
+        if exempt {
+            world.entity_mut(mask).insert(OriginExempt);
+            world.entity_mut(sprite).insert(OriginExempt);
+        }
+        app.update_display_boundary(false).unwrap();
+        let world = app.world();
+        let mut packet = build_render_frame_packet_with_world_canvas(
+            *world.resource::<nara_app::RuntimeGeneration>(),
+            world.resource::<RealTime>().frame,
+            Some(window.id),
+            [&window],
+            world.resource::<ExtractedViews>(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
         let live = Arc::default();
         packet.set_submission(
             NonZeroU64::MIN,
@@ -702,6 +722,26 @@ fn submitted_tiles_share_frozen_painter_order_and_live_eligibility_with_sprites(
         world.get_mut::<PickTileLayer2d>(tile).unwrap().cells[0] = 0;
         world.get_mut::<Transform>(tile).unwrap().translation.x = 100.;
         world.get_mut::<ClipMask2d>(mask).unwrap().size = Vec2::ZERO;
+        world.spawn((FloatingOrigin3d, Transform::from_xy(REBASE, 0.)));
+        app.step_fixed(Duration::from_millis(17)).unwrap();
+        let position = if exempt {
+            Vec2::ONE
+        } else {
+            Vec2::new(1. - REBASE, 1.)
+        };
+        // Only the renderer has confirmed the sprite. Tiles await an exact receipt.
+        let fallback = RayPickQuery2d::pick_presented_pointer(
+            app.world(),
+            packet.presentation_target(),
+            packet.presentation_stamp(),
+            view.id,
+            CENTER,
+        )
+        .unwrap();
+        assert_eq!(
+            (fallback.entity, fallback.world_position),
+            (sprite, position)
+        );
         publish(&mut app, &packet);
         let pick = |app: &App| {
             RayPickQuery2d::pick_presented_pointer(
@@ -714,6 +754,18 @@ fn submitted_tiles_share_frozen_painter_order_and_live_eligibility_with_sprites(
             .map(|h| h.entity)
         };
         let expected = if front { tile } else { sprite };
+        let hit = RayPickQuery2d::try_pick_presented_pointer(
+            app.world(),
+            packet.presentation_target(),
+            packet.presentation_stamp(),
+            view.id,
+            CENTER,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.entity, expected);
+        assert_eq!(hit.world_position, position);
         assert_eq!(pick(&app), Some(expected));
         assert_eq!(click(&mut app).unwrap().entity, expected);
         app.world_mut()

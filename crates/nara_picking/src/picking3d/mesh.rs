@@ -477,8 +477,8 @@ impl Closest {
             hit.instance_revision = Some(revision);
         }
         if self.hit.is_none_or(|best| {
-            hit.distance
-                .total_cmp(&best.distance)
+            (hit.distance + 0.0)
+                .total_cmp(&(best.distance + 0.0))
                 .then(hit.entity.cmp(&best.entity))
                 .then(hit.instance_index.cmp(&best.instance_index))
                 .is_lt()

@@ -21,7 +21,7 @@ type SleepPolicies<'w, 's> = Query<
 #[derive(SystemParam)]
 pub(crate) struct DisabledBodies<'w, 's> {
     policies: SleepPolicies<'w, 's>,
-    membership: Res<'w, Membership>,
+    pub(super) membership: Res<'w, Membership>,
 }
 
 pub(crate) type DropThroughs<'w, 's> = Query<'w, 's, (Entity, &'static mut OneWayPassThrough2d)>;

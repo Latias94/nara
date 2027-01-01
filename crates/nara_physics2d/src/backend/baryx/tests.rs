@@ -1393,3 +1393,53 @@ impl BaryxWorld2d {
         self.state.pending_pushes.push(push);
     }
 }
+
+#[test]
+fn ray_seam_uses_authored_part_even_when_native_mount_order_reverses() {
+    for groups in [CollisionGroups2d::default(), CollisionGroups2d::new(0, 0)] {
+        let mut app = baryx_app();
+        let compound = crate::CompoundCollider2d::from_parts([3., -3.].map(|y| CompoundPart2d {
+            pose: PhysicsPose2d::new(Vec2::new(10., y), 0.),
+            shape: Collider2d::circle(5.),
+        }))
+        .unwrap();
+        let e = app
+            .world_mut()
+            .unwrap()
+            .spawn((compound, groups, Transform::IDENTITY))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        let b = baryx_mut(&mut physics);
+        for reversed in [false, true] {
+            if reversed {
+                let entry = b.state.bodies.get_mut(&e).unwrap();
+                let shapes = &mut entry.collider.as_mut().unwrap().shapes;
+                shapes.reverse();
+                let world = b.storage.world_mut();
+                let descs: Vec<_> = shapes.iter().map(|s| world.shape(s.id).unwrap()).collect();
+                for part in shapes.iter().rev() {
+                    b.state.shape_entities.remove(&part.id);
+                    world.detach_shape(part.id).unwrap();
+                }
+                for (part, desc) in shapes.iter_mut().zip(descs) {
+                    part.id = world.attach_shape(entry.body_id, desc).unwrap();
+                    b.state.shape_entities.insert(part.id, e);
+                }
+                world.sync_queries().unwrap();
+            }
+            let filter = PhysicsQueryFilter2d::default();
+            let first = b
+                .cast_ray_with_predicate(Vec2::ZERO, Vec2::X, 20., filter, |_| true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.entity, e);
+            assert_eq!(first.point, Vec2::new(6., 0.));
+            assert!(first.normal.y < -0.59, "{groups:?} {reversed} {first:?}");
+            assert_eq!(
+                b.cast_ray_all(Vec2::ZERO, Vec2::X, 20., filter).unwrap(),
+                [first]
+            );
+        }
+    }
+}

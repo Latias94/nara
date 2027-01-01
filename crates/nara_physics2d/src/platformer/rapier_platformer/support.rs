@@ -192,6 +192,6 @@ fn character_support_point(shape: &dyn Shape, pose: &Pose, direction: Vector) ->
         .as_polyline()?
         .vertices()
         .iter()
-        .max_by(|a, b| a.dot(local).total_cmp(&b.dot(local)))?;
+        .max_by(|a, b| (a.dot(local) + 0.0).total_cmp(&(b.dot(local) + 0.0)))?;
     Some(*pose * *vertex)
 }

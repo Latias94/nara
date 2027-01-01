@@ -68,17 +68,6 @@ impl BaryxWorld2d {
         }
     }
 
-    fn compare_hits(
-        &self,
-        a_distance: f32,
-        a: Entity,
-        b_distance: f32,
-        b: Entity,
-    ) -> std::cmp::Ordering {
-        HitRank::query(a_distance, (self.body_order_key(a), a))
-            .compare(&HitRank::query(b_distance, (self.body_order_key(b), b)))
-    }
-
     pub(super) fn validate_ray_2d(
         origin: Vec2,
         direction: Vec2,
@@ -142,15 +131,15 @@ impl BaryxWorld2d {
             max_t: (hit.t as f32).next_up().min(ray.max_t),
             ..ray
         });
-        let mut best: Option<RayHit2d> = None;
-        let mut consider = |hit: RayHit2d| {
+        let mut best: Option<(HitRank<_>, RayHit2d)> = None;
+        let mut consider = |sid, hit: RayHit2d| {
+            let rank = self.shape_hit_rank(hit.entity, sid, hit.distance, 0.0);
             if hit.distance <= max_distance
-                && best.is_none_or(|prev| {
-                    self.compare_hits(hit.distance, hit.entity, prev.distance, prev.entity)
-                        .is_lt()
-                })
+                && best
+                    .as_ref()
+                    .is_none_or(|(prev, _)| rank.compare(prev).is_lt())
             {
-                best = Some(hit);
+                best = Some((rank, hit));
             }
         };
         if first.is_some() {
@@ -162,7 +151,7 @@ impl BaryxWorld2d {
             )?;
         }
         self.collect_zero_mask_ray_hits(ray, filter, &include, consider);
-        Ok(best)
+        Ok(best.map(|(_, hit)| hit))
     }
 
     pub(crate) fn intersects_ray_with_predicate(
@@ -212,26 +201,22 @@ impl BaryxWorld2d {
         let ray = self.world_ray_2d(origin, direction, max_distance)?;
         let mut excluded = [BodyId::default(); 4];
         let qf = self.query_filter(filter, &mut excluded);
-        let mut per_entity = HashMap::<Entity, RayHit2d>::new();
-
-        let mut consider = |hit: RayHit2d| {
+        let mut per_entity = HashMap::new();
+        let mut consider = |sid, hit: RayHit2d| {
             if !(0.0..=max_distance).contains(&hit.distance) {
                 return;
             }
-            per_entity
-                .entry(hit.entity)
-                .and_modify(|prev| {
-                    if hit.distance < prev.distance {
-                        *prev = hit;
-                    }
-                })
-                .or_insert(hit);
+            let rank = self.shape_hit_rank(hit.entity, sid, hit.distance, 0.0);
+            let best = per_entity.entry(hit.entity).or_insert((rank, hit));
+            if rank.compare(&best.0).is_lt() {
+                *best = (rank, hit);
+            }
         };
         self.collect_ray_hits(ray, qf, &|e| filter.includes_entity(e), &mut consider)?;
         self.collect_zero_mask_ray_hits(ray, filter, &|_| true, consider);
-        let mut hits: Vec<RayHit2d> = per_entity.into_values().collect();
-        hits.sort_unstable_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity));
-        Ok(hits)
+        let mut hits: Vec<_> = per_entity.into_values().collect();
+        hits.sort_unstable_by(|a, b| a.0.compare(&b.0));
+        Ok(hits.into_iter().map(|(_, hit)| hit).collect())
     }
 
     // Baryx omits zero-mask shapes from its BVH even for unfiltered queries.
@@ -285,13 +270,13 @@ impl BaryxWorld2d {
         ray: Ray2d,
         filter: PhysicsQueryFilter2d,
         include: &dyn Fn(Entity) -> bool,
-        mut visit: impl FnMut(RayHit2d),
+        mut visit: impl FnMut(ShapeId, RayHit2d),
     ) {
-        for (entity, _, shape, tf) in self.zero_mask_shapes(filter) {
+        for (entity, sid, shape, tf) in self.zero_mask_shapes(filter) {
             if include(entity)
                 && let Some(hit) = self.ray_hit(entity, &shape, tf, ray)
             {
-                visit(hit);
+                visit(sid, hit);
             }
         }
     }
@@ -301,7 +286,7 @@ impl BaryxWorld2d {
         ray: Ray2d,
         qf: QueryFilter2d,
         include: &dyn Fn(Entity) -> bool,
-        mut visit: impl FnMut(RayHit2d),
+        mut visit: impl FnMut(ShapeId, RayHit2d),
     ) -> Result<(), PhysicsError2d> {
         // Compute ray AABB to visit every candidate shape cleanly.
         let end = ray.origin + ray.dir * ray.max_t;
@@ -334,7 +319,7 @@ impl BaryxWorld2d {
                     ray,
                 )
             {
-                visit(hit);
+                visit(sid, hit);
             }
         }
         Ok(())
