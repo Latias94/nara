@@ -6,6 +6,8 @@
 #[cfg(all(test, feature = "wgpu"))]
 extern crate self as nara_vfx_3d;
 
+#[cfg(any(feature = "runtime", test))]
+mod atlas;
 #[cfg(feature = "runtime")]
 mod authored;
 #[cfg(feature = "runtime")]

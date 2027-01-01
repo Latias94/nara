@@ -2881,3 +2881,33 @@ fn baryx_2d_tick_by_tick_rollback_with_contacts_sleep_compound_and_rebase() {
         );
     }
 }
+
+#[test]
+fn projection_ties_follow_authored_part_order_even_for_masked_shapes() {
+    for first in [-2., 2.] {
+        for masked in [false, true] {
+            let mut app = baryx_app();
+            let parts = [first, -first].map(|x| CompoundPart2d {
+                pose: PhysicsPose2d::new(Vec2::X * x, 0.),
+                shape: Collider2d::circle(0.5),
+            });
+            let compound = CompoundCollider2d::from_parts(parts.to_vec()).unwrap();
+            let mut body = app
+                .world_mut()
+                .unwrap()
+                .spawn((compound, Transform::IDENTITY));
+            if masked {
+                body.insert(CollisionGroups2d::new(1, 0));
+            }
+            app.step_fixed(STEP).unwrap();
+            let hit = app
+                .world()
+                .resource::<PhysicsWorld2d>()
+                .project_point(Vec2::ZERO, false, Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.point, Vec2::X * (first * 0.75));
+            assert_eq!(hit.distance, 1.5);
+        }
+    }
+}

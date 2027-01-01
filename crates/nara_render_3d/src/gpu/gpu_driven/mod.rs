@@ -6,7 +6,7 @@ use std::{
     mem::size_of,
 };
 
-use nara_core::{Mat4, Vec3, Vec4};
+use nara_core::{Mat4, Vec3};
 use nara_ecs::Entity;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderFrameSourceGeneration,
@@ -808,7 +808,7 @@ pub(super) fn record_counts(
 pub(super) fn cull_main(
     driven: &mut GpuDriven,
     context: &mut RenderPassContext<'_>,
-    (view, samples): (&ExtractedView, MsaaSamples),
+    (view, samples, jitter): (&ExtractedView, MsaaSamples, crate::ViewJitter3d),
     (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
     vertices: &mut Vec<Vertex>,
 ) -> GpuResult {
@@ -823,8 +823,8 @@ pub(super) fn cull_main(
                 .get(&view.id)
                 .is_some_and(|s| s.camera_origin_exempt),
         ),
-        || batches.camera.mapping.world_to_clip_matrix(),
-        || batches.camera.relative_origin(None),
+        jitter.raster_clip(batches.cull.clip),
+        batches.cull.origin,
         |context, scratch, pool, runs| {
             fill_views(
                 scratch,
@@ -843,7 +843,7 @@ pub(super) fn append_bounds(
     scene: &Scene,
     instances: &[u32],
     lod_group_plus_one: u32,
-    screen_outline_view: Option<(Mat4, Vec3)>,
+    screen_outline_view: Option<(&super::batch::RelativeViewCull, Vec3)>,
 ) -> GpuResult {
     let mut remaining = instances;
     while let Some((&slot, tail)) = remaining.split_first() {
@@ -864,8 +864,8 @@ pub(super) fn append_bounds(
             remaining = &remaining[run.len()..];
         } else {
             let draw = &scene.instances.draws[slot as usize];
-            let aabb = if let Some((clip, forward)) = screen_outline {
-                draw.effective_bounds(clip, forward)
+            let aabb = if let Some((cull, forward)) = screen_outline {
+                draw.world_bounds(cull, forward)
             } else {
                 draw.bounds
             }
@@ -994,12 +994,8 @@ fn fill_views(
             }
         }
         debug_assert_eq!(scratch.bounds.len(), bounds_base as usize);
-        let screen_outline_view = (draw.route.screen_outline_width > 0.0).then(|| {
-            (
-                batches.camera.mapping.world_to_clip_matrix(),
-                batches.camera.forward,
-            )
-        });
+        let screen_outline_view = (draw.route.screen_outline_width > 0.0)
+            .then_some((&batches.cull, batches.camera.forward));
         append_bounds(
             &mut scratch.bounds,
             scene,

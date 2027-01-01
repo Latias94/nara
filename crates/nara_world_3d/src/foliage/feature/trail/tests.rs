@@ -236,6 +236,21 @@ fn plan_ring_step_unifies_ref_y_on_teleport_and_rewind_and_blocks_paused_stamps(
     assert_eq!(teleport.next_ref_y, 15.0);
     assert_eq!(teleport.next_pending_decay_dt, 0.0);
     assert!(teleport.stamp_live);
+    let extreme = plan_ring_step(
+        Some(TrailRingSnapshot {
+            committed_cell: [i64::MAX - 256, 0],
+            ..prev
+        }),
+        [i64::MIN + 256, 0],
+        32.,
+        4.5,
+        VirtualTime {
+            elapsed: Duration::from_secs(1),
+            ..Default::default()
+        },
+        0.,
+    );
+    assert!(extreme.effective_reset);
 
     // P2-15 (b): Time rewind + 5m vertical shift MUST also reset and re-anchor next_ref_y.
     let rewind = plan_ring_step(
@@ -632,6 +647,7 @@ fn trail_extraction_accepts_over_64_interactors_rejects_bridges_and_isolates_vie
         Some(frame.presentation_stamp()),
     );
 
+    shared.clear_caches();
     let primary_key = TrailRingKey {
         terrain: None,
         field_exempt: false,
@@ -1271,4 +1287,45 @@ fn trail_interactor_overflow_keeps_nearest_in_order_and_tracks_dropped() {
     for pair in rows.windows(2) {
         assert!(pair[0].pos_radius[0] <= pair[1].pos_radius[0]);
     }
+}
+
+#[test]
+fn trail_uses_captured_origin_for_fields_and_interactors() {
+    let SplitViewFixture {
+        mut world,
+        frame,
+        fields,
+        views,
+        reflections,
+    } = split_view_fixture();
+    world.insert_resource(nara_scene::WorldOriginOffset3d {
+        accumulated_offset: [8192.; 3],
+        ..Default::default()
+    });
+    let mut shared = FoliageTrailShared::default();
+    shared.extract_submission(
+        &world,
+        &[&frame],
+        &fields,
+        &views,
+        &reflections,
+        Some(frame.presentation_stamp()),
+    );
+    assert!(
+        shared
+            .plans
+            .values()
+            .any(|plan| plan.interactors.len() == 128)
+    );
+}
+
+#[test]
+fn trail_cell_leaves_room_for_half_the_grid() {
+    let half = i64::from(TRAIL_RESOLUTION / 2);
+    assert_eq!(
+        trail_cell([-f64::MAX, 0., f64::MAX], 0.1),
+        Some([i64::MIN + half, i64::MAX - half])
+    );
+    assert_eq!(trail_cell([0., f64::NAN, 0.], 0.1), None);
+    assert_eq!(trail_cell([f64::INFINITY, 0., 1.], 0.1), None);
 }

@@ -81,6 +81,7 @@ impl Default for Physics2dConfig {
 impl Physics2dConfig {
     pub fn with_pixels_per_meter(pixels_per_meter: f32) -> Result<Self, PhysicsError2d> {
         if !positive_finite(pixels_per_meter)
+            || !pixels_per_meter.recip().is_finite()
             || !(GRAVITY_METERS_PER_SECOND_SQUARED * pixels_per_meter).is_finite()
         {
             return Err(PhysicsError2d::InvalidPixelsPerMeter);
@@ -710,4 +711,9 @@ impl PhysicsWorld2d {
             ),
         }
     }
+}
+
+#[test]
+fn pixels_per_meter_rejects_infinite_reciprocal() {
+    assert!(Physics2dConfig::with_pixels_per_meter(f32::from_bits(1)).is_err());
 }

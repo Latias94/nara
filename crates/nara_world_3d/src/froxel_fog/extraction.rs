@@ -137,7 +137,17 @@ impl FogExtraction {
                         && has_layers(entity)
                         && volume.density > 0.0
                         && volume.half_extents.min_element() > 0.0
-                        && Surface::new(entity, (), transform.affine()).is_some()
+                        && Surface::new(
+                            entity,
+                            (),
+                            world
+                                .get_resource::<nara_render_data::CameraPresentationPoses>()
+                                .map_or_else(
+                                    || transform.affine(),
+                                    |poses| poses.resolve(entity, transform),
+                                ),
+                        )
+                        .is_some()
                 })
     }
     pub fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
@@ -458,6 +468,25 @@ mod tests {
             world.despawn(local);
         }
     }
+    #[test]
+    fn fog_demand_uses_presented_pose() {
+        let mut world = World::new();
+        let local = world
+            .spawn((
+                FogVolume3d {
+                    density: 0.3,
+                    ..Default::default()
+                },
+                GlobalTransform::from_affine(nara_core::Affine3A::from_scale(Vec3::ZERO)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let mut poses = nara_render_data::CameraPresentationPoses::default();
+        poses.insert_pose(local, nara_core::Affine3A::IDENTITY);
+        world.insert_resource(poses);
+        assert!(FogExtraction::default().has_demand(&world));
+    }
+
     #[test]
     fn excluded_local_and_global_media_never_enter_selection() {
         use nara_render_data_3d::CameraEntityExclusions3d;

@@ -1924,7 +1924,7 @@ fn mtoon_screen_coordinates_bounds_expand_conservatively_and_vfx_respects_queue_
     let frame = batch_frame(&mut world);
     let view_ref = &frame.views()[0];
     let camera = ViewGeometry::new(view_ref.mapping_3d().unwrap()).unwrap();
-    let clip = camera.mapping.world_to_clip_matrix();
+    let cull = RelativeViewCull::new(camera, view_ref.viewport, None, None).unwrap();
     let quad = geometry::quad(Vec2::splat(0.5)).unwrap();
     world.spawn((
         Mesh3d::from_mesh(quad),
@@ -1947,7 +1947,7 @@ fn mtoon_screen_coordinates_bounds_expand_conservatively_and_vfx_respects_queue_
     let draw = &scene.instances.draws[0];
     assert_eq!(draw.route.screen_outline_width, 0.05);
     let raw = draw.bounds.unwrap();
-    let expanded = draw.effective_bounds(clip, camera.forward).unwrap();
+    let expanded = draw.world_bounds(&cull, camera.forward).unwrap();
     assert!(expanded.max().x > raw.max().x + 0.1);
     assert!(expanded.min().x < raw.min().x - 0.1);
     let mut gpu_bounds = Vec::new();
@@ -1956,7 +1956,7 @@ fn mtoon_screen_coordinates_bounds_expand_conservatively_and_vfx_respects_queue_
         &scene,
         &[0],
         0,
-        Some((clip, camera.forward)),
+        Some((&cull, camera.forward)),
     )
     .unwrap();
     assert_eq!(
@@ -2079,6 +2079,20 @@ fn mtoon_uv_animated_mask_flags_dynamic_shadow_and_slot_seven_invalidation() {
     );
     let scene = fixture.capture(&world, &frame, false);
     assert!(scene.instances.caster_revision > rev_before);
+    world
+        .entity_mut(entity)
+        .insert(crate::ShadowMobility3d::Static);
+    let revision = fixture
+        .capture(&world, &frame, false)
+        .instances
+        .static_caster_revision;
+    world
+        .entity_mut(entity)
+        .insert(GlobalTransform::from_transform(
+            Transform::from_translation(Vec3::NEG_Z * 4.),
+        ));
+    let next = fixture.capture(&world, &frame, false);
+    assert_eq!(next.instances.static_caster_revision, revision);
 }
 
 #[test]
@@ -2116,13 +2130,27 @@ fn projected_screen_extent_px_close_up_4k_wall_on_1080p_requests_mip_0() {
 
 #[test]
 fn multimesh_mip_demand_uses_max_visible_instance_screen_extent() {
+    for indirect in [false, true] {
+        let reference = translated_scene(Vec3::ZERO, indirect);
+        assert_eq!(
+            reference,
+            translated_scene(Vec3::splat(2_097_152.), indirect)
+        );
+    }
+}
+
+type PresentedWidths = Vec<(Option<u32>, f32)>;
+fn translated_scene(origin: Vec3, indirect: bool) -> (Vec<u32>, PresentedWidths, [usize; 4], u32) {
     use crate::{Material3dAsset, Material3dDescriptor, StandardMaterial};
+    use crate::{gpu::presentation::MeshPresentation, presented_meshes::MeshSnapshot};
+    use nara_asset::model::{MToonDescriptor, MToonOutlineWidthMode, ShadingModel3d};
     use nara_asset::{
         AssetProductRef, AssetServer, Assets, TextureRef,
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
         model::{TextureBinding3d, TextureUvSet, UvTransform2d},
     };
     use nara_core::Affine3A;
+    use nara_render_core::{PresentedMeshes3d, gpu::TargetPresentations};
     use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
     use nara_scene::spatial::InheritedVisibility;
 
@@ -2160,7 +2188,9 @@ fn multimesh_mip_demand_uses_max_visible_instance_screen_extent() {
         near: 0.1,
         far: Some(200.0),
     };
-    let mapping = projection.view_mapping(Mat4::IDENTITY, viewport).unwrap();
+    let mapping = projection
+        .view_mapping(Mat4::from_translation(origin), viewport)
+        .unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
@@ -2201,10 +2231,60 @@ fn multimesh_mip_demand_uses_max_visible_instance_screen_extent() {
         },
     ])
     .unwrap();
-    let multi = MultiMesh3d::from_mesh(mesh, instances);
+    let mut multi = MultiMesh3d::from_mesh(mesh, instances);
+    multi.lods.push(crate::MultiMeshLod3d {
+        mesh: geometry::quad(Vec2::new(0.5, 1.)).unwrap().into(),
+        min_distance: 10.,
+        max_screen_fraction: Some(0.1),
+    });
+    let pose = |p| GlobalTransform::from_transform(Transform::from_translation(origin + p));
+    world.init_resource::<PresentedMeshes3d>();
+    let center = Vec3::NEG_Z * 4.;
+    world.spawn((
+        crate::ReflectionProbe3d::dynamic(Vec3::ONE, Default::default()),
+        pose(center),
+    ));
+    world.spawn((
+        nara_render_data_3d::IrradianceProbe3d::default(),
+        pose(center),
+    ));
+    world.spawn(nara_render_data_3d::AmbientCubeGrid3d {
+        min: origin + center - Vec3::ONE,
+        max: origin + center + Vec3::ONE,
+        ..Default::default()
+    });
+    world.spawn((
+        crate::SpotLight::default(),
+        nara_render_data_3d::LightCookie3d {
+            texture: Some(handle.into()),
+            ..Default::default()
+        },
+        pose(Vec3::NEG_Z),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.5)).unwrap()),
+        // Just outside the right plane without the screen-space outline.
+        pose(Vec3::new(2.75, 0., -4.)),
+        StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                shading_model: ShadingModel3d::MToon,
+                mtoon: Some(Box::new(MToonDescriptor {
+                    outline_width_mode: MToonOutlineWidthMode::ScreenCoordinates,
+                    outline_width_factor: 0.05,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .unwrap(),
+        )),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.5)).unwrap()),
+        pose(Vec3::NEG_Z * 100.),
+    ));
     world.spawn((
         multi,
-        GlobalTransform::IDENTITY,
+        pose(Vec3::ZERO),
         InheritedVisibility::VISIBLE,
         StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
@@ -2223,7 +2303,13 @@ fn multimesh_mip_demand_uses_max_visible_instance_screen_extent() {
     let mut fixture = BatchFixture::default();
     let scene = fixture.capture(&world, &frame, false);
     let mut draws = ViewDraws::default();
-    draws.prepare(&scene, &frame, None, 0.0);
+    let mut pool = MeshPool::default();
+    let admission = indirect.then_some(CullAdmission {
+        limits: indirect_limits(),
+        pool: &mut pool,
+        frame: 1,
+    });
+    draws.prepare(&scene, &frame, admission, 2.5);
 
     let demand = draws
         .mip_demands
@@ -2234,6 +2320,42 @@ fn multimesh_mip_demand_uses_max_visible_instance_screen_extent() {
         0,
         "MultiMesh3d demand must use max visible instance extent (instance 1), not far instance 0"
     );
+    let id = frame.views()[0].id;
+    let batches = draws.view(id).unwrap();
+    let mut presentation = MeshPresentation::default();
+    presentation.set_enabled(&world);
+    presentation.record(
+        &frame,
+        id,
+        scene.instances,
+        Some((batches, &draws.instances)),
+    );
+    let mut snapshots = TargetPresentations::default();
+    presentation.collect(&frame, &mut snapshots);
+    let widths: PresentedWidths = snapshots.snapshot::<MeshSnapshot>().0[&id]
+        .iter()
+        .map(|draw| {
+            let b = draw.mesh().bounds();
+            (draw.instance_index(), b.max().x - b.min().x)
+        })
+        .collect();
+    fixture
+        .state
+        .capture_probes(&mut fixture.target, &world, &draws);
+    let spec = fixture.target.specialization(id, batches);
+    use crate::gpu::pipeline::PbrSpecialization as Spec;
+    let probes = [
+        fixture.target.ambient_cubes.len(),
+        fixture.target.irradiance_probes.len(),
+        usize::from(spec.contains(Spec::PROBES)),
+        usize::from(spec.contains(Spec::COOKIES)),
+    ];
+    assert_eq!(probes, [1; 4]);
+    assert!(!batches.mtoon_outlines.is_empty());
+    assert!(widths.contains(&(Some(1), 1.)));
+    assert!(widths.contains(&(Some(0), if indirect { 0.5 } else { 1. })));
+    assert!(!widths.iter().any(|(index, _)| *index == Some(2)));
+    (draws.instances, widths, probes, demand.desired_mip())
 }
 
 #[test]

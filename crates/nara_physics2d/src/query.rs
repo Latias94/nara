@@ -846,14 +846,14 @@ impl RapierWorld2d {
     ) -> Result<(CharacterMovement, CharacterPath), PhysicsError2d> {
         let pose = validate_sweep(&character.inner.shape.rapier, pose, displacement)?;
         if self.one_way.has_surfaces() {
-            return Ok(self.sweep_directional_top_down(
+            return self.sweep_directional_top_down(
                 character,
                 pose,
                 displacement,
                 delta.as_secs_f32(),
                 filter,
                 pass,
-            ));
+            );
         }
         let queries = self.queries(filter.query);
         let include = |_, collider: &Collider| filter.includes(collider);

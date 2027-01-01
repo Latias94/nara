@@ -1235,3 +1235,136 @@ fn duplicate_native_binding_destroys_only_the_staged_body() {
     assert_eq!(live, [original]);
     assert_eq!(b.storage.host().unwrap().body_id(key(0)), Some(original));
 }
+
+#[test]
+fn reconcile_rejects_overflow_before_mutating_the_host() {
+    let (mut app, ids) = fixture(1);
+    let ecs = app.world_mut().unwrap();
+    let mut p = ecs.remove_resource::<PhysicsWorld2d>().unwrap();
+    let before = p.networked_full_digest().unwrap();
+    for i in 0..4 {
+        let mut t = target();
+        match i {
+            0 => t.rotation = [f32::MAX; 4],
+            1 => t.position[0] = f64::MAX,
+            2 => t.linear_velocity[0] = f32::MAX,
+            _ => t.rotation = [0.00009, 0., 0., 0.001],
+        }
+        assert_eq!(
+            p.reconcile_committed_body(ecs, ids[0], key(0), 2, &t),
+            Err(PhysicsError2d::InvalidPose),
+            "case {i}"
+        );
+        assert_eq!(p.networked_full_digest().unwrap(), before);
+    }
+}
+
+#[test]
+fn portable_rejects_missing_committed_mover_atomically() {
+    let (mut app, ids) = fixture(1);
+    let (mut receiver, _) = fixture(1);
+    let mut source = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let mut dest = receiver
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld2d>();
+    let state = &mut source.network_backend_mut().unwrap().state;
+    state
+        .bodies
+        .get_mut(&ids[0])
+        .unwrap()
+        .pose
+        .previous
+        .translation
+        .x += 1.;
+    state.moving_bodies.clear();
+    let before = dest.networked_full_digest().unwrap();
+    let bytes = source.export_portable_networked().unwrap();
+    assert!(dest.import_portable_networked(&bytes).is_err());
+    assert_eq!(dest.networked_full_digest().unwrap(), before);
+}
+
+#[test]
+fn only_successful_import_clears_local_diagnostics() {
+    let (mut app, ids) = fixture(1);
+    let mut p = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let bytes = p.export_portable_networked().unwrap();
+    let state = &mut p.network_backend_mut().unwrap().state;
+    state.errors.insert(ids[0], PhysicsError2d::InvalidPose);
+    state
+        .joint_errors
+        .insert(ids[0], PhysicsError2d::InvalidJoint);
+    state
+        .areas
+        .errors
+        .insert(ids[0], PhysicsError2d::InvalidPhysicsArea);
+    assert!(
+        p.import_portable_networked(&bytes[..bytes.len() - 1])
+            .is_err()
+    );
+    assert_eq!(p.network_backend().unwrap().state.errors.len(), 1);
+    p.import_portable_networked(&bytes).unwrap();
+    let state = &p.network_backend().unwrap().state;
+    assert!(
+        state.errors.is_empty() && state.joint_errors.is_empty() && state.areas.errors.is_empty()
+    );
+}
+
+#[test]
+fn portable_v1_golden_bytes() {
+    let (app, _) = fixture(2);
+    let bytes = app
+        .world()
+        .resource::<PhysicsWorld2d>()
+        .export_portable_networked()
+        .unwrap();
+    let fingerprint = bytes.iter().fold(0xcbf29ce484222325_u64, |acc, &byte| {
+        (acc ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    assert_eq!((bytes.len(), fingerprint), (2289, 1409933837497700152));
+}
+
+#[test]
+fn mover_round_trips_after_reentry_and_soft_correction() {
+    let (mut app, ids) = fixture(1);
+    let (mut receiver, _) = fixture(1);
+    let e = ids[0];
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Velocity2d>(e)
+        .unwrap()
+        .linear
+        .x = 1.;
+    app.step_fixed(DT).unwrap();
+    let ecs = app.world_mut().unwrap();
+    let mut source = ecs.remove_resource::<PhysicsWorld2d>().unwrap();
+    let mut dest = receiver
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld2d>();
+    assert_eq!(source.network_backend().unwrap().state.moving_bodies, [e]);
+    source.quarantine_entity(e, CompletedTick(2)).unwrap();
+    source.restore_quarantined_entity(e).unwrap();
+    let bytes = source.export_portable_networked().unwrap();
+    dest.import_portable_networked(&bytes).unwrap();
+    let mut t = target();
+    t.position[0] = 0.05;
+    t.authoritative_sleeping = false;
+    t.linear_velocity[0] = 1.;
+    assert!(matches!(
+        source
+            .reconcile_committed_body(ecs, e, key(0), 2, &t)
+            .unwrap(),
+        NonDestructiveOutcome::ReconciledPreservingWarmStart { .. }
+    ));
+    let state = &source.network_backend().unwrap().state;
+    assert_eq!(state.moving_bodies, [e]);
+    let pose = &state.bodies[&e].pose;
+    assert_eq!(pose.previous, pose.current);
+    dest.import_portable_networked(&source.export_portable_networked().unwrap())
+        .unwrap();
+    assert_eq!(
+        source.networked_full_digest().unwrap(),
+        dest.networked_full_digest().unwrap()
+    );
+}

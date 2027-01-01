@@ -31,11 +31,22 @@ impl BaryxWorld2d {
         dir: Vec2,
         distance: f32,
         margin: f32,
+        ground_only: bool,
     ) -> Result<Option<BaryxGroundHit2d>, PhysicsError2d> {
         if distance <= 0.0 {
             return Ok(None);
         }
         let disp = to_bx_vec2(dir * distance);
+        if !nara_physics::has_finite_squared_length((dir * distance).to_array())
+            || !(tf.p + disp).is_finite()
+        {
+            return Err(PhysicsError2d::InvalidDisplacement);
+        }
+        ctx.shape.validate_pose(tf)?;
+        ctx.shape.validate_pose(Transform2 {
+            p: tf.p + disp,
+            ..tf
+        })?;
         let mut best = None;
         let CharacterSweepCtx2d {
             shape,
@@ -57,134 +68,160 @@ impl BaryxWorld2d {
         };
         for part in &shape.parts {
             let inflated = Self::inflated_shape_2d(part, margin);
-            accepted.clear();
             excluded_shapes.clear();
-            let mut initial_checked = false;
-            let hit = self
-                .storage
-                .world()
-                .cast_shape_with_collector(&inflated, tf, disp, qf, |h| {
-                    if !matches!(
-                        h.status,
-                        ShapeCastStatus2d::Hit
-                            | ShapeCastStatus2d::InitialOverlap
-                            | ShapeCastStatus2d::ZeroMotion
-                    ) {
-                        return false;
-                    }
-                    if !self
-                        .state
-                        .body_entities
-                        .get(&h.body)
-                        .is_some_and(|&e| ctx.solid(self, e))
-                    {
-                        return false;
-                    }
-                    // Skip non-blocking grazing contacts at t == 0 when moving tangent or away.
-                    if matches!(
-                        h.status,
-                        ShapeCastStatus2d::InitialOverlap | ShapeCastStatus2d::ZeroMotion
-                    ) || h.fraction <= 1.0e-6
-                    {
-                        let mut n = from_bx_vec2(h.surface_normal).normalize_or_zero();
-                        if !initial_checked {
-                            let (base_part, _) = castable_shape_2d(part);
-                            contacts.clear();
-                            initial_checked = true;
-                            let _ = self.storage.world().collide_shape(
-                                &base_part,
-                                tf,
-                                margin + 2.0e-3,
-                                qf,
-                                &mut contacts,
-                            );
-                        }
-                        if let Some(c) = contacts.iter().find(|c| c.shape == h.shape) {
-                            let refined = from_bx_vec2(c.contact_normal).normalize_or_zero();
-                            if refined != Vec2::ZERO {
-                                n = refined;
-                            }
-                        }
-                        if n != Vec2::ZERO && dir.dot(n) >= -1.0e-4 {
-                            return false;
-                        }
-                    }
-
-                    accepted.push(*h);
-                    true
-                })
-                .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
-            if let Some(mut h) = hit {
-                // Only on exact fraction ties, re-query excluding the winner's shape so native
-                // internal-edge seam welding still rejects welded seams while preserving HitRank.
-                while accepted.iter().any(|cand| {
-                    cand.fraction == h.fraction
-                        && cand.shape != h.shape
-                        && !excluded_shapes.contains(&cand.shape)
-                        && rank(cand).compare(&rank(&h)).is_lt()
-                }) {
-                    excluded_shapes.push(h.shape);
-                    let next = self
-                        .storage
-                        .world()
-                        .cast_shape_with_collector(&inflated, tf, disp, qf, |cand| {
-                            !excluded_shapes.contains(&cand.shape)
-                                && accepted.iter().any(|prev| prev.shape == cand.shape)
-                        })
-                        .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
-                    let Some(next) = next else {
-                        break;
-                    };
-                    if next.fraction != h.fraction {
-                        break;
-                    }
-                    if rank(&next).compare(&rank(&h)).is_lt() {
-                        h = next;
-                    } else {
-                        excluded_shapes.push(next.shape);
-                    }
-                }
-                let toi = (h.fraction * distance).clamp(0.0, distance);
-                let mut normal = from_bx_vec2(h.surface_normal).normalize_or_zero();
-                let hit_tf = Transform2 {
-                    p: tf.p + to_bx_vec2(dir * toi),
-                    q: tf.q,
-                };
-                // Refine normal using exact separation query (critical on corners & initial overlap).
-                contacts.clear();
-                let (base_part, _) = castable_shape_2d(part);
-                if self
+            // Recast only if exact separation changes a candidate into a non-support.
+            // Keep seam welding in the native collector, including ties on compound parts.
+            let mut rejected = 0;
+            loop {
+                accepted.clear();
+                let mut initial_checked = false;
+                let mut refinement_error = false;
+                let hit = self
                     .storage
                     .world()
-                    .collide_shape(&base_part, hit_tf, margin + 2.0e-3, qf, &mut contacts)
-                    .is_ok()
-                    && let Some(c) = contacts.iter().find(|c| c.shape == h.shape)
-                {
-                    let refined = from_bx_vec2(c.contact_normal).normalize_or_zero();
-                    if refined != Vec2::ZERO
-                        && (normal == Vec2::ZERO
-                            || (refined.dot(dir) < 0.0 && refined.dot(normal) >= 0.9))
-                    {
-                        normal = refined;
+                    .cast_shape_with_collector(&inflated, tf, disp, qf, |h| {
+                        if excluded_shapes.contains(&h.shape)
+                            || !matches!(
+                                h.status,
+                                ShapeCastStatus2d::Hit
+                                    | ShapeCastStatus2d::InitialOverlap
+                                    | ShapeCastStatus2d::ZeroMotion
+                            )
+                        {
+                            return false;
+                        }
+                        if !self
+                            .state
+                            .body_entities
+                            .get(&h.body)
+                            .is_some_and(|&e| ctx.solid(self, e))
+                        {
+                            return false;
+                        }
+                        // Skip non-blocking grazing contacts at t == 0 when moving tangent or away.
+                        if matches!(
+                            h.status,
+                            ShapeCastStatus2d::InitialOverlap | ShapeCastStatus2d::ZeroMotion
+                        ) || h.fraction <= 1.0e-6
+                        {
+                            let mut n = from_bx_vec2(h.surface_normal).normalize_or_zero();
+                            if !initial_checked {
+                                let (base_part, _) = castable_shape_2d(part);
+                                contacts.clear();
+                                initial_checked = true;
+                                refinement_error = self
+                                    .storage
+                                    .world()
+                                    .collide_shape(
+                                        &base_part,
+                                        tf,
+                                        margin + 2.0e-3,
+                                        qf,
+                                        &mut contacts,
+                                    )
+                                    .is_err();
+                            }
+                            if let Some(c) = contacts.iter().find(|c| c.shape == h.shape) {
+                                let refined = from_bx_vec2(c.contact_normal).normalize_or_zero();
+                                if refined != Vec2::ZERO {
+                                    n = refined;
+                                }
+                            }
+                            if (n != Vec2::ZERO && dir.dot(n) >= -1.0e-4)
+                                || (ground_only && n.dot(up) < GROUND_DOT)
+                            {
+                                return false;
+                            }
+                        } else if ground_only
+                            && from_bx_vec2(h.surface_normal).normalize_or_zero().dot(up)
+                                < GROUND_DOT
+                        {
+                            return false;
+                        }
+                        accepted.push(*h);
+                        true
+                    })
+                    .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
+                if refinement_error {
+                    return Err(PhysicsError2d::InvalidDisplacement);
+                }
+                if let Some(mut h) = hit {
+                    // Only on exact fraction ties, re-query excluding the winner's shape so native
+                    // internal-edge seam welding still rejects welded seams while preserving HitRank.
+                    while accepted.iter().any(|cand| {
+                        cand.fraction == h.fraction
+                            && cand.shape != h.shape
+                            && !excluded_shapes.contains(&cand.shape)
+                            && rank(cand).compare(&rank(&h)).is_lt()
+                    }) {
+                        excluded_shapes.push(h.shape);
+                        let next = self
+                            .storage
+                            .world()
+                            .cast_shape_with_collector(&inflated, tf, disp, qf, |cand| {
+                                !excluded_shapes.contains(&cand.shape)
+                                    && accepted.iter().any(|prev| prev.shape == cand.shape)
+                            })
+                            .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
+                        let Some(next) = next else {
+                            break;
+                        };
+                        if next.fraction != h.fraction {
+                            break;
+                        }
+                        if rank(&next).compare(&rank(&h)).is_lt() {
+                            h = next;
+                        } else {
+                            excluded_shapes.push(next.shape);
+                        }
                     }
+                    let toi = (h.fraction * distance).clamp(0.0, distance);
+                    let mut normal = from_bx_vec2(h.surface_normal).normalize_or_zero();
+                    let hit_tf = Transform2 {
+                        p: tf.p + to_bx_vec2(dir * toi),
+                        q: tf.q,
+                    };
+                    // Refine normal using exact separation query (critical on corners & initial overlap).
+                    contacts.clear();
+                    let (base_part, _) = castable_shape_2d(part);
+                    self.storage
+                        .world()
+                        .collide_shape(&base_part, hit_tf, margin + 2.0e-3, qf, &mut contacts)
+                        .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
+                    if let Some(c) = contacts.iter().find(|c| c.shape == h.shape) {
+                        let refined = from_bx_vec2(c.contact_normal).normalize_or_zero();
+                        if refined != Vec2::ZERO
+                            && (normal == Vec2::ZERO
+                                || (refined.dot(dir) < 0.0 && refined.dot(normal) >= 0.9))
+                        {
+                            normal = refined;
+                        }
+                    }
+                    if normal == Vec2::ZERO {
+                        normal = -dir;
+                    }
+                    if ground_only && normal.dot(up) < GROUND_DOT {
+                        excluded_shapes.truncate(rejected);
+                        excluded_shapes.push(h.shape);
+                        rejected += 1;
+                        continue;
+                    }
+                    best = self.nearer_ground(
+                        up,
+                        best,
+                        Some(BaryxGroundHit2d {
+                            entity: self.state.body_entities[&h.body],
+                            body_id: h.body,
+                            shape_id: h.shape,
+                            toi,
+                            normal,
+                            point: from_bx_vec2(h.witness_target),
+                            outward: up,
+                            rise_to_top: 0.,
+                        }),
+                    );
                 }
-                if normal == Vec2::ZERO {
-                    normal = -dir;
-                }
-                best = self.nearer_ground(
-                    up,
-                    best,
-                    Some(BaryxGroundHit2d {
-                        entity: self.state.body_entities[&h.body],
-                        body_id: h.body,
-                        shape_id: h.shape,
-                        toi,
-                        normal,
-                        point: from_bx_vec2(h.witness_target),
-                        outward: up,
-                        rise_to_top: 0.,
-                    }),
-                );
+                break;
             }
             for (entity, sid, target, target_tf) in self.zero_mask_shapes(filter.query) {
                 if !ctx.solid(self, entity) {
@@ -221,7 +258,9 @@ impl BaryxWorld2d {
                 {
                     normal = refined;
                 }
-                if hit.fraction <= 1.0e-6 && dir.dot(normal) >= -1.0e-4 {
+                if (ground_only && normal.dot(up) < GROUND_DOT)
+                    || (hit.fraction <= 1.0e-6 && dir.dot(normal) >= -1.0e-4)
+                {
                     continue;
                 }
                 best = self.nearer_ground(
@@ -249,15 +288,11 @@ impl BaryxWorld2d {
         tf: Transform2,
         distance: f32,
         margin: f32,
-    ) -> Option<BaryxGroundHit2d> {
+    ) -> Result<Option<BaryxGroundHit2d>, PhysicsError2d> {
         let up = ctx.up;
-        let solid = self
-            .cast_solid_2d(ctx, tf, -up, distance, margin)
-            .ok()
-            .flatten()
-            .filter(|hit| hit.normal.dot(up) >= GROUND_DOT);
-        let one_way = self.cast_one_way_2d(ctx, tf, -up, distance, margin, true);
-        self.nearer_ground(up, solid, one_way)
+        let solid = self.cast_solid_2d(ctx, tf, -up, distance, margin, true)?;
+        let one_way = self.cast_one_way_2d(ctx, tf, -up, distance, margin, true)?;
+        Ok(self.nearer_ground(up, solid, one_way))
     }
 
     pub(super) fn sweep_movement_2d(
@@ -360,16 +395,18 @@ impl BaryxWorld2d {
                              rem_after: Vec2,
                              sec_left: f32,
                              res: &mut PlatformerMovement|
-         -> Option<BaryxSweepResult2d> {
+         -> Result<Option<BaryxSweepResult2d>, PhysicsError2d> {
             let seg = to - from;
             if seg == Vec2::ZERO {
-                return None;
+                return Ok(None);
             }
             let seg_tf = Transform2 {
                 p: pose.p + to_bx_vec2(from),
                 q: pose.q,
             };
-            let hit = self.cast_one_way_2d(ctx, seg_tf, seg, 1.0, margin, false)?;
+            let Some(hit) = self.cast_one_way_2d(ctx, seg_tf, seg, 1.0, margin, false)? else {
+                return Ok(None);
+            };
             res.collision_count += 1;
             if is_platformer {
                 let facing = hit.normal.dot(up);
@@ -392,12 +429,12 @@ impl BaryxWorld2d {
             } else {
                 0.0
             };
-            Some(BaryxSweepResult2d::Landed {
+            Ok(Some(BaryxSweepResult2d::Landed {
                 translation: from + travelled,
                 remaining: seg - travelled + rem_after,
                 seconds_left: sec_left * frac_left,
                 hit,
-            })
+            }))
         };
 
         for _ in 0..MAX_SWEEP_ITERS {
@@ -410,7 +447,7 @@ impl BaryxWorld2d {
                 p: pose.p + to_bx_vec2(translation),
                 q: pose.q,
             };
-            let Some(hit) = self.cast_solid_2d(ctx, current_tf, dir, dist, margin)? else {
+            let Some(hit) = self.cast_solid_2d(ctx, current_tf, dir, dist, margin, false)? else {
                 translation += remaining;
                 break;
             };
@@ -420,7 +457,7 @@ impl BaryxWorld2d {
             translation += allowed;
             remaining -= allowed;
             if let Some(landing) =
-                check_one_way(previous, translation, remaining, seconds_left, result)
+                check_one_way(previous, translation, remaining, seconds_left, result)?
             {
                 path.push(Transform2 {
                     p: pose.p + to_bx_vec2(landing.translation()),
@@ -470,7 +507,7 @@ impl BaryxWorld2d {
                     hit_tf,
                     (&mut translation, &mut remaining),
                     path,
-                )
+                )?
             {
                 previous = translation;
                 continue;
@@ -521,7 +558,7 @@ impl BaryxWorld2d {
         }
 
         if let Some(landing) =
-            check_one_way(previous, translation, Vec2::ZERO, seconds_left, result)
+            check_one_way(previous, translation, Vec2::ZERO, seconds_left, result)?
         {
             path.push(Transform2 {
                 p: pose.p + to_bx_vec2(landing.translation()),
@@ -548,51 +585,50 @@ impl BaryxWorld2d {
         character_tf: Transform2,
         (translation, remaining): (&mut Vec2, &mut Vec2),
         path: &mut SweepPath,
-    ) -> bool {
+    ) -> Result<bool, PhysicsError2d> {
         let CharacterSweepCtx2d { config, up, .. } = ctx;
         let margin = config.margin;
         let max_height = autostep.max_height + margin;
         let min_width = autostep.min_width + margin;
         let exclude_dyn = !autostep.include_dynamic_bodies;
         if exclude_dyn && self.storage.world().body_type(stair_body) == Some(BodyType::Dynamic) {
-            return false;
+            return Ok(false);
         }
         let Some(horiz_dir) = (*remaining - up * remaining.dot(up)).try_normalize() else {
-            return false;
+            return Ok(false);
         };
-        let cast_obs = |tf: Transform2, dir: Vec2, dist: f32| -> Option<(f32, Vec2)> {
-            let probe = CharacterSweepCtx2d {
-                exclude_dynamic: exclude_dyn,
-                ..ctx
+        let cast_obs =
+            |tf: Transform2, dir: Vec2, dist: f32| -> Result<Option<(f32, Vec2)>, PhysicsError2d> {
+                let probe = CharacterSweepCtx2d {
+                    exclude_dynamic: exclude_dyn,
+                    ..ctx
+                };
+                let solid = self.cast_solid_2d(probe, tf, dir, dist, margin, false)?;
+                let one_way = self.cast_one_way_2d(probe, tf, dir, dist, margin, false)?;
+                Ok(self
+                    .nearer_ground(up, solid, one_way)
+                    .map(|hit| (hit.toi, hit.normal)))
             };
-            let solid = self
-                .cast_solid_2d(probe, tf, dir, dist, margin)
-                .ok()
-                .flatten();
-            let one_way = self.cast_one_way_2d(probe, tf, dir, dist, margin, false);
-            self.nearer_ground(up, solid, one_way)
-                .map(|hit| (hit.toi, hit.normal))
-        };
-        if cast_obs(character_tf, up, max_height).is_some() {
-            return false;
+        if cast_obs(character_tf, up, max_height)?.is_some() {
+            return Ok(false);
         }
         let shifted = Transform2 {
             p: character_tf.p + to_bx_vec2(up * max_height),
             q: character_tf.q,
         };
-        if cast_obs(shifted, horiz_dir, min_width).is_some() {
-            return false;
+        if cast_obs(shifted, horiz_dir, min_width)?.is_some() {
+            return Ok(false);
         }
         let landing_probe = Transform2 {
             p: shifted.p + to_bx_vec2(horiz_dir * min_width),
             q: shifted.q,
         };
-        let Some((drop_toi, hit_normal)) = cast_obs(landing_probe, -up, max_height) else {
-            return false;
+        let Some((drop_toi, hit_normal)) = cast_obs(landing_probe, -up, max_height)? else {
+            return Ok(false);
         };
         let step_height = max_height - drop_toi;
         if step_height <= SWEEP_MIN_STEP {
-            return false;
+            return Ok(false);
         }
         let vertical_rem = up * remaining.dot(up);
         let horizontal_rem = *remaining - vertical_rem;
@@ -600,7 +636,7 @@ impl BaryxWorld2d {
             project_tangent(horizontal_rem, hit_normal) + project_tangent(vertical_rem, hit_normal);
         let angle = hit_normal.dot(up).clamp(-1.0, 1.0).acos();
         if slope_motion.dot(up) >= 0.0 && angle > config.max_slope_climb_angle {
-            return false;
+            return Ok(false);
         }
         let step = up * step_height;
         let horizontal_nudge = horiz_dir * horiz_dir.dot(*remaining).min(min_width);
@@ -621,10 +657,10 @@ impl BaryxWorld2d {
                     nudge_dist,
                     margin,
                     false,
-                )
+                )?
                 .is_some()
         {
-            return false;
+            return Ok(false);
         }
         *remaining -= step + horizontal_nudge;
         *translation += step + horizontal_nudge;
@@ -633,6 +669,6 @@ impl BaryxWorld2d {
             p: raised.p + to_bx_vec2(horizontal_nudge),
             q: raised.q,
         });
-        true
+        Ok(true)
     }
 }

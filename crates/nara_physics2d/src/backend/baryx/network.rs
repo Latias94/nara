@@ -222,6 +222,16 @@ impl BaryxWorld2d {
                 self.state.shape_entities.insert(sh.id, e);
             }
         }
+        // Quarantine removes the interpolation work item. Restore only the
+        // current step's samples, expiring motion while the body was parked.
+        if entry.pose.tick != self.storage.world().step_index() {
+            entry.pose.previous = entry.pose.current;
+        } else if !entry.parked
+            && entry.motion != RigidBodyMode::Static
+            && entry.pose.previous != entry.pose.current
+        {
+            self.state.moving_bodies.push(e);
+        }
         self.state.bodies.insert(e, entry);
         self.state.index_body(e);
         self.network.ecs_parked.remove(&e);
@@ -678,30 +688,35 @@ impl PhysicsWorld2d {
             .ok_or(PhysicsError2d::NetworkIdentity)?;
         let (lin, ang) = w.body_velocity(id).ok_or(PhysicsError2d::NetworkIdentity)?;
         let asleep = !w.is_body_awake(id).ok_or(PhysicsError2d::NetworkIdentity)?;
-        let local = h.origin().global_to_local(target.position);
-        let rotation = nara_core::Quat::from_array(target.rotation);
-        if !rotation.is_finite()
-            || rotation.length_squared() < 1e-8
-            || !local.iter().all(|x| x.is_finite())
-            || !target
-                .angular_velocity
-                .iter()
-                .chain(&target.linear_velocity)
-                .all(|x| x.is_finite())
+        let local =
+            nara_physics::numeric::local_coordinates(h.origin().global_to_local(target.position))
+                .ok_or(PhysicsError2d::InvalidPose)?;
+        let rotation = nara_physics::numeric::reconcile_rotation(target.rotation)
+            .ok_or(PhysicsError2d::InvalidPose)?;
+        if !target
+            .angular_velocity
+            .iter()
+            .chain(&target.linear_velocity)
+            .all(|x| x.is_finite())
         {
             return Err(PhysicsError2d::InvalidPose);
         }
-        let distance = from_bx_vec2(tf.p).distance(Vec2::new(local[0] as f32, local[1] as f32));
+        let distance = from_bx_vec2(tf.p).distance(Vec2::new(local[0], local[1]));
         if rotation.x.abs() > 1e-4 || rotation.y.abs() > 1e-4 {
             return Err(PhysicsError2d::InvalidPose);
         }
-        let angle = nara_core::Quat::from_rotation_z(from_bx_rot2(tf.q))
-            .angle_between(rotation.normalize());
+        let angle = nara_core::Quat::from_rotation_z(from_bx_rot2(tf.q)).angle_between(rotation);
         let speed = from_bx_vec2(lin).distance(Vec2::new(
             target.linear_velocity[0],
             target.linear_velocity[1],
         ));
         let angular = (ang - target.angular_velocity[2]).abs();
+        if ![distance, angle, speed, angular]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return Err(PhysicsError2d::InvalidPose);
+        }
         let policy = baryx_2d::ReconcilePolicy::default();
         let limits = ReconcileThresholds {
             hard_rollback_pos_m: policy.position_snap_threshold,
@@ -730,10 +745,12 @@ impl PhysicsWorld2d {
         {
             return Err(PhysicsError2d::InvalidPose);
         }
+        let mut normalized = *target;
+        normalized.rotation = rotation.to_array();
         let outcome = b
             .storage
             .host_mut()?
-            .reconcile_entity(key, target)
+            .reconcile_entity(key, &normalized)
             .map_err(network_error)?;
         match outcome {
             SkippedNoOp | SkippedDisabledOrStatic | RequiresHardRollback => return Ok(outcome),
@@ -745,10 +762,18 @@ impl PhysicsWorld2d {
             .sync_queries()
             .map_err(PhysicsError2d::NetworkNative)?;
         let w = b.storage.world();
-        let tf = w.body_transform(id).expect("reconciled body");
-        let (lin, ang) = w.body_velocity(id).expect("reconciled body");
-        let entry = b.state.bodies.get_mut(&e).expect("validated identity");
-        let mut transform = ecs.get_mut::<Transform>(e).expect("validated transform");
+        let tf = w
+            .body_transform(id)
+            .ok_or(PhysicsError2d::NetworkIdentity)?;
+        let (lin, ang) = w.body_velocity(id).ok_or(PhysicsError2d::NetworkIdentity)?;
+        let entry = b
+            .state
+            .bodies
+            .get_mut(&e)
+            .ok_or(PhysicsError2d::NetworkIdentity)?;
+        let mut transform = ecs
+            .get_mut::<Transform>(e)
+            .ok_or(PhysicsError2d::NetworkIdentity)?;
         let pose = PhysicsPose2d::new(
             from_bx_vec2(tf.p) * b.state.pixels_per_meter,
             from_bx_rot2(tf.q),

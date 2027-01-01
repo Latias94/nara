@@ -20,14 +20,20 @@ fn webgpu_core_feature_surface_shader_layout() {
     );
 }
 
+pub(in crate::gpu) struct FeaturePipeline<'a> {
+    variant: &'a mut RasterVariant,
+    groups: &'a mut PassBindings,
+    pub(in crate::gpu) cache_hit: bool,
+}
+
 impl NormalPipelines {
-    pub(in crate::gpu) fn prewarm_feature(
+    pub(in crate::gpu) fn ensure_feature(
         &mut self,
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
         normal: bool,
         velocity: bool,
-    ) -> GpuResult<(usize, bool)> {
+    ) -> GpuResult<FeaturePipeline<'_>> {
         let index = match (normal, velocity) {
             (true, true) => 0,
             (true, false) => 1,
@@ -40,12 +46,16 @@ impl NormalPipelines {
         };
         let label = "nara_3d_feature_depth_surfaces";
         let hit = self.feature[index].is_some();
-        self.feature[index].get_or_insert_with(|| {
+        let variant = self.feature[index].get_or_insert_with(|| {
             let shader =
                 bindings::shader(device, label, crate::shader::builtin::FEATURE_SURFACES());
             Auxiliary::FeatureSurface(normal, velocity).build(device, cache, &shader)
         });
-        Ok((index, hit))
+        Ok(FeaturePipeline {
+            variant,
+            groups: &mut self.groups,
+            cache_hit: hit,
+        })
     }
 
     pub(in crate::gpu) fn feature_surfaces(
@@ -57,9 +67,11 @@ impl NormalPipelines {
         let normal = inputs.normal.is_some();
         let velocity = inputs.velocity.is_some();
         let label = "nara_3d_feature_depth_surfaces";
-        let (index, _) =
-            self.prewarm_feature(context.device, context.pipeline_cache(), normal, velocity)?;
-        let (pipeline, layout) = self.feature[index].as_ref().unwrap();
+        let FeaturePipeline {
+            variant: (pipeline, layout),
+            groups,
+            ..
+        } = self.ensure_feature(context.device, context.pipeline_cache(), normal, velocity)?;
         let depth = inputs.depth;
         let prior = inputs.prior_depth;
         let mut ids = [depth.allocation_id, prior.allocation_id, None, None];
@@ -83,7 +95,7 @@ impl NormalPipelines {
             entries.push(view_binding);
             targets.push(color_attachment(velocity.view, wgpu::LoadOp::Load, None));
         }
-        let group = self.groups.group(
+        let group = groups.group(
             context.device,
             layout,
             (BindGroupKind::PostProcess, label, &entries),

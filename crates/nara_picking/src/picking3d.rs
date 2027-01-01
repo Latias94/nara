@@ -11,7 +11,7 @@ use nara_ecs::{
 };
 use nara_input::{INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet, InputWindowEvent};
 #[cfg(feature = "physics-3d")]
-use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
+use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d, RayHit3d};
 use nara_render_data::RenderLayers;
 use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d, RenderPresentationStamp, WorldPointer,
@@ -19,7 +19,7 @@ use nara_render_frame::{
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
 #[cfg(feature = "physics-3d")]
-use nara_scene::{EntityIdentity, EntityOrderKey, spatial::InheritedVisibility};
+use nara_scene::spatial::InheritedVisibility;
 use nara_scene::{
     WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
     spatial::OriginRebaseHandlerSet,
@@ -120,6 +120,7 @@ impl Default for RayPick3d {
 }
 
 /// Direct 3D scene queries for tools and hosts that supply their own rays.
+/// Register custom disabling components before initializing the query.
 #[derive(SystemParam)]
 pub struct RayPickQuery3d<'w, 's> {
     submitted: Option<Res<'w, nara_render_data_3d::PresentedSpriteQuads<RenderPresentationStamp>>>,
@@ -137,7 +138,6 @@ pub struct RayPickQuery3d<'w, 's> {
         (
             Option<&'static InheritedVisibility>,
             Option<&'static RenderLayers>,
-            Option<&'static EntityIdentity>,
         ),
     >,
 }
@@ -151,9 +151,25 @@ struct PresentedSceneView<'a> {
     shift: PresentationShift<'a>,
 }
 
+// Round only after the large presentation coordinate and the shift cancel.
+fn shifted_point(ray: Ray3d, distance: f64, shift: [f64; 3]) -> Vec3 {
+    let point = ray.origin().as_dvec3() + ray.direction().as_dvec3() * distance;
+    Vec3::from_array(origin::add(point.to_array(), shift).map(|axis| axis as f32))
+}
+
+#[cfg(feature = "physics-3d")]
+fn merge_collider_hits(
+    physics: &PhysicsWorld3d,
+    hits: impl IntoIterator<Item = RayHit3d>,
+) -> Option<RayHit3d> {
+    hits.into_iter()
+        .min_by(|a, b| physics.compare_ray_hits(a, b))
+}
+
 impl RayPickQuery3d<'_, '_> {
     /// Finds the closest allowed collider, mesh or alpha-tested sprite. Tied sprites prefer the largest
-    /// sort key. Remaining equal distances prefer the first entity
+    /// sort key. Collider ties use the physics world's support normal and committed order.
+    /// Remaining equal distances prefer the first entity
     /// in entity order, then the collider when both hits belong to that entity. Tied
     /// instances on the same host prefer the lowest visible record index.
     #[must_use]
@@ -308,8 +324,8 @@ impl RayPickQuery3d<'_, '_> {
             .into_iter()
             .flatten()
             .min_by(|a, b| {
-                a.distance
-                    .total_cmp(&b.distance)
+                (a.distance + 0.0)
+                    .total_cmp(&(b.distance + 0.0))
                     .then_with(|| a.entity.cmp(&b.entity))
             })
     }
@@ -335,21 +351,27 @@ impl RayPickQuery3d<'_, '_> {
                 {
                     return None;
                 }
-                let live = self.meshes.live_ray(quad.entity, ray, presented)?;
-                let hit = batch.intersect(index, ray, limit)?;
-                Some((hit, live))
+                let (mut hit, distance_f64) = batch.intersect_precise(index, ray, limit)?;
+                hit.distance = (hit.distance + 0.0).abs();
+                let point = if let Some(view) = presented {
+                    let shift = view.shift.for_entity(quad.entity, &self.meshes.origins);
+                    shifted_point(ray, distance_f64, shift)
+                } else {
+                    hit.point
+                };
+                point.is_finite().then_some((hit, point))
             })
             .min_by(|(a, _), (b, _)| {
-                a.distance
-                    .total_cmp(&b.distance)
+                (a.distance + 0.0)
+                    .total_cmp(&(b.distance + 0.0))
                     .then_with(|| b.sort_key.total_cmp(&a.sort_key))
                     .then_with(|| a.entity.cmp(&b.entity))
             })
-            .map(|(hit, live)| RayPickHit3d {
+            .map(|(hit, point)| RayPickHit3d {
                 entity: hit.entity,
                 instance_index: None,
                 instance_revision: None,
-                point: live.point_at(hit.distance),
+                point,
                 normal: hit.normal,
                 distance: hit.distance,
             })
@@ -426,7 +448,7 @@ impl RayPickQuery3d<'_, '_> {
                     |entity| {
                         self.colliders
                             .get(entity)
-                            .is_ok_and(|(visibility, collider_layers, _)| {
+                            .is_ok_and(|(visibility, collider_layers)| {
                                 visibility.is_none_or(|visibility| visibility.get())
                                     && entity_shift(entity) == shift
                                     && layers.is_none_or(|view| {
@@ -445,23 +467,10 @@ impl RayPickQuery3d<'_, '_> {
             shifts.extend(view.shift.exceptions().map(entity_shift));
             shifts.sort_unstable_by_key(|shift| shift.map(|axis| (axis + 0.0).to_bits()));
             shifts.dedup();
-            let key = |entity| {
-                EntityOrderKey::new(
-                    entity,
-                    self.colliders
-                        .get(entity)
-                        .ok()
-                        .and_then(|(_, _, identity)| identity),
-                )
-            };
-            shifts
+            let hits = shifts
                 .into_iter()
-                .filter_map(|shift| cast(view.ray.ray_in_world_origin(shift, [0.0; 3])?, shift))
-                .min_by(|a, b| {
-                    (a.distance + 0.0)
-                        .total_cmp(&(b.distance + 0.0))
-                        .then_with(|| key(a.entity).cmp(&key(b.entity)))
-                })
+                .filter_map(|shift| cast(view.ray.ray_in_world_origin(shift, [0.0; 3])?, shift));
+            merge_collider_hits(physics, hits)
         } else {
             cast(ray, [0.0; 3])
         }?;

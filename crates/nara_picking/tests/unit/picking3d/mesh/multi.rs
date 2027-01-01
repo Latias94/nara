@@ -1,5 +1,5 @@
 use super::super::{
-    Surface, cast_mesh,
+    MeshRay, Surface, cast_mesh,
     multi::{COUNTERS, Counters},
 };
 use super::*;
@@ -31,8 +31,7 @@ fn brute_force(world: &World, host: Entity, ray: Ray3d, max: f32) -> Option<RayP
                     transform: parent * instance.transform,
                 },
                 None,
-                ray,
-                ray.origin(),
+                MeshRay::direct(ray),
                 max,
             )?;
             hit.instance_index = Some(index);
@@ -359,4 +358,36 @@ fn multimesh_unrepresentable_coarse_bounds_do_not_discard_a_valid_hit() {
     let hit = cast(&mut world, ray, 1.0);
     assert_eq!(hit, brute_force(&world, host, ray, 1.0));
     assert_eq!(hit.unwrap().instance_index, Some(0));
+}
+
+#[test]
+fn direct_instance_queries_skip_custom_disabled_and_retired_hosts() {
+    use crate::picking3d::{cast_multi_mesh_3d, cast_multi_mesh_occluder_3d};
+    #[derive(nara_ecs::Component)]
+    struct Hidden;
+    let mut world = World::new();
+    world.register_disabling_component::<Hidden>();
+    let mesh = MultiMesh3d::new(
+        plane().0,
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+    );
+    let host = world
+        .spawn((mesh, Pickable3d::Triangles, Transform::IDENTITY))
+        .id();
+    propagate(&mut world);
+    let ray = Ray3d::new(Vec3::Z, Vec3::NEG_Z).unwrap();
+    let check = |world: &mut World, expected| {
+        assert_eq!(cast(world, ray, 2.).map(|h| h.entity), expected);
+        for query in [cast_multi_mesh_3d, cast_multi_mesh_occluder_3d] {
+            assert_eq!(
+                query(world, host, Affine3A::IDENTITY, ray, 2.).map(|h| h.entity),
+                expected
+            );
+        }
+    };
+    check(&mut world, Some(host));
+    world.entity_mut(host).insert(Hidden);
+    check(&mut world, None);
+    world.despawn(host);
+    check(&mut world, None);
 }

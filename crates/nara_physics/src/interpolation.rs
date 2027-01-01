@@ -1,6 +1,26 @@
 use crate::PhysicsInterpolation;
 use nara_ecs::{Entity, EntityHashSet};
 
+/// Check the committed interpolation work list after decoding the active body table.
+/// Equal samples are legal for listed movers after a soft correction or origin rounding.
+pub fn validate_moving_bodies(
+    moving: &[Entity],
+    tick: u64,
+    active: impl Iterator<Item = (Entity, u64, bool)>,
+) -> bool {
+    let mut listed: EntityHashSet = moving.iter().copied().collect();
+    if listed.len() != moving.len() {
+        return false;
+    }
+    for (entity, pose_tick, required) in active {
+        let present = listed.remove(&entity);
+        if (present && pose_tick != tick) || (required && !present) {
+            return false;
+        }
+    }
+    listed.is_empty()
+}
+
 /// Consume the insertion or teleport snap exactly once. Return whether there is motion to sample.
 pub fn commit_pose<P: Copy + PartialEq>(
     previous: &mut P,

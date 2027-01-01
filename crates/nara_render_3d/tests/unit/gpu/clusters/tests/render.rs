@@ -250,7 +250,14 @@ pub(super) fn check_cluster_dispatch(gpu: GpuContext, readback: bool) {
                 (p, if i % 7 == 0 { 17.42 } else { 1.78 })
             })
             .collect::<Vec<_>>();
-        let input = ClusterInput::new(camera, jitter, &grid, 3, spheres.iter().copied()).unwrap();
+        let relative_grid = crate::clusters::RelativeGrid::new(
+            camera,
+            camera.relative_origin(None),
+            viewport,
+            jitter,
+        );
+        let input =
+            ClusterInput::new(camera, jitter, &relative_grid, 3, spheres.iter().copied()).unwrap();
         let expected = cpu
             .pack(grid.assign(3, spheres.iter().copied()), 128 << 20)
             .unwrap()
@@ -356,8 +363,15 @@ fn gpu_cluster_crossover_benchmark() {
                 (p, if i % 7 == 0 { 18.0 } else { 2.5 })
             })
             .collect::<Vec<_>>();
-        let prepare =
-            || ClusterInput::new(camera, jitter, &grid, 0, spheres.iter().copied()).unwrap();
+        let relative_grid = crate::clusters::RelativeGrid::new(
+            camera,
+            camera.relative_origin(None),
+            viewport,
+            jitter,
+        );
+        let prepare = || {
+            ClusterInput::new(camera, jitter, &relative_grid, 0, spheres.iter().copied()).unwrap()
+        };
         let plan = prepare();
         let output = storage(u64::from(plan.prefix) * 4);
         let source = storage(std::mem::size_of_val(plan.data.as_slice()) as u64);

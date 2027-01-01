@@ -9,8 +9,7 @@ use nara_render_data_3d::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{
-        ChildOf, Frustum, GlobalTransform, OriginExempt, Transform, propagate_spatial,
-        register_spatial,
+        ChildOf, GlobalTransform, OriginExempt, Transform, propagate_spatial, register_spatial,
     },
 };
 
@@ -79,7 +78,13 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
             ViewportRect::new(0, 0, 64, 64).unwrap(),
         )
         .unwrap();
-    let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap();
+    let frustum = crate::gpu::batch::RelativeViewCull::new(
+        crate::gpu::scene::ViewGeometry::new(mapping).unwrap(),
+        ViewportRect::new(0, 0, 64, 64).unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
     let mut probes = Vec::new();
     ReflectionExtractor::default().capture(
         &world,
@@ -189,7 +194,13 @@ fn extracted_probe(extractor: &mut ReflectionExtractor, world: &World, entity: E
             ViewportRect::new(0, 0, 64, 64).unwrap(),
         )
         .unwrap();
-    let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap();
+    let frustum = crate::gpu::batch::RelativeViewCull::new(
+        crate::gpu::scene::ViewGeometry::new(mapping).unwrap(),
+        ViewportRect::new(0, 0, 64, 64).unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
     let mut probes = Vec::new();
     extractor.capture(
         world,
@@ -500,7 +511,16 @@ fn exempt_ambient_grid_keeps_local_bounds_and_reuses_unchanged_words() {
     };
     let views = [Some((
         RenderLayers::default(),
-        Frustum::from_clip_matrix(Mat4::IDENTITY).unwrap(),
+        crate::gpu::batch::RelativeViewCull::new(
+            crate::gpu::scene::ViewGeometry::new(
+                nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+            )
+            .unwrap(),
+            ViewportRect::new(0, 0, 64, 64).unwrap(),
+            None,
+            None,
+        )
+        .unwrap(),
     ))];
     let mut extractor = super::ambient::AmbientExtractor::default();
     let mut grids = Vec::new();

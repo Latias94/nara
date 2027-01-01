@@ -107,3 +107,37 @@ fn builders_preserve_named_and_tuple_field_visibility_across_modules() {
         .build_system(|a: params::Named, b: params::Tuple| *a.value + *b.0);
     ::core::assert_eq!(world.run_system_once(system).unwrap(), 7);
 }
+
+#[test]
+fn inclusive_query_reads_builtin_and_multiple_custom_disabled_entities() {
+    use ::nara_ecs::bevy_ecs::system::RunSystemOnce;
+    #[derive(Component)]
+    struct HiddenA;
+    #[derive(Component)]
+    struct HiddenB;
+    #[derive(Component)]
+    struct Tag(u32);
+
+    let mut world = World::new();
+    world.register_disabling_component::<HiddenA>();
+    world.register_disabling_component::<HiddenB>();
+    let live = world.spawn(Tag(1)).id();
+    let disabled = world.spawn((Tag(2), ::nara_ecs::Disabled)).id();
+    let hidden_a = world.spawn((Tag(3), HiddenA)).id();
+    let hidden_b = world.spawn((Tag(4), HiddenB)).id();
+
+    let (default_count, inclusive_sum) = world
+        .run_system_once(
+            move |standard: ::nara_ecs::Query<&Tag>,
+                  inclusive: ::nara_ecs::InclusiveQuery<&Tag>| {
+                let sum = inclusive.get(live).unwrap().0
+                    + inclusive.get(disabled).unwrap().0
+                    + inclusive.get(hidden_a).unwrap().0
+                    + inclusive.get(hidden_b).unwrap().0;
+                (standard.count(), sum)
+            },
+        )
+        .unwrap();
+    ::core::assert_eq!(default_count, 1);
+    ::core::assert_eq!(inclusive_sum, 10);
+}

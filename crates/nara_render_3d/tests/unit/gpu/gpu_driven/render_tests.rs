@@ -323,6 +323,10 @@ fn gpu_driven_hiz_recovers_disocclusions_and_reuses_gpu_allocations() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn gpu_driven_hiz_preserves_first_pass_occlusion_across_origin_rebase() {
+    assert_eq!(
+        translated_cull(Vec3::ZERO),
+        translated_cull(Vec3::splat(1_048_576.))
+    );
     let mut probe = Probe::new();
     let image = image_target(161, 129);
     let readback = ImageReadback::new(&probe.gpu, image.extent());
@@ -1483,7 +1487,7 @@ impl Probe {
         visible: usize,
         disoccluded: usize,
         occluded_in_pass1: usize,
-    ) {
+    ) -> Vec<u32> {
         let shared = self.driven().shared_first_instance;
         let super::CullSlotBuffers {
             args,
@@ -1566,9 +1570,11 @@ impl Probe {
             "{view:?}: recovered in pass 2"
         );
         assert_eq!(flagged, occluded_in_pass1, "{view:?}: occluded in pass 1");
+        let flags = bytemuck::cast_slice(flags).to_vec();
         drop(data);
         readback.unmap();
         self.renderer.check_errors().unwrap();
+        flags
     }
 }
 
@@ -2499,4 +2505,73 @@ fn multi_mesh_gpu_lod_near_coincident_cutoffs_stay_continuous_without_lod1_spike
             );
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CullSnapshot {
+    flags: Vec<u32>,
+    lod_levels: Vec<u32>,
+    visible_per_draw: Vec<u32>,
+    recovered_per_draw: Vec<u32>,
+}
+
+fn translated_cull(origin: Vec3) -> Vec<CullSnapshot> {
+    let mut probe = Probe::new();
+    let image = image_target(161, 129);
+    let mut world = World::new();
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    let view = spawn_view(&mut world, image);
+    spawn_quad(&mut world, Vec2::splat(2.5), origin + OCCLUDER, RED);
+    let records = [-0.25, 0.25, 6.0].map(|x| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::new(x, 0., -16.)),
+        ..Default::default()
+    });
+    let mesh = geometry::quad(Vec2::splat(0.5)).unwrap();
+    let mut multi = MultiMesh3d::from_mesh(
+        mesh.clone(),
+        MultiMesh3dInstances::new(records.to_vec()).unwrap(),
+    );
+    multi.lods.push(MultiMeshLod3d {
+        mesh: mesh.into(),
+        min_distance: 12.,
+        max_screen_fraction: Some(0.15),
+    });
+    world.spawn((multi, Transform::from_translation(origin), unlit(GREEN)));
+    propagate_scene(&mut world);
+    let mut result = Vec::new();
+    for (i, angle) in [0., 0., 0.16].into_iter().enumerate() {
+        let view = ExtractedView {
+            mapping: PROJECTION
+                .view_mapping(
+                    Mat4::from_translation(origin) * Mat4::from_rotation_y(angle),
+                    view.viewport,
+                )
+                .unwrap()
+                .into(),
+            ..view
+        };
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+        let state = probe.readback_cull_state(view);
+        let flags = match i {
+            0 => probe.assert_cull_counts(view, 3, 0, 0),
+            1 => probe.assert_cull_counts(view, 1, 0, 2),
+            _ => probe.assert_cull_counts(view, 3, 2, 2),
+        };
+        result.push(CullSnapshot {
+            flags,
+            lod_levels: state.lod_history,
+            visible_per_draw: state
+                .final_args
+                .iter()
+                .map(|arg| arg.instance_count)
+                .collect(),
+            recovered_per_draw: state
+                .recover_args
+                .iter()
+                .map(|arg| arg.instance_count)
+                .collect(),
+        });
+    }
+    result
 }

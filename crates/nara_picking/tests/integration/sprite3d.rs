@@ -277,3 +277,65 @@ fn excluded_camera_picks_nothing_even_with_live_fallback() {
         );
     }
 }
+
+#[test]
+fn presented_sprite_keeps_split_center_residual_after_large_shift() {
+    use nara_render_data_3d::{PresentedSpriteQuads, Sprite3dPickBatch};
+    use nara_render_frame::{
+        PresentedMeshes3d, PresentedRay3d, RenderFrameSourceGeneration, RenderPresentationStamp,
+        RenderTarget, RenderViewId, TargetMeshes,
+    };
+    use nara_scene::WorldOriginOffset3d;
+    use nara_window::WindowId;
+    let mut world = World::new();
+    let entity = world.spawn_empty().id();
+    let view = RenderViewId::try_acquire().unwrap();
+    let target = RenderTarget::Window(WindowId::PRIMARY);
+    let presentation = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: Some(1.try_into().unwrap()),
+    };
+    let base = 67_108_864.;
+    let mut batch = Sprite3dPickBatch::default();
+    batch.push(quad(entity), Vec3::Z * base, Vec3::Z);
+    let table = PresentedSpriteQuads::default();
+    table.publish(target, presentation, [(view, Arc::new(batch))].into());
+    world.insert_resource(table);
+    world.init_resource::<PresentedMeshes3d>();
+    world.resource::<PresentedMeshes3d>().publish(
+        target,
+        TargetMeshes::new(presentation, [0.; 3], [(view, vec![])].into(), || true),
+    );
+    world.init_resource::<WorldOriginOffset3d>();
+    world
+        .resource_mut::<WorldOriginOffset3d>()
+        .accumulated_offset[2] = f64::from(base);
+    let ray = PresentedRay3d {
+        view_layers: RenderLayers::ALL.mask(),
+        window: WindowId::PRIMARY,
+        frame_index: 1,
+        presentation,
+        target,
+        camera: world.spawn_empty().id(),
+        view,
+        ray: Ray3d::new(Vec3::new(-0.5, 0., 1.), Vec3::Z).unwrap(),
+        raster_position: Vec2::ZERO,
+        far_distance: None,
+    };
+    let mut state = SystemState::<RayPickQuery3d>::new(&mut world);
+    let hit = state
+        .get(&world)
+        .unwrap()
+        .cast_presented(
+            ray,
+            RayPick3d {
+                max_distance: base,
+                ..Default::default()
+            },
+            RenderLayers::ALL,
+        )
+        .unwrap();
+    assert_eq!(hit.point, ray.ray.origin());
+    assert_eq!(hit.distance, base);
+}

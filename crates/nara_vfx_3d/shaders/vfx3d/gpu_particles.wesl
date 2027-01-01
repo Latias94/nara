@@ -481,7 +481,8 @@ fn attraction(pos: vec3f) -> vec3f {
     return force;
 }
 fn sdf(uv: vec3f) -> f32 { return textureSampleLevel(sdf_volume, sdf_sampler, uv, 0.0).x; }
-fn analytic_contact(pos: vec3f, velocity: vec3f) -> Contact {
+fn analytic_contact(relative: vec3f, velocity: vec3f) -> Contact {
+    let pos = relative + p.scene_origin.xyz;
     var result = Contact();
     var best = p.scene_origin.w;
     if (p.interaction.w & 2u) != 0u { return result; }
@@ -507,12 +508,12 @@ fn analytic_contact(pos: vec3f, velocity: vec3f) -> Contact {
         }
         if d < best {
             best = d;
-            result = Contact(1u, 2u, n, pos + n * (p.scene_origin.w - d), max(0.0,-dot(velocity,n)));
+            result = Contact(1u, 2u, n, relative + n * (p.scene_origin.w - d), max(0.0,-dot(velocity,n)));
         }
     }
     if (p.interaction.w & 1u) != 0u {
         let m = p.sdf_from_relative;
-        let uv = (m * vec4f(pos,1.)).xyz;
+        let uv = (m * vec4f(relative,1.)).xyz;
         if all(uv >= vec3f(0.)) && all(uv <= vec3f(1.)) {
             let h = 1.0 / vec3f(textureDimensions(sdf_volume));
             let x = vec3f(h.x,0.,0.); let y = vec3f(0.,h.y,0.); let z = vec3f(0.,0.,h.z);
@@ -521,7 +522,7 @@ fn analytic_contact(pos: vec3f, velocity: vec3f) -> Contact {
             let d = sdf(uv) / max(length(world_gradient),1e-6);
             if d < best && length(world_gradient)>1e-6 {
                 let n = normalize(world_gradient);
-                result = Contact(1u,3u,n,pos+n*(p.scene_origin.w-d),max(0.0,-dot(velocity,n)));
+                result = Contact(1u,3u,n,relative+n*(p.scene_origin.w-d),max(0.0,-dot(velocity,n)));
             }
         }
     }
@@ -599,9 +600,9 @@ fn advance_particle(particle: ptr<function, Particle>, dt: f32) {
         }
     }
     if contact.hit == 0u {
-        contact = analytic_contact(old + p.scene_origin.xyz + step, velocity);
+        contact = analytic_contact(old + step, velocity);
         if contact.hit != 0u {
-            step = (contact.position - p.scene_origin.xyz) - old;
+            step = contact.position - old;
             let n = contact.normal;
             let normal_speed = dot(velocity,n);
             if normal_speed < 0.0 {

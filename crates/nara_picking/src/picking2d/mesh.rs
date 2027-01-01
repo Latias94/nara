@@ -14,7 +14,12 @@ use nara_render_2d::{
     sprite::PainterOrder,
 };
 
-use super::{hierarchy_order, in_viewport, projected_affine, resolve_order, scene_order};
+use super::{
+    coverage::projected_affine,
+    hierarchy::{Hierarchy, visible_on},
+    order::{compare_hits, resolve_order},
+    query::in_viewport,
+};
 
 /// Returns the topmost pickable mesh at a point on the world plane after spatial propagation.
 #[must_use]
@@ -28,7 +33,7 @@ pub fn pick_mesh_2d(world: &World, position: Vec2, layers: RenderLayers) -> Opti
         position,
         layers,
         |_| None,
-        |entity| super::entity_passes_policy(world, entity, position, |_| None, policy),
+        |entity| super::world::entity_passes_policy(world, entity, position, |_| None, policy),
     )
     .map(|(entity, _)| entity)
 }
@@ -55,7 +60,9 @@ pub fn pick_mesh_pointer_2d(world: &World, view: &ExtractedView, position: Vec2)
         world_position,
         layers,
         |entity| placement(entity).map(|placement| placement.presented),
-        |entity| super::entity_passes_policy(world, entity, world_position, placement, policy),
+        |entity| {
+            super::world::entity_passes_policy(world, entity, world_position, placement, policy)
+        },
     )
     .map(|(entity, _)| entity)
 }
@@ -82,7 +89,7 @@ pub(crate) fn pick_mesh(
     // Read optional components directly so unregistered layer overrides still use the default.
     let mut query =
         world.try_query_filtered::<(Entity, &Mesh2d, &GlobalTransform), With<Pickable2d>>()?;
-    let mut index = super::PainterHierarchyIndex::default();
+    let mut index = nara_render_2d::sprite::PainterHierarchyIndex::default();
     let pose = world_palette(world);
     query
         .iter(world)
@@ -96,20 +103,12 @@ pub(crate) fn pick_mesh(
                 item,
                 position,
                 layers,
-                (scene_order(world, entity), 0.0),
+                (world.scene_order(entity), 0.0),
                 &translation,
                 &pose,
             )
         })
-        .max_by(
-            |(left_entity, left), (right_entity, right): &(Entity, PainterOrder)| {
-                left.compare(right).then_with(|| {
-                    hierarchy_order(&mut index, world, *left_entity)
-                        .cmp(&hierarchy_order(&mut index, world, *right_entity))
-                        .then_with(|| left_entity.index_u32().cmp(&right_entity.index_u32()))
-                })
-            },
-        )
+        .max_by(|a, b| compare_hits(world, &mut index, a, b))
 }
 
 pub(crate) fn hit_order(
@@ -121,10 +120,7 @@ pub(crate) fn hit_order(
     translation: impl FnOnce(Entity) -> Option<Vec2>,
     pose: impl FnOnce(Entity, Affine2, &Mesh2dAsset) -> Option<SkinPalette>,
 ) -> Option<(Entity, PainterOrder)> {
-    if visibility.is_some_and(|visibility| !visibility.get())
-        || !layers.intersects(rendered_layers.copied().unwrap_or_default())
-        || !instance.tint_is_finite()
-    {
+    if !visible_on(layers, visibility, rendered_layers) || !instance.tint_is_finite() {
         return None;
     }
     let mut affine = projected_affine(global)?;

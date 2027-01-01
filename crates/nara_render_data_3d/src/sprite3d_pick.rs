@@ -58,7 +58,8 @@ impl Sprite3dPickQuad {
     /// `image` is present and `alpha_cutoff > 0.0`.
     #[must_use]
     pub fn intersect_ray(&self, ray: Ray3d, max_distance: f32) -> Option<Sprite3dPickHit> {
-        self.intersect_relative(ray, max_distance, self.center - ray.origin())
+        self.intersect_relative(ray, max_distance, self.center, Vec3::ZERO)
+            .map(|(hit, _)| hit)
     }
     /// Intersect without rounding a local offset into a large world position.
     pub fn intersect_split(
@@ -68,19 +69,29 @@ impl Sprite3dPickQuad {
         anchor: Vec3,
         offset: Vec3,
     ) -> Option<Sprite3dPickHit> {
-        self.intersect_relative(
-            ray,
-            limit,
-            ((anchor.as_dvec3() - ray.origin().as_dvec3()) + offset.as_dvec3()).as_vec3(),
-        )
+        self.intersect_split_precise(ray, limit, anchor, offset)
+            .map(|(hit, _)| hit)
+    }
+    /// Intersect in `f64` without truncating large world coordinates, returning both the
+    /// [`Sprite3dPickHit`] and the exact `f64` hit distance along `ray`.
+    pub fn intersect_split_precise(
+        &self,
+        ray: Ray3d,
+        limit: f32,
+        anchor: Vec3,
+        offset: Vec3,
+    ) -> Option<(Sprite3dPickHit, f64)> {
+        self.intersect_relative(ray, limit, anchor, offset)
     }
     fn intersect_relative(
         &self,
         ray: Ray3d,
         max_distance: f32,
-        relative: Vec3,
-    ) -> Option<Sprite3dPickHit> {
-        if !max_distance.is_finite() || max_distance < 0.0 {
+        anchor: Vec3,
+        offset: Vec3,
+    ) -> Option<(Sprite3dPickHit, f64)> {
+        let relative = (anchor.as_dvec3() - ray.origin().as_dvec3()) + offset.as_dvec3();
+        if !max_distance.is_finite() || max_distance < 0.0 || !relative.is_finite() {
             return None;
         }
         let right_d = self.right_half.as_dvec3();
@@ -105,23 +116,30 @@ impl Sprite3dPickQuad {
         if !normal_len.is_finite() || normal_len <= 1e-12 {
             return None;
         }
-        let mut normal = (raw_normal / normal_len).as_vec3();
-        let denom = ray.direction().dot(normal);
-        if denom.abs() <= 1e-6 {
+        let normal_d = raw_normal / normal_len;
+        let dir_d = ray.direction().as_dvec3();
+        let denom = dir_d.dot(normal_d);
+        if !denom.is_finite() || denom.abs() <= 1e-6 {
             return None;
         }
         if !self.double_sided && denom > 0.0 {
             return None;
         }
-        let distance = relative.dot(normal) / denom;
-        if !distance.is_finite() || distance < 0.0 || distance > max_distance {
+        let distance_d = relative.dot(normal_d) / denom;
+        if !distance_d.is_finite() || distance_d < 0.0 || distance_d > f64::from(max_distance) {
             return None;
         }
+        let distance_d = if distance_d == 0.0 { 0.0 } else { distance_d };
+        let distance = (distance_d as f32).abs();
+        if !distance.is_finite() || distance > max_distance {
+            return None;
+        }
+        let mut normal = normal_d.as_vec3();
         if denom > 0.0 {
             normal = -normal;
         }
-        let point = ray.point_at(distance);
-        let offset = ray.direction().as_dvec3() * f64::from(distance) - relative.as_dvec3();
+        let point = (ray.origin().as_dvec3() + dir_d * distance_d).as_vec3();
+        let offset = dir_d * distance_d - relative;
         let rhs_x = offset.dot(right_d);
         let rhs_y = offset.dot(up_d);
         let local_x = ((c * rhs_x - b * rhs_y) / gram_det) as f32;
@@ -151,18 +169,21 @@ impl Sprite3dPickQuad {
                 return None;
             }
         }
-        Some(Sprite3dPickHit {
-            entity: self.entity,
-            distance,
-            point,
-            normal,
-            uv,
-            sort_key: if self.sort_key.is_finite() {
-                self.sort_key
-            } else {
-                0.0
+        Some((
+            Sprite3dPickHit {
+                entity: self.entity,
+                distance,
+                point,
+                normal,
+                uv,
+                sort_key: if self.sort_key.is_finite() {
+                    self.sort_key
+                } else {
+                    0.0
+                },
             },
-        })
+            distance_d,
+        ))
     }
 
     fn sample_coverage_passes(&self, image: &ImageAsset, uv: Vec2) -> bool {
@@ -319,13 +340,23 @@ impl Sprite3dPickBatch {
         &self.quads
     }
     pub fn intersect(&self, index: usize, ray: Ray3d, limit: f32) -> Option<Sprite3dPickHit> {
+        self.intersect_precise(index, ray, limit)
+            .map(|(hit, _)| hit)
+    }
+    /// Intersect quad `index` in `f64`, returning both the hit and the unrounded `f64` distance.
+    pub fn intersect_precise(
+        &self,
+        index: usize,
+        ray: Ray3d,
+        limit: f32,
+    ) -> Option<(Sprite3dPickHit, f64)> {
         let quad = self.quads.get(index)?;
         let (anchor, offset) = self
             .centers
             .get(index)
             .copied()
             .unwrap_or((quad.center, Vec3::ZERO));
-        quad.intersect_split(ray, limit, anchor, offset)
+        quad.intersect_split_precise(ray, limit, anchor, offset)
     }
 }
 
@@ -965,4 +996,49 @@ fn pick_hardening_covers_gram_f64_fallback_alpha_sharp_outline_and_retained_sync
     let mut snap = Sprite3dPickSnapshot::default();
     table.sync_views(&mut snap);
     assert_eq!(snap.views[&view].quads()[0].entity, Entity::from_bits(99));
+}
+
+#[test]
+fn sprite_pick_preserves_f64_precision_and_positive_zero_at_large_coordinates() {
+    // Non-power-of-2 distance at 2^26 where f32 relative truncation introduces a 1m error.
+    let base = 67_108_864.0_f32;
+    let quad = Sprite3dPickQuad {
+        entity: Entity::from_bits(7),
+        render_layers: RenderLayers::DEFAULT,
+        center: Vec3::new(0.0, 0.0, base),
+        right_half: Vec3::new(2.0, 0.0, 0.0),
+        up_half: Vec3::new(0.0, 2.0, 0.5),
+        uv_min: Vec2::ZERO,
+        uv_max: Vec2::ONE,
+        flip_x: false,
+        flip_y: false,
+        double_sided: true,
+        alpha_cutoff: 0.0,
+        sharp_bilinear: false,
+        outline_width_texels: 0.0,
+        outline_alpha: 0.0,
+        sort_key: 0.0,
+        image: None,
+    };
+    let ray = Ray3d::new(Vec3::new(0.0, 0.0, 1.0), Vec3::Z).unwrap();
+    let (hit, dist_f64) = quad
+        .intersect_split_precise(ray, base, Vec3::new(0.0, 0.0, base), Vec3::ZERO)
+        .expect("large-world hit");
+    assert_eq!(dist_f64, f64::from(base) - 1.0);
+    assert!((hit.uv.x - 0.5).abs() < 1e-6);
+    assert!((hit.uv.y - 0.5).abs() < 1e-6);
+
+    // Front-facing ray originating on the quad plane must produce +0.0 (never -0.0).
+    let on_plane = Sprite3dPickQuad {
+        center: Vec3::ZERO,
+        right_half: Vec3::X,
+        up_half: Vec3::Y,
+        ..quad
+    };
+    let plane_ray = Ray3d::new(Vec3::ZERO, Vec3::NEG_Z).unwrap();
+    let (zero_hit, zero_f64) = on_plane
+        .intersect_split_precise(plane_ray, 10.0, Vec3::ZERO, Vec3::ZERO)
+        .expect("on-plane hit");
+    assert_eq!(zero_hit.distance.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(zero_f64.to_bits(), 0.0_f64.to_bits());
 }

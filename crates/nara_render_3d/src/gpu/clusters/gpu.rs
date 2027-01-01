@@ -1,4 +1,3 @@
-use super::ClusterGrid;
 use crate::gpu::GpuResult;
 use crate::gpu::bindings;
 use crate::shader::builtin::culling::{
@@ -92,24 +91,26 @@ impl ClusterInput {
     pub(in crate::gpu) fn new(
         camera: CameraGeometry3d,
         jitter: ViewJitter3d,
-        grid: &ClusterGrid,
+        grid: &super::RelativeGrid,
         directional: usize,
         lights: impl ExactSizeIterator<Item = (Vec3, f32)>,
     ) -> GpuResult<Self> {
         let prefix = u32::try_from(CELLS + 1 + CELLS.checked_mul(lights.len()).ok_or(CAPACITY)?)
             .map_err(|_| CAPACITY)?;
-        let clip = jitter.raster_clip(camera.mapping.world_to_clip_matrix());
+        let origin = grid.origin;
+        let clip = jitter.raster_clip(camera.relative_clip(origin));
         let far = clip.row(2).as_dvec4();
+        // Use the exact camera-relative near center, near unit, and logarithmic scale from RelativeGrid.
+        let [_, near, depth]: [[f32; 4]; 3] = bytemuck::cast(grid.grid.view);
+        let near_center = Vec3::from_slice(&near[..3]).as_dvec3();
         let axis = camera.depth_axis.as_dvec3();
         let scale = -far.truncate().dot(axis) / axis.length_squared();
-        let span = (far.truncate().dot(camera.near_center.as_dvec3()) + far.w) / scale;
+        let span = (far.truncate().dot(near_center) + far.w) / scale;
         let finite = if scale > 0. && span.is_finite() && span > 0. {
             span as f32
         } else {
             -1.
         };
-        // Use the exact near unit and logarithmic scale supplied to fragment lookup.
-        let [_, near, depth]: [[f32; 4]; 3] = bytemuck::cast(grid.view);
         let mut data = Vec::with_capacity(HEADER + lights.len());
         data.extend([
             near,
@@ -130,7 +131,12 @@ impl ClusterInput {
             }
         }
         debug_assert_eq!(data.len(), HEADER);
-        data.extend(lights.map(|(p, r)| p.extend(r).to_array()));
+        data.extend(lights.map(|(p, r)| {
+            (p.as_dvec3() - origin.as_dvec3())
+                .as_vec3()
+                .extend(r)
+                .to_array()
+        }));
         Ok(Self { prefix, data })
     }
     fn count(&self) -> u32 {

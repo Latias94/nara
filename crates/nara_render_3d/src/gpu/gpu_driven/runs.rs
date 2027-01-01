@@ -133,7 +133,14 @@ impl RunBuffer {
                 .map(|run| [run.command_range.start, run.command_range.len() as u32]),
         );
         let bytes = bytemuck::cast_slice(rows);
-        if slot.as_ref().is_none_or(|b| b.count as usize != rows.len()) {
+        if rows.is_empty() {
+            *slot = None;
+            return;
+        }
+        let buffer = if let Some(buffer) = slot.as_mut().filter(|b| b.count as usize == rows.len())
+        {
+            buffer
+        } else {
             // Retain the allocation across changing run counts, while exposing
             // only the active prefix to arrayLength in the main shader.
             let size = bytes.len() as u64;
@@ -169,14 +176,13 @@ impl RunBuffer {
                     ),
                 ],
             );
-            *slot = Some(Self {
+            slot.insert(Self {
                 table,
                 group,
                 upload: UploadCache::default(),
                 count: rows.len() as u32,
-            });
-        }
-        let buffer = slot.as_mut().unwrap();
+            })
+        };
         buffer.upload.write(context, &buffer.table, bytes);
     }
 
@@ -188,14 +194,34 @@ impl RunBuffer {
         layers: u32,
         max: u32,
     ) {
-        let count = self.count * layers;
-        let x = count.min(max);
+        let Some([x, y]) = dispatch_grid(self.count, layers, max) else {
+            return;
+        };
         pass.set_pipeline(if recover {
-            pipeline.recovery.as_ref().unwrap()
+            let Some(recovery) = &pipeline.recovery else {
+                return;
+            };
+            recovery
         } else {
             &pipeline.main
         });
         pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(x, count.div_ceil(x), 1);
+        pass.dispatch_workgroups(x, y, 1);
     }
+}
+
+fn dispatch_grid(runs: u32, layers: u32, max: u32) -> Option<[u32; 2]> {
+    let count = runs.saturating_mul(layers);
+    if count == 0 || max == 0 {
+        return None;
+    }
+    let x = count.min(max);
+    Some([x, count.div_ceil(x)])
+}
+
+#[test]
+fn empty_runs_skip_dispatch() {
+    assert_eq!(dispatch_grid(0, 2, 64), None);
+    assert_eq!(dispatch_grid(3, 0, 64), None);
+    assert_eq!(dispatch_grid(33, 2, 64), Some([64, 2]));
 }

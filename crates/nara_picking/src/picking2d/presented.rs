@@ -1,13 +1,21 @@
 //! Per-view tile geometry and the painter keys needed to compare it with submitted draws.
-use super::*;
+use super::coverage::{finite_xy_affine, mask_contains_point, placed_affine, projected_affine};
+use super::hierarchy::{Hierarchy, visible_on};
+use super::order::{resolve_order, sprite_order};
+use super::query::in_viewport;
+use super::{Pick2dPolicy, PickTileLayer2d, PickTilemapLayer2d, Pickable2d, RayPickHit2d};
 use nara_asset::tilemap::TilemapMutationLog;
+use nara_core::Vec2;
 use nara_ecs::bevy_ecs::{system::SystemState, world::FromWorld};
 use nara_ecs::{
-    Query, SystemParam,
-    bevy_ecs::entity::{Entities, EntityHashMap},
+    Entity, Query, Resource, SystemParam, With, World, bevy_ecs::entity::EntityHashMap,
 };
+use nara_render_2d::camera::parallax;
+use nara_render_2d::sprite::{PainterHierarchyIndex, PainterOrder, Sprite};
 use nara_render_2d::{camera::parallax::ParallaxScene, mesh2d::Mesh2d};
-use nara_render_frame::{SpritePickPosition2d, WorldCanvasFrame};
+use nara_render_data::{ClipMask2d, RenderLayers};
+use nara_render_frame::{ExtractedView, SpritePickPosition2d, WorldCanvasFrame};
+use nara_scene::spatial::{GlobalRenderOrder2d, GlobalTransform, InheritedVisibility};
 use std::sync::{Mutex, OnceLock};
 
 /// Manual packets can be queried directly before the next input schedule.
@@ -29,10 +37,10 @@ pub(crate) struct FlatFrame {
 #[derive(Default)]
 struct Snapshot {
     tiles: Vec<Tile>,
-    draws: EntityHashMap<(PainterOrder, Hierarchy)>,
+    draws: EntityHashMap<(PainterOrder, PainterPath)>,
 }
 
-type Hierarchy = (u32, Vec<usize>);
+type PainterPath = (u32, Vec<usize>);
 type Placement = Option<parallax::ParallaxPlacement>;
 struct Tile {
     entity: Entity,
@@ -41,7 +49,7 @@ struct Tile {
     pose: Placement,
     masks: Vec<(ClipMask2d, GlobalTransform, Placement)>,
     scene: GlobalRenderOrder2d,
-    hierarchy: Hierarchy,
+    hierarchy: PainterPath,
 }
 
 type Layers<'w, 's> = Query<
@@ -67,9 +75,8 @@ pub(crate) struct TileCapture<'w, 's> {
     tiles: Layers<'w, 's>,
     sprites: Query<'w, 's, (Entity, &'static Sprite, &'static GlobalTransform)>,
     meshes: Query<'w, 's, (Entity, &'static Mesh2d, &'static GlobalTransform), With<Pickable2d>>,
-    hierarchy: super::plugin::PickHierarchy<'w, 's>,
+    hierarchy: super::hierarchy::PickHierarchy<'w, 's>,
     parallax: ParallaxScene<'w, 's>,
-    entities: &'w Entities,
 }
 
 impl FlatFrame {
@@ -82,8 +89,19 @@ impl FlatFrame {
     }
 
     pub(crate) fn freeze(&self, sources: &TileCapture) {
-        self.snapshot
-            .get_or_init(|| sources.capture(&self.view, self.parallax));
+        self.snapshot.get_or_init(|| {
+            let has_parallax = self.parallax && !sources.parallax.is_empty();
+            sources.capture(
+                &self.view,
+                &sources.hierarchy,
+                |_| true,
+                |e, mapping| {
+                    has_parallax
+                        .then(|| sources.parallax.placement(e, mapping))
+                        .flatten()
+                },
+            )
+        });
     }
 
     pub(super) fn observe(&self, world: &World) {
@@ -95,7 +113,20 @@ impl FlatFrame {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Ok(sources) = state.get(world) {
-                self.freeze(&sources);
+                // This cached state predates filters registered between plugin build
+                // and the first schedule. Check live eligibility, hierarchy, and parallax.
+                self.snapshot.get_or_init(|| {
+                    sources.capture(
+                        &self.view,
+                        world,
+                        |entity| crate::enabled_entity(world, entity).is_some(),
+                        |entity, mapping| {
+                            self.parallax
+                                .then(|| parallax::world_placement(world, entity, mapping))
+                                .flatten()
+                        },
+                    )
+                });
             }
         }
     }
@@ -128,8 +159,8 @@ impl FlatFrame {
         in_viewport(&self.view, raster)?;
         let point = self.view.viewport_to_world(raster)?;
         let compare =
-            |(a, order_a, path_a): &(Entity, PainterOrder, &Hierarchy),
-             (b, order_b, path_b): &(Entity, PainterOrder, &Hierarchy)| {
+            |(a, order_a, path_a): &(Entity, PainterOrder, &PainterPath),
+             (b, order_b, path_b): &(Entity, PainterOrder, &PainterPath)| {
                 order_a
                     .compare(order_b)
                     .then_with(|| path_a.cmp(path_b))
@@ -178,61 +209,37 @@ impl FlatFrame {
 }
 
 impl TileCapture<'_, '_> {
-    fn capture(&self, view: &ExtractedView, parallax: bool) -> Snapshot {
+    fn capture(
+        &self,
+        view: &ExtractedView,
+        hierarchy: &impl Hierarchy,
+        enabled: impl Fn(Entity) -> bool,
+        placement: impl Fn(Entity, nara_render_frame::ViewMapping2d) -> Placement,
+    ) -> Snapshot {
         let mut snapshot = Snapshot::default();
         if self.tiles.is_empty() {
             return snapshot;
         }
         let layers = RenderLayers::from(view.view_layers);
         let mapping = view.mapping_2d().expect("flat view");
-        let depth = self.entities.len() as usize;
-        let parent = |e| self.hierarchy.parents.get(e).ok().map(ChildOf::parent);
-        let scene = |e| self.hierarchy.scene_order(e, depth);
-        let has_parallax = parallax && !self.parallax.is_empty();
-        let pose = |e| {
-            has_parallax
-                .then(|| self.parallax.placement(e, mapping))
-                .flatten()
-        };
+        let depth = hierarchy.depth_bound();
+        let parent = |e| hierarchy.parent(e);
+        let scene = |e| hierarchy.scene_order(e);
+        let pose = |e| placement(e, mapping);
         let mut index = PainterHierarchyIndex::default();
-        let mut hierarchy = |e| {
-            let mut path = Vec::new();
-            let root = index.root_with(e, &mut path, depth, parent, |p| {
-                self.hierarchy.children.get(p).ok()
-            });
-            (root, path)
-        };
+        let mut path = |e| hierarchy.path(&mut index, e);
         for (entity, layer, global, visible, mask, link, log) in &self.tiles {
-            if visible.is_some_and(|v| !v.get())
-                || !layers.intersects(mask.copied().unwrap_or_default())
-            {
+            if !enabled(entity) || !visible_on(layers, visible, mask) {
                 continue;
             }
             let Some(layer) = PickTileLayer2d::freeze(layer, link, log) else {
                 continue;
             };
             let mut masks = Vec::new();
-            let mut cursor = Some(entity);
-            for _ in 0..depth {
-                let Some(node) = cursor else { break };
-                if let Ok((clip, group, Some(global))) = self.hierarchy.ancestors.get(node) {
-                    if let Some(clip) = clip {
-                        masks.push((*clip, *global, pose(node)));
-                    }
-                    if let Some(size) = group.and_then(|g| g.clip_rect) {
-                        masks.push((
-                            ClipMask2d {
-                                size,
-                                corner_radius: 0.,
-                                inverted: false,
-                            },
-                            *global,
-                            pose(node),
-                        ));
-                    }
-                }
-                cursor = parent(node);
-            }
+            hierarchy.visit_masks(entity, |node, clip, global| {
+                masks.push((clip, *global, pose(node)));
+                true
+            });
             snapshot.tiles.push(Tile {
                 entity,
                 layer,
@@ -240,13 +247,16 @@ impl TileCapture<'_, '_> {
                 pose: pose(entity),
                 masks,
                 scene: scene(entity),
-                hierarchy: hierarchy(entity),
+                hierarchy: path(entity),
             });
         }
         if snapshot.tiles.is_empty() {
             return snapshot;
         }
         for (entity, sprite, global) in &self.sprites {
+            if !enabled(entity) {
+                continue;
+            }
             let Some(affine) = projected_affine(global) else {
                 continue;
             };
@@ -259,14 +269,18 @@ impl TileCapture<'_, '_> {
                 |_| 0.,
                 |child| {
                     let (e, s, g) = self.sprites.get(parent(child)?).ok()?;
+                    enabled(e).then_some(())?;
                     Some((e, s, placed_affine(finite_xy_affine(g)?, pose(e)), scene(e)))
                 },
             );
             if let Some(order) = order {
-                snapshot.draws.insert(entity, (order, hierarchy(entity)));
+                snapshot.draws.insert(entity, (order, path(entity)));
             }
         }
         for (entity, mesh, global) in &self.meshes {
+            if !enabled(entity) {
+                continue;
+            }
             let Some(affine) = projected_affine(global) else {
                 continue;
             };
@@ -282,7 +296,7 @@ impl TileCapture<'_, '_> {
                 None,
                 0.,
             ) {
-                snapshot.draws.insert(entity, (order, hierarchy(entity)));
+                snapshot.draws.insert(entity, (order, path(entity)));
             }
         }
         snapshot

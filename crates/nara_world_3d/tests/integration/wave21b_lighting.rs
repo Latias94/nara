@@ -222,6 +222,8 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
         water_groups.into_iter().all(|count| count <= baseline),
         "bind groups without water: {baseline}; summer river, winter river, stock water: {water_groups:?}"
     );
+    drop(renderer);
+    prepare_visible_river_after_clearing_extracted_device_state();
 }
 
 #[test]
@@ -576,4 +578,49 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
         "terrain ridge failed to cast a local shadow: only {occluded} pixels darkened"
     );
     renderer.capture("terrain_local_lighting", &shadowed);
+}
+
+fn prepare_visible_river_after_clearing_extracted_device_state() {
+    struct ResetWater(nara_world_3d::WaterFeature3d, Arc<AtomicBool>);
+    impl RenderFeature3d for ResetWater {
+        fn descriptor(&self) -> FeatureDescriptor {
+            self.0.descriptor()
+        }
+        fn extract(&mut self, world: &World, frames: &[&nara_render_core::RenderFramePacket]) {
+            self.0.extract(world, frames);
+            self.0.clear_caches();
+        }
+        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+            self.0.is_active_for_view(view)
+        }
+        fn prepare(
+            &mut self,
+            gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.prepare(gpu, board)?;
+            self.1.store(true, Relaxed);
+            Ok(())
+        }
+    }
+    let mut world = World::new();
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    world.spawn(River3d::default());
+    let prepared = Arc::new(AtomicBool::new(false));
+    let mut renderer = Offscreen::with_features(64, 64, |pass| {
+        pass.register_feature(ResetWater(Default::default(), prepared.clone()));
+    })
+    .without_post_processing();
+    renderer.render(
+        &world,
+        camera,
+        overhead_camera(),
+        CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 24.,
+            near: 0.1,
+            far: 100.,
+        },
+    );
+    assert!(prepared.load(Relaxed));
 }

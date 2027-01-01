@@ -113,27 +113,23 @@ pub(crate) fn step_physics(
         }
         #[cfg(feature = "baryx")]
         WorldInner2d::Baryx(world) => {
-            world.step_physics(
-                changes,
-                (bodies, disabled, area_inputs, drop_throughs),
-                &joints,
-                (
-                    &mut messages,
-                    &mut commands,
-                    &mut scratch.warnings,
-                    scratch.entities,
-                ),
-                (settings.default_mode, dt),
-                #[cfg(feature = "reelback")]
-                time.tick(),
-            );
+            world
+                .step_physics(
+                    changes,
+                    (bodies, disabled, area_inputs, drop_throughs),
+                    &joints,
+                    (
+                        &mut messages,
+                        &mut commands,
+                        &mut scratch.warnings,
+                        scratch.entities,
+                    ),
+                    (settings.default_mode, dt),
+                    #[cfg(feature = "reelback")]
+                    time.tick(),
+                )
+                .map_err(nara_ecs::BevyError::error)?;
         }
-    }
-    #[cfg(feature = "reelback")]
-    if physics.is_networked_baryx() {
-        physics
-            .networked_step_result()
-            .map_err(nara_ecs::BevyError::error)?;
     }
     Ok(())
 }

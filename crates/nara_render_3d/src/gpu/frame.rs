@@ -19,7 +19,7 @@ use crate::render_feature::ShadowProjection;
 
 use super::{
     batch::ViewDraws,
-    clusters::{ClusterGrid, ClusterInput, ClusterLists, GpuClusterLists},
+    clusters::{ClusterInput, ClusterLists, GpuClusterLists, RelativeGrid},
     fog::froxel_lut_entry,
     ibl::{IblBindings, IblRenderer, ProbeBinding},
     lighting::{LightData, ViewLights},
@@ -143,10 +143,10 @@ pub(super) mod probe_capture;
 pub(super) struct FrameData {
     pub(super) surface_upload_bytes: u64,
     buffer: wgpu::Buffer,
-    buffer_residency: GpuAllocationId,
+    pub(super) buffer_residency: GpuAllocationId,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
-    pub(super) irradiance_grids: Vec<(usize, ClusterGrid)>,
+    pub(super) irradiance_grids: Vec<(usize, RelativeGrid)>,
     pub(super) geometry: Option<wgpu::BindGroup>,
     pub(super) wind: WindBindings,
 }
@@ -388,8 +388,7 @@ impl FrameData {
             let local_lights = &lights.data()[lights.directional_count()..];
             let local_shadows = batches.shadows.local.as_ref();
             let settings = scene.views.get(&view.id);
-            let origin =
-                camera.relative_origin(settings.and_then(|settings| settings.camera_position));
+            let origin = batches.cull.origin;
             let key = (
                 origin.to_array().map(f32::to_bits),
                 batches.visibility.layers,
@@ -423,7 +422,7 @@ impl FrameData {
                     view.viewport.physical_height as f32,
                 ],
             };
-            let clip = camera.relative_clip(origin);
+            let clip = batches.cull.clip;
             let temporal = super::scene::prepare_temporal(camera, context, view, extent, settings);
             let jitter = crate::ViewJitter3d::sample(
                 settings.and_then(super::scene::ViewSettings::effective_jitter),
@@ -471,8 +470,8 @@ impl FrameData {
                 && (has_lights || has_probes || has_irradiance))
                 || !scratch.planned.is_empty()
             {
-                let grid = ClusterGrid::new(camera, view.viewport, jitter);
-                data.cluster = grid.view;
+                let grid = RelativeGrid::new(camera, origin, view.viewport, jitter);
+                data.cluster = grid.world_view();
                 let use_gpu = cluster_lists.plan_gpu(
                     context.gpu_context(),
                     local_lights.len(),
@@ -699,11 +698,11 @@ impl FrameData {
     ) -> GpuResult<wgpu::BindGroup> {
         let view = self.view_bindings(id)?;
         let mut entries = ViewEntries::new(view.main.entry(0, &self.buffer));
-        let mut residency = [None; 11];
+        let mut residency = [None; 13];
         let mut cloud_fallback = None;
         if key.lit() {
             let light = lighting.required("missing 3D view lighting")?;
-            residency[10] = view
+            residency[9] = view
                 .lighting
                 .gpu_clusters
                 .as_ref()
@@ -739,7 +738,7 @@ impl FrameData {
         if key.mrt_velocity() {
             let geometry = motion.required("missing opaque motion history")?;
             entries.extend(geometry.entries());
-            residency[9] = Some(geometry.residency());
+            residency[10..13].copy_from_slice(&geometry.residencies());
         }
         if key.shading() {
             residency[2] = fog.1;
@@ -767,7 +766,7 @@ impl FrameData {
                 wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
             ));
         }
-        Ok(self.bind_view(device, pipelines, key, entries, [None; 11]))
+        Ok(self.bind_view(device, pipelines, key, entries, [None; 13]))
     }
 
     fn bind_view<'a>(
@@ -776,7 +775,7 @@ impl FrameData {
         pipelines: &Pipelines,
         key: PbrViewLayoutKey,
         mut entries: ViewEntries<'a>,
-        mut residency: [Option<GpuAllocationId>; 11],
+        mut residency: [Option<GpuAllocationId>; 13],
     ) -> wgpu::BindGroup {
         residency[0] = Some(self.buffer_residency);
         if key.wind_field {

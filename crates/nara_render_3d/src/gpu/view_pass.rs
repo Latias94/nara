@@ -527,11 +527,8 @@ impl Gpu3dPass {
             let eligible = |entity, layers, bounds: Option<nara_core::BoundingSphere>| {
                 frame.composited_views().iter().any(|view| {
                     capture.draws.view(view.id).is_ok_and(|batch| {
-                        batch.visibility.sees_sphere(
-                            entity,
-                            layers,
-                            bounds.map(|sphere| (&batch.frustum, sphere)),
-                        )
+                        batch.visibility.sees(entity, layers)
+                            && bounds.is_none_or(|sphere| batch.cull.intersects_sphere(sphere))
                     })
                 })
             };
@@ -737,6 +734,9 @@ impl RenderViewPass for Gpu3dPass {
         self.extraction_started = true;
         self.target_captures.clear();
         let previous_world = self.scene.instances.world();
+        if !has_views || previous_world.is_some_and(|previous| previous != world.id()) {
+            self.light_clusters.clear_gpu();
+        }
         if previous_world.is_some_and(|previous| !has_views || previous != world.id()) {
             let instances = if previous_world == Some(world.id()) {
                 self.scene.instances.take_history()
@@ -876,6 +876,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn on_removed(&mut self) {
+        self.light_clusters.clear_gpu();
         #[cfg(not(target_family = "wasm"))]
         if let Some(rt) = &mut self.automatic_rt {
             *rt = Default::default();

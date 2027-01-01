@@ -44,6 +44,7 @@ fn ocean_field_covers_matrix_only_cameras_independently_of_view_order() {
     for [a, b] in [views, [views[1], views[0]]] {
         let frame = crate::gpu::test_frame(&world, [a, b, unrelated]);
         feature.extract(&world, &[&frame]);
+        feature.clear_caches();
         for view in frame.views() {
             let mut metadata = ViewMetadata::default();
             feature.publish_view_metadata(view, &mut metadata);
@@ -356,4 +357,101 @@ fn rotated_water_keeps_its_sampling_fingerprint_on_rebase() {
         (content.sources, content.fingerprint)
     };
     assert_eq!(fingerprint(0., 0), fingerprint(8192., 1));
+}
+
+#[test]
+fn exclusion_motion_invalidates_flat_ocean_texels() {
+    use nara_core::{Mat4, ViewMapping3d};
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    world.spawn((
+        Water3d {
+            infinite_ocean: true,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let volume = world
+        .spawn((
+            crate::WaterExclusion3d::default(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+            nara_scene::spatial::Visibility::Visible,
+        ))
+        .id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())],
+    );
+    let mut feature = HydrologyFeature3d::default();
+    let mut probe = |world: &World| {
+        feature.extract(world, &[&frame]);
+        let scope = feature.scopes.values().next().unwrap();
+        (
+            scope.field.sample_mean_water([0.; 3]).is_some(),
+            scope.content.unwrap().fingerprint,
+        )
+    };
+    let dry = probe(&world);
+    assert!(!dry.0);
+    let mut poses = nara_render_data::CameraPresentationPoses::default();
+    poses.insert_pose(volume, nara_core::Affine3A::from_translation(Vec3::X * 8.));
+    world.insert_resource(poses);
+    let wet = probe(&world);
+    assert!(wet.0);
+    assert_ne!(dry.1, wet.1);
+}
+
+#[test]
+fn hydrology_tracks_freeze_across_environment_ticks() {
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    world.spawn((
+        Water3d {
+            size: Vec2::splat(4.),
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(
+            camera,
+            nara_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+        )],
+    );
+    let mut feature = HydrologyFeature3d::default();
+    let mut warm = EnvironmentFrame3d {
+        temperature_c: 10.,
+        ..Default::default()
+    };
+    warm.surface_targets.frost = 1.;
+    world.insert_resource(nara_scene::EnvironmentHistory3d::new(warm));
+    for (tick, temperature_c) in [10., -12., 10.].into_iter().enumerate() {
+        world.insert_resource(nara_app::VirtualTime {
+            elapsed: std::time::Duration::from_secs(tick as u64),
+            ..Default::default()
+        });
+        world
+            .resource_mut::<nara_scene::EnvironmentHistory3d>()
+            .advance_with(
+                EnvironmentFrame3d {
+                    temperature_c,
+                    ..warm
+                },
+                1.,
+            );
+        feature.extract(&world, &[&frame]);
+        let water = feature
+            .scopes
+            .values()
+            .next()
+            .unwrap()
+            .field
+            .sample_mean_water([1.75, 0., 0.])
+            .unwrap();
+        assert_eq!(water.ice_thickness > 0., temperature_c < 0.);
+    }
 }

@@ -108,6 +108,12 @@ impl PhysicsWorld3d {
                 .expect("PhysicsWorld3d::restore_checkpoint failed to restore checkpoint");
         } else {
             #[cfg(all(feature = "rapier", feature = "baryx"))]
+            if let WorldInner3d::Baryx(world) = &self.inner {
+                world
+                    .preflight_plain_checkpoint()
+                    .expect("cannot replace a networked Baryx host with a plain checkpoint");
+            }
+            #[cfg(all(feature = "rapier", feature = "baryx"))]
             match &checkpoint.0 {
                 CheckpointInner3d::Rapier(saved) => {
                     let mut restored = saved.checkpoint_copy();

@@ -35,9 +35,14 @@ use super::common::{self, DeviceState, PacketMailbox, group_cache};
 pub(super) struct GpuVfx {
     pub(super) diagnostics: Option<super::VfxBudgetDiagnostics>,
     pub(super) reactive: ReactiveReplay,
-    gpu: Option<DeviceState<DeviceVfx>>,
     view: ViewInstances,
     bytes: Vec<u8>,
+    device: VfxDeviceState,
+}
+
+#[derive(Default)]
+struct VfxDeviceState {
+    gpu: Option<DeviceState<DeviceVfx>>,
     commands: Vec<DrawCommand>,
     cursor: Option<DrawCursor>,
 }
@@ -96,10 +101,16 @@ impl GpuVfx {
         if common::admit_samples(key.samples, ctx.per_sample_shading).is_err() {
             return Unsupported;
         }
-        if self.gpu.as_ref().is_some_and(|g| g.stale(ctx.device, None)) {
+        if self
+            .device
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.stale(ctx.device, None))
+        {
             self.clear_caches();
         }
         if self
+            .device
             .gpu
             .as_mut()
             .is_some_and(|g| g.value.pipelines.cache.resident(&key, 0).is_some())
@@ -112,7 +123,7 @@ impl GpuVfx {
         if key.admit(ctx.device.into()).is_err() {
             return Unsupported;
         }
-        let gpu = self.gpu.get_or_insert_with(|| {
+        let gpu = self.device.gpu.get_or_insert_with(|| {
             DeviceState::new(
                 ctx.device,
                 DeviceVfx::new(ctx.device, ctx.per_sample_shading, ctx.pipeline_cache),
@@ -126,7 +137,7 @@ impl GpuVfx {
 
     pub(super) fn begin_frame(&mut self) {
         self.abort_frame();
-        if let Some(gpu) = &mut self.gpu {
+        if let Some(gpu) = &mut self.device.gpu {
             let gpu = &mut gpu.value;
             gpu.view_groups.begin_frame();
             gpu.lit_groups.begin_frame();
@@ -135,15 +146,15 @@ impl GpuVfx {
     }
 
     pub(super) fn abort_frame(&mut self) {
-        self.reactive.packets.clear();
-        self.cursor = None;
-        self.commands.clear();
+        self.reactive.device.packets.clear();
+        self.device.cursor = None;
+        self.device.commands.clear();
     }
 
     pub(super) fn clear_caches(&mut self) {
         self.abort_frame();
-        self.gpu = None;
-        self.reactive.views.clear();
+        self.device.gpu = None;
+        self.reactive.device.particles.clear();
     }
 
     /// Prepares depth-ordered effects for the scene's shared transparent pass.
@@ -156,8 +167,8 @@ impl GpuVfx {
         depth: RenderTargetView<'_>,
         depth_residency: Option<nara_render_core::gpu::GpuAllocationId>,
     ) -> Result<Option<&mut dyn SortedTransparency3d>, WgpuRenderError> {
-        self.cursor = None;
-        self.commands.clear();
+        self.device.cursor = None;
+        self.device.commands.clear();
         let lighting = view.scene_lighting_group.zip(view.scene_lighting_layout);
         let EffectView3d {
             view,
@@ -187,13 +198,14 @@ impl GpuVfx {
             return Ok(None);
         }
         if self
+            .device
             .gpu
             .as_ref()
             .is_some_and(|gpu| gpu.stale(context.device, epoch))
         {
             self.clear_caches();
         }
-        if self.gpu.is_none() {
+        if self.device.gpu.is_none() {
             let style = &scene.styles[self.view.items[0].style];
             let key = PipelineKey::for_style(
                 style,
@@ -206,7 +218,7 @@ impl GpuVfx {
                 key.mask().admit(context.gpu_context().into())?;
             }
         }
-        let gpu = self.gpu.get_or_insert_with(|| {
+        let gpu = self.device.gpu.get_or_insert_with(|| {
             DeviceState::new(
                 context.device,
                 DeviceVfx::new(context.device, per_sample, context.pipeline_cache()),
@@ -248,17 +260,17 @@ impl GpuVfx {
                 residency: [Some(buffer_alloc), depth_residency],
             },
             &self.view,
-            &mut self.commands,
+            &mut self.device.commands,
             frame,
         );
         if let Err(error) = commands {
-            self.commands.clear();
+            self.device.commands.clear();
             return Err(error);
         }
 
-        if self.commands.iter().any(|c| c.mask.is_some()) {
+        if self.device.commands.iter().any(|c| c.mask.is_some()) {
             let mut commands = Vec::new();
-            for c in &self.commands {
+            for c in &self.device.commands {
                 if let Some(pipeline) = &c.mask {
                     commands.push(DrawCommand {
                         scene: None,
@@ -271,7 +283,7 @@ impl GpuVfx {
                     });
                 }
             }
-            self.reactive.packets.insert(
+            self.reactive.device.packets.insert(
                 view.id,
                 MaskPacket {
                     group: view_group.clone(),
@@ -281,7 +293,7 @@ impl GpuVfx {
                 },
             );
         }
-        self.cursor = Some(DrawCursor {
+        self.device.cursor = Some(DrawCursor {
             group: view_group,
             buffer,
             next_item: 0,
@@ -304,7 +316,9 @@ impl SortedTransparency3d for GpuVfx {
     }
 
     fn draw_before(&mut self, pass: &mut wgpu::RenderPass<'_>, depth: f32) -> usize {
-        let cursor = self.cursor.as_mut().expect("prepared transparency draws");
+        let Some(cursor) = self.device.cursor.as_mut() else {
+            return 0;
+        };
         let end = cursor.next_item
             + self.view.items[cursor.next_item..].partition_point(|item| item.depth > depth);
         if end == cursor.next_item {
@@ -319,7 +333,7 @@ impl SortedTransparency3d for GpuVfx {
         );
         let mut draws = 0;
         while cursor.next_item < end {
-            let command = &self.commands[cursor.next_command];
+            let command = &self.device.commands[cursor.next_command];
             pass.set_bind_group(0, command.scene.as_ref().unwrap_or(&cursor.group), &[]);
             let command_end = end.min(command.instances.end as usize);
             draws += command.draw(pass, cursor.next_item as u32..command_end as u32);
@@ -560,9 +574,14 @@ struct MaskPacket {
 }
 #[derive(Clone, Default)]
 pub(super) struct ReactiveReplay {
+    views: std::collections::HashSet<nara_render_core::RenderViewId>,
+    device: ReplayPackets,
+}
+
+#[derive(Clone, Default)]
+struct ReplayPackets {
     particles: gpu_particles::MaskPackets,
     packets: Arc<PacketMailbox<nara_render_core::RenderViewId, MaskPacket>>,
-    views: std::collections::HashSet<nara_render_core::RenderViewId>,
 }
 impl nara_render_3d::RenderFeature3d for ReactiveReplay {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
@@ -603,9 +622,8 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         }
     }
     fn clear_caches(&mut self) {
-        self.views.clear();
-        self.packets.clear();
-        self.particles.clear();
+        self.device.packets.clear();
+        self.device.particles.clear();
     }
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.views.contains(&view.id)
@@ -617,7 +635,7 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         view: &nara_render_3d::RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
         if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
-            context.record_draw_calls(self.particles.count(&view.view.id));
+            context.record_draw_calls(self.device.particles.count(&view.view.id));
         }
         Ok(())
     }
@@ -630,7 +648,7 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
         if output != nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
             return Ok(());
         }
-        if let Some(packet) = self.packets.remove(&view.view.id) {
+        if let Some(packet) = self.device.packets.remove(&view.view.id) {
             pass.set_vertex_buffer(
                 0,
                 packet
@@ -642,7 +660,7 @@ impl nara_render_3d::RenderFeature3d for ReactiveReplay {
                 command.draw(pass, command.instances.clone());
             }
         }
-        if let Some(draws) = self.particles.remove(&view.view.id) {
+        if let Some(draws) = self.device.particles.remove(&view.view.id) {
             for draw in draws {
                 draw.replay(pass);
             }

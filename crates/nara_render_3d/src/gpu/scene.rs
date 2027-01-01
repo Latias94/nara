@@ -794,7 +794,7 @@ impl SceneWorld {
             let &id = target.view_order.get(index)?;
             let view = draws.view(id).ok()?;
             view.needs_lighting()
-                .then_some((view.visibility.layers, view.frustum))
+                .then_some((view.visibility.layers, view.cull))
         });
         let views = lit_views.iter().enumerate().filter_map(|(index, view)| {
             view.map(|(layers, frustum)| (1 << index, layers, frustum))

@@ -59,7 +59,32 @@ impl PreparedShape3d {
     }
 }
 
+pub(crate) fn query_distance(a: Vec3, b: Vec3) -> Option<f32> {
+    let distance = a.as_dvec3().distance(b.as_dvec3()) as f32;
+    distance.is_finite().then_some(distance)
+}
+
+pub(crate) fn ray_rank(
+    hit: &RayHit3d,
+    order: nara_scene::EntityOrderKey,
+    part: u32,
+) -> nara_physics::HitRank<(nara_scene::EntityOrderKey, Entity)> {
+    nara_physics::HitRank {
+        distance: hit.distance,
+        quality: hit.normal.dot(Vec3::Y),
+        order: (order, hit.entity),
+        part,
+    }
+}
+
 impl PhysicsWorld3d {
+    /// Compare hits from separate rays by distance, then by most upward-facing normal,
+    /// committed entity order, and finally the local entity handle.
+    pub fn compare_ray_hits(&self, a: &RayHit3d, b: &RayHit3d) -> core::cmp::Ordering {
+        let rank = |hit: &RayHit3d| ray_rank(hit, self.entity_order(hit.entity), 0);
+        rank(a).compare(&rank(b))
+    }
+
     /// Borrow the committed Baryx scene for Afterpose foot planting and environment probes.
     /// Returns None when the active backend is Rapier. An unsynchronized view is an error.
     #[cfg(feature = "baryx-afterpose")]
@@ -126,7 +151,7 @@ impl PhysicsWorld3d {
 
     /// Casts a solid ray. The direction is normalized so `max_distance` uses scene units.
     ///
-    /// A ray starting inside a solid collider hits at distance zero. Ties prefer the lowest entity UUID.
+    /// A ray starting inside a solid collider hits at distance zero. Ties follow [`Self::compare_ray_hits`].
     pub fn cast_ray(
         &self,
         origin: Vec3,
@@ -475,12 +500,7 @@ mod rapier_query {
                     .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
                     .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
                     .min_by(nara_physics::HitRank::by(|h: &RayHit3d| {
-                        nara_physics::HitRank {
-                            distance: h.distance,
-                            quality: h.normal.dot(Vec3::Y),
-                            order: (self.entity_order(h.entity), h.entity),
-                            part: 0,
-                        }
+                        super::ray_rank(h, self.entity_order(h.entity), 0)
                     }))
             }))
         }
@@ -501,12 +521,7 @@ mod rapier_query {
                     .collect()
             });
             hits.sort_unstable_by(nara_physics::HitRank::by(|h: &RayHit3d| {
-                nara_physics::HitRank {
-                    distance: h.distance,
-                    quality: h.normal.dot(Vec3::Y),
-                    order: (self.entity_order(h.entity), h.entity),
-                    part: 0,
-                }
+                super::ray_rank(h, self.entity_order(h.entity), 0)
             }));
             Ok(hits)
         }
@@ -554,14 +569,17 @@ mod rapier_query {
                 Some(PointProjection3d {
                     entity: self.collider_entity(handle)?,
                     point: projected,
-                    distance: point.distance(projected),
+                    distance: super::query_distance(point, projected)?,
                     is_inside: projection.is_inside,
                 })
             };
             let nearest = make_hit(handle, projection)?;
             let margin = Vector::splat(nearest.distance.next_up().min(f32::MAX));
             let candidates = query
-                .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
+                .intersect_aabb_conservative(Aabb::new(
+                    (origin - margin).max(Vector::splat(-f32::MAX)),
+                    (origin + margin).min(Vector::splat(f32::MAX)),
+                ))
                 .filter(|(candidate, _)| *candidate != handle)
                 .filter_map(|(candidate, collider)| {
                     make_hit(
@@ -842,4 +860,60 @@ pub(crate) fn validate_aabb_bounds(min: Vec3, max: Vec3) -> Result<(), PhysicsEr
     } else {
         Err(PhysicsError3d::InvalidQueryBounds)
     }
+}
+
+#[test]
+fn projection_distance_widens_before_subtracting_and_squaring() {
+    assert_eq!(query_distance(Vec3::X * 1e30, Vec3::ZERO), Some(1e30));
+    assert_eq!(
+        query_distance(Vec3::X * f32::MAX, Vec3::NEG_X * f32::MAX),
+        None
+    );
+}
+
+#[test]
+fn ray_comparison_ranks_distance_then_upward_normal_then_entity() {
+    let mut ecs = nara_ecs::World::new();
+    let [a, b] = std::array::from_fn(|_| ecs.spawn_empty().id());
+    let check = |backend| {
+        let world = PhysicsWorld3d::with_backend(backend);
+        let hit = RayHit3d {
+            entity: a.min(b),
+            distance: 1.,
+            normal: Vec3::X,
+            point: Vec3::ZERO,
+        };
+        let other = RayHit3d {
+            entity: a.max(b),
+            ..hit
+        };
+        assert!(world.compare_ray_hits(&hit, &other).is_lt());
+        assert!(
+            world
+                .compare_ray_hits(
+                    &hit,
+                    &RayHit3d {
+                        normal: Vec3::Y,
+                        ..other
+                    }
+                )
+                .is_gt()
+        );
+        assert!(
+            world
+                .compare_ray_hits(
+                    &hit,
+                    &RayHit3d {
+                        distance: 2.,
+                        normal: Vec3::Y,
+                        ..other
+                    }
+                )
+                .is_lt()
+        );
+    };
+    #[cfg(feature = "baryx")]
+    check(crate::PhysicsBackend::Baryx);
+    #[cfg(feature = "rapier")]
+    check(crate::PhysicsBackend::Rapier);
 }

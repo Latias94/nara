@@ -1,3 +1,4 @@
+import package::frustum::{outside_frustum, too_small_on_screen};
 import package::run_scan::{batch_meta, scan, inclusive_scan};
 
 struct ShadowCullParams {
@@ -56,61 +57,6 @@ struct ShadowDrawTemplate {
 @group(0) @binding(5) var<storage, read_write> indirect: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> draw_slots: array<vec4u>;
 
-fn row(matrix: mat4x4f, index: u32) -> vec4f {
-    return vec4f(matrix[0][index], matrix[1][index], matrix[2][index], matrix[3][index]);
-}
-
-fn outside_frustum(minimum: vec3f, maximum: vec3f, matrix: mat4x4f) -> bool {
-    let col_x = row(matrix, 0u);
-    let col_y = row(matrix, 1u);
-    let col_z = row(matrix, 2u);
-    let col_w = row(matrix, 3u);
-    let planes = array(col_w + col_x, col_w - col_x, col_w + col_y, col_w - col_y, col_z, col_w - col_z);
-    let center = minimum * 0.5 + maximum * 0.5;
-    let half_size = maximum * 0.5 - minimum * 0.5;
-    let sphere_radius = length(half_size);
-    for (var plane_index = 0u; plane_index < 6u; plane_index++) {
-        let plane = planes[plane_index];
-        let normal = plane.xyz;
-        let distance = dot(normal, center) + plane.w;
-        let tolerance = 1e-6 * (dot(abs(normal), abs(center) + half_size) + abs(plane.w) + 1.0);
-        if distance + sphere_radius * length(normal) < -tolerance { return true; }
-        if distance + dot(abs(normal), half_size) < -tolerance { return true; }
-    }
-    return false;
-}
-
-fn too_small_in_shadow(minimum: vec3f, maximum: vec3f, matrix: mat4x4f, resolution: vec2f, min_texels: f32) -> bool {
-    if min_texels <= 0.0 {
-        return false;
-    }
-    let row3 = row(matrix, 3u);
-    if dot(row3.xyz, row3.xyz) <= 1e-12 {
-        let w = abs(row3.w);
-        if !(w > 1e-5) {
-            return false;
-        }
-        let half = maximum * 0.5 - minimum * 0.5;
-        let tx_x = dot(abs(row(matrix, 0u).xyz), half) * resolution.x / w;
-        let tx_y = dot(abs(row(matrix, 1u).xyz), half) * resolution.y / w;
-        return max(tx_x, tx_y) < min_texels;
-    }
-    var ndc_min = vec2f(1e30);
-    var ndc_max = vec2f(-1e30);
-    for (var corner_index = 0u; corner_index < 8u; corner_index++) {
-        let corner = select(minimum, maximum, (vec3u(corner_index) & vec3u(1u, 2u, 4u)) != vec3u(0u));
-        let clip_pos = matrix * vec4f(corner, 1.0);
-        if !(clip_pos.w > 1e-5) {
-            return false;
-        }
-        let ndc = clip_pos.xy / clip_pos.w;
-        ndc_min = min(ndc_min, ndc);
-        ndc_max = max(ndc_max, ndc);
-    }
-    let span = (ndc_max - ndc_min) * 0.5 * resolution;
-    return max(span.x, span.y) < min_texels;
-}
-
 @compute @workgroup_size(64)
 fn clear_shadow_args(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) wg: vec3u) {
     let flat_cmd = id.x + id.y * wg.x * 64u;
@@ -155,7 +101,7 @@ fn cull_shadow(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups
         let rel_min = (aabb.minimum - padding) - layer.origin;
         let rel_max = (aabb.maximum + padding) - layer.origin;
         if outside_frustum(rel_min, rel_max, layer.clip)
-            || too_small_in_shadow(rel_min, rel_max, layer.clip, layer.resolution, layer.min_texels)
+            || too_small_on_screen(rel_min, rel_max, layer.clip, layer.resolution, layer.min_texels)
         {
             continue;
         }
