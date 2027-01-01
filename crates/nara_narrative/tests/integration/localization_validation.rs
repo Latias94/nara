@@ -1,5 +1,3 @@
-#![cfg(feature = "localization")]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_content::loc::{

@@ -3,9 +3,7 @@ use super::*;
 fn prepare_noisy_run(root: &Path) -> std::path::PathBuf {
     project(root, "");
     let cargo = root.join(format!("cargo-probe{}", std::env::consts::EXE_SUFFIX));
-    let source = root.join("run_probe.rs");
-    fs::write(&source, include_str!("../../fixtures/run_probe.rs")).unwrap();
-    compile_fixture(root, &source, &cargo);
+    install_probe(&cargo);
     cargo
 }
 

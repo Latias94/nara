@@ -12,11 +12,14 @@ mod authored_hot_reload;
 #[cfg(feature = "baozi-importer")]
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod baozi_delivery;
+#[cfg(all(feature = "2d", not(feature = "3d")))]
+mod cook_2d;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod delivery_material_uv;
 #[cfg(unix)]
 mod external_companions;
 mod external_validation;
+mod gameplay_delivery;
 #[cfg(feature = "baozi-importer")]
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod geometry_cook;
@@ -32,7 +35,11 @@ mod import_cache_sharing;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod mobile_textures;
 #[cfg(any(feature = "2d", feature = "3d"))]
+mod nav_delivery;
+#[cfg(any(feature = "2d", feature = "3d"))]
 mod preview_dependencies;
+#[cfg(feature = "spine2d")]
+mod spine2d_hot_reload;
 #[cfg(all(
     feature = "delivery",
     any(target_os = "linux", target_os = "macos", windows)

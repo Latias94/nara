@@ -17,7 +17,9 @@ use nara_project::workflow::{
     AuthoringSession, ProjectTrust, diagnostics::Diagnostic, external_importers,
     inspect::inspect_asset,
 };
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
+
+use super::stub::Stub;
 
 const ID: &str = "0193a100-1111-7000-8000-000000000001";
 const ID_B: &str = "0193a100-1111-7000-8000-000000000002";
@@ -101,27 +103,9 @@ fn calls(root: &Path) -> usize {
     paths.lines().count()
 }
 
-fn compile_with_cfgs(root: &Path, executable: &Path, cfgs: &[&str]) {
-    let mut cmd = Command::new("rustc");
-    cmd.args([
-        "--edition=2024",
-        "--check-cfg=cfg(tool_v2)",
-        "tests/integration/external_tools/helper.rs",
-    ]);
-    for cfg in cfgs {
-        cmd.args(["--cfg", cfg]);
-    }
-    let result = cmd.arg("-o").arg(root.join(executable)).output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-
-fn compile(root: &Path, spec: &ExternalToolSpec) {
-    compile_with_cfgs(root, &spec.executable, &[]);
-}
+const SOURCE: &str = include_str!("external_tools/helper.rs");
+static V1: Stub = Stub::new(SOURCE, &["--check-cfg=cfg(tool_v2)"]);
+static V2: Stub = Stub::new(SOURCE, &["--check-cfg=cfg(tool_v2)", "--cfg", "tool_v2"]);
 
 fn project(root: &Path) -> ExternalToolSpec {
     let spec = spec(root);
@@ -177,7 +161,7 @@ fn untrusted_and_metadata_only_inspection_never_spawn_helper() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     // Untrusted cook never spawns.
     assert!(cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).is_err());
@@ -208,7 +192,7 @@ fn binary_digest_mismatch_rejects_before_spawn_and_binary_swap_invalidates_nic1(
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     let actual_v1 = blake3::hash(&fs::read(root.join(&spec.executable)).unwrap())
         .to_hex()
@@ -271,7 +255,7 @@ fn binary_digest_mismatch_rejects_before_spawn_and_binary_swap_invalidates_nic1(
     assert!(snapshot_path.is_file());
     assert_eq!(pinned_bridge.binary_blake3(), actual_v1);
 
-    compile_with_cfgs(root, &spec.executable, &["tool_v2"]);
+    V2.install(root.join(&spec.executable));
     let actual_v2 = blake3::hash(&fs::read(root.join(&spec.executable)).unwrap())
         .to_hex()
         .to_string();
@@ -311,14 +295,14 @@ fn executable_link_traversal_is_rejected_before_registration() {
     let mut spec = project(root);
     fs::create_dir(root.join("real_bin")).unwrap();
     let real_exe = Path::new("real_bin").join(format!("helper{}", std::env::consts::EXE_SUFFIX));
-    compile_with_cfgs(root, &real_exe, &[]);
+    V1.install(root.join(&real_exe));
 
     // Create a linked directory (symlink on Unix; NTFS junction on Windows — no admin required).
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("real_bin"), root.join("linked_bin")).unwrap();
     #[cfg(windows)]
     {
-        let status = Command::new("cmd")
+        let status = std::process::Command::new("cmd")
             .current_dir(root)
             .args(["/d", "/c", "mklink", "/J", "linked_bin", "real_bin"])
             .output()
@@ -383,7 +367,7 @@ fn builtin_kinds_namespaced_customs_and_corrupt_builtin_rejection_without_nic1_p
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     // 1. Corrupt built-in `image` (NIMG) is rejected BEFORE NIC1 publication!
     fs::create_dir_all(root.join("outputs")).unwrap();
@@ -535,7 +519,7 @@ fn product_dependencies_cycles_missing_subproducts_and_compression_hints() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     let id_a: AssetId = ID.parse().unwrap();
     let id_b: AssetId = ID_B.parse().unwrap();
@@ -811,7 +795,7 @@ fn companion_escape_rejected_and_mid_run_mutation_prevents_nic1_caching() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     fs::write(root.join("outside.txt"), b"secret").unwrap();
     fs::write(root.join("assets/words.bin"), b"initial").unwrap();
@@ -897,7 +881,7 @@ fn check_safe_fixes_inspect_asset_and_trusted_metadata_only_never_spawn_external
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     // Add a regular raw asset alongside the external-importer asset.
     fs::write(root.join("assets/readme.txt"), b"hello").unwrap();
@@ -970,7 +954,7 @@ fn cook_receipt_freshness_detects_external_tool_binary_and_manifest_config_chang
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
     let assets_dir = root.join("assets");
 
     let first = cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();
@@ -994,7 +978,7 @@ fn cook_receipt_freshness_detects_external_tool_binary_and_manifest_config_chang
     );
 
     // 1. Replacing the tool binary invalidates both receipt verifiers with RecookRequired.
-    compile_with_cfgs(root, &spec.executable, &["tool_v2"]);
+    V2.install(root.join(&spec.executable));
     assert!(matches!(
         verify_bake_archive(root, &assets_dir),
         Err(DeliveryError::RecookRequired(_))
@@ -1034,7 +1018,7 @@ fn companion_zero_sleep_same_size_and_meta_mutations_prevent_nic1_caching() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     fs::write(root.join("assets/words.bin"), b"initial").unwrap();
     fs::write(
@@ -1092,7 +1076,7 @@ fn embedded_self_loop_and_intra_bundle_cycle_from_external_tool_are_rejected_bef
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
 
     let id: AssetId = ID.parse().unwrap();
     let sub = AssetProductRef::named(id, "sub").unwrap();
@@ -1208,7 +1192,7 @@ fn real_tool_cooks_caches_invalidates_and_cancels() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
     fs::write(root.join("assets/words.bin"), b"alpha").unwrap();
     fs::write(
         root.join("assets/words.bin.meta"),
@@ -1305,7 +1289,7 @@ fn real_tool_rejects_invalid_or_stale_build_identity_before_collecting_products(
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
     let actual_digest = blake3::hash(&fs::read(root.join(&spec.executable)).unwrap())
         .to_hex()
         .to_string();
@@ -1343,7 +1327,7 @@ fn real_tool_bounds_pipes_reaps_and_confines_products() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut spec = project(root);
-    compile(root, &spec);
+    V1.install(root.join(&spec.executable));
     let meta = AssetMeta::from_ron(format!(
         r#"AssetMeta(id:"{ID}",importer:"studio.dialogue",settings:"{}")"#,
         "x".repeat(55_000)

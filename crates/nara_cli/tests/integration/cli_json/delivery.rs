@@ -218,9 +218,10 @@ pub(super) fn exercise_trusted_delivery() {
     .unwrap();
     let game = root.join("src/bin/game.rs");
     fs::write(&game, "fn main() { let inspection_warning = 42; }").unwrap();
+    let target = FixtureTarget::new("cli-trusted-delivery");
     let run = |options: &[&str]| {
         cli(root)
-            .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
+            .env("CARGO_TARGET_DIR", target.as_ref())
             .args(options)
             .bounded_output()
     };
@@ -389,7 +390,7 @@ pub(super) fn exercise_trusted_delivery() {
     ] {
         let output = Process::backpressure(
             cli(root)
-                .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
+                .env("CARGO_TARGET_DIR", target.as_ref())
                 .env("NARA_TEST_NOISY_SCHEMA", "1")
                 .args(args),
         )
@@ -403,7 +404,12 @@ pub(super) fn exercise_trusted_delivery() {
         "compile_error!(\"delivery compiler marker\"); fn main() {}",
     )
     .unwrap();
-    let failed = run(&["export", "--trusted", "--out", "failed-dist", "--json"]);
+    // Force Cargo to compile the edited source even on filesystems with coarse timestamps.
+    let failed_target = FixtureTarget::new("cli-failed-delivery");
+    let failed = cli(root)
+        .env("CARGO_TARGET_DIR", failed_target.as_ref())
+        .args(["export", "--trusted", "--out", "failed-dist", "--json"])
+        .bounded_output();
     let report = payload(&failed, false);
     assert_eq!(report["ok"], false);
     assert!(String::from_utf8_lossy(&failed.stderr).contains("delivery compiler marker"));

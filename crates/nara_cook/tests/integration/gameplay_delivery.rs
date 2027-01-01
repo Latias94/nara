@@ -1,8 +1,3 @@
-#![cfg(all(
-    feature = "delivery",
-    any(target_os = "linux", target_os = "macos", windows)
-))]
-
 use nara_asset::{
     AssetMeta, AssetProductRef, GAMEPLAY_IMPORTER, ImportedBundle, ImporterRegistry, NpakEntryKind,
     RAW_IMPORTER, cook::hash,

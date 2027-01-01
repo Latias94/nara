@@ -1,5 +1,3 @@
-#![cfg(feature = "font")]
-
 use nara_asset_formats::font::{FontContainer, FontFaceError, MAX_FONT_CONTAINER_BYTES};
 
 #[test]

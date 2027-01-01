@@ -1,7 +1,7 @@
 //! A Cargo stand-in that reports either a missing game or itself as the built game.
 use std::{env, process::ExitCode};
 
-fn main() -> ExitCode {
+pub(super) fn main() -> ExitCode {
     let root = env::current_dir().unwrap();
     let line = "build-log ".repeat(512);
     for _ in 0..512 {

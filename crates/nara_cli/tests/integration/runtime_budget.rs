@@ -1089,20 +1089,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
         std::env::consts::EXE_SUFFIX
     );
     fs::create_dir(root.join("tools with spaces")).unwrap();
-    let source = root.join("budget_probe.rs");
-    fs::write(&source, include_str!("../fixtures/budget_probe.rs")).unwrap();
-    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let compiled = Command::new(compiler)
-        .args(["--edition=2024", "-o"])
-        .arg(root.join(&helper_path))
-        .arg(source)
-        .output()
-        .unwrap();
-    assert!(
-        compiled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
+    super::install_probe(root.join(&helper_path));
 
     let report = verify(root, &["budget", "--helper", &helper_path], 3);
     assert_eq!(
@@ -1296,21 +1283,7 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
     fs::write(root.join("capture-report.json"), capture.to_string()).unwrap();
 
     let helper = format!("verify-probe{}", std::env::consts::EXE_SUFFIX);
-    let source = root.join("verify_probe.rs");
-    fs::write(&source, include_str!("../fixtures/verify_probe.rs")).unwrap();
-    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let compiled = Command::new(compiler)
-        .env("SHOT_TEST_VERSION", env!("CARGO_PKG_VERSION"))
-        .args(["--edition=2024", "-o"])
-        .arg(root.join(&helper))
-        .arg(source)
-        .output()
-        .unwrap();
-    assert!(
-        compiled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
+    super::install_probe(root.join(&helper));
 
     let report = verify(
         root,

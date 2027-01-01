@@ -8,7 +8,7 @@ use std::{
 use nara_input::replay::REPLAY_REPORT_SCHEMA_VERSION;
 use serde_json::{Value, json};
 
-use nara_cook::test_fixtures::fixture_target;
+use nara_cook::test_fixtures::FixtureTarget;
 
 fn log() -> Value {
     let ticks: Vec<_> = (1..=4)
@@ -386,10 +386,10 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
     )
     .unwrap();
     write_log(root, "expected.json", &log());
-    let target = fixture_target("replay-native");
+    let target = FixtureTarget::new("replay-native");
     let fixture_cli = || {
         let mut command = cli(root);
-        command.env("CARGO_TARGET_DIR", &target);
+        command.env("CARGO_TARGET_DIR", target.as_ref());
         command
     };
     // Both commands see the caller's baseline even when the project contains a decoy.
@@ -692,8 +692,9 @@ fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() 
     )
     .unwrap();
     fs::copy(workspace.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
-    let host = build_wasm_fixture(root, &[]);
-    let guest = build_wasm_fixture(root, &["--target", target]);
+    let builds = FixtureTarget::new("replay-wasm");
+    let host = build_wasm_fixture(root, builds.as_ref(), &[]);
+    let guest = build_wasm_fixture(root, builds.as_ref(), &["--target", target]);
     let ticks: Vec<_> = (1..=75).map(|tick| json!({
         "tick": tick, "delta": {"secs": 0, "nanos": 16_666_667}, "digest": vec![0; 32],
         "actions": {"held": if tick == 40 { vec![json!([0, "push", "gameplay", {"Button": true}])] } else { vec![] }, "edges": []},
@@ -860,10 +861,10 @@ fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() 
     assert_eq!(causal["divergence"]["tick"], 40);
 }
 
-fn build_wasm_fixture(root: &Path, args: &[&str]) -> PathBuf {
+fn build_wasm_fixture(root: &Path, target_dir: &Path, args: &[&str]) -> PathBuf {
     let output = Command::new(env!("CARGO"))
         .current_dir(root)
-        .env("CARGO_TARGET_DIR", fixture_target("replay-wasm"))
+        .env("CARGO_TARGET_DIR", target_dir)
         .args(["build", "--message-format=json-render-diagnostics"])
         .args(args)
         .output()

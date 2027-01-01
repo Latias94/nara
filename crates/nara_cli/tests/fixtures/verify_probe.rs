@@ -1,6 +1,6 @@
 use std::{env, fs, path::Path};
 
-fn main() {
+pub(super) fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args == ["--version"] {
         println!("nara-shot {}", env!("SHOT_TEST_VERSION"));

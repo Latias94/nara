@@ -1,8 +1,3 @@
-#![cfg(all(
-    any(feature = "2d", feature = "3d"),
-    any(target_os = "linux", target_os = "macos", windows)
-))]
-
 use std::{fs, sync::Arc};
 
 use nara_app::App;
