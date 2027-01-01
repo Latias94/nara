@@ -15,6 +15,8 @@ mod ink;
 mod mesh;
 mod passes;
 mod style;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 use cache::PipelineCache;
 use frame::{CapturedDraw, GpuPointLight, ToonDrawRecord};
@@ -23,9 +25,10 @@ use nara::{
     prelude::*,
     render_core::{ExtractedView, RenderFramePacket, RenderViewId, graph::PassId},
     render_wgpu::{
-        GpuMesh, GpuMeshCache, GraphResourceKey, PooledTextureDescriptor, RenderPassContext,
-        RenderViewPass, ViewGraph, ViewPassResources, ViewStepId, WgpuRenderError,
-        mesh_asset::MeshKey, post_process::BindingCache, wgpu,
+        GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GraphResourceKey, GraphTextureHandle,
+        PooledTextureDescriptor, RenderPassContext, RenderViewPass, ViewGraph, ViewPassResources,
+        ViewStepId, WgpuRenderError, mesh_asset::MeshKey, post_process::BindingCache,
+        premultiplied_clear_color, wgpu,
     },
 };
 use std::collections::HashMap;
@@ -41,9 +44,46 @@ const STEP_OUTLINE: ViewStepId = ViewStepId::new("outline");
 
 pub(crate) const SHADOW_MAP_SIZE: u32 = 2048;
 
+struct ViewLoads {
+    sky: wgpu::LoadOp<wgpu::Color>,
+    preserve_aux: bool,
+}
+
+fn view_loads(load: ViewLoadOp, viewport: ViewportRect, extent: Extent2d) -> ViewLoads {
+    // A full-raster clear has no seed producer. Load still reads color even at full extent.
+    let full = Some(viewport) == ViewportRect::from_extent(extent);
+    let sky = match load {
+        ViewLoadOp::Load => wgpu::LoadOp::Load,
+        ViewLoadOp::ClearViewport(_) if !full => wgpu::LoadOp::Load,
+        ViewLoadOp::Clear(color) | ViewLoadOp::ClearViewport(color) => {
+            wgpu::LoadOp::Clear(premultiplied_clear_color(color))
+        }
+    };
+    ViewLoads {
+        sky,
+        preserve_aux: !full && load.preserves_outside(),
+    }
+}
+
+fn shared_attachment(
+    graph: &mut ViewGraph<'_>,
+    label: &'static str,
+    key: GraphResourceKey,
+    descriptor: PooledTextureDescriptor,
+    preserve: bool,
+) -> Result<(GraphTextureHandle, Option<GraphTextureHandle>), WgpuRenderError> {
+    let (prior, first) = graph.shared_transient(label, key, descriptor)?;
+    Ok(if first {
+        (prior, None)
+    } else {
+        (graph.next_version(prior), preserve.then_some(prior))
+    })
+}
+
 /// Multi-pass L4 Production Toon RenderViewPass.
 #[derive(Default)]
 pub struct ToonShrinePipeline {
+    last_epoch: Option<GpuEpoch>,
     draws: Vec<CapturedDraw>,
     point_lights: Vec<GpuPointLight>,
     settings: ToonSettings,
@@ -70,6 +110,14 @@ impl ToonShrinePipeline {
 }
 
 impl RenderViewPass for ToonShrinePipeline {
+    fn prepare_device(&mut self, gpu: &GpuContext) {
+        let current = gpu.epoch();
+        if self.last_epoch.is_some_and(|previous| previous != current) {
+            self.clear_caches();
+        }
+        self.last_epoch = Some(current);
+    }
+
     fn needs_hdr(&self) -> bool {
         true
     }
@@ -115,7 +163,8 @@ impl RenderViewPass for ToonShrinePipeline {
 
         let prior_scene = graph.scene_color();
         let sky_color = graph.next_version(prior_scene);
-        let sky_input = view.load.preserves_outside().then_some(prior_scene);
+        let loads = view_loads(view.load, view.viewport, extent);
+        let sky_input = matches!(loads.sky, wgpu::LoadOp::Load).then_some(prior_scene);
         graph.add_pass(
             PassId("toon.sky_dome"),
             STEP_SKY,
@@ -127,37 +176,49 @@ impl RenderViewPass for ToonShrinePipeline {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ..PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Depth32Float)
         };
-        let depth = if graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL) {
-            let (id, first) =
-                graph.shared_transient(Render3dShared::DEPTH_LABEL, DEPTH, depth_desc)?;
-            if first { id } else { graph.next_version(id) }
-        } else {
-            graph.transient(DEPTH, depth_desc)
-        };
+        let (depth, prior_depth) =
+            if graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL) {
+                shared_attachment(
+                    graph,
+                    Render3dShared::DEPTH_LABEL,
+                    DEPTH,
+                    depth_desc,
+                    loads.preserve_aux,
+                )?
+            } else {
+                (graph.transient(DEPTH, depth_desc), None)
+            };
 
         let cel_color = graph.next_version(sky_color);
         let mut cel_writes = [cel_color, depth, depth];
-        let mut cel_write_count = 2;
-        if graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL) {
+        let with_normals = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
+        let prior_normal = if with_normals {
             let normal_desc =
                 PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
-            let (id, first) =
-                graph.shared_transient(Render3dShared::NORMAL_LABEL, NORMAL, normal_desc)?;
-            cel_writes[cel_write_count] = if first { id } else { graph.next_version(id) };
-            cel_write_count += 1;
-        }
-        let mut cel_reads = [sky_color, sky_color];
-        let cel_read_count = if let Some(shadow_map) = shadow_map {
-            cel_reads[0] = shadow_map;
-            2
+            let (normal, prior) = shared_attachment(
+                graph,
+                Render3dShared::NORMAL_LABEL,
+                NORMAL,
+                normal_desc,
+                loads.preserve_aux,
+            )?;
+            cel_writes[2] = normal;
+            prior
         } else {
-            1
+            None
         };
+        let inputs = [shadow_map, Some(sky_color), prior_depth, prior_normal];
+        let mut cel_reads = [sky_color; 4];
+        let mut cel_read_count = 0;
+        for input in inputs.into_iter().flatten() {
+            cel_reads[cel_read_count] = input;
+            cel_read_count += 1;
+        }
         graph.add_pass(
             PassId("toon.cel_main"),
             STEP_CEL,
             &cel_reads[..cel_read_count],
-            &cel_writes[..cel_write_count],
+            &cel_writes[..2 + usize::from(with_normals)],
         );
 
         let outlines_on = self.settings.outlines_enabled;
@@ -201,7 +262,12 @@ impl RenderViewPass for ToonShrinePipeline {
     }
 
     fn clear_caches(&mut self) {
-        self.abort_frame();
+        // Device migration can occur with a valid CPU capture still awaiting recording.
+        self.last_epoch = None;
+        self.prepared_view = None;
+        self.frame_meshes.clear();
+        self.scene_groups.clear();
+        self.shadow_groups.clear();
         self.meshes = None;
         self.cache = None;
     }

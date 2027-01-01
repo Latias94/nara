@@ -181,6 +181,17 @@ fn fs_sky(input: SkyOut) -> @location(0) vec4<f32> {
 
 // ---------------- PASS 2: HUE-SHIFTED CEL-SHADED MRT PASS ----------------
 
+// vs_sky covers the viewport at reverse-Z far depth. The pipeline masks scene color.
+@fragment
+fn fs_reset_depth(input: SkyOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
+@fragment
+fn fs_reset_depth_normal(input: SkyOut) -> CelFragMrt {
+    return CelFragMrt(vec4<f32>(0.0), vec4<f32>(0.0));
+}
+
 @vertex
 fn vs_cel(input: VertexIn, @builtin(instance_index) draw_index: u32) -> CelOut {
     let d = draws[draw_index];

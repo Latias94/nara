@@ -2,7 +2,7 @@
 
 use super::{
     DEPTH, NORMAL, SHADOW, STEP_CEL, STEP_OUTLINE, STEP_SHADOW, STEP_SKY, ToonShrinePipeline,
-    frame::CapturedDraw,
+    frame::CapturedDraw, view_loads,
 };
 use nara::{
     render_core::ExtractedView,
@@ -83,11 +83,7 @@ impl ToonShrinePipeline {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: if view.load.preserves_outside() {
-                                wgpu::LoadOp::Load
-                            } else {
-                                wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-                            },
+                            load: view_loads(view.load, view.viewport, color_target.extent).sky,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -108,8 +104,10 @@ impl ToonShrinePipeline {
                 };
                 let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
                 let depth_target = pass.write(DEPTH)?.target;
-                let normal_target = pass.write(NORMAL).ok().map(|t| t.target);
-                let with_normals = normal_target.is_some();
+                let with_normals = pass.has_write(NORMAL);
+                let normal_target = with_normals.then(|| pass.write(NORMAL)).transpose()?;
+                let load_depth = pass.has_read(DEPTH);
+                let load_normal = pass.has_read(NORMAL);
 
                 let shadow_view = planned_shadow_view.unwrap_or(&cache.dummy_shadow_view);
                 let shadow_bg = self
@@ -135,6 +133,11 @@ impl ToonShrinePipeline {
                             },
                         )
                     });
+                let reset = (load_depth || load_normal).then(|| {
+                    cache
+                        .viewport_reset(context.device, color_target.format, with_normals)
+                        .clone()
+                });
                 let pipeline =
                     cache.cel_pipeline(context.device, color_target.format, with_normals);
 
@@ -149,11 +152,15 @@ impl ToonShrinePipeline {
                         },
                     }),
                     normal_target.map(|normal| wgpu::RenderPassColorAttachment {
-                        view: normal.view,
+                        view: normal.target.view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            load: if load_normal {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            },
                             store: wgpu::StoreOp::Store,
                         },
                     }),
@@ -166,7 +173,11 @@ impl ToonShrinePipeline {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: depth_target.view,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.0),
+                            load: if load_depth {
+                                wgpu::LoadOp::Load
+                            } else {
+                                wgpu::LoadOp::Clear(0.0)
+                            },
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
@@ -174,13 +185,18 @@ impl ToonShrinePipeline {
                     ..Default::default()
                 });
                 nara::render_wgpu::set_viewport(&mut rpass, view.viewport);
+                // The viewport and scissor confine the reset to this camera, even on overlap.
+                if let Some(reset) = &reset {
+                    rpass.set_pipeline(reset);
+                    rpass.draw(0..3, 0..1);
+                }
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);
                 rpass.set_bind_group(1, shadow_bg, &[]);
                 let draws = draw_meshes(&mut rpass, meshes, &self.draws, |_| true);
                 drop(rpass);
                 context.record_world_instances(meshes.len());
-                context.record_draw_calls(draws);
+                context.record_draw_calls(draws + usize::from(reset.is_some()));
             }
             STEP_OUTLINE => {
                 let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;

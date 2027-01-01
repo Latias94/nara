@@ -1,7 +1,7 @@
 //! Device-scoped layouts, shadow resources and format-specific render pipelines.
 
 use super::mesh::vertex_layout;
-use nara::render_wgpu::{RenderPassContext, wgpu};
+use nara::render_wgpu::{RasterPipeline, RenderPassContext, depth_state, wgpu};
 use std::collections::HashMap;
 
 pub(super) struct PipelineCache {
@@ -12,6 +12,7 @@ pub(super) struct PipelineCache {
     pub(super) shadow_pipeline: wgpu::RenderPipeline,
     sky_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     cel_pipelines: HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
+    viewport_resets: HashMap<(wgpu::TextureFormat, bool), wgpu::RenderPipeline>,
     outline_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     shader: wgpu::ShaderModule,
 }
@@ -141,6 +142,7 @@ impl PipelineCache {
             shadow_pipeline,
             sky_pipelines: HashMap::new(),
             cel_pipelines: HashMap::new(),
+            viewport_resets: HashMap::new(),
             outline_pipelines: HashMap::new(),
             shader,
         }
@@ -186,6 +188,46 @@ impl PipelineCache {
                 },
             )
         })
+    }
+
+    pub(super) fn viewport_reset(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        with_normals: bool,
+    ) -> &wgpu::RenderPipeline {
+        self.viewport_resets
+            .entry((format, with_normals))
+            .or_insert_with(|| {
+                let colors = [
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::empty(),
+                    }),
+                    Some(wgpu::TextureFormat::Rgba16Float.into()),
+                ];
+                let (fragment, targets) = if with_normals {
+                    ("fs_reset_depth_normal", &colors[..])
+                } else {
+                    ("fs_reset_depth", &colors[..1])
+                };
+                RasterPipeline {
+                    vertex: (&self.shader, "vs_sky"),
+                    depth: Some(depth_state(
+                        wgpu::TextureFormat::Depth32Float,
+                        true,
+                        wgpu::CompareFunction::Always,
+                    )),
+                    ..RasterPipeline::fullscreen(
+                        "toon.viewport_reset",
+                        &self.shader,
+                        fragment,
+                        targets,
+                    )
+                }
+                .create(device)
+            })
     }
 
     pub(super) fn cel_pipeline(
