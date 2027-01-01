@@ -98,6 +98,18 @@ pub(super) fn spawn_atmosphere(
     ));
     world.spawn((
         Name::new("Valley overlook"),
+        nara::post_process3d::prelude::TemporalUpscaler {
+            scale: nara::post_process3d::prelude::RenderScalePolicy::Dynamic { min: 0.5, max: 1.0 },
+            ..Default::default()
+        },
+        nara::render_wgpu::ColorGradingSettings {
+            saturation: 1.04,
+            ..Default::default()
+        },
+        TaaSettings {
+            sharpen_strength: 0.,
+            ..Default::default()
+        },
         BloomSettings {
             enabled: true,
             soft_knee: 0.0,

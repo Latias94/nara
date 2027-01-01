@@ -17,6 +17,7 @@ pub use bindless::*;
 pub mod adapter_matrix;
 mod cache;
 mod canvas;
+pub mod composite_run;
 pub mod compute;
 mod debug;
 mod descriptor;

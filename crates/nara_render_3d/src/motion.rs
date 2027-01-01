@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use nara_core::Vec2;
 use nara_ecs::prelude::Resource;
-use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, gpu::ViewHistory};
+use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, gpu::WgpuRenderError};
 
 use crate::{TemporalJitter3d, ViewTemporalContext};
 
@@ -16,7 +16,7 @@ pub use nara_render_data_3d::view_geometry::{ViewJitter3d, halton_2_3};
 /// Between submissions, the lookup exposes the last submitted samples. A temporal reset reports
 /// the current sample as both current and previous.
 #[derive(Clone, Default, Resource)]
-pub struct ViewJitters3d(Arc<Mutex<ViewHistory<JitterSample>>>);
+pub struct ViewJitters3d(Arc<Mutex<crate::gpu::history::Producer<JitterSample>>>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct JitterSample {
@@ -35,10 +35,43 @@ impl ViewJitters3d {
             .map(|entry| entry.jitter)
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ViewHistory<JitterSample>> {
+    pub(crate) fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::gpu::history::Producer<JitterSample>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn stage_plan(
+        &self,
+        frame: &RenderFramePacket,
+        view: &ExtractedView,
+        temporal: ViewTemporalContext,
+        plan: &nara_render_core::gpu::ResolvedViewPlan,
+    ) -> Result<(), WgpuRenderError> {
+        let jitter = planned_jitter(plan.sampling, temporal.reset_geometry);
+        let mut history = self.lock();
+        if let Some(handle) = plan.transaction {
+            return history.stage_version(
+                handle,
+                JitterSample {
+                    jitter,
+                    disabled: false,
+                },
+            );
+        }
+        history.use_native(view.id);
+        history.stage(
+            frame,
+            view,
+            temporal,
+            JitterSample {
+                jitter,
+                disabled: false,
+            },
+        );
+        Ok(())
     }
 
     pub(crate) fn needs_sample(&self, view: RenderViewId, enabled: bool) -> bool {
@@ -59,6 +92,7 @@ impl ViewJitters3d {
         settings: Option<TemporalJitter3d>,
     ) {
         let mut history = self.lock();
+        history.use_native(view.id);
         let mut jitter = ViewJitter3d::sample(settings, temporal.frame_index, view.viewport);
         let previous = if temporal.reset_geometry {
             jitter
@@ -73,6 +107,25 @@ impl ViewJitters3d {
         let disabled = !settings.is_some_and(|settings| settings.enabled)
             && jitter.previous_pixels == Vec2::ZERO;
         history.stage(frame, view, temporal, JitterSample { jitter, disabled });
+    }
+}
+
+pub(crate) fn planned_jitter(
+    sampling: nara_render_core::TemporalSampling,
+    reset: bool,
+) -> ViewJitter3d {
+    let current = sampling.current;
+    let previous = sampling.previous.filter(|_| !reset).unwrap_or(current);
+    let ndc = |sample: nara_render_core::SamplingPoint| {
+        sample.jitter_pixels * Vec2::new(2.0, -2.0)
+            / sample.resolution.render_rect.extent().as_vec2()
+    };
+    ViewJitter3d {
+        current_pixels: current.jitter_pixels,
+        previous_pixels: previous.jitter_pixels,
+        current_ndc: ndc(current),
+        previous_ndc: ndc(previous),
+        sample_index: current.phase_index,
     }
 }
 

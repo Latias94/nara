@@ -37,9 +37,9 @@ impl Renderer {
 
     /// Withdraws the window's presentation and temporal histories on surface reconfiguration.
     pub fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
-        #[cfg(not(target_family = "wasm"))]
-        self.passes
-            .retire_native(|view| view.target.window_id(None) == Some(window));
+        crate::gpu::HistoryHook::retire_views(&mut self.passes, &|view| {
+            view.target.window_id(None) == Some(window)
+        });
         self.resources
             .retire_history(|target| target.window_id(None) == Some(window));
         self.resources.settle_views(&mut self.passes, false, false);
@@ -49,9 +49,9 @@ impl Renderer {
 
     /// Withdraws window histories and presentation as the host detaches its surfaces.
     pub fn on_surface_detached(&mut self, world: &mut World) {
-        #[cfg(not(target_family = "wasm"))]
-        self.passes
-            .retire_native(|view| view.target.window_id(None).is_some());
+        crate::gpu::HistoryHook::retire_views(&mut self.passes, &|view| {
+            view.target.window_id(None).is_some()
+        });
         self.resources
             .retire_history(|target| target.window_id(None).is_some());
         self.resources.settle_views(&mut self.passes, false, false);
@@ -62,9 +62,9 @@ impl Renderer {
     /// Withdraws an image's presentation and temporal history when its target is retired.
     pub fn on_image_invalidated(&mut self, world: &World, image: Handle<RenderImage2d>) {
         self.passes.on_image_invalidated(world, image);
-        #[cfg(not(target_family = "wasm"))]
-        self.passes
-            .retire_native(|view| view.target == RenderTarget::Image(image));
+        crate::gpu::HistoryHook::retire_views(&mut self.passes, &|view| {
+            view.target == RenderTarget::Image(image)
+        });
         self.resources
             .retire_history(|target| target == RenderTarget::Image(image));
         self.resources.settle_views(&mut self.passes, false, false);

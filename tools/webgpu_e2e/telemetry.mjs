@@ -523,7 +523,7 @@ export function installTelemetry(scenario, baselineFrame) {
     wrap(devicePrototype, "createBindGroup", (native) => function (descriptor) {
       const group = native.call(this, descriptor);
       const label = descriptor.layout?.label === "nara_3d_stock_scene_color" ? descriptor.layout.label : descriptor.label;
-      if (["nara_camera_post", "nara_3d_pbr_view", "nara_skin_2d_palette", "nara_3d_stock_scene_color"].includes(label)) {
+      if (["fs_tier0", "fs_tier1", "nara_3d_pbr_view", "nara_skin_2d_palette", "nara_3d_stock_scene_color"].includes(label)) {
         bindGroups.set(group, { label,
           entries: new Map(Array.from(descriptor.entries, ({ binding, resource }) => [binding, resource])) });
       }
@@ -627,11 +627,12 @@ export function installTelemetry(scenario, baselineFrame) {
         observe(() => {
           const { vertex, fragment } = renderPipelines.get(pipeline) ?? {};
           const add = (name) => { wave.draws[name] = (wave.draws[name] ?? 0) + 1; };
-          if (["fs_taa", "fs_sharpen", "fs_ssr"].includes(fragment)) add(fragment);
-          if (fragment === "fs_taa") {
+          if (["fs_sharpen", "fs_ssr"].includes(fragment)) add(fragment);
+          if (fragment === "fs_tier0" || fragment === "fs_tier1") {
+            add("reconstruct");
             const group = pass.groups[0]?.entries;
-            if (group?.has(5) && pass.target) wave.taa = { input: subresourceKey(group.get(1)),
-              previous: subresourceKey(group.get(5)), current: subresourceKey(pass.target) };
+            if (group?.has(7) && pass.target) wave.taa = { input: subresourceKey(group.get(2)),
+              previous: subresourceKey(group.get(7)), current: subresourceKey(pass.target) };
           }
           if (pipeline.label === "froxel lighting") {
             add("froxelLighting");

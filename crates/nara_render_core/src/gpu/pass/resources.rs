@@ -488,8 +488,11 @@ impl GpuFrameResources {
     pub(in crate::gpu) fn retain_transients(&self, retained: &mut Vec<Box<dyn Send + Sync>>) {
         // A submitted ping-pong pair outlives any slot eviction until the GPU finishes.
         retained.extend(
+            // The texture pool reuses the most recently returned lease first. Release
+            // in reverse slot order so transient bindings stay paired with each view.
             self.transients
                 .iter()
+                .rev()
                 .chain(
                     self.pending_persistent
                         .values()
@@ -538,7 +541,8 @@ impl GpuFrameResources {
             self.persistent_textures.advance_frame();
             self.sync_idle_budget();
         }
-        self.transients.clear();
+        // Completion may already have released the GPU's retained references.
+        while self.transients.pop().is_some() {}
         self.retained.clear();
         self.planned_history.clear();
         self.skipped_history.clear();

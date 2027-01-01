@@ -66,13 +66,9 @@ impl CameraEffect<MotionBlurSettings> for CameraPostAdapter<MotionBlurSettings, 
         let shutter = bounded(settings.shutter_scale, 0.0, 4.0);
         let radius = bounded(settings.max_blur_px, 0.0, 64.0);
         let reset = view.temporal.reset_geometry || shutter == 0.0 || radius < 0.5;
-        let [dx, dy] = if context.scene_color_dejittered() {
-            view.jitter_pixels.to_array()
-        } else {
-            [0.0; 2]
-        };
+        let [dx, dy] = crate::geometry_jitter(context, &view);
         let layout = TileLayout::new(view.viewport.extent(), radius);
-        let uniform = CameraUniform::new(
+        let mut uniform = CameraUniform::new(
             view,
             [
                 if reset { 0.0 } else { shutter },
@@ -82,6 +78,7 @@ impl CameraEffect<MotionBlurSettings> for CameraPostAdapter<MotionBlurSettings, 
             ],
             [layout.size as f32, dx, dy, 0.0],
         );
+        uniform.map_geometry(context, &view)?;
         let scene = CameraTexture::from(graph.read(0)?);
         let depth = CameraTexture::from(graph.read(1)?);
         let velocity = CameraTexture::from(graph.read(2)?);

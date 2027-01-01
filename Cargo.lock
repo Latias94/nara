@@ -5058,6 +5058,7 @@ dependencies = [
  "nara_shader_build",
  "nara_vfx_3d",
  "nara_window",
+ "nara_world_3d",
  "thiserror 2.0.24",
  "wasm-bindgen",
  "wesl",

@@ -3,7 +3,7 @@ use crate::gpu::{
     CompositeFusionPlan, CompositeParameters, GradingSnapshot, binding, texture_binding,
 };
 use nara_asset::image::ImageContentHash;
-type GradeKey = (wgpu::Buffer, wgpu::Buffer, [wgpu::TextureView; 2]);
+type GradeKey = (wgpu::Buffer, [wgpu::TextureView; 5]);
 pub(super) struct Graded {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::PipelineLayout,
@@ -17,42 +17,14 @@ pub(super) struct Graded {
     frame: u64,
 }
 impl Graded {
-    pub fn new(device: &wgpu::Device, layouts: &pipeline::Layouts) -> Self {
-        let cube = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D3,
-                multisampled: false,
-            },
-            count: None,
-        };
+    pub fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_grade"),
-            entries: &[
-                buffer_layout(
-                    0,
-                    wgpu::BufferBindingType::Uniform,
-                    wgpu::BufferSize::new(size_of::<Settings>() as u64),
-                ),
-                buffer_layout(
-                    1,
-                    wgpu::BufferBindingType::Uniform,
-                    wgpu::BufferSize::new(48),
-                ),
-                cube(2),
-                cube(3),
-            ],
+            label: Some("nara_fused"),
+            entries: &crate::gpu::composite_run::layout_entries(),
         });
         let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_fused"),
-            bind_group_layouts: &[
-                Some(&layouts.textures),
-                Some(&layout),
-                Some(&layouts.textures),
-                Some(&layouts.unfiltered_textures),
-            ],
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -143,22 +115,20 @@ impl Graded {
         &mut self,
         context: &mut RenderPassContext<'_>,
         bindings: &mut PostProcessBindings,
-        settings: &TargetSettings,
         plan: &CompositeFusionPlan,
         pass: GraphPass<'_>,
-        bloom: Option<wgpu::BindGroup>,
+        bloom: Option<wgpu::TextureView>,
     ) -> Result<(), WgpuRenderError> {
-        let grade = plan
-            .invocations
-            .iter()
-            .find_map(|i| match &i.parameters {
-                CompositeParameters::ColorGrading(snapshot) => Some(snapshot),
-                _ => None,
-            })
+        let mut run = crate::gpu::composite_run::FusedRun::from_plan(plan).ok_or(
+            WgpuRenderError::InvalidTarget("invalid fused composite order"),
+        )?;
+        let grade = run
+            .grading
+            .as_ref()
             .ok_or(WgpuRenderError::InvalidTarget("missing grading snapshot"))?;
         let (a, primary) = self.lut(context, grade, 0);
         let (b, secondary) = self.lut(context, grade, 1);
-        let s = &grade.settings;
+        run.uniform.set_grading(&grade.settings, primary, secondary);
         let explicit = plan.invocations.iter().any(|i| {
             matches!(
                 i.parameters,
@@ -181,43 +151,43 @@ impl Graded {
                 .and_then(|id| context.view_exposure(id))
                 .cloned()
         };
-        let finite = |v: f32, default| if v.is_finite() { v } else { default };
-        let values = [
-            finite(s.exposure, 0.).clamp(-16., 16.).exp2(),
-            finite(s.contrast, 1.).clamp(0., 4.),
-            finite(s.saturation, 1.).clamp(0., 4.),
-            s.lut_blend_weight(),
-            finite(s.temperature, 0.).clamp(-1., 1.),
-            finite(s.tint, 0.).clamp(-1., 1.),
-            primary,
-            if s.lut_identity_mix && s.secondary_lut.is_none() {
-                -1.
-            } else {
-                secondary
-            },
-            f32::from_bits(u32::from(bloom.is_some())),
-            f32::from_bits(u32::from(exposure.is_some())),
-            0.,
-            0.,
-        ];
+        if exposure.is_some() {
+            run.uniform.stages[0] |= 2;
+        }
         let buffer = context.upload_buffer(
-            "nara_grade",
+            "nara_fused",
             wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&values),
+            bytemuck::bytes_of(&run.uniform),
         )?;
         let device = context.device;
-        let key = (settings.buffer.clone(), buffer, [a, b]);
+        let source = pass.read(0)?.target.view;
+        let key = (
+            buffer,
+            [
+                source.clone(),
+                a,
+                b,
+                bloom.unwrap_or_else(|| source.clone()),
+                exposure.unwrap_or_else(|| source.clone()),
+            ],
+        );
         let group = self.groups.get_or_create(&key, self.frame, || {
             crate::gpu::bind_group_with_kind(
                 device,
                 crate::gpu::BindGroupKind::PostProcess,
-                "nara_grade",
+                "nara_fused",
                 &self.layout,
                 &[
-                    binding(0, key.0.as_entire_binding()),
-                    binding(1, key.1.as_entire_binding()),
-                    texture_binding(2, &key.2[0]),
-                    texture_binding(3, &key.2[1]),
+                    texture_binding(0, &key.1[0]),
+                    binding(
+                        1,
+                        wgpu::BindingResource::Sampler(&bindings.layouts.linear_sampler),
+                    ),
+                    binding(2, key.0.as_entire_binding()),
+                    texture_binding(3, &key.1[1]),
+                    texture_binding(4, &key.1[2]),
+                    texture_binding(5, &key.1[3]),
+                    texture_binding(6, &key.1[4]),
                 ],
             )
         });
@@ -237,9 +207,6 @@ impl Graded {
                 context.pipeline_cache(),
             )
         });
-        let color = pass.read(0)?.target.view;
-        let scene = bindings.texture(context, color);
-        let exposure = bindings.unfiltered_texture(context, exposure.as_ref().unwrap_or(color));
         context.retain_for_submission(plan.invocations.clone());
         let mut draw = crate::gpu::begin_color_pass(
             context,
@@ -248,12 +215,9 @@ impl Graded {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
         );
         draw.set_pipeline(pipeline);
-        for (i, bg) in [&scene, group, bloom.as_ref().unwrap_or(&scene), &exposure]
-            .into_iter()
-            .enumerate()
-        {
-            draw.set_bind_group(i as u32, bg, &[]);
-        }
+        draw.set_bind_group(0, group, &[]);
+        let [x, y, width, height] = run.uniform.view;
+        draw.set_scissor_rect(x, y, width, height);
         draw.draw(0..3, 0..1);
         drop(draw);
         context.record_draw_calls(1);

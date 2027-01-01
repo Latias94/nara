@@ -157,7 +157,14 @@ impl ViewGraph<'_> {
 
     fn shared_scope(&self, label: &'static str) -> Option<usize> {
         (self.isolated
-            && self.shared_consumers.contains(&label)
+            && (self.shared_consumers.contains(&label)
+                || (self.plan.reconstruction != crate::gpu::ReconstructionMode::Identity
+                    && matches!(
+                        label,
+                        crate::gpu::post_process::DEPTH_LABEL
+                            | crate::gpu::post_process::VELOCITY_LABEL
+                            | crate::gpu::post_process::NORMAL_LABEL
+                    )))
             && !self.target_consumers.contains(&label))
         .then_some(self.view)
     }

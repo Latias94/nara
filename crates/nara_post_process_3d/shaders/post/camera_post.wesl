@@ -1,5 +1,5 @@
 import package::post::fullscreen::fullscreen_position;
-import package::post::taa::{resolve_taa, sharpen_taa};
+import package::post::rcas::sharpen;
 import package::post::motion_blur::{blur_motion, tile_motion};
 import package::post::depth_of_field::{Prefilter, Layers, prefilter, gather_bokeh, composite};
 import package::post::camera_inputs::{camera, scratch, scene_at, depth_at, aux_at, specular_environment_buffer,
@@ -16,13 +16,8 @@ fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
 }
 
 @fragment
-fn fs_taa(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return resolve_taa(position.xy);
-}
-
-@fragment
 fn fs_sharpen(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return sharpen_taa(position.xy);
+    return sharpen(position.xy);
 }
 
 @fragment

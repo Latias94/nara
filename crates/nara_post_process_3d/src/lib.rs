@@ -9,7 +9,8 @@ pub mod multi_pass;
 mod stylized;
 
 pub use camera::{
-    DepthOfFieldPass, MotionBlurPass, SsrPass, SsrRuntimeStatus, SsrTracingBackend, TaaPass,
+    BuiltinReconstruction, DepthOfFieldPass, MotionBlurPass, RcasPass, SsrPass, SsrRuntimeStatus,
+    SsrTracingBackend,
 };
 pub use multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
 pub use nara_render_data_3d::{InkCreaseSettings3d, PainterlySettings3d};
@@ -19,8 +20,8 @@ pub mod prelude {
     pub use crate::{
         DepthOfFieldPass, InkCreasePass3d, InkCreaseSettings3d, MotionBlurPass, MultiPassEffect,
         MultiPassInput, MultiPassScratchSpec, MultiPassStage, POST_PROCESS_3D_PLUGIN_ID,
-        PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, SsrPass, SsrRuntimeStatus,
-        SsrTracingBackend, TaaPass, register_camera_post_process,
+        PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, RcasPass, SsrPass,
+        SsrRuntimeStatus, SsrTracingBackend, register_camera_post_process,
     };
     pub use nara_render_data_3d::{
         AdmissionPolicy, DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d,
@@ -121,12 +122,7 @@ pub fn register_camera_post_process(
         .map_err(WgpuRenderError::from)?;
     // Resolve temporal subpixel jitter before spatial depth-of-field and motion blur.
     effects
-        .register_pipeline_post_process(
-            pipeline,
-            PassId("nara.3d.taa"),
-            stage,
-            TaaPass::new([depth, velocity, Render3dShared::REACTIVE_MASK_LABEL]),
-        )
+        .register_pipeline_post_process(pipeline, PassId("nara.3d.rcas"), stage, RcasPass::new())
         .map_err(WgpuRenderError::from)?;
     effects
         .register_pipeline_post_process(pipeline, PassId("nara.3d.depth_of_field"), stage, dof)
@@ -156,6 +152,7 @@ pub fn register_camera_post_process(
         )
         .map_err(WgpuRenderError::from)?;
     registry.append(&mut effects)?;
+    registry.set_reconstruction_factory(|| Box::new(BuiltinReconstruction::camera_kernel()));
     let pass = registry
         .view_pass_mut::<Gpu3dPass>(pipeline)
         .expect("validated 3D pipeline");
@@ -219,6 +216,8 @@ fn supports_resolved_depth(gpu: &nara_render_core::gpu::GpuContext) -> bool {
 fn camera_view(
     context: &nara_render_core::gpu::RenderPassContext<'_>,
     graph: nara_render_core::gpu::GraphPass<'_>,
+    render_domain: bool,
+    needs_depth: bool,
 ) -> Result<
     (
         nara_render_core::RenderViewId,
@@ -232,27 +231,95 @@ fn camera_view(
         .ok_or(WgpuRenderError::InvalidTarget(
             "missing post-process camera",
         ))?;
-    let view = *context
+    let mut view = *context
         .view_frame_context_3d(id)
         .ok_or(WgpuRenderError::InvalidTarget("missing 3D camera context"))?;
     let color = graph.read(0)?.target;
-    let depth = graph.read(1)?.target;
+    if needs_depth {
+        let depth = graph.read(1)?.target;
+        let render = render_region(context, &view)?;
+        if !depth.format.has_depth_aspect() || depth.extent != render.allocation {
+            return Err(WgpuRenderError::InvalidTarget("incompatible camera depth"));
+        }
+        validate_viewport(render.active, depth.extent)?;
+    }
     let output = graph.write(0)?.target;
+    let plan = context
+        .resolved_view_plan()
+        .filter(|p| p.reconstruction != nara_render_core::gpu::ReconstructionMode::Identity);
+    if let Some(plan) = plan {
+        let r = plan.resolution;
+        view.viewport = if render_domain {
+            r.render_rect
+        } else {
+            r.display_rect
+        };
+        view.attachment_extent = if render_domain {
+            r.render_allocation
+        } else {
+            r.display_allocation
+        };
+        view.jitter_pixels = plan.sampling.current.jitter_pixels;
+        let region = nara_render_core::ImageRegion {
+            active: view.viewport,
+            allocation: view.attachment_extent,
+        };
+        let (lo, hi) = region.texel_center_clamp_bounds();
+        view.scene_color_bounds = nara_core::Vec4::new(lo.x, lo.y, hi.x, hi.y);
+    } else if Some(view.viewport) != context.active_viewport() {
+        return Err(WgpuRenderError::InvalidTarget("missing camera viewport"));
+    }
     if color.format != HDR_SCENE_FORMAT
         || output.format != HDR_SCENE_FORMAT
-        || !depth.format.has_depth_aspect()
-        || view.viewport
-            != context
-                .active_viewport()
-                .ok_or(WgpuRenderError::InvalidTarget("missing camera viewport"))?
         || output.extent != view.attachment_extent
+        || color.extent != output.extent
     {
         return Err(WgpuRenderError::InvalidTarget(
             "incompatible HDR color, depth or camera viewport",
         ));
     }
-    for extent in [color.extent, depth.extent, output.extent] {
-        validate_viewport(view.viewport, extent)?;
-    }
+    validate_viewport(view.viewport, output.extent)?;
     Ok((id, view))
+}
+
+fn render_region(
+    context: &nara_render_core::gpu::RenderPassContext<'_>,
+    view: &nara_render_core::gpu::ViewFrameContext3d,
+) -> Result<nara_render_core::ImageRegion, WgpuRenderError> {
+    let mut region = nara_render_core::ImageRegion {
+        active: view.viewport,
+        allocation: view.attachment_extent,
+    };
+    if let Some(p) = context.resolved_view_plan()
+        && p.reconstruction != nara_render_core::gpu::ReconstructionMode::Identity
+    {
+        region.active = p.resolution.render_rect;
+        region.allocation = p.resolution.render_allocation;
+    }
+    nara_render_core::gpu::RegionUniform::try_from(region)
+        .map_err(|_| WgpuRenderError::InvalidTarget("invalid geometry region"))?;
+    Ok(region)
+}
+fn geometry_jitter(
+    context: &nara_render_core::gpu::RenderPassContext<'_>,
+    view: &nara_render_core::gpu::ViewFrameContext3d,
+) -> [f32; 2] {
+    if context.scene_color_dejittered()
+        || context.resolved_view_plan().is_some_and(|p| {
+            p.reconstruction != nara_render_core::gpu::ReconstructionMode::Identity
+        })
+    {
+        view.jitter_pixels.to_array()
+    } else {
+        [0.; 2]
+    }
+}
+
+fn geometry_uniform(
+    context: &nara_render_core::gpu::RenderPassContext<'_>,
+    view: &nara_render_core::gpu::ViewFrameContext3d,
+) -> Result<nara_render_core::gpu::RegionUniform, WgpuRenderError> {
+    render_region(context, view)?
+        .try_into()
+        .map_err(|_| WgpuRenderError::InvalidTarget("invalid geometry region"))
 }

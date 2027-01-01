@@ -495,16 +495,10 @@ fn declare_one_view(
             view_graph.last = Some(last);
         }
     }
-    let needs_seed = effects.iter().any(|effect| {
-        effect.view == Some(index)
-            && effect.seed
-            && matches!(
-                effect.stage,
-                PostProcessStage::AfterView | PostProcessStage::BeforeToneMapping
-            )
-            && effect.domain != Some(crate::gpu::RenderDomain::Render)
-    });
-    view_graph.finish_reconstruction(passes, needs_seed)?;
+    if let Some(pass) = passes.view_renderer(pipeline) {
+        pass.finalize_view(&mut view_graph, view)?;
+    }
+    view_graph.finish_reconstruction(passes)?;
     if view_graph.invalid_bindings || view_graph.pending_mask.is_some() {
         return Err(WgpuRenderError::InvalidTarget(
             "duplicate texture key in a view pass",

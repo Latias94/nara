@@ -62,8 +62,7 @@ pub(crate) fn volume_wind(field: &WindField3d) -> (WorldWind3d, WindPhase3d) {
 pub(crate) struct VolumeView {
     clip_to_relative: [[f32; 4]; 4],
     relative_to_prev_clip: [[f32; 4]; 4],
-    viewport: [f32; 4],
-    scene_bounds: [f32; 4],
+    region: nara_render_core::gpu::RegionUniform,
     image_size: [u32; 4],
     eye: [f32; 4],
     forward: [f32; 4],
@@ -165,7 +164,6 @@ impl VolumeView {
         distance_cap: f32,
         temporal_blend: f32,
     ) -> Self {
-        let vp = view.viewport;
         let temporal = view.temporal;
         let origin = Self::origin(view);
         let relative_to_clip = view.raster_relative_world_to_clip;
@@ -182,14 +180,8 @@ impl VolumeView {
         Self {
             clip_to_relative: inverse.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
             relative_to_prev_clip: relative_to_prev_clip.to_cols_array_2d(),
-            viewport: [
-                vp.physical_x as f32,
-                vp.physical_y as f32,
-                vp.physical_width as f32,
-                vp.physical_height as f32,
-            ],
-            scene_bounds: view.scene_color_bounds.to_array(),
-            image_size: [extent.width, extent.height, 0, 0],
+            region: view.render_region(),
+            image_size: [extent.width, extent.height, extent.width, extent.height],
             eye,
             forward: Self::axis(view).extend(0.).to_array(),
             fog,
@@ -202,13 +194,28 @@ impl VolumeView {
         }
     }
 
-    pub(crate) fn with_history(mut self, valid: bool) -> Self {
+    pub(crate) fn with_history(mut self, valid: bool, writable: bool) -> Self {
+        self.temporal[3] = writable.into();
         self.temporal[1] = u32::from(valid) & self.temporal[2];
         self
     }
 
     pub(crate) fn with_extent(mut self, extent: Extent2d) -> Self {
-        self.image_size = [extent.width, extent.height, 0, 0];
+        self.image_size = [extent.width, extent.height, extent.width, extent.height];
+        self
+    }
+
+    pub(crate) fn previous_grid(mut self, view: &RenderFeature3dView<'_>, scale: f32) -> Self {
+        if let Some(point) = view.plan.sampling.previous {
+            let previous = volume_extent(
+                &ExtractedView {
+                    viewport: point.resolution.render_rect,
+                    ..*view.view
+                },
+                scale,
+            );
+            self.image_size[2..].copy_from_slice(&[previous.width, previous.height]);
+        }
         self
     }
 
@@ -337,6 +344,7 @@ pub(crate) fn volume_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
 
 pub(crate) struct VolumeInputs<'a> {
     pub(crate) extent: Extent2d,
+    pub(crate) scale: f32,
     pub(crate) depth: &'a wgpu::TextureView,
     pub(crate) source: &'a wgpu::TextureView,
     pub(crate) sampler: &'a wgpu::Sampler,
@@ -359,6 +367,7 @@ struct VolumeBindings {
     resolve: Option<wgpu::BindGroup>,
     writes_history: bool,
     composite: wgpu::BindGroup,
+    reactive: Option<wgpu::BindGroup>,
 }
 
 #[derive(Clone, Copy)]
@@ -497,6 +506,8 @@ pub(crate) struct VolumePass {
     bindings: ResidencyBindGroupCache<VolumeKey, VolumeBindings>,
     active: Option<VolumeBindings>,
     draw: Option<wgpu::RenderPipeline>,
+    reactive: Option<SurfacePipeline>,
+    mask: Option<wgpu::RenderPipeline>,
 }
 
 struct VolumeLayoutEntries {
@@ -642,6 +653,23 @@ impl VolumePass {
             raymarch,
             resolve,
             workgroups,
+            reactive: checkerboard.then(|| {
+                let [uniform, _, color] = pipelines.entries.composite;
+                let previous = wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    ..color
+                };
+                SurfacePipeline::with_blend(
+                    device,
+                    pipeline_cache,
+                    label,
+                    pipelines.shader,
+                    &[uniform, color, previous],
+                    None,
+                    None,
+                )
+            }),
+            mask: None,
             composite: pipelines.composite,
             uniform: uniform_buffer::<T>(gpu, label),
             dummy_geometry,
@@ -660,6 +688,7 @@ impl VolumePass {
 
     pub(crate) fn clear_draw(&mut self) {
         self.draw = None;
+        self.mask = None;
         self.active = None;
     }
 
@@ -686,7 +715,7 @@ impl VolumePass {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         input: VolumeInputs<'_>,
         reuse_history: bool,
-        uniform: impl FnOnce(bool, Extent2d) -> T,
+        uniform: impl FnOnce(bool, bool, Extent2d) -> T,
     ) -> Result<(), WgpuRenderError> {
         let device = gpu.device();
         let key = super::PipelineKey::from(view);
@@ -703,7 +732,13 @@ impl VolumePass {
             "volume requires graph scratch",
         ))?;
         let raw_residency = gpu.scratch_residency();
-        let descriptor = volume_descriptor(input.extent);
+        let resolution = view.plan.resolution;
+        let allocation_view = ExtractedView {
+            viewport: nara_render_core::ViewportRect::from_extent(resolution.render_allocation)
+                .ok_or(WgpuRenderError::InvalidTarget("invalid volume capacity"))?,
+            ..*view.view
+        };
+        let descriptor = volume_texture(&allocation_view, input.scale);
         let id = view.view.id;
         let pairs = match gpu.prepare_history_group(
             id,
@@ -751,7 +786,15 @@ impl VolumePass {
                 false,
             ),
         };
-        let history_valid = history_valid && reuse_history && !view.temporal.reset_geometry;
+        // Checkerboard parity and packed geometry offsets belong to one active grid.
+        let resized =
+            view.plan.sampling.previous.is_some_and(|p| {
+                p.resolution.render_rect.extent() != resolution.render_rect.extent()
+            });
+        let history_valid = history_valid
+            && reuse_history
+            && !(self.checkerboard && resized)
+            && !view.temporal.reset_geometry;
         // A reset writes both histories directly. A busy group has no history to publish:
         // march a complete smaller image into the color half and composite that grid.
         let mode = VolumeMode::select(self.checkerboard, temporal_active, history_valid);
@@ -841,6 +884,16 @@ impl VolumePass {
                 } else {
                     None
                 },
+                reactive: self.reactive.as_ref().map(|pass| {
+                    group(
+                        &pass.bindings,
+                        &[
+                            uniform_entry::<T>(&self.uniform, 0),
+                            texture_entry(2, &current),
+                            texture_entry(8, previous.as_ref().unwrap_or(&current)),
+                        ],
+                    )
+                }),
                 composite: group(
                     &self.composite.bindings,
                     &[
@@ -855,7 +908,7 @@ impl VolumePass {
             gpu,
             self.label,
             &self.uniform,
-            &uniform(history_valid, grid),
+            &uniform(history_valid, temporal_active, grid),
         )?;
         let dispatch = |gpu: &mut RenderFeature3dPrepare<'_, '_>,
                         pipeline: &wgpu::ComputePipeline,
@@ -894,6 +947,28 @@ impl VolumePass {
         Ok(())
     }
 
+    pub(crate) fn prepare_mask(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) {
+        if self.active.is_some()
+            && let Some(pipeline) = &mut self.reactive
+        {
+            self.mask = Some(pipeline.reactive(gpu.device(), view.into()));
+            gpu.record_draw_calls(1);
+        }
+    }
+    pub(crate) fn record_mask(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let (Some(pipeline), Some(group)) = (
+            &self.mask,
+            self.active.as_ref().and_then(|b| b.reactive.as_ref()),
+        ) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
     pub(crate) fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let (Some(pipeline), Some(bindings)) = (&self.draw, self.active.as_ref()) {
             pass.set_pipeline(pipeline);

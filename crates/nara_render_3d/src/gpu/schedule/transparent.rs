@@ -87,6 +87,17 @@ impl ViewPlanner<'_> {
             has_csm,
             &inputs,
         );
+        // A busy cloud history uses the compact march as its composite source.
+        // Retain that transient through the mask pass to prevent slot reuse.
+        if step == AFTER_TRANSPARENT
+            && shared_plan
+                .surface_writes
+                .contains(FeatureFlags::WRITE_REACTIVE_MASK)
+        {
+            self.reactive_scratch
+                .borrow_mut()
+                .extend_from_slice(&reads[inputs.len()..]);
+        }
         writes.push(color.with_key(texture::COLOR));
         writes.extend(resolved.map(|target| target.with_key(texture::RESOLVE_COLOR)));
         if !read_only {
@@ -240,6 +251,20 @@ impl ViewPlanner<'_> {
             let inputs = self.lit_inputs(TRANSPARENT, oit_depth, mesh_color, None);
             graph.add_pass(PassId("3d.oit_accum"), OIT_ACCUM, &inputs, &[accum, reveal]);
 
+            if graph.has_shared_transient_consumer(REACTIVE.1)
+                || crate::gpu::scene::temporal_kernel(graph.resolved_view_plan())
+            {
+                let write = graph.reactive_mask_write()?;
+                let mut inputs = vec![accum, reveal];
+                inputs.extend(write.previous().map(|m| m.texture));
+                renderer.plan_step(Auxiliary::OitComposite(REACTIVE.2, 1));
+                graph.add_pass(
+                    PassId("3d.oit_reactive"),
+                    OIT_REACTIVE,
+                    &inputs,
+                    &[write.output().texture],
+                );
+            }
             // Blend into the current raster attachment so refraction sees the composite
             // and subsequent features retain their original multisample color and depth.
             renderer.plan_step(Auxiliary::OitComposite(graph.format(), samples.count()));
@@ -289,7 +314,7 @@ impl ViewPlanner<'_> {
                 }
                 outputs.push(graph.transient(
                     texture::SCENE_COLOR_MIPS,
-                    SceneColorMips::descriptor(view.viewport, graph.format()),
+                    SceneColorMips::descriptor(graph.render_region().allocation, graph.format()),
                 ));
                 "3d.scene_color_mips"
             } else {

@@ -141,6 +141,8 @@ fn shader_uniform_layout_matches_the_ring_upload() {
         std::mem::offset_of!(GtaoView, ssil),
         std::mem::offset_of!(GtaoView, origin_delta),
         std::mem::offset_of!(GtaoView, bounce_limit),
+        std::mem::offset_of!(GtaoView, previous),
+        std::mem::offset_of!(GtaoView, raw),
     ]));
 
     let extent = Extent2d::new(168, 112).unwrap();
@@ -200,5 +202,168 @@ fn singular_ssil_history_disables_reprojection() {
         view.set_history(previous, SsilSettings::default());
         assert_eq!(view.ssil, [0.; 4]);
         assert!(Mat4::from_cols_array_2d(&view.prev_clip_to_relative).is_finite());
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(in crate::gpu) fn poison_blur(gpu: &nara_render_core::gpu::GpuContext) {
+    use nara_render_core::gpu::{bind_group, binding};
+    use wgpu::TextureUsages as U;
+    let device = gpu.device();
+    let viewport = ViewportRect::new(3, 1, 13, 9).unwrap();
+    let mut camera = GtaoView {
+        viewport: [3, 1, 13, 9],
+        clip_to_relative: Mat4::IDENTITY.to_cols_array_2d(),
+        radius: 1.,
+        ..GtaoView::zeroed()
+    };
+    let size = wgpu::Extent3d {
+        width: 32,
+        height: 16,
+        depth_or_array_layers: 1,
+    };
+    let texture = |format, usage| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("E05 GTAO"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    };
+    let raw = texture(FORMAT, U::TEXTURE_BINDING | U::COPY_DST);
+    let depth = texture(DEPTH_FORMAT, U::TEXTURE_BINDING | U::RENDER_ATTACHMENT);
+    let output = texture(FORMAT, U::COPY_SRC | U::RENDER_ATTACHMENT);
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: size_of::<GtaoView>() as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 4096,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let module = crate::gpu::bindings::shader(device, "E05 GTAO", GTAO());
+    let (pipeline, layout) = Auxiliary::Gtao(1).build(device, None, &module);
+    let depth_fill = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("E05 active depth"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    });
+    let depth = depth.create_view(&Default::default());
+    let group = bind_group(
+        device,
+        "E05 GTAO",
+        &layout,
+        &[
+            binding(0, uniform.as_entire_binding()),
+            texture_binding(1, &depth),
+            texture_binding(2, &raw.create_view(&Default::default())),
+        ],
+    );
+    for half in [false, true] {
+        camera.half_resolution = u32::from(half);
+        let rect = if half { [0, 0, 7, 5] } else { camera.viewport };
+        camera.raw = nara_render_core::gpu::RegionUniform {
+            active_rect: rect,
+            allocation: [32, 16, 0, 0],
+        };
+        gpu.queue()
+            .write_buffer(&uniform, 0, bytemuck::bytes_of(&camera));
+        let sample = |poison: u16, outside: f32, active: u16| {
+            let mut pixels = vec![[poison; 4]; 512];
+            let [x, y, w, h] = rect;
+            for j in y..y + h {
+                for i in x..x + w {
+                    pixels[(j * 32 + i) as usize] = [active; 4];
+                }
+            }
+            gpu.queue().write_texture(
+                raw.as_image_copy(),
+                bytemuck::cast_slice(&pixels),
+                wgpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(256),
+                    ..Default::default()
+                },
+                size,
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(outside),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&depth_fill);
+                pass.set_viewport(3., 1., 13., 9., 0.5, 0.5);
+                pass.draw(0..3, 0..1);
+            }
+            {
+                let out = output.create_view(&Default::default());
+                let mut pass = nara_render_core::gpu::begin_color_pass(
+                    &mut encoder,
+                    &out,
+                    "E05 blur",
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                );
+                crate::gpu::set_viewport(&mut pass, viewport);
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                output.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &read,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        bytes_per_row: Some(256),
+                        ..Default::default()
+                    },
+                },
+                size,
+            );
+            gpu.queue().submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            read.slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            let result = read.slice(..).get_mapped_range().unwrap().to_vec();
+            read.unmap();
+            result
+        };
+        let reference = sample(0, 0., 0x3800);
+        assert_eq!(reference, sample(0x7bff, 0., 0x3800));
+        assert_eq!(reference, sample(0x7bff, 0.5, 0x3800));
+        assert_ne!(reference, sample(0, 0., 0x3400));
     }
 }

@@ -16,14 +16,20 @@ pub struct Scene {
     pub sprite: Entity,
     pub camera: Entity,
     probe: Option<wgpu::Buffer>,
+    pub samples: [f32; 4],
 }
 struct Probe(wgpu::Buffer);
 impl PostProcessPass for Probe {
+    fn render_domain(&self) -> Option<nara_render_core::gpu::RenderDomain> {
+        Some(nara_render_core::gpu::RenderDomain::Display)
+    }
+
     fn required_view_transients(&self) -> &[&'static str] {
         &[
             Render3dShared::NORMAL_LABEL,
             Render3dShared::VELOCITY_LABEL,
             Render3dShared::REACTIVE_MASK_LABEL,
+            Render3dShared::DEPTH_LABEL,
         ]
     }
     fn record(
@@ -33,7 +39,7 @@ impl PostProcessPass for Probe {
     ) -> Result<(), WgpuRenderError> {
         for (i, format) in [
             wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureFormat::Rg16Float,
+            wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureFormat::R8Unorm,
         ]
         .into_iter()
@@ -64,6 +70,20 @@ impl PostProcessPass for Probe {
                 },
             );
         }
+        let depth = graph.read(4)?.texture.unwrap();
+        assert_eq!(depth.format(), wgpu::TextureFormat::Depth32Float);
+        context.encoder.copy_texture_to_buffer(
+            depth.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.0,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 768,
+                    bytes_per_row: Some(WIDTH * 4),
+                    rows_per_image: None,
+                },
+            },
+            depth.size(),
+        );
         drop(begin_color_pass(
             context.encoder,
             context.target.view,
@@ -213,7 +233,7 @@ impl Scene {
         let probe = probe.then(|| {
             gpu.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some("surface readback"),
-                size: 768,
+                size: 768 + u64::from(WIDTH * HEIGHT * 4),
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -304,7 +324,16 @@ impl Scene {
             sprite,
             camera,
             probe,
+            samples: [0.; 4],
         }
+    }
+    pub fn probe_raster_depth(&mut self) {
+        self.runner
+            .renderer_mut()
+            .passes_mut()
+            .view_pass_mut::<nara_render_3d::Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .register_feature(SampleDepth(self.probe.clone().unwrap()));
     }
     pub fn change(&mut self, f: impl FnOnce(&mut World)) {
         let result = self
@@ -336,6 +365,10 @@ impl Scene {
         self.runner.readback_primary(&frame).unwrap()
     }
     pub fn surfaces(&mut self) -> ([f32; 4], Vec2, u8) {
+        let (normal, motion, mask, _) = self.surface_sample();
+        (normal, Vec2::new(motion[0], motion[1]), mask)
+    }
+    pub fn surface_sample(&mut self) -> ([f32; 4], [f32; 4], u8, f32) {
         self.frame();
         let buffer = self.probe.as_ref().unwrap();
         let slice = buffer.slice(..);
@@ -353,11 +386,16 @@ impl Scene {
             .unwrap();
         let bytes = slice.get_mapped_range().unwrap();
         let normal = std::array::from_fn(|i| half(&bytes[i * 2..]));
-        let velocity = Vec2::new(half(&bytes[256..]), half(&bytes[258..]));
+        let velocity = std::array::from_fn(|i| half(&bytes[256 + 2 * i..]));
+        let offset = 768 + 4 * ((HEIGHT / 2) * WIDTH + WIDTH / 2) as usize;
+        let depth = f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         let mask = bytes[512];
+        self.samples = std::array::from_fn(|i| {
+            f32::from_le_bytes(bytes[528 + i * 4..532 + i * 4].try_into().unwrap())
+        });
         drop(bytes);
         buffer.unmap();
-        (normal, velocity, mask)
+        (normal, velocity, mask, depth)
     }
 }
 
@@ -401,4 +439,73 @@ pub fn knight() -> Sprite3d {
         .with_size(Vec2::splat(2.5))
         .with_pivot(Vec2::ZERO)
         .with_facing_mode(Sprite3dFacingMode::Fixed)
+}
+
+// Read the four raster depths before resolve into unused padding of the probe.
+struct SampleDepth(wgpu::Buffer);
+impl nara_render_3d::RenderFeature3d for SampleDepth {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::WRITE_SURFACE_VELOCITY,
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
+    }
+    fn prepare_surface_output(
+        &mut self,
+        _: nara_render_3d::FeatureSurfaceOutputs,
+        gpu: &mut nara_render_3d::RenderFeature3dPrepare<'_, '_>,
+        view: &nara_render_3d::RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if view.sample_count != 4 {
+            return Ok(());
+        }
+        let device = gpu.device();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("E12 sample depths"),
+            source: wgpu::ShaderSource::Wgsl(
+                r"
+            @group(0) @binding(0) var depth: texture_depth_multisampled_2d;
+            @group(0) @binding(1) var<storage,read_write> result: array<f32,4>;
+            @compute @workgroup_size(4)
+            fn probe(@builtin(local_invocation_index) i:u32) {
+                result[i]=textureLoad(depth,vec2i(128,128),i32(i));
+            }"
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("E12 depth"),
+            layout: None,
+            module: &module,
+            entry_point: Some("probe"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let result = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let group = nara_render_core::gpu::bind_group(
+            device,
+            "E12 depth",
+            &pipeline.get_bind_group_layout(0),
+            &[
+                nara_render_core::gpu::texture_binding(0, view.raster_depth.unwrap()),
+                nara_render_core::gpu::binding(1, result.as_entire_binding()),
+            ],
+        );
+        {
+            let mut pass = gpu.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        gpu.encoder()
+            .copy_buffer_to_buffer(&result, 0, &self.0, 528, 16);
+        Ok(())
+    }
 }

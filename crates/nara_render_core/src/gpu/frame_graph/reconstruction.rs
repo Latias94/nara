@@ -111,7 +111,6 @@ impl ViewGraph<'_> {
     pub(super) fn finish_reconstruction(
         &mut self,
         passes: &RenderPassRegistry,
-        needs_seed: bool,
     ) -> Result<(), WgpuRenderError> {
         let mode = self.plan.reconstruction;
         if mode == Mode::Identity {
@@ -200,20 +199,8 @@ impl ViewGraph<'_> {
         } else {
             None
         };
-        // A stored, unsharpened HDR version can be sampled directly by the D chain.
-        let direct = self
-            .packet
-            .view_override::<nara_render_settings::TemporalCameraRequest>(
-                self.packet.views()[self.view].id,
-            )
-            // An explicit plan without camera quality metadata owns its output contract.
-            // A downstream scope seed copies from this read-only version into a new texture.
-            .is_none_or(|c| {
-                c.sharpen_strength == 0.
-                    && !needs_seed
-                    && !matches!(self.packet.views()[self.view].load, ViewLoadOp::Load)
-            });
-        let output = if let Some(h) = candidate.filter(|_| direct) {
+        // RCAS and scope seeds always write distinct D resources. Keep the candidate immutable.
+        let output = if let Some(h) = candidate {
             h.color
         } else {
             let mut desc = PooledTextureDescriptor::target(region.allocation, req.output);
@@ -362,13 +349,15 @@ impl<'a> GraphBindings<'a> {
     ) -> Result<ReconstructionBinding<'a>, WgpuRenderError> {
         let node = &self.plan.declaration.extras.nodes[index];
         let texture = |t: RegionTexture| {
-            let target = self.bind(t.texture.resource)?.target;
+            let binding = self.bind(t.texture.resource)?;
+            let target = binding.target;
             if target.extent != t.region.allocation || RegionUniform::try_from(t.region).is_err() {
                 return Err(WgpuRenderError::InvalidTarget(
                     "invalid reconstruction region",
                 ));
             }
             Ok(ReconstructionTexture {
+                allocation_id: binding.allocation_id,
                 target,
                 region: t.region,
             })

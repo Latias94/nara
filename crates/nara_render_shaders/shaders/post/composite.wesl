@@ -1,4 +1,5 @@
-import package::core::color::{aces_fitted, agx, linear_to_srgb, srgb_to_linear};
+import package::core::region::{ImageRegionUniform, region_clamp_texel};
+import package::post::color_ops::{tone_map, raster_precision, quantize};
 import package::post::fullscreen::{fullscreen_position, canvas_pixel, canvas_linear};
 import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 import package::post::vignette::vignette_multiplier;
@@ -25,6 +26,7 @@ struct Settings {
     finish_camera: u32,
     bloom_soft_knee: f32,
     linear_canvas: u32,
+    motion_region: ImageRegionUniform,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -111,19 +113,21 @@ fn history_at(local: vec2f) -> vec3f {
 
 @fragment
 fn fs_extract_temporal(@builtin(position) position: vec4f) -> BloomHistory {
-    let local = position.xy * 2.0;
+    let local = min(position.xy * 2.0, settings.view_rect.zw - 0.5);
     let samples = highlight_quad(vec2i(position.xy) * 2);
     var color = karis_average(samples);
     if settings.bloom_history != 0u {
-        let origin = settings.view_rect.xy;
         let size = settings.view_rect.zw;
+        var valid = true;
         var previous = local + settings.jitter_delta;
         if settings.bloom_velocity != 0u {
-            let raster = origin + local + settings.velocity_offset;
-            let motion = textureLoad(exposure_or_velocity, view_pixel(vec2i(raster)), 0).xy;
-            previous -= motion * size;
+            let r = settings.motion_region;
+            let raster = vec2f(r.active_rect.xy) + (local / size) * vec2f(r.active_rect.zw) + settings.velocity_offset;
+            let motion = textureLoad(exposure_or_velocity, region_clamp_texel(r, vec2i(floor(raster))), 0);
+            valid = motion.w != 0.0;
+            previous -= motion.xy * size;
         }
-        if all(previous >= vec2f(0.0)) && all(previous <= size) {
+        if valid && all(previous >= vec2f(0.0)) && all(previous < size) {
             let history = history_at(previous);
             let low = min(min(samples[0], samples[1]), min(samples[2], samples[3]));
             let high = max(max(samples[0], samples[1]), max(samples[2], samples[3]));
@@ -193,32 +197,8 @@ fn fs_bloom_upsample(input: BloomVertex) -> @location(0) vec4f {
     return vec4f(bloom_box(input.uv, step), 0.0);
 }
 
-fn tone_map(rgb: vec3f, alpha: f32) -> vec3f {
-    if settings.tone_mapping == 0u {
-        return rgb;
-    }
-    if alpha <= 0.0 {
-        return vec3f(0.0);
-    }
-    // Tone mapping is nonlinear. Apply it to straight color, then restore scene coverage.
-    let straight = clamp(rgb / alpha, vec3f(0.0), vec3f(POST_HALF_FLOAT_MAX));
-    if settings.tone_mapping == 1u {
-        return aces_fitted(straight) * alpha;
-    }
-    return agx(straight) * alpha;
-}
-
 fn world_pixel(position: vec2f) -> vec2i {
     return canvas_pixel(position, settings.physical_rect, textureDimensions(source));
-}
-
-fn raster_precision(color: vec4f) -> vec4f {
-    // Match the Rgba16Float store without requiring shader f16 support. Subnormal values
-    // use the same step as the smallest normal half float (biased f32 exponent 113).
-    let bounded = clamp(color, vec4f(-POST_HALF_FLOAT_MAX), vec4f(POST_HALF_FLOAT_MAX));
-    let exponent = bitcast<vec4u>(abs(bounded)) & vec4u(0x7f800000u);
-    let step = bitcast<vec4f>(max(exponent, vec4u(113u << 23u)) - vec4u(10u << 23u));
-    return round(bounded / step) * step;
 }
 
 fn scene_color(pixel: vec2i) -> vec4f {
@@ -238,7 +218,7 @@ fn finish_camera(pixel: vec2i, color: vec4f) -> vec4f {
 }
 
 fn composite(pixel: vec2i, scene: vec4f, multiplier: f32) -> vec4f {
-    let rgb = max(tone_map(scene.rgb * multiplier, scene.a), vec3f(0.0));
+    let rgb = max(tone_map(scene.rgb * multiplier, scene.a, settings.tone_mapping), vec3f(0.0));
     var color = raster_precision(vec4f(rgb, scene.a));
     if settings.finish_camera != 0u {
         color = finish_camera(pixel, color);
@@ -249,24 +229,8 @@ fn composite(pixel: vec2i, scene: vec4f, multiplier: f32) -> vec4f {
     return color;
 }
 
-fn hash_pixel(pixel: vec2u, salt: u32) -> f32 {
-    var bits = (pixel.x * 0x9e3779b9u) ^ (pixel.y * 0x85ebca6bu) ^ salt;
-    bits = (bits ^ (bits >> 16u)) * 0x7feb352du;
-    bits = (bits ^ (bits >> 15u)) * 0x846ca68bu;
-    return f32((bits ^ (bits >> 16u)) & 0x00ffffffu) / 16777216.0;
-}
-
 fn output_color(color: vec4f, pixel: vec2i) -> vec4f {
-    let alpha = clamp(color.a, 0.0, 1.0);
-    let rgb = clamp(color.rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha));
-    if settings.dither != 0u {
-        let encoded = linear_to_srgb(rgb);
-        let noise = (hash_pixel(vec2u(pixel), 0x243f6a88u) + hash_pixel(vec2u(pixel), 0x85a308d3u) - 1.0) / 255.0;
-        let high = linear_to_srgb(vec3f(alpha));
-        let dithered = srgb_to_linear(clamp(encoded + noise, vec3f(0.0), high));
-        return vec4f(select(rgb, dithered, (rgb > vec3f(0.0)) & (rgb < vec3f(alpha))), alpha);
-    }
-    return vec4f(rgb, alpha);
+    return quantize(color, pixel, settings.rgb_limit, select(0u, 8u, settings.dither != 0u));
 }
 
 fn cas_tap(pixel: vec2i, center: vec4f) -> vec3f {

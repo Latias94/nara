@@ -1,9 +1,10 @@
 import package::gi::lattice::{Lattice, oct_direction, tile_origin, wrap_index};
 import package::gi::numeric::{finite, finite_channels, radiance_rgb};
-import package::gi::screen::{ScreenCamera, depth_at, facing_normal, on_screen, project, raster_position, unproject};
+import package::gi::screen::{ImageRegionUniform, ScreenCamera, depth_at, facing_normal, on_screen, project, raster_position, unproject};
 
 struct Update {
     camera: ScreenCamera,
+    previous_region: ImageRegionUniform,
     lattice: Lattice,
     current_to_previous: mat4x4f,
     sun_direction_history: vec4f,
@@ -66,9 +67,11 @@ fn scene_bounce(point: vec3f, analytic: vec3f) -> vec3f {
         return analytic;
     }
     let clip = view.current_to_previous * vec4f(point, 1.0);
-    let raster = raster_position(view.camera, clip);
+    var previous = view.camera;
+    previous.region = view.previous_region;
+    let raster = raster_position(previous, clip);
     let pixel = vec2i(floor(raster.xy));
-    if raster.z <= 0.0 || !on_screen(view.camera, pixel) {
+    if raster.z <= 0.0 || !on_screen(previous, pixel) {
         return analytic;
     }
     let depth = textureLoad(previous_scene_depth, pixel, 0).r;

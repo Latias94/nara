@@ -143,6 +143,8 @@ pub enum AdmissionChange {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedAdmissionReport {
+    pub target: RenderTarget,
+    pub resolution: ViewResolution,
     pub view_id: RenderViewId,
     pub requested: AdmissionOutcome,
     pub resolved: AdmissionOutcome,
@@ -334,6 +336,7 @@ pub struct Reconstruct<T = RegionTexture> {
 }
 #[derive(Clone, Copy)]
 pub struct ReconstructionTexture<'a> {
+    pub allocation_id: Option<super::GpuAllocationId>,
     pub target: super::RenderTargetView<'a>,
     pub region: ImageRegion,
 }
@@ -351,8 +354,29 @@ pub struct ReconstructionContext<'a> {
     #[cfg(not(target_family = "wasm"))]
     pub native: Option<&'a mut dyn super::NativeReconstructionDispatcher>,
 }
+/// Restores a transferred kernel with its prepared camera snapshots and GPU cache intact.
+#[cfg(not(target_family = "wasm"))]
+pub type ThreadReconstruction = Box<dyn FnOnce() -> Box<dyn ReconstructionPass> + Send>;
+
 /// A single device-local implementation dispatches the admitted mode per view.
 pub trait ReconstructionPass: 'static {
+    #[cfg(not(target_family = "wasm"))]
+    fn supports_pipelined_execution(&self) -> bool {
+        false
+    }
+    #[cfg(not(target_family = "wasm"))]
+    fn into_thread_pass(self: Box<Self>) -> Option<ThreadReconstruction> {
+        None
+    }
+    /// Freeze per-camera data after admission, including views with no display effects.
+    fn prepare_views(
+        &mut self,
+        _world: &nara_ecs::World,
+        _views: &mut dyn Iterator<Item = (&crate::ExtractedView, ResolvedViewPlan)>,
+    ) {
+    }
+    fn abort_frame(&mut self) {}
+    fn retire_views(&mut self, _matches: &dyn Fn(TemporalViewId) -> bool) {}
     fn requirements(
         &self,
         plan: &ResolvedViewPlan,

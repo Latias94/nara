@@ -393,3 +393,72 @@ fn graph_records_reconstruction_after_all_mask_writers_or_zero_fallback() {
         assert_eq!(&trace[3..], &[("retire", transaction); 3]);
     }
 }
+
+#[test]
+fn zero_sharpen_skips_the_display_draw_and_both_tiers_reuse_the_candidate() {
+    use nara_post_process_3d::{BuiltinReconstruction, RcasPass, prelude::TaaSettings};
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let display = ImageRegion::full(extent).unwrap();
+    let render = ImageRegion::full(Extent2d::new(8, 8).unwrap()).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut world = nara_ecs::World::new();
+    let camera = world.spawn(TaaSettings::default()).id();
+    let mut views = ExtractedViews::default();
+    let id = RenderViewId::try_acquire().unwrap();
+    views.push(ExtractedView::from_camera(
+        id,
+        camera,
+        RenderLayerMask::ALL,
+        RenderTarget::Image(image.image()),
+        display.active,
+        ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+        0,
+        Some(Color::BLACK),
+    ));
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let frame = build_image_render_frame_packet(source, 1, &views, image)
+        .unwrap()
+        .unwrap();
+    let view = &frame.views()[0];
+    let mut pass = RcasPass::new();
+    assert_eq!(pass.render_domain(), Some(RenderDomain::Display));
+    let kernel = BuiltinReconstruction::new(Default::default(), nara_core::Mat4::IDENTITY);
+    for mode in [
+        ReconstructionMode::BuiltinTier0,
+        ReconstructionMode::BuiltinTier1,
+    ] {
+        let mut plan = ResolvedViewPlan::native(ViewResolution::new(display, render).unwrap());
+        plan.reconstruction = mode;
+        let req = kernel.requirements(&plan).unwrap();
+        assert_eq!(req.output, req.history.unwrap().color);
+        assert!(req.usage.contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        for strength in [0., 0.17] {
+            world
+                .get_mut::<TaaSettings>(camera)
+                .unwrap()
+                .sharpen_strength = strength;
+            pass.begin_planning();
+            let draw = pass
+                .plan_resolved_view(
+                    &world,
+                    &frame,
+                    PooledTextureDescriptor::target(extent, Format::Rgba16Float),
+                    &gpu,
+                    PostProcessInvocation {
+                        view: Some(view),
+                        index: 0,
+                    },
+                    Some(&plan),
+                )
+                .unwrap();
+            assert_eq!(draw.is_some(), strength > 0.);
+            if draw.is_some() {
+                assert!(pass.history_textures(view).is_empty());
+            }
+        }
+    }
+}

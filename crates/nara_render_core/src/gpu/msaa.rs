@@ -192,10 +192,23 @@ impl MsaaPipelines {
     pub fn copy_color_with_allocation(
         &mut self,
         context: &mut RenderPassContext<'_>,
+        source: (RenderTargetView<'_>, Option<super::GpuAllocationId>),
+        color: RenderTargetView<'_>,
+        samples: u32,
+        frame: u64,
+    ) -> Result<(), WgpuRenderError> {
+        self.copy_color_region(context, source, color, samples, frame, None)
+    }
+
+    /// Restrict a copy to the admitted viewport and load a previously published destination.
+    pub fn copy_color_region(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
         (source, allocation): (RenderTargetView<'_>, Option<super::GpuAllocationId>),
         color: RenderTargetView<'_>,
         samples: u32,
         frame: u64,
+        region: Option<(ViewportRect, bool)>,
     ) -> Result<(), WgpuRenderError> {
         let (pipeline, _) =
             self.color_pipeline(color.format, samples, None, frame, context.pipeline_cache())?;
@@ -209,12 +222,15 @@ impl MsaaPipelines {
         } else {
             "nara_3d_scene_color_copy"
         };
-        let mut pass = begin_color_pass(
-            context,
-            color.view,
-            label,
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-        );
+        let load = if matches!(region, Some((_, true))) {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
+        let mut pass = begin_color_pass(context, color.view, label, load);
+        if let Some((rect, _)) = region {
+            set_viewport(&mut pass, rect);
+        }
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &binding, &[]);
         pass.draw(0..3, 0..1);
@@ -245,8 +261,8 @@ impl MsaaPipelines {
         depth: super::GraphTexture<'_>,
         target: RenderTargetView<'_>,
         preserve: bool,
+        viewport: ViewportRect,
     ) {
-        let viewport = context.active_view().map(|view| view.viewport);
         self.prewarm_depth(context.device);
         let pipeline = self.resolve_depth.as_ref().unwrap();
         let binding =
@@ -261,9 +277,7 @@ impl MsaaPipelines {
         };
         let mut pass =
             begin_depth_pass_with_load(context, "nara_3d_msaa_resolve_depth", target.view, load);
-        if let Some(viewport) = viewport {
-            set_viewport(&mut pass, viewport);
-        }
+        set_viewport(&mut pass, viewport);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &binding, &[]);
         pass.draw(0..3, 0..1);

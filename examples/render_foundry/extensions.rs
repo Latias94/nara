@@ -595,11 +595,13 @@ impl RenderFeature3d for ScannerBeamFeature {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct EdgeUniform {
+    rect: [u32; 4],
     params: [f32; 4], // x = time, y = toon_ink (0.0 = cyber accent, 1.0 = dark ink), z = strength, w = unused
 }
 
 const TACTICAL_EDGE_WGSL: &str = r#"
 struct EdgeUniform {
+    rect: vec4u,
     params: vec4<f32>,
 };
 
@@ -607,6 +609,8 @@ struct EdgeUniform {
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var scene_normal: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> edge: EdgeUniform;
+@group(0) @binding(4) var motion: texture_2d<f32>;
+@group(0) @binding(5) var reactive: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -615,20 +619,36 @@ fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 }
 
 fn load_depth(p: vec2<i32>, limit: vec2<i32>) -> f32 {
-    return textureLoad(scene_depth, clamp(p, vec2<i32>(0), limit), 0);
+    return textureLoad(scene_depth, clamp(p, vec2i(edge.rect.xy), limit), 0);
 }
 
 fn load_normal(p: vec2<i32>, limit: vec2<i32>) -> vec4<f32> {
-    return textureLoad(scene_normal, clamp(p, vec2<i32>(0), limit), 0);
+    return textureLoad(scene_normal, clamp(p, vec2i(edge.rect.xy), limit), 0);
 }
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims = vec2<i32>(textureDimensions(scene_color));
-    let limit = dims - vec2<i32>(1);
-    let p = clamp(vec2<i32>(pos.xy), vec2<i32>(0), limit);
+    return shade_edge(pos, 1.0);
+}
 
-    let color = textureLoad(scene_color, p, 0);
+@fragment
+fn fs_temporal(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let p = surface_pixel(pos);
+    let v = textureLoad(motion, p, 0);
+    let mask = textureLoad(reactive, p, 0).r;
+    let speed = select(0.0, saturate(length(v.xy) * 32.0), v.w == 1.0);
+    return shade_edge(pos, 1.0 - 0.5 * max(speed, mask));
+}
+
+fn surface_pixel(pos: vec4f) -> vec2i {
+    let uv = pos.xy / vec2f(textureDimensions(scene_color));
+    return vec2i(edge.rect.xy + min(vec2u(uv * vec2f(edge.rect.zw)), edge.rect.zw - 1u));
+}
+
+fn shade_edge(pos: vec4f, confidence: f32) -> vec4f {
+    let limit = vec2i(edge.rect.xy + edge.rect.zw) - 1;
+    let p = surface_pixel(pos);
+    let color = textureLoad(scene_color, vec2i(pos.xy), 0);
     let d_c = load_depth(p, limit);
     let n_c = load_normal(p, limit);
 
@@ -662,7 +682,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // L1-L3 PBR subtle holographic tactical depth/normal edge accent.
         let scan_band = pow(0.5 + 0.5 * sin(d_c * 240.0 - edge.params.x * 3.5), 10.0);
         let accent = vec3<f32>(0.16, 0.95, 1.35) * color.a;
-        rgb = rgb + accent * (edge_mask * (0.045 + 0.24 * scan_band));
+        rgb = rgb + accent * (edge_mask * confidence * (0.045 + 0.24 * scan_band));
     }
     return vec4<f32>(rgb, color.a);
 }
@@ -673,6 +693,7 @@ type EdgeBindGroupKey = (
     wgpu::TextureView,
     wgpu::TextureView,
     wgpu::TextureView,
+    Option<[wgpu::TextureView; 2]>,
     wgpu::Buffer,
 );
 
@@ -694,11 +715,11 @@ pub struct TacticalEdgePostProcess {
 impl TacticalEdgePostProcess {
     pub const PASS_ID: PassId = PassId("foundry.tactical_edge");
 
-    pub fn new(only_target: RenderTarget) -> Self {
+    pub fn new(only_target: RenderTarget, toon_ink: bool) -> Self {
         Self {
             only_target,
             time: 0.0,
-            toon_ink: false,
+            toon_ink,
             frame: 0,
             epoch: None,
             pipeline: None,
@@ -714,7 +735,16 @@ impl PostProcessPass for TacticalEdgePostProcess {
     }
 
     fn required_view_transients(&self) -> &[&'static str] {
-        &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
+        if self.toon_ink {
+            &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
+        } else {
+            &[
+                Render3dShared::DEPTH_LABEL,
+                Render3dShared::NORMAL_LABEL,
+                Render3dShared::VELOCITY_LABEL,
+                Render3dShared::REACTIVE_MASK_LABEL,
+            ]
+        }
     }
 
     fn plan(
@@ -750,6 +780,14 @@ impl PostProcessPass for TacticalEdgePostProcess {
         let color = pass.read(0)?.target;
         let depth = pass.read(1)?.target;
         let normal = pass.read(2)?.target;
+        let temporal = if self.toon_ink {
+            None
+        } else {
+            Some([
+                pass.read(3)?.target.view.clone(),
+                pass.read(4)?.target.view.clone(),
+            ])
+        };
         let output = pass.write(0)?.target;
         if self
             .pipeline
@@ -812,7 +850,31 @@ impl PostProcessPass for TacticalEdgePostProcess {
                                 },
                                 count: None,
                             },
-                        ],
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 4,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: false,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 5,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: false,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                        ][..if self.toon_ink { 4 } else { 6 }],
                     });
             let pipeline_layout =
                 context
@@ -835,7 +897,11 @@ impl PostProcessPass for TacticalEdgePostProcess {
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
-                        entry_point: Some("fs_main"),
+                        entry_point: Some(if self.toon_ink {
+                            "fs_main"
+                        } else {
+                            "fs_temporal"
+                        }),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: output.format,
@@ -854,7 +920,20 @@ impl PostProcessPass for TacticalEdgePostProcess {
             self.pipeline = Some((output.format, pipeline, layout));
         }
 
+        let rect = context
+            .frame
+            .views()
+            .iter()
+            .find_map(|v| context.view_plan(v.id))
+            .map(|p| p.resolution.render_rect)
+            .ok_or(WgpuRenderError::InvalidTarget("missing tactical camera"))?;
         let uniform = EdgeUniform {
+            rect: [
+                rect.physical_x,
+                rect.physical_y,
+                rect.physical_width,
+                rect.physical_height,
+            ],
             params: [
                 self.time,
                 if self.toon_ink { 1.0 } else { 0.0 },
@@ -874,33 +953,41 @@ impl PostProcessPass for TacticalEdgePostProcess {
                 color.view.clone(),
                 depth.view.clone(),
                 normal.view.clone(),
+                temporal.clone(),
                 uniform_buffer.clone(),
             ),
             self.frame,
             || {
+                let mut entries = vec![
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(color.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(depth.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(normal.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: uniform_buffer.as_entire_binding(),
+                    },
+                ];
+                if let Some(views) = &temporal {
+                    entries.extend(views.iter().enumerate().map(|(i, v)| wgpu::BindGroupEntry {
+                        binding: 4 + i as u32,
+                        resource: wgpu::BindingResource::TextureView(v),
+                    }));
+                }
                 GpuContext::create_bind_group(
                     context.device,
                     &wgpu::BindGroupDescriptor {
                         label: Some("foundry.tactical_edge.bg"),
                         layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(color.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(depth.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::TextureView(normal.view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: uniform_buffer.as_entire_binding(),
-                            },
-                        ],
+                        entries: &entries,
                     },
                 )
             },

@@ -225,16 +225,19 @@ impl BloomPipelines {
                     let mut values = settings.values;
                     values.bloom_history = u32::from(history.history_valid);
                     values.bloom_velocity = u32::from(velocity.is_some());
-                    let rect = context
+                    let active = context
                         .view_plan(id)
                         .map_or(metadata.viewport, |plan| plan.resolution.render_rect);
-                    values.physical_rect = [
-                        rect.physical_x,
-                        rect.physical_y,
-                        rect.physical_width,
-                        rect.physical_height,
-                    ]
-                    .map(|x| x as f32);
+                    if let Some(texture) = velocity {
+                        values.motion_region =
+                            crate::gpu::RegionUniform::try_from(crate::ImageRegion {
+                                active,
+                                allocation: texture.target.extent,
+                            })
+                            .map_err(|_| {
+                                WgpuRenderError::InvalidTarget("invalid bloom motion region")
+                            })?;
+                    }
                     if context.scene_color_dejittered() {
                         values.velocity_offset = context
                             .view_plan(id)
@@ -258,20 +261,14 @@ impl BloomPipelines {
                         velocity.map_or(source.target.view, |velocity| velocity.target.view),
                     );
                     let pipeline = self.temporal.get_or_insert_with(|| {
-                        let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("nara_bloom_history"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                crate::shader::builtin::BLOOM_HISTORY.into(),
-                            ),
-                        });
                         RasterPipeline {
                             vertex: (shader, "vs_main"),
                             layout: Some(&bindings.layouts.composite_exposure),
                             cache: context.pipeline_cache(),
                             ..RasterPipeline::fullscreen(
                                 "nara_bloom_temporal",
-                                &fragment,
-                                "fs_temporal_bloom",
+                                shader,
+                                "fs_extract_temporal",
                                 &[
                                     Some(SceneComposite::FORMAT.into()),
                                     Some(SceneComposite::FORMAT.into()),
@@ -403,6 +400,21 @@ impl BloomPipelines {
         }
         context.record_draw_calls(1);
         Ok(())
+    }
+}
+
+pub(super) fn result_view(
+    context: &mut RenderPassContext<'_>,
+    bindings: &mut PostProcessBindings,
+    result: GraphTexture<'_>,
+    mode: BloomMode,
+) -> Result<wgpu::TextureView, WgpuRenderError> {
+    match mode {
+        BloomMode::Classic => Ok(result.target.view.clone()),
+        BloomMode::MipChain => {
+            let mips = bindings.mips(context, mip_texture(result)?);
+            Ok(bound_mip(mips, 0)?.view.clone())
+        }
     }
 }
 

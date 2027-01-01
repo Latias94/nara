@@ -57,6 +57,7 @@ impl Choice {
         Ok(())
     }
     fn inspect(
+        world: &World,
         input: &RenderInput,
         view: &crate::ExtractedView,
         budget: RenderMemoryBudget,
@@ -66,7 +67,14 @@ impl Choice {
         let preset = budget.preset;
         let packet = input.packet();
         let id = view.id;
-        let camera = packet.view_override::<TemporalCameraRequest>(id);
+        let camera = packet
+            .view_override::<TemporalCameraRequest>(id)
+            .copied()
+            .or_else(|| {
+                passes
+                    .view_renderer(view.pipeline(world))?
+                    .camera_request(world, view)
+            });
         let request = packet.view_override::<UpscalerRequest>(id);
         let mut density = input.resolution_request;
         let manual = density.role == ViewTargetRole::ManualCanvas;
@@ -329,8 +337,14 @@ impl Batch {
                 if view.dimension() == crate::ViewDimension::ThreeD
                     && !input.plans.contains_key(&view.id)
                 {
-                    let mut choice =
-                        Choice::inspect(input, view, budget, &renderer.context, &renderer.passes)?;
+                    let mut choice = Choice::inspect(
+                        world,
+                        input,
+                        view,
+                        budget,
+                        &renderer.context,
+                        &renderer.passes,
+                    )?;
                     let mut key = identity(input.packet(), renderer.context.epoch(), view.id);
                     if let Some(window) = input.packet.presentation_window()
                         && input.packet.image_registration().is_none()
@@ -569,7 +583,13 @@ impl Batch {
         }
         Ok(())
     }
-    pub fn report(&self, resources: &mut GpuFrameResources, gpu: &GpuContext, bytes: u64) {
+    pub fn report(
+        &self,
+        resources: &mut GpuFrameResources,
+        gpu: &GpuContext,
+        bytes: u64,
+        jobs: &[(RenderInput, Option<JobTarget<'_>>)],
+    ) {
         let bytes = resources.history_charges(bytes);
         let resident_peak_bytes = gpu.callbacks().peak_residency().max(bytes);
         resources.journal.steps.extend(
@@ -580,19 +600,24 @@ impl Batch {
         );
         let reports = &mut resources.journal.reports;
         reports.clear();
-        reports.extend(
-            self.choices
-                .iter()
-                .filter(|(id, _)| resources.journal.pools.contains_key(id))
-                .map(|(&view_id, c)| ResolvedAdmissionReport {
-                    view_id,
-                    requested: c.requested,
-                    resolved: c.current,
-                    reason: c.reason,
-                    bytes,
-                    resident_peak_bytes,
-                }),
-        );
+        for (input, _) in jobs {
+            for (&view_id, plan) in &input.plans {
+                if let Some(c) = self.choices.get(&view_id)
+                    && resources.journal.pools.contains_key(&view_id)
+                {
+                    reports.push(ResolvedAdmissionReport {
+                        target: input.packet.temporal_target(),
+                        resolution: plan.resolution,
+                        view_id,
+                        requested: c.requested,
+                        resolved: c.current,
+                        reason: c.reason,
+                        bytes,
+                        resident_peak_bytes,
+                    });
+                }
+            }
+        }
         reports.sort_by_key(|r| r.view_id);
     }
 }
@@ -636,6 +661,7 @@ impl Batch {
     ) -> Result<Option<u64>, WgpuRenderError> {
         use crate::gpu::external_upscaler::*;
         let mut private = 0u64;
+        let mut serial = HashSet::new();
         for ((frame, _), target) in jobs.iter().zip(plans) {
             for (index, view) in frame.packet.views().iter().enumerate() {
                 let id = view.id;
@@ -671,6 +697,12 @@ impl Batch {
                     && external.admitted.max_render == r.render_allocation
                     && external.max_in_flight == c.current.history.max_in_flight
                 {
+                    if external.recovery == UpscalerRecovery::SerialReset
+                        && (!serial.insert(key) || passes.serial_pending(key))
+                    {
+                        c.fallback(id, Reason::BackendUnavailable, fallback)?;
+                        return Ok(None);
+                    }
                     if !passes.has_native(external) {
                         private = private.saturating_add(external.private_bytes);
                     }
@@ -730,6 +762,10 @@ impl Batch {
                     return Ok(None);
                 };
                 let k = if s.recovery == UpscalerRecovery::SerialReset {
+                    if !serial.insert(key) || passes.serial_pending(key) {
+                        c.fallback(id, Reason::BackendUnavailable, fallback)?;
+                        return Ok(None);
+                    }
                     1
                 } else {
                     s.max_in_flight

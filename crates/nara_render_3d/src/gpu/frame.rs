@@ -349,8 +349,9 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry, wind, extensions): (
+        (draws, jitters, geometry, wind, extensions): (
             &InstanceStreams,
+            &crate::ViewJitters3d,
             &mut GeometryBindings,
             crate::WindField3d,
             impl Fn(&nara_render_core::ExtractedView) -> Option<&'a crate::ViewMetadata>,
@@ -376,10 +377,6 @@ impl FrameData {
         let mut raster_origins = Vec::new();
         let mut irradiance_grids = Vec::new();
 
-        let extent = context
-            .frame
-            .world_canvas()
-            .map_or(context.frame.target().extent(), |canvas| canvas.extent());
         let mut views = HashMap::new();
         let active = context
             .frame
@@ -414,8 +411,16 @@ impl FrameData {
                     &mut shadow_views,
                 )?),
             };
+            let plan = context
+                .view_plan(view.id)
+                .required("missing 3D view resolution")?;
+            let extent = plan.resolution.render_allocation;
+            let viewport = plan.resolution.render_rect;
             let mut data = scene.view_data(view, camera);
-            data.set_scene_color_viewport(view.viewport, extent);
+            if super::scene::temporal_kernel(&plan) {
+                data.environment[3] = plan.sampling.current.mip_lod_bias;
+            }
+            data.set_scene_color_viewport(viewport, extent);
             let surface = SurfaceView {
                 world_to_view_normal: camera
                     .world_to_view_normal()
@@ -426,19 +431,18 @@ impl FrameData {
                     .copied()
                     .unwrap_or_default(),
                 viewport: [
-                    view.viewport.physical_x as f32,
-                    view.viewport.physical_y as f32,
-                    view.viewport.physical_width as f32,
-                    view.viewport.physical_height as f32,
+                    viewport.physical_x as f32,
+                    viewport.physical_y as f32,
+                    viewport.physical_width as f32,
+                    viewport.physical_height as f32,
                 ],
             };
             let clip = batches.cull.clip;
-            let temporal = super::scene::prepare_temporal(camera, context, view, extent, settings);
-            let jitter = crate::ViewJitter3d::sample(
-                settings.and_then(super::scene::ViewSettings::effective_jitter),
-                temporal.frame_index,
-                view.viewport,
-            );
+            let temporal = context
+                .view_frame_context_3d(view.id)
+                .required("missing upload camera metadata")?
+                .temporal;
+            let jitter = jitters.get(view.id).unwrap_or_default();
             data.world_to_clip = jitter.raster_clip(clip).to_cols_array_2d();
             let inverse_clip = clip.inverse();
             data.clip_to_world = jitter.raster_clip_inverse(inverse_clip).to_cols_array_2d();
@@ -448,10 +452,11 @@ impl FrameData {
             data.prev_world_to_clip = if temporal.reset_geometry {
                 clip
             } else {
-                let delta = origin.as_dvec3() - temporal.prev_origin.as_dvec3();
-                let prev = temporal.prev_relative_world_to_clip;
-                let translation = prev.as_dmat4() * delta.extend(1.0);
-                Mat4::from_cols(prev.x_axis, prev.y_axis, prev.z_axis, translation.as_vec4())
+                super::scene::rebase_clip(
+                    temporal.prev_relative_world_to_clip,
+                    origin,
+                    temporal.prev_origin,
+                )
             }
             .to_cols_array_2d();
             data.temporal = [
@@ -479,7 +484,7 @@ impl FrameData {
                 && (has_lights || has_probes || has_irradiance))
                 || !scratch.planned.is_empty()
             {
-                let grid = RelativeGrid::new(camera, origin, view.viewport, jitter);
+                let grid = RelativeGrid::new(camera, origin, viewport, jitter);
                 data.cluster = grid.relative_view(origin);
                 data.fog.set_near_center(grid.near_center(origin));
                 let use_gpu = cluster_lists.plan_gpu(

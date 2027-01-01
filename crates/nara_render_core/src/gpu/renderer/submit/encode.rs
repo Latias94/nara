@@ -411,9 +411,11 @@ impl Renderer {
                     self.resources.uploads.recording_staging(),
                 )?
             };
-            self.resources
-                .journal
-                .submitted(&ticket, targets.iter().map(|t| t.packet.temporal_target()));
+            self.resources.journal.submitted(
+                &ticket,
+                targets.iter().map(|t| t.packet.temporal_target()),
+                &mut self.passes,
+            );
             retired_submission = Some(ticket.clone());
             self.resources.uploads.finish_mapped(staging_maps);
             if should_commit_migrations {

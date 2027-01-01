@@ -335,6 +335,9 @@ impl RenderPassRegistry {
         for entry in self.producers.values_mut() {
             entry.abort();
         }
+        if let Some(pass) = self.reconstruction.as_mut() {
+            pass.abort_frame();
+        }
         frame_hook!(self, abort_frame);
     }
 
@@ -445,6 +448,21 @@ impl RenderPassRegistry {
     }
 }
 impl crate::gpu::HistoryHook for RenderPassRegistry {
+    fn submitted(
+        &mut self,
+        id: crate::gpu::HistoryTransactionId,
+        ticket: crate::gpu::SubmissionTicket,
+    ) {
+        self.visit_histories(|h| h.submitted(id, ticket));
+    }
+    fn retire_views(&mut self, matches: &dyn Fn(crate::gpu::TemporalViewId) -> bool) {
+        self.visit_histories(|h| h.retire_views(matches));
+        if let Some(pass) = self.reconstruction.as_mut() {
+            pass.retire_views(matches);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.retire_native(matches);
+    }
     fn commit(&mut self, id: crate::gpu::HistoryTransactionId) {
         self.visit_histories(|hook| hook.commit(id));
     }

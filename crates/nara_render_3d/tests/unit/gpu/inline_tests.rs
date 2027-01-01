@@ -7,6 +7,52 @@ use super::*;
 use crate::RenderFeature3dStage;
 
 #[test]
+fn producer_retains_inflight_versions_without_publishing_aborted_samples() {
+    use nara_render_core::{
+        RenderFrameSourceGeneration, RenderTarget, RenderViewId,
+        gpu::{
+            DeviceLifecycle, HistoryHook, HistoryTransactions, HistoryVersionPoolConfig,
+            SubmissionTicket, TemporalViewId,
+        },
+    };
+    let epoch = DeviceLifecycle::default().begin_request().unwrap();
+    let view = TemporalViewId {
+        epoch,
+        source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        view_id: RenderViewId::try_acquire().unwrap(),
+        target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
+        registration_generation: 1,
+    };
+    let config = HistoryVersionPoolConfig { max_in_flight: 2 };
+    let mut tx = HistoryTransactions::new(epoch);
+    let mut producer = history::Producer::default();
+    let committed = tx.reserve(view, config, vec![]).unwrap();
+    producer
+        .stage_version(tx.handle(committed).unwrap(), 1)
+        .unwrap();
+    assert!(tx.record(committed));
+    assert!(tx.submit(committed, SubmissionTicket { epoch, serial: 1 }));
+    assert!(tx.commit(committed, &mut producer));
+    assert!(tx.retire(committed, &mut producer));
+    let parent = tx.reserve(view, config, vec![]).unwrap();
+    let handle = tx.handle(parent).unwrap();
+    assert_eq!(producer.parent(handle), Some(&1));
+    producer.stage_version(handle, 2).unwrap();
+    let child = tx.reserve(view, config, vec![]).unwrap();
+    let next = tx.handle(child).unwrap();
+    assert_eq!(producer.parent(next), Some(&2));
+    producer.stage_version(next, 3).unwrap();
+    assert!(tx.abort(parent, &mut producer));
+    assert_eq!(producer.staged(view.view_id), None);
+    assert_eq!(producer.submitted(view.view_id), Some(&1));
+    producer.retire_views(&|v| v.target == view.target);
+    assert!(tx.retire(child, &mut producer));
+    assert_eq!(producer.parent(handle), Some(&1));
+    assert!(tx.retire(parent, &mut producer));
+    assert_eq!(producer.parent(handle), None);
+}
+
+#[test]
 fn cached_query_matches_new_archetypes_and_switches_worlds() {
     #[derive(nara_ecs::Component)]
     struct Value(u32);

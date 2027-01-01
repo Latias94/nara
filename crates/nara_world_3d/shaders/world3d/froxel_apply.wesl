@@ -29,7 +29,7 @@ fn froxel_apply_boundary(uv: vec2f, slice: i32, slices: f32) -> vec4f {
 }
 
 fn composite(position: vec4f, depth: f32) -> nara_surface_Medium {
-    let uv = clamp((position.xy - fog.viewport.xy) / fog.viewport.zw, vec2f(0.0), vec2f(1.0));
+    let uv = clamp((position.xy - vec2f(fog.region.active_rect.xy)) / vec2f(fog.region.active_rect.zw), vec2f(0.0), vec2f(1.0));
     // Cleared depth represents sky. It receives the full finite fog path.
     var unclamped_depth = fog.medium.range.y;
     if depth > 0.0 {

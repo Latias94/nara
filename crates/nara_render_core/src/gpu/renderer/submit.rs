@@ -300,7 +300,13 @@ impl Renderer {
             .filter(|target| target.publication != Publication::Rejected)
         {
             let image = target.image_output.map(|index| &bindings[index].1);
-            self.passes.on_submitted(world, &target.packet, image);
+            let packet = &target.packet;
+            crate::gpu::HistoryHook::retire_views(&mut self.passes, &|v| {
+                v.target == packet.temporal_target()
+                    && (v.source != packet.source_generation()
+                        || !packet.views().iter().any(|view| view.id == v.view_id))
+            });
+            self.passes.on_submitted(world, packet, image);
         }
         self.prune_image_presentations(world);
         #[cfg(feature = "gpu-resource-stats")]
@@ -436,8 +442,9 @@ impl Renderer {
             retired.insert(RenderTarget::Image(image));
         });
         if !retired.is_empty() {
-            #[cfg(not(target_family = "wasm"))]
-            self.passes.retire_native(|v| retired.contains(&v.target));
+            crate::gpu::HistoryHook::retire_views(&mut self.passes, &|v| {
+                retired.contains(&v.target)
+            });
             self.resources
                 .retire_history(|target| retired.contains(&target));
         }

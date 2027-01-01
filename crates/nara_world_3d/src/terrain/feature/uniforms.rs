@@ -113,7 +113,7 @@ impl TerrainUniform {
                 terrain.settings.height_blend_sharpness,
                 f32::from(padded),
                 geometry.coverage[1] as f32,
-                0.0,
+                view.temporal_mip_bias(),
             ],
             accumulation,
         }

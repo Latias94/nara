@@ -241,7 +241,7 @@ fn check_dynamic_probe_rebases(origin_exempt: bool) {
         let passes = output.report.pass_ids(RenderFrameTarget::Image(primary));
         assert!(passes.contains(&PassId("3d.probe_capture")));
         assert!(!passes.contains(&PassId("nara.3d.ssr")));
-        assert!(!passes.contains(&PassId("nara.3d.taa")));
+        assert!(!passes.contains(&PassId("nara.reconstruct")));
         let primary_pixels = read(&runner, &output, primary);
         assert_eq!(
             primary_pixels,

@@ -1,6 +1,7 @@
 """Regression tests for the shared temporal rendering boundaries."""
 import json
 import unittest
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,6 +9,20 @@ from ci import check_boundaries as checks
 
 
 class TemporalBoundaryTests(unittest.TestCase):
+    def adapter_fixture(self, lib, adapter):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        src = root / 'crates/nara_post_process_3d/src'
+        core = root / 'crates/nara_render_core/src/gpu'
+        (src / 'external_upscaler').mkdir(parents=True)
+        core.mkdir(parents=True)
+        for path, source in ((src / 'lib.rs', lib), (src / 'external_upscaler.rs', adapter),
+                             (core.with_suffix('.rs'), lib), (core / 'external_upscaler.rs', ''),
+                             (core / 'reconstruction.rs', '')):
+            path.write_text(source, encoding='utf-8')
+        return root, src / 'external_upscaler/frame.rs'
+
     def test_native_module_requires_both_guards(self):
         forbid = '#![forbid(unsafe_code)]'
         native = '#[cfg(not(target_family = "wasm"))]'
@@ -25,9 +40,9 @@ class TemporalBoundaryTests(unittest.TestCase):
     def test_adapter_receives_only_engine_owned_encoding_resources(self):
         lib = Path('crates/nara_post_process_3d/src/lib.rs').read_text(encoding='utf-8')
         for ty in ('wgpu::Queue', 'RenderPassContext', 'GpuContext', 'ImageProducerContext'):
-            with self.subTest(ty=ty), patch.object(Path, 'read_text', side_effect=[lib, f'trait ExternalUpscalerBackend {{ fn encode(q: &{ty}); }}']):
-                with self.assertRaisesRegex(SystemExit, 'must not expose'):
-                    checks.check_temporal_boundaries()
+            root, _ = self.adapter_fixture(lib, f'trait ExternalUpscalerBackend {{ fn encode(q: &{ty}); }}')
+            with self.subTest(ty=ty), self.assertRaisesRegex(SystemExit, 'must not expose'):
+                checks.check_temporal_boundaries(root)
 
     def test_cpu_crates_exclude_gpu_dependencies_on_every_target(self):
         for owner in ('nara_render_frame', 'nara_render_settings', 'nara_render_data_3d'):
@@ -87,13 +102,13 @@ class TemporalBoundaryTests(unittest.TestCase):
         lib = '#![forbid(unsafe_code)] #[cfg(not(target_family = "wasm"))] #[doc = "native"] pub mod external_upscaler;'
         adapter = ('struct Queue; trait Private { fn prepare(q: Queue); } '
                    'pub trait ExternalUpscalerBackend {fn encode(frame: Frame);}')
-        with patch.object(Path, 'read_text', side_effect=[lib, adapter, '', '', lib]), patch.object(checks, 'check_dependencies'):
-            checks.check_temporal_boundaries()
+        root, frame = self.adapter_fixture(lib, adapter)
+        with patch.object(checks, 'check_dependencies'):
+            checks.check_temporal_boundaries(root)
         for ty in ('GpuContext', 'ImageProducerContext', 'wgpu::Queue', 'RenderPassContext'):
-            with patch.object(Path, 'rglob', return_value=[Path('frame.rs')]), patch.object(
-                    Path, 'read_text', side_effect=[lib, adapter, 'struct Frame { inner: ' + ty + ' }']):
-                with self.assertRaisesRegex(SystemExit, 'must not expose'):
-                    checks.check_temporal_boundaries()
+            frame.write_text('struct Frame { inner: ' + ty + ' }', encoding='utf-8')
+            with self.subTest(ty=ty), self.assertRaisesRegex(SystemExit, 'must not expose'):
+                checks.check_temporal_boundaries(root)
 
     def test_core_dispatcher_and_aliased_queue_are_covered(self):
         for source in (

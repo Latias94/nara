@@ -138,11 +138,8 @@ impl DeviceData {
             };
 
             let clustered_decals = record.batches.decals.borrow().has_clustered_decals();
-            let max_level = mips
-                .texture
-                .ok_or(WgpuRenderError::DeviceLost)?
-                .mip_level_count()
-                - 1;
+            let active = record.view.viewport.extent();
+            let max_level = active.width.max(active.height).ilog2();
             while let Some(index) = batches.iter().position(|batch| {
                 record.scene.instances.draws[batch.draw]
                     .route

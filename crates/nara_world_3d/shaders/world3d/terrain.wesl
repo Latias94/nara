@@ -41,7 +41,7 @@ struct Terrain {
     layers: array<Layer, 16>,
     texture_masks: array<vec4u, 4>,
     material_grid: vec4u, // Indexed grid columns/rows, palette length, far shadow steps.
-    blend: vec4f, // Height sharpness, ghost width, cutout enabled, reserved.
+    blend: vec4f, // Height sharpness, ghost width, cutout enabled, material mip bias.
     accumulation: Accumulation,
 }
 
@@ -442,8 +442,9 @@ fn sample_layer(
         let basis = axes[axis];
         let project = transpose(basis);
         let uv = (project * (position * scale + material.phase_cliff.xyz)).xy;
-        let du = (project * dx).xy;
-        let dv = (project * dy).xy;
+        let bias_scale = exp2(surface.blend.w);
+        let du = (project * dx).xy * bias_scale;
+        let dv = (project * dy).xy * bias_scale;
         if (flags & 1u) != 0u {
             var color = textureSampleGrad(layer_albedo, layer_sampler, uv, layer, du * scale, dv * scale).rgb;
             let footprint = max(length(du), length(dv)) * scale;

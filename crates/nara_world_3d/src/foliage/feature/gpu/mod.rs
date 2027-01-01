@@ -122,6 +122,7 @@ pub(super) struct FoliageGpu {
     scratch_layout: wgpu::BindGroupLayout,
     scratch: Option<CullScratch>,
     render_shader: wgpu::ShaderModule,
+    sample_shader: std::sync::OnceLock<wgpu::ShaderModule>,
     render_layout: wgpu::BindGroupLayout,
     motion_layout: wgpu::BindGroupLayout,
     wind_sampler: wgpu::Sampler,

@@ -231,11 +231,7 @@ impl CameraEffect<DepthOfFieldSettings> for CameraPostAdapter<DepthOfFieldSettin
         let focus = bounded(settings.focus_distance, focal_length + 0.001, 1e8);
         let f_stop = bounded(settings.aperture_f_stop, 0.5, 128.0);
         let scale = coc_radius_scale(view.projection, view.viewport, focal_length, focus, f_stop);
-        let [dx, dy] = if context.scene_color_dejittered() {
-            view.jitter_pixels.to_array()
-        } else {
-            [0.0; 2]
-        };
+        let [dx, dy] = crate::geometry_jitter(context, &view);
         let hook = context
             .frame
             .view_override::<nara_render_data_3d::ResolvedAtmosphere>(id)
@@ -244,6 +240,7 @@ impl CameraEffect<DepthOfFieldSettings> for CameraPostAdapter<DepthOfFieldSettin
         let mut uniform =
             CameraUniform::new(view, [focus, scale, radius, weight], [dx, dy, near, far]);
         uniform.tilt = tilt;
+        uniform.map_geometry(context, &view)?;
         let scene = CameraTexture::from(graph.read(0)?);
         let depth = CameraTexture::from(graph.read(1)?);
         let layers = [

@@ -4,14 +4,26 @@ fn terrain_pixels_per_local_unit(
     view: &RenderFeature3dView<'_>,
     surface: &crate::gpu::Surface<Arc<Terrain3d>>,
 ) -> f32 {
-    let clip = view.raster_relative_world_to_clip;
+    let clip = view
+        .view
+        .mapping_3d()
+        .and_then(nara_render_3d::CameraGeometry3d::new)
+        .map_or(view.raster_relative_world_to_clip, |camera| {
+            camera.relative_clip(view.raster_origin())
+        });
     let row0 = clip.row(0);
     let row1 = clip.row(1);
     let row3 = clip.row(3);
     let sx = Vec3::new(row0.x, row0.y, row0.z).length();
     let sy = Vec3::new(row1.x, row1.y, row1.z).length();
-    let vp_w = view.viewport.physical_width as f32;
-    let vp_h = view.viewport.physical_height as f32;
+    let display = view.plan.resolution.display_rect;
+    let demand = if view.temporal_mip_bias() < 0.0 {
+        2.0
+    } else {
+        1.0
+    };
+    let vp_w = display.physical_width as f32 * demand;
+    let vp_h = display.physical_height as f32 * demand;
     let scale_px = (0.5 * vp_w * sx).max(0.5 * vp_h * sy);
     if !scale_px.is_finite() || scale_px <= 0.0 {
         return f32::INFINITY;

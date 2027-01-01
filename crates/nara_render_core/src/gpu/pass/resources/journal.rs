@@ -201,11 +201,18 @@ impl Journal {
             }
         }
     }
-    pub fn submitted(&mut self, gpu: &GpuSubmission, targets: impl Iterator<Item = RenderTarget>) {
+    pub fn submitted(
+        &mut self,
+        gpu: &GpuSubmission,
+        targets: impl Iterator<Item = RenderTarget>,
+        hooks: &mut dyn crate::gpu::HistoryHook,
+    ) {
         let targets = targets.collect::<HashSet<_>>();
         for a in &mut self.live {
             if a.gpu.is_none() && targets.contains(&a.view.target) {
-                self.transactions.submit(a.id, gpu.ticket());
+                if self.transactions.submit(a.id, gpu.ticket()) {
+                    hooks.submitted(a.id, gpu.ticket());
+                }
                 a.gpu = Some(gpu.clone());
             }
         }

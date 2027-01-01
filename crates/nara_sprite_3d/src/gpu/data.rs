@@ -14,6 +14,7 @@ pub(super) struct Uniform {
     current: Matrix,
     previous: Matrix,
     normal_view: Matrix,
+    previous_depth: V,
     eye: V,
     forward: V,
     sun: V,
@@ -58,6 +59,17 @@ impl Uniform {
         };
         if let Some(camera) = view.view.mapping_3d().and_then(CameraGeometry3d::new) {
             u.current = camera.relative_clip(origin).to_cols_array_2d();
+            u.previous_depth = if camera.eye.w == 0.0 {
+                (view
+                    .temporal
+                    .prev_relative_world_to_clip
+                    .inverse()
+                    .transpose()
+                    * view.temporal.prev_forward.extend(0.0))
+                .to_array()
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
             u.normal_view = Mat4::from_mat3(camera.world_to_view_normal()).to_cols_array_2d();
         }
         if let Some(c) = view.shadow_cascades {
@@ -297,19 +309,46 @@ impl Item {
 
 #[derive(Default)]
 pub(super) struct History {
+    transaction: Option<nara_render_core::gpu::HistoryTransactionId>,
     committed: HashMap<Entity, (Pose, bool)>,
     pending: HashMap<Entity, (Pose, bool)>,
     origin: [f64; 3],
     next_origin: [f64; 3],
 }
 impl History {
+    pub fn prepare_version(
+        &mut self,
+        versions: &mut nara_render_3d::ProducerHistory3d<Self>,
+        handle: nara_render_core::gpu::HistoryTransactionHandle,
+    ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+        if self.transaction == Some(handle.id()) {
+            return Ok(());
+        }
+        self.committed.clear();
+        if let Some(previous) = versions.previous(handle) {
+            self.origin = previous.origin;
+            self.committed.clone_from(&previous.committed);
+        }
+        versions.stage(
+            handle,
+            Self {
+                committed: self.pending.clone(),
+                origin: self.next_origin,
+                ..Default::default()
+            },
+        )?;
+        self.transaction = Some(handle.id());
+        Ok(())
+    }
     pub fn stage(&mut self, origin: [f64; 3], poses: impl Iterator<Item = (Entity, (Pose, bool))>) {
         self.pending.clear();
         self.pending.extend(poses);
         self.next_origin = origin;
     }
     pub fn finish(&mut self, success: bool) {
-        if success {
+        if self.transaction.take().is_some() {
+            self.committed.clear();
+        } else if success {
             std::mem::swap(&mut self.pending, &mut self.committed);
             self.origin = self.next_origin;
         }

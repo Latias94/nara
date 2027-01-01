@@ -51,11 +51,17 @@ impl Gpu3dPass {
         let capture = self.target_captures.active();
         let camera = capture.draws.view(view.id)?.camera;
         let settings = capture.scene.views.get(&view.id);
-        let attachment_extent = context.target.extent;
+        let plan = context
+            .view_plan(view.id)
+            .required("missing 3D view resolution")?;
+        let attachment_extent = plan.resolution.render_allocation;
         let temporal =
             super::scene::prepare_temporal(camera, context, view, attachment_extent, settings);
         let jitter_settings = settings.and_then(super::scene::ViewSettings::effective_jitter);
-        if self
+        if super::scene::temporal_kernel(&plan) || plan.sampling.current.phase_count > 1 {
+            self.view_jitters
+                .stage_plan(context.frame, view, temporal, &plan)?;
+        } else if self
             .view_jitters
             .needs_sample(view.id, jitter_settings.is_some())
         {
@@ -63,7 +69,7 @@ impl Gpu3dPass {
                 .record(context.frame, view, temporal, jitter_settings);
         }
         let jitter = self.view_jitters.get(view.id).unwrap_or_default();
-        let viewport = view.viewport;
+        let viewport = plan.resolution.render_rect;
         let (bounds, _) = super::scene::scene_viewport(viewport, attachment_extent);
         let lighting = capture.scene.feature_lighting(view.id);
         let (fog_color, fog_params, fog_mode) =
@@ -71,10 +77,12 @@ impl Gpu3dPass {
         let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
         let projection = jitter.raster_clip(super::scene::post_projection(camera, settings));
         let current = jitter.raster_clip(camera.relative_clip(origin));
-        let delta = (origin.as_dvec3() - temporal.prev_origin.as_dvec3()).as_vec3();
         let previous = nara_core::Mat4::from_translation(jitter.previous_ndc.extend(0.0))
-            * temporal.prev_relative_world_to_clip
-            * nara_core::Mat4::from_translation(delta);
+            * super::scene::rebase_clip(
+                temporal.prev_relative_world_to_clip,
+                origin,
+                temporal.prev_origin,
+            );
         let metadata = ViewFrameContext3d {
             view_proj: jitter.raster_clip(camera.mapping.world_to_clip_matrix()),
             inv_view_proj: jitter.raster_clip_inverse(camera.mapping.clip_to_world_matrix()),
@@ -115,7 +123,31 @@ impl Gpu3dPass {
             .target_captures
             .for_recording(context.frame.target())?
             .selected;
-        let metadata = self.prepare_view_metadata(context, view)?;
+        // Frame uploads and morph packing cover the entire packet. Publish each
+        // camera exactly once before either consumer can observe the packet.
+        if context.view_frame_context_3d(view.id).is_none() {
+            for camera in context
+                .frame
+                .views()
+                .iter()
+                .filter(|v| v.mapping_3d().is_some())
+            {
+                if context.view_frame_context_3d(camera.id).is_none() {
+                    self.prepare_view_metadata(context, camera)?;
+                    if let Some(tx) = context.view_plan(camera.id).and_then(|p| p.transaction) {
+                        let capture = self.target_captures.active();
+                        let fog = self
+                            .scene
+                            .view(&capture.scene)
+                            .view_fog(camera.id, capture.draws.view(camera.id)?.camera);
+                        self.exposures.stage(tx, fog.pre_exposure())?;
+                    }
+                }
+            }
+        }
+        let metadata = *context
+            .view_frame_context_3d(view.id)
+            .required("missing 3D view metadata")?;
         let temporal = metadata.temporal;
 
         if self.record_early(context, view, step, pass, temporal)? {
@@ -126,7 +158,7 @@ impl Gpu3dPass {
         }
         self.prepare_skinning(context)?;
         let history = &self.motion.history;
-        let previous = history.previous(context.frame, view, temporal);
+        let previous = history.prior(context, view, temporal);
         let gpu = self.gpu.as_mut().required("missing 3D device data")?;
         gpu.pre_skin.history_matches = previous.is_some_and(|sample| {
             sample.frame.is_some() && sample.frame == history.submitted_frame
@@ -251,19 +283,16 @@ impl Gpu3dPass {
                 .relative_origin(settings.and_then(|s| s.camera_position));
             let view_wind_origin =
                 crate::wind::wind_origin(&temporal, view_origin, camera_origin_exempt);
-            let previous_wind = self
-                .wind_history
-                .previous(context.frame, view, temporal)
-                .copied();
-            self.wind_history.stage(
-                context.frame,
+            let previous_wind = self.wind_history.prior(context, view, temporal).copied();
+            self.wind_history.record(
+                context,
                 view,
                 temporal,
                 crate::wind::CommittedWind {
                     environment: extracted_wind.current(),
                     view_origin: view_wind_origin,
                 },
-            );
+            )?;
             shared_plan
                 .metadata
                 .insert(wind_noise.view_with_previous(extracted_wind, previous_wind));
@@ -274,6 +303,9 @@ impl Gpu3dPass {
             }
         }
         let feature_base = FeatureViewBase {
+            plan: context
+                .view_plan(view.id)
+                .required("missing 3D view resolution")?,
             view,
             camera_origin_exempt: settings.is_some_and(|settings| settings.camera_origin_exempt),
             frame_context: &metadata,
@@ -287,7 +319,13 @@ impl Gpu3dPass {
             fog_uniform: bytemuck::cast(effect_view.fog),
             active_cascades,
         };
-        let surface_output = if step == schedule::FEATURE_VELOCITY_MSAA {
+        let surface_output = if step == schedule::FEATURE_NORMAL_MSAA {
+            Some((
+                crate::FeatureSurfaceOutputs::Normals,
+                Render3dShared::NORMAL_LABEL,
+                samples.count(),
+            ))
+        } else if step == schedule::FEATURE_VELOCITY_MSAA {
             Some((
                 crate::FeatureSurfaceOutputs::Velocity,
                 Render3dShared::VELOCITY_LABEL,
@@ -326,16 +364,6 @@ impl Gpu3dPass {
             } else {
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
             };
-            if output == ReactiveMask && preserve {
-                gpu.raster_msaa(context.device).clear_viewport_color(
-                    context,
-                    target,
-                    view.viewport,
-                    nara_core::Color::BLACK,
-                    true,
-                    self.frame,
-                )?;
-            }
             let depth = depth_attachment(depth.target.view, None, wgpu::StoreOp::Store);
             let mut raster = begin_raster_pass(
                 context,
@@ -565,6 +593,7 @@ impl Gpu3dPass {
                 &mut self.upload_bytes,
                 (
                     instances,
+                    &self.view_jitters,
                     &mut gpu.geometry,
                     wind_noise.view(capture.wind.at_time(temporal.time_seconds)),
                     |view| plans.get(&view.id).map(|plan| &plan.shared.metadata),
@@ -617,7 +646,7 @@ impl Gpu3dPass {
                 &mut self.driven,
                 pass,
                 hooks,
-                &mut self.csm,
+                (&mut self.csm, self.memory_budget.unwrap_or_default()),
             );
         }
         let indirect = (topology.steps.indirect && mesh_passes::uses_indirect(step))
@@ -636,6 +665,9 @@ impl Gpu3dPass {
             return record_camera_depth(gpu, context, record, pass, depth_clear, stats);
         }
         match step {
+            schedule::MATERIAL_REACTIVE => {
+                gpu.record_surface_replay(context, record, pass, SurfaceReplay::Reactive, true)
+            }
             schedule::REFLECTANCE => gpu.record_surface_replay(
                 context,
                 record,
@@ -645,10 +677,16 @@ impl Gpu3dPass {
                 } else {
                     SurfaceReplay::Reflectance
                 },
+                false,
             ),
-            schedule::SHADING_NORMALS | schedule::FINAL_SHADING_NORMALS => {
-                gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
-            }
+            schedule::SHADING_NORMALS | schedule::FINAL_SHADING_NORMALS => gpu
+                .record_surface_replay(
+                    context,
+                    record,
+                    pass,
+                    SurfaceReplay::Normals,
+                    step == schedule::FINAL_SHADING_NORMALS,
+                ),
             schedule::MOTION_SEED | schedule::MOTION_OPAQUE | schedule::MOTION => context
                 .record_scope("3d.motion", |context| {
                     gpu.record_motion(
@@ -657,7 +695,7 @@ impl Gpu3dPass {
                         pass,
                         motion_inputs(),
                         &mut self.motion,
-                        step == schedule::MOTION_SEED,
+                        step,
                     )
                 }),
             schedule::CSM | schedule::ATLAS => unreachable!("shadow steps handled above"),

@@ -28,16 +28,10 @@ impl SceneColorMips {
 
     #[must_use]
     pub fn descriptor(
-        viewport: ViewportRect,
+        allocation: Extent2d,
         format: wgpu::TextureFormat,
     ) -> PooledTextureDescriptor {
-        let mut descriptor = PooledTextureDescriptor::target(
-            Extent2d {
-                width: viewport.physical_width,
-                height: viewport.physical_height,
-            },
-            format,
-        );
+        let mut descriptor = PooledTextureDescriptor::target(allocation, format);
         descriptor.mip_level_count = descriptor.size.max_mips(descriptor.dimension);
         descriptor.usage |= wgpu::TextureUsages::COPY_DST;
         descriptor
@@ -70,6 +64,13 @@ impl SceneColorMips {
             "scene color mip chain needs a native texture",
         ))?;
         let format = destination.target.format;
+        let mut active = viewport.extent();
+        if active.width > texture.width()
+            || active.height > texture.height()
+            || active.width.max(active.height) > u16::MAX.into()
+        {
+            return Err(WgpuRenderError::InvalidTarget("invalid scene mip region"));
+        }
         context.encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 origin: wgpu::Origin3d {
@@ -80,7 +81,11 @@ impl SceneColorMips {
                 ..source.as_image_copy()
             },
             texture.as_image_copy(),
-            texture.size(),
+            wgpu::Extent3d {
+                width: active.width,
+                height: active.height,
+                depth_or_array_layers: 1,
+            },
         );
         if texture.mip_level_count() == 1 || last_level == 0 {
             return Ok(());
@@ -112,6 +117,7 @@ impl SceneColorMips {
                     .unwrap_or(GpuAllocationId::UNTRACKED),
             )
         });
+        let last_level = last_level.min(active.width.max(active.height).ilog2());
         let levels = &chain.levels[..chain.levels.len().min(last_level as usize)];
         for (view, group) in levels {
             let mut pass = begin_color_pass(
@@ -122,7 +128,12 @@ impl SceneColorMips {
             );
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            pass.draw(0..3, 0..1);
+            // One instance carries the two nonzero 16-bit source dimensions, without a per-level upload.
+            let packed = ((active.height - 1) << 16) | (active.width - 1);
+            active.width = (active.width / 2).max(1);
+            active.height = (active.height / 2).max(1);
+            pass.set_scissor_rect(0, 0, active.width, active.height);
+            pass.draw(0..3, packed..packed + 1);
         }
         context.record_draw_calls(levels.len());
         Ok(())

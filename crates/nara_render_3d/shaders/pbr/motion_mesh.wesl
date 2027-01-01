@@ -58,13 +58,9 @@ struct nara_motion_local {
     @location(14) tangent: vec4f,
 };
 
-fn nara_motion_previous(base: Vertex, baked: bool, vertex_index: u32, current: Varyings, draw: DrawData, aux: AuxVertex, has_aux: bool) -> vec4f {
+fn nara_motion_previous(base: Vertex, baked: bool, vertex_index: u32, draw: DrawData, aux: AuxVertex, has_aux: bool) -> vec4f {
     if draw.skin_offset == 0xfffffffeu {
         return vec4f(0.0);
-    }
-    if draw.skin_offset == 0xffffffffu {
-        // Newly visible meshes use their current deformed pose with the previous camera.
-        return view.prev_world_to_clip * vec4f(current.relative, 1.0);
     }
     var local = base.position;
     var normal = base.normal;
@@ -177,7 +173,7 @@ fn nara_motion_vertex(base: Vertex, prior: Vertex, baked: bool, vertex_index: u3
     var previous_clip = vec4f(0.0);
     if nara_motion_view.first_instance_and_reset.y == 0u {
         let previous = nara_motion_draws[instance - nara_motion_view.first_instance_and_reset.x];
-        previous_clip = nara_motion_previous(prior, baked, vertex_index, current, previous, aux, has_aux);
+        previous_clip = nara_motion_previous(prior, baked, vertex_index, previous, aux, has_aux);
     }
     return nara_motion_varyings(
         current.position, current.world, current.normal, current.tangent, current.uv,
@@ -194,25 +190,25 @@ fn nara_motion_coverage(input: nara_motion_varyings) -> Varyings {
         input.indirect_lod_fade);
 }
 
-fn nara_motion_velocity(input: nara_motion_varyings) -> vec2f {
+fn nara_motion_velocity(input: nara_motion_varyings) -> vec4f {
     return nara_motion_surface_delta(input.current_clip.xy / input.current_clip.w, input.previous_clip);
 }
 
 @fragment
 fn nara_motion_fs_opaque(input: nara_motion_varyings) -> @location(0) vec4f {
-    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
+    return nara_motion_velocity(input);
 }
 
 @fragment
 fn nara_motion_fs_mask(input: nara_motion_varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     clip_alpha(coverage_surface(nara_motion_coverage(input), front));
-    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
+    return nara_motion_velocity(input);
 }
 
 @fragment
 fn nara_motion_fs_opaque_lod(input: nara_motion_varyings) -> @location(0) vec4f {
     clip_lod(nara_motion_coverage(input));
-    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
+    return nara_motion_velocity(input);
 }
 
 @fragment
@@ -220,5 +216,5 @@ fn nara_motion_fs_mask_lod(input: nara_motion_varyings, @builtin(front_facing) f
     let coverage = nara_motion_coverage(input);
     clip_alpha(coverage_surface(coverage, front));
     clip_lod(coverage);
-    return vec4f(nara_motion_velocity(input), 0.0, 0.0);
+    return nara_motion_velocity(input);
 }

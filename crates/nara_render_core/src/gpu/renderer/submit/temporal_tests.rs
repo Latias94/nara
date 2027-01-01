@@ -793,8 +793,11 @@ impl PostProcessPass for Grade {
     }
 }
 #[test]
-fn fusion_compiles_and_executes_a_single_grade_with_a_retained_snapshot() {
-    let (mut r, world, _) = fixture();
+fn e16_fusion_executes_camera_chain_with_a_retained_dual_lut_snapshot() {
+    check_camera_fusion(super::admission_tests::renderer());
+}
+fn check_camera_fusion(renderer: Renderer) {
+    let (mut r, world, _) = fixture_on(renderer);
     r.passes_mut()
         .register_post_process(
             crate::gpu::post_process::COLOR_GRADING_PASS,
@@ -813,7 +816,14 @@ fn fusion_compiles_and_executes_a_single_grade_with_a_retained_snapshot() {
     let mut b = RenderFrameBuilder::new(RenderFrameSourceGeneration::try_acquire().unwrap(), 1, &v);
     b.add_image(image);
     let frame = b.build().unwrap();
-    let inputs = RenderInput::capture_batch(&world, &frame);
+    let mut inputs = RenderInput::capture_batch(&world, &frame);
+    let camera = &mut inputs[0].cameras[0];
+    camera.bloom = Some(Default::default());
+    camera.vignette = Some(Default::default());
+    camera.fade = Some(nara_render_settings::ScreenFadeSettings {
+        alpha: 0.25,
+        ..Default::default()
+    });
     let (job, ()) = r
         .prepare_with_acquire(
             &world,
@@ -828,6 +838,7 @@ fn fusion_compiles_and_executes_a_single_grade_with_a_retained_snapshot() {
     let run = job.jobs[0].0.composite_plans().next().unwrap();
     let CompositeParameters::Tonemap {
         exposure: Some(exposure),
+        bloom: Some(_),
         ..
     } = run.invocations[0].parameters
     else {
@@ -837,6 +848,22 @@ fn fusion_compiles_and_executes_a_single_grade_with_a_retained_snapshot() {
     let CompositeParameters::ColorGrading(grade) = &run.invocations[1].parameters else {
         panic!("missing grade")
     };
+    assert!(matches!(
+        run.invocations[2].parameters,
+        CompositeParameters::Vignette(_)
+    ));
+    assert!(matches!(
+        run.invocations[3].parameters,
+        CompositeParameters::Fade(_)
+    ));
+    assert!(matches!(
+        run.invocations[4].parameters,
+        CompositeParameters::Dither { .. }
+    ));
+    assert!(matches!(
+        run.invocations[5].parameters,
+        CompositeParameters::OutputTransfer { .. }
+    ));
     let [Some(a), Some(b)] = &grade.images else {
         panic!("missing LUT")
     };
@@ -1121,6 +1148,41 @@ fn e18_e20_native_adapter_settles_and_retires_on_its_own_device() {
     r.on_surface_invalidated(&mut world, window.id);
     r.retire_lost();
     assert_eq!(log.borrow().last(), Some(&"reset"));
+
+    // The serial slot must be assigned before either camera begins encoding.
+    let (mut r, world, trace) = fixture();
+    let adapter = Adapter::default();
+    let log = adapter.0.clone();
+    r.passes_mut()
+        .install_native_reconstruction(adapter)
+        .unwrap();
+    let image = super::admission_tests::image();
+    let destination = RenderTarget::Image(image.image());
+    let pair = backend_views(
+        &[
+            (id, destination),
+            (RenderViewId::try_acquire().unwrap(), destination),
+        ],
+        AdmissionPolicy::PreferTemporal,
+        UpscalerPreference::External(7),
+    );
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &pair,
+    );
+    builder.add_image(image);
+    let batch = builder.build().unwrap();
+    let inputs = RenderInput::capture_batch(&world, &batch);
+    r.render_to_image(&world, &inputs[0]).unwrap();
+    r.poll_gpu().unwrap();
+    assert_eq!(log.borrow().iter().filter(|&&e| e == "encode").count(), 1);
+    assert_eq!(log.borrow().iter().filter(|&&e| e == "commit").count(), 1);
+    assert_eq!(trace.borrow().plans.len(), 1);
+    assert_eq!(
+        trace.borrow().plans[0].reconstruction,
+        ReconstructionMode::BuiltinTier0
+    );
 }
 
 #[test]
@@ -1136,6 +1198,11 @@ mod gpu_native {
             Renderer::new(crate::prepare_tests::gpu::shared_gpu(None)),
             true,
         );
+    }
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn e16_fusion_records_the_complete_camera_chain() {
+        check_camera_fusion(Renderer::new(crate::prepare_tests::gpu::shared_gpu(None)));
     }
     #[test]
     #[ignore = "requires a native WGPU adapter"]

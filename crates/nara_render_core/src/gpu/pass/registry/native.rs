@@ -42,6 +42,12 @@ impl Adapters {
     }
 }
 impl RenderPassRegistry {
+    pub(in crate::gpu) fn serial_pending(&self, backend: u64) -> bool {
+        self.adapters
+            .pending
+            .values()
+            .any(|p| p.handle.backend_generation == backend)
+    }
     pub(in crate::gpu) fn has_native(&self, plan: &ExternalUpscalerPlan) -> bool {
         self.adapters.instances.iter().any(|s| s.matches(plan))
     }
@@ -101,6 +107,7 @@ impl RenderPassRegistry {
         Ok(true)
     }
     pub(in crate::gpu) fn retire_native(&mut self, filter: impl Fn(TemporalViewId) -> bool) {
+        self.adapters.failed.retain(|view, _| !filter(*view));
         for s in &mut self.adapters.instances {
             s.retired |= filter(s.plan.view);
         }

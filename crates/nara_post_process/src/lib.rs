@@ -8,6 +8,7 @@ use nara_render_core::{
 
 mod custom;
 mod effects;
+pub mod fusion;
 
 /// Build-time compiled WGSL for stock post-process passes.
 pub mod shader {

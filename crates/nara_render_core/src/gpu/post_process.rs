@@ -604,12 +604,12 @@ impl SceneComposite {
         if let PostProcessStep::Graded { bloom, .. } = step {
             let run = fusion.ok_or(WgpuRenderError::InvalidTarget("missing composite plan"))?;
             let bloom = bloom
-                .map(|mode| bloom::bind_result(context, &mut native.bindings, pass.read(1)?, mode))
+                .map(|mode| bloom::result_view(context, &mut native.bindings, pass.read(1)?, mode))
                 .transpose()?;
-            let graded = native.graded.get_or_insert_with(|| {
-                graded::Graded::new(context.device, &native.bindings.layouts)
-            });
-            return graded.draw(context, &mut native.bindings, settings, run, pass, bloom);
+            let graded = native
+                .graded
+                .get_or_insert_with(|| graded::Graded::new(context.device));
+            return graded.draw(context, &mut native.bindings, run, pass, bloom);
         }
         let (kind, bloom) = match step {
             PostProcessStep::MergeBloom(mode) => (CompositeKind::Bloom, Some(mode)),
@@ -872,6 +872,7 @@ struct Settings {
     finish_camera: u32,
     bloom_soft_knee: f32,
     linear_canvas: u32,
+    motion_region: super::RegionUniform,
 }
 
 impl Settings {
@@ -935,12 +936,12 @@ impl Settings {
                 nonnegative(bloom.soft_knee).min(nonnegative(bloom.threshold))
             }),
             linear_canvas: 0,
+            motion_region: bytemuck::Zeroable::zeroed(),
         }
     }
 }
 
 struct TargetSettings {
-    buffer: wgpu::Buffer,
     values: Settings,
     uniform: wgpu::BindGroup,
     mip_depth: f32,
@@ -996,7 +997,6 @@ impl TargetSettings {
         Ok(Self {
             values: settings,
             uniform: bindings.uniform(context, &buffer),
-            buffer,
             mip_depth,
             canvas: fit,
             clear,

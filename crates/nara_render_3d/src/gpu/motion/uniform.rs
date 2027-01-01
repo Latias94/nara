@@ -41,6 +41,7 @@ pub(in crate::gpu) struct MotionUniform {
     previous_clip: Matrix,
     sky_from_clip: Matrix,
     surface_from_clip: Matrix,
+    clip_to_relative: Matrix,
     previous_material_origin: [f32; 4],
     previous_globals: nara_render_data::GlobalShaderParams,
     previous_clip_to_view_depth: [f32; 4],
@@ -77,20 +78,15 @@ impl MotionUniform {
         let surface = if previous_clip == clip && temporal.prev_origin == inputs.origin {
             Mat4::IDENTITY
         } else {
-            let delta = inputs.origin.as_dvec3() - temporal.prev_origin.as_dvec3();
-            let translation = (previous_clip.as_dmat4() * delta.extend(1.0)).as_vec4();
-            Mat4::from_cols(
-                previous_clip.x_axis,
-                previous_clip.y_axis,
-                previous_clip.z_axis,
-                translation,
-            ) * clip_to_relative
+            crate::gpu::scene::rebase_clip(previous_clip, inputs.origin, temporal.prev_origin)
+                * clip_to_relative
         };
         Self {
             current_clip: clip.to_cols_array_2d(),
             previous_clip: previous_clip.to_cols_array_2d(),
             sky_from_clip: sky.to_cols_array_2d(),
             surface_from_clip: surface.to_cols_array_2d(),
+            clip_to_relative: clip_to_relative.to_cols_array_2d(),
             previous_material_origin: previous
                 .map_or(inputs.origin, |previous| previous.material_origin)
                 .extend(0.0)

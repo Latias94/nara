@@ -64,10 +64,10 @@ impl<'a> MeshReplayExecutor<'a> {
         }
     }
 
-    pub(super) fn draw_batches(
+    pub(super) fn draw_batches<'b>(
         self,
         pass: &mut wgpu::RenderPass<'_>,
-        batches: &[DrawBatch],
+        batches: impl IntoIterator<Item = &'b DrawBatch>,
     ) -> GpuResult<usize> {
         let record = self.record;
         let views = self.views;

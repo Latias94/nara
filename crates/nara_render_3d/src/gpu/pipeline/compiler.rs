@@ -130,6 +130,7 @@ impl PipelineCompiler {
         let compare = match kind {
             Sky(..) | Outline(_, _, true) => Always,
             Mesh(_, _, _, DrawLayer::Opaque, ..) | Motion(_, _, false) => Equal,
+            SurfaceReplay(_, _, reflectance::SurfaceReplay::Reactive, _) => GreaterEqual,
             SurfaceReplay(..) if !write => Equal,
             _ => GreaterEqual,
         };
@@ -302,12 +303,22 @@ impl ReplayShaders {
                     SurfaceReplay::Reflectance | SurfaceReplay::Center => {
                         crate::gpu::reflectance::reflectance_replay(tier)
                     }
-                    SurfaceReplay::Normals => crate::shader::builtin::normal_material(),
+                    SurfaceReplay::Normals | SurfaceReplay::Reactive => {
+                        if tier == MaterialLayoutTier::FullPbr {
+                            crate::shader::builtin::normal_material_full()
+                        } else {
+                            crate::shader::builtin::normal_material()
+                        }
+                    }
                 };
                 Some(
-                    self.surface[usize::from(output == SurfaceReplay::Normals)].get_or_insert_with(
-                        || ReplayShader::append(device, source, "nara_surface_", extension),
-                    ),
+                    self.surface[usize::from(matches!(
+                        output,
+                        SurfaceReplay::Normals | SurfaceReplay::Reactive
+                    ))]
+                    .get_or_insert_with(|| {
+                        ReplayShader::append(device, source, "nara_surface_", extension)
+                    }),
                 )
             }
             PassPipeline::Mesh(..) if pass.mrt() != OpaqueMrt::COLOR => {
@@ -514,6 +525,12 @@ impl PassPipeline {
                 ["fs_outline_blend", "fs_outline_blend_lod"][lod]
             }
             Outline(..) => ["fs_outline", "fs_outline_lod"][lod],
+            SurfaceReplay(_, _, reflectance::SurfaceReplay::Reactive, _) if mask => {
+                ["fs_reactive_mask", "fs_reactive_mask_lod"][lod]
+            }
+            SurfaceReplay(_, _, reflectance::SurfaceReplay::Reactive, _) => {
+                ["fs_reactive", "fs_reactive_lod"][lod]
+            }
             SurfaceReplay(_, _, reflectance::SurfaceReplay::Normals, _) if mask => {
                 ["fs_normal_mask", "fs_normal_mask_lod"][lod]
             }
@@ -560,6 +577,24 @@ impl PassPipeline {
                 }
                 .into(),
             ),
+            SurfaceReplay(_, s, reflectance::SurfaceReplay::Reactive, _) => {
+                let max = wgpu::BlendComponent {
+                    operation: wgpu::BlendOperation::Max,
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                };
+                (
+                    s,
+                    wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend: Some(wgpu::BlendState {
+                            color: max,
+                            alpha: max,
+                        }),
+                        write_mask: wgpu::ColorWrites::RED,
+                    },
+                )
+            }
             SurfaceReplay(_, s, output, _) => {
                 targets[..output.target_count()].fill(Some(reflectance::FORMAT.into()));
                 return (s, targets, output.target_count());

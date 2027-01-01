@@ -155,7 +155,11 @@ mod tests {
             (
                 "WATER_REACTIVE",
                 builtin::WATER_REACTIVE(),
-                &[(Vertex, "vs_main"), (Fragment, "fs_reactive")][..],
+                &[
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_reactive"),
+                    (Fragment, "fs_invalid_motion"),
+                ][..],
             ),
             (
                 "FFT_OCEAN_3D",
@@ -181,6 +185,7 @@ mod tests {
                     (Compute, "raymarch"),
                     (Compute, "resolve_history"),
                     (Compute, "project_shadow"),
+                    (Fragment, "fs_reactive"),
                     (Vertex, "vs_main"),
                     (Fragment, "fs_main"),
                 ][..],

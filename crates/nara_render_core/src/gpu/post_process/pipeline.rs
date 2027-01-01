@@ -22,7 +22,6 @@ mod gpu_native {
             })
         };
         let vertex = shader(crate::shader::builtin::POST_PROCESS);
-        let fragment = shader(crate::shader::builtin::BLOOM_HISTORY);
         let layouts = Layouts::new(d);
         let fmt = wgpu::TextureFormat::Rgba16Float;
         let pipe = RasterPipeline {
@@ -30,8 +29,8 @@ mod gpu_native {
             layout: Some(&layouts.composite_exposure),
             ..RasterPipeline::fullscreen(
                 "bloom validity",
-                &fragment,
-                "fs_temporal_bloom",
+                &vertex,
+                "fs_extract_temporal",
                 &[Some(fmt.into()), Some(fmt.into())],
             )
         }
@@ -88,6 +87,10 @@ mod gpu_native {
         );
         values.bloom_history = 1;
         values.bloom_velocity = 1;
+        values.motion_region = crate::ImageRegion::full(extent)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let uniform = d.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: size_of::<Settings>() as u64,
@@ -201,7 +204,7 @@ pub(super) struct Layouts {
     pub(super) textures: wgpu::BindGroupLayout,
     pub(super) unfiltered_textures: wgpu::BindGroupLayout,
     uniforms: wgpu::BindGroupLayout,
-    linear_sampler: wgpu::Sampler,
+    pub(super) linear_sampler: wgpu::Sampler,
     pub(super) sample: wgpu::PipelineLayout,
     pub(super) with_settings: wgpu::PipelineLayout,
     pub(super) composite_bloom: wgpu::PipelineLayout,

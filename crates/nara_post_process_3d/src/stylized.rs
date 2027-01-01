@@ -57,6 +57,7 @@ struct StylizedUniform {
     parameters: [f32; 4],
     extra: [f32; 4],
     ink: [f32; 4],
+    geometry: nara_render_core::gpu::RegionUniform,
 }
 
 pub(super) const UNIFORM_SIZE: u64 = size_of::<StylizedUniform>() as u64;
@@ -87,6 +88,7 @@ macro_rules! stylized_pass {
                 Some(nara_render_core::gpu::post_process::transfer_post_process::<Self>)
             }
 
+            fn render_domain(&self)->Option<nara_render_core::gpu::RenderDomain>{Some(nara_render_core::gpu::RenderDomain::Display)}
             fn overwrites_viewport(&self) -> bool { true }
 
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
@@ -132,11 +134,11 @@ macro_rules! stylized_pass {
             }
 
             fn record(&mut self, context: &mut RenderPassContext<'_>, graph: GraphPass<'_>) -> Result<(), WgpuRenderError> {
-                let (_,view) = crate::camera_view(context,graph)?;
+                let (_,view) = crate::camera_view(context,graph,false,true)?;
                 graph.read(2)?;
                 let settings = self.settings.take(context)?;
                 let viewport = view.viewport;
-                let [dx, dy] = if context.scene_color_dejittered() { view.jitter_pixels.to_array() } else { [0.0; 2] };
+                let [dx, dy] = crate::geometry_jitter(context,&view);
                 let projection = view.projection;
                 let (parameters, mut extra, ink) = ($parameters)(settings);
                 extra[3] = u8::from(graph.has_read(3)).into();
@@ -147,6 +149,7 @@ macro_rules! stylized_pass {
                     parameters,
                     extra,
                     ink,
+                    geometry:crate::geometry_uniform(context,&view)?,
                 };
                 self.effect.record(context, graph, bytemuck::bytes_of(&uniform))
             }
@@ -202,19 +205,28 @@ stylized_pass!(
     INK_CREASE,
     |settings: &InkCreaseSettings3d| settings.opacity * settings.ink_color.a > 0.0
         && (settings.depth_weight > 0.0 || settings.crease_weight > 0.0),
-    |settings: InkCreaseSettings3d| (
+    ink_parameters
+);
+
+// Keep thickness in display pixels even when geometry runs at a lower resolution.
+fn ink_parameters(settings: InkCreaseSettings3d) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    (
         [
             settings.thickness,
             settings.depth_threshold,
             settings.normal_threshold,
-            settings.depth_weight
+            settings.depth_weight,
         ],
         [settings.crease_weight, 0.0, 0.0, 0.0],
         [
             settings.ink_color.r,
             settings.ink_color.g,
             settings.ink_color.b,
-            settings.opacity * settings.ink_color.a
+            settings.opacity * settings.ink_color.a,
         ],
     )
-);
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/ink.rs"]
+mod gpu_native;

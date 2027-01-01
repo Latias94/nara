@@ -126,8 +126,10 @@ pub struct Sprite3dFeature {
     images: AssetSnapshots<ImageAsset>,
     views: HashMap<RenderViewId, Vec<Item>>,
     histories: HashMap<RenderViewId, History>,
+    versions: nara_render_3d::ProducerHistory3d<History>,
     picks: Option<CommittedPicks>,
     resources: Resources,
+    reactive_outline: Option<draw::SilhouetteDraw>,
     silhouettes: Silhouettes,
     // One ownership record covers camera/shadow slots, history and submitted picks.
     targets: HashMap<RenderViewId, SubmittedView>,
@@ -182,9 +184,13 @@ impl Sprite3dFeature {
         board: Option<&ViewBlackboard<'_, '_>>,
     ) -> Result<(), WgpuRenderError> {
         let id = view.view.id;
-        let (Some(items), Some(history)) = (self.views.get(&id), self.histories.get(&id)) else {
+        let (Some(items), Some(history)) = (self.views.get(&id), self.histories.get_mut(&id))
+        else {
             return Err(WgpuRenderError::StaleExtraction);
         };
+        if let Some(handle) = view.plan.transaction {
+            history.prepare_version(&mut self.versions, handle)?;
+        }
         self.resources
             .prepare(gpu, view, items, history, kind, Slot::Camera, None, board)
     }
@@ -216,6 +222,9 @@ impl Sprite3dFeature {
     }
 }
 impl RenderFeature3d for Sprite3dFeature {
+    fn history_hook(&mut self) -> Option<&mut dyn nara_render_core::gpu::HistoryHook> {
+        Some(&mut self.versions)
+    }
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
             flags: FeatureFlags::DEPTH_PREPASS
@@ -591,7 +600,13 @@ impl RenderFeature3d for Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_view(gpu, view, output.into(), None)
+        self.prepare_view(gpu, view, output.into(), None)?;
+        self.reactive_outline = if output == FeatureSurfaceOutputs::ReactiveMask {
+            self.resources.silhouette(gpu, view)
+        } else {
+            None
+        };
+        Ok(())
     }
     fn draw_surface_output(
         &mut self,
@@ -600,6 +615,9 @@ impl RenderFeature3d for Sprite3dFeature {
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
         self.resources.draw(pass, view.view.id, Slot::Camera);
+        if let Some(outline) = self.reactive_outline.take() {
+            outline.draw(pass);
+        }
         Ok(())
     }
     fn clear_caches(&mut self) {

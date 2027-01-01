@@ -47,7 +47,7 @@ fn visibility(pixel: vec2i) -> f32 {
     let max_distance = view.settings.x;
     let thickness = view.settings.y;
     let light = view.toward_light.xyz;
-    let local = pixel - vec2i(view.camera.viewport.xy);
+    let local = pixel - vec2i(view.camera.region.active_rect.xy);
     let jitter = fract(dot(vec2f(local), vec2f(0.75487766, 0.56984029)));
     for (var step = 0u; step < view.caster.y; step += 1u) {
         let t = (f32(step) + 0.5 + 0.5 * jitter) / f32(view.caster.y);
@@ -78,7 +78,7 @@ fn visibility(pixel: vec2i) -> f32 {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    let viewport = view.camera.viewport;
+    let viewport = view.camera.region.active_rect;
     if any(id.xy >= viewport.zw) { return; }
     let pixel = vec2i(viewport.xy + id.xy);
     textureStore(mask, pixel, vec4f(visibility(pixel)));

@@ -67,6 +67,7 @@ impl Renderer {
     where
         A: AcquiredSurfaceFrames,
     {
+        self.passes.initialize_reconstruction();
         context.callbacks().begin_residency_sample();
         self.resources.journal.reports.clear();
         self.resources.journal.steps.clear();
@@ -200,6 +201,15 @@ impl Renderer {
             }
             if let Err(e) = batch.reserve(&mut self.resources, context.epoch(), &mut jobs) {
                 return Ok((Some(Err(e)), A::default()));
+            }
+            if let Some(kernel) = self.passes.reconstruction_mut() {
+                let mut admitted =
+                    jobs.iter().flat_map(|(frame, _)| {
+                        frame.packet.views().iter().filter_map(move |view| {
+                            frame.view_plan(view.id).map(|plan| (view, plan))
+                        })
+                    });
+                kernel.prepare_views(world, &mut admitted);
             }
             requirements = self.inspect_requirements(world, jobs.iter().map(|(input, _)| input));
             for (input, _) in &mut jobs {
@@ -349,7 +359,7 @@ impl Renderer {
                     graph.compile_fusion(input, format);
                 }
             }
-            batch.report(&mut self.resources, context, leases.backing_bytes);
+            batch.report(&mut self.resources, context, leases.backing_bytes, &jobs);
             if let Some(budget) = prewarm_budget {
                 let progress = match crate::gpu::prewarm::run_slice(budget, || {
                     self.passes.step_startup_prewarm(context, Some(1))

@@ -258,6 +258,7 @@ impl GpuVfx {
             Some(raster_origin),
             fog,
         )?;
+        uniform.region.allocation = [depth.extent.width, depth.extent.height, 0, 0];
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.records().views.insert(
                 (context.frame.target().logical_id(), view.id),

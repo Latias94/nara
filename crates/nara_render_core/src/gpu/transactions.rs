@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 /// Callbacks are infallible. Validate every participating producer before committing.
 pub trait HistoryHook {
+    fn submitted(&mut self, _id: Id, _ticket: SubmissionTicket) {}
+    fn retire_views(&mut self, _matches: &dyn Fn(TemporalViewId) -> bool) {}
     fn commit(&mut self, id: Id);
     fn abort(&mut self, id: Id);
     fn retire(&mut self, id: Id);
