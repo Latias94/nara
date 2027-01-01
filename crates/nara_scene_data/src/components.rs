@@ -145,7 +145,7 @@ macro_rules! builtin_components {
             SpriteSource => initial,
             ColliderSource => initial,
             ColliderGeometrySource => initial,
-            TilemapSource => native,
+            TilemapSource => initial,
             TileOrientations => native,
             TilemapTerrainIntent => native,
             AnimationSource => native,

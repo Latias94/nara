@@ -57,7 +57,9 @@ impl Plugin for AudioOcclusion3dPlugin {
         )?
         .add_systems(
             CoreStage::Last,
-            update_realtime_occlusion.before(AudioSpatialSet),
+            update_realtime_occlusion
+                .after(crate::plugin::advance_realtime_clock)
+                .before(AudioSpatialSet),
         )?;
         Ok(())
     }

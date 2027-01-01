@@ -451,7 +451,14 @@ fn historical_empty_frames_skip_music_until_the_next_live_boundary() {
 
 #[test]
 fn camera_order_rtt_reflection_pause_and_repeated_extract_do_not_drive_the_score() {
-    use nara::render_data::{InternalViewProducer, RenderTarget};
+    #[cfg(feature = "camera-rig-2d")]
+    check_repeated_extract(Camera::flat_2d());
+    #[cfg(feature = "camera-rig-3d")]
+    check_repeated_extract(Camera::pbr_3d());
+}
+
+fn check_repeated_extract(view: Camera) {
+    use nara::render_data::{CameraPipelines, InternalViewProducer, RenderTarget};
     #[derive(Resource, Default)]
     struct Extracts(Vec<u64>);
     let (mut app, player, _) = setup();
@@ -481,19 +488,18 @@ fn camera_order_rtt_reflection_pause_and_repeated_extract_do_not_drive_the_score
             .states
             .insert(zone, state.into());
     }
-    let camera = world
-        .spawn((Camera::pbr_3d(), Transform::from_xyz(30., 0., 0.)))
-        .id();
+    assert_eq!(
+        world.resource::<CameraPipelines>().require(view.kind()),
+        Ok(())
+    );
+    let camera = world.spawn((view, Transform::from_xyz(30., 0., 0.))).id();
     let target = RenderTarget::Image(allocate_anonymous_handle().unwrap());
     let rtt = world
-        .spawn((
-            Camera::pbr_3d().with_target(target),
-            Transform::from_xyz(60., 0., 0.),
-        ))
+        .spawn((view.with_target(target), Transform::from_xyz(60., 0., 0.)))
         .id();
     let mirror = world
         .spawn((
-            Camera::pbr_3d().with_enabled(false),
+            view.with_enabled(false),
             Transform::from_xyz(90., 0., 0.),
             InternalViewProducer,
         ))

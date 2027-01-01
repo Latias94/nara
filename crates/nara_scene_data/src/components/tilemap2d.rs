@@ -250,6 +250,27 @@ pub struct TilemapSource {
     pub projection: TileGridProjection2d,
 }
 
+/// A single empty cell. Replace the example tileset reference before cooking.
+impl Default for TilemapSource {
+    fn default() -> Self {
+        Self {
+            tileset: AssetProductRef::primary(
+                "00000000-0000-4000-8000-000000000003"
+                    .parse()
+                    .expect("valid example tileset UUID"),
+            ),
+            tile_size: Vec2::ONE,
+            width: 1,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: PackedU16(vec![0]),
+            projection: TileGridProjection2d::default(),
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(remote = "PackedU16")]

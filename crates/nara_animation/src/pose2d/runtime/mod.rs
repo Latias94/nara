@@ -76,7 +76,9 @@ fn install(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<PoseCache>() {
         return Ok(());
     }
-    let rebase_system = rebase.in_set(OriginRebaseHandlerSet::Animation);
+    let rebase_system = rebase
+        .in_set(crate::player::RebasePoseTargets)
+        .in_set(OriginRebaseHandlerSet::Animation);
     #[cfg(feature = "skeletal-3d")]
     let rebase_system = rebase_system.after(crate::pose::rebase_ik);
     app.init_resource::<PoseCache>()?

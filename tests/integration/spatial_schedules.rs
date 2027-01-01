@@ -214,7 +214,16 @@ fn exercise(mut app: App, rebase: bool, order: bool) {
                 .in_set(nara::app::FixedUpdateSet::Finalize)
                 .after(SpatialFixedSet::AudioSpatial),
             3 => count.after(SpatialConsumerSet::FloatingText),
-            4 => count.after(SpatialExtractSet::PublishViews),
+            4 => {
+                // Check the producers independently before adding our own observer.
+                assert_strict_schedule(&mut app, label);
+                let probe = count.after(SpatialExtractSet::PublishViews);
+                // Automatic RT publishes its scene through an exclusive system after views.
+                #[cfg(feature = "render-3d")]
+                let probe =
+                    probe.after(nara::render_core::view::RenderExtractSet::PublishSceneResources);
+                probe
+            }
             5 => count.into_configs(),
             _ => count.after(WorldOriginRebaseSet),
         };

@@ -281,7 +281,10 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         )?
         .add_systems(
             CoreStage::TaskUpdate,
-            origin::sync_navigation.in_set(AssetLoadSet::Refresh),
+            // Resolve the live hierarchy exclusively before resident bindings refresh.
+            origin::sync_navigation
+                .after(AssetLoadSet::Publish)
+                .before(AssetLoadSet::Refresh),
         )?
         .add_systems(
             FrameIntent,
@@ -350,7 +353,9 @@ impl Plugin for Nav2dPlugin {
             app.register_asset_loader(NavMesh2dLoader)?
                 .add_systems(
                     CoreStage::TaskUpdate,
-                    query2d::refresh_bound_mesh.in_set(AssetLoadSet::Refresh),
+                    query2d::refresh_bound_mesh
+                        .after(origin2d::sync_navigation)
+                        .in_set(AssetLoadSet::Refresh),
                 )?
                 .add_systems(
                     CoreStage::FixedUpdate,
@@ -362,7 +367,9 @@ impl Plugin for Nav2dPlugin {
         }
         app.add_systems(
             CoreStage::TaskUpdate,
-            grid2d::sync_tilemap_grids.after(nara_scene::spatial::SpatialTaskSet::Tilemaps),
+            grid2d::sync_tilemap_grids
+                .after(nara_scene::spatial::SpatialTaskSet::Tilemaps)
+                .before(nara_scene::spatial::SpatialTaskSet::Cameras),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
