@@ -61,20 +61,36 @@ impl PickTileLayer2d {
         link: Option<&PickTilemapLayer2d>,
         log: Option<&TilemapMutationLog>,
     ) -> Option<Self> {
+        Self::freeze_with(layer, link, log, TilemapMutationLog::fork)
+    }
+
+    fn freeze_with(
+        layer: Option<&Self>,
+        link: Option<&PickTilemapLayer2d>,
+        log: Option<&TilemapMutationLog>,
+        fork: impl FnOnce(&TilemapMutationLog) -> TilemapMutationLog,
+    ) -> Option<Self> {
         let mut layer = layer
             .cloned()
             .unwrap_or_else(|| Self::new(Vec2::ZERO, 0, 0, 0, Vec::new()));
         if let Some(link) = link {
             let log = log?;
             layer.sync_from_tilemap_layer(log, link.layer_index);
-            if layer.cells.is_empty() {
-                // Resolve bounds and terrain from the same immutable log as occupancy.
-                layer.sync_from_tilemap_layer(&log.fork(), link.layer_index);
-            }
-        } else if let Some(source) = layer.source.as_mut()
-            && layer.cells.is_empty()
+        }
+        if layer.width == 0 || layer.height == 0 {
+            return None;
+        }
+        if layer.cells.is_empty()
+            && let Some(source) = layer.source.as_mut()
         {
-            source.log = source.log.fork();
+            // A fork preserves the revision and epoch. Reuse the bounds unless a writer
+            // advanced the log between synchronization and freezing the sparse plane.
+            let frozen = fork(&source.log);
+            source.log = frozen.clone();
+            if link.is_some() {
+                let index = source.index;
+                layer.sync_from_tilemap_layer(&frozen, index);
+            }
         }
         if !layer.cells.is_empty() {
             // A dense manual plane is already self-contained.
@@ -267,5 +283,20 @@ pub(super) fn sync_layers(mut commands: Commands, mut updates: Updates, detached
     }
     for entity in &detached {
         commands.entity(entity).remove::<PickTileLayer2d>();
+    }
+}
+
+#[test]
+fn empty_or_absent_planes_never_fork_the_live_log() {
+    let log = TilemapMutationLog::new(Vec2::ONE);
+    let layer = PickTileLayer2d::from_tilemap_layer(&log, 0).unwrap();
+    for layer_index in [0, 1] {
+        let link = PickTilemapLayer2d { layer_index };
+        assert!(
+            PickTileLayer2d::freeze_with(Some(&layer), Some(&link), Some(&log), |_| {
+                panic!("no occupancy to freeze")
+            })
+            .is_none()
+        );
     }
 }

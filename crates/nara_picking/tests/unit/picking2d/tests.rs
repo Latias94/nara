@@ -1195,7 +1195,10 @@ fn submitted_pointer_click_skips_locked_foreground_in_painter_order() {
     let pick = |stamp, position, epoch| {
         RayPickQuery2d::try_pick_presented_pointer(world, target, stamp, view, position, epoch)
     };
-    assert!(pick(stamp, center, 0).unwrap().is_some());
+    assert_eq!(
+        pick(stamp, center, 0).unwrap().unwrap().world_position,
+        Vec2::new(-4096., 0.)
+    );
     assert_eq!(
         pick(stamp, center, current),
         Err(crate::PickUnavailable::RetiredOrigin)

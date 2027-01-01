@@ -69,6 +69,7 @@ impl<T: Component, F: ArchetypeFilter + 'static> FilteredEdits<'_, '_, T, F> {
 
 #[derive(Resource, Default)]
 pub(crate) struct Membership {
+    known: Vec<ComponentId>,
     pending: EntityHashSet,
     changed: EntityHashSet,
     pub(super) custom_disabled: EntityHashSet,
@@ -92,17 +93,20 @@ type UnfilteredMembership = SystemState<(
 
 // Bevy captures default filters when each query is initialized. Observe later
 // registrations explicitly, including tags already present at registration.
-pub(crate) fn refresh_membership(
+pub(crate) fn refresh_membership<const BEFORE_MOTORS: bool>(
     world: &mut World,
-    mut known: Local<Vec<ComponentId>>,
     mut state: Local<Option<UnfilteredMembership>>,
 ) {
+    if !BEFORE_MOTORS && world.resource::<Membership>().pending.is_empty() {
+        return;
+    }
     let state = state.get_or_insert_with(|| {
         world
             .try_resource_scope(|world, _: Mut<DefaultQueryFilters>| SystemState::new(world))
             .unwrap_or_else(|| SystemState::new(world))
     });
     let disabled = world.component_id::<Disabled>();
+    let mut known = std::mem::take(&mut world.resource_mut::<Membership>().known);
     let start = known.len();
     if let Some(filters) = world.get_resource::<DefaultQueryFilters>()
         && filters.disabling_ids().count() != start
@@ -135,9 +139,15 @@ pub(crate) fn refresh_membership(
         pending,
         changed,
         custom_disabled,
+        ..
     } = &mut *edits;
-    changed.clear();
-    std::mem::swap(pending, changed);
+    if BEFORE_MOTORS {
+        changed.clear();
+        std::mem::swap(pending, changed);
+    } else {
+        // Preserve pre-sweep edits for the body step and include late disable/enable commands.
+        changed.extend(pending.drain());
+    }
     if added.iter().any(|&id| Some(id) != disabled) {
         changed.extend(
             entities
@@ -157,6 +167,7 @@ pub(crate) fn refresh_membership(
             custom_disabled.remove(&e);
         }
     }
+    edits.known = known;
 }
 
 #[derive(SystemParam)]

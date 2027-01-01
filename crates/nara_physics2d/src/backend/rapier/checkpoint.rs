@@ -125,6 +125,7 @@ impl RapierWorld2d {
                 encode_pose(out, entry.pose.previous);
                 encode_pose(out, entry.pose.current);
                 out.option(entry.pose.character_target, |out, motor| {
+                    out.option(motor.posture, encode_pose);
                     encode_pose(out, motor.target);
                     for snapshot in [motor.before, motor.written] {
                         out.floats(snapshot.translation.to_array());

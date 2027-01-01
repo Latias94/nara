@@ -78,7 +78,7 @@ record!(
     rotation: nara_core::Quat,
     scale: nara_core::Vec3,
 );
-record!(MotorTarget, before: Transform, target: PhysicsPose2d, written: Transform);
+record!(MotorTarget, before: Transform, posture: Option<PhysicsPose2d>, target: PhysicsPose2d, written: Transform);
 record!(BaryxCharPassage, explicit: bool, natural: BTreeSet<usize>);
 record!(LockedAxes2d, lock_translation_x: bool, lock_translation_y: bool, lock_rotation: bool);
 record!(PhysicsMaterial, friction: f32, restitution: f32);

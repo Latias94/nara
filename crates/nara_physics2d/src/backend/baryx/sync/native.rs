@@ -137,6 +137,11 @@ impl BaryxWorld2d {
                             .set_body_transform(body_id, pose_tf)
                             .map_err(|_| PhysicsError2d::InvalidPose)?;
                     } else if motion == RigidBodyMode::KinematicPosition {
+                        if let Some(base) = plan.posture_tf {
+                            world
+                                .set_body_transform(body_id, base)
+                                .map_err(|_| PhysicsError2d::InvalidPose)?;
+                        }
                         world
                             .set_kinematic_target(body_id, pose_tf.p, pose_tf.q)
                             .map_err(|_| PhysicsError2d::InvalidPose)?;
@@ -405,6 +410,7 @@ impl BaryxWorld2d {
             locked_axes: locks,
             ccd,
             damping: (damping.linear, damping.angular),
+            damping_dt: 0.0,
             active_damping: init_active_damp,
             gravity_scale,
             active_gravity_scale: gravity_scale,

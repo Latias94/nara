@@ -218,8 +218,8 @@ fn group(multi: &MultiMesh3d, bounds: Aabb3d) -> Arc<Group> {
     let key = Key {
         revision: multi.instances.revision(),
         visible: records.len(),
-        min: bounds.min().to_array().map(f32::to_bits),
-        max: bounds.max().to_array().map(f32::to_bits),
+        min: bounds.min().to_array().map(|v| (v + 0.0).to_bits()),
+        max: bounds.max().to_array().map(|v| (v + 0.0).to_bits()),
     };
     let cache = || GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(group) = cache().get(key) {

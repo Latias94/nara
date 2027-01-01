@@ -1,6 +1,78 @@
 use super::*;
 
 impl RapierWorld2d {
+    fn withdraw_body(
+        &mut self,
+        entity: Entity,
+        disabled: &crate::simulation::DisabledBodies,
+    ) -> Option<RigidBodyHandle> {
+        let entry = &self.bodies[&entity];
+        let park = crate::simulation::should_park(
+            disabled,
+            entity,
+            entry.explicit_body,
+            entry.collider.as_ref().map(|c| &c.spec),
+        );
+        if !park {
+            self.retire_body(entity);
+        } else if !entry.parked {
+            let handle = entry.handle;
+            self.park_body(entity);
+            return Some(handle);
+        }
+        None
+    }
+
+    pub(crate) fn sync_static_queries(
+        &mut self,
+        changes: impl Iterator<Item = (bool, Entity)>,
+        bodies: &Query<crate::simulation::BodyInput, crate::simulation::BodyFilter>,
+        disabled: &crate::simulation::DisabledBodies,
+    ) {
+        for (present, entity) in changes {
+            if self
+                .body_handle(entity)
+                .is_some_and(|h| !self.native.bodies[h].is_fixed())
+            {
+                continue;
+            }
+            self.errors.remove(&entity);
+            if !present {
+                self.withdraw_body(entity, disabled);
+                continue;
+            }
+            let Ok(input) = bodies.get(entity) else {
+                continue;
+            };
+            if let Err(error) = self.synchronize(input, PhysicsInterpolation::None) {
+                self.retire_body(entity);
+                self.errors.insert(entity, error);
+                continue;
+            }
+            let entry = &self.bodies[&entity];
+            let Some(handle) = entry.collider.as_ref().map(|c| c.handle) else {
+                continue;
+            };
+            let collider = &mut self.native.colliders[handle];
+            let pose = collider
+                .position_wrt_parent()
+                .map_or(*collider.position(), |local| {
+                    *self.native.bodies[entry.handle].position() * *local
+                });
+            let bounds = collider.shape().compute_aabb(&pose);
+            if bounds.mins.is_finite() && bounds.maxs.is_finite() {
+                if pose != *collider.position() {
+                    collider.set_position(pose);
+                }
+                self.native.broad_phase.set_aabb(
+                    &self.native.integration_parameters,
+                    handle,
+                    bounds,
+                );
+            }
+        }
+    }
+
     pub(crate) fn step_physics(
         &mut self,
         changes: impl Iterator<Item = (bool, Entity)>,
@@ -24,18 +96,8 @@ impl RapierWorld2d {
         self.errors.clear();
         for (present, entity) in changes {
             if !present {
-                let entry = &self.bodies[&entity];
-                let park = crate::simulation::should_park(
-                    &disabled,
-                    entity,
-                    entry.explicit_body,
-                    entry.collider.as_ref().map(|c| &c.spec),
-                );
-                if !park {
-                    self.retire_body(entity);
-                } else if !entry.parked {
-                    parked.push(entry.handle);
-                    self.park_body(entity);
+                if let Some(handle) = self.withdraw_body(entity, &disabled) {
+                    parked.push(handle);
                 }
                 continue;
             }

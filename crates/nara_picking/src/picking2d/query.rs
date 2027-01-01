@@ -146,15 +146,33 @@ impl RayPickQuery2d {
             .and_then(|picks| {
                 picks.pick_filtered(target, stamp, view, position, world.entities(), eligible)
             });
-        let Some((frame, canvas)) = world
-            .get_resource::<crate::OriginHistory>()
-            .and_then(|h| h.flat_frame(target, stamp, view))
-        else {
-            return sprite;
+        let history = world.get_resource::<crate::OriginHistory>();
+        let mut hit = match history.and_then(|h| h.flat_frame(target, stamp, view)) {
+            Some((frame, canvas)) => {
+                frame.observe(world);
+                frame.pick(canvas, position, policy, sprite, eligible)
+            }
+            None => sprite,
+        }?;
+        let current = world
+            .get_resource::<nara_scene::WorldOriginOffset3d>()
+            .map_or([0.0; 3], |origin| origin.accumulated_offset);
+        let shift = match history.and_then(|h| h.flat_shift(target, stamp, view, current)) {
+            Some(shift) => shift,
+            // Without a capture, only an unshifted sprite packet has a known coordinate space.
+            None if current == [0.0; 3] => Default::default(),
+            None => return None,
         };
-        frame.observe(world);
-        frame.pick(canvas, position, policy, sprite, eligible)
+        hit.world_position = shift_point(hit.world_position, shift.for_entity(hit.entity, world));
+        hit.world_position.is_finite().then_some(hit)
     }
+}
+
+pub(super) fn shift_point(point: Vec2, shift: [f64; 3]) -> Vec2 {
+    Vec2::new(
+        (f64::from(point.x) + shift[0]) as f32,
+        (f64::from(point.y) + shift[1]) as f32,
+    )
 }
 
 pub(super) fn in_viewport(view: &ExtractedView, screen_position: Vec2) -> Option<()> {

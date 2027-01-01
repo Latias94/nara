@@ -213,7 +213,8 @@ pub enum Physics2dSet {
     RestoreTransforms,
     /// Drives characters, steps physics, and publishes results.
     Step,
-    /// Solves character motion against the previous tick's colliders.
+    /// Sweeps against refreshed static colliders and committed moving bodies.
+    /// Networked Baryx uses only the last committed world.
     DriveCharacters,
     /// Synchronizes ECS inputs, steps the active physics solver, and publishes poses, velocities, and messages.
     SimulateBodies,
@@ -349,17 +350,29 @@ fn build_physics2d_plugin(
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            motor::drive_characters.in_set(Physics2dSet::DriveCharacters),
-        )?
-        .add_systems(
-            CoreStage::FixedUpdate,
             (
                 propagate_physics_spatial,
                 tilemap::reclaim_retired_tilemap_colliders,
                 tilemap::retire_disabled_tilemap_colliders,
                 hydrate_grids,
                 propagate_physics_spatial,
-                simulation::refresh_membership,
+                simulation::refresh_membership::<true>,
+                simulation::sync_static_queries,
+            )
+                .chain()
+                .in_set(Physics2dSet::Step)
+                .in_set(FixedSimSet::CharacterMotor)
+                .before(Physics2dSet::DriveCharacters),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            motor::drive_characters.in_set(Physics2dSet::DriveCharacters),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (
+                propagate_physics_spatial,
+                simulation::refresh_membership::<false>,
                 simulation::step_physics,
                 simulation::write_back_dynamic_state,
                 propagate_physics_spatial,

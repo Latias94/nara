@@ -351,6 +351,9 @@ impl BaryxWorld2d {
                 out.flag(entry.locked_axes.lock_translation_y);
                 out.flag(entry.locked_axes.lock_rotation);
                 out.flag(entry.ccd);
+                if self.storage.standalone().is_some() {
+                    out.f32(entry.damping_dt);
+                }
                 out.flag(
                     self.storage
                         .world()
@@ -408,6 +411,7 @@ impl BaryxWorld2d {
                 encode_pose(out, entry.pose.previous);
                 encode_pose(out, entry.pose.current);
                 out.option(entry.pose.character_target, |out, motor| {
+                    out.option(motor.posture, encode_pose);
                     encode_pose(out, motor.target);
                     for snapshot in [motor.before, motor.written] {
                         out.floats(snapshot.translation.to_array());

@@ -111,12 +111,7 @@ impl PickSources<'_, '_> {
     ) -> Option<RayPickHit2d> {
         let policy = self.assets.policy.as_deref().copied().unwrap_or_default();
         let displacement = |entity| shift.for_entity(entity, &self.origins);
-        let shift_point = |point: Vec2, shift: [f64; 3]| {
-            Vec2::new(
-                (f64::from(point.x) + shift[0]) as f32,
-                (f64::from(point.y) + shift[1]) as f32,
-            )
-        };
+        use super::query::shift_point;
         if projected.presentation.submission_id.is_some() {
             let eligible = |entity| {
                 self.enabled.contains(entity)
