@@ -342,3 +342,9 @@ fn verify(source: &RuntimeAssetSource, metadata: &ReplayMetadata) -> GameResult<
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn test_app() -> GameResult<App> {
+    let (source, _) = tests::cooked_arena(b"test")?;
+    app(&source)
+}

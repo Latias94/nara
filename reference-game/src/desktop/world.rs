@@ -2,7 +2,7 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
     camera_rig::{CameraConfiner, CameraFollow, CameraFollowTarget, CameraShake, CameraShakeState},
-    ecs::bevy_ecs::{error::Result as SystemResult, query::Without},
+    ecs::bevy_ecs::{error::Result as SystemResult, message::MessageReader, query::Without},
     input::{
         HapticCommand, HapticRequest, HapticSourceId, HapticTarget, HapticsMixer, InputSeatId,
     },
@@ -25,7 +25,7 @@ use crate::{
     Round, RoundStatus,
     arena::{Actor, Arena, CELL_COUNT, SceneActor},
     campaign::{Campaign, Sector},
-    simulation::{ArenaInstance, GameplayActive, gameplay_active, sync_actors},
+    simulation::{ArenaInstance, GameplayActive, RunRestarted, simulation_active, sync_actors},
 };
 
 const BACKGROUND: Color = Color::rgb(0.009, 0.015, 0.026);
@@ -48,6 +48,38 @@ pub(super) struct ArenaEffects {
     shields: u32,
     collected: [bool; CELL_COUNT],
     powered: bool,
+}
+
+impl ArenaEffects {
+    fn reset_transients(
+        &self,
+        shakes: &mut Query<&mut CameraShakeState>,
+        particles: &mut Query<&mut ParticleEmitterState2d>,
+        rumble: Option<&mut HapticsMixer>,
+    ) {
+        if let Some(camera) = self.camera
+            && let Ok(mut shake) = shakes.get_mut(camera)
+        {
+            shake.reset();
+        }
+        for entity in self
+            .tail
+            .into_iter()
+            .chain(self.cells.into_iter().flatten())
+        {
+            if let Ok(mut state) = particles.get_mut(entity) {
+                state.clear();
+            }
+        }
+        if let Some(mixer) = rumble {
+            for source in [DAMAGE, PICKUP, UNLOCK] {
+                mixer.submit(HapticCommand::StopSource {
+                    target: HapticTarget::Seat(InputSeatId::PRIMARY),
+                    source,
+                });
+            }
+        }
+    }
 }
 
 // Spend the shadow budget on the pilot first, then the exit, then collectibles.
@@ -243,10 +275,11 @@ pub(super) fn arena_bloom() -> BloomSettings {
 pub(super) fn update_fade(
     time: Res<RealTime>,
     active: Option<Res<GameplayActive>>,
+    round: Option<Res<Round>>,
     mut cameras: Query<(Entity, &mut ScreenFadeSettings), With<ArenaCamera>>,
     mut commands: Commands,
 ) {
-    if gameplay_active(active) {
+    if simulation_active(active, round) {
         for (camera, mut fade) in &mut cameras {
             fade.alpha -= time.delta_seconds() / FADE_SECONDS;
             if fade.alpha <= 0.0 {
@@ -467,7 +500,7 @@ fn spawn_cell_sparks(
 pub(super) fn update_appearance(
     mut commands: Commands,
     (round, arena): (Res<Round>, Res<Arena>),
-    effects: Option<ResMut<ArenaEffects>>,
+    (effects, mut restarts): (Option<ResMut<ArenaEffects>>, MessageReader<RunRestarted>),
     (mut animators, mut emitters, mut particles, mut shakes): (
         Query<&mut SpriteAnimator>,
         Query<&mut ParticleEmitter2d>,
@@ -478,6 +511,8 @@ pub(super) fn update_appearance(
     settings: Option<Res<Settings>>,
     mut rumble: Option<ResMut<HapticsMixer>>,
 ) -> SystemResult {
+    let restarted = !restarts.is_empty();
+    restarts.clear();
     let Some(mut effects) = effects else {
         return Ok(());
     };
@@ -485,9 +520,12 @@ pub(super) fn update_appearance(
     let clip = if thrust { "thrust" } else { "idle" };
     if let Some(pilot) = effects.pilot
         && let Ok(mut animator) = animators.get_mut(pilot)
-        && animator.clip() != clip
     {
-        animator.play(clip);
+        if animator.clip() != clip {
+            animator.play(clip);
+        } else if restarted {
+            animator.restart();
+        }
     }
     let rate = if thrust { 48.0 } else { 0.0 };
     if let Some(tail) = effects.tail
@@ -497,7 +535,10 @@ pub(super) fn update_appearance(
         emitter.set_rate(rate)?;
     }
     let shields = round.shields();
-    let damaged = shields < effects.shields;
+    if restarted {
+        effects.reset_transients(&mut shakes, &mut particles, rumble.as_deref_mut());
+    }
+    let damaged = !restarted && shields < effects.shields;
     if damaged
         && settings
             .as_ref()
@@ -549,6 +590,10 @@ pub(super) fn update_appearance(
     Ok(())
 }
 
+const DAMAGE: HapticSourceId = HapticSourceId(1);
+const PICKUP: HapticSourceId = HapticSourceId(2);
+const UNLOCK: HapticSourceId = HapticSourceId(3);
+
 fn play_flight_haptics(
     mixer: &mut HapticsMixer,
     damaged: bool,
@@ -556,9 +601,9 @@ fn play_flight_haptics(
     unlocked_gate: bool,
 ) {
     for (active, source, priority, strong, weak, ms) in [
-        (damaged, HapticSourceId(1), 30, 0.66, 0.27, 175),
-        (picked_up_cell, HapticSourceId(2), 10, 0.10, 0.35, 110),
-        (unlocked_gate, HapticSourceId(3), 20, 0.42, 0.58, 200),
+        (damaged, DAMAGE, 30, 0.66, 0.27, 175),
+        (picked_up_cell, PICKUP, 10, 0.10, 0.35, 110),
+        (unlocked_gate, UNLOCK, 20, 0.42, 0.58, 200),
     ] {
         if active {
             mixer.submit(HapticCommand::Play(HapticRequest {
@@ -608,4 +653,141 @@ fn damage_preempts_unlock_without_erasing_it_or_vibrating_other_seats() {
             duration: Duration::from_millis(25)
         }]
     );
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn retry_with_fewer_shields_clears_live_and_queued_effects_without_damage()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{PilotInput, RunRules, route::STEP};
+    use nara::{
+        ecs::schedule::IntoScheduleConfigs, input::HapticCapability,
+        scene::spatial::SpatialFixedSet,
+    };
+
+    let mut app = crate::replay_probe::test_app()?;
+    app.init_resource::<Campaign>()?
+        .init_resource::<Settings>()?
+        .init_resource::<HapticsMixer>()?
+        .add_systems(
+            FixedUpdate,
+            update_appearance.in_set(SpatialFixedSet::TransformWriters),
+        )?;
+    let world = app.world_mut()?;
+    dress_arena(world).unwrap();
+    // The replay fixture strips rendering components. Attach the actual game emitters.
+    let owner = world.resource::<ArenaEffects>().owner;
+    let pilot = world.spawn(Transform::default()).id();
+    let tail = spawn_tail(world, owner, pilot).unwrap();
+    let sparks = spawn_cell_sparks(world, owner, Transform::default(), 0).unwrap();
+    let camera = world
+        .spawn((CameraShake::default(), CameraShakeState::default()))
+        .id();
+    let mut effects = world.resource_mut::<ArenaEffects>();
+    effects.tail = Some(tail);
+    effects.cells[0] = Some(sparks);
+    effects.camera = Some(camera);
+    app.step_fixed(STEP)?;
+    for entity in [tail, sparks] {
+        app.world_mut()?
+            .get_mut::<ParticleEmitterState2d>(entity)
+            .unwrap()
+            .emit(4);
+    }
+    app.step_fixed(STEP)?;
+    let world = app.world_mut()?;
+    for entity in [tail, sparks] {
+        let mut state = world.get_mut::<ParticleEmitterState2d>(entity).unwrap();
+        assert_eq!(state.particle_count(), 4);
+        state.emit(2);
+    }
+    world
+        .get_mut::<CameraShakeState>(camera)
+        .unwrap()
+        .add_trauma(0.8);
+    world.resource_mut::<HapticsMixer>().route_device(
+        1,
+        1,
+        InputSeatId::PRIMARY,
+        HapticCapability::Available,
+    );
+    world
+        .query::<&mut RunRules>()
+        .single_mut(world)?
+        .shield_charges = 2;
+    world.resource_mut::<PilotInput>().restart = true;
+    app.step_fixed(STEP)?;
+    let world = app.world();
+    assert_eq!(world.resource::<Round>().shields(), 2);
+    assert_eq!(world.resource::<ArenaEffects>().shields, 2);
+    assert_eq!(world.get::<CameraShakeState>(camera).unwrap().trauma(), 0.0);
+    assert_eq!(world.resource::<HapticsMixer>().active_sources(1), 0);
+    for entity in [tail, sparks] {
+        assert_eq!(
+            world
+                .get::<ParticleEmitterState2d>(entity)
+                .unwrap()
+                .particle_count(),
+            0
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn world_clocks_freeze_while_suspended_and_after_escape_but_retry_still_works()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{
+        PilotInput,
+        route::{self, STEP},
+    };
+    let mut app = crate::replay_probe::test_app()?;
+    super::install_world_clocks(&mut app)?;
+    let world = app.world_mut()?;
+    let owner = SceneMember(world.resource::<ArenaInstance>().0);
+    let sparks = spawn_cell_sparks(world, owner, Transform::default(), 0).unwrap();
+    app.step_fixed(STEP)?;
+    let count = |app: &App| {
+        app.world()
+            .get::<ParticleEmitterState2d>(sparks)
+            .unwrap()
+            .particle_count()
+    };
+    let queue = |world: &mut World| {
+        world
+            .get_mut::<ParticleEmitterState2d>(sparks)
+            .unwrap()
+            .emit(1)
+    };
+    queue(app.world_mut()?);
+    app.insert_resource(GameplayActive(false))?;
+    app.step_fixed(STEP)?;
+    assert_eq!(count(&app), 0);
+    app.insert_resource(GameplayActive(true))?;
+    app.step_fixed(STEP)?;
+    assert_eq!(count(&app), 1);
+    route::follow_points(
+        &mut app,
+        route::ESCAPE_ROUTE.map(|(x, y)| route::at(x, y)),
+        &mut |app, input| {
+            *app.world_mut()?.resource_mut::<PilotInput>() = input;
+            app.step_fixed(STEP)?;
+            Ok(())
+        },
+    )?;
+    assert_eq!(
+        app.world().resource::<Round>().status(),
+        RoundStatus::Escaped
+    );
+    queue(app.world_mut()?);
+    app.update_with_delta(STEP * 2)?;
+    assert_eq!(count(&app), 0);
+    app.world_mut()?.resource_mut::<PilotInput>().restart = true;
+    app.step_fixed(STEP)?;
+    assert_eq!(
+        app.world().resource::<Round>().status(),
+        RoundStatus::Running
+    );
+    Ok(())
 }

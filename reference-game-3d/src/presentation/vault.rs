@@ -8,6 +8,7 @@ use nara::{
     ecs::{
         Added, Local, With, Without,
         bevy_ecs::{message::MessageReader, system::RunSystemOnce},
+        schedule::IntoScheduleConfigs,
     },
     prelude::*,
     render3d::geometry,
@@ -23,6 +24,7 @@ use crate::{
     security_door::SecurityDoorInterlock,
     simulation::{
         Actors, EXIT_HALF, GATE_CENTER, GATE_HALF, PULSE_RADIUS, Phase, Pulse, PulseFired, Run,
+        RunRestarted,
     },
 };
 
@@ -94,7 +96,10 @@ pub(super) fn install(app: &mut App) -> Result<(), Box<dyn Error>> {
 }
 
 pub(super) fn install_systems(app: &mut App) -> Result<(), Box<dyn Error>> {
-    app.add_systems(Update, (update_signals, draw_pulses))?;
+    app.add_systems(
+        Update,
+        (update_signals, (draw_pulses, sync_pulse_playback).chain()),
+    )?;
     Ok(())
 }
 
@@ -647,6 +652,44 @@ type PulseGpuVfxQuery<'w, 's> = Query<
     (With<PulseGpuVfx>, Without<PulseSparks>),
 >;
 
+// Both particle backends advance on presentation time, independently of fixed physics.
+fn sync_pulse_playback(
+    run: Res<Run>,
+    mut restarts: MessageReader<RunRestarted>,
+    mut sparks: Query<&mut ParticleEmitter3d, With<PulseSparks>>,
+    effects: Query<&VfxEffect3dInstance, With<PulseGpuVfx>>,
+    mut playback: Query<&mut GpuParticlePlayback>,
+) {
+    let restarted = !restarts.is_empty();
+    restarts.clear();
+    let active = run.simulation_active();
+    for mut emitter in &mut sparks {
+        if restarted {
+            emitter.restart_from_seed();
+        }
+        if active && emitter.is_paused() {
+            emitter.resume();
+        } else if !active && !emitter.is_paused() {
+            emitter.pause();
+        }
+    }
+    for effect in &effects {
+        for &child in effect.emitters() {
+            let Ok(mut stream) = playback.get_mut(child) else {
+                continue;
+            };
+            if restarted {
+                stream.restart();
+            }
+            if active && !stream.is_playing() {
+                stream.play();
+            } else if !active && stream.is_playing() {
+                stream.pause();
+            }
+        }
+    }
+}
+
 fn draw_pulses(
     mut commands: Commands,
     materials: Res<SignalMaterials>,
@@ -689,10 +732,7 @@ fn draw_pulses(
 
 #[test]
 fn pulse_fired_bursts_sparks_and_leaves_impact_for_collisions() {
-    use nara::asset::{
-        AssetEvents, AssetPlugin, AssetServer, AssetStates, Assets,
-        vfx::{VfxEffect3dAsset, VfxEffect3dDescriptor, VfxEmitterDef3d},
-    };
+    use nara::asset::AssetPlugin;
     use nara::render_data::GpuParticleDimension;
     use nara::scene::spatial::SpatialPlugin;
     let mut app = App::new();
@@ -703,6 +743,33 @@ fn pulse_fired_bursts_sparks_and_leaves_impact_for_collisions() {
     ))
     .unwrap();
     app.add_message::<PulseFired>().unwrap();
+    let owner = test_pulse_effect(&mut app);
+    let world = app.world_mut().unwrap();
+    world.write_message(PulseFired(Vec3::Y)).unwrap();
+    world.run_system_once(draw_pulses).unwrap();
+    assert_eq!(world.get::<Transform>(owner).unwrap().translation, Vec3::Y);
+    for (name, expected) in [("sparks", 20), ("impact", 0)] {
+        let child = world
+            .get::<VfxEffect3dInstance>(owner)
+            .unwrap()
+            .emitter_by_name(name)
+            .unwrap();
+        assert_eq!(
+            world
+                .get_mut::<GpuParticlePlayback>(child)
+                .unwrap()
+                .take_burst(GpuParticleDimension::ThreeD),
+            expected
+        );
+    }
+}
+
+#[cfg(test)]
+fn test_pulse_effect(app: &mut App) -> Entity {
+    use nara::asset::{
+        AssetEvents, AssetServer, AssetStates, Assets,
+        vfx::{VfxEffect3dAsset, VfxEffect3dDescriptor, VfxEmitterDef3d},
+    };
     let world = app.world_mut().unwrap();
     world.insert_resource(Parts::new().unwrap().signals);
     let effect = AssetProductRef::primary(PULSE_VFX_EFFECT.parse().unwrap());
@@ -745,22 +812,83 @@ fn pulse_fired_bursts_sparks_and_leaves_impact_for_collisions() {
         .id();
     app.update_with_delta(std::time::Duration::from_millis(17))
         .unwrap();
-    let world = app.world_mut().unwrap();
+    owner
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn pulse_effects_freeze_on_pause_and_win_and_clear_on_restart() -> crate::GameResult<()> {
+    use nara::input::{ButtonTransitionPhase, KeyCode};
+    use nara::render_data::GpuParticleDimension;
+    let mut app = crate::simulation::headless_app(&crate::test_support::cooked_room()?)?;
+    install_systems(&mut app)?;
+    let owner = test_pulse_effect(&mut app);
+    let world = app.world_mut()?;
+    let children = world
+        .get::<VfxEffect3dInstance>(owner)
+        .unwrap()
+        .emitters()
+        .to_vec();
+    assert_eq!(children.len(), 2);
+    let sparks = world
+        .spawn((
+            PulseSparks,
+            ParticleEmitter3d::new(ParticleSettings3d {
+                rate: 0.,
+                lifetime: 1.,
+                ..Default::default()
+            }),
+        ))
+        .id();
     world.write_message(PulseFired(Vec3::Y)).unwrap();
-    world.run_system_once(draw_pulses).unwrap();
-    assert_eq!(world.get::<Transform>(owner).unwrap().translation, Vec3::Y);
-    for (name, expected) in [("sparks", 20), ("impact", 0)] {
-        let child = world
-            .get::<VfxEffect3dInstance>(owner)
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    app.update_with_delta(step)?;
+    let frozen = app
+        .world()
+        .get::<ParticleEmitter3d>(sparks)
+        .unwrap()
+        .fixed_state();
+    assert!(
+        app.world()
+            .get::<ParticleEmitter3d>(sparks)
             .unwrap()
-            .emitter_by_name(name)
-            .unwrap();
-        assert_eq!(
-            world
+            .particle_count()
+            > 0
+    );
+    for (paused, phase) in [(true, Phase::ChargeGate), (false, Phase::Won)] {
+        let mut run = app.world_mut()?.resource_mut::<Run>();
+        run.paused = paused;
+        run.phase = phase;
+        app.update_with_delta(step * 3)?;
+        let cpu = app.world().get::<ParticleEmitter3d>(sparks).unwrap();
+        assert!(cpu.is_paused());
+        assert_eq!(cpu.fixed_state().particle_digest, frozen.particle_digest);
+        for &child in &children {
+            let mut gpu = app
+                .world_mut()?
                 .get_mut::<GpuParticlePlayback>(child)
-                .unwrap()
-                .take_burst(GpuParticleDimension::ThreeD),
-            expected
-        );
+                .unwrap();
+            assert!(!gpu.is_playing());
+            gpu.burst(3);
+        }
     }
+    app.world_mut()?
+        .write_message(crate::simulation::key_edge(
+            KeyCode::KeyR,
+            ButtonTransitionPhase::Pressed,
+        ))
+        .unwrap();
+    app.update_with_delta(step)?;
+    let cpu = app.world().get::<ParticleEmitter3d>(sparks).unwrap();
+    assert!(!cpu.is_paused());
+    assert_eq!(cpu.particle_count(), 0);
+    for child in children {
+        let mut gpu = app
+            .world_mut()?
+            .get_mut::<GpuParticlePlayback>(child)
+            .unwrap();
+        assert!(gpu.is_playing());
+        assert_eq!(gpu.take_burst(GpuParticleDimension::ThreeD), 0);
+    }
+    Ok(())
 }
