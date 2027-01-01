@@ -201,6 +201,7 @@ fn cook_discovers_pinned_partition_cell_after_its_authored_scene_is_removed() {
         cells: vec![WorldPartitionCellSource {
             coord: nara_core::IVec3::ZERO,
             scene: baked,
+            hlod_scene: None,
             bounds: None,
             priority: 0,
         }],

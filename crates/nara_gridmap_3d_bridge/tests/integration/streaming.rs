@@ -14,6 +14,7 @@ pub(super) fn snapshot(size: f32, visits: &[(i32, u64, bool)]) -> PartitionResid
             let cell = WorldPartitionCell {
                 coord,
                 scene,
+                hlod_scene: None,
                 bounds: None,
                 priority: 0,
             };
@@ -165,6 +166,7 @@ fn hex_coverage_uses_absolute_bounds_and_rejects_rollback_epoch_changes() {
             coord: [0; 3],
             bounds: Some(bounds),
             scene: AssetId::try_from_bytes([1; 16]).unwrap(),
+            hlod_scene: None,
             priority: 0,
         };
         let released =

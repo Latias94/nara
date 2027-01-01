@@ -456,6 +456,7 @@ fn neighbour_only_height_and_splat_edits_invalidate_the_owning_cell() {
             .map(|x| WorldPartitionCellSource {
                 coord: IVec3::new(x, 0, 0),
                 scene: id(5 + x as u8),
+                hlod_scene: None,
                 bounds: None,
                 priority: 0,
             })
