@@ -169,6 +169,16 @@ fn build_runner(
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
+        // The verification scene also switches styles live after its timed frames.
+        steady_state_budget: if motion == SceneMotion::Benchmark {
+            nara::render_wgpu::SteadyStateBudget {
+                max_pipeline_creations: 0,
+                max_bind_group_creations: 0,
+                ..Default::default()
+            }
+        } else {
+            Default::default()
+        },
         gpu_timeout: crate::showcase_verify::submission_timeout(
             device_type,
             OffscreenRunnerConfig::default().gpu_timeout,

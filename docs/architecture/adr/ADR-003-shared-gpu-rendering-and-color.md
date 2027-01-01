@@ -42,7 +42,8 @@ passes with validated hazards, color and coverage.
 - Compile one `CompiledRenderGraph` per destination. Validate all passes, then walk reads backward
   from side effects, declared outputs, and external writes. Cull unreachable `side_effect: false`
   passes. In-place writes wait for prior readers. Identical transients alias across disjoint
-  lifetimes. Keep `COPY_DST` scratch exclusive because queue uploads precede encoded passes.
+  lifetimes. Queue-writable `COPY_DST` scratch stays exclusive within a submission. WebGPU forbids
+  queue writes to `Depth32Float`, so its encoder-ordered copies may alias across disjoint lifetimes.
 - Per-version `AttachmentIntent` and liveness determine `write_is_discardable` for dead local
   writes without continuation. Only whitelisted, full-coverage, single-physical-pass `Clear + Discard`
   attachments use TBDR `TRANSIENT_ATTACHMENT` (Metal `MTLStorageMode::Memoryless`). Require

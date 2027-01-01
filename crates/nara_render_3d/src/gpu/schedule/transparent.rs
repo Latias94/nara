@@ -34,6 +34,9 @@ impl ViewPlanner<'_> {
             inputs.extend(stage_scene_color.filter(|_| needs.scene_color));
             let mut prior_depth = None;
             if needs.opaque_depth {
+                // Reconcile the preceding layer before taking another depth snapshot.
+                // The two copies now have disjoint lifetimes even with fused surfaces.
+                surfaces.finish_features(renderer, topology.mrt, graph, depth);
                 let (resolve, copy) = if step == BEFORE_TRANSPARENT {
                     (
                         "3d.before_transparent_depth_resolve",

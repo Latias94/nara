@@ -271,6 +271,7 @@ pub(super) fn plan_normals(
 
 pub(super) fn plan_shading_normals(
     graph: &mut ViewGraph<'_>,
+    step: ViewStepId,
     depth: GraphTextureHandle,
     normals: GraphTextureHandle,
     reads: &[GraphTextureHandle],
@@ -279,12 +280,7 @@ pub(super) fn plan_shading_normals(
     let mut descriptor = multisampled_color_descriptor(graph.extent(), reflectance::FORMAT, 4);
     descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     let multisampled = graph.transient(texture::NORMAL, descriptor);
-    graph.add_pass(
-        PassId("3d.shading_normals"),
-        SHADING_NORMALS,
-        reads,
-        &[multisampled],
-    );
+    graph.add_pass(PassId("3d.shading_normals"), step, reads, &[multisampled]);
     graph.add_pass(
         PassId("3d.shading_normals_resolve"),
         SHADING_NORMALS_RESOLVE,

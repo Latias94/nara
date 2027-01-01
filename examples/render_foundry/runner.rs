@@ -82,6 +82,10 @@ fn run_offscreen_session(
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
+        steady_state_budget: nara::render_wgpu::SteadyStateBudget {
+            max_pipeline_creations: 0,
+            ..Default::default()
+        },
         gpu_timeout: crate::showcase_verify::submission_timeout(
             info.device_type,
             Duration::from_secs(10),

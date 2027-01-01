@@ -13,10 +13,15 @@ struct SubmissionLeases {
 }
 
 impl SubmissionLeases {
-    fn include_target(&mut self, slots: &[PooledTextureDescriptor], memoryless: bool) {
+    // Admission charges a shared slot once across sequential graphs. Each destination
+    // still needs its complete working set when submitted on its own next time.
+    fn include_target(&mut self, slots: &[PooledTextureDescriptor], memoryless: bool) -> u64 {
+        let mut target_bytes = 0u64;
         self.required.clear();
         for slot in slots {
             let descriptor = slot.normalized();
+            let bytes = descriptor.backing_bytes(memoryless);
+            target_bytes = target_bytes.saturating_add(bytes);
             if descriptor.can_alias() {
                 let needed = self.required.entry(descriptor).or_default();
                 *needed += 1;
@@ -27,10 +32,9 @@ impl SubmissionLeases {
                 *peak = *needed;
             }
             self.count += 1;
-            self.backing_bytes = self
-                .backing_bytes
-                .saturating_add(descriptor.backing_bytes(memoryless));
+            self.backing_bytes = self.backing_bytes.saturating_add(bytes);
         }
+        target_bytes
     }
 }
 
@@ -186,24 +190,26 @@ impl Renderer {
                         .remove(&frame.packet().target().logical_id())
                         .ok_or(WgpuRenderError::InvalidTarget("missing frame requirements"))?,
                 )?;
-                match &plan {
+                let working_set_bytes = match &plan {
                     TargetPlan::Graph(graph) => {
-                        if target.is_none() {
+                        let output_bytes = if target.is_none() {
                             let RenderFrameTarget::Image(image) = frame.packet.target() else {
                                 return Err(WgpuRenderError::InvalidTarget(
                                     "missing window attachment for frame",
                                 ));
                             };
-                            let output = PooledTextureDescriptor::image_output(image);
-                            leases.backing_bytes = leases
-                                .backing_bytes
-                                .saturating_add(output.backing_bytes(false));
+                            let bytes =
+                                PooledTextureDescriptor::image_output(image).backing_bytes(false);
+                            leases.backing_bytes = leases.backing_bytes.saturating_add(bytes);
                             leases.count += 1;
-                        }
-                        leases.include_target(
+                            bytes
+                        } else {
+                            0
+                        };
+                        output_bytes.saturating_add(leases.include_target(
                             graph.graph.slot_descriptors(),
                             context.memoryless_attachments(),
-                        );
+                        ))
                     }
                     TargetPlan::Producer(plan) => {
                         leases.backing_bytes =
@@ -213,9 +219,13 @@ impl Renderer {
                             .checked_add(plan.new_leases)
                             .ok_or(WgpuRenderError::Capacity("image producer leases"))?;
                         self.resources.textures.check_available(leases.count)?;
+                        plan.new_lease_bytes
                     }
-                }
-                plans.push(plan);
+                };
+                plans.push(PlannedTarget {
+                    plan,
+                    working_set_bytes,
+                });
             }
             let budget = self.effective_memory_budget(world);
             self.resources
@@ -226,7 +236,7 @@ impl Renderer {
                 world.id(),
                 plans
                     .iter()
-                    .filter_map(TargetPlan::graph)
+                    .filter_map(|target| target.plan.graph())
                     .flat_map(|plan| &plan.declaration.history),
             )?;
             let attachments = self.resources.images.attachments.clone();
@@ -395,6 +405,117 @@ impl Renderer {
 }
 
 #[test]
+fn aliased_depth_snapshots_charge_only_overlapping_slots_across_targets() {
+    use crate::graph::{PassId, RenderGraph};
+    let extent = Extent2d::new(3840, 2160).unwrap();
+    let mut depth = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Depth32Float);
+    depth.usage |= wgpu::TextureUsages::COPY_DST;
+    let mut graph = RenderGraph::new();
+    let raster = graph.transient("depth", depth);
+    let before = graph.transient("before", depth);
+    let after = graph.transient("after", depth);
+    graph.add_pass(PassId("depth"), (), &[], &[raster], &[]);
+    graph.add_pass(PassId("snapshot"), (), &[raster], &[before], &[]);
+    let updated = graph.next_version(raster);
+    graph.add_pass(PassId("water"), (), &[raster, before], &[updated], &[]);
+    graph.add_pass(PassId("snapshot"), (), &[updated], &[after], &[]);
+    graph.add_pass(PassId("clouds"), (), &[updated, after], &[], &[]);
+    let compiled = graph
+        .compile_with_reuse(PooledTextureDescriptor::can_alias)
+        .unwrap();
+    assert_ne!(compiled.slot(raster), compiled.slot(before));
+    assert_eq!(compiled.slot(before), compiled.slot(after));
+    let mut leases = SubmissionLeases::default();
+    leases.include_target(&[depth], false);
+    leases.include_target(compiled.slot_descriptors(), false);
+    assert_eq!(leases.count, 2);
+    assert_eq!(leases.backing_bytes, 2 * 3840 * 2160 * 4);
+}
+
+#[test]
+fn ghibli_uhd_reflection_and_main_view_fit_desktop_with_cold_histories() {
+    use wgpu::{TextureFormat::*, TextureUsages};
+    let hdr = |w, h| PooledTextureDescriptor::target(Extent2d::new(w, h).unwrap(), Rgba16Float);
+    let main = hdr(3840, 2160);
+    let half = hdr(1920, 1080);
+    let reflection = hdr(640, 360);
+    let mut ibl = hdr(256, 256);
+    ibl.size.depth_or_array_layers = 6;
+    ibl.mip_level_count = 9;
+    let mut scattering = hdr(96, 54);
+    scattering.size.depth_or_array_layers = 48;
+    scattering.dimension = wgpu::TextureDimension::D3;
+    scattering.view_dimension = Some(wgpu::TextureViewDimension::D3);
+    let fog = hdr(960, 270);
+    let mut bloom = half;
+    bloom.mip_level_count = 6;
+    let depth = |target: PooledTextureDescriptor| PooledTextureDescriptor {
+        format: Depth32Float,
+        usage: target.usage | TextureUsages::COPY_DST,
+        ..target
+    };
+    // Physical slots from the high-quality cold frame. Each view has one writable
+    // depth and one reusable snapshot. IBL, fog scratch and LUT span both targets.
+    let mut leases = SubmissionLeases::default();
+    leases.include_target(
+        &[
+            ibl,
+            fog,
+            scattering,
+            reflection,
+            reflection,
+            depth(reflection),
+            depth(reflection),
+        ],
+        false,
+    );
+    leases.include_target(
+        &[
+            ibl,
+            fog,
+            scattering,
+            depth(main),
+            depth(main),
+            main,
+            main,
+            main,
+            main, // AO, normals, scene and color snapshot
+            PooledTextureDescriptor {
+                format: R32Float,
+                usage: TextureUsages::STORAGE_BINDING,
+                ..main
+            },
+            PooledTextureDescriptor {
+                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                ..main
+            },
+            PooledTextureDescriptor {
+                format: Rg16Float,
+                ..main
+            },
+            hdr(256, 256),
+            hdr(960, 1080),
+            hdr(960, 540),
+            half,
+            half,
+            bloom,
+        ],
+        false,
+    );
+    let outputs = reflection.backing_bytes(false) + main.backing_bytes(false) / 2;
+    let fields = 40 << 20;
+    let histories = 2 * (main.backing_bytes(false) + half.backing_bytes(false));
+    let cold = leases.backing_bytes + outputs + fields + histories;
+    assert_eq!(cold, 789_382_032);
+    let limit = RenderMemoryBudget::for_preset(nara_render_settings::RenderBudgetPreset::Desktop)
+        .max_active_texture_bytes;
+    GpuFrameResources::check_backing(cold, limit).unwrap();
+    assert!(
+        GpuFrameResources::check_backing(cold + depth(main).backing_bytes(false), limit).is_err()
+    );
+}
+
+#[test]
 fn graph_backing_admission_precedes_checkout_and_counts_physical_slots_once() {
     use wgpu::{TextureFormat, TextureUsages};
     let mut color =
@@ -407,8 +528,8 @@ fn graph_backing_admission_precedes_checkout_and_counts_physical_slots_once() {
         ..color
     };
     let mut leases = SubmissionLeases::default();
-    leases.include_target(&[color, transient], true);
-    leases.include_target(&[color, color], true);
+    assert_eq!(leases.include_target(&[color, transient], true), 20480);
+    assert_eq!(leases.include_target(&[color, color], true), 40960);
     assert_eq!(leases.count, 3);
     assert_eq!(transient.backing_bytes(true), 0);
     assert_eq!(transient.backing_bytes(false), 65536);

@@ -97,8 +97,9 @@ pub trait RenderPass: Any {
     /// View overlays receive the scene attachment's extent and format. Screen overlays receive
     /// the final output's extent and format.
     ///
-    /// Textures with `COPY_DST` are isolated from other nodes in the same submission so
-    /// queue uploads cannot replace data before an earlier node consumes it.
+    /// Queue-writable `COPY_DST` textures stay exclusive within a submission. WebGPU forbids
+    /// queue writes to `Depth32Float`, so encoder-ordered copies may alias across disjoint
+    /// graph lifetimes.
     fn scratch_textures(
         &self,
         _gpu: &GpuContext,

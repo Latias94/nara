@@ -594,6 +594,7 @@ pub(super) fn plan(
             .surface_writes
             .contains(FeatureFlags::WRITE_SURFACE_VELOCITY);
     let replay_normal = publish_normal && !mrt.normal;
+    let opaque_normal = replay_normal && graph.has_opaque_consumer(Render3dShared::NORMAL_LABEL);
     let velocity_pass =
         |graph: &mut ViewGraph<'_>, step: ViewStepId, raster_depth, feature_reads| -> GpuResult {
             plan_motion(
@@ -609,22 +610,17 @@ pub(super) fn plan(
             capture(DrawPass::Motion(samples, wireframe), false);
             Ok(())
         };
-    let normal_pass = |graph: &mut ViewGraph<'_>, raster_depth, final_depth| -> GpuResult {
+    let normal_pass = |graph: &mut ViewGraph<'_>, raster_depth, final_depth, step| -> GpuResult {
         let normals = plan_normals(renderer, graph, final_depth, preserves_outside)?;
         if steps.shading_normals {
-            let mut reads = replay_reads(raster_depth, SHADING_NORMALS).collect::<Vec<_>>();
+            let mut reads = replay_reads(raster_depth, step).collect::<Vec<_>>();
             if multisampled {
                 renderer.plan_step(Auxiliary::SurfaceResolve(SurfaceReplay::Normals));
-                plan_shading_normals(graph, raster_depth, normals, &reads);
+                plan_shading_normals(graph, step, raster_depth, normals, &reads);
             } else {
                 reads.push(normals);
                 let shaded = graph.next_version(normals);
-                graph.add_pass(
-                    PassId("3d.shading_normals"),
-                    SHADING_NORMALS,
-                    &reads,
-                    &[shaded],
-                );
+                graph.add_pass(PassId("3d.shading_normals"), step, &reads, &[shaded]);
             }
             capture(
                 DrawPass::SurfaceReplay(samples, SurfaceReplay::Normals),
@@ -637,8 +633,8 @@ pub(super) fn plan(
     // replay these outputs again if a later raster pass advances that version.
     surfaces.finish_features(renderer, mrt, graph, raster_depth);
     let mut effect_reads = Vec::new();
-    let wants_depth = publish_depth
-        || replay_normal
+    let wants_depth = graph.has_opaque_consumer(Render3dShared::DEPTH_LABEL)
+        || opaque_normal
         || ((steps.reflectance || reflection_depth) && center_depth.is_none());
     let opaque_depth = if !multisampled || !wants_depth {
         raster_depth
@@ -660,8 +656,8 @@ pub(super) fn plan(
         // FeatureHook::Motion reads execute strictly after AFTER_TRANSPARENT to avoid graph cycles.
         velocity_pass(graph, MOTION_OPAQUE, raster_depth, Vec::new())?;
     }
-    if replay_normal {
-        normal_pass(graph, raster_depth, opaque_depth)?;
+    if opaque_normal {
+        normal_pass(graph, raster_depth, opaque_depth, SHADING_NORMALS)?;
     }
     // process_opaque_color is also the no-op query for a view with no effects.
     let opaque_color = if multisampled && (steps.reflectance || continues_after_opaque) {
@@ -770,8 +766,8 @@ pub(super) fn plan(
     if keep_depth {
         graph.set_view_depth(final_depth);
     }
-    if replay_normal && raster_depth != boundary_depth {
-        normal_pass(graph, raster_depth, final_depth)?;
+    if replay_normal && (!opaque_normal || raster_depth != boundary_depth) {
+        normal_pass(graph, raster_depth, final_depth, FINAL_SHADING_NORMALS)?;
     }
     for (id, (output, label, format)) in surface_passes {
         if msaa_feature_velocity && output == FeatureSurfaceOutputs::Velocity {

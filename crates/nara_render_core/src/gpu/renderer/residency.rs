@@ -249,11 +249,10 @@ impl Renderer {
     }
 
     pub(super) fn refresh_memory_budget(&mut self, budget: Option<&RenderMemoryBudget>) {
-        let pixels = self.surface_pixels.values().copied().max().unwrap_or(0);
         let mut budget = budget.copied().unwrap_or(self.memory_budget);
         if let Some(cap) = self.idle_budget_override {
             budget.idle_texture_budget_bytes = budget.idle_texture_budget_bytes.min(cap);
         }
-        self.resources.apply_budget(budget, pixels);
+        self.resources.apply_budget(budget);
     }
 }

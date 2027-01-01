@@ -209,6 +209,19 @@ impl TemporalSample {
 
 type HistoryPlan = HashMap<PersistentTextureKey, PooledTextureDescriptor>;
 
+#[derive(Default)]
+struct TargetDemand {
+    bytes: u64,
+    surface_pixels: u64,
+}
+
+#[derive(Default)]
+struct TargetCommit {
+    sequence: u64,
+    count: u64,
+    demand: TargetDemand,
+}
+
 /// GPU resources reused by all passes on a renderer.
 pub struct GpuFrameResources {
     pub(in crate::gpu) uploads: FrameRingBuffer,
@@ -228,14 +241,14 @@ pub struct GpuFrameResources {
     pub(in crate::gpu) retained: Vec<Box<dyn Send + Sync>>,
     history_world: Option<WorldId>,
     committed_frames: u64,
-    // (last global commit, number of commits on this destination).
     #[cfg(test)]
     pub(in crate::gpu) history_visits: std::cell::Cell<usize>,
-    target_commits: HashMap<RenderTarget, (u64, u64)>,
-    staged_targets: HashSet<RenderTarget>,
+    target_commits: HashMap<RenderTarget, TargetCommit>,
+    staged_targets: HashMap<RenderTarget, TargetDemand>,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     idle_budget_bytes: u64,
+    budget: RenderMemoryBudget,
     pressure: nara_core::MemoryPressureLevel,
     optional_history: HashSet<PersistentTextureKey>,
     planned_history: HistoryPlan,
@@ -250,6 +263,7 @@ pub struct GpuFrameResources {
 
 impl GpuFrameResources {
     pub fn new(context: &GpuContext) -> Self {
+        let (textures, persistent_textures) = TextureCache::frame_pools();
         let mut resources = Self {
             uploads: FrameRingBuffer::default(),
             images: GpuImageCache::new(context, "nara_sampled_image", 1024)
@@ -260,8 +274,8 @@ impl GpuFrameResources {
             residency_bind_groups: ResidencyBindGroupCache::default(),
             frame: 0,
             view_frame_context_3d: HashMap::new(),
-            textures: TextureCache::default(),
-            persistent_textures: TextureCache::default(),
+            textures,
+            persistent_textures,
             submission_fields: SubmissionFields::default(),
             transients: Vec::new(),
             queue_charges: Vec::new(),
@@ -271,10 +285,11 @@ impl GpuFrameResources {
             #[cfg(test)]
             history_visits: Default::default(),
             target_commits: HashMap::new(),
-            staged_targets: HashSet::new(),
+            staged_targets: HashMap::new(),
             persistent: HashMap::new(),
             pending_persistent: HashMap::new(),
             idle_budget_bytes: 0,
+            budget: RenderMemoryBudget::for_target(),
             pressure: Default::default(),
             optional_history: HashSet::new(),
             planned_history: HashMap::new(),
@@ -286,7 +301,7 @@ impl GpuFrameResources {
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
         };
-        resources.apply_budget(RenderMemoryBudget::for_target(), 0);
+        resources.apply_budget(resources.budget);
         resources
     }
 
@@ -308,8 +323,19 @@ impl GpuFrameResources {
         self.uploads.begin_frame(epoch);
     }
 
-    pub(in crate::gpu) fn stage_target(&mut self, target: RenderTarget) {
-        self.staged_targets.insert(target);
+    pub(in crate::gpu) fn stage_target(
+        &mut self,
+        target: RenderTarget,
+        bytes: u64,
+        surface_pixels: u64,
+    ) {
+        self.staged_targets.insert(
+            target,
+            TargetDemand {
+                bytes,
+                surface_pixels,
+            },
+        );
     }
 
     pub(super) fn next_submission_sequence(&self) -> u64 {
@@ -317,21 +343,16 @@ impl GpuFrameResources {
     }
 
     pub(in crate::gpu) fn texture_residency(&self) -> (u64, usize) {
-        let (frame_idle, frame_active) = self.textures.residency();
-        let (history_idle, history_active) = self.persistent_textures.residency();
-        (
-            frame_idle + history_idle,
-            frame_active + history_active + self.submission_fields.active_textures(),
-        )
+        let (idle, active) = self.textures.combined_residency();
+        (idle, active + self.submission_fields.active_textures())
     }
 
     pub(in crate::gpu) fn set_pressure(&mut self, pressure: nara_core::MemoryPressureLevel) {
         use nara_core::MemoryPressureLevel::*;
         if pressure > self.pressure {
             self.residency_bind_groups.clear();
-            for cache in [&self.textures, &self.persistent_textures] {
-                cache.set_idle_budget_bytes(cache.estimated_idle_bytes() / 2);
-            }
+            self.textures
+                .set_idle_budget_bytes(self.texture_residency().0 / 2);
         }
         self.pressure = pressure;
         self.images.set_memory_pressure(pressure);
@@ -342,7 +363,7 @@ impl GpuFrameResources {
         }
     }
 
-    pub(in crate::gpu) fn apply_budget(&mut self, budget: RenderMemoryBudget, pixels: u64) {
+    pub(in crate::gpu) fn apply_budget(&mut self, budget: RenderMemoryBudget) {
         self.uploads.set_budget(
             budget.resolved_frame_ring_budget_bytes(),
             budget.resolved_frame_ring_max_single_bytes(),
@@ -359,21 +380,34 @@ impl GpuFrameResources {
             .unwrap_or(SAFETY_MAX_HISTORY_PAIRS)
             .clamp(1, SAFETY_MAX_HISTORY_PAIRS);
         self.persistent_textures.set_max_active(Some(2 * pairs));
-        let budget_bytes = match self.pressure {
-            nara_core::MemoryPressureLevel::Nominal => budget.for_surfaces(pixels),
-            nara_core::MemoryPressureLevel::Elevated => budget.for_surfaces(pixels) / 4,
-            nara_core::MemoryPressureLevel::Critical => 0,
-        };
-        self.idle_budget_bytes = budget_bytes;
-        self.sync_idle_budgets();
+        self.budget = budget;
+        self.sync_idle_budget();
     }
 
-    fn sync_idle_budgets(&self) {
-        let history_cap = self.idle_budget_bytes / 4;
-        self.persistent_textures.set_idle_budget_bytes(history_cap);
-        let history_used = self.persistent_textures.estimated_idle_bytes();
-        self.textures
-            .set_idle_budget_bytes(self.idle_budget_bytes.saturating_sub(history_used));
+    fn sync_idle_budget(&mut self) {
+        // Keep demand for as long as an idle lease can survive. Alternating destinations
+        // need their own slots even when the most recent submission was small.
+        let mut bytes = 0u64;
+        let mut pixels = 0;
+        for commit in self.target_commits.values() {
+            if self.committed_frames - commit.sequence
+                < crate::gpu::texture_cache::IDLE_EVICTION_FRAMES
+            {
+                bytes = bytes.saturating_add(commit.demand.bytes);
+                pixels = pixels.max(commit.demand.surface_pixels);
+            }
+        }
+        let target = self
+            .budget
+            .for_surfaces(pixels)
+            .max(bytes.saturating_add(self.persistent_textures.estimated_idle_bytes()))
+            .min(self.budget.idle_texture_budget_bytes);
+        self.idle_budget_bytes = match self.pressure {
+            nara_core::MemoryPressureLevel::Nominal => target,
+            nara_core::MemoryPressureLevel::Elevated => target / 4,
+            nara_core::MemoryPressureLevel::Critical => 0,
+        };
+        self.textures.set_idle_budget_bytes(self.idle_budget_bytes);
     }
 
     #[cfg(test)]
@@ -390,6 +424,7 @@ impl GpuFrameResources {
         self.persistent.retain(|key, _| !target(key.target));
         self.temporal
             .retain(|_, state| !target(state.sample.target));
+        self.sync_idle_budget();
     }
 
     pub(in crate::gpu) fn scope_history(&mut self, world: WorldId) {
@@ -411,8 +446,8 @@ impl GpuFrameResources {
         }
         self.transients.clear();
         self.retained.clear();
-        self.textures.reset();
-        self.persistent_textures.reset();
+        self.textures
+            .reset_frame_pools(&mut self.persistent_textures);
         self.retire_history(|_| true);
         // Recoverable recording errors must preserve committed world fields.
         self.pending_persistent.clear();
@@ -472,15 +507,15 @@ impl GpuFrameResources {
                 lease.discard();
             }
         }
-        self.transients.clear();
-        self.retained.clear();
         self.submission_fields.finish(submission);
         self.finish_history(submission);
         if submission.is_some() {
             self.textures.advance_frame();
             self.persistent_textures.advance_frame();
-            self.sync_idle_budgets();
+            self.sync_idle_budget();
         }
+        self.transients.clear();
+        self.retained.clear();
         self.planned_history.clear();
         self.skipped_history.clear();
         self.optional_history.clear();
@@ -527,16 +562,19 @@ impl GpuFrameResources {
                 .push_back((sequence, submission.clone()));
         }
         self.committed_frames = sequence;
-        self.staged_targets.extend(
-            self.pending_temporal
-                .values()
-                .map(|state| state.sample.target),
-        );
-        self.staged_targets
-            .extend(self.pending_persistent.keys().map(|key| key.target));
-        for target in self.staged_targets.drain() {
-            let clock = self.target_commits.entry(target).or_default();
-            *clock = (sequence, clock.1.saturating_add(1));
+        for target in self
+            .pending_temporal
+            .values()
+            .map(|state| state.sample.target)
+            .chain(self.pending_persistent.keys().map(|key| key.target))
+        {
+            self.staged_targets.entry(target).or_default();
+        }
+        for (target, demand) in self.staged_targets.drain() {
+            let commit = self.target_commits.entry(target).or_default();
+            commit.sequence = sequence;
+            commit.count = commit.count.saturating_add(1);
+            commit.demand = demand;
         }
         for (key, mut entry) in self.pending_persistent.drain() {
             if !entry.written {
@@ -548,10 +586,10 @@ impl GpuFrameResources {
         }
         self.temporal.extend(self.pending_temporal.drain());
         self.persistent.retain(|key, entry| {
-            self.target_commits[&key.target].0 - entry.last_written <= HISTORY_IDLE_FRAMES
+            self.target_commits[&key.target].sequence - entry.last_written <= HISTORY_IDLE_FRAMES
         });
         self.temporal.retain(|_, entry| {
-            self.target_commits[&entry.sample.target].0 - entry.sample.submission_sequence
+            self.target_commits[&entry.sample.target].sequence - entry.sample.submission_sequence
                 <= HISTORY_IDLE_FRAMES
         });
     }
@@ -830,7 +868,7 @@ impl GpuFrameResources {
             && self
                 .target_commits
                 .get(&key.target)
-                .is_some_and(|clock| clock.0 == entry.last_written))
+                .is_some_and(|clock| clock.sequence == entry.last_written))
         .then(|| &entry.textures[1 - entry.current]);
         let current = &entry.textures[entry.current];
         PersistentTexturePair {
@@ -865,7 +903,7 @@ impl GpuFrameResources {
                 let (last, count) = self
                     .target_commits
                     .get(&sample.target)
-                    .copied()
+                    .map(|commit| (commit.sequence, commit.count))
                     .unwrap_or_default();
                 let valid = previous.filter(|state| state.sample.submission_sequence == last);
                 let frame_index =

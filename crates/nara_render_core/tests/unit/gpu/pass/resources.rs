@@ -341,7 +341,7 @@ fn persistent_textures_critical_pressure_releases_optional_history_and_recovers(
     let world = nara_ecs::World::new();
     for (pressure, expected) in [(Nominal, 2), (Critical, 0), (Nominal, 2), (Nominal, 0)] {
         res.set_pressure(pressure);
-        res.apply_budget(RenderMemoryBudget::for_target(), 0);
+        res.apply_budget(RenderMemoryBudget::for_target());
         res.begin_frame(gpu.epoch());
         res.plan_history(&gpu, world.id(), [&group].into_iter())
             .unwrap();
@@ -386,7 +386,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
         wgpu::TextureFormat::Rgba8Unorm,
     );
     let finish = |resources: &mut GpuFrameResources, commit| {
-        resources.stage_target(key.target);
+        resources.stage_target(key.target, 0, 0);
         let owner = gpu.owner().unwrap();
         let ticket = if commit {
             let mut retained = Vec::new();
@@ -656,7 +656,7 @@ fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() 
         gpu.collect(&owner).unwrap();
         resources.begin_frame(gpu.epoch());
         let mut encoder = gpu.device().create_command_encoder(&Default::default());
-        resources.stage_target(target);
+        resources.stage_target(target, 0, 0);
         if present {
             let temporal = resources.prepare_temporal(
                 view,
@@ -1059,12 +1059,81 @@ fn full_history_pool_preserves_resized_original_on_recording_failure() {
     assert_eq!(previous.prev_residency, Some(original));
 }
 
-#[test]
-fn new_history_and_field_pairs_share_admission_before_allocation() {
+fn noop_gpu() -> GpuContext {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::NOOP;
     descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
-    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
+}
+
+fn commit(gpu: &GpuContext, resources: &mut GpuFrameResources) {
+    let owner = gpu.owner().unwrap();
+    let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    resources.end_frame(gpu, &owner, Some(&ticket), None);
+    drop(owner);
+    wait_for_submission(gpu, &ticket, GPU_TIMEOUT);
+}
+
+#[test]
+fn offscreen_retention_requires_commit_and_respects_pressure() {
+    use nara_core::MemoryPressureLevel;
+    let gpu = noop_gpu();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut budget = RenderMemoryBudget::desktop();
+    budget.idle_texture_budget_bytes = 1 << 30;
+    let bytes = 640 << 20;
+    let target = RenderTarget::Image(crate::RenderImage2d::allocate_handle().unwrap());
+    let group = HistoryGroup {
+        requests: vec![(
+            PersistentTextureKey {
+                view: RenderViewId::try_acquire().unwrap(),
+                slot: "test.retention",
+                target,
+            },
+            PooledTextureDescriptor::target(
+                Extent2d::new(8, 8).unwrap(),
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+        )],
+        optional: false,
+    };
+    resources
+        .admit_submission_bytes(bytes, Some(bytes))
+        .unwrap();
+    assert!(matches!(
+        resources.plan_history(&gpu, nara_ecs::World::new().id(), [&group].into_iter()),
+        Err(WgpuRenderError::ByteBudget { .. })
+    ));
+    resources.apply_budget(budget);
+    assert_eq!(resources.idle_budget_bytes, 512 << 20);
+    // Roll back a recorded target, then commit a sibling while the large target is skipped.
+    resources.begin_frame(gpu.epoch());
+    resources.stage_target(target, bytes, 0);
+    resources.end_frame(&gpu, &gpu.owner().unwrap(), None, None);
+    resources.begin_frame(gpu.epoch());
+    resources.admit_submission_bytes(bytes, None).unwrap();
+    resources.stage_target(RenderTarget::PrimaryWindow, 0, 1);
+    commit(&gpu, &mut resources);
+    assert!(!resources.has_target_commit(target));
+    assert_eq!(resources.idle_budget_bytes, 512 << 20);
+    resources.begin_frame(gpu.epoch());
+    resources.stage_target(target, bytes, 0);
+    commit(&gpu, &mut resources);
+    assert_eq!(resources.idle_budget_bytes, bytes);
+    budget.idle_texture_budget_bytes = 512 << 20;
+    resources.apply_budget(budget);
+    assert_eq!(resources.idle_budget_bytes, 512 << 20);
+    resources.set_pressure(MemoryPressureLevel::Elevated);
+    resources.apply_budget(budget);
+    assert_eq!(resources.idle_budget_bytes, 128 << 20);
+    resources.set_pressure(MemoryPressureLevel::Critical);
+    resources.apply_budget(budget);
+    assert_eq!(resources.idle_budget_bytes, 0);
+}
+
+#[test]
+fn new_history_and_field_pairs_share_admission_before_allocation() {
+    let gpu = noop_gpu();
     let world = nara_ecs::World::new();
     let mut resources = GpuFrameResources::new(&gpu);
     let desc = PooledTextureDescriptor::target(
@@ -1134,5 +1203,93 @@ fn resize_round_trip_and_same_size_replacement_cut_history() {
         };
         let temporal = current.context(Some(&prior), 1);
         assert!(temporal.reset_geometry && temporal.reset_lighting);
+    }
+}
+
+#[test]
+fn alternating_offscreen_targets_reuse_the_committed_working_set_until_it_ages_out() {
+    let gpu = noop_gpu();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let budget = RenderMemoryBudget {
+        idle_texture_budget_bytes: 1 << 30,
+        ..RenderMemoryBudget::desktop()
+    };
+    let [large, small] =
+        [(); 2].map(|_| RenderTarget::Image(crate::RenderImage2d::allocate_handle().unwrap()));
+    let submit = |resources: &mut GpuFrameResources, target| {
+        let (side, count) = if target == large {
+            (4096, 10)
+        } else {
+            (2048, 1)
+        };
+        let desc = PooledTextureDescriptor::target(
+            Extent2d::new(side, side).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        resources.apply_budget(budget);
+        resources.begin_frame(gpu.epoch());
+        let bytes = desc.backing_bytes(false) * count;
+        resources.admit_submission_bytes(bytes, None).unwrap();
+        drop(
+            resources
+                .graph_textures(&gpu, &vec![desc; count as usize], &mut Default::default())
+                .unwrap(),
+        );
+        resources.stage_target(target, bytes, 0);
+        commit(&gpu, resources);
+    };
+    for _ in 0..3 {
+        submit(&mut resources, large);
+        submit(&mut resources, small);
+        assert_eq!(resources.idle_budget_bytes, 656 << 20);
+        assert_eq!(resources.textures.estimated_idle_bytes(), 656 << 20);
+        assert_eq!(resources.textures.stats().created, 11);
+    }
+    for _ in 1..crate::gpu::texture_cache::IDLE_EVICTION_FRAMES {
+        submit(&mut resources, small);
+    }
+    assert_eq!(resources.idle_budget_bytes, 512 << 20);
+    assert!(resources.textures.estimated_idle_bytes() <= 512 << 20);
+}
+
+#[test]
+fn delayed_lease_returns_share_the_ceiling_in_both_orders() {
+    let gpu = noop_gpu();
+    let desc = PooledTextureDescriptor::target(
+        Extent2d::new(8, 8).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let tile = desc.backing_bytes(false);
+    for history_first in [false, true] {
+        let mut resources = GpuFrameResources::new(&gpu);
+        resources.apply_budget(RenderMemoryBudget {
+            idle_texture_budget_bytes: tile * 4,
+            ..RenderMemoryBudget::desktop()
+        });
+        let acquire =
+            |cache: &TextureCache| cache.acquire(&gpu, desc, &mut Default::default()).unwrap();
+        let mut delayed = vec![
+            acquire(&resources.textures),
+            acquire(&resources.persistent_textures),
+        ];
+        drop(
+            (0..4)
+                .map(|_| acquire(&resources.textures))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(resources.textures.estimated_idle_bytes(), tile * 4);
+        if history_first {
+            delayed.reverse();
+        }
+        for lease in delayed {
+            drop(lease);
+            assert_eq!(
+                resources.textures.estimated_idle_bytes()
+                    + resources.persistent_textures.estimated_idle_bytes(),
+                resources.idle_budget_bytes
+            );
+        }
+        assert_eq!(resources.persistent_textures.estimated_idle_bytes(), tile);
+        assert_eq!(resources.textures.estimated_idle_bytes(), tile * 3);
     }
 }

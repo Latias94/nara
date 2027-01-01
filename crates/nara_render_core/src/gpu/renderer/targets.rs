@@ -25,8 +25,7 @@ impl Renderer {
             entry.publication = Publication::Rejected;
             self.resources
                 .retire_history(|t| t == packet.temporal_target());
-            if let Some(window) = packet.presentation_window() {
-                self.surface_pixels.remove(&window.id);
+            if packet.presentation_window().is_some() {
                 self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
             }
             return Err(error);
@@ -40,7 +39,6 @@ impl Renderer {
         self.resources
             .retire_history(|target| target.window_id(None) == Some(window));
         self.passes.on_surface_invalidated(world, window);
-        self.surface_pixels.remove(&window);
         self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
 
@@ -49,7 +47,6 @@ impl Renderer {
         self.resources
             .retire_history(|target| target.window_id(None).is_some());
         self.passes.on_surface_detached(world);
-        self.surface_pixels.clear();
         self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
 
@@ -58,6 +55,7 @@ impl Renderer {
         self.passes.on_image_invalidated(world, image);
         self.resources
             .retire_history(|target| target == RenderTarget::Image(image));
+        self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
 
     /// Draws into an acquired attachment with views prepared from `world`. The caller presents it

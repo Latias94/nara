@@ -265,8 +265,9 @@ pub trait PostProcessPass: Any {
     /// Declares an active effect and its ordered scratch textures for each invocation on this
     /// target. `None` skips this target. The extent is the entire world raster.
     /// Runs before commands are recorded or frame hooks run, using the current world and packet.
-    /// Scratch with `COPY_DST` stays exclusive within the submission because queue writes run
-    /// before the encoded passes.
+    /// Queue-writable `COPY_DST` textures stay exclusive within a submission. WebGPU forbids
+    /// queue writes to `Depth32Float`, so encoder-ordered copies may alias across disjoint
+    /// graph lifetimes.
     fn plan(
         &self,
         _world: &World,

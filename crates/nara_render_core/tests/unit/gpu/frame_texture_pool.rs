@@ -65,7 +65,7 @@ fn idle_texture_budget_shares_unused_history_headroom_with_transients() {
     let mut budget =
         RenderMemoryBudget::for_preset(nara_render_settings::RenderBudgetPreset::BalancedUma);
     budget.idle_texture_budget_bytes = budget_bytes;
-    resources.apply_budget(budget, 0);
+    resources.apply_budget(budget);
 
     // With no idle history textures, transient targets may reuse the full idle ceiling
     // instead of losing 25% to an empty persistent-history queue.
@@ -83,13 +83,12 @@ fn idle_texture_budget_shares_unused_history_headroom_with_transients() {
     assert_eq!(resources.texture_residency().0, budget_bytes);
 
     // Once a retired history texture enters the idle history pool (capped at 25%),
-    // resyncing keeps combined idle bytes within the configured ceiling.
+    // the return itself keeps combined idle bytes within the configured ceiling.
     let history = resources
         .persistent_textures
         .acquire(&gpu, descriptor, &mut work)
         .unwrap();
     drop(history);
-    resources.apply_budget(budget, 0);
     assert_eq!(
         resources.persistent_textures.estimated_idle_bytes(),
         tile_bytes
