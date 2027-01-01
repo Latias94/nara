@@ -2,12 +2,12 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     env,
     error::Error,
     fmt::Write as _,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -26,15 +26,18 @@ use crate::{
 };
 
 /// Resolves package modules from mounted shader roots in search order.
+#[derive(Default)]
 pub struct MultiRootResolver {
     roots: Vec<ShaderRoot>,
+    build_script_emitted: Cell<bool>,
     // A renderer can build multiple catalogs. Remember which inputs Cargo already knows.
-    files: RefCell<BTreeMap<PathBuf, bool>>,
+    dependencies: RefCell<BTreeMap<PathBuf, bool>>,
 }
 
 struct ShaderRoot {
     declared: PathBuf,
-    mount: std::io::Result<(PathBuf, FileResolver)>,
+    namespaces: Option<&'static [&'static str]>,
+    mount: io::Result<(PathBuf, FileResolver)>,
 }
 
 // Keep native paths for filesystem access. Cargo and compiler diagnostics use
@@ -46,12 +49,24 @@ fn display_path(path: &Path) -> String {
 }
 
 impl ShaderRoot {
-    fn new(declared: PathBuf) -> Self {
+    fn new(declared: PathBuf, namespaces: Option<&'static [&'static str]>) -> Self {
         let mount = declared.canonicalize().map(|root| {
             let resolver = FileResolver::new(&root);
             (root, resolver)
         });
-        Self { declared, mount }
+        Self {
+            declared,
+            namespaces,
+            mount,
+        }
+    }
+
+    fn participates(&self, path: &ModulePath) -> bool {
+        self.namespaces.is_none_or(|names| {
+            path.components
+                .first()
+                .is_some_and(|first| names.contains(&first.as_str()))
+        })
     }
 
     fn resolve(&self, path: &ModulePath) -> Result<PathBuf, ResolveError> {
@@ -68,7 +83,14 @@ impl ShaderRoot {
                 )
             }
         })?;
-        let candidate = resolver.fs_path(path)?;
+        let candidate = resolver.fs_path(path);
+        // Do not let a dangling link silently become a higher-priority input later.
+        #[cfg(any(unix, windows))]
+        if let Err(ResolveError::FileNotFound(file, _)) = &candidate {
+            Self::check_links(root, file, path)?;
+            Self::check_links(root, &file.with_extension("wgsl"), path)?;
+        }
+        let candidate = candidate?;
         let canonical = candidate.canonicalize().map_err(ResolveError::Io)?;
         if !nara_core::vfs::contains_path(root, &canonical) {
             return Err(ResolveError::ModuleNotFound(
@@ -79,37 +101,120 @@ impl ShaderRoot {
                 ),
             ));
         }
+        #[cfg(any(unix, windows))]
+        {
+            Self::check_links(root, &candidate, path)?;
+            if candidate.extension().is_some_and(|ext| ext == "wgsl") {
+                Self::check_links(root, &candidate.with_extension("wesl"), path)?;
+            }
+        }
         Ok(canonical)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn check_links(root: &Path, candidate: &Path, path: &ModulePath) -> Result<(), ResolveError> {
+        if let Err(error) = nara_core::vfs::reject_link_components_under(root, candidate) {
+            if error.kind() != io::ErrorKind::InvalidInput {
+                return Err(ResolveError::Io(error));
+            }
+            return Err(ResolveError::ModuleNotFound(
+                path.clone(),
+                format!(
+                    "symlinked shader inputs are not supported inside mounted root: {}",
+                    display_path(candidate)
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
+// Cargo cannot watch a missing file without rebuilding on every invocation. Watch the
+// closest directory where a new higher-priority candidate could appear instead.
+fn shadow_directory(candidate: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(candidate)?;
+    for ancestor in absolute.ancestors().skip(1) {
+        match ancestor.canonicalize() {
+            Ok(directory) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        display_path(candidate),
+    ))
+}
+
 impl MultiRootResolver {
+    /// Mount roots that can each supply any module.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
-            roots: roots.into_iter().map(ShaderRoot::new).collect(),
-            files: RefCell::default(),
+            roots: roots
+                .into_iter()
+                .map(|root| ShaderRoot::new(root, None))
+                .collect(),
+            ..Self::default()
         }
     }
 
-    /// Read a standalone shader fragment before writing the catalog that uses it.
-    pub fn read_fragment(&self, path: &Path) -> std::io::Result<String> {
+    /// Append a root that participates only for the listed first module components.
+    #[must_use]
+    pub fn mount_namespaces(
+        mut self,
+        root: impl Into<PathBuf>,
+        names: &'static [&'static str],
+    ) -> Self {
+        self.roots.push(ShaderRoot::new(root.into(), Some(names)));
+        self
+    }
+
+    /// Track a standalone fragment. Call `emit_dependencies` for reads after the last catalog.
+    pub fn read_fragment(&self, path: &Path) -> io::Result<String> {
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("symlinked shader fragment: {}", display_path(path)),
+            ));
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let absolute = std::path::absolute(path)?;
+            for root in &self.roots {
+                let Ok((canonical, _)) = &root.mount else {
+                    continue;
+                };
+                let declared = std::path::absolute(&root.declared)?;
+                if nara_core::vfs::contains_path(&declared, &absolute)
+                    || nara_core::vfs::contains_path(canonical, &absolute)
+                {
+                    nara_core::vfs::reject_link_components_under(&declared, &absolute)?;
+                }
+            }
+        }
         let file = path.canonicalize()?;
         let source = fs::read_to_string(&file)?;
-        self.files.borrow_mut().entry(file).or_default();
+        self.dependencies.borrow_mut().entry(file).or_default();
         Ok(source)
     }
 
-    fn emit_dependencies(&self) {
-        let mut files = self.files.borrow_mut();
-        if !files.values().any(|&emitted| emitted) {
-            println!("cargo:rerun-if-changed=build.rs");
+    /// Emit only new Cargo inputs. Catalog writers call this automatically.
+    pub fn emit_dependencies(&self) -> io::Result<()> {
+        self.write_dependencies(&mut io::stdout().lock())
+    }
+
+    fn write_dependencies(&self, out: &mut impl io::Write) -> io::Result<()> {
+        if !self.build_script_emitted.get() {
+            writeln!(out, "cargo:rerun-if-changed=build.rs")?;
+            self.build_script_emitted.set(true);
         }
-        for (file, emitted) in files.iter_mut() {
+        for (file, emitted) in self.dependencies.borrow_mut().iter_mut() {
             if !*emitted {
-                println!("cargo:rerun-if-changed={}", display_path(file));
+                writeln!(out, "cargo:rerun-if-changed={}", display_path(file))?;
                 *emitted = true;
             }
         }
+        Ok(())
     }
 }
 
@@ -137,13 +242,25 @@ impl Resolver for MultiRootResolver {
                 ));
             }
         }
-        for root in &self.roots {
+        let mut missed = Vec::<PathBuf>::new();
+        for root in self.roots.iter().filter(|root| root.participates(path)) {
             match root.resolve(path) {
                 Ok(file) => {
-                    self.files.borrow_mut().entry(file.clone()).or_default();
+                    let mut dependencies = self.dependencies.borrow_mut();
+                    for candidate in missed {
+                        dependencies
+                            .entry(shadow_directory(&candidate).map_err(ResolveError::Io)?)
+                            .or_default();
+                    }
+                    if file.extension().is_some_and(|ext| ext == "wgsl")
+                        && let Some(parent) = file.parent()
+                    {
+                        dependencies.entry(parent.to_owned()).or_default();
+                    }
+                    dependencies.entry(file.clone()).or_default();
                     return Ok(file);
                 }
-                Err(ResolveError::FileNotFound(..)) => continue,
+                Err(ResolveError::FileNotFound(candidate, _)) => missed.push(candidate),
                 Err(error) => return Err(error),
             }
         }
@@ -250,13 +367,27 @@ pub struct PackedBuiltins {
     sources: Vec<(&'static str, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("missing packed shader {name}")]
+pub struct MissingPackedShader {
+    name: String,
+}
+
+impl MissingPackedShader {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 impl PackedBuiltins {
-    pub fn source(&self, name: &str) -> Result<&str, String> {
+    pub fn source(&self, name: &str) -> Result<&str, MissingPackedShader> {
         self.sources
             .iter()
             .find(|(key, _)| *key == name)
             .map(|(_, source)| source.as_str())
-            .ok_or_else(|| format!("missing packed shader {name}"))
+            .ok_or_else(|| MissingPackedShader {
+                name: name.to_owned(),
+            })
     }
 }
 
@@ -489,7 +620,7 @@ fn compile_builtins<'a>(
             ),
         )?;
     }
-    resolver.emit_dependencies();
+    resolver.emit_dependencies()?;
     Ok(CompiledBuiltins {
         out,
         symbols,
@@ -830,7 +961,7 @@ pub fn write_public_helpers(
 
     catalog.push_str("];\n");
     fs::write(out.join("nara_modules.rs"), catalog)?;
-    inputs.emit_dependencies();
+    inputs.emit_dependencies()?;
     Ok(())
 }
 
@@ -839,71 +970,5 @@ pub fn write_public_helpers(
 mod tests;
 
 #[cfg(test)]
-mod dependency_tests {
-    use super::*;
-
-    struct Fixture(PathBuf);
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn a_fragment_also_resolved_by_a_second_catalog_is_tracked_once() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/unit");
-        let file = root.join("ray_query.wesl");
-        let resolver = MultiRootResolver::new([root]);
-        resolver.read_fragment(&file).unwrap();
-        resolver.emit_dependencies();
-        let resolved = resolver
-            .fs_path(&"package::ray_query".parse().unwrap())
-            .unwrap();
-        assert_eq!(resolver.files.borrow().len(), 1);
-        assert!(resolver.files.borrow()[&resolved]);
-    }
-
-    #[test]
-    fn tracks_only_resolved_files_across_conditional_and_transitive_imports() {
-        let id = nara_core::EntityUuid::try_random().unwrap();
-        let dir = env::temp_dir().join(format!("nara-shader-inputs-{id}"));
-        fs::create_dir(&dir).unwrap();
-        let fixture = Fixture(dir);
-        let root = fixture.0.canonicalize().unwrap();
-        let shared = root.join("shared");
-        fs::create_dir(&shared).unwrap();
-        let entry = root.join("main.wesl");
-        let leaf = shared.join("leaf.wesl");
-        let middle = shared.join("middle.wesl");
-        fs::write(
-            &entry,
-            "@if(ENABLED) import package::middle::value;
-             @compute @workgroup_size(1) fn run() { @if(ENABLED) let x = value(); }",
-        )
-        .unwrap();
-        fs::write(
-            &middle,
-            "import package::leaf::X; fn value() -> u32 { return X; }",
-        )
-        .unwrap();
-        fs::write(&leaf, "const X = 1u;").unwrap();
-        fs::write(shared.join("unused.wesl"), "const UNUSED = 0u;").unwrap();
-
-        let resolver = MultiRootResolver::new([root, shared]);
-        let module = "package::main".parse().unwrap();
-        let mut options = compiler_options();
-        options.features.set("ENABLED", false);
-        wesl::compile(&module, &options, &resolver).unwrap();
-        assert_eq!(resolver.files.borrow().len(), 1);
-        assert!(resolver.files.borrow().contains_key(&entry));
-
-        options.features.set("ENABLED", true);
-        wesl::compile(&module, &options, &resolver).unwrap();
-        resolver.fs_path(&module).unwrap();
-        assert_eq!(
-            resolver.files.borrow().keys().collect::<Vec<_>>(),
-            [&entry, &leaf, &middle]
-        );
-    }
-}
+#[path = "../tests/unit/dependencies.rs"]
+mod dependency_tests;

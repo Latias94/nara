@@ -15,7 +15,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:shaders_dir={}", shaders.display());
     println!("cargo:rerun-if-changed=build_shaders/material_3d.rs");
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders.clone(), core]);
+    let resolver = MultiRootResolver::default()
+        .mount_namespaces(shaders.clone(), &["pbr", "mtoon"])
+        .mount_namespaces(core, &["core", "post"]);
     let emit_hook_metadata = env::var_os("CARGO_FEATURE_SHADER_REFLECT").is_some();
     let specs: Vec<BuiltinShader> = material_3d::SHADERS
         .iter()

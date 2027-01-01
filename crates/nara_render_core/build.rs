@@ -16,7 +16,9 @@ const SHADERS: &[BuiltinShader] = &[
 
 fn main() -> Result<(), Box<dyn Error>> {
     let shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new(["shaders".into(), shaders.clone()]);
+    let resolver = MultiRootResolver::default()
+        .mount_namespaces("shaders", &["present"])
+        .mount_namespaces(shaders.clone(), &["core", "post"]);
     let out = write_builtins(&resolver, SHADERS)?;
     if cfg!(feature = "shader-wesl") {
         // Keep build-time isolation validation for the helpers embedded by nara_render_shaders.
