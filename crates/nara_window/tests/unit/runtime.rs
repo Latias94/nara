@@ -228,7 +228,10 @@ fn fast_resume_preserves_exclusivity_and_rejects_old_presentations() {
             .reattach_surface(
                 id,
                 provider(),
-                WindowResolution::default().with_scale_factor(f64::NAN)
+                WindowResolution {
+                    scale_factor: f64::NAN,
+                    ..WindowResolution::default()
+                },
             )
             .is_err()
     );
@@ -707,4 +710,22 @@ fn driver_geometry_after_reattach_wins_before_first() {
             })
         })
         .unwrap();
+}
+
+#[test]
+fn plugin_configuration_ignores_the_sign_of_zero() {
+    let config = |scale_factor, inset| {
+        let mut window = Window::default();
+        window.resolution.scale_factor = scale_factor;
+        window.resolution.safe_area_insets = WindowSafeAreaInsets {
+            left: inset,
+            top: inset,
+            right: inset,
+            bottom: inset,
+        };
+        window_plugin_configuration(Some(&window))
+    };
+    assert_eq!(config(0.0, 0.0), config(-0.0, -0.0));
+    assert_eq!(config(1.5, 0.0), config(1.5, -0.0));
+    assert_ne!(config(1.5, 0.0), config(1.5, 1.0));
 }

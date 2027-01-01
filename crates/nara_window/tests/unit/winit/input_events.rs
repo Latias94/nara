@@ -583,8 +583,7 @@ fn a1_deferred_ime_samples_cannot_cross_a_composition_or_focus_transition() {
     );
 }
 
-#[test]
-fn mapped_callbacks_request_frames_and_deliver_typed_input_through_the_runtime() {
+fn resumed_input_app() -> WinitApp {
     let mut config = App::new();
     config.add_plugin(WindowPlugin::default()).unwrap();
     config.add_plugin(InputPlugin).unwrap();
@@ -595,6 +594,81 @@ fn mapped_callbacks_request_frames_and_deliver_typed_input_through_the_runtime()
         DEFAULT_NATIVE_RETIREMENT_BUDGET,
     );
     app.set_native_resumed(true);
+    app
+}
+
+#[test]
+fn invalid_samples_never_publish_edges_or_capture_touches() {
+    let mut app = resumed_input_app();
+    let window = WindowId::PRIMARY;
+    let device_id = DeviceId::dummy();
+    assert!(app.accepts_device_input(window));
+    let before = messages::<InputEdge>(&app).len();
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MAX] {
+        let position = PhysicalPosition::new(1.0, bad);
+        let contact = Touch {
+            device_id,
+            phase: WinitTouchPhase::Started,
+            location: position,
+            force: None,
+            id: 7,
+        };
+        for event in [
+            WinitWindowEvent::CursorMoved {
+                device_id,
+                position,
+            },
+            WinitWindowEvent::Touch(contact),
+            WinitWindowEvent::Touch(Touch {
+                location: PhysicalPosition::new(1.0, 2.0),
+                force: Some(Force::Normalized(bad)),
+                ..contact
+            }),
+            WinitWindowEvent::MouseWheel {
+                device_id,
+                delta: MouseScrollDelta::PixelDelta(position),
+                phase: WinitTouchPhase::Moved,
+            },
+            WinitWindowEvent::MouseWheel {
+                device_id,
+                delta: MouseScrollDelta::LineDelta(bad as f32, 1.0),
+                phase: WinitTouchPhase::Moved,
+            },
+        ] {
+            app.handle_mapped_window_event(window, event).unwrap();
+        }
+    }
+    assert!(app.window_input_state(window).touches.is_empty());
+    assert_eq!(messages::<InputEdge>(&app).len(), before);
+}
+
+#[test]
+fn invalid_dpi_uses_physical_units_for_positions_and_resizes() {
+    use nara_input::InputWindowEvent;
+    let mut app = resumed_input_app();
+    for (index, scale_factor) in [0.0, -2.0, f64::NAN, f64::INFINITY].into_iter().enumerate() {
+        let width = 100 + index as u32;
+        let resolution = crate::WindowResolution {
+            scale_factor,
+            ..crate::WindowResolution::new(width, 50)
+        };
+        let expected = Vec2::new(width as f32, 50.0);
+        assert_eq!(
+            logical_position(PhysicalPosition::new(f64::from(width), 50.0), scale_factor),
+            expected
+        );
+        app.publish_window_resize(WindowId::PRIMARY, resolution)
+            .unwrap();
+        assert!(messages::<InputEdge>(&app).iter().any(|edge| matches!(
+            edge.kind,
+            InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }) if logical_size == expected
+        )));
+    }
+}
+
+#[test]
+fn mapped_callbacks_request_frames_and_deliver_typed_input_through_the_runtime() {
+    let mut app = resumed_input_app();
     let window = WindowId::PRIMARY;
     let input_window = InputWindowId::new(window.get());
     let device_id = DeviceId::dummy();

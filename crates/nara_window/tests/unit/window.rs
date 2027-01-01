@@ -30,3 +30,12 @@ fn monitor_snapshot_distinguishes_current_and_primary_monitors() {
     assert_eq!(Monitors::default().primary(), None);
     assert!(Monitors::default().as_slice().is_empty());
 }
+
+#[test]
+fn resolution_requires_positive_finite_scale() {
+    let resolution = WindowResolution::default();
+    for scale in [0.0, -0.0, -1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(resolution.with_scale_factor(scale).scale_factor, 1.0);
+    }
+    assert_eq!(resolution.with_scale_factor(0.75).scale_factor, 0.75);
+}

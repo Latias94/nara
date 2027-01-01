@@ -191,11 +191,27 @@ fn require_concrete(generics: &syn::Generics, derive: &str) -> Result<()> {
 }
 
 fn dependency_ident(name: &str, span: Span) -> Result<Ident> {
-    let mut ident = syn::parse_str::<Ident>(name)
-        .or_else(|_| syn::parse_str::<Ident>(&format!("r#{name}")))
-        .map_err(|_| Error::new(span, "invalid reflection dependency name"))?;
-    ident.set_span(span);
-    Ok(ident)
+    use syn::parse::Parser;
+
+    // syn 2 also accepts the Rust 2024 keyword gen as an ordinary identifier.
+    if let Ok(mut ident) = syn::parse_str::<Ident>(name)
+        && name != "gen"
+        && ident == name
+    {
+        ident.set_span(span);
+        return Ok(ident);
+    }
+    if !matches!(name, "self" | "super" | "crate" | "Self" | "_")
+        && Ident::parse_any
+            .parse_str(name)
+            .is_ok_and(|ident| ident == name)
+    {
+        return Ok(Ident::new_raw(name, span));
+    }
+    Err(Error::new(
+        span,
+        format!("invalid reflection dependency name {name:?}"),
+    ))
 }
 
 fn support_path(explicit: Option<Path>, span: Span) -> Result<TokenStream2> {
