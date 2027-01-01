@@ -1,18 +1,15 @@
 use std::sync::Arc;
 
-use glam::DVec3;
-use nara_core::Vec3;
-use nara_ecs::Resource;
-use nara_scene::WorldOriginOffset3d;
-use rstar::{AABB, PointDistance, RTree, RTreeObject};
-
 use crate::OffMeshLinkPolicy;
 use crate::{
     NavAreaId, NavAreaMask, NavBinding, NavMesh3dAsset, NavMeshError, NavReachability,
     asset::LinkKey,
     filter::{NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId},
-    tiled::{NavTileRevision, query::TiledCorridor},
 };
+use glam::DVec3;
+use nara_core::Vec3;
+use nara_ecs::Resource;
+use nara_scene::WorldOriginOffset3d;
 
 mod binding;
 mod island;
@@ -20,6 +17,10 @@ mod links;
 pub use island::GangplankSettings;
 
 mod motion;
+mod path;
+mod surface_index;
+pub use path::{NavPath3d, NavPath3dResult, NavPathLink3d};
+pub(crate) use surface_index::{Projection, SurfaceIndex};
 #[cfg(feature = "rollback")]
 mod rollback;
 mod world;
@@ -36,127 +37,6 @@ pub(crate) use binding::refresh_bound_mesh;
 use links::OffMeshLinks;
 pub(crate) use world::{Carve, from_h, to_h};
 pub use world::{ConnectivityEdit3d, NavRaycastHit3d, NavRaycastOutcome3d};
-
-/// Terrain-height waypoints and any off-mesh crossings between them.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NavPath3d {
-    points: Vec<Vec3>,
-    source_points: Arc<[DVec3]>,
-    suffix_lengths: Arc<[f64]>,
-    source_to_local: DVec3,
-    links: Vec<NavPathLink3d>,
-    #[cfg(feature = "rollback")]
-    pub(crate) recipe: Option<crate::runtime::Recipe<hodox::verim::DVec3>>,
-    pub(crate) corridor: crate::runtime::LiveCorridor,
-    pub(crate) sequence: u64,
-    surface_generation: Arc<()>,
-    tile_corridor: Vec<NavTileRevision>,
-    tiled: Option<TiledCorridor>,
-}
-
-impl NavPath3d {
-    /// Convert a retained path into the new local coordinate basis after a world rebase.
-    pub fn translate_origin(&mut self, translation: Vec3) {
-        self.source_to_local += translation.as_dvec3();
-        for (point, source) in self.points.iter_mut().zip(self.source_points.iter()) {
-            *point = (*source + self.source_to_local).as_vec3();
-        }
-    }
-
-    #[must_use]
-    pub fn points(&self) -> &[Vec3] {
-        &self.points
-    }
-
-    pub(crate) fn first_face(&self) -> Option<hodox::identity::SurfaceKey> {
-        self.corridor.current_surface()
-    }
-
-    pub(crate) fn waypoint(&self, index: usize) -> Option<DVec3> {
-        self.source_points
-            .get(index)
-            .map(|&point| point + self.source_to_local)
-    }
-
-    pub(crate) fn active_link(&self, next: usize) -> Option<&NavPathLink3d> {
-        let entry = next.checked_sub(1)?;
-        let index = self
-            .links
-            .binary_search_by_key(&entry, |link| link.start_index)
-            .ok()?;
-        self.links.get(index)
-    }
-
-    pub(crate) fn route_distance(&self, next: usize, position: DVec3) -> f64 {
-        self.source_points.get(next).map_or(0.0, |&point| {
-            (position - self.source_to_local).distance(point) + self.suffix_lengths[next]
-        })
-    }
-
-    /// The off-mesh segments, in travel order. Each uses two consecutive waypoints.
-    #[must_use]
-    pub fn links(&self) -> &[NavPathLink3d] {
-        &self.links
-    }
-
-    /// Published revisions of the distinct tiles along the corridor, in first-visit order.
-    #[must_use]
-    pub fn tile_corridor(&self) -> &[NavTileRevision] {
-        &self.tile_corridor
-    }
-
-    #[cfg(all(test, feature = "rollback"))]
-    pub(crate) fn tiled(
-        source_points: Vec<DVec3>,
-        source_to_local: DVec3,
-        identity: Arc<()>,
-        corridor: Vec<NavTileRevision>,
-        tiled: TiledCorridor,
-        links: Vec<NavPathLink3d>,
-    ) -> Self {
-        Self {
-            points: local_waypoints(&source_points, source_to_local),
-            suffix_lengths: suffix_lengths(&source_points),
-            source_points: source_points.into(),
-            source_to_local,
-            links,
-            #[cfg(feature = "rollback")]
-            recipe: None,
-            corridor: Default::default(),
-            sequence: 0,
-            surface_generation: identity,
-            tile_corridor: corridor,
-            tiled: Some(tiled),
-        }
-    }
-
-    pub(crate) fn belongs_to(&self, identity: &Arc<()>) -> bool {
-        Arc::ptr_eq(&self.surface_generation, identity)
-    }
-
-    pub(crate) fn tiled_corridor(&self) -> Option<&TiledCorridor> {
-        self.tiled.as_ref()
-    }
-}
-
-/// A directed off-mesh crossing in a returned path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NavPathLink3d {
-    pub id: OffMeshLinkId,
-    pub tag: u32,
-    pub area: crate::NavAreaId,
-    /// Index of the entry waypoint in [`NavPath3d::points`]. The exit is the next waypoint.
-    pub start_index: usize,
-    pub reverse: bool,
-    pub revision: u64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct NavPath3dResult {
-    pub path: NavPath3d,
-    /// The last waypoint is the closest reachable position to the requested goal.
-    pub is_partial: bool,
-}
 
 /// Any-angle navigation over a cooked 3D mesh. Endpoint heights distinguish overlapping floors.
 /// Indexed portals and explicit links connect the surfaces. The query starts with cooked areas
@@ -820,12 +700,6 @@ impl NavMesh3dQuery {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Projection {
-    pub(crate) position: DVec3,
-    pub(crate) triangle: u32,
-}
-
 impl SurfaceQuery {
     fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavQueryError> {
         let mut links = OffMeshLinks::default();
@@ -853,89 +727,6 @@ impl SurfaceQuery {
         !self.carved[index as usize] && filter.area_mask.contains(self.areas[index as usize])
     }
 }
-impl NavPath3d {
-    pub(crate) fn from_output(
-        runtime: &crate::runtime::Runtime<hodox::verim::DVec3>,
-        output: crate::runtime::Planned<hodox::verim::DVec3>,
-        source_to_local: DVec3,
-        surface_generation: Arc<()>,
-        revision: impl Fn(OffMeshLinkId) -> Option<u64>,
-    ) -> Option<Self> {
-        let mut points = Vec::new();
-        let mut links = Vec::new();
-        for step in output.path.steps {
-            match step {
-                hodox::NavPathStep::Surface(p) => {
-                    let p = from_h(p);
-                    // A live pull can start a fraction of a float ULP before a turn.
-                    // Merge only projection noise, preserving that last precise step.
-                    if points
-                        .last()
-                        .is_none_or(|q: &DVec3| q.as_vec3() != p.as_vec3() || q.distance(p) > 1e-9)
-                    {
-                        points.push(p)
-                    }
-                }
-                hodox::NavPathStep::OffMeshLink {
-                    id: key,
-                    start,
-                    end,
-                    tag,
-                    ..
-                } => {
-                    let (id, reverse, area) = runtime.marker(key, start)?;
-                    let p = from_h(start);
-                    if points.last() != Some(&p) {
-                        points.push(p);
-                    }
-                    links.push(NavPathLink3d {
-                        id,
-                        tag,
-                        area,
-                        reverse,
-                        revision: revision(id)?,
-                        start_index: points.len() - 1,
-                    });
-                    points.push(from_h(end));
-                }
-            }
-        }
-        Some(Self {
-            points: local_waypoints(&points, source_to_local),
-            suffix_lengths: suffix_lengths(&points),
-            source_points: points.into(),
-            source_to_local,
-            links,
-            #[cfg(feature = "rollback")]
-            recipe: Some(output.recipe),
-            corridor: output.path.corridor.into(),
-            sequence: runtime.history.seq,
-            surface_generation,
-            tile_corridor: Vec::new(),
-            tiled: None,
-        })
-    }
-    pub(crate) fn set_tiles(&mut self, revisions: Vec<NavTileRevision>, corridor: TiledCorridor) {
-        self.tile_corridor = revisions;
-        self.tiled = Some(corridor);
-    }
-}
-
-fn suffix_lengths(points: &[DVec3]) -> Arc<[f64]> {
-    let mut lengths = vec![0.0; points.len()];
-    for (index, pair) in points.windows(2).enumerate().rev() {
-        lengths[index] = pair[0].distance(pair[1]) + lengths[index + 1];
-    }
-    lengths.into()
-}
-
-fn local_waypoints(points: &[DVec3], source_to_local: DVec3) -> Vec<Vec3> {
-    points
-        .iter()
-        .map(|point| (*point + source_to_local).as_vec3())
-        .collect()
-}
-
 /// An authored 3D off-mesh link and its allowed endpoint projection distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinkDeclaration {
@@ -1019,113 +810,6 @@ impl ResolvedLink {
         let start = self.start.triangle;
         let end = self.end.triangle;
         std::iter::once(start).chain((start != end).then_some(end))
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct SurfaceIndex(RTree<SurfaceTriangle>);
-
-impl SurfaceIndex {
-    pub(crate) fn new(asset: &NavMesh3dAsset) -> Self {
-        Self(RTree::bulk_load(
-            (0..asset.triangles().len() as u32)
-                .map(|index| SurfaceTriangle::new(asset, index))
-                .collect(),
-        ))
-    }
-
-    // A preference returns None to skip a face, or a rank for equal-distance projections.
-    pub(crate) fn project(
-        &self,
-        point: DVec3,
-        max_distance: f32,
-        preference: impl Fn(u32) -> Option<bool>,
-    ) -> Option<Projection> {
-        if !point.is_finite() || !max_distance.is_finite() || max_distance < 0.0 {
-            return None;
-        }
-        let mut limit = f64::from(max_distance).powi(2);
-        let mut best = None;
-        for (surface, distance) in self
-            .0
-            .nearest_neighbor_iter_with_distance_2(point.to_array())
-        {
-            if distance > limit {
-                break;
-            }
-            if let Some(preferred) = preference(surface.index) {
-                let rank = (distance, !preferred, surface.index);
-                if best.as_ref().is_none_or(|(current, _)| rank < *current) {
-                    best = Some((rank, surface));
-                    limit = distance;
-                }
-            }
-        }
-        best.map(|(_, surface)| Projection {
-            position: surface.closest(point),
-            triangle: surface.index,
-        })
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct SurfaceTriangle {
-    index: u32,
-    points: [DVec3; 3],
-}
-
-impl SurfaceTriangle {
-    pub(crate) fn new(asset: &NavMesh3dAsset, index: u32) -> Self {
-        Self {
-            index,
-            points: asset.triangles()[index as usize]
-                .map(|vertex| asset.source_vertices()[vertex as usize]),
-        }
-    }
-
-    pub(crate) fn closest(&self, point: DVec3) -> DVec3 {
-        let [a, b, c] = self.points;
-        let ab = b - a;
-        let ac = c - a;
-        let normal = ab.cross(ac);
-        let denominator = normal.length_squared();
-        let offset = point - a;
-        let u = offset.cross(ac).dot(normal) / denominator;
-        let v = ab.cross(offset).dot(normal) / denominator;
-        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
-            return point - normal * (offset.dot(normal) / denominator);
-        }
-        let on_edge = |first: DVec3, second: DVec3| {
-            let direction = second - first;
-            first
-                + direction
-                    * ((point - first).dot(direction) / direction.length_squared()).clamp(0.0, 1.0)
-        };
-        let [ab, bc, ca] = [on_edge(a, b), on_edge(b, c), on_edge(c, a)];
-        let closest = |left: DVec3, right: DVec3| {
-            if left.distance_squared(point) <= right.distance_squared(point) {
-                left
-            } else {
-                right
-            }
-        };
-        closest(closest(ab, bc), ca)
-    }
-}
-
-impl RTreeObject for SurfaceTriangle {
-    type Envelope = AABB<[f64; 3]>;
-
-    fn envelope(&self) -> Self::Envelope {
-        let [a, b, c] = self.points;
-        AABB::from_corners(a.min(b).min(c).to_array(), a.max(b).max(c).to_array())
-    }
-}
-
-impl PointDistance for SurfaceTriangle {
-    fn distance_2(&self, point: &[f64; 3]) -> f64 {
-        let point = DVec3::from_array(*point);
-        self.closest(point).distance_squared(point)
     }
 }
 

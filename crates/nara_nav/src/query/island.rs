@@ -25,8 +25,8 @@ impl NavMesh3dQuery {
         settings: GangplankSettings,
     ) -> Result<OffMeshLinkId, NavQueryError> {
         let island = |anchor| match anchor {
-            LinkAnchor3d::World(_) => None,
-            LinkAnchor3d::IslandLocal { island, .. } => Some(island),
+            LinkAnchor3d::World(_) => hodox::identity::IslandId(0),
+            LinkAnchor3d::IslandLocal { island, .. } => island,
         };
         if island(link.start) == island(link.end)
             || !(0. <= settings.engage
@@ -199,6 +199,9 @@ impl NavMesh3dQuery {
         {
             return None;
         }
+        if !bound && saved.start == saved.end && link.desc.bidirectional {
+            return None;
+        }
         let reverse = start != saved.start && end == saved.start;
         if reverse {
             anchors.reverse();
@@ -274,6 +277,44 @@ mod tests {
         nav.mount_tile_on_island(SHIP, TileCoord(0, 0), tile)
             .unwrap();
         nav
+    }
+    #[test]
+    fn gangplanks_require_distinct_islands_and_unambiguous_resume_direction() {
+        let mut nav = query();
+        let settings = GangplankSettings {
+            engage: 3.,
+            release: 4.,
+            min_dwell_ticks: 1,
+        };
+        let link = |island| {
+            OffMeshLinkDesc::new(
+                LinkAnchor3d::World(Point::new(3.5, 0., 1.)),
+                LinkAnchor3d::IslandLocal {
+                    island,
+                    point: Point::new(0.5, 0., 1.),
+                },
+            )
+            .bidirectional(true)
+        };
+        assert_eq!(
+            nav.add_gangplank(link(IslandId(0)), settings),
+            Err(NavQueryError::InvalidLinkEndpoints)
+        );
+        let id = nav.add_gangplank(link(SHIP), settings).unwrap();
+        let shift = DVec3::X * 134_217_728.;
+        nav.set_source_to_local(shift);
+        let start = (shift + DVec3::new(3.5, 0., 1.)).as_vec3();
+        let saved = crate::ActiveOffMeshLink3d {
+            id,
+            start,
+            end: start,
+            progress: 0.5,
+            tag: 0,
+            area: NavAreaId(0),
+        };
+        let bound = nav.resolve_crossing(&saved, true, nav.filter()).unwrap();
+        assert_eq!(bound.anchors.map(DVec3::as_vec3), [start; 2]);
+        assert!(nav.resolve_crossing(&saved, false, nav.filter()).is_none());
     }
     #[test]
     fn first_step_uses_the_live_landing_and_never_chases_a_moved_launch() {

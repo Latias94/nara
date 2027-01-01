@@ -344,11 +344,14 @@ impl PartitionedGridNav2d {
     // Shared square pages cost no extra cell storage. For copied pages count
     // only new residents, including misaligned rectangles spanning page seams.
     fn fits_mount(&self, coord: NavChunkCoord2d) -> bool {
+        let (_, xs) = page_range(coord.x, self.chunk_width);
+        let (_, ys) = page_range(coord.y, self.chunk_height);
+        if xs.is_empty() || ys.is_empty() {
+            return false;
+        }
         if self.direct() {
             return true;
         }
-        let (_, xs) = page_range(coord.x, self.chunk_width);
-        let (_, ys) = page_range(coord.y, self.chunk_height);
         let mut pages = self.unified.resident_chunks().len() as u64;
         for y in ys {
             for x in xs.clone() {
@@ -623,9 +626,9 @@ impl PartitionedGridNav2d {
             let key = ChunkCoord::new(coord.x, coord.y);
             if let Some(chunk) = self.chunks.get(&coord) {
                 let page = &chunk.grid.grid.resident_chunks()[&ChunkCoord::default()];
-                // A chunk completely outside signed cell space has no graph cells.
-                let result = self.unified.mount_chunk(key, page.clone());
-                debug_assert!(matches!(result, Ok(()) | Err(GridError::OutOfBounds)));
+                self.unified
+                    .mount_chunk(key, page.clone())
+                    .expect("validated resident chunk");
             } else {
                 self.unified.unmount_chunk(key);
             }

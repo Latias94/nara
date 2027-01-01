@@ -786,3 +786,106 @@ fn retained_stationary_routes_reference_the_new_faces_after_a_distant_cut() {
         Transform::from_xyz(2.5, 0., 3.5)
     );
 }
+
+#[cfg(feature = "rollback")]
+#[test]
+fn shared_portal_carves_round_trip_after_one_update() {
+    use nara_nav::portable::{export_2d, export_3d, import_2d, import_3d};
+    let vertices = (0..=4)
+        .flat_map(|i| [xy(i as f32 * 4., 0.), xy(i as f32 * 4., 4.)])
+        .collect::<Vec<_>>();
+    let faces = (0..4)
+        .flat_map(|i| {
+            let j = 2 * i;
+            [[j, j + 2, j + 3], [j, j + 3, j + 1]]
+        })
+        .collect::<Vec<_>>();
+    let planar = Arc::new(
+        NavMesh2dAsset::new_tiled(vertices.clone(), faces.clone(), Vec2::ZERO, 4.).unwrap(),
+    );
+    let spatial = Arc::new(
+        NavMesh3dAsset::new_tiled(
+            vertices.iter().map(|p| xz(p.x, p.y)).collect(),
+            faces,
+            Vec2::ZERO,
+            4.,
+        )
+        .unwrap(),
+    );
+    let build = || {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav2dPlugin, Nav3dPlugin))
+            .unwrap();
+        app.insert_resource(NavMesh2dQuery::new(planar.clone()).unwrap())
+            .unwrap();
+        app.insert_resource(NavMesh3dQuery::new(spatial.clone()).unwrap())
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        // Each seam yields one coupled publication. Both groups finish in this tick.
+        let ids = [4., 12.]
+            .into_iter()
+            .flat_map(|x| {
+                let a = world
+                    .spawn((
+                        Transform::from_xy(x, 2.),
+                        NavObstacle2d::rectangle(Vec2::splat(0.5)).with_carve(true),
+                    ))
+                    .id();
+                let b = world
+                    .spawn((
+                        Transform::from_xyz(x, 0., 2.),
+                        NavObstacle3d {
+                            shape: NavObstacleShape3d::Box {
+                                half_extents: Vec3::splat(0.5),
+                            },
+                            carve: true,
+                            ..Default::default()
+                        },
+                    ))
+                    .id();
+                [a, b]
+            })
+            .collect::<Vec<_>>();
+        (app, ids)
+    };
+    let (mut source, ids) = build();
+    let (mut target, restored) = build();
+    source.step_fixed(Duration::from_millis(20)).unwrap();
+    let world = source.world();
+    let xy_nav = world.resource::<NavMesh2dQuery>();
+    let xz_nav = world.resource::<NavMesh3dQuery>();
+    assert_eq!(xy_nav.view().dirty_tile_count(), 0);
+    assert_eq!(xz_nav.view().dirty_tile_count(), 0);
+    for history in [xy_nav.publications(), xz_nav.publications()] {
+        let mut last = history.iter().rev();
+        let second = last.next().unwrap();
+        let first = last.next().unwrap();
+        assert_eq!(first.0, second.0);
+        for entry in [first, second] {
+            assert!(!entry.3.portals.is_empty());
+            // Both publications modify the neighborhood of the middle seam.
+            for x in [1, 2] {
+                assert!(entry.2.static_tiles().any(|tile| tile == TileCoord(x, 0)));
+            }
+        }
+    }
+    for x in [3.75, 4.25, 11.75, 12.25] {
+        assert!(!xy_nav.contains_point(xy(x, 2.), xy_nav.filter()));
+        assert_eq!(xz_nav.project(xz(x, 2.), 0.), None);
+    }
+    let a = export_2d(world, &ids).unwrap();
+    let b = export_3d(world, &ids).unwrap();
+    let world = target.world_mut().unwrap();
+    import_2d(world, &restored, &a, Default::default()).unwrap();
+    import_3d(world, &restored, &b, Default::default()).unwrap();
+    assert_eq!(
+        xy_nav.publications(),
+        world.resource::<NavMesh2dQuery>().publications()
+    );
+    assert_eq!(
+        xz_nav.publications(),
+        world.resource::<NavMesh3dQuery>().publications()
+    );
+    assert_eq!(export_2d(world, &restored).unwrap(), a);
+    assert_eq!(export_3d(world, &restored).unwrap(), b);
+}
