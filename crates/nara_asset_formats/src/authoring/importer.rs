@@ -143,9 +143,23 @@ impl<'a> ImportContext<'a> {
         &self,
         product: AssetProductRef,
     ) -> nara_asset_core::TextureProfile {
+        self.resolve_texture_profile(product, false)
+    }
+
+    /// The requested target before applying any per-product constraints.
+    pub fn requested_texture_profile(&self) -> nara_asset_core::TextureProfile {
+        self.texture_profile
+    }
+
+    /// Resolve storage for a raster importer that can verify decoded cutout coverage.
+    pub fn resolve_texture_profile(
+        &self,
+        product: AssetProductRef,
+        explicit_cutout: bool,
+    ) -> nara_asset_core::TextureProfile {
         if self
             .texture_constraints
-            .is_some_and(|c| c.rgba8.contains(&product))
+            .is_some_and(|c| c.requires_rgba8(product, explicit_cutout))
         {
             nara_asset_core::TextureProfile::Rgba8
         } else {

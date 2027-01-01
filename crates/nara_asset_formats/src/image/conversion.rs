@@ -2,7 +2,8 @@
 use super::*;
 
 impl ImageAsset {
-    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
+    /// Build a complete CPU mip chain from resident base pixels. HDR supports color
+    /// filtering only. Coverage filtering uses an inclusive normalized alpha test.
     pub fn generate_mips(self, filter: ImageMipFilter) -> Result<Self, ImageAssetCreateError> {
         if self.format.is_hdr() {
             return match filter {
@@ -19,7 +20,6 @@ impl ImageAsset {
         }
     }
 
-    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
     fn generate_hdr_mips(self) -> Result<Self, ImageAssetCreateError> {
         if self.format != ImageFormat::Rgba16Float
             || self.color_space != ImageColorSpace::Linear
@@ -30,7 +30,7 @@ impl ImageAsset {
         let Some(base_pixels) = self.try_resident_base_pixels() else {
             return Err(ImageAssetCreateError::InvalidMipSource);
         };
-        self.validate_bake_extent()?;
+        self.extent.validate_bake_extent()?;
         let count = self.extent.mip_level_count();
         if count == 1 {
             return Ok(self);
@@ -59,7 +59,6 @@ impl ImageAsset {
         )
     }
 
-    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
     pub(super) fn generate_rgba8_mips(
         self,
         filter: mipmap::Rgba8Filter,
@@ -73,7 +72,7 @@ impl ImageAsset {
         let Some(base_pixels) = self.try_resident_base_pixels() else {
             return Err(ImageAssetCreateError::InvalidMipSource);
         };
-        self.validate_bake_extent()?;
+        self.extent.validate_bake_extent()?;
         let count = self.extent.mip_level_count();
         if count == 1 {
             return Ok(self);
@@ -114,7 +113,7 @@ impl ImageAsset {
         if self.format != ImageFormat::Rgba8 {
             return Err(ImageAssetCreateError::InvalidMipSource);
         }
-        self.validate_bake_extent()?;
+        self.extent.validate_bake_extent()?;
         let capacity =
             payload_byte_len(self.extent, format, self.color_space, self.mip_level_count)?;
         let mut bytes = mipmap::pixel_buffer(capacity)?;
@@ -228,18 +227,5 @@ impl ImageAsset {
             1,
             data,
         )?)
-    }
-
-    #[cfg(any(feature = "image-import", feature = "mip-bake"))]
-    fn validate_bake_extent(&self) -> Result<(), ImageAssetCreateError> {
-        if self.extent.width > MAX_IMPORT_DIMENSION
-            || self.extent.height > MAX_IMPORT_DIMENSION
-            || self.extent.pixel_count() > MAX_IMPORT_PIXELS
-        {
-            return Err(ImageAssetCreateError::MipExtentLimit {
-                extent: self.extent,
-            });
-        }
-        Ok(())
     }
 }

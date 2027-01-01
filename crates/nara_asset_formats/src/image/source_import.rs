@@ -41,6 +41,10 @@ pub struct ImageImportSettings {
     /// Generate a mip chain with color averaging or normal renormalization.
     pub mipmaps: bool,
     pub compression: ImageImportCompression,
+    /// Inclusive passing alpha code (1..=254) for coverage-preserving mips.
+    pub alpha_cutoff: Option<u8>,
+    /// Number of straight RGB rings to fill independently on each mip.
+    pub alpha_edge_dilation: Option<u8>,
     /// Treat RGB as normal vectors. Requires `srgb: false`.
     pub normal_map: bool,
     /// Indicates that the source's RGB channels are already premultiplied by alpha.
@@ -55,6 +59,8 @@ impl Default for ImageImportSettings {
             filter: ImageImportFilter::Nearest,
             mipmaps: false,
             compression: ImageImportCompression::Rgba8,
+            alpha_cutoff: None,
+            alpha_edge_dilation: None,
             normal_map: false,
             premultiplied_alpha: false,
             container_compression: ImageContainerCompression::Auto,
@@ -75,7 +81,37 @@ impl ImageImportSettings {
         Ok(settings)
     }
 
+    /// A target profile or Auto alone cannot opt a mask into lossy storage.
+    pub fn allows_cutout_compression(self) -> bool {
+        self.alpha_cutoff.is_some()
+            && matches!(
+                self.compression,
+                ImageImportCompression::Bc7
+                    | ImageImportCompression::Astc4x4
+                    | ImageImportCompression::Etc2Rgba8
+            )
+    }
+
     fn validate(self) -> Result<(), ImageImportError> {
+        if let Some(code) = self.alpha_cutoff {
+            if !(1..=254).contains(&code) {
+                return Err(ImageImportError::InvalidAlphaCutoff(code));
+            }
+            if !self.mipmaps {
+                return Err(ImageImportError::CutoffRequiresMips);
+            }
+            if matches!(
+                self.compression,
+                ImageImportCompression::Bc4
+                    | ImageImportCompression::Bc5
+                    | ImageImportCompression::Etc2Rgb8
+            ) {
+                return Err(ImageImportError::CutoutLosesAlpha(self.compression));
+            }
+        }
+        if self.premultiplied_alpha && self.alpha_edge_dilation.is_some() {
+            return Err(ImageAssetCreateError::PremultipliedDilation.into());
+        }
         if self.premultiplied_alpha && self.compression == ImageImportCompression::Bc4 {
             return Err(ImageImportError::PremultipliedBc4);
         }
@@ -142,6 +178,12 @@ pub enum ImageImportError {
     WrongImporter(String),
     #[error("invalid image import settings: {0}")]
     Settings(#[from] ron::error::SpannedError),
+    #[error("alpha_cutoff must be in 1..=254, got {0}")]
+    InvalidAlphaCutoff(u8),
+    #[error("alpha_cutoff requires mipmaps: true")]
+    CutoffRequiresMips,
+    #[error("{0:?} discards alpha and cannot encode a cutout")]
+    CutoutLosesAlpha(ImageImportCompression),
     #[error("normal map import requires srgb: false")]
     SrgbNormalMap,
     #[error("Bc4 discards alpha and cannot encode premultiplied alpha")]
@@ -189,6 +231,7 @@ pub fn decode_image_with_coverage(
     alpha_cutoff: Option<u8>,
 ) -> Result<ImageAsset, ImageImportError> {
     settings.validate()?;
+    let alpha_cutoff = settings.alpha_cutoff.or(alpha_cutoff);
     let mut image =
         ImageAsset::from_encoded(bytes, settings.color_space())?.with_flags(settings.flags());
     if settings.mipmaps {
@@ -203,7 +246,10 @@ pub fn decode_image_with_coverage(
         };
         image = image.generate_mips(filter)?;
     }
-    let format = if alpha_cutoff.is_some() {
+    if let Some(radius) = settings.alpha_edge_dilation {
+        image = image.dilate_transparent_rgb(radius)?;
+    }
+    let format = if alpha_cutoff.is_some() && !settings.allows_cutout_compression() {
         ImageFormat::Rgba8
     } else {
         settings.pixel_format(&image, profile)
@@ -211,12 +257,57 @@ pub fn decode_image_with_coverage(
     if format != ImageFormat::Rgba8 {
         #[cfg(feature = "mip-bake")]
         {
+            if let Some(cutoff) = alpha_cutoff {
+                // A target override may choose BC5 for reconstructible normal maps.
+                if !matches!(
+                    format,
+                    ImageFormat::Bc7
+                        | ImageFormat::Astc4x4Unorm
+                        | ImageFormat::Astc4x4UnormSrgb
+                        | ImageFormat::Etc2Rgba8Unorm
+                        | ImageFormat::Etc2Rgba8UnormSrgb
+                ) {
+                    return Ok(image);
+                }
+                let encoded = image.clone().compress(format)?;
+                if coverage_within_tolerance(&image, &encoded, cutoff)? {
+                    return Ok(encoded);
+                }
+                // Retain the entire pre-encode chain, including scaled alpha and dilated RGB.
+                return Ok(image);
+            }
             image = image.compress(format)?;
         }
         #[cfg(not(feature = "mip-bake"))]
         return Err(ImageImportError::CompressionUnavailable(format));
     }
     Ok(image)
+}
+
+/// Allow at most one percentage point of absolute coverage drift per level.
+/// Integer comparison requires exact counts below 100 texels, including the 1x1 tail.
+#[cfg(feature = "mip-bake")]
+fn coverage_within_tolerance(
+    source: &ImageAsset,
+    encoded: &ImageAsset,
+    cutoff: u8,
+) -> Result<bool, ImageAssetCreateError> {
+    let covered = |bytes: &[u8]| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] >= cutoff)
+            .count() as u64
+    };
+    for (original, compressed) in source.mips().zip(encoded.mips()) {
+        let decoded = super::decode_block_compressed_to_rgba8(encoded.format(), compressed)?;
+        if covered(original.bytes).abs_diff(covered(&decoded)) * 100 > original.extent.pixel_count()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Interprets a raster image using its `nara.image` sidecar, shared by authoring and Cook.

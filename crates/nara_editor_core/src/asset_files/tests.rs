@@ -646,3 +646,33 @@ fn delete_blocks_entry_scene_referenced_by_editor_state_and_keeps_project_openab
     delete_project_asset(root, scene_rel, false).unwrap();
     assert!(!root.join("assets").join(scene_rel).exists());
 }
+
+#[test]
+fn cutout_sidecars_survive_inspector_edits_and_reject_invalid_combinations() {
+    let temp = project();
+    let root = temp.path();
+    let path = "sprites/a.png";
+    let sidecar = root.join("assets/sprites/a.png.meta");
+    let id = "0193a100-1111-7000-8000-000000000101";
+    for codec in ["Bc7", "Astc4x4", "Etc2Rgba8"] {
+        fs::write(&sidecar,format!(r#"AssetMeta(id:"{id}",importer:"nara.image",settings:(compression:{codec},mipmaps:true,alpha_cutoff:Some(137),alpha_edge_dilation:Some(3)))"#)).unwrap();
+        let mut draft = AssetImportDraft::load(root, path).unwrap();
+        let image = draft.image_mut().unwrap();
+        assert_eq!(image.alpha_cutoff, Some(137));
+        assert_eq!(image.alpha_edge_dilation, Some(3));
+        image.filter = ImageFilter::Linear;
+        draft.apply().unwrap();
+        let loaded = AssetImportDraft::load(root, path).unwrap();
+        assert_eq!(loaded.image(), draft.image());
+        assert!(loaded.meta().settings_ron().contains(codec));
+        let image = draft.image_mut().unwrap();
+        image.premultiplied_alpha = true;
+        assert!(image.validate().is_err());
+        image.premultiplied_alpha = false;
+        image.mipmaps = false;
+        assert!(image.validate().is_err());
+        image.mipmaps = true;
+        image.compression = ImageCompression::Bc5;
+        assert!(image.validate().is_err());
+    }
+}

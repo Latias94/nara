@@ -1,5 +1,7 @@
 //! Mip extents, physical base selection and checked packed lengths.
-use super::{ImageAssetCreateError, ImageColorSpace, ImageFormat};
+use super::{
+    ImageAssetCreateError, ImageColorSpace, ImageFormat, MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -18,6 +20,19 @@ impl ImageExtent {
     #[must_use]
     pub const fn pixel_count(self) -> u64 {
         self.width as u64 * self.height as u64
+    }
+
+    pub(super) fn validate_bake_extent(self) -> Result<(), ImageAssetCreateError> {
+        if self.pixel_count() == 0 {
+            return Err(ImageAssetCreateError::ZeroExtent { extent: self });
+        }
+        if self.width > MAX_IMPORT_DIMENSION
+            || self.height > MAX_IMPORT_DIMENSION
+            || self.pixel_count() > MAX_IMPORT_PIXELS
+        {
+            return Err(ImageAssetCreateError::MipExtentLimit { extent: self });
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -97,6 +112,23 @@ pub fn plan_mip_base(
     // Even mip 0 is not a multiple of `bw` (e.g., NPOT ASTC 6x6); expand to RGBA8 so the
     // texture stays valid on WebGPU and remains freely streamable across all mip levels.
     MipBasePlan::ExpandToRgba8 { base_mip: clamped }
+}
+
+pub(super) fn validate_mip(
+    extent: ImageExtent,
+    format: ImageFormat,
+    bytes: &[u8],
+) -> Result<(), ImageAssetCreateError> {
+    extent.validate_bake_extent()?;
+    let expected = mip_byte_len(extent, format)?;
+    if bytes.len() != expected {
+        return Err(ImageAssetCreateError::PixelLengthMismatch {
+            extent,
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn mip_byte_len(

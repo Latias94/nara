@@ -2,7 +2,7 @@
 use crate::AssetProductRef;
 use std::{collections::BTreeSet, fmt, str::FromStr};
 
-/// Exact image requirements for a single source bundle. Multiple consumers
+/// Image requirements for a single source bundle. Multiple consumers
 /// contribute by union, independently of traversal order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
@@ -11,12 +11,24 @@ use std::{collections::BTreeSet, fmt, str::FromStr};
     serde(deny_unknown_fields)
 )]
 pub struct TextureConstraints {
+    /// Hard constraints from exact-pixel consumers, even if the image is also a mask.
     pub rgba8: BTreeSet<AssetProductRef>,
+    /// Material masks default to lossless storage, including masks that can never pass.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    pub masks: BTreeSet<AssetProductRef>,
     /// Passing alpha codes for an external primary raster used as a mask.
     pub alpha_cutoffs: BTreeSet<u8>,
 }
 
 impl TextureConstraints {
+    /// Only an explicit, verified cutout encode may relax a material constraint.
+    pub fn requires_rgba8(&self, product: AssetProductRef, explicit_cutout: bool) -> bool {
+        self.rgba8.contains(&product) || (!explicit_cutout && self.masks.contains(&product))
+    }
+
     /// Distinct thresholds cannot share a single coverage adjustment. In that
     /// case retain the unscaled, lossless RGBA8 mip chain.
     pub fn alpha_cutoff(&self) -> Option<u8> {

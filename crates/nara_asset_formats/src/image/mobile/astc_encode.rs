@@ -3,10 +3,13 @@
 type Color = [u8; 4];
 
 fn error(a: Color, b: Color) -> u32 {
-    a.into_iter()
-        .zip(b)
-        .map(|(x, y)| u32::from(x.abs_diff(y)).pow(2))
-        .sum()
+    // Give alpha enough weight to compete with the combined RGB span, both
+    // when picking endpoints and when projecting onto the quantized palette.
+    3 * u32::from(a[3].abs_diff(b[3])).pow(2)
+        + a.into_iter()
+            .zip(b)
+            .map(|(x, y)| u32::from(x.abs_diff(y)).pow(2))
+            .sum::<u32>()
 }
 
 fn void_extent(color: Color) -> [u8; 16] {
