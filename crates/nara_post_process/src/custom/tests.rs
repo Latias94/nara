@@ -62,22 +62,37 @@ fn typed_uniform_size_matches_the_reflected_binding() {
     assert!(contract.matches(None));
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
-fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
+fn uniform_fallback_requires_saved_bytes_for_the_active_layout() {
+    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
+    let key = ProgramKey {
+        shader: ShaderSource::Asset(nara_asset::allocate_anonymous_handle().unwrap()),
+        camera: Some(RenderViewId::try_acquire().unwrap()),
+        invocation: 0,
+    };
+    assert!(!pass.restore_uniform(key, 16));
+    pass.last_uniform.insert(key, vec![1; 8]);
+    assert!(!pass.restore_uniform(key, 16));
+    assert!(pass.bytes.is_empty());
+    pass.last_uniform.insert(key, vec![2; 16]);
+    assert!(pass.restore_uniform(key, 16));
+    assert_eq!(pass.bytes, [2; 16]);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn material_view() -> (
+    World,
+    Handle<PostProcessShaderAsset>,
+    ExtractedView,
+    RenderFramePacket,
+    PooledTextureDescriptor,
+) {
     use nara_core::{Color, Mat4};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         RenderTarget, ViewMapping3d, ViewportRect, build_image_render_frame_packet,
     };
 
-    let gpu = crate::test_support::gpu::shared_gpu(Some(if cfg!(target_os = "macos") {
-        wgpu::Backends::METAL
-    } else {
-        wgpu::Backends::VULKAN
-    }));
-    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
     let mut world = World::new();
     let shader = nara_asset::allocate_anonymous_handle().unwrap();
     world
@@ -89,7 +104,7 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
     let extent = Extent2d::new(4, 4).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
-    let mut view = ExtractedView::from_camera(
+    let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         camera,
         Default::default(),
@@ -110,6 +125,76 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
     .unwrap()
     .unwrap();
     let target = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
+    (world, shader, view, frame, target)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires wgpu/noop or a native WGPU adapter"]
+fn incompatible_uniform_only_prepares_an_exact_size_fallback() {
+    let gpu = if wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::NOOP) {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
+    } else {
+        crate::test_support::gpu::shared_gpu(None)
+    };
+    let (mut world, shader, view, frame, target) = material_view();
+    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
+    let camera = view.camera_entity;
+    let layout = PostProcessShaderAsset::from_wgsl(SHADER)
+        .unwrap()
+        .parameter_layout()
+        .unwrap()
+        .clone();
+    world
+        .get_mut::<CustomPostProcess>(camera)
+        .unwrap()
+        .parameters = Some(Parameters {
+        layout: Arc::new(layout),
+        bytes: Arc::from([1u8; 16]),
+    });
+    let invocation = || PostProcessInvocation {
+        view: Some(&view),
+        index: 0,
+    };
+    pass.begin_planning();
+    assert!(
+        pass.plan_view_with_gpu(&world, &frame, target, &gpu, invocation())
+            .unwrap()
+            .is_some()
+    );
+    world
+        .get_mut::<CustomPostProcess>(camera)
+        .unwrap()
+        .clear_parameters();
+    let key = pass.key(&view, ShaderSource::Asset(shader), 0);
+    pass.prepare_view(&world, &frame, invocation());
+    assert!(pass.prepared.is_empty());
+    pass.last_uniform.insert(key, vec![2; 8]);
+    pass.prepare_view(&world, &frame, invocation());
+    assert!(pass.prepared.is_empty());
+    pass.last_uniform.insert(key, vec![3; 16]);
+    pass.prepare_view(&world, &frame, invocation());
+    assert_eq!(
+        pass.prepared[&(frame.logical_target(), view.id, 0)].1,
+        [3; 16]
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
+    let gpu = crate::test_support::gpu::shared_gpu(Some(if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    }));
+    let (mut world, shader, mut view, frame, target) = material_view();
+    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
+    let camera = view.camera_entity;
     let fail = |pass: &MaterialPass, view: &mut ExtractedView| {
         view.id = RenderViewId::try_acquire().unwrap();
         pass.plan_view_with_gpu(

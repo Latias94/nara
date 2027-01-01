@@ -63,21 +63,8 @@ async fn readback(
         let (ticket, submission) = gpu.submit_owned(&owner, [encoder.finish()], Vec::new())?;
         let map = gpu.map_buffer_owned(&owner, &ticket, &staging, wgpu::MapMode::Read)?;
         // The map and managed proof callbacks are delivered before this notification.
-        let wake = Arc::downgrade(&completion);
-        gpu.queue().on_submitted_work_done(move || {
-            if let Some(completion) = wake.upgrade() {
-                let waker = {
-                    let mut completion = completion
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    completion.done = true;
-                    completion.waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }
-        });
+        gpu.queue()
+            .on_submitted_work_done(ReadbackCompletion::callback(&completion));
         (map, submission)
     };
     drive(submission)?;
@@ -102,6 +89,34 @@ async fn readback(
 struct ReadbackCompletion {
     done: bool,
     waker: Option<Waker>,
+}
+
+impl ReadbackCompletion {
+    fn callback(completion: &Arc<Mutex<Self>>) -> impl FnOnce() + Send + 'static {
+        // WGPU can discard the callback during teardown. Both paths must wake the waiter.
+        let guard = NotifyReadback(Arc::downgrade(completion));
+        move || drop(guard)
+    }
+}
+
+struct NotifyReadback(std::sync::Weak<Mutex<ReadbackCompletion>>);
+
+impl Drop for NotifyReadback {
+    fn drop(&mut self) {
+        let Some(completion) = self.0.upgrade() else {
+            return;
+        };
+        let waker = {
+            let mut completion = completion
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            completion.done = true;
+            completion.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 fn readback_bytes(
@@ -131,4 +146,32 @@ fn readback_bytes(
     })();
     buffer.unmap();
     bytes
+}
+
+#[test]
+fn readback_notifies_on_callback_delivery_or_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    for deliver in [false, true] {
+        let count = Arc::new(Count::default());
+        let completion = Arc::new(Mutex::new(ReadbackCompletion {
+            done: false,
+            waker: Some(count.clone().into()),
+        }));
+        let callback = ReadbackCompletion::callback(&completion);
+        if deliver {
+            callback();
+        } else {
+            drop(callback);
+        }
+        let state = completion.lock().unwrap();
+        assert!(state.done && state.waker.is_none());
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    }
 }

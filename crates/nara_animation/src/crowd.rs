@@ -470,7 +470,7 @@ impl SkinnedCrowdEvaluator {
                 scale_inheritance: scale_inheritance_tag(self.policy.scale_inheritance),
                 clip_id: clip.clip_id,
                 quantized_frame,
-                quantized_fps_bits: quantized_fps.to_bits(),
+                quantized_fps_bits: (quantized_fps + 0.0).to_bits(),
             },
             quantized_seconds,
         )
