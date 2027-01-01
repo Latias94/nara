@@ -11,6 +11,7 @@ mod dual_grid;
 mod geometry;
 mod hex;
 mod map;
+mod mesh_builder;
 mod occlusion;
 mod orientation;
 mod palette;

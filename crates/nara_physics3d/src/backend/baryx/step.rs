@@ -1,6 +1,45 @@
 use super::*;
 
 impl BaryxWorld3d {
+    pub(crate) fn sync_static_queries(
+        &mut self,
+        entities: &[Entity],
+        bodies: &Query<BodyInput, BodyFilter>,
+        ancestors: &SpatialAncestors,
+    ) -> Result<(), PhysicsError3d> {
+        let mut visited = EntityHashSet::default();
+        for &entity in entities {
+            if self
+                .state
+                .bodies
+                .get(&entity)
+                .is_some_and(|b| b.motion != RigidBodyMode::Static)
+            {
+                continue;
+            }
+            let Ok(input) = bodies.get(entity) else {
+                if self.state.bodies.contains_key(&entity) {
+                    self.retire_body(entity);
+                }
+                continue;
+            };
+            match self.synchronize_body(input, ancestors, &mut visited, PhysicsInterpolation::None)
+            {
+                Ok(_) => {
+                    self.state.errors.remove(&entity);
+                }
+                Err(BodySyncError::Invalid(error) | BodySyncError::RolledBack(error)) => {
+                    self.state.errors.insert(entity, error);
+                }
+            }
+        }
+        self.storage
+            .world_mut()
+            .sync_queries()
+            .map(|_| ())
+            .map_err(PhysicsError3d::SimulationFailed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_physics(
         &mut self,

@@ -8,9 +8,8 @@ pub(super) struct Frame {
     pub topology: GridTopology,
 }
 impl Frame {
-    fn point(self, base: GridCellCoord, local: Vec3) -> [f64; 3] {
+    fn point(self, base: GridCellCoord, offset: [f64; 3], local: Vec3) -> [f64; 3] {
         if self.topology.is_hex() {
-            let offset = self.topology.local_origin(base, self.size).unwrap();
             return std::array::from_fn(|i| self.translation[i] + offset[i] + f64::from(local[i]));
         }
         // Reconstruct lattice boundaries before scaling to keep opposing chunk edges identical.
@@ -24,33 +23,37 @@ impl Frame {
             self.translation[i] + (f64::from(base.array()[i]) + cell) * f64::from(self.size[i])
         })
     }
-    pub fn bounds(self, c: GridChunkCoord) -> NavTileBounds {
-        let base = c.origin().unwrap();
-        let xz = |[x, _, z]: [f64; 3]| Vec2::new(x as f32, z as f32);
-        if self.topology.is_hex() {
-            // Both axial basis vectors are monotone in XZ. Include the cap overhang.
-            let last = base
-                .checked_add([CHUNK_SIZE as i32 - 1, 0, CHUNK_SIZE as i32 - 1])
-                .unwrap();
-            let mut min = Vec2::INFINITY;
-            let mut max = Vec2::NEG_INFINITY;
-            for cell in [base, last] {
-                for corner in self
-                    .topology
-                    .hex_corners(cell, self.size, HexFace::PosY)
-                    .unwrap()
-                {
-                    let point = xz(std::array::from_fn(|i| self.translation[i] + corner[i]));
-                    min = min.min(point);
-                    max = max.max(point);
-                }
+    pub fn bounds(
+        self,
+        map: &GridMap3d,
+        c: GridChunkCoord,
+    ) -> Result<NavTileBounds, GridMap3dError> {
+        // Withdraw old extents using the lattice that published them.
+        let (min, max) = if self.topology == map.topology() && self.size == map.cell_size() {
+            map.chunk_local_bounds_f64(c)?
+        } else {
+            self.topology.chunk_local_bounds_f64(c, self.size)?
+        };
+        fn lower(value: f64) -> f32 {
+            let rounded = value as f32;
+            if f64::from(rounded) > value {
+                rounded.next_down()
+            } else {
+                rounded
             }
-            return NavTileBounds { min, max };
         }
-        NavTileBounds {
-            min: xz(self.point(base, Vec3::ZERO)),
-            max: xz(self.point(base, self.size * CHUNK_SIZE as f32)),
+        fn upper(value: f64) -> f32 {
+            let rounded = value as f32;
+            if f64::from(rounded) < value {
+                rounded.next_up()
+            } else {
+                rounded
+            }
         }
+        Ok(NavTileBounds {
+            min: Vec2::from_array([0, 2].map(|i| lower(min[i] + self.translation[i]))),
+            max: Vec2::from_array([0, 2].map(|i| upper(max[i] + self.translation[i]))),
+        })
     }
 }
 
@@ -128,9 +131,11 @@ impl BatchBudget {
     pub(super) fn affected_tiles(
         &mut self,
         config: NavTileConfig,
-        bounds: impl Iterator<Item = NavTileBounds> + Clone,
-    ) -> Result<BTreeSet<NavTileCoord>, NavTileError> {
-        let ranges = bounds.map(|b| tile_range(config, b.expanded(config.tile_border)));
+        bounds: impl Iterator<Item = Result<NavTileBounds, GridMap3dError>> + Clone,
+    ) -> Result<BTreeSet<NavTileCoord>, GridMapNavError> {
+        let ranges = bounds.map(|b| -> Result<_, GridMapNavError> {
+            Ok(tile_range(config, b?.expanded(config.tile_border))?)
+        });
         // First pass allocates nothing, even for many widely separated chunks.
         for range in ranges.clone() {
             self.range(range?)?;
@@ -197,7 +202,7 @@ pub(super) fn build_tiles(
     origin: WorldOriginOffset3d,
     mut budget: BatchBudget,
 ) -> Result<Vec<(NavTileCoord, NavMeshTile3d)>, GridMapNavError> {
-    let frame = next.frame.unwrap();
+    let frame = next.frame.ok_or(GridMapNavError::Stale)?;
     let profile = next.config.agent_profile;
     let mut surfaces = BTreeMap::<NavTileCoord, Surface>::new();
     let slope = profile
@@ -206,7 +211,7 @@ pub(super) fn build_tiles(
         .cos();
     for (&chunk, token) in &next.tokens {
         // Include all Y layers and every contributor to a partially replaced tile.
-        let (first, last) = tile_range(config, frame.bounds(chunk))?;
+        let (first, last) = tile_range(config, frame.bounds(map, chunk)?)?;
         let mut intersects = false;
         for coord in affected.range(first..=last) {
             charge(&mut budget.tile_visits, 1)?;
@@ -228,7 +233,11 @@ pub(super) fn build_tiles(
             bake_chunk(&snapshot)?
         }
         .walkable_surface;
-        let base = chunk.origin().unwrap();
+        let base = chunk.origin().ok_or(GridMap3dError::CoordinateOverflow)?;
+        let offset = frame
+            .topology
+            .local_origin(base, frame.size)
+            .ok_or(GridMap3dError::CoordinateOverflow)?;
         for face in product.indices {
             let local = face.map(|i| product.vertices[i as usize]);
             let [a, b, c] = local.map(Vec3::as_dvec3);
@@ -255,7 +264,7 @@ pub(super) fn build_tiles(
             }) {
                 continue;
             }
-            let points = local.map(|v| frame.point(base, v).into());
+            let points = local.map(|v| frame.point(base, offset, v).into());
             config.visit_triangle_tiles(points, |coord| {
                 charge(&mut budget.tile_visits, 1)?;
                 if !affected.contains(&coord) {
@@ -282,11 +291,13 @@ pub(super) fn build_tiles(
     }
     // The 3D facade exposes the product through the mesh accessor. Reuse its type without
     // importing a second backend. These un-eroded polygons describe physical boundaries.
-    static TEMPLATE: std::sync::LazyLock<NavMesh3dAsset> = std::sync::LazyLock::new(|| {
-        NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]])
-            .expect("unit triangle is a valid profile template")
+    static TEMPLATE: std::sync::LazyLock<Option<NavMesh3dAsset>> = std::sync::LazyLock::new(|| {
+        NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).ok()
     });
-    let mut product = TEMPLATE.profile_product();
+    let mut product = TEMPLATE
+        .as_ref()
+        .ok_or(NavTileError::InvalidConfig)?
+        .profile_product();
     product.profile = profile;
     product.wall_clearance = WallClearanceConvention::SolidBoundary;
     for (coord, surface) in surfaces {
@@ -303,6 +314,35 @@ pub(super) fn build_tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_bounds_enclose_fractional_extents_at_ten_million() {
+        for topology in [
+            GridTopology::Cube,
+            GridTopology::HexPointyPrism,
+            GridTopology::HexFlatPrism,
+        ] {
+            let size = Vec3::splat(0.1);
+            let map =
+                GridMap3d::new(size, topology, GridCellPalette::for_topology(topology)).unwrap();
+            let frame = Frame {
+                size,
+                topology,
+                translation: [10_000_000.75, 0., -10_000_000.25],
+            };
+            let c = GridChunkCoord::default();
+            let bounds = frame.bounds(&map, c).unwrap();
+            let (min, max) = map.chunk_local_bounds_f64(c).unwrap();
+            for (j, i) in [0, 2].into_iter().enumerate() {
+                assert!(f64::from(bounds.min[j]) <= frame.translation[i] + min[i]);
+                assert!(f64::from(bounds.max[j]) >= frame.translation[i] + max[i]);
+            }
+            assert!(matches!(
+                frame.bounds(&map, GridChunkCoord::new(i32::MAX, 0, 0)),
+                Err(GridMap3dError::CoordinateOverflow)
+            ));
+        }
+    }
 
     #[test]
     fn repeated_old_and_new_ranges_share_one_visit_limit() {

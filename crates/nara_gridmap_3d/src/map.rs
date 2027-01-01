@@ -122,6 +122,10 @@ impl GridMap3d {
             rules: Default::default(),
         })
     }
+    /// Map-local extent of the full chunk, including the overhang of hexagonal caps.
+    pub fn chunk_local_bounds_f64(&self, coord: C) -> Result<([f64; 3], [f64; 3]), E> {
+        self.topology.chunk_local_bounds_f64(coord, self.cell_size)
+    }
     pub fn cell_size(&self) -> Vec3 {
         self.cell_size
     }
@@ -331,5 +335,40 @@ impl GridMap3d {
                 ch.dirty = ChunkDirtyDomains::ALL;
             }
         }
+    }
+}
+
+impl GridTopology {
+    /// Evaluate an extent even when the original map has since changed lattice or scale.
+    pub fn chunk_local_bounds_f64(self, coord: C, size: Vec3) -> Result<([f64; 3], [f64; 3]), E> {
+        let first = coord.origin().ok_or(E::CoordinateOverflow)?;
+        let last = coord.cell(CHUNK_VOLUME - 1).ok_or(E::CoordinateOverflow)?;
+        if !self.is_hex() {
+            let upper = last.array().map(|v| i64::from(v) + 1);
+            return Ok((
+                self.local_origin(first, size)
+                    .ok_or(E::CoordinateOverflow)?,
+                self.lattice_origin(upper, size)
+                    .ok_or(E::CoordinateOverflow)?,
+            ));
+        }
+        // Both axial basis vectors are monotone in XZ.
+        let ring = |cell, face| {
+            self.hex_corners(cell, size, face)
+                .ok_or(E::CoordinateOverflow)
+        };
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for point in ring(first, HexFace::NegY)? {
+            for i in 0..3 {
+                min[i] = min[i].min(point[i]);
+            }
+        }
+        for point in ring(last, HexFace::PosY)? {
+            for i in 0..3 {
+                max[i] = max[i].max(point[i]);
+            }
+        }
+        Ok((min, max))
     }
 }

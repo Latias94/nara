@@ -1,5 +1,5 @@
 use super::*;
-use nara_core::{Affine3A, Vec3, Vec4, source::AssetProductRef};
+use nara_core::{Vec3, Vec4, source::AssetProductRef};
 use nara_gridmap_3d::{CHUNK_SIZE, GridCellCoord, GridKitInstance};
 use nara_render_data_3d::{
     MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
@@ -34,9 +34,6 @@ pub(super) type Proxies<'w, 's> =
     Query<'w, 's, (&'static mut MultiMesh3d, &'static mut GridKitPickMap)>;
 
 fn region_origin(map: &GridMap3d, chunks: Region) -> Vec3 {
-    if !map.topology().is_hex() {
-        return Vec3::from_array(chunks.map(|v| v as f32)) * CHUNK_SIZE as f32 * map.cell_size();
-    }
     let base = chunks.map(|v| v * i64::from(CHUNK_SIZE));
     map.topology()
         .lattice_origin(base, map.cell_size())
@@ -70,27 +67,10 @@ pub(super) struct Regions {
 }
 
 // Read local transforms because this system precedes spatial propagation.
-fn parent_parity(mut id: Entity, transforms: &Transforms) -> Option<bool> {
-    let mut affine = Affine3A::IDENTITY;
-    let mut visited = BTreeSet::new();
-    loop {
-        let (local, parent) = transforms.get(id).ok()?;
-        if let Some(local) = local {
-            affine = local.affine() * affine;
-        }
-        let Some(parent) = parent else {
-            let d = affine.matrix3.determinant();
-            return (affine.is_finite()
-                && d.is_finite()
-                && d != 0.
-                && affine.inverse().is_finite())
-            .then_some(d < 0.);
-        };
-        if !visited.insert(id) {
-            return None;
-        }
-        id = parent.parent();
-    }
+fn parent_parity(id: Entity, transforms: &Transforms) -> Option<bool> {
+    let affine = crate::transform::resolve(id, |id| transforms.get(id).ok(), |_, _| true)?;
+    let d = affine.matrix3.determinant();
+    (d.is_finite() && d != 0. && affine.inverse().is_finite()).then_some(d < 0.)
 }
 impl Regions {
     pub(super) fn retire(&mut self, commands: &mut Commands) {
@@ -194,9 +174,7 @@ impl Regions {
             if !origin.is_finite() {
                 self.errors
                     .insert(r, MultiMesh3dInstancesError::InvalidInstance(0));
-                for id in old.into_values() {
-                    commands.entity(id).try_despawn();
-                }
+                self.proxies.insert(r, old);
                 continue;
             }
             for (key, batch) in self.batches(r, map, parent) {
@@ -223,7 +201,7 @@ impl Regions {
                     match result {
                         Ok(()) => picks.instances_revision = multi.instances.revision(),
                         Err(error) => {
-                            self.errors.insert(r, error);
+                            self.errors.entry(r).or_insert(error);
                         }
                     }
                     old.remove(&key);
@@ -233,7 +211,10 @@ impl Regions {
                 let instances = match MultiMesh3dInstances::new(batch.records) {
                     Ok(records) => records,
                     Err(error) => {
-                        self.errors.insert(r, error);
+                        self.errors.entry(r).or_insert(error);
+                        if let Some(id) = old.remove(&key) {
+                            self.proxies.entry(r).or_default().insert(key, id);
+                        }
                         continue;
                     }
                 };
