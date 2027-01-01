@@ -450,7 +450,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
     use nara_net::drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk, UdpServerKeypair};
     use std::time::Instant;
     let psk = || UdpPsk::new([7; 32]);
-    // Fast-lane ACKs do not measure RTT. Probe on the room's 1 ms poll cadence.
+    // Fast-lane ACKs do not measure RTT. Request a keepalive probe every millisecond.
     let udp = UdpConfig {
         keepalive_interval_us: 1_000,
         ..UdpConfig::default()
@@ -489,20 +489,20 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
         Peer::new(client, 1, config()),
     ];
     let start = Instant::now();
-    let mut now = Timestamp(0);
-    let pump = |peers: &mut [Peer; 2], now: &mut Timestamp| {
+    let clock = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
+    let pump = |peers: &mut [Peer; 2]| {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "UDP handshake or verification timeout"
         );
-        // Use the same 1 ms protocol clock as the simulated link, over real UDP sockets.
-        *now = now.saturating_add_micros(1_000);
+        std::thread::yield_now();
+        let now = clock();
         for peer in peers {
-            peer.poll(*now);
+            peer.poll(now);
         }
     };
     while peers.iter().any(|p| p.session_id.is_none()) {
-        pump(&mut peers, &mut now);
+        pump(&mut peers);
     }
     let mut reference = simulation();
     let mut expected = vec![];
@@ -514,6 +514,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
             Input::default()
         };
         expected.push(reference_step(&mut reference, frame, &input));
+        let now = clock();
         peers[0].advance(Input::default(), now);
         peers[1].advance(input, now);
         while peers.iter().any(|peer| {
@@ -526,7 +527,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
                         .iter()
                         .any(|(tick, _)| tick.0 == frame - 1)
         }) {
-            pump(&mut peers, &mut now);
+            pump(&mut peers);
         }
         if frame > 0 {
             for peer in &peers {

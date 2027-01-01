@@ -540,9 +540,9 @@ fn wait_for_disconnect(play: &mut PlayModeSession) {
     });
 }
 
-fn hold_for_supervisor() {
+fn hold_for_supervisor(gate: &Path) {
     // Stay unresponsive until killed. Parent exit also releases the lock on failure.
-    fs::File::open(IGNORE_CHANNEL_EOF).unwrap().lock().unwrap();
+    fs::File::open(gate).unwrap().lock().unwrap();
 }
 
 #[test]
@@ -556,7 +556,7 @@ fn external_game_helper() {
     assert!(io::stdin().lock().lines().next().is_none());
     println!("NARA_EDITOR ready");
     io::stdout().flush().unwrap();
-    hold_for_supervisor();
+    hold_for_supervisor(Path::new(IGNORE_CHANNEL_EOF));
 }
 
 #[test]
@@ -601,7 +601,8 @@ fn snapshot_game_helper() {
             }
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                 if Path::new(IGNORE_CHANNEL_EOF).is_file() {
-                    hold_for_supervisor();
+                    let gate = fs::read_to_string(IGNORE_CHANNEL_EOF).unwrap();
+                    hold_for_supervisor(Path::new(&gate));
                 }
                 break;
             }

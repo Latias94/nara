@@ -1208,12 +1208,14 @@ fn mcp_inspect_asset_probes_hdr_and_exr_assets() {
 fn session_drop_waits_for_cancelled_background_ops_to_finish_cleanup() {
     let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(0);
     let (release_tx, release_rx) = mpsc::channel();
+    let (drop_done_tx, drop_done_rx) = mpsc::channel();
+    let cleaned_up = Arc::new(AtomicBool::new(false));
+    let cleaned_owner = Arc::clone(&cleaned_up);
     let owner = thread::spawn(move || {
         let dir = tempfile::tempdir().unwrap();
         let options = McpOptions::default();
         let (started_tx, started_rx) = mpsc::channel();
-        let cleaned_up = Arc::new(AtomicBool::new(false));
-        let cleaned_worker = Arc::clone(&cleaned_up);
+        let cleaned_worker = Arc::clone(&cleaned_owner);
         let session = Session::new(dir.path(), &options, None);
         session.background("cleanup-test", EventChannel::Lifecycle, move |control| {
             started_tx.send(()).unwrap();
@@ -1229,14 +1231,21 @@ fn session_drop_waits_for_cancelled_background_ops_to_finish_cleanup() {
             ToolOutput::report(&json!({"cleaned": true}), &[])
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(!cleaned_up.load(Ordering::Acquire));
+        assert!(!cleaned_owner.load(Ordering::Acquire));
         drop(session);
-        assert!(cleaned_up.load(Ordering::Acquire));
+        drop_done_tx.send(()).unwrap();
+        assert!(cleaned_owner.load(Ordering::Acquire));
     });
     cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(!owner.is_finished(), "drop returned before worker teardown");
+    assert_eq!(
+        drop_done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "drop returned before worker teardown"
+    );
     release_tx.send(()).unwrap();
+    assert!(drop_done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
     owner.join().unwrap();
+    assert!(cleaned_up.load(Ordering::Acquire));
 }
 
 #[test]
