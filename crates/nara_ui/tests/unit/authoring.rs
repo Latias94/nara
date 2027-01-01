@@ -234,3 +234,17 @@ fn preview_and_check_share_child_diagnostics_and_io_errors() {
         io::ErrorKind::PermissionDenied
     );
 }
+
+#[test]
+fn package_normalizes_only_utf8_documents_at_entry_and_import() {
+    for (raw, expected) in [
+        (&b"a\r\nb"[..], &b"a\nb"[..]),
+        (&b"a\r\n\xff"[..], &b"a\r\n\xff"[..]),
+    ] {
+        let package = ProjectPackage::new("entry.fret", Some(raw), |_, _| Ok(Some(raw.to_vec())));
+        for path in ["project/src/entry.fret", "project/src/dependency.fret"] {
+            assert_eq!(package.read_bytes(path).unwrap(), expected);
+        }
+        assert_eq!(package.read_bytes("project/asset.png").unwrap(), raw);
+    }
+}

@@ -600,33 +600,13 @@ fn project_resources<R: Resource + UiBindable>(
         return;
     };
     for projection in projections {
-        let present = source.is_some();
-        if let Some(surface) = host.surfaces.borrow_mut().get_mut(&projection.ui)
-            && (projection.previous != Some((None, present))
-                || source.as_ref().is_some_and(DetectChanges::is_changed)
-                || projection.contract != surface.document.contract_revision())
-        {
-            if projection.previous != Some((None, present)) {
-                for field in projection.fields.iter() {
-                    if present {
-                        surface.missing_sources.remove(&field.path);
-                    } else {
-                        surface.missing_sources.insert(field.path.clone());
-                    }
-                }
-                surface.contract_revision = surface.contract_revision.wrapping_add(1);
-            }
-            let document = &mut surface.document;
-            projection.contract = document.contract_revision();
-            publish_fields(
-                projection.ui,
-                document.data_mut(),
-                &projection.fields,
-                source.as_deref(),
-                &mut rejections,
-            );
-            projection.previous = Some((None, present));
-        }
+        projection.project(
+            &host,
+            None,
+            source.as_deref(),
+            source.as_ref().is_some_and(DetectChanges::is_changed),
+            &mut rejections,
+        );
     }
 }
 
@@ -636,7 +616,7 @@ fn project_components<C: Component + UiBindable>(
     mut bindings: ResMut<Bindings>,
     mut rejections: MessageWriter<UiProjectionRejection>,
 ) {
-    let (Some(mut host), Some(projections)) = (
+    let (Some(host), Some(projections)) = (
         host,
         bindings
             .projected
@@ -647,25 +627,56 @@ fn project_components<C: Component + UiBindable>(
     for projection in projections {
         let target = projection.source.entity(&host, projection.ui);
         let source = target.and_then(|target| sources.get(target).ok());
+        projection.project(
+            &host,
+            target,
+            source.as_deref(),
+            source.as_ref().is_some_and(DetectChanges::is_changed),
+            &mut rejections,
+        );
+    }
+}
+
+impl Projection {
+    fn project<T: UiBindable>(
+        &mut self,
+        host: &Ui,
+        target: Option<Entity>,
+        source: Option<&T>,
+        changed: bool,
+        rejections: &mut MessageWriter<UiProjectionRejection>,
+    ) {
+        let mut surfaces = host.surfaces.borrow_mut();
+        let Some(surface) = surfaces.get_mut(&self.ui) else {
+            return;
+        };
         let current = (target, source.is_some());
-        let changed = projection.previous != Some(current)
-            || source.as_ref().is_some_and(DetectChanges::is_changed);
-        if (source.is_some()
-            || host.bound_entity(projection.ui).is_some()
-            || projection.previous.is_some_and(|(_, present)| present))
-            && let Some(mut document) = host.document_mut(projection.ui)
-            && (changed || projection.contract != document.contract_revision())
-        {
-            projection.contract = document.contract_revision();
-            publish_fields(
-                projection.ui,
-                document.data_mut(),
-                &projection.fields,
-                source.as_deref(),
-                &mut rejections,
-            );
-            projection.previous = Some(current);
+        let contract = surface.document.contract_revision();
+        if self.previous == Some(current) && !changed && self.contract == contract {
+            return;
         }
+        if self.previous.map(|(_, present)| present) != Some(current.1) {
+            let mut membership_changed = false;
+            for field in self.fields.iter() {
+                membership_changed |= if source.is_some() {
+                    surface.missing_sources.remove(&field.path)
+                } else {
+                    surface.missing_sources.insert(field.path.clone())
+                };
+            }
+            if membership_changed {
+                surface.contract_revision = surface.contract_revision.wrapping_add(1);
+            }
+        }
+        self.contract = contract;
+        publish_fields(
+            self.ui,
+            surface.document.data_mut(),
+            &self.fields,
+            source,
+            rejections,
+        );
+        self.previous = Some(current);
     }
 }
 

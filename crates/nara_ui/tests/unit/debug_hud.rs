@@ -595,7 +595,11 @@ fn render_health_panel() {
     populate_health(&mut app.world_mut().unwrap().resource_mut::<RenderDiagnostics>());
     use nara_render_core::gpu::{GpuContext, GpuDeviceRequirements};
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = wgpu::Backends::VULKAN;
+    descriptor.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
     let gpu = GpuContext::request_with_requirements(
         wgpu::Instance::new(descriptor),
         None,
@@ -710,4 +714,43 @@ fn poisoned_store_resets_screen_cursor_without_pointer_input() {
             .borrow()
             .is_empty()
     );
+}
+
+#[test]
+fn alt_graph_never_fires_a_shortcut_and_suspend_clears_every_window() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    let seat = InputSeatId::PRIMARY;
+    let primary = InputWindowId::PRIMARY;
+    let second = InputWindowId::new(42);
+    let mut edges = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Messages<InputEdge>>();
+    edges.write(
+        InputEdge::new(primary, seat, metrics_key(ButtonTransitionPhase::Pressed))
+            .with_keyboard_context(KeyboardContext::AltGraph),
+    );
+    for window in [primary, second] {
+        edges.write(InputEdge::new(
+            window,
+            seat,
+            InputEdgeKind::Key {
+                key: KeyCode::ControlLeft,
+                phase: ButtonTransitionPhase::Pressed,
+            },
+        ));
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let hud = app.world().non_send::<DebugHud>();
+    assert!(hud.metrics.mounted.is_none());
+    assert_eq!(hud.modifiers.len(), 2);
+    send(
+        &mut app,
+        [InputEdgeKind::Window(
+            InputWindowEvent::ApplicationSuspended,
+        )],
+    );
+    assert!(app.world().non_send::<DebugHud>().modifiers.is_empty());
 }

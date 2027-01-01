@@ -28,10 +28,22 @@ pub(super) fn interactive(tree: &UiTree, root: NodeId, node: NodeId) -> bool {
             .any(|event| tree.authored_handler(node, event).is_some()))
 }
 
-fn input_geometry(ui: &Ui, id: UiId, requested: f32, expected: Option<u64>) -> Option<(f32, bool)> {
+fn input_geometry(
+    ui: &Ui,
+    id: UiId,
+    point: Option<[f32; 2]>,
+    requested: f32,
+    expected: Option<u64>,
+) -> Option<(f32, bool)> {
     let surfaces = ui.surfaces.borrow();
     let surface = surfaces.get(&id)?;
     let scale = surface.document.scale_factor();
+    if point.is_some_and(|p| {
+        p.into_iter()
+            .any(|x| !x.is_finite() || !(x * scale).is_finite())
+    }) {
+        return None;
+    }
     let stale = surface.inspection_geometry().1
         || !requested.is_finite()
         || requested <= 0.
@@ -48,8 +60,13 @@ pub fn ui_hit_test(
     scale_factor: f32,
     expected_layout_revision: Option<u64>,
 ) -> Option<UiHitTestResult> {
-    let (scale_factor, stale_frame) =
-        input_geometry(ui, id, scale_factor, expected_layout_revision)?;
+    let (scale_factor, stale_frame) = input_geometry(
+        ui,
+        id,
+        Some(logical_point),
+        scale_factor,
+        expected_layout_revision,
+    )?;
     let document = ui.document(id)?;
     let tree = document.tree();
     let root = document.root();
@@ -171,7 +188,7 @@ fn dispatch(
     expected: Option<u64>,
     events: impl IntoIterator<Item = InputEvent>,
 ) -> Option<UiInputReceipt> {
-    let (scale_factor, stale_rejected) = input_geometry(ui, id, scale_factor, expected)?;
+    let (scale_factor, stale_rejected) = input_geometry(ui, id, point, scale_factor, expected)?;
     let mut receipt = UiInputReceipt {
         ui_id: id.raw(),
         kind: if point.is_some() { "click" } else { "key" }.into(),

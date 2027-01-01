@@ -58,6 +58,8 @@ pub mod navigation;
 pub use navigation::*;
 #[cfg(feature = "wgpu")]
 mod overlay;
+#[cfg(any(test, feature = "fret-source", feature = "fret-authoring"))]
+mod source_text;
 #[cfg(feature = "runtime")]
 mod surface;
 #[cfg(feature = "runtime")]
@@ -126,11 +128,7 @@ pub use fret_data::parse_blueprint;
 /// Enable `fret-source` on the build dependency to compile embedded UI from `build.rs`.
 #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
 pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError> {
-    let source = if source.contains("\r\n") {
-        std::borrow::Cow::Owned(source.replace("\r\n", "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(source)
-    };
+    let source = source_text::normalize(source);
     let module = parse_blueprint(&source)?.compile(fret_base::CONTROL_TAGS)?;
     module.fretb_bytes().map(<[u8]>::to_vec).ok_or_else(|| {
         fret_data::BlueprintError::new(Default::default(), "compiler did not emit a Fret image")

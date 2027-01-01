@@ -90,6 +90,26 @@ pub(crate) struct CollectionRegistry {
     pub(crate) captured: HashSet<fret_core::TransactionId>,
 }
 impl CollectionRegistry {
+    pub(crate) fn publish_scope(
+        &mut self,
+        endpoint: (WindowId, InputSeatId),
+        top: Option<(UiId, MenuScopeId)>,
+        epoch: u64,
+    ) {
+        // Returning to the implicit epoch zero would resurrect pre-modal row leases.
+        // Only a resident unscoped row can still hold such a lease.
+        if top.is_some()
+            || self
+                .rows
+                .values()
+                .any(|row| row.endpoint == endpoint && row.scope.is_none())
+        {
+            self.scopes.insert(endpoint, (top, epoch));
+        } else {
+            self.scopes.remove(&endpoint);
+        }
+    }
+
     pub(crate) fn rebind(&mut self, surface: Option<UiId>) {
         self.activations.clear();
         self.surface = surface;
@@ -214,16 +234,17 @@ impl UiDocument {
         })
     }
     pub fn detach_collection(&mut self, id: UiCollectionId) -> bool {
-        self.inner
-            .collections
-            .rows
-            .retain(|_, r| r.collection != id);
-        self.inner
-            .collections
-            .activations
-            .retain(|a| a.collection() != id);
-        self.inner
-            .collections
+        let registry = &mut self.inner.collections;
+        registry.rows.retain(|_, row| row.collection != id);
+        registry.activations.retain(|a| a.collection() != id);
+        registry.scopes.retain(|endpoint, (top, _)| {
+            top.is_some()
+                || registry
+                    .rows
+                    .values()
+                    .any(|row| row.endpoint == *endpoint && row.scope.is_none())
+        });
+        registry
             .frames
             .remove(&id)
             .is_some_and(|(node, _)| self.focus_tree().remove_subtree(node))

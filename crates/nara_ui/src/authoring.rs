@@ -31,6 +31,8 @@ use nara_asset::{
     image::ImageExtent,
 };
 
+use crate::source_text::document_bytes;
+
 const PROJECT_ROOT: &str = "project";
 const MANIFEST_PATH: &str = "project/fret.toml";
 
@@ -234,148 +236,20 @@ fn compile_project<F, T>(
 where
     F: Fn(&str) -> io::Result<Option<Vec<u8>>>,
 {
-    struct CheckProjectPackage<F> {
-        manifest: String,
-        files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
-        read_error: RefCell<Option<io::Error>>,
-        read_project_file: F,
-        atlas_paths: RefCell<BTreeMap<String, String>>,
-    }
-    impl<F: Fn(&str) -> io::Result<Option<Vec<u8>>>> PackageFs for CheckProjectPackage<F> {
-        fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
-            let prefix = format!("{dir}/");
-            let mut entries: Vec<_> = crate::kit::FILES
-                .iter()
-                .map(|(path, _)| *path)
-                .chain([MANIFEST_PATH])
-                .filter_map(|path| path.strip_prefix(&prefix)?.split('/').next())
-                .map(str::to_owned)
-                .collect();
-            entries.sort_unstable();
-            entries.dedup();
-            (!entries.is_empty()).then_some(entries)
-        }
-        fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
-            if path == MANIFEST_PATH {
-                return Some(self.manifest.as_bytes().to_vec());
-            }
-            let project_path = if is_document(path) {
-                path.strip_prefix("project/src/")
-            } else {
-                path.strip_prefix("project/")
-            };
-            let key = AssetSourcePath::new(project_path.unwrap_or(path)).ok()?;
-            let mut files = self.files.borrow_mut();
-            if let Some(existing) = files.get(&key) {
-                return Some(existing.to_vec());
-            }
-            if files.len() >= MAX_FRET_DOCUMENT_FILES {
-                return None;
-            }
-            let loaded = if let Some(rel) = project_path {
-                if rel.starts_with("@fret_ui/") || rel.ends_with("fret.lock") {
-                    return None;
-                }
-                match (self.read_project_file)(rel) {
-                    Ok(Some(mut raw)) => {
-                        if is_document(rel) && raw.contains(&b'\r') {
-                            raw = String::from_utf8_lossy(&raw)
-                                .replace("\r\n", "\n")
-                                .into_bytes();
-                        }
-                        raw
-                    }
-                    Ok(None) => return None,
-                    Err(error) => {
-                        if error.kind() != io::ErrorKind::NotFound {
-                            self.read_error.borrow_mut().replace(error);
-                        }
-                        return None;
-                    }
-                }
-            } else {
-                let index = crate::kit::FILES
-                    .binary_search_by_key(&path, |(name, _)| *name)
-                    .ok()?;
-                crate::kit::FILES[index].1.to_vec()
-            };
-            if loaded.len() + files.values().map(|file| file.len()).sum::<usize>()
-                > MAX_FRET_PRODUCT_BYTES
-            {
-                return None;
-            }
-            files.insert(key, Arc::from(loaded.as_slice()));
-            Some(loaded)
-        }
-        fn asset_image_extent(&self, path: &str) -> Option<(u32, u32)> {
-            let uri = path.strip_prefix("project/")?;
-            let mut candidates = atlas_uris(uri).peekable();
-            while let Some((descriptor, sprite)) = candidates.next() {
-                let json = match (self.read_project_file)(descriptor) {
-                    Ok(Some(json)) => json,
-                    Ok(None) if candidates.peek().is_some() => continue,
-                    Ok(None) => return None,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::NotFound
-                            && candidates.peek().is_some() =>
-                    {
-                        continue;
-                    }
-                    Err(error) => {
-                        if error.kind() != io::ErrorKind::NotFound {
-                            self.read_error.borrow_mut().replace(error);
-                        }
-                        return None;
-                    }
-                };
-                if let Ok(extent) = atlas_sprite_extent(descriptor, sprite, &json) {
-                    self.atlas_paths
-                        .borrow_mut()
-                        .insert(uri.into(), descriptor.into());
-                    return Some(extent);
-                }
-            }
-            None
-        }
-    }
-
     let normalized_entry = AssetSourcePath::new(entry_path)
         .map(|p| p.as_str().to_owned())
         .unwrap_or_else(|_| entry_path.replace('\\', "/"));
-    let mut initial = BTreeMap::new();
-    if let Some(bytes) = bytes
-        && let Ok(key) = AssetSourcePath::new(&normalized_entry)
-    {
-        let bytes: Arc<[u8]> = if bytes.contains(&b'\r') {
-            String::from_utf8_lossy(bytes)
-                .replace("\r\n", "\n")
-                .into_bytes()
-                .into()
-        } else {
-            bytes.into()
-        };
-        initial.insert(key, bytes);
-    }
-    let pkg = CheckProjectPackage {
-        manifest: project_manifest(&normalized_entry),
-        files: RefCell::new(initial),
-        atlas_paths: RefCell::default(),
-        read_error: RefCell::new(None),
-        read_project_file,
-    };
+    let pkg = ProjectPackage::new(
+        &normalized_entry,
+        bytes,
+        |path, _| match read_project_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result,
+        },
+    );
     let compiled =
         compile_package_with_contracts(&pkg, PROJECT_ROOT, None, &CompileOptions::default());
-    let files = pkg.files.borrow();
-    let diagnostics = convert_fret_diagnostics(&compiled, |path| {
-        let candidate = path
-            .strip_prefix("project/src/")
-            .or_else(|| path.strip_prefix("src/"))
-            .unwrap_or(path);
-        let key = AssetSourcePath::new(candidate).ok()?;
-        let raw = files.get(&key)?;
-        std::str::from_utf8(raw).ok().map(str::to_owned)
-    });
-    drop(files);
+    let diagnostics = pkg.diagnostics(&compiled);
     (
         finish(&pkg, &compiled, &pkg.files, &pkg.atlas_paths.borrow()),
         diagnostics,
@@ -449,13 +323,9 @@ impl AssetImporter for DocumentImporter {
                 "@fret_ui/ is reserved for Fret kit packages",
             ));
         }
-        let package = ProjectPackage {
-            source: &source,
-            manifest: project_manifest(entry.as_str()),
-            files: RefCell::new(BTreeMap::from([(entry.clone(), Arc::from(bytes))])),
-            atlas_paths: RefCell::default(),
-            read_error: RefCell::new(None),
-        };
+        let package = ProjectPackage::new(entry.as_str(), Some(bytes), |path, limit| {
+            source.read_path(path, limit).map(Some)
+        });
         let compiled = compile_package_with_contracts(
             &package,
             PROJECT_ROOT,
@@ -467,14 +337,7 @@ impl AssetImporter for DocumentImporter {
             .iter()
             .any(|d| d.severity == Severity::Error)
         {
-            let files = package.files.borrow();
-            let diagnostics = convert_fret_diagnostics(&compiled, |path| {
-                let candidate = path.strip_prefix("src/").unwrap_or(path);
-                let key = AssetSourcePath::new(candidate).ok()?;
-                let bytes = files.get(&key)?;
-                std::str::from_utf8(bytes).ok().map(str::to_owned)
-            });
-            drop(files);
+            let diagnostics = package.diagnostics(&compiled);
             return Err(ImportError::adapter(FretCompileDiagnosticsError {
                 diagnostics,
                 read_source: package.read_error.into_inner(),
@@ -586,15 +449,46 @@ fn host_bindings(
     })
 }
 
-struct ProjectPackage<'a> {
-    source: &'a ImportDependencyIo,
+struct ProjectPackage<F> {
+    read: F,
     manifest: String,
-    files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
+    files: RefCell<PackageFiles>,
     atlas_paths: RefCell<BTreeMap<String, String>>,
     read_error: RefCell<Option<io::Error>>,
 }
 
-impl PackageFs for ProjectPackage<'_> {
+impl<F: Fn(&str, usize) -> io::Result<Option<Vec<u8>>>> ProjectPackage<F> {
+    fn diagnostics(&self, compiled: &CompileOutput) -> Vec<FretDiagnosticEntry> {
+        let files = self.files.borrow();
+        convert_fret_diagnostics(compiled, |path| {
+            let candidate = path
+                .strip_prefix("project/src/")
+                .or_else(|| path.strip_prefix("src/"))
+                .unwrap_or(path);
+            let key = AssetSourcePath::new(candidate).ok()?;
+            let raw = files.get(&key)?;
+            std::str::from_utf8(raw).ok().map(str::to_owned)
+        })
+    }
+
+    fn new(entry: &str, bytes: Option<&[u8]>, read: F) -> Self {
+        let mut files = PackageFiles::new();
+        if let Some(bytes) = bytes
+            && let Ok(key) = AssetSourcePath::new(entry)
+        {
+            files.insert(key, document_bytes(bytes));
+        }
+        Self {
+            read,
+            manifest: project_manifest(entry),
+            files: RefCell::new(files),
+            atlas_paths: RefCell::default(),
+            read_error: RefCell::default(),
+        }
+    }
+}
+
+impl<F: Fn(&str, usize) -> io::Result<Option<Vec<u8>>>> PackageFs for ProjectPackage<F> {
     fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
         let prefix = format!("{dir}/");
         let mut entries: Vec<_> = crate::kit::FILES
@@ -615,7 +509,8 @@ impl PackageFs for ProjectPackage<'_> {
         }
         // Only source modules are placed in the package's `src/` tree. Asset references
         // and dependency tracking use the project's original asset-root paths.
-        let project_path = if is_document(path) {
+        let document = is_document(path);
+        let project_path = if document {
             path.strip_prefix("project/src/")
         } else {
             path.strip_prefix("project/")
@@ -632,8 +527,14 @@ impl PackageFs for ProjectPackage<'_> {
             if path.starts_with("@fret_ui/") || path.ends_with("fret.lock") {
                 return None;
             }
-            match self.read_project(path) {
-                Ok(bytes) => bytes,
+            let limit = if document {
+                MAX_FRET_DOCUMENT_BYTES
+            } else {
+                MAX_FRET_PRODUCT_BYTES
+            };
+            match (self.read)(path, limit) {
+                Ok(Some(bytes)) if document => document_bytes(&bytes),
+                Ok(bytes) => Arc::from(bytes?),
                 Err(error) => {
                     self.read_error.borrow_mut().replace(error);
                     return None;
@@ -643,23 +544,24 @@ impl PackageFs for ProjectPackage<'_> {
             let index = crate::kit::FILES
                 .binary_search_by_key(&path, |(name, _)| *name)
                 .ok()?;
-            crate::kit::FILES[index].1.to_vec()
+            Arc::from(crate::kit::FILES[index].1)
         };
         if bytes.len() + files.values().map(|file| file.len()).sum::<usize>()
             > MAX_FRET_PRODUCT_BYTES
         {
             return None;
         }
-        files.insert(key, Arc::from(bytes.as_slice()));
-        Some(bytes)
+        files.insert(key, Arc::clone(&bytes));
+        Some(bytes.to_vec())
     }
 
     fn asset_image_extent(&self, path: &str) -> Option<(u32, u32)> {
         let uri = path.strip_prefix("project/")?;
         let mut candidates = atlas_uris(uri).peekable();
         while let Some((descriptor, sprite)) = candidates.next() {
-            let json = match self.source.read_path(descriptor, MAX_FRET_DOCUMENT_BYTES) {
-                Ok(json) => json,
+            let json = match (self.read)(descriptor, MAX_FRET_DOCUMENT_BYTES) {
+                Ok(Some(json)) => json,
+                Ok(None) => continue,
                 // A directory can have the descriptor suffix. Try the next path boundary.
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound && candidates.peek().is_some() =>
@@ -702,17 +604,6 @@ fn atlas_sprite_extent(descriptor: &str, sprite: &str, json: &[u8]) -> io::Resul
     };
     let [width, height] = region.source_size;
     Ok((width, height))
-}
-
-impl ProjectPackage<'_> {
-    fn read_project(&self, path: &str) -> io::Result<Vec<u8>> {
-        let limit = if is_document(path) {
-            MAX_FRET_DOCUMENT_BYTES
-        } else {
-            MAX_FRET_PRODUCT_BYTES
-        };
-        self.source.read_path(path, limit)
-    }
 }
 
 fn atlas_uris(path: &str) -> impl Iterator<Item = (&str, &str)> {
