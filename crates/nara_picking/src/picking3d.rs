@@ -7,11 +7,15 @@ use nara_app::{
 use nara_core::{Ray3d, Vec3};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, MessageWriter, Query, Res, ResMut, Resource,
-    SystemParam, bevy_ecs::entity::Entities,
+    SystemParam,
+    bevy_ecs::{
+        entity::Entities,
+        system::{ParamBuilder, SystemParamBuilder},
+    },
 };
 use nara_input::{INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet, InputWindowEvent};
 #[cfg(feature = "physics-3d")]
-use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
+use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d, RayHit3d};
 use nara_render_data::RenderLayers;
 use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d, RenderPresentationStamp, WorldPointer,
@@ -19,7 +23,7 @@ use nara_render_frame::{
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
 #[cfg(feature = "physics-3d")]
-use nara_scene::{EntityIdentity, EntityOrderKey, spatial::InheritedVisibility};
+use nara_scene::spatial::InheritedVisibility;
 use nara_scene::{
     WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
     spatial::OriginRebaseHandlerSet,
@@ -120,7 +124,10 @@ impl Default for RayPick3d {
 }
 
 /// Direct 3D scene queries for tools and hosts that supply their own rays.
+/// Register custom disabling components before initializing the query. In such worlds
+/// the default system parameter shares a per-world parent index for disabled ancestors.
 #[derive(SystemParam)]
+#[system_param(builder)]
 pub struct RayPickQuery3d<'w, 's> {
     submitted: Option<Res<'w, nara_render_data_3d::PresentedSpriteQuads<RenderPresentationStamp>>>,
     sprites: Option<Res<'w, nara_render_data_3d::Sprite3dPickSnapshot>>,
@@ -137,7 +144,6 @@ pub struct RayPickQuery3d<'w, 's> {
         (
             Option<&'static InheritedVisibility>,
             Option<&'static RenderLayers>,
-            Option<&'static EntityIdentity>,
         ),
     >,
 }
@@ -151,9 +157,40 @@ struct PresentedSceneView<'a> {
     shift: PresentationShift<'a>,
 }
 
+// Round only after the large presentation coordinate and the shift cancel.
+fn shifted_point(ray: Ray3d, distance: f64, shift: [f64; 3]) -> Vec3 {
+    let point = ray.origin().as_dvec3() + ray.direction().as_dvec3() * distance;
+    Vec3::from_array(origin::add(point.to_array(), shift).map(|axis| axis as f32))
+}
+
+#[cfg(feature = "physics-3d")]
+fn merge_collider_hits(
+    physics: &PhysicsWorld3d,
+    hits: impl IntoIterator<Item = RayHit3d>,
+) -> Option<RayHit3d> {
+    hits.into_iter()
+        .min_by(|a, b| physics.compare_ray_hits(a, b))
+}
+
 impl RayPickQuery3d<'_, '_> {
+    fn builder() -> impl SystemParamBuilder<RayPickQuery3d<'static, 'static>> + Send + Sync {
+        RayPickQuery3dBuilder {
+            submitted: ParamBuilder,
+            sprites: ParamBuilder,
+            meshes: MeshPicker::builder(),
+            pointer: ParamBuilder,
+            origin: ParamBuilder,
+            history: ParamBuilder,
+            #[cfg(feature = "physics-3d")]
+            physics: ParamBuilder,
+            #[cfg(feature = "physics-3d")]
+            colliders: ParamBuilder,
+        }
+    }
+
     /// Finds the closest allowed collider, mesh or alpha-tested sprite. Tied sprites prefer the largest
-    /// sort key. Remaining equal distances prefer the first entity
+    /// sort key. Collider ties use the physics world's support normal and committed order.
+    /// Remaining equal distances prefer the first entity
     /// in entity order, then the collider when both hits belong to that entity. Tied
     /// instances on the same host prefer the lowest visible record index.
     #[must_use]
@@ -335,9 +372,14 @@ impl RayPickQuery3d<'_, '_> {
                 {
                     return None;
                 }
-                let live = self.meshes.live_ray(quad.entity, ray, presented)?;
                 let hit = batch.intersect(index, ray, limit)?;
-                Some((hit, live))
+                let point = if let Some(view) = presented {
+                    let shift = view.shift.for_entity(quad.entity, &self.meshes.origins);
+                    shifted_point(ray, f64::from(hit.distance), shift)
+                } else {
+                    hit.point
+                };
+                point.is_finite().then_some((hit, point))
             })
             .min_by(|(a, _), (b, _)| {
                 a.distance
@@ -345,11 +387,11 @@ impl RayPickQuery3d<'_, '_> {
                     .then_with(|| b.sort_key.total_cmp(&a.sort_key))
                     .then_with(|| a.entity.cmp(&b.entity))
             })
-            .map(|(hit, live)| RayPickHit3d {
+            .map(|(hit, point)| RayPickHit3d {
                 entity: hit.entity,
                 instance_index: None,
                 instance_revision: None,
-                point: live.point_at(hit.distance),
+                point,
                 normal: hit.normal,
                 distance: hit.distance,
             })
@@ -426,7 +468,7 @@ impl RayPickQuery3d<'_, '_> {
                     |entity| {
                         self.colliders
                             .get(entity)
-                            .is_ok_and(|(visibility, collider_layers, _)| {
+                            .is_ok_and(|(visibility, collider_layers)| {
                                 visibility.is_none_or(|visibility| visibility.get())
                                     && entity_shift(entity) == shift
                                     && layers.is_none_or(|view| {
@@ -445,23 +487,10 @@ impl RayPickQuery3d<'_, '_> {
             shifts.extend(view.shift.exceptions().map(entity_shift));
             shifts.sort_unstable_by_key(|shift| shift.map(|axis| (axis + 0.0).to_bits()));
             shifts.dedup();
-            let key = |entity| {
-                EntityOrderKey::new(
-                    entity,
-                    self.colliders
-                        .get(entity)
-                        .ok()
-                        .and_then(|(_, _, identity)| identity),
-                )
-            };
-            shifts
+            let hits = shifts
                 .into_iter()
-                .filter_map(|shift| cast(view.ray.ray_in_world_origin(shift, [0.0; 3])?, shift))
-                .min_by(|a, b| {
-                    (a.distance + 0.0)
-                        .total_cmp(&(b.distance + 0.0))
-                        .then_with(|| key(a.entity).cmp(&key(b.entity)))
-                })
+                .filter_map(|shift| cast(view.ray.ray_in_world_origin(shift, [0.0; 3])?, shift));
+            merge_collider_hits(physics, hits)
         } else {
             cast(ray, [0.0; 3])
         }?;
@@ -499,6 +528,28 @@ impl Plugin for RayPick3dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         origin::install(app)?;
+        let query = || {
+            (
+                ParamBuilder,
+                ParamBuilder,
+                PresentedScene::builder(),
+                ParamBuilder,
+                ParamBuilder,
+            )
+                .build_system(query_world_pointer)
+        };
+        let dispatch = || {
+            (
+                ParamBuilder,
+                ParamBuilder,
+                PresentedScene::builder(),
+                ParamBuilder,
+                ParamBuilder,
+                ParamBuilder,
+                ParamBuilder,
+            )
+                .build_system(dispatch_scene_picks)
+        };
         app.init_resource::<PresentedMeshes3d>()?
             .init_resource::<WorldPointerHits3d>()?
             .init_resource::<PickWindows3d>()?
@@ -517,16 +568,16 @@ impl Plugin for RayPick3dPlugin {
                     capture_window_focus
                         .before(FrameIngress)
                         .before(InputSet::ProjectInput),
-                    query_world_pointer.in_set(InputSet::QueryWorldPointer),
-                    dispatch_scene_picks.in_set(InputSet::PickWorld),
+                    query().in_set(InputSet::QueryWorldPointer),
+                    dispatch().in_set(InputSet::PickWorld),
                 ),
             )?
             .add_systems(
                 FrameIntent,
                 (
                     capture_window_focus.before(InputSet::ProjectInput),
-                    query_world_pointer.in_set(InputSet::QueryWorldPointer),
-                    dispatch_scene_picks.in_set(InputSet::PickWorld),
+                    query().in_set(InputSet::QueryWorldPointer),
+                    dispatch().in_set(InputSet::PickWorld),
                 ),
             )?;
         Ok(())
@@ -673,6 +724,7 @@ fn capture_window_focus(
 }
 
 #[derive(SystemParam)]
+#[system_param(builder)]
 struct PresentedScene<'w, 's> {
     cameras: Query<
         'w,
@@ -687,6 +739,14 @@ struct PresentedScene<'w, 's> {
 }
 
 impl PresentedScene<'_, '_> {
+    fn builder() -> impl SystemParamBuilder<PresentedScene<'static, 'static>> + Send + Sync {
+        PresentedSceneBuilder {
+            cameras: ParamBuilder,
+            panels: ParamBuilder,
+            query: RayPickQuery3d::builder(),
+        }
+    }
+
     fn camera(&self, entity: Entity) -> Option<RayPick3d> {
         let (options, camera) = self.cameras.get(entity).ok()?;
         // Manual views may have a producer without a physical camera.

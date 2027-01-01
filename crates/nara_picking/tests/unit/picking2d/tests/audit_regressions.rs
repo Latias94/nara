@@ -871,3 +871,162 @@ fn manual_submission_freezes_sparse_occupancy_until_the_next_stamp() {
         assert_eq!(pick(&app), expected);
     }
 }
+
+#[test]
+fn custom_disabled_relay_preserves_ancestor_clipping() {
+    let (mut app, window) = app(Vec2::ZERO);
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<HiddenRelay>();
+    let root = world
+        .spawn((
+            Transform::IDENTITY,
+            ClipMask2d {
+                size: Vec2::splat(4.),
+                inverted: true,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let relay = world.spawn((ChildOf(root), HiddenRelay)).id();
+    world.spawn((ChildOf(relay), sprite(), Pickable2d));
+    let packet = capture(&mut app, &window);
+    publish(&mut app, &packet);
+    assert_eq!(
+        pick_2d(app.world(), Vec2::ZERO, RenderLayers::DEFAULT),
+        None
+    );
+    assert_eq!(click(&mut app), None);
+}
+
+#[cfg(feature = "physics-2d")]
+#[test]
+fn stale_fixed_colliders_obey_current_disabling_filters_and_generations() {
+    use nara_physics2d::{Collider2d, Physics2dPlugin};
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, Physics2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<HiddenRelay>();
+    let entity = world
+        .spawn((Collider2d::circle(1.), Transform::IDENTITY))
+        .id();
+    app.step_fixed(Duration::from_millis(20)).unwrap();
+    let world = app.world_mut().unwrap();
+    let query = RayPickQuery2d {
+        world_position: Vec2::ZERO,
+        layers: RenderLayers::DEFAULT,
+    };
+    let cast = |world: &World| query.cast_colliders(world, Default::default());
+    assert_eq!(cast(world), Some(entity));
+    world.entity_mut(entity).insert(HiddenRelay);
+    assert_eq!(cast(world), None);
+    world
+        .entity_mut(entity)
+        .remove::<HiddenRelay>()
+        .insert(Disabled);
+    assert_eq!(cast(world), None);
+    world.despawn(entity);
+    let replacement = world.spawn_empty().id();
+    assert_ne!(entity, replacement);
+    assert_eq!(cast(world), None);
+}
+
+#[test]
+fn manual_capture_excludes_tiles_disabled_by_filters_registered_after_plugin_build() {
+    use nara_render_frame::SpritePickPosition2d;
+    let (mut app, _) = app(Vec2::ONE);
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<HiddenRelay>();
+    let tile = world
+        .spawn((
+            HiddenRelay,
+            Pickable2d,
+            GlobalTransform::IDENTITY,
+            PickTileLayer2d::new(Vec2::splat(4.), 1, 1, 0, vec![1]),
+        ))
+        .id();
+    let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
+    let view = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: world.spawn_empty().id(),
+        target: RenderTarget::PrimaryWindow,
+        view_layers: RenderLayers::DEFAULT.mask(),
+        viewport,
+        order: 0,
+        mapping: mapping_2d(Vec2::ONE, viewport).into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    };
+    let freeze = |world: &World| {
+        let frame = presented::FlatFrame::new(view, false);
+        frame.observe(world);
+        frame
+    };
+    let hidden = freeze(world);
+    world.entity_mut(tile).remove::<HiddenRelay>();
+    let pick = |frame: &presented::FlatFrame| {
+        frame
+            .pick(
+                None,
+                SpritePickPosition2d::Raster(CENTER),
+                Pick2dPolicy::default(),
+                None,
+                |_| true,
+            )
+            .map(|h| h.entity)
+    };
+    assert_eq!(pick(&freeze(world)), Some(tile));
+    assert_eq!(pick(&hidden), None);
+}
+
+#[test]
+fn custom_disabled_relay_preserves_draw_order_for_live_and_frozen_tiles() {
+    use nara_render_frame::frame::PresentationEpoch;
+    use std::{num::NonZeroU64, sync::Arc};
+    let (mut app, window) = app(Vec2::ONE);
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<HiddenRelay>();
+    let order = |sub_order| RenderOrder2d {
+        sub_order,
+        ..Default::default()
+    };
+    let tile = || {
+        (
+            PickTileLayer2d::new(Vec2::splat(4.), 1, 1, 0, vec![1]),
+            Transform::IDENTITY,
+            Pickable2d,
+        )
+    };
+    let group = world.spawn(order(2.)).id();
+    let relay = world.spawn((HiddenRelay, ChildOf(group))).id();
+    let child = world.spawn((ChildOf(relay), tile())).id();
+    let other = world.spawn((tile(), order(1.))).id();
+    let mut packet = capture(&mut app, &window);
+    publish(&mut app, &packet);
+    assert_eq!(
+        pick_2d(app.world(), Vec2::ONE, RenderLayers::DEFAULT),
+        Some(child)
+    );
+    assert_eq!(click(&mut app).unwrap().entity, child);
+    let live = Arc::default();
+    packet.set_submission(
+        NonZeroU64::MIN,
+        PresentationEpoch::new(Arc::downgrade(&live)),
+    );
+    publish(&mut app, &packet);
+    let pick = |app: &App| {
+        RayPickQuery2d::pick_presented_pointer(
+            app.world(),
+            packet.presentation_target(),
+            packet.presentation_stamp(),
+            packet.views()[0].id,
+            CENTER,
+        )
+        .map(|h| h.entity)
+    };
+    assert_eq!(pick(&app), Some(child));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(child)
+        .insert(HiddenRelay);
+    assert_eq!(pick(&app), Some(other));
+    assert_eq!(click(&mut app).unwrap().entity, other);
+}

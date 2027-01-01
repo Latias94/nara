@@ -17,7 +17,17 @@ use nara_window::{Window, WindowResolution};
 
 use nara_render_2d::sprite::Sprite;
 
+use super::coverage::mask_contains_point;
 use super::*;
+use nara_asset::{
+    TextureRef, TileGridProjection2d,
+    image::{ImageAsset, ImageFormat},
+};
+use nara_ecs::With;
+use nara_render_2d::sprite::PainterHierarchyIndex;
+use nara_render_data::ClipMask2d;
+use nara_render_frame::PresentedSpritePicks2d;
+use nara_scene::spatial::{ChildOf, GlobalRenderOrder2d, GlobalTransform, RenderOrder2d};
 
 #[path = "tests/audit_regressions.rs"]
 mod audit_regressions;
