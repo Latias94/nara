@@ -140,11 +140,20 @@ impl DevSession {
         client: &str,
         cancel: impl Fn() -> bool,
     ) -> Result<Self, DevSessionError> {
+        Self::spawn_guarded(spec, client, cancel, None)
+    }
+
+    pub(crate) fn spawn_guarded(
+        spec: DevSessionSpec,
+        client: &str,
+        cancel: impl Fn() -> bool,
+        guard: Option<Box<dyn Send>>,
+    ) -> Result<Self, DevSessionError> {
         let deadline = deadline_after(spec.startup_timeout)?;
         if cancel() {
             return Err(DevSessionError::Cancelled);
         }
-        Self::spawn_process(spec)?.acquire_until(client, deadline, cancel)
+        Self::spawn_generation(spec, guard)?.acquire_until(client, deadline, cancel)
     }
 
     pub fn spawn(spec: DevSessionSpec) -> Result<Self, DevSessionError> {
@@ -157,7 +166,7 @@ impl DevSession {
 
     fn spawn_generation(
         spec: DevSessionSpec,
-        generation: Option<rebuild::Generation>,
+        guard: Option<Box<dyn Send>>,
     ) -> Result<PendingSession, DevSessionError> {
         if spec.startup_timeout.is_zero() {
             return Err(DevSessionError::InvalidSpec(
@@ -185,18 +194,29 @@ impl DevSession {
             (DEV_CHANNEL_ADDR_ENV, OsStr::new(&address)),
             (DEV_LAUNCH_CONFIG_ENV, OsStr::new(&launch)),
         ]);
-        let process = SupervisedProcess::spawn_with_stdin(
-            &spec.working_dir,
-            &spec.executable,
-            &spec.args,
-            &environment,
-            |pipe| match channel.write_bootstrap(pipe) {
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-                result => result,
+        let mut bootstrap = Ok(());
+        let process = ProcessPump::start(
+            || {
+                SupervisedProcess::spawn_with_stdin(
+                    &spec.working_dir,
+                    &spec.executable,
+                    &spec.args,
+                    &environment,
+                    |pipe| {
+                        // Transfer the group to the pump even if bootstrap fails.
+                        bootstrap = match channel.write_bootstrap(pipe) {
+                            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                            result => result,
+                        };
+                        Ok(())
+                    },
+                )
             },
+            guard,
         )?;
+        bootstrap?;
         let session = Self {
-            process: Some(ProcessPump::start(process, generation)?),
+            process: Some(process),
             exit: None,
             outcome_unknown: false,
             pending_lease: None,
@@ -406,8 +426,18 @@ impl DevSession {
 
     /// Requests a runtime close, then tears down the process tree if the game does not exit.
     pub fn stop(&mut self) -> Result<DevSessionStop, DevSessionError> {
+        self.stop_with_reap_budget(pump::STOP_BUDGET)
+    }
+
+    fn stop_with_reap_budget(
+        &mut self,
+        budget: Duration,
+    ) -> Result<DevSessionStop, DevSessionError> {
         if self.process.is_none() || self.poll_process()?.is_some() {
             return Ok(DevSessionStop::AlreadyStopped);
+        }
+        if self.process.as_ref().is_some_and(ProcessPump::stopping) {
+            return self.force_stop(budget);
         }
         let started = Instant::now();
         let reconciled = self.reconcile_lease(STOP_TIMEOUT).is_ok();
@@ -447,11 +477,21 @@ impl DevSession {
                 }
             }
         }
-        if let Some(process) = self.process.take() {
-            self.exit = Some(process.stop()?);
-        }
-        self.lease_id = None;
+        self.force_stop(budget)
+    }
+
+    fn force_stop(&mut self, budget: Duration) -> Result<DevSessionStop, DevSessionError> {
+        let process = self.process.as_mut().ok_or(DevSessionError::Closed)?;
+        let status = process.stop(budget)?;
+        self.record_exit(status);
         Ok(DevSessionStop::Forced)
+    }
+
+    fn record_exit(&mut self, status: ExitStatus) {
+        self.exit = Some(status);
+        self.process = None;
+        self.lease_id = None;
+        self.pending_lease = None;
     }
 
     // Serialize lease transitions even across a timeout. Readiness queries may also consume
@@ -538,7 +578,7 @@ impl DevSession {
         cancel: impl Fn() -> bool,
         mut receive: impl FnMut(&mut Self, u64) -> Result<Option<T>, DevSessionError>,
     ) -> Result<T, DevSessionError> {
-        if self.process.is_none() {
+        if self.process.as_ref().is_none_or(ProcessPump::stopping) {
             return Err(DevSessionError::Closed);
         }
         let mut submitted = None;
@@ -661,14 +701,10 @@ impl DevSession {
     }
 
     fn poll_process(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self
-            .process
-            .as_ref()
-            .is_some_and(|process| process.finished())
+        if let Some(process) = &self.process
+            && let Some(status) = process.poll()?
         {
-            self.lease_id = None;
-            self.pending_lease = None;
-            self.exit = self.process.take().map(ProcessPump::stop).transpose()?;
+            self.record_exit(status);
         }
         Ok(self.exit)
     }

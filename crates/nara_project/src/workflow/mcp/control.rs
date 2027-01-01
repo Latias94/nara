@@ -4,6 +4,8 @@ mod lifecycle;
 mod runtime;
 pub(super) use runtime::execute_game_rpc;
 use runtime::{execute_rpc, launch, pause_game, session_error};
+#[cfg(test)]
+use std::thread;
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -13,7 +15,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -27,8 +28,10 @@ use super::{
 };
 use crate::dev_session::rebuild::CleanupGuard;
 use crate::workflow::{
-    CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
-    events::DEFAULT_EVENT_SPOOL_CAPACITY, join_until, ops::BackgroundOpStatus,
+    CargoPackage, Completion, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError,
+    DevSessionSpec,
+    events::DEFAULT_EVENT_SPOOL_CAPACITY,
+    ops::{BackgroundOpStatus, ManagerError},
 };
 use nara_cook::{
     cargo::{BuildRequest, build_interruptible},
@@ -40,8 +43,8 @@ pub(super) struct Managed {
     generation: Generation,
     session_gen: u64,
     editor_status: Option<(Instant, Value)>,
-    editor_poll: Option<thread::JoinHandle<Value>>,
-    runtime_poll: Option<thread::JoinHandle<(u64, u64, Option<bool>)>>,
+    editor_poll: Option<Completion<Value>>,
+    runtime_poll: Option<Completion<(u64, u64, Option<bool>)>>,
     retiring: Arc<AtomicUsize>,
     retirement_failed: Arc<AtomicBool>,
     shutdown_started: bool,
@@ -344,6 +347,10 @@ impl<'a> Session<'a> {
                 result.execution.map(|execution| *execution),
             )
         });
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => return operation_fault(error),
+        };
         if status.state == crate::workflow::ops::BackgroundOpState::Failed {
             return ToolOutput::error(
                 "nara.mcp.report_unavailable",
@@ -399,7 +406,9 @@ impl<'a> Session<'a> {
             SessionOp::Status => {
                 self.accept_game();
                 self.refresh_status();
-                let operations = self.ops.list_ops();
+                let Ok(operations) = self.ops.list_ops() else {
+                    return operation_fault(ManagerError::Unavailable);
+                };
                 let stopping = self.stopping();
                 let operations = operations
                     .into_iter()
@@ -441,14 +450,17 @@ impl<'a> Session<'a> {
                 let mut interrupted = false;
                 let cancelled = match args.op_id.as_deref() {
                     Some(id) => match self.ops.cancel(id) {
-                        Some((status, changed)) => {
+                        Ok(Some((status, changed))) => {
                             interrupted = changed && self.managed.cancel_op(id);
                             vec![status]
                         }
-                        None => return ToolOutput::invalid("Unknown op_id"),
+                        Ok(None) => return ToolOutput::invalid("Unknown op_id"),
+                        Err(error) => return operation_fault(error),
                     },
                     None => {
-                        let cancelled = self.ops.cancel_all();
+                        let Ok(cancelled) = self.ops.cancel_all() else {
+                            return operation_fault(ManagerError::Unavailable);
+                        };
                         for status in &cancelled {
                             interrupted |= self.managed.cancel_op(&status.op_id);
                         }
@@ -465,7 +477,11 @@ impl<'a> Session<'a> {
                 self.stopped_through = self.ingress;
                 self.accept_game();
                 let cancelled = self.ops.cancel_all();
-                self.stop_current().unwrap_or_else(|| ToolOutput::report(
+                let stopped = self.stop_current();
+                let Ok(cancelled) = cancelled else {
+                    return operation_fault(ManagerError::Unavailable);
+                };
+                stopped.unwrap_or_else(|| ToolOutput::report(
                     &json!({"state": if self.stopping() {"stopping"} else {"inactive"}, "ops": cancelled}), &[]))
             }
             SessionOp::Start | SessionOp::Restart | SessionOp::Rebuild => {
@@ -612,32 +628,45 @@ impl Session<'_> {
         }
         self.managed.shutdown_started = true;
         self.shutdown.store(true, Ordering::Release);
-        self.ops.cancel_all();
+        let mut registry_faulted = self.ops.cancel_all().is_err();
         self.stop_current();
         let mut clean = true;
         if let Some(job) = active {
             job.cancelled.store(true, Ordering::Release);
-            clean &= join_until(job.handle, deadline).is_ok();
-            // A late send after timeout is dropped on the worker, which still owns the game.
-            if let Ok(super::InFlightResult::Game(_, _, Some(game))) = job.done.try_recv() {
-                self.retire(*game);
+            // After timeout the worker still owns the game and drops any late result.
+            match job.done.wait_until(deadline) {
+                Ok(super::InFlightResult::Game(_, _, Some(game))) => {
+                    self.retire(*game);
+                }
+                Ok(_) => (),
+                Err(_) => clean = false,
             }
-            drop(job.done);
         }
         if let Some(handle) = self.managed.editor_poll.take() {
-            clean &= join_until(handle, deadline).is_ok();
+            clean &= handle.wait_until(deadline).is_ok();
         }
         if let Some(handle) = self.managed.runtime_poll.take() {
-            clean &= join_until(handle, deadline).is_ok();
+            clean &= handle.wait_until(deadline).is_ok();
         }
-        clean &= self
+        match self
             .ops
-            .wait_all(deadline.saturating_duration_since(Instant::now()));
+            .wait_all(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(done) => clean &= done,
+            Err(_) => registry_faulted = true,
+        }
         self.accept_game();
         self.stop_current();
-        clean &= self
+        match self
             .ops
-            .wait_all(deadline.saturating_duration_since(Instant::now()));
+            .wait_all(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(done) => clean &= done,
+            Err(_) => registry_faulted = true,
+        }
+        if registry_faulted {
+            return Err(io::Error::other(ManagerError::Unavailable));
+        }
         if !clean || Instant::now() > deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -657,6 +686,15 @@ impl Drop for Session<'_> {
             let _ = self.shutdown_until(None, Instant::now() + super::SHUTDOWN_TIMEOUT);
         }
     }
+}
+
+fn operation_fault(error: ManagerError) -> ToolOutput {
+    let mut out = ToolOutput::error("nara.mcp.operations_unavailable", error.to_string());
+    if error == ManagerError::TrackingLost {
+        out.value["outcome_unknown"] = json!(true);
+        out = out.executed(crate::workflow::operation::Execution::unknown());
+    }
+    out
 }
 
 struct Worker(Arc<AtomicUsize>);

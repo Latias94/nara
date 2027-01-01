@@ -49,11 +49,14 @@ struct SpoolState {
     pending_snapshot: Option<PathBuf>,
     #[cfg(test)]
     fail_directory_sync: bool,
+    #[cfg(test)]
+    after_admission: Option<Box<dyn FnOnce() + Send>>,
     fallback: VecDeque<EventRecord>,
     history: VecDeque<EventRecord>,
     ring: VecDeque<EventRecord>,
     file_path: Option<PathBuf>,
     read_only: bool,
+    needs_high_water: bool,
     file_bytes: u64,
     header: Vec<u8>,
     lock_timeout: Duration,
@@ -260,13 +263,26 @@ impl EventSpool {
             return;
         }
         state.dropped_count = state.dropped_count.saturating_add(drops);
+        #[cfg(test)]
+        let after_admission = state.after_admission.take();
         drop(state);
-        for record in records {
+        #[cfg(test)]
+        if let Some(hook) = after_admission {
+            hook();
+        }
+        // Batch losses have already been charged. Recheck admission after budgeting.
+        for i in 0..records.len() {
+            let record = &mut records[i];
             // Budget the widest possible cursor before taking the cache mutex.
             // Pending snapshot cursors can grow when history is reconciled.
             record.seq = u64::MAX;
             let valid = enforce_serialized_budget(record).is_ok();
             let mut state = self.state();
+            if state.read_only {
+                drop(state);
+                self.fallback_batch(&mut records[i..], 0);
+                return;
+            }
             if !valid || state.next_seq == u64::MAX {
                 record.seq = 0;
                 state.persistence_drops = state.persistence_drops.saturating_add(1);
@@ -559,11 +575,14 @@ impl SpoolState {
             pending_snapshot: None,
             #[cfg(test)]
             fail_directory_sync: false,
+            #[cfg(test)]
+            after_admission: None,
             fallback: VecDeque::new(),
             history: VecDeque::new(),
             ring: VecDeque::with_capacity(capacity.clamp(1, 256)),
             file_path: None,
             read_only: false,
+            needs_high_water: false,
             file_bytes: 0,
             header: Vec::new(),
             lock_timeout: SPOOL_LOCK_TIMEOUT,

@@ -74,7 +74,9 @@ impl Write for Output<'_> {
         {
             let file = self.sink.as_mut().map_err(|error| error.kind())?;
             wait_writable(file, self.cancel)?;
-            // POSIX guarantees atomic pipe writes of at least 512 bytes.
+            // Readiness is advisory. A concurrent writer may refill the pipe.
+            // Bound each attempt and let the owner detach at its deadline. The
+            // duplicated file description shares flags, so never set O_NONBLOCK.
             file.write(&bytes[..bytes.len().min(512)])
         }
     }
@@ -95,7 +97,7 @@ fn wait_writable(file: &File, cancel: &AtomicBool) -> io::Result<()> {
         events: i16,
         revents: i16,
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     type Count = u32;
     #[cfg(target_os = "linux")]
     type Count = std::ffi::c_ulong;

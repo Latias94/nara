@@ -98,8 +98,7 @@ struct ManagerState {
     reports: BTreeMap<String, StoredReport>,
     report_order: VecDeque<String>,
     active_workers: usize,
-    pending_spawns: usize,
-    handles: Vec<thread::JoinHandle<()>>,
+    worker_panicked: bool,
 }
 
 impl ManagerState {
@@ -122,13 +121,21 @@ pub struct BackgroundOpManager {
 
 const MANAGER_FAULT: &str = "background operation state poisoned";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ManagerError {
+    #[error("background operation registry unavailable")]
+    Unavailable,
+    #[error("background worker started but tracking was lost; outcome unknown")]
+    TrackingLost,
+}
+
 struct WorkerDoneGuard<'a>(&'a BackgroundOpManager);
 
 impl Drop for WorkerDoneGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.0.lock_state() {
-            state.active_workers = state.active_workers.saturating_sub(1);
-        }
+        let mut state = self.0.lock_for_cleanup();
+        state.active_workers = state.active_workers.saturating_sub(1);
+        state.worker_panicked |= thread::panicking();
         self.0.worker_done.notify_all();
     }
 }
@@ -159,18 +166,26 @@ impl BackgroundOpManager {
         }
     }
 
-    fn lock_state(&self) -> Result<MutexGuard<'_, ManagerState>, &'static str> {
+    #[cfg(all(test, feature = "replay"))]
+    pub(crate) fn poison_for_test(&self) {
+        let _ = catch_unwind(|| {
+            let _guard = self.state.lock().unwrap();
+            panic!("interrupted publication");
+        });
+    }
+
+    fn lock_state(&self) -> Result<MutexGuard<'_, ManagerState>, ManagerError> {
         let state = self.lock_for_cleanup();
         if state.faulted {
-            Err(MANAGER_FAULT)
+            Err(ManagerError::Unavailable)
         } else {
             Ok(state)
         }
     }
 
     // Only teardown may access a faulted manager. A torn publication can split
-    // the receipt and report indexes, but cancellation flags and owned thread
-    // handles are independent of those indexes and still need to be retired.
+    // the receipt and report indexes, but cancellation flags and worker
+    // counts are independent of those indexes and still need to be retired.
     fn lock_for_cleanup(&self) -> MutexGuard<'_, ManagerState> {
         loop {
             let mut state = match self.state.lock() {
@@ -182,7 +197,7 @@ impl BackgroundOpManager {
             }
             let fault = ManagerState {
                 faulted: true,
-                handles: std::mem::take(&mut state.handles),
+                active_workers: state.active_workers,
                 ..Default::default()
             };
             let retired = std::mem::replace(&mut *state, fault);
@@ -200,7 +215,11 @@ impl BackgroundOpManager {
     }
 
     /// Spawns a cancellable background task and returns its handle immediately without blocking.
-    pub fn spawn<F>(&self, kind: impl Into<String>, work: F) -> BackgroundOpStatus
+    pub fn spawn<F>(
+        &self,
+        kind: impl Into<String>,
+        work: F,
+    ) -> Result<BackgroundOpStatus, ManagerError>
     where
         F: FnOnce(Arc<AtomicBool>) -> Result<Value, Value> + Send + 'static,
     {
@@ -211,7 +230,7 @@ impl BackgroundOpManager {
         &self,
         kind: impl Into<String>,
         work: F,
-    ) -> BackgroundOpStatus
+    ) -> Result<BackgroundOpStatus, ManagerError>
     where
         F: FnOnce(
                 Arc<AtomicBool>,
@@ -238,18 +257,8 @@ impl BackgroundOpManager {
             summary: None,
             receipt: None,
         };
-        let failed = || BackgroundOpStatus {
-            state: BackgroundOpState::Failed,
-            finished_ms: Some(now_epoch_ms()),
-            summary: Some(MANAGER_FAULT.into()),
-            report_unavailable_reason: Some(MANAGER_FAULT.into()),
-            ..status.clone()
-        };
-        let finished_handles = {
-            let Ok(mut state) = self.lock_state() else {
-                return failed();
-            };
-            let finished = take_finished_handles(&mut state.handles);
+        {
+            let mut state = self.lock_state()?;
             state.ops.insert(
                 op_id.clone(),
                 OpEntry {
@@ -259,14 +268,9 @@ impl BackgroundOpManager {
             );
             state.op_order.push_back(op_id.clone());
             state.active_workers = state.active_workers.saturating_add(1);
-            state.pending_spawns = state.pending_spawns.saturating_add(1);
             let retired = evict_old_ops(&mut state);
             drop(state);
             drop(retired);
-            finished
-        };
-        for handle in finished_handles {
-            let _ = handle.join();
         }
         let manager = self.clone();
         let worker_op_id = op_id.clone();
@@ -337,142 +341,101 @@ impl BackgroundOpManager {
                 drop(retired);
             });
 
-        match spawn_result {
-            Ok(handle) => {
-                let mut state = self.lock_for_cleanup();
-                state.handles.push(handle);
-                if state.faulted {
-                    return failed();
-                }
-                state.pending_spawns = state.pending_spawns.saturating_sub(1);
-                drop(state);
-                self.worker_done.notify_all();
-            }
-            Err(error) => {
-                let Ok(mut state) = self.lock_state() else {
-                    return failed();
-                };
-                state.active_workers = state.active_workers.saturating_sub(1);
-                state.pending_spawns = state.pending_spawns.saturating_sub(1);
-                if let Some(entry) = state.ops.get_mut(&op_id) {
-                    entry.status.state = BackgroundOpState::Failed;
-                    entry.status.finished_ms = Some(now_epoch_ms());
-                    entry.status.summary =
-                        Some(format!("failed to spawn background worker: {error}"));
-                    entry.status.report_unavailable_reason =
-                        Some("worker thread creation failed".to_owned());
-                    let failed = entry.status.clone();
-                    drop(state);
-                    self.worker_done.notify_all();
-                    return failed;
-                }
-                drop(state);
-                self.worker_done.notify_all();
-            }
+        if let Err(error) = spawn_result {
+            let mut state = self.lock_for_cleanup();
+            state.active_workers = state.active_workers.saturating_sub(1);
+            self.worker_done.notify_all();
+            let entry = state.ops.get_mut(&op_id).ok_or(ManagerError::Unavailable)?;
+            entry.status.state = BackgroundOpState::Failed;
+            entry.status.finished_ms = Some(now_epoch_ms());
+            entry.status.summary = Some(format!("failed to spawn background worker: {error}"));
+            entry.status.report_unavailable_reason =
+                Some("worker thread creation failed".to_owned());
+            return Ok(entry.status.clone());
         }
-        status
+        self.confirm_spawn(status)
     }
 
-    /// Waits up to `timeout` for all spawned background workers to exit and joins finished handles.
-    /// Returns `true` when every worker exited cleanly before the deadline.
-    pub fn wait_all(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now().checked_add(timeout);
-        let (all_exited, handles) = {
-            let mut state = self.lock_for_cleanup();
-            while state.active_workers > 0 || state.pending_spawns > 0 {
-                let Some(deadline) = deadline else {
-                    state = match self.worker_done.wait(state) {
-                        Ok(guard) => guard,
-                        Err(poison) => {
-                            drop(poison);
-                            self.lock_for_cleanup()
-                        }
-                    };
-                    continue;
-                };
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let (guard, result) = match self.worker_done.wait_timeout(state, remaining) {
-                    Ok(pair) => pair,
-                    Err(poison) => {
-                        drop(poison);
-                        state = self.lock_for_cleanup();
-                        break;
-                    }
-                };
-                state = guard;
-                if result.timed_out() {
-                    break;
-                }
-            }
-            if state.active_workers == 0 && state.pending_spawns == 0 {
-                (!state.faulted, std::mem::take(&mut state.handles))
-            } else {
-                (false, take_finished_handles(&mut state.handles))
-            }
-        };
-        let mut clean = all_exited;
-        let mut remaining_handles = handles.into_iter();
-        while let Some(handle) = remaining_handles.next() {
-            while let Some(end) = deadline
-                && !handle.is_finished()
-            {
-                let remaining = end.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let mut state = self.lock_for_cleanup();
-                    state.handles.push(handle);
-                    state.handles.extend(remaining_handles);
-                    return false;
-                }
-                thread::sleep(remaining.min(Duration::from_millis(1)));
-            }
-            clean &= handle.join().is_ok();
+    fn confirm_spawn(
+        &self,
+        status: BackgroundOpStatus,
+    ) -> Result<BackgroundOpStatus, ManagerError> {
+        // The worker may already have mutated the project. Never manufacture a
+        // terminal status when its registry became unavailable during launch.
+        if self.lock_for_cleanup().faulted {
+            Err(ManagerError::TrackingLost)
+        } else {
+            Ok(status)
         }
-        clean
+    }
+
+    /// Wait for task cleanup, including publication, without joining native TLS teardown.
+    pub fn wait_all(&self, timeout: Duration) -> Result<bool, ManagerError> {
+        let start = Instant::now();
+        let mut state = self.lock_for_cleanup();
+        while state.active_workers > 0 {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            state = match self
+                .worker_done
+                .wait_timeout(state, remaining.min(Duration::from_secs(60)))
+            {
+                Ok((guard, _)) => guard,
+                Err(poison) => {
+                    drop(poison);
+                    self.lock_for_cleanup()
+                }
+            };
+        }
+        if state.faulted {
+            return Err(ManagerError::Unavailable);
+        }
+        Ok(state.active_workers == 0 && !state.worker_panicked)
     }
 
     /// Returns the status and whether this caller requested the cancellation.
     /// The flag and status are sampled under the same lock as worker completion.
-    pub fn cancel(&self, op_id: &str) -> Option<(BackgroundOpStatus, bool)> {
-        let mut state = self.lock_state().ok()?;
-        let entry = state.ops.get_mut(op_id)?;
-        let changed = entry.request_cancel();
-        Some((entry.status.clone(), changed))
+    pub fn cancel(&self, op_id: &str) -> Result<Option<(BackgroundOpStatus, bool)>, ManagerError> {
+        let mut state = self.lock_state()?;
+        Ok(state.ops.get_mut(op_id).map(|entry| {
+            let changed = entry.request_cancel();
+            (entry.status.clone(), changed)
+        }))
     }
 
-    pub fn cancel_all(&self) -> Vec<BackgroundOpStatus> {
-        let Ok(mut state) = self.lock_state() else {
-            return Vec::new();
-        };
+    pub fn cancel_all(&self) -> Result<Vec<BackgroundOpStatus>, ManagerError> {
+        let mut state = self.lock_state()?;
         let mut cancelled = Vec::new();
         for entry in state.ops.values_mut() {
             if entry.request_cancel() {
                 cancelled.push(entry.status.clone());
             }
         }
-        cancelled
+        Ok(cancelled)
     }
 
-    pub fn status(&self, op_id: &str) -> Option<BackgroundOpStatus> {
-        let state = self.lock_state().ok()?;
-        state.ops.get(op_id).map(|entry| entry.status.clone())
+    pub fn status(&self, op_id: &str) -> Result<Option<BackgroundOpStatus>, ManagerError> {
+        let state = self.lock_state()?;
+        Ok(state.ops.get(op_id).map(|entry| entry.status.clone()))
     }
 
-    pub fn result(&self, op_id: &str) -> Option<Value> {
-        let state = self.lock_state().ok()?;
-        let entry = state.ops.get(op_id)?;
-        let report_id = entry.status.report_id.as_deref()?;
-        let payload = state.reports.get(report_id)?.payload.clone();
+    pub fn result(&self, op_id: &str) -> Result<Option<Value>, ManagerError> {
+        let state = self.lock_state()?;
+        let payload = state
+            .ops
+            .get(op_id)
+            .and_then(|entry| entry.status.report_id.as_ref())
+            .and_then(|id| state.reports.get(id))
+            .map(|report| report.payload.clone());
         drop(state);
-        serde_json::from_slice(&payload).ok()
+        Ok(payload.and_then(|bytes| serde_json::from_slice(&bytes).ok()))
     }
 
-    pub fn list_ops(&self) -> Vec<BackgroundOpStatus> {
-        let Ok(state) = self.lock_state() else {
-            return Vec::new();
-        };
-        state.ops.values().map(|e| e.status.clone()).collect()
+    pub fn list_ops(&self) -> Result<Vec<BackgroundOpStatus>, ManagerError> {
+        let state = self.lock_state()?;
+        Ok(state.ops.values().map(|e| e.status.clone()).collect())
     }
 
     /// Persists an immutable JSON report snapshot for revision-pinned paginated reads.
@@ -521,7 +484,7 @@ impl BackgroundOpManager {
         if max_bytes == 0 {
             return Err("max_bytes must be at least 1".to_owned());
         }
-        let state = self.lock_state()?;
+        let state = self.lock_state().map_err(|_| MANAGER_FAULT)?;
         let report = state
             .reports
             .get(report_id)
@@ -628,19 +591,6 @@ fn evict_old_reports(state: &mut ManagerState) -> Vec<StoredReport> {
     retired
 }
 
-fn take_finished_handles(handles: &mut Vec<thread::JoinHandle<()>>) -> Vec<thread::JoinHandle<()>> {
-    let mut finished = Vec::new();
-    let mut index = 0;
-    while index < handles.len() {
-        if handles[index].is_finished() {
-            finished.push(handles.swap_remove(index));
-        } else {
-            index += 1;
-        }
-    }
-    finished
-}
-
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -657,11 +607,13 @@ mod tests {
         let id = ops.store_report(&json!(true), "rev").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
-        let op = ops.spawn("test", move |cancel| {
-            tx.send(cancel).unwrap();
-            let _ = wait.recv();
-            Ok(json!(true))
-        });
+        let op = ops
+            .spawn("test", move |cancel| {
+                tx.send(cancel).unwrap();
+                let _ = wait.recv();
+                Ok(json!(true))
+            })
+            .unwrap();
         let cancel = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let _ = catch_unwind(|| {
             let _guard = ops.state.lock().unwrap();
@@ -672,26 +624,43 @@ mod tests {
             MANAGER_FAULT
         );
         assert!(cancel.load(Ordering::Acquire));
-        assert!(!ops.wait_all(Duration::ZERO));
-        assert_eq!(ops.lock_for_cleanup().handles.len(), 1);
-        release.send(()).unwrap();
-        assert!(!ops.wait_all(Duration::from_secs(2)));
-        assert!(ops.lock_for_cleanup().handles.is_empty());
-        assert!(ops.status(&op.op_id).is_none());
-        assert!(ops.result(&op.op_id).is_none());
-        assert!(ops.store_report(&json!(true), "rev").is_none());
+        assert_eq!(ops.wait_all(Duration::ZERO), Err(ManagerError::Unavailable));
+        assert_eq!(ops.lock_for_cleanup().active_workers, 1);
+        assert_eq!(ops.list_ops().unwrap_err(), ManagerError::Unavailable);
         assert_eq!(
-            ops.spawn("test", |_| unreachable!()).state,
-            BackgroundOpState::Failed
+            ops.cancel(&op.op_id).unwrap_err(),
+            ManagerError::Unavailable
         );
-        assert!(!ops.wait_all(Duration::ZERO));
+        assert_eq!(
+            ops.status(&op.op_id).unwrap_err(),
+            ManagerError::Unavailable
+        );
+        assert_eq!(
+            ops.result(&op.op_id).unwrap_err(),
+            ManagerError::Unavailable
+        );
+        assert_eq!(
+            ops.confirm_spawn(op).unwrap_err(),
+            ManagerError::TrackingLost
+        );
+        assert_eq!(
+            ops.spawn("test", |_| unreachable!()).unwrap_err(),
+            ManagerError::Unavailable
+        );
+        assert!(ops.store_report(&json!(true), "rev").is_none());
+        release.send(()).unwrap();
+        assert_eq!(
+            ops.wait_all(Duration::from_secs(2)),
+            Err(ManagerError::Unavailable)
+        );
+        assert_eq!(ops.lock_for_cleanup().active_workers, 0);
     }
 
     #[test]
     fn maximum_timeout_joins_workers_without_overflow() {
         let ops = BackgroundOpManager::new();
-        ops.spawn("short", |_| Ok(Value::Null));
-        assert!(ops.wait_all(Duration::MAX));
+        ops.spawn("short", |_| Ok(Value::Null)).unwrap();
+        assert!(ops.wait_all(Duration::MAX).unwrap());
     }
 
     #[test]
@@ -703,35 +672,37 @@ mod tests {
                 held.recv_timeout(Duration::from_secs(10)).unwrap();
                 Ok(json!({"done":true}))
             })
+            .unwrap()
             .op_id;
-        let (status, changed) = ops.cancel(&id).unwrap();
+        let (status, changed) = ops.cancel(&id).unwrap().unwrap();
         assert!(changed);
         assert_eq!(status.state, BackgroundOpState::CancelRequested);
         assert!(status.finished_ms.is_none());
         for _ in 0..MAX_RETAINED_OPS {
-            ops.spawn("short", |_| Ok(Value::Null));
+            ops.spawn("short", |_| Ok(Value::Null)).unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(8);
         while ops
             .list_ops()
+            .unwrap()
             .iter()
             .any(|op| op.state == BackgroundOpState::Running)
         {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
-        assert!(ops.status(&id).is_some());
+        assert!(ops.status(&id).unwrap().is_some());
         release.send(()).unwrap();
         for _ in 0..=MAX_RETAINED_REPORTS {
             ops.store_report(&Value::Null, ops.next_revision()).unwrap();
         }
-        assert!(ops.wait_all(Duration::from_secs(5)));
-        let status = ops.status(&id).unwrap();
+        assert!(ops.wait_all(Duration::from_secs(5)).unwrap());
+        let status = ops.status(&id).unwrap().unwrap();
         assert!(status.finished_ms.is_some());
         assert_eq!(status.state, BackgroundOpState::Cancelled);
         assert!(status.report_id.is_some());
         assert_eq!(
-            ops.result(&id).is_none(),
+            ops.result(&id).unwrap().is_none(),
             status.report_unavailable_reason.is_some()
         );
     }
@@ -740,15 +711,17 @@ mod tests {
 #[test]
 fn cancellation_after_publication_preserves_the_terminal_receipt() {
     let ops = BackgroundOpManager::new();
-    let handle = ops.spawn_with_execution("apply", |cancel| {
-        cancel.store(true, Ordering::Release);
-        (
-            Ok(json!({})),
-            Some(crate::workflow::operation::Execution::known(true)),
-        )
-    });
-    assert!(ops.wait_all(Duration::from_secs(5)));
-    let status = ops.status(&handle.op_id).unwrap();
+    let handle = ops
+        .spawn_with_execution("apply", |cancel| {
+            cancel.store(true, Ordering::Release);
+            (
+                Ok(json!({})),
+                Some(crate::workflow::operation::Execution::known(true)),
+            )
+        })
+        .unwrap();
+    assert!(ops.wait_all(Duration::from_secs(5)).unwrap());
+    let status = ops.status(&handle.op_id).unwrap().unwrap();
     assert_eq!(status.state, BackgroundOpState::Completed);
     assert_eq!(status.receipt.unwrap()["applied"], true);
 }

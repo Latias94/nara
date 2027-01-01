@@ -2,6 +2,7 @@ use super::{
     Frame, MAX_FRAME_BYTES, MAX_RESULTS, ProjectToolSession, ProjectToolsError as Error,
     RequestFence, Result, ToolReply, ToolRequest,
 };
+use crate::workflow::{Completion, retire_group};
 use nara_cook::process::SupervisedProcess;
 use nara_core::{ProjectWorkspaceLayout, fs::SafeDir};
 use std::{
@@ -24,12 +25,10 @@ pub(super) struct PreparedRequest {
 }
 
 pub(super) struct Worker {
-    // Field order is the shutdown protocol. Disconnect idle writers, then let
-    // native RAII kill/reap the group to release blocked writes before joining.
-    input: SyncSender<Vec<u8>>,
-    process: SupervisedProcess,
-    _writer: InputWriter,
-    _lease: File,
+    input: Option<SyncSender<Vec<u8>>>,
+    process: Option<SupervisedProcess>,
+    retirement: Retirement,
+    writer: Option<Completion<()>>,
     fence: RequestFence,
     timeout: Duration,
     partial: Vec<u8>,
@@ -40,6 +39,13 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn spawn(session: &ProjectToolSession) -> Result<Self> {
+        Self::spawn_with_retirement(session, retire_group)
+    }
+
+    fn spawn_with_retirement(
+        session: &ProjectToolSession,
+        retire: impl FnOnce(&mut SupervisedProcess) -> std::process::ExitStatus + Send + 'static,
+    ) -> Result<Self> {
         let root = SafeDir::open_root(&session.project)?;
         let lease = root
             .ensure_nested_dir(ProjectWorkspaceLayout::LOCKS_COMPONENTS)?
@@ -51,34 +57,33 @@ impl Worker {
         let executable = session.project.join(&session.executable).canonicalize()?;
         // Allow a query and cancellation per tracked fence plus the active query.
         let (input, frames) = mpsc::sync_channel::<Vec<u8>>(2 * MAX_CANCELLED + 1);
-        let mut writer = InputWriter(None);
+        // Reserve the reaper before creating any native resource.
+        let retirement = Retirement::start(lease, retire)?;
+        let (connect, pipe) = mpsc::sync_channel::<io::PipeWriter>(1);
+        let writer = Completion::spawn("nara-tools-stdin", move || {
+            let Ok(mut pipe) = pipe.recv() else { return };
+            for frame in frames {
+                if pipe.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        })?;
         let process = SupervisedProcess::spawn_with_stdin(
             &session.project,
             &executable,
             &session.arguments,
             &[],
-            |mut pipe| {
-                // Never block the supervisor on a full stdin pipe. Closing the sender
-                // and reaping the group release both possible writer waits.
-                writer.0 = Some(
-                    thread::Builder::new()
-                        .name("nara-tools-stdin".into())
-                        .spawn(move || {
-                            for frame in frames {
-                                if pipe.write_all(&frame).is_err() {
-                                    break;
-                                }
-                            }
-                        })?,
-                );
-                Ok(())
+            |pipe| {
+                connect
+                    .send(pipe)
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into())
             },
         )?;
         Ok(Self {
-            process,
-            input,
-            _writer: writer,
-            _lease: lease,
+            process: Some(process),
+            input: Some(input),
+            retirement,
+            writer: Some(writer),
             timeout: session.timeout,
             fence: RequestFence {
                 session: session.session,
@@ -114,6 +119,8 @@ impl Worker {
 
     fn enqueue(&mut self, prepared: PreparedRequest) -> Result<ToolRequest> {
         self.input
+            .as_ref()
+            .ok_or(Error::Dead)?
             .try_send(prepared.bytes)
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => Error::Budget,
@@ -174,6 +181,8 @@ impl Worker {
             let mut reply = None;
             let exit = self
                 .process
+                .as_mut()
+                .ok_or(Error::Dead)?
                 .poll_raw(
                     |chunk| {
                         for part in chunk.split_inclusive(|&b| b == b'\n') {
@@ -213,7 +222,7 @@ impl Worker {
                     io::ErrorKind::FileTooLarge => Error::Budget,
                     _ => Error::Io(error),
                 })?;
-            if exit.is_some() || self.process.leader_exited()? {
+            if exit.is_some() || self.process.as_mut().ok_or(Error::Dead)?.leader_exited()? {
                 return Err(self.exited());
             }
             if let Some(reply) = reply {
@@ -228,7 +237,12 @@ impl Worker {
     pub(super) fn shutdown(&mut self) -> Result<()> {
         let start = Instant::now();
         while start.elapsed() < self.timeout.min(Duration::from_secs(1)) {
-            if let Some(status) = self.process.poll_raw(|_| Ok(()), |_| Ok(()))? {
+            if let Some(status) = self
+                .process
+                .as_mut()
+                .ok_or(Error::Dead)?
+                .poll_raw(|_| Ok(()), |_| Ok(()))?
+            {
                 return if status.success() {
                     Ok(())
                 } else {
@@ -241,13 +255,38 @@ impl Worker {
     }
 }
 
-struct InputWriter(Option<thread::JoinHandle<()>>);
+struct Retirement {
+    send: SyncSender<(SupervisedProcess, Completion<()>)>,
+    done: Completion<()>,
+}
 
-impl Drop for InputWriter {
+impl Retirement {
+    fn start(
+        lease: File,
+        retire: impl FnOnce(&mut SupervisedProcess) -> std::process::ExitStatus + Send + 'static,
+    ) -> io::Result<Self> {
+        let (send, receive) = mpsc::sync_channel::<(SupervisedProcess, Completion<()>)>(1);
+        let done = Completion::spawn("nara-tools-retire", move || {
+            let _lease = lease;
+            if let Ok((mut process, writer)) = receive.recv() {
+                retire(&mut process);
+                drop(process);
+                let _ = writer.wait_until(Instant::now() + Duration::from_millis(250));
+            }
+        })?;
+        Ok(Self { send, done })
+    }
+}
+
+impl Drop for Worker {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            let _ =
-                crate::workflow::join_until(handle, Instant::now() + Duration::from_millis(250));
+        drop(self.input.take());
+        if let Some(unit) = self.process.take().zip(self.writer.take()) {
+            let _ = self.retirement.send.send(unit);
+            let _ = self
+                .retirement
+                .done
+                .wait_until(Instant::now() + Duration::from_millis(750));
         }
     }
 }
@@ -291,5 +330,71 @@ fn validate_reply(request: &ToolRequest, reply: &ToolReply) -> Result<()> {
             },
         ) if original == returned => Ok(()),
         _ => Err(Error::InvalidReply),
+    }
+}
+
+#[test]
+fn project_lease_outlives_worker_drop_timeout() {
+    // The test binary doubles as a worker that ignores stdin closure.
+    if std::path::Path::new("hold-project-worker").exists() {
+        let live = File::create("worker.lock").unwrap();
+        live.lock().unwrap();
+        File::create("worker-ready").unwrap();
+        thread::park_timeout(Duration::from_secs(30));
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    File::create(root.path().join("hold-project-worker")).unwrap();
+    let session = ProjectToolSession::new(
+        root.path(),
+        "test",
+        &std::env::current_exe().unwrap(),
+        &[
+            "--exact".into(),
+            "workflow::project_tools::transport::project_lease_outlives_worker_drop_timeout".into(),
+        ],
+        Duration::from_secs(1),
+    );
+    let (release, wait) = mpsc::channel();
+    let (ended, done) = mpsc::channel();
+    let worker = Worker::spawn_with_retirement(&session, move |process| {
+        wait.recv().unwrap();
+        let exit = retire_group(process);
+        ended.send(()).unwrap();
+        exit
+    })
+    .unwrap();
+    let ready = Instant::now() + Duration::from_secs(5);
+    while !root.path().join("worker-ready").exists() {
+        assert!(Instant::now() < ready);
+        thread::sleep(POLL);
+    }
+    drop(worker);
+    let live = File::open(root.path().join("worker.lock")).unwrap();
+    assert!(matches!(
+        live.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let mut second = ProjectToolSession::new(
+        root.path(),
+        "test",
+        std::path::Path::new("missing"),
+        &[],
+        Duration::from_secs(1),
+    );
+    assert!(matches!(
+        second.start(super::ProjectTrust::Trusted),
+        Err(Error::Busy)
+    ));
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    live.try_lock().unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match second.start(super::ProjectTrust::Trusted) {
+            Err(Error::Busy) if Instant::now() < end => thread::yield_now(),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => break,
+            other => panic!("unexpected lock result: {other:?}"),
+        }
     }
 }

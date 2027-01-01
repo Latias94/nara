@@ -624,24 +624,19 @@ fn pending_run_and_sync_serve_fast_controls_and_never_restore_stopped_games() {
         );
         assert!(fast(&mut session, "nara_events", json!({}))["events"].is_array());
         assert!(start.elapsed() < Duration::from_secs(2));
-        if race {
-            // Leave the completed response queued until after the stop call.
-            let mut delay = Duration::from_millis(1);
-            while !job.handle.is_finished() {
-                assert!(start.elapsed() < Duration::from_secs(4));
-                thread::park_timeout(
-                    delay.min(Duration::from_secs(4).saturating_sub(start.elapsed())),
-                );
-                delay = Duration::from_millis(2);
-            }
-        }
+        // Hold the completed response until after the stop call in the racing case.
+        let wait = || {
+            job.done
+                .wait_until(Instant::now() + Duration::from_secs(4))
+                .unwrap()
+        };
+        let queued = race.then(wait);
         assert_eq!(
             fast(&mut session, "nara_session", json!({"op":op}))["state"],
             "stopping"
         );
         assert!(cancel.load(Ordering::Acquire));
-        let finished = job.done.recv_timeout(Duration::from_secs(4)).unwrap();
-        job.handle.join().unwrap();
+        let finished = queued.unwrap_or_else(wait);
         session
             .complete_in_flight(job.meta, finished, &mut vec![])
             .unwrap();
@@ -878,7 +873,7 @@ fn repeated_stop_tracks_the_process_even_after_public_cancellation() {
     assert_eq!(status.value["ops"][0]["state"], "cancel_requested");
     assert_eq!(status.value["state"], "stopping");
     fs::write(root.path().join("exit"), "").unwrap();
-    assert!(session.ops.wait_all(Duration::from_secs(4)));
+    assert!(session.ops.wait_all(Duration::from_secs(4)).unwrap());
     assert!(root.path().join("stopped").exists());
     assert_eq!(
         session.session_action(json!({"op":"status"})).value["state"],
@@ -909,15 +904,18 @@ fn status_does_not_wait_for_writer_or_runtime_and_shutdown_tracks_editor_poll() 
     assert!(start.elapsed() < Duration::from_secs(1));
     drop(lock);
     let (release, held) = mpsc::channel();
-    session.managed.editor_poll = Some(thread::spawn(move || {
-        let _ = held.recv();
-        Value::Null
-    }));
+    session.managed.editor_poll = Some(
+        Completion::spawn("editor", move || {
+            let _ = held.recv();
+            Value::Null
+        })
+        .unwrap(),
+    );
     let result = session.shutdown_until(None, Instant::now() + Duration::from_millis(250));
     release.send(()).unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert!(session.shutdown.load(Ordering::Acquire));
-    assert!(session.ops.wait_all(Duration::from_secs(4)));
+    assert!(session.ops.wait_all(Duration::from_secs(4)).unwrap());
 }
 
 #[test]
@@ -953,7 +951,7 @@ fn async_checkpoint_cancellation_cannot_restore_the_dead_generation() {
     assert_eq!(busy.value["diagnostics"][0]["code"], "session_busy");
     let result = session.session_action(json!({"op":"cancel","op_id":id}));
     assert_eq!(result.value["state"], "stopping");
-    assert!(session.ops.wait_all(Duration::from_secs(4)));
+    assert!(session.ops.wait_all(Duration::from_secs(4)).unwrap());
     assert!(root.path().join("stopped").exists());
     assert_eq!(
         session.session_action(json!({"op":"status"})).value["state"],
@@ -997,10 +995,13 @@ fn late_cancel_cannot_destroy_completed_handoffs() {
         let id = if start {
             let (tx, candidate) = mpsc::sync_channel(1);
             let game = session.managed.take_active().unwrap();
-            let op = session.ops.spawn("start", move |_| {
-                tx.send(*game).unwrap();
-                Ok(json!({}))
-            });
+            let op = session
+                .ops
+                .spawn("start", move |_| {
+                    tx.send(*game).unwrap();
+                    Ok(json!({}))
+                })
+                .unwrap();
             session.managed.generation = Generation::Starting {
                 op_id: op.op_id.clone(),
                 candidate,
@@ -1016,7 +1017,7 @@ fn late_cancel_cannot_destroy_completed_handoffs() {
                 .unwrap()
                 .to_owned()
         };
-        assert!(session.ops.wait_all(Duration::from_secs(5)));
+        assert!(session.ops.wait_all(Duration::from_secs(5)).unwrap());
         let out = session.session_action(json!({"op":"cancel","op_id":id}));
         assert_eq!(out.value["ops"][0]["state"], "completed");
         session.session_action(json!({"op":"cancel"}));
@@ -1035,14 +1036,12 @@ fn stale_poll_cannot_undo_confirmed_controls() {
     let mut session = managed(root.path(), &options);
     for (op, paused) in [("pause", true), ("resume", false)] {
         if let Some(poll) = session.managed.runtime_poll.take() {
-            poll.join().unwrap();
+            poll.wait_until(Instant::now() + Duration::from_secs(5))
+                .unwrap();
         }
         let gen_id = session.managed.session_gen;
         let version = session.managed.active().unwrap().control_gen;
-        let poll = thread::spawn(move || (gen_id, version, Some(!paused)));
-        while !poll.is_finished() {
-            thread::yield_now();
-        }
+        let poll = Completion::spawn("stale", move || (gen_id, version, Some(!paused))).unwrap();
         session.managed.runtime_poll = Some(poll);
         assert!(session.session_action(json!({"op":op})).ok);
         session.refresh_status();
@@ -1059,7 +1058,13 @@ fn status_poll_exit_is_repeatable_and_retires_the_owner() {
     let mut session = managed(root.path(), &options);
     fs::write(root.path().join("exit-on-poll"), "").unwrap();
     session.refresh_status();
-    session.managed.runtime_poll.take().unwrap().join().unwrap();
+    session
+        .managed
+        .runtime_poll
+        .take()
+        .unwrap()
+        .wait_until(Instant::now() + Duration::from_secs(5))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     while session
         .managed
@@ -1168,11 +1173,14 @@ fn idle_dispatch_retires_previous_game_after_background_restart() {
     let game = replacement.managed.take_active().unwrap();
     let (tx, candidate) = mpsc::sync_channel(1);
     let (start, ready) = mpsc::channel();
-    let op = session.ops.spawn("restart", move |_| {
-        ready.recv_timeout(Duration::from_secs(5)).unwrap();
-        tx.send(*game).unwrap();
-        Ok(json!({}))
-    });
+    let op = session
+        .ops
+        .spawn("restart", move |_| {
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            tx.send(*game).unwrap();
+            Ok(json!({}))
+        })
+        .unwrap();
     session.managed.generation = Generation::Starting {
         op_id: op.op_id,
         candidate,
@@ -1220,4 +1228,99 @@ fn poisoned_game_retires_without_replaying_mutations() {
             .shutdown_until(None, Instant::now() + Duration::from_secs(5))
             .is_err()
     );
+}
+
+#[test]
+fn faulted_registry_rejects_status_and_cancel_explicitly() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions::default();
+    let mut session = Session::new(root.path(), &options, None);
+    session.ops.poison_for_test();
+    for request in [
+        json!({"op":"status"}),
+        json!({"op":"cancel","op_id":"existing"}),
+        json!({"op":"cancel"}),
+    ] {
+        let output = session.session_action(request);
+        assert!(!output.ok);
+        assert_eq!(
+            output.value["diagnostics"][0]["code"],
+            "nara.mcp.operations_unavailable"
+        );
+    }
+    let unknown = operation_fault(ManagerError::TrackingLost);
+    assert_eq!(unknown.value["outcome_unknown"], true);
+    assert!(unknown.value.get("finished_ms").is_none());
+}
+
+#[test]
+fn eof_with_stalled_replies_still_retires_the_supervised_game() {
+    use crate::workflow::mcp::{SHUTDOWN_TIMEOUT, read_calls};
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(root.path(), &options);
+    let (send, receive) = mpsc::sync_channel(1);
+    let ping = json!({"jsonrpc":"2.0","method":"ping","id":1});
+    read_calls(
+        io::Cursor::new(format!("{ping}\n")),
+        send,
+        &session.shutdown,
+        &AtomicBool::default(),
+        |_, _| panic!("rejected"),
+    )
+    .unwrap();
+    let (reply, _blocked) = mpsc::sync_channel(0);
+    let mut deadline = None;
+    let mut active = None;
+    let start = Instant::now();
+    let error = session
+        .dispatch(receive, &reply, &mut active, &mut deadline)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    session.shutdown_until(active, deadline.unwrap()).unwrap();
+    assert!(start.elapsed() < SHUTDOWN_TIMEOUT);
+    assert!(root.path().join("stopped").exists());
+}
+
+#[test]
+fn cancelled_launch_keeps_play_artifacts_through_bootstrap() {
+    let root = tempfile::tempdir().unwrap();
+    let artifacts = Arc::new(PlayArtifacts::new_temp().unwrap());
+    let path = artifacts.path().join(".active");
+    let after_spawn = AtomicBool::default();
+    let spec = DevSessionSpec {
+        executable: std::env::current_exe().unwrap(),
+        args: vec![
+            "--exact".into(),
+            "workflow::mcp::control::managed_rpc::managed_peer".into(),
+        ],
+        working_dir: root.path().into(),
+        launch: DevLaunchConfig::new(DevLaunchMode::Headless),
+        startup_timeout: Duration::from_secs(5),
+        extra_env: vec![("NARA_MANAGED_PEER".into(), "1".into())],
+    };
+    let launch = DevSession::spawn_guarded(
+        spec,
+        "test",
+        || {
+            if !after_spawn.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+            assert!(matches!(
+                fs::File::open(&path).unwrap().try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            true
+        },
+        Some(Box::new(artifacts)),
+    );
+    assert!(matches!(launch, Err(DevSessionError::Cancelled)));
+    let until = Instant::now() + Duration::from_secs(5);
+    while path.exists() {
+        assert!(Instant::now() < until);
+        thread::park_timeout(Duration::from_millis(5));
+    }
 }

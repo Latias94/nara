@@ -134,7 +134,7 @@ pub(super) fn run() -> ExitCode {
             .get_or_insert_with(|| Execution::known(false));
     }
     report
-        .emit(&global, &root, &mut io::stdout(), &mut io::stderr())
+        .emit(&global, &root)
         .unwrap_or_else(|_| ExitCode::from(3))
 }
 fn cli_failure(error: &(dyn Error + 'static)) -> (FailureKind, Vec<Diagnostic>) {
@@ -881,7 +881,7 @@ mod tests {
         let mut stdout = Vec::new();
         let code = delivery_report(Ok(report), vec![])
             .unwrap()
-            .emit(&global, Path::new("."), &mut stdout, &mut Vec::new())
+            .render(&global, Path::new("."), &mut stdout, &mut Vec::new())
             .unwrap();
         assert_eq!(code, ExitCode::from(3));
         let data: Value = serde_json::from_slice(&stdout).unwrap();
@@ -899,7 +899,7 @@ mod tests {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = delivery_report(Ok(report), vec![])
             .unwrap()
-            .emit(&Global::default(), Path::new("."), &mut stdout, &mut stderr)
+            .render(&Global::default(), Path::new("."), &mut stdout, &mut stderr)
             .unwrap();
         assert_eq!(code, ExitCode::from(1));
         assert!(String::from_utf8(stderr).unwrap().contains("asset invalid"));

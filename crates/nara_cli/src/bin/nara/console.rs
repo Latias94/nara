@@ -46,32 +46,14 @@ impl<'a> WorkflowConsole<'a> {
     pub(super) fn start(g: &'a Global) -> io::Result<Self> {
         let quiet = g.quiet;
         Self::start_with(&g.console_drain, move |events, skipped, cancel| {
-            let mut stdout = output::stdout(cancel);
-            let mut stderr = output::stderr(cancel);
-            for event in events {
-                if cancel.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if quiet {
-                    continue;
-                }
-                match event {
-                    ConsoleEvent::Build(BuildEvent::Diagnostic { diagnostic, .. }) => {
-                        write_diagnostic(&mut stderr, &diagnostic)?;
-                    }
-                    ConsoleEvent::Game(line) if line.stream == OutputStream::Stdout => {
-                        writeln!(stdout, "{}", line.text)?;
-                    }
-                    ConsoleEvent::Build(BuildEvent::Output(line)) | ConsoleEvent::Game(line) => {
-                        writeln!(stderr, "{}", line.text)?;
-                    }
-                }
-            }
-            let skipped = skipped.load(Ordering::Relaxed);
-            if skipped != 0 {
-                writeln!(stderr, "omitted {skipped} buffered log entries")?;
-            }
-            stdout.flush().and(stderr.flush())
+            drain_events(
+                events,
+                skipped,
+                cancel,
+                quiet,
+                output::stdout(cancel),
+                output::stderr(cancel),
+            )
         })
     }
 
@@ -117,7 +99,7 @@ impl<'a> WorkflowConsole<'a> {
 
     fn send(&self, event: ConsoleEvent) {
         if let Some(sender) = &self.sender
-            && matches!(sender.try_send(event), Err(mpsc::TrySendError::Full(_)))
+            && sender.try_send(event).is_err()
         {
             self.omitted.fetch_add(1, Ordering::Relaxed);
         }
@@ -171,10 +153,9 @@ impl<'a> WorkflowConsole<'a> {
                 }
             }
         }
-        // A completed flush does not put a deadline on thread-local destructors.
-        if writer.is_finished() {
-            let _ = writer.join();
-        }
+        // The completion channel covers flushing and sink disposal. Never join
+        // a blocked write or thread-local destructor on the caller thread.
+        drop(writer);
     }
 }
 
@@ -182,6 +163,124 @@ impl Drop for WorkflowConsole<'_> {
     fn drop(&mut self) {
         self.drain(None);
     }
+}
+
+// A sink failure is sticky. Preserve the first error per stream, count every
+// undelivered entry and keep draining the other stream through its final flush.
+struct Sink<W> {
+    writer: W,
+    error: Option<io::Error>,
+    omitted: usize,
+}
+
+impl<W: Write> Sink<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            error: None,
+            omitted: 0,
+        }
+    }
+
+    fn entry(&mut self, write: impl FnOnce(&mut W) -> io::Result<()>) {
+        if self.error.is_none() {
+            self.error = write(&mut self.writer).err();
+        }
+        if self.error.is_some() {
+            self.omitted += 1;
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        let mut writer = self.writer;
+        match self.error {
+            Some(error) => Err(error),
+            None => writer.flush(),
+        }
+    }
+}
+
+fn drain_events(
+    events: Receiver<ConsoleEvent>,
+    skipped: &AtomicUsize,
+    cancel: &AtomicBool,
+    quiet: bool,
+    stdout: impl Write,
+    stderr: impl Write,
+) -> io::Result<()> {
+    let mut out = Sink::new(stdout);
+    let mut err = Sink::new(stderr);
+    for event in events {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if quiet {
+            continue;
+        }
+        match event {
+            ConsoleEvent::Build(BuildEvent::Diagnostic { diagnostic, .. }) => {
+                err.entry(|w| write_diagnostic(w, &diagnostic))
+            }
+            ConsoleEvent::Game(line) if line.stream == OutputStream::Stdout => {
+                out.entry(|w| writeln!(w, "{}", line.text))
+            }
+            ConsoleEvent::Build(BuildEvent::Output(line)) | ConsoleEvent::Game(line) => {
+                err.entry(|w| writeln!(w, "{}", line.text))
+            }
+        }
+    }
+    skipped.fetch_add(out.omitted + err.omitted, Ordering::Relaxed);
+    let count = skipped.load(Ordering::Relaxed);
+    // Diagnostics never migrate to stdout, which can carry machine-readable output.
+    if count != 0 && err.error.is_none() {
+        err.entry(|w| writeln!(w, "omitted {count} buffered log entries"));
+    }
+    out.finish().and(err.finish())
+}
+
+pub(super) fn write_report(stdout: Vec<u8>, stderr: Vec<u8>) -> io::Result<()> {
+    if stdout.is_empty() && stderr.is_empty() {
+        return Ok(());
+    }
+    bounded_write(move |cancel| {
+        let write = |stream: &mut dyn Write, bytes: &[u8]| {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            stream.write_all(bytes).and_then(|()| stream.flush())
+        };
+        let diagnostics = write(&mut output::stderr(cancel), &stderr);
+        write(&mut output::stdout(cancel), &stdout).and(diagnostics)
+    })
+}
+
+// Keep the last report under the same deadline as live logs. A competing Unix
+// writer can consume pipe capacity after poll, so cancellation alone is insufficient.
+fn bounded_write(
+    write: impl FnOnce(&AtomicBool) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let (send, done) = mpsc::sync_channel(1);
+    let writer = thread::Builder::new()
+        .name("nara-report".into())
+        .spawn(move || {
+            let _ = send.send(write(&stop));
+        })?;
+    let result = match done.recv_timeout(DRAIN_TIMEOUT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("report writer panicked"))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.store(true, Ordering::Release);
+            #[cfg(windows)]
+            output::interrupt(&writer);
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    };
+    drop(writer);
+    result
 }
 
 fn write_diagnostic(output: &mut impl io::Write, diagnostic: &BuildDiagnostic) -> io::Result<()> {
@@ -269,6 +368,71 @@ mod tests {
             );
             rx.recv_timeout(Duration::from_secs(1)).unwrap();
         }
+    }
+
+    #[test]
+    fn broken_stdout_still_drains_stderr() {
+        struct Broken(usize);
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("broken sink was retried")
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        for stream in [
+            OutputStream::Stdout,
+            OutputStream::Stderr,
+            OutputStream::Stdout,
+            OutputStream::Stderr,
+        ] {
+            tx.send(ConsoleEvent::Game(OutputLine {
+                stream,
+                text: "message".into(),
+            }))
+            .unwrap();
+        }
+        drop(tx);
+        let mut out = Broken(0);
+        let mut err = Vec::new();
+        let skipped = AtomicUsize::default();
+        let failure = drain_events(
+            rx,
+            &skipped,
+            &AtomicBool::default(),
+            false,
+            &mut out,
+            &mut err,
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(out.0, 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), 2);
+        assert_eq!(err, b"message\nmessage\nomitted 2 buffered log entries\n");
+    }
+
+    #[test]
+    fn bounded_report_propagates_errors_and_detaches_blocked_writes() {
+        assert_eq!(
+            bounded_write(|_| Err(io::ErrorKind::BrokenPipe.into()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let (release, wait) = mpsc::channel::<()>();
+        let (observed, cancelled) = mpsc::channel();
+        let error = bounded_write(move |cancel| {
+            let _ = wait.recv();
+            observed.send(cancel.load(Ordering::Acquire)).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        drop(release);
+        assert!(cancelled.recv_timeout(Duration::from_secs(2)).unwrap());
     }
 
     #[test]

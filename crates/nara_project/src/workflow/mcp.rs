@@ -61,18 +61,28 @@ pub struct McpOptions {
 /// Editor calls additionally use `NARA_EDITOR_IPC_DIR`, the absolute runtime parent passed to
 /// the editor host. The host publishes discovery under its `nara-editor-control` subdirectory.
 pub fn serve(project: &Path, options: &McpOptions) -> io::Result<()> {
-    serve_io(
+    // A stalled pipe must never hold Rust's global stdout lock during teardown.
+    #[cfg(unix)]
+    let output = std::fs::File::from(std::os::fd::AsFd::as_fd(&io::stdout()).try_clone_to_owned()?);
+    #[cfg(windows)]
+    let output = std::fs::File::from(
+        std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?,
+    );
+    serve_io_with_shutdown(
         project,
         options,
         None,
         BufReader::new(io::stdin()),
-        io::stdout().lock(),
+        output,
+        Arc::default(),
     )
 }
 
 /// Serves a single MCP session over caller-supplied streams.
 /// On output failure the session cancels and waits for bounded shutdown. The input thread
-/// can outlive the session until its current blocking read completes.
+/// can outlive the session until its current blocking read completes. Borrowed or non-Send
+/// writers run on the calling thread and must bound their own writes and flushes. The
+/// executor still observes EOF independently. The stdio entry point isolates both streams.
 ///
 /// When `editor_ipc_dir` is `Some`, editor tools read the private `nara-editor-control` discovery
 /// directory under that absolute runtime parent instead of `NARA_EDITOR_IPC_DIR`.
@@ -83,14 +93,46 @@ pub fn serve_io(
     input: impl BufRead + Send + 'static,
     output: impl Write,
 ) -> io::Result<()> {
-    serve_io_with_shutdown(
+    serve_session(
         project,
         options,
         editor_ipc_dir,
         input,
-        output,
-        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+        |replies, _, _| {
+            let mut output = output;
+            replies
+                .into_iter()
+                .try_for_each(|reply| write_reply(&mut output, reply))
+        },
     )
+}
+
+fn write_reply(output: &mut impl Write, reply: Reply) -> io::Result<()> {
+    match reply {
+        Reply::Encoded(bytes) => output.write_all(&bytes).and_then(|()| output.flush()),
+        Reply::Rejected(id, error) => rpc::send_error(output, &id, error),
+    }
+}
+
+fn receive_until_close<T>(
+    stream: &mpsc::Receiver<T>,
+    closing: &AtomicBool,
+    deadline: &std::sync::OnceLock<Instant>,
+) -> io::Result<Option<T>> {
+    loop {
+        if closing.load(Ordering::Acquire) {
+            deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT);
+        }
+        if deadline.get().is_some_and(|end| Instant::now() >= *end) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match stream.recv_timeout(Duration::from_millis(5)) {
+            Ok(value) => return Ok(Some(value)),
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
 }
 
 fn serve_io_with_shutdown(
@@ -98,8 +140,56 @@ fn serve_io_with_shutdown(
     options: &McpOptions,
     editor_ipc_dir: Option<&Path>,
     input: impl BufRead + Send + 'static,
-    mut output: impl Write,
+    output: impl Write + Send + 'static,
     shutdown: Arc<AtomicBool>,
+) -> io::Result<()> {
+    serve_session(
+        project,
+        options,
+        editor_ipc_dir,
+        input,
+        shutdown,
+        |replies, closing, deadline| {
+            // The coordinator owns the response queue. A stuck writer can retain
+            // only the one frame already being written, never the remaining replies.
+            let (write, frames) = mpsc::sync_channel(1);
+            let (flushed, acknowledgements) = mpsc::sync_channel(1);
+            let writer = super::Completion::spawn("nara-mcp-output", move || {
+                let mut output = output;
+                for frame in frames {
+                    write_reply(&mut output, frame)?;
+                    if flushed.try_send(()).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+            while let Some(reply) = receive_until_close(&replies, closing, deadline)? {
+                if write.try_send(reply).is_err()
+                    || receive_until_close(&acknowledgements, closing, deadline)?.is_none()
+                {
+                    break;
+                }
+            }
+            drop(write);
+            drop(replies);
+            let end = *deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT);
+            writer.wait_until(end)?
+        },
+    )
+}
+
+fn serve_session(
+    project: &Path,
+    options: &McpOptions,
+    editor_ipc_dir: Option<&Path>,
+    input: impl BufRead + Send + 'static,
+    shutdown: Arc<AtomicBool>,
+    write: impl FnOnce(
+        mpsc::Receiver<Reply>,
+        &AtomicBool,
+        &std::sync::OnceLock<Instant>,
+    ) -> io::Result<()>,
 ) -> io::Result<()> {
     let project = std::path::absolute(project)?;
     if options.editor_ipc && !options.trusted {
@@ -118,80 +208,63 @@ fn serve_io_with_shutdown(
     let reader_eof = Arc::clone(&eof_observed);
     // The input reader cannot keep the reply stream open after the session executor exits.
     let rejected = Arc::downgrade(&reply);
-    let reader = thread::Builder::new()
-        .name("nara-mcp-input".into())
-        .spawn(move || {
-            read_calls(input, send, &reader_shutdown, &reader_eof, |id, error| {
-                let Some(rejected) = rejected.upgrade() else {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                };
-                rejected
-                    .try_send(Reply::Rejected(id, error))
-                    .map_err(|error| {
-                        match error {
-                            mpsc::TrySendError::Full(_) => {
-                                // Stop reading and drop the request sender. The executor
-                                // still owes replies for all previously accepted calls.
-                                io::Error::new(io::ErrorKind::WouldBlock, "MCP reply queue is full")
-                            }
-                            mpsc::TrySendError::Disconnected(_) => {
-                                reader_shutdown.store(true, Ordering::Release);
-                                io::ErrorKind::BrokenPipe.into()
-                            }
+    let deadline = Arc::new(std::sync::OnceLock::new());
+    let reader_deadline = Arc::clone(&deadline);
+    let reader = super::Completion::spawn("nara-mcp-input", move || {
+        let result = read_calls(input, send, &reader_shutdown, &reader_eof, |id, error| {
+            let Some(rejected) = rejected.upgrade() else {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            };
+            rejected
+                .try_send(Reply::Rejected(id, error))
+                .map_err(|error| {
+                    match error {
+                        mpsc::TrySendError::Full(_) => {
+                            // Stop reading and drop the request sender. The executor
+                            // still owes replies for all previously accepted calls.
+                            io::Error::new(io::ErrorKind::WouldBlock, "MCP reply queue is full")
                         }
-                    })
-            })
-        })?;
+                        mpsc::TrySendError::Disconnected(_) => {
+                            reader_shutdown.store(true, Ordering::Release);
+                            io::ErrorKind::BrokenPipe.into()
+                        }
+                    }
+                })
+        });
+        reader_deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT);
+        result
+    })?;
     let options = *options;
     let editor_ipc_dir = editor_ipc_dir.map(Path::to_path_buf);
-    let executor = thread::Builder::new()
-        .name("nara-mcp-session".into())
-        .spawn(move || -> io::Result<()> {
-            let shutdown = ShutdownOnDrop(shutdown);
-            let mut session = Session::with_shutdown(
-                &project,
-                &options,
-                editor_ipc_dir.as_deref(),
-                Arc::clone(&shutdown.0),
-            );
-            let mut active = None;
-            let mut deadline = None;
-            let result = session.dispatch(receive, &reply, &mut active, &mut deadline);
-            let retired = session.shutdown_until(
-                active,
-                deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_TIMEOUT),
-            );
-            retired.and(result)
-        })?;
-    let mut write_error = None;
-    for reply in &replies {
-        let step = match reply {
-            Reply::Encoded(bytes) => output.write_all(&bytes).and_then(|()| output.flush()),
-            Reply::Rejected(id, error) => rpc::send_error(&mut output, &id, error),
-        };
-        if let Err(error) = step {
-            write_error = Some(error);
-            break;
-        }
-    }
-    drop(replies);
-    // Dropping the receiver also releases an executor blocked on a full reply queue.
+    let executor = super::Completion::spawn("nara-mcp-session", move || -> io::Result<()> {
+        let shutdown = ShutdownOnDrop(shutdown);
+        let mut session = Session::with_shutdown(
+            &project,
+            &options,
+            editor_ipc_dir.as_deref(),
+            Arc::clone(&shutdown.0),
+        );
+        let mut active = None;
+        let mut deadline = None;
+        let result = session.dispatch(receive, &reply, &mut active, &mut deadline);
+        let retired = session.shutdown_until(
+            active,
+            deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_TIMEOUT),
+        );
+        retired.and(result)
+    })?;
+    let written = write(replies, &_shutdown.0, &deadline);
     _shutdown.0.store(true, Ordering::Release);
-    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-    let executor_result = super::join_until(executor, deadline);
-    if let Some(error) = write_error {
-        return Err(error);
-    }
+    let deadline = *deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT);
+    let executor_result = executor.wait_until(deadline);
+    written?;
     executor_result??;
     if eof_observed.load(Ordering::Acquire) {
-        return super::join_until(reader, deadline)?;
+        return reader.wait_until(deadline)?;
     }
     // A caller-supplied synchronous reader may still be blocked. Propagate an
     // actual read timeout, but do not treat an open input pipe as an error.
-    match super::join_until(
-        reader,
-        deadline.min(Instant::now() + Duration::from_millis(50)),
-    ) {
+    match reader.wait_until(deadline.min(Instant::now() + Duration::from_millis(50))) {
         Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
         other => other?,
     }
@@ -235,8 +308,7 @@ struct InFlightCall {
     _permit: Option<Arc<Permit>>,
     meta: InFlightMeta,
     cancelled: Arc<AtomicBool>,
-    done: mpsc::Receiver<InFlightResult>,
-    handle: thread::JoinHandle<()>,
+    done: super::Completion<InFlightResult>,
 }
 
 fn is_fast_control_call(call: &Result<Call, RpcError>) -> bool {
@@ -279,19 +351,25 @@ struct Permit {
     bytes: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReserveError {
+    Full,
+    Poisoned,
+}
+
 impl Budget {
-    fn reserve(&self, bytes: usize) -> Option<Arc<Permit>> {
+    fn reserve(&self, bytes: usize) -> Result<Arc<Permit>, ReserveError> {
         // A torn count cannot be reconstructed from outstanding Arc clones.
         // Leave this lane poisoned (closed) for the rest of the connection.
-        let mut usage = self.0.lock().ok()?;
+        let mut usage = self.0.lock().map_err(|_| ReserveError::Poisoned)?;
         if usage.count >= REQUEST_QUEUE_CAPACITY
-            || bytes > REQUEST_BUDGET_BYTES.checked_sub(usage.bytes)?
+            || bytes > REQUEST_BUDGET_BYTES.saturating_sub(usage.bytes)
         {
-            return None;
+            return Err(ReserveError::Full);
         }
         usage.count += 1;
         usage.bytes += bytes;
-        Some(Arc::new(Permit {
+        Ok(Arc::new(Permit {
             budget: self.clone(),
             bytes,
         }))
@@ -429,28 +507,41 @@ fn read_calls(
             .as_ref()
             .map_or(0, Call::retained_bytes)
             .saturating_mul(2);
-        let rejected = if let Some(permit) = budget.reserve(bytes) {
-            match send.try_send((
-                call,
-                Admission {
-                    sequence,
-                    lane,
-                    cancelled: cancelled.clone(),
-                    permit,
-                },
-            )) {
-                Ok(()) => {
-                    if let Some(id) = tool_id {
-                        pending.retain(|_, flag| flag.strong_count() > 0);
-                        pending.insert(id, Arc::downgrade(&cancelled));
+        let rejected = match budget.reserve(bytes) {
+            Ok(permit) => {
+                match send.try_send((
+                    call,
+                    Admission {
+                        sequence,
+                        lane,
+                        cancelled: cancelled.clone(),
+                        permit,
+                    },
+                )) {
+                    Ok(()) => {
+                        if let Some(id) = tool_id {
+                            pending.retain(|_, flag| flag.strong_count() > 0);
+                            pending.insert(id, Arc::downgrade(&cancelled));
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    Err(mpsc::TrySendError::Full((call, _))) => call,
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => break,
-                Err(mpsc::TrySendError::Full((call, _))) => call,
             }
-        } else {
-            call
+            Err(ReserveError::Full) => call,
+            Err(ReserveError::Poisoned) => {
+                if let Ok(Call { id: Some(id), .. }) = call {
+                    reject(
+                        id,
+                        RpcError::new(
+                            RpcCode::Server,
+                            "MCP request accounting failed. Session closed.",
+                        ),
+                    )?;
+                }
+                return Err(io::Error::other("MCP request accounting poisoned"));
+            }
         };
         match rejected {
             Ok(call) => {
@@ -683,8 +774,8 @@ mod admission_tests {
             panic!("torn debit");
         });
         drop(permit);
-        assert!(budget.reserve(1).is_none());
-        assert!(Budget::default().reserve(REQUEST_BUDGET_BYTES).is_some());
+        assert!(matches!(budget.reserve(1), Err(ReserveError::Poisoned)));
+        assert!(Budget::default().reserve(REQUEST_BUDGET_BYTES).is_ok());
     }
 
     #[test]
@@ -717,13 +808,13 @@ mod admission_tests {
         let (_, active) = calls.recv().unwrap();
         assert!(active.load(Ordering::Acquire));
         let budget = active.permit.budget.clone();
-        assert!(budget.reserve(1).is_none());
+        assert!(matches!(budget.reserve(1), Err(ReserveError::Full)));
         let (controls, calls): (Vec<_>, Vec<_>) = calls
             .into_iter()
             .partition(|(_, a)| a.lane != Lane::Ordinary);
         assert_eq!(controls.len(), 3);
         drop(active);
-        assert!(budget.reserve(1).is_some());
+        assert!(budget.reserve(1).is_ok());
         assert_eq!(calls.len(), REQUEST_QUEUE_CAPACITY - 1);
         drop(calls);
         let call =
@@ -733,8 +824,8 @@ mod admission_tests {
         let bytes = call.retained_bytes();
         assert!(bytes > 3 * size_of::<Value>());
         let held = budget.reserve(REQUEST_BUDGET_BYTES - bytes + 1).unwrap();
-        assert!(budget.reserve(bytes).is_none());
+        assert!(matches!(budget.reserve(bytes), Err(ReserveError::Full)));
         drop(held);
-        assert!(budget.reserve(REQUEST_BUDGET_BYTES).is_some());
+        assert!(budget.reserve(REQUEST_BUDGET_BYTES).is_ok());
     }
 }

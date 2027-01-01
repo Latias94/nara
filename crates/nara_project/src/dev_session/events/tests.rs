@@ -408,3 +408,65 @@ fn poisoned_disk_cache_and_gate_reconcile_before_reusing_cursors() {
     assert_eq!(spool.durability_warnings(), 2);
     assert_eq!(read_spool_file(&path).unwrap().len(), 3);
 }
+
+fn poison_cursor(spool: &EventSpool) {
+    let _ = std::panic::catch_unwind(|| {
+        let mut state = spool.inner.lock().unwrap();
+        state.next_seq = 1;
+        panic!("torn cursor");
+    });
+}
+
+#[test]
+fn admitted_memory_batch_rechecks_quarantine_before_each_commit() {
+    let spool = EventSpool::in_memory(8);
+    let first = push_message(&spool, "first");
+    assert_eq!(first.seq, 1);
+    let mut tail = [first.clone(), first];
+    let (paused, ready) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    spool.state().after_admission = Some(Box::new(move || {
+        paused.send(()).unwrap();
+        wait.recv().unwrap();
+    }));
+    std::thread::scope(|scope| {
+        scope.spawn(|| spool.append_batch(&mut tail, 3));
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        poison_cursor(&spool);
+        assert!(spool.state().read_only);
+        resume.send(()).unwrap();
+    });
+    assert!(tail.iter().all(|event| event.seq == 0));
+    assert_eq!(spool.take_uncommitted(), tail);
+    assert_eq!(spool.dropped_count(), 3 + 1 + 2);
+    assert!(spool.query(0, 8, None, None).events.is_empty());
+}
+
+fn assert_poisoned_disk_fenced(remove: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("events.jsonl");
+    let spool = EventSpool::with_file(&path, 8).unwrap();
+    assert_eq!(push_message(&spool, "first").seq, 1);
+    poison_cursor(&spool);
+    if remove {
+        fs::remove_file(&path).unwrap();
+    } else {
+        File::create(&path).unwrap();
+    }
+    assert!(spool.query(0, 8, None, None).events.is_empty());
+    assert_eq!(push_message(&spool, "second").seq, 0);
+    assert_eq!(push_message(&spool, "third").seq, 0);
+    assert_eq!(spool.take_uncommitted().len(), 2);
+    assert_eq!(spool.dropped_count(), 2);
+    assert_eq!(path.exists(), !remove);
+}
+
+#[test]
+fn missing_history_after_poison_cannot_restart_cursors() {
+    assert_poisoned_disk_fenced(true);
+}
+
+#[test]
+fn empty_history_after_poison_cannot_restart_cursors() {
+    assert_poisoned_disk_fenced(false);
+}

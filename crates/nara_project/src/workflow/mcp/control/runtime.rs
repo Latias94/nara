@@ -108,7 +108,12 @@ pub(super) fn launch(
         extra_env: Vec::new(),
     };
     let deadline = Instant::now() + spec.startup_timeout;
-    let mut host = match DevSession::spawn_supervised(spec, "nara-mcp", || control.stop()) {
+    let mut host = match DevSession::spawn_guarded(
+        spec,
+        "nara-mcp",
+        || control.stop(),
+        Some(Box::new(Arc::clone(&artifacts))),
+    ) {
         Ok(host) => host,
         Err(error) => return session_error(error),
     };

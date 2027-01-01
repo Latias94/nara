@@ -12,7 +12,6 @@ use nara_dev_protocol::rebuild::{
 };
 use serde_json::json;
 pub use staging::CleanupGuard;
-pub(super) use staging::Generation;
 use std::{
     path::{Path, PathBuf},
     time::Instant,
@@ -67,7 +66,7 @@ impl CandidateRebuildCoordinator {
             let deadline = super::deadline_after(spec.startup_timeout)?;
             #[cfg(windows)]
             staging::check_image(&spec.executable)?;
-            let pending = DevSession::spawn_generation(spec.clone(), Some(slot))?;
+            let pending = DevSession::spawn_generation(spec.clone(), Some(Box::new(slot)))?;
             pending.acquire_until("nara-cli", deadline, &cancel)
         })();
         let active = match active {
@@ -189,7 +188,7 @@ impl CandidateRebuildCoordinator {
             let pending = attempt.run(Stage::LaunchCandidate, || {
                 #[cfg(windows)]
                 staging::check_image(&spec.executable)?;
-                DevSession::spawn_generation(spec, Some(slot))
+                DevSession::spawn_generation(spec, Some(Box::new(slot)))
             })?;
             check(stop())?;
             let (mut candidate, epoch) =

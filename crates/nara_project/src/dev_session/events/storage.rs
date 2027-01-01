@@ -15,6 +15,7 @@ impl EventSpool {
             let mut fresh = SpoolState::new(state.capacity);
             fresh.file_path = state.file_path.take();
             fresh.read_only = state.read_only || fresh.file_path.is_none();
+            fresh.needs_high_water = fresh.file_path.is_some();
             fresh.lock_timeout = state.lock_timeout;
             fresh.persistence_drops = state.persistence_drops;
             fresh.durability_warnings = state.durability_warnings.saturating_add(1);
@@ -131,7 +132,11 @@ impl EventSpool {
         let (bytes, header) = spool_metadata_and_header(path)?;
         let mut recovered = {
             let state = self.state();
-            if !force && bytes == state.file_bytes && header == state.header {
+            if !force
+                && !state.needs_high_water
+                && bytes == state.file_bytes
+                && header == state.header
+            {
                 return Ok(());
             }
             let mut recovered = SpoolState::new(state.capacity);
@@ -144,6 +149,10 @@ impl EventSpool {
         // Fallback and local loss counters may change during a disk read.
         std::mem::swap(&mut state.ring, &mut recovered.ring);
         state.dropped_count = recovered.dropped_count;
+        // Empty, header-only and missing files cannot prove cursor continuity.
+        if recovered.next_seq > 1 {
+            state.needs_high_water = false;
+        }
         state.next_seq = recovered.next_seq;
         state.external_drops = recovered.external_drops;
         state.file_bytes = recovered.file_bytes;
@@ -180,7 +189,14 @@ impl EventSpool {
             self.fallback_batch(records, drops);
             return;
         };
-        let external = self.state().external_drops.saturating_add(drops);
+        let state = self.state();
+        if state.needs_high_water || state.read_only {
+            drop(state);
+            self.fallback_batch(records, drops);
+            return;
+        }
+        let external = state.external_drops.saturating_add(drops);
+        drop(state);
         if drops != 0 {
             let line = serde_json::json!({"external_drops":external}).to_string();
             if self.persist(path, line.as_bytes(), None, external).is_err() {
@@ -193,7 +209,14 @@ impl EventSpool {
         }
         for i in 0..records.len() {
             let record = &mut records[i];
-            record.seq = self.state().next_seq;
+            let state = self.state();
+            if state.needs_high_water || state.read_only {
+                drop(state);
+                self.fallback_batch(&mut records[i..], 0);
+                return;
+            }
+            record.seq = state.next_seq;
+            drop(state);
             let bytes = enforce_serialized_budget(record);
             if record.seq == u64::MAX
                 || bytes
