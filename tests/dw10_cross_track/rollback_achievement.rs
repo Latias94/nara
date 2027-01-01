@@ -14,7 +14,7 @@ fn key() -> AchievementKey {
 }
 
 fn persist(game: &mut Game, operation: u128) -> Option<PlatformCommand> {
-    let plan = game.outbox.prepare(operation, game.capability());
+    let mut plan = game.outbox.prepare(operation, game.capability());
     let progress = Progress {
         stars: 1,
         outbox: plan.snapshot().encode_postcard().unwrap(),
@@ -36,19 +36,16 @@ fn persist(game: &mut Game, operation: u128) -> Option<PlatformCommand> {
         SaveDurability::Strict => StorageDurability::Strict,
         SaveDurability::Relaxed => StorageDurability::Relaxed,
         SaveDurability::Unknown => {
-            // Windows can't certify directory fsync. Exercise the rejection before
-            // simulating a provider's relaxed persistence ACK after verified reopen.
-            let unverified = game.outbox.prepare(operation, game.capability());
+            // Windows can't certify directory fsync. Exercise the NotDurable rejection
+            // on the active Ready plan (which cancels it), then prepare a fresh plan
+            // before simulating a provider's relaxed persistence ACK after verified reopen.
             assert_eq!(
                 game.outbox
-                    .committed(
-                        unverified,
-                        receipt.operation_id.0,
-                        StorageDurability::Unknown
-                    )
+                    .committed(plan, receipt.operation_id.0, StorageDurability::Unknown)
                     .err(),
                 Some(OutboxError::NotDurable)
             );
+            plan = game.outbox.prepare(operation, game.capability());
             StorageDurability::Relaxed
         }
         SaveDurability::Volatile => panic!("ephemeral save cannot release an unlock"),
