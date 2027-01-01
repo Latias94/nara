@@ -660,7 +660,7 @@ impl RenderFeature3d for DiffuseProbes {
                         })
                 })
             {
-                status.publish(sample);
+                status.publish(stamp, self.ambient_only, sample);
             }
             self.committed
                 .retain(|&(resident, _), sample| resident != target || sample.stamp == stamp);

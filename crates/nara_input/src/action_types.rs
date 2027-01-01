@@ -159,9 +159,14 @@ impl InputBinding {
         matches!(self, Self::MouseMotionAxis(_) | Self::MouseWheelAxis(_))
     }
 
-    pub(crate) fn relative_component(self, delta: Vec2) -> Option<f32> {
+    pub(crate) fn relative_component(self, delta: crate::axis::Motion) -> Option<f64> {
         match self {
-            Self::MouseMotionAxis(axis) | Self::MouseWheelAxis(axis) => Some(axis.component(delta)),
+            Self::MouseMotionAxis(MouseAxis::X) | Self::MouseWheelAxis(MouseAxis::X) => {
+                Some(delta.x)
+            }
+            Self::MouseMotionAxis(MouseAxis::Y) | Self::MouseWheelAxis(MouseAxis::Y) => {
+                Some(delta.y)
+            }
             _ => None,
         }
     }

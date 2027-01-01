@@ -791,6 +791,12 @@ impl<'a> RenderFeature3dView<'a> {
             .and_then(nara_render_core::ViewMapping3d::camera_world_position)
             .unwrap_or(self.camera_position)
     }
+
+    /// Absolute wind origin for `origin`, honoring `camera_origin_exempt` across rebases.
+    #[must_use]
+    pub fn wind_origin(&self, origin: Vec3) -> [f64; 3] {
+        crate::wind::wind_origin(&self.temporal, origin, self.camera_origin_exempt)
+    }
 }
 
 impl std::ops::Deref for RenderFeature3dView<'_> {

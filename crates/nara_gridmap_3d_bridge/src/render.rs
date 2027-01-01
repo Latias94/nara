@@ -83,6 +83,7 @@ struct FailedBake {
 }
 #[derive(Default)]
 struct MapState {
+    epoch: Option<(u64, u64)>,
     chunks: BTreeMap<GridChunkCoord, Chunk>,
     regions: Regions,
     config: GridMapRenderConfig,
@@ -102,16 +103,16 @@ impl MapState {
 
     fn refresh(&mut self, map: &GridMap3d, commands: &mut Commands, all: bool) {
         // A restored or replaced map can have a clean ledger and identical coordinates.
-        let generation = map
-            .occupied_chunks()
-            .next()
-            .and_then(|c| map.publication_token(c).ok());
+        let epoch = map.publication_epoch();
+        if self.epoch.replace(epoch).is_some_and(|old| old != epoch) {
+            self.retire(commands);
+            self.regions = Regions::default();
+            self.chunks.clear();
+            self.pending.clear();
+            self.errors.clear();
+        }
         self.chunks.retain(|&coord, chunk| {
             let keep = map.chunk(coord).is_some()
-                && generation.is_some_and(|t| {
-                    (t.map_incarnation, t.rollback_epoch)
-                        == (chunk.token.map_incarnation, chunk.token.rollback_epoch)
-                })
                 && map.ledger().stamp(coord).residency_gen == chunk.token.residency_gen;
             if !keep {
                 for &id in chunk.terrain.values() {

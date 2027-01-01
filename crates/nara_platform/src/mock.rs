@@ -24,6 +24,8 @@ pub enum MockFault {
 #[derive(Clone)]
 enum Callback {
     Complete(PlatformRequestId, Result<PlatformResponse, PlatformError>),
+    // A callback predating generation zero has no representable request ID.
+    Stale,
     Overlay(u64, bool),
     Invite(u64, JoinRequest),
 }
@@ -59,7 +61,7 @@ impl State {
     fn schedule(&mut self, event: Callback) {
         let key = self.next_callback_key();
         let queue = match event {
-            Callback::Complete(..) => 0,
+            Callback::Complete(..) | Callback::Stale => 0,
             Callback::Overlay(..) => 1,
             Callback::Invite(..) => 2,
         };
@@ -71,13 +73,20 @@ impl State {
         result: Result<PlatformResponse, PlatformError>,
     ) {
         let duplicates = std::mem::take(&mut self.duplicates);
-        if std::mem::take(&mut self.stale) {
-            id.account_generation = id.account_generation.wrapping_sub(1)
+        let stale = std::mem::take(&mut self.stale);
+        if std::mem::take(&mut self.drop_next) {
+            return;
         }
-        if !std::mem::take(&mut self.drop_next) {
-            for _ in 0..=duplicates {
-                self.schedule(Callback::Complete(id.clone(), result.clone()))
+        let callback = if stale && id.account_generation == 0 {
+            Callback::Stale
+        } else {
+            if stale {
+                id.account_generation -= 1;
             }
+            Callback::Complete(id, result)
+        };
+        for _ in 0..=duplicates {
+            self.schedule(callback.clone());
         }
     }
 }
@@ -164,6 +173,10 @@ impl PlatformEventSource for MockPlatformAdapter {
             let (generation, delivery) = match callback {
                 Callback::Complete(id, r) => {
                     (id.account_generation, sink.complete(id.clone(), r.clone()))
+                }
+                Callback::Stale => {
+                    sink.queues.stats.stale_callbacks += 1;
+                    (0, Ok(()))
                 }
                 Callback::Overlay(g, open) => (*g, sink.overlay(*g, "player".into(), *open)),
                 Callback::Invite(g, request) => {

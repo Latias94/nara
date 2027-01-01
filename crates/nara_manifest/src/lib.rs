@@ -821,7 +821,10 @@ fn web_module<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Strin
         return Ok(None);
     };
     let path = value.strip_prefix("./").unwrap_or(&value);
-    if !is_static_path(path) || path.chars().any(char::is_whitespace) || path.contains(['%', '#']) {
+    if !is_static_path(path)
+        || path.chars().any(char::is_whitespace)
+        || path.contains(['%', '#', '?'])
+    {
         return Err(D::Error::custom(
             "web_boot_module must be a portable relative module path such as './scripts/boot.js'",
         ));

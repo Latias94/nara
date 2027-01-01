@@ -80,7 +80,7 @@ pub struct DataTableReloaded {
 #[derive(Default, Resource)]
 pub struct DataTableRegistry {
     tables: BTreeMap<String, Registration>,
-    priorities: BTreeMap<AssetHandleId, i32>,
+    priorities: BTreeMap<Handle<DataTableAsset>, i32>,
     dirty: bool,
 }
 
@@ -193,8 +193,10 @@ impl DataTableRegistry {
 
     /// Sets an explicit discovery priority for a data table handle (higher wins on conflict).
     pub fn set_priority(&mut self, handle: Handle<DataTableAsset>, priority: i32) {
-        if self.priorities.insert(handle.id(), priority) != Some(priority) {
-            self.dirty = true;
+        if priority == 0 {
+            self.dirty |= self.priorities.remove(&handle).is_some();
+        } else {
+            self.dirty |= self.priorities.insert(handle, priority) != Some(priority);
         }
     }
 
@@ -205,6 +207,15 @@ impl DataTableRegistry {
         messages: &mut MessageWriter<DataTableReloaded>,
     ) {
         self.dirty = false;
+        self.priorities.retain(|&handle, _| {
+            let id = handle.id();
+            let revision = assets.slot_revision(handle);
+            // A standalone handle has no server claim. Its first publication may still
+            // be pending, but a vacant modified slot has already been removed.
+            revision.is_resident()
+                || server.is_some_and(|s| s.get_handle::<DataTableAsset>(id).is_some())
+                || (id.is_anonymous() && !id.is_server_anonymous() && !revision.was_modified())
+        });
         let mut pinned_handles = BTreeSet::new();
         for (table_id, entry) in &mut self.tables {
             // The last accepted slot may differ from the last attempted candidate.
@@ -239,7 +250,7 @@ impl DataTableRegistry {
         }
 
         let rank = |handle: Handle<DataTableAsset>| {
-            let priority = self.priorities.get(&handle.id()).copied().unwrap_or(0);
+            let priority = self.priorities.get(&handle).copied().unwrap_or(0);
             let product = server.and_then(|server| server.product(handle.id()));
             (Reverse(priority), product.is_none(), product, handle.id())
         };
@@ -487,6 +498,72 @@ mod tests {
             .resource_mut::<Assets<DataTableAsset>>()
             .insert(handle, table);
         app.update_with_delta(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn retiring_an_unpublished_server_handle_removes_its_priority() {
+        use nara_asset::AssetStore;
+        use nara_ecs::bevy_ecs::system::SystemState;
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+        let world = app.world_mut().unwrap();
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_anonymous::<DataTableAsset>()
+            .unwrap();
+        world
+            .resource_mut::<DataTableRegistry>()
+            .set_priority(handle, 7);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<DataTableRegistry>()
+                .priorities
+                .get(&handle),
+            Some(&7)
+        );
+        let world = app.world_mut().unwrap();
+        let mut system = SystemState::<AssetStore<DataTableAsset>>::new(world);
+        system.get_mut(world).unwrap().retire(handle).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(
+            app.world()
+                .resource::<DataTableRegistry>()
+                .priorities
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn discovery_priority_survives_preload_and_expires_on_removal() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+        let fallback = allocate_anonymous_handle().unwrap();
+        publish(&mut app, fallback, table("inventory", 1));
+        for n in 2..34 {
+            let handle = allocate_anonymous_handle().unwrap();
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<DataTableRegistry>()
+                .set_priority(handle, 1);
+            app.update_with_delta(Duration::ZERO).unwrap();
+            publish(&mut app, handle, table("inventory", n));
+            assert_eq!(
+                app.world()
+                    .resource::<DataTableRegistry>()
+                    .handle("inventory"),
+                Some(handle)
+            );
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<Assets<DataTableAsset>>()
+                .remove(handle)
+                .unwrap();
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let registry = app.world().resource::<DataTableRegistry>();
+            assert_eq!(registry.handle("inventory"), Some(fallback));
+            assert!(registry.priorities.is_empty());
+        }
     }
 
     #[test]

@@ -935,3 +935,98 @@ impl Pipelines {
         }
     }
 }
+
+#[test]
+fn budgeted_prewarm_orders_manifest_targets_and_recovery_identically() {
+    use nara_render_core::gpu::PsoPrewarmQueue;
+    let mut keys = Vec::new();
+    for tier in [MaterialLayoutTier::FullPbr, MaterialLayoutTier::LeanPbr] {
+        let key = MaterialPipelineKey::stock(tier, false, true);
+        for format in [
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Bgra8Unorm,
+        ] {
+            for atmosphere in [true, false] {
+                keys.push(PipelineKey(
+                    PassPipeline::Sky(
+                        format,
+                        MsaaSamples::Off,
+                        atmosphere,
+                        super::super::OpaqueMrt::COLOR,
+                    ),
+                    key.clone(),
+                ));
+            }
+        }
+    }
+    let mut expected = VecDeque::new();
+    for round in 0..8 {
+        keys.rotate_left(1);
+        let mut plan = WarmPlan::default();
+        let mut targets = [Concrete::default(), Concrete::default()];
+        let mut recovery = WarmCapacity::default();
+        for (i, key) in keys.iter().enumerate() {
+            plan.stock(key.clone());
+            targets[(i + round) % 2].keys.insert(key.clone());
+            let failure = keys[i % 2].clone();
+            recovery.depend(failure.clone(), &HashSet::from([key.clone()]));
+            recovery.reject(failure);
+        }
+        let mut manifest = VecDeque::new();
+        plan.enqueue_into(&mut WarmCapacity::default(), &mut manifest);
+        if round == 0 {
+            expected = manifest.clone();
+        }
+        assert_eq!(expected.len(), keys.len());
+        assert!(manifest == expected);
+        let mut concrete = PsoPrewarmQueue::<(MaterialPipelineKey, PassPipeline)>::default();
+        Concrete::enqueue_for(
+            &mut targets,
+            None,
+            &mut WarmCapacity::default(),
+            &mut concrete,
+        );
+        assert!(concrete.pending().eq(&expected));
+        let mut recovered = VecDeque::new();
+        recovery.recover(&mut recovered);
+        assert!(recovered == expected);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn individual_and_group_admission_classify_invalid_and_unsupported_targets_alike() {
+    let gpu = crate::gpu::gpu_driven::noop_gpu(None);
+    let mut pipelines = Pipelines::new(&gpu, None);
+    let key = MaterialPipelineKey::stock(MaterialLayoutTier::FullPbr, false, true);
+    for (format, expected) in [
+        (wgpu::TextureFormat::Depth32Float, Outcome::Failed),
+        (wgpu::TextureFormat::Bc1RgbaUnorm, Outcome::Unsupported),
+    ] {
+        let pass = PassPipeline::Sky(
+            format,
+            MsaaSamples::Off,
+            false,
+            super::super::OpaqueMrt::COLOR,
+        );
+        assert_eq!(
+            pipelines.prewarm_one(key.clone(), None, pass, 1, true),
+            expected
+        );
+        let group = WarmGroup {
+            shader: None,
+            passes: HashSet::from([pass]),
+        };
+        let mut report = PsoPrewarmReport::default();
+        pipelines.prewarm_group(
+            key.clone(),
+            group,
+            1,
+            &mut report,
+            &mut WarmCapacity::default(),
+        );
+        let mut reference = PsoPrewarmReport::default();
+        reference.record(expected, 1);
+        assert_eq!(report, reference);
+    }
+}
