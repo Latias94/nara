@@ -420,10 +420,11 @@ mod native {
                 pipeline_cache: None,
                 allow_dispatch: false,
             };
-            for (feature, expected) in [
-                (&mut fog as &mut dyn RenderFeature3d, 6),
-                (&mut clouds, 7),
-                (&mut water, 10),
+            for (feature, expected, masks) in [
+                (&mut fog as &mut dyn RenderFeature3d, 6, 0),
+                (&mut clouds, 7, 0),
+                // River and ocean each replay both single-sample and MSAA depth.
+                (&mut water, 10, 4),
             ] {
                 feature.extract(&world, &[&frame]);
                 let mut recipes = Vec::new();
@@ -437,7 +438,12 @@ mod native {
                         &mut recipes,
                     );
                 }
-                assert_eq!(recipes.len(), expected);
+                let reactive = recipes
+                    .iter()
+                    .filter(|key| key.pass == nara_render_3d::EffectPsoPassKind::ReactiveMask)
+                    .count();
+                assert_eq!(reactive, masks);
+                assert_eq!(recipes.len() - reactive, expected);
                 for (i, recipe) in recipes.iter().enumerate() {
                     ctx.allow_dispatch = false;
                     for other in &recipes[i..] {
@@ -734,6 +740,99 @@ mod native {
         world
             .spawn((fog, pose, GlobalTransform::from_transform(pose), layers))
             .id()
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn aerial_only_preserves_sky_and_near_geometry_for_both_sample_counts() {
+        for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
+            let mut world = World::new();
+            let camera = world
+                .spawn((
+                    Camera {
+                        pipeline: nara_render_data::CameraPipeline::Pbr3d(
+                            nara_render_data::Pbr3dCameraConfig {
+                                msaa,
+                                ..Default::default()
+                            },
+                        ),
+                        ..Camera::pbr_3d()
+                    },
+                    nara_render_3d::AtmosphericSky3d::CLEAR,
+                ))
+                .id();
+            let views = [TestView::orthographic(camera, 6.)];
+            let mut render = FogRenderTest::new(96, 96);
+            for (x, d) in [(-1.5, 4.), (1.5, 40.)] {
+                cuboid(&mut world, Vec3::new(x, 0., -d), Vec3::new(2., 3., 1.));
+            }
+            let clear = render.draw(&world, &views);
+            let mut fog = VolumetricFog3d {
+                base_density: 0.,
+                max_distance: 8.,
+                grid_dimensions: nara_world_3d::FogGridDimensions([8, 8, 4]),
+                ..atmosphere()
+            };
+            fog.aerial_perspective.enabled = true;
+            fog.aerial_perspective.rayleigh_extinction_per_meter = nara_core::LinearRgb::BLACK;
+            fog.aerial_perspective.mie_extinction_per_meter = 0.;
+            let entity = world.spawn(fog).id();
+            let zero = render.draw(&world, &views);
+            zero.assert_region_within_1lsb(&clear, 0..96, 0..96);
+            fog.aerial_perspective.mie_extinction_per_meter = 0.1;
+            world.entity_mut(entity).insert(fog);
+            let hazy = render.draw(&world, &views);
+            hazy.save(&format!("aerial-{msaa:?}"));
+            hazy.assert_region_within_1lsb(&clear, 16..32, 36..60);
+            hazy.assert_region_within_1lsb(&clear, 8..88, 4..14);
+            assert_ne!(hazy.pixel(72, 48), clear.pixel(72, 48));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn aerial_oblique_infinite_projection_uses_longer_paths_without_atmospheric_sky() {
+        let mut world = World::new();
+        let projection = CameraProjection::Perspective {
+            fov_y: std::f32::consts::FRAC_PI_2,
+            near: 0.1,
+            far: None,
+        };
+        let camera = world
+            .spawn(Camera::pbr_3d().try_with_projection(projection).unwrap())
+            .id();
+        let views = [TestView::new(camera, projection)];
+        let mut render = FogRenderTest::new(97, 97);
+        let wall = cuboid(
+            &mut world,
+            Vec3::new(0., 0., -20.5),
+            Vec3::new(48., 24., 1.),
+        );
+        world
+            .entity_mut(wall)
+            .insert(StandardMaterial::unlit(Color::WHITE));
+        let clear = render.draw(&world, &views);
+        let mut fog = VolumetricFog3d {
+            base_density: 0.,
+            max_distance: 8.,
+            grid_dimensions: nara_world_3d::FogGridDimensions([8, 8, 4]),
+            ..atmosphere()
+        };
+        fog.aerial_perspective.enabled = true;
+        fog.aerial_perspective.rayleigh_extinction_per_meter = nara_core::LinearRgb::BLACK;
+        fog.aerial_perspective.mie_extinction_per_meter = 0.06;
+        fog.aerial_perspective.horizon_blend_strength = 0.;
+        world.spawn(fog);
+        let hazy = render.draw(&world, &views);
+        hazy.save("aerial-infinite-perspective");
+        assert_eq!(clear.pixel(48, 48), clear.pixel(84, 48));
+        let center = hazy.pixel(48, 48)[0];
+        let edge = hazy.pixel(84, 48)[0];
+        assert!(
+            edge < center && center < clear.pixel(48, 48)[0],
+            "center={center}, edge={edge}"
+        );
+        hazy.assert_region_within_1lsb(&clear, 5..90, 0..10);
     }
 
     fn atmosphere() -> VolumetricFog3d {

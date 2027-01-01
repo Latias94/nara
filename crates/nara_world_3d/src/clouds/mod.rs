@@ -72,7 +72,38 @@ const RAYMARCH: u64 = 1;
 const RESOLVE: u64 = 2;
 const COMPOSITE: u64 = 3;
 
+/// Per-view optical coefficients published by the selected fog volume.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+pub(crate) struct AerialMedium {
+    extinction: [f32; 4],
+    horizon: [f32; 4],
+}
+
+impl From<crate::VolumetricFog3d> for AerialMedium {
+    fn from(fog: crate::VolumetricFog3d) -> Self {
+        let a = fog.aerial_perspective;
+        if !a.enabled {
+            return Self::default();
+        }
+        Self {
+            extinction: a
+                .rayleigh_extinction_per_meter
+                .to_vec3()
+                .extend(a.mie_extinction_per_meter)
+                .to_array(),
+            horizon: [
+                a.horizon_blend_start,
+                a.horizon_blend_end,
+                a.horizon_blend_strength,
+                fog.max_distance,
+            ],
+        }
+    }
+}
+
 struct CloudSample {
+    aerial: AerialMedium,
     identity: CloudIdentity,
     advection: [f64; 2],
 }
@@ -83,7 +114,8 @@ impl CloudSample {
             (self.advection[0] - previous.advection[0]) as f32,
             (self.advection[1] - previous.advection[1]) as f32,
         );
-        (self.identity == previous.identity && offset.is_finite()).then_some(offset)
+        (self.aerial == previous.aerial && self.identity == previous.identity && offset.is_finite())
+            .then_some(offset)
     }
 }
 
@@ -526,6 +558,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             advection += volume_wind(wind_field).1.advection();
         }
         let sample = CloudSample {
+            aerial: board.get::<AerialMedium>().copied().unwrap_or_default(),
             identity: self.authored.identity(
                 view.view.id,
                 WorldOriginOffset3d {
@@ -548,6 +581,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             (volume_wind(wind_field), light_mask),
             &self.authored,
         );
+        uniform.aerial = sample.aerial;
         let pipelines = self
             .pipelines
             .get_or_insert_with(|| CloudPipelines::new(gpu.device()));

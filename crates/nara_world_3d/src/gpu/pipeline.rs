@@ -30,6 +30,15 @@ impl PipelineKey {
         self.has_scene_lighting = self.color.is_some() && enabled;
         self
     }
+    pub(crate) fn is_shadow(self) -> bool {
+        self.shadow
+    }
+
+    pub(crate) fn with_depth_coverage(mut self, enabled: bool) -> Self {
+        self.depth_coverage = self.color.is_none() && enabled;
+        self
+    }
+
     pub(crate) fn foliage_shadow(view: &RenderFeature3dView<'_>, coverage: bool) -> Self {
         Self {
             depth_coverage: coverage,
@@ -115,12 +124,22 @@ impl PipelineKey {
                     count: self.samples,
                     ..Default::default()
                 },
-                fragment: self.color.map(|_| wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some(fragment),
-                    compilation_options: Default::default(),
-                    targets: std::slice::from_ref(&targets),
-                }),
+                fragment: (self.color.is_some() || self.depth_coverage).then_some(
+                    wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(if self.depth_coverage {
+                            "fs_depth_coverage"
+                        } else {
+                            fragment
+                        }),
+                        compilation_options: Default::default(),
+                        targets: if self.color.is_some() {
+                            std::slice::from_ref(&targets)
+                        } else {
+                            &[]
+                        },
+                    },
+                ),
                 multiview_mask: None,
                 cache,
             },

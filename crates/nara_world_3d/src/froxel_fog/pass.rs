@@ -320,6 +320,9 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         metadata: &mut nara_render_3d::ViewMetadata,
     ) {
         if let Some(fog) = self.extraction.views.get(&view.id) {
+            if fog.settings.aerial_perspective.enabled {
+                metadata.insert(crate::clouds::AerialMedium::from(fog.settings));
+            }
             metadata.insert(AtmosphereLut { range: fog.range() });
         }
     }

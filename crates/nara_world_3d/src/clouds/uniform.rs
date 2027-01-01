@@ -22,6 +22,7 @@ pub(super) struct CloudUniform {
     pub(super) tiles: [[u32; 4]; 32],
     pub(super) hero_min: [f32; 4],
     pub(super) hero_max: [f32; 4],
+    pub(super) aerial: AerialMedium,
 }
 
 // Conservative projected AABBs on a 16 x 8 grid. A box crossing the eye plane
@@ -198,6 +199,7 @@ impl CloudUniform {
             hero_noise_phase: [hero_phase.x, hero_phase.y, 0.0, 0.0],
             heroes,
             hero_min: hero_min.extend(0.).to_array(),
+            aerial: AerialMedium::default(),
             hero_max: hero_max.extend(0.).to_array(),
             tiles: hero_tiles(
                 active,
