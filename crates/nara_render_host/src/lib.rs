@@ -114,6 +114,10 @@ mod device {
         RendererRecovery, WgpuRenderError,
     };
 
+    pub(crate) fn is_device_lost(error: &WgpuRenderError, ctx: &GpuContext) -> bool {
+        matches!(error, WgpuRenderError::DeviceLost) || ctx.is_lost()
+    }
+
     #[derive(Default)]
     pub(crate) struct DeviceTransition {
         pub history: super::recovery::DeviceLossHistory,

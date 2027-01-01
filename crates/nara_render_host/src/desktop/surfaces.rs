@@ -247,6 +247,27 @@ impl DesktopPresentationDriver {
         self.sync_health(world, false);
     }
 
+    // Native backends may retain a Closing entry after destroying its provider.
+    // A suspended window still owns its slot even while its surface is absent.
+    pub(super) fn prune_closed_surfaces(&mut self, world: &World, handles: &BackendWindowHandles) {
+        let mut live_windows = None;
+        self.surfaces.retain(|&id, slot| {
+            slot.surface.is_some()
+                || handles
+                    .surface_lifecycle(id)
+                    .is_some_and(|s| s.state != WindowSurfaceState::Closing)
+                || live_windows
+                    .get_or_insert_with(|| {
+                        world
+                            .try_query::<&Window>()
+                            .map_or_else(HashSet::new, |mut query| {
+                                query.iter(world).map(|window| window.id).collect()
+                            })
+                    })
+                    .contains(&id)
+        });
+    }
+
     pub(super) fn sync_surfaces(
         &mut self,
         world: &mut World,
@@ -327,6 +348,7 @@ impl DesktopPresentationDriver {
                 }
             }
         }
+        self.prune_closed_surfaces(world, handles);
         Ok(redraw)
     }
 }

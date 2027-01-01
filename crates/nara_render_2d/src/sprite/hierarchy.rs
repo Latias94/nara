@@ -87,13 +87,13 @@ fn hierarchy_root(
 #[cfg(feature = "sprite-render")]
 #[derive(nara_ecs::SystemParam)]
 pub(crate) struct RenderOrderScene<'w, 's> {
-    orders: crate::inclusive_query::InclusiveQuery<
+    orders: nara_ecs::InclusiveQuery<
         'w,
         's,
         &'static nara_scene::spatial::GlobalRenderOrder2d,
         nara_ecs::With<nara_scene::spatial::RenderOrder2d>,
     >,
-    parents: crate::inclusive_query::InclusiveQuery<'w, 's, &'static nara_scene::spatial::ChildOf>,
+    parents: nara_ecs::InclusiveQuery<'w, 's, &'static nara_scene::spatial::ChildOf>,
     entities: &'w nara_ecs::bevy_ecs::entity::Entities,
 }
 

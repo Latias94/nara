@@ -28,11 +28,31 @@ pub enum SurfaceError {
     Gpu(#[from] WgpuRenderError),
 }
 
+// Both owners release the backend window source before the lease. A lifecycle
+// probe needs the real source and lease, but never configures a swapchain.
+enum SurfaceOwner {
+    Native(wgpu::Surface<'static>),
+    #[cfg(all(test, not(target_family = "wasm")))]
+    Probe {
+        _source: nara_window::backend::WindowSurfaceHandleSource,
+    },
+}
+
+impl SurfaceOwner {
+    fn native(&self) -> &wgpu::Surface<'static> {
+        match self {
+            Self::Native(surface) => surface,
+            #[cfg(all(test, not(target_family = "wasm")))]
+            Self::Probe { .. } => unreachable!("lifecycle probes cannot draw"),
+        }
+    }
+}
+
 pub struct DesktopSurface {
     pub window: WindowId,
     // WGPU drops its backend surface before the owned WindowSurfaceHandleSource.
     // Keep this before the lease on implicit Drop (including cancelled worker replies).
-    handle: wgpu::Surface<'static>,
+    handle: SurfaceOwner,
     lease: Arc<WindowSurfaceLease>,
     // Allocate once per configuration. Each frame moves just the pointer out and back.
     configured: Option<Box<ConfiguredSurface>>,
@@ -302,13 +322,24 @@ impl DesktopSurface {
         window: WindowId,
     ) -> Result<Self, SurfaceError> {
         let (source, lease) = handles.acquire_surface(window)?.into_parts();
-        Ok(Self {
+        let handle = SurfaceOwner::Native(instance.create_surface(source)?);
+        Ok(Self::from_owner(window, handle, lease))
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn probe(handles: &BackendWindowHandles, window: WindowId) -> Self {
+        let (source, lease) = handles.acquire_surface(window).unwrap().into_parts();
+        Self::from_owner(window, SurfaceOwner::Probe { _source: source }, lease)
+    }
+
+    fn from_owner(window: WindowId, handle: SurfaceOwner, lease: WindowSurfaceLease) -> Self {
+        Self {
             window,
-            handle: instance.create_surface(source)?,
+            handle,
             next_presentation_sequence: lease.next_presentation_sequence(),
             lease: Arc::new(lease),
             configured: None,
-        })
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -328,7 +359,7 @@ impl DesktopSurface {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn compatible_surface(&self) -> &wgpu::Surface<'static> {
-        &self.handle
+        self.handle.native()
     }
 
     pub fn configure(
@@ -357,7 +388,7 @@ impl DesktopSurface {
             return Ok(false);
         }
         let maximum = context.device().limits().max_texture_dimension_2d;
-        let caps = self.handle.get_capabilities(context.adapter());
+        let caps = self.handle.native().get_capabilities(context.adapter());
         let mut config = configuration(
             &caps,
             extent,
@@ -369,7 +400,7 @@ impl DesktopSurface {
         .ok_or(SurfaceError::Unsupported)?;
         context.check_device_health(&owner)?;
         config.desired_maximum_frame_latency = latency;
-        self.handle.configure(context.device(), &config);
+        self.handle.native().configure(context.device(), &config);
         self.configured = Some(Box::new(ConfiguredSurface {
             latency,
             binding: current.stamp.binding,
@@ -404,7 +435,7 @@ impl DesktopSurface {
             return Ok(SurfaceAcquisition::Skipped);
         };
         acquire_with_boundary(
-            &self.handle,
+            self.handle.native(),
             &self.lease,
             &mut self.configured,
             &mut self.next_presentation_sequence,
@@ -428,7 +459,7 @@ impl DesktopSurface {
         };
         owner.check_live()?;
         acquire_with_boundary(
-            &self.handle,
+            self.handle.native(),
             &self.lease,
             &mut self.configured,
             &mut self.next_presentation_sequence,

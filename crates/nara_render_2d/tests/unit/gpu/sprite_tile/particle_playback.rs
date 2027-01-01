@@ -410,6 +410,56 @@ fn poisoned_playback_retires_buffers_and_ignores_a_late_commit() {
 
 #[cfg(all(not(target_family = "wasm"), panic = "unwind"))]
 impl super::super::ParticleDevice {
+    pub(in crate::gpu::sprite_tile) fn verify_burst_during_device_loss(
+        &self,
+        runtime: &mut nara_app::RuntimeInstance,
+        entity: nara_ecs::Entity,
+    ) {
+        use super::super::{GpuParticlePlayback, ParticleExtraction};
+        let gpu = self.prepared().unwrap().gpu.clone();
+        gpu.device().destroy();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !gpu.is_lost() && std::time::Instant::now() < until {
+            let _ = gpu.device().poll(wgpu::PollType::Poll);
+            std::thread::yield_now();
+        }
+        assert!(gpu.is_lost());
+        let edited = runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    world
+                        .get_mut::<GpuParticlePlayback>(entity)
+                        .unwrap()
+                        .burst(3);
+                })
+            })
+            .unwrap();
+        assert!(edited.post_operation_fault.is_none());
+        // Keep the lost owner registered across both extractions. The second step
+        // must neither discard nor duplicate the first step's immediate births.
+        for _ in 0..2 {
+            runtime
+                .drive(nara_app::FixedTime::DEFAULT_TIMESTEP)
+                .unwrap();
+        }
+        let extraction = runtime
+            .world()
+            .get_non_send::<ParticleExtraction>()
+            .unwrap();
+        let mut steps = Vec::new();
+        extraction.startup[&entity]
+            .value
+            .plan(Some(u64::MAX), 0, &mut steps)
+            .unwrap();
+        assert_eq!(
+            steps
+                .iter()
+                .map(SimulationParams::immediate_burst)
+                .sum::<u32>(),
+            3
+        );
+    }
+
     pub(in crate::gpu::sprite_tile) fn verify_capture_retirement(
         &mut self,
         runtime: &mut nara_app::RuntimeInstance,

@@ -6,7 +6,6 @@ use effects::{extract_particles, extract_trail};
 pub(crate) use text::GlyphFrame;
 pub use text::{GlyphDiagnostic, Text2dLayoutCache, Text2dLayoutStats};
 
-use crate::inclusive_query::InclusiveQuery;
 use crate::lighting::Unlit2d;
 use crate::material::ShaderMaterial2d;
 use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
@@ -18,6 +17,7 @@ use crate::tilemap::{TileSet, Tilemap};
 use crate::trail::{Trail2d, Trail2dRamps, Trail2dState};
 use nara_asset::{AssetServer, AssetStates, Assets, Handle, TextureRef};
 use nara_core::{Affine2, Vec2};
+use nara_ecs::InclusiveQuery;
 use nara_ecs::{
     Entity, Has, Or, Query, Res, ResMut, Resource, SystemParam, With,
     bevy_ecs::{self, entity::EntityHashSet, error::BevyError, query::QueryData},

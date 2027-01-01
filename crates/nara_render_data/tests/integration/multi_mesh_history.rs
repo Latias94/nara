@@ -160,3 +160,25 @@ fn multimesh_2d_mixed_signed_zero_batch_only_changes_uploaded_slots() {
     assert_eq!(data.dirty_range_since(revision), 1..2);
     assert_eq!(data.as_slice()[1].custom_data.x.to_bits(), 0);
 }
+
+#[test]
+fn bounds_reject_nonfinite_sizes_and_overflow() {
+    use nara_core::Vec2;
+    use nara_render_data::{MultiMesh2dInstance, MultiMesh2dInstances};
+    let instances = MultiMesh2dInstances::new([MultiMesh2dInstance {
+        scale: Vec2::splat(4.),
+        ..Default::default()
+    }])
+    .unwrap();
+    for size in [
+        Vec2::new(f32::NAN, 1.),
+        Vec2::new(1., f32::INFINITY),
+        Vec2::splat(f32::MAX),
+    ] {
+        assert!(instances.local_bounds(size).is_none());
+    }
+    assert_eq!(
+        instances.local_bounds(-Vec2::ONE).unwrap().max,
+        Vec2::splat(2.)
+    );
+}

@@ -65,7 +65,7 @@ pub struct WorldPointer<'w, 's> {
 }
 
 impl WorldPointer<'_, '_> {
-    /// Picks the first presented subview of `camera` that contains the point.
+    /// Picks the topmost presented subview of `camera` that contains the point.
     #[must_use]
     pub fn window_to_world(&self, camera: Entity, logical_position: Vec2) -> Option<Vec2> {
         self.presented()?
@@ -537,6 +537,39 @@ pub(crate) struct PresentedWorldFrames {
     windows: BTreeMap<WindowId, PresentedWorldFrame>,
 }
 
+impl PresentedWorldFrames {
+    fn insert_window(&mut self, frame: PresentedWorldFrame) {
+        let id = frame.window.id;
+        self.windows.insert(id, frame);
+        self.latest = Some(id);
+    }
+
+    fn remove_window(&mut self, window: WindowId) {
+        self.windows.remove(&window);
+        if self.latest == Some(window) {
+            self.recompute_latest();
+        }
+    }
+
+    fn retain_windows(&mut self, mut keep: impl FnMut(&PresentedWorldFrame) -> bool) {
+        self.windows.retain(|_, frame| keep(frame));
+        if self
+            .latest
+            .is_some_and(|id| !self.windows.contains_key(&id))
+        {
+            self.recompute_latest();
+        }
+    }
+
+    fn recompute_latest(&mut self) {
+        self.latest = self
+            .windows
+            .iter()
+            .max_by_key(|(_, frame)| frame.presentation)
+            .map(|(&id, _)| id);
+    }
+}
+
 #[derive(Debug)]
 struct PresentedWorldFrame {
     window: RenderWindowPacket,
@@ -571,7 +604,7 @@ impl PresentedWorldFrame {
         matches_view: impl Fn(&ExtractedView) -> bool,
     ) -> Option<Vec2> {
         let raster_point = self.raster_point(position)?;
-        let view = self.views.iter().find(|view| {
+        let view = self.pickable_views().rev().find(|view| {
             view.mapping_2d().is_some() && matches_view(view) && contains_raster(view, raster_point)
         })?;
         view.viewport_to_world(raster_point)
@@ -696,22 +729,18 @@ fn publish_world_frame(
     }
     let world_origin_offset = packet.resolve_world_origin(world);
     let mut presented = world.get_resource_or_init::<PresentedWorldFrames>();
-    presented.latest = Some(window.id);
     if let Some(input_mapping) = mapping.filter(|_| !packet.views().is_empty()) {
-        presented.windows.insert(
-            window.id,
-            PresentedWorldFrame {
-                window,
-                presentation: packet.presentation_stamp(),
-                canvas: packet.world_canvas(),
-                input_mapping,
-                views: packet.shared_views(),
-                world_origin_offset,
-                authority,
-            },
-        );
+        presented.insert_window(PresentedWorldFrame {
+            window,
+            presentation: packet.presentation_stamp(),
+            canvas: packet.world_canvas(),
+            input_mapping,
+            views: packet.shared_views(),
+            world_origin_offset,
+            authority,
+        });
     } else {
-        presented.windows.remove(&window.id);
+        presented.remove_window(window.id);
         PresentedDepthPanels::clear(world, window.id);
     }
 }
@@ -725,7 +754,7 @@ pub fn clear_presented_world_frame(world: &mut World) {
 /// Retires the displayed geometry for a single window.
 pub fn clear_presented_window_frame(world: &mut World, window: WindowId) {
     if let Some(mut presented) = world.get_resource_mut::<PresentedWorldFrames>() {
-        presented.windows.remove(&window);
+        presented.remove_window(window);
     }
     PresentedDepthPanels::clear(world, window);
 }
@@ -738,7 +767,7 @@ pub(crate) fn invalidate_window_presentation(
     canvas: Option<Res<WorldCanvas>>,
 ) {
     if let Some(mut presented) = presented {
-        presented.windows.retain(|_, frame| {
+        presented.retain_windows(|frame| {
             frame.matches_geometry(&windows, canvas.as_deref().copied())
                 && !events.as_ref().is_some_and(|events| {
                     events.as_slice().iter().any(|event| {

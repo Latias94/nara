@@ -23,7 +23,7 @@ struct Raster {
 
 fn covers(p: vec2f, kind: vec2f, corners: vec4f) -> bool {
     if kind.x == 2.0 { return all(p >= vec2f(0.0)) && p.x + p.y <= 1.0; }
-    if any(abs(p) > vec2f(1.0)) { return false; }
+    if !all(abs(p) <= vec2f(1.0)) { return false; }
     if kind.x == 0.0 { return true; }
     if kind.x == 1.0 { return length(p) <= 1.0 && length(p) >= kind.y; }
     if kind.x == 3.0 {
@@ -38,7 +38,7 @@ fn covers(p: vec2f, kind: vec2f, corners: vec4f) -> bool {
     }
     let star = kind.x < 0.0;
     let wedge = 3.14159265 / max(select(kind.y, -kind.x, star), 3.0);
-    let angle = abs(fract(atan2(p.x, p.y)/(2.0*wedge)+0.5)-0.5)*2.0*wedge;
+    let angle = abs(fract(atan2(p.x, select(p.y, 1.0, all(p == vec2f(0.0))))/(2.0*wedge)+0.5)-0.5)*2.0*wedge;
     let tip = select(2.0*wedge, wedge, star);
     let edge = vec2f(sin(tip),cos(tip))*select(1.0,kind.y,star);
     let q = vec2f(sin(angle),cos(angle))*length(p);

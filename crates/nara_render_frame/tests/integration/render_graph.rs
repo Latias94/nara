@@ -364,3 +364,19 @@ fn aliased_slots_wait_for_all_readers_and_delay_dependent_work() {
         &[vec![0, 3], vec![1, 4], vec![2]]
     );
 }
+
+#[test]
+fn culled_version_writer_preserves_write_and_read_hazards() {
+    let mut graph = RenderGraph::<()>::new();
+    let v0 = graph.transient("attachment", ());
+    let v1 = graph.next_version(v0);
+    let v2 = graph.next_version(v1);
+    graph.add_pass(PassId("P0"), (), &[], &[v0], &[]);
+    graph.add_pass(PassId("P1"), (), &[v0], &[], &[]);
+    graph.add_pure_pass(PassId("P2"), (), &[], &[v1], &[]);
+    graph.add_pass(PassId("P3"), (), &[], &[v2], &[]);
+    let plan = graph.compile().unwrap();
+    assert_eq!(plan.culled_passes(), &[PassId("P2")]);
+    assert_eq!(pass_order(&plan), ["P0", "P1", "P3"].map(PassId));
+    assert_eq!(plan.pass_predecessors(2), &[0, 1]);
+}

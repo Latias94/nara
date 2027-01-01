@@ -1,6 +1,70 @@
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 //! Two-dimensional cameras, drawing, and optional runtime integration.
 //!
 //! The `runtime` feature enables camera extraction and plugins.
+
+/// Canonicalizes `f32` cache keys so `-0.0` matches `+0.0` and all `NaN` payloads compare equal.
+#[cfg(feature = "sprite-render")]
+pub(crate) fn canonical_f32_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        f32::NAN.to_bits()
+    } else if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Bit-canonical tilemap projection cache key that treats unchanged `NaN` or `-0.0` side lengths
+/// as equal without rebuilding chunks or resetting occluder caches every frame.
+#[cfg(feature = "sprite-render")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectionKey {
+    #[default]
+    Orthogonal,
+    IsometricDiamond,
+    IsometricStaggered {
+        axis: crate::tilemap::TileStaggerAxis,
+        index: crate::tilemap::TileStaggerIndex,
+    },
+    HexPointy {
+        stagger_index: crate::tilemap::TileStaggerIndex,
+        hex_side_length: u32,
+    },
+    HexFlat {
+        stagger_index: crate::tilemap::TileStaggerIndex,
+        hex_side_length: u32,
+    },
+}
+
+#[cfg(feature = "sprite-render")]
+impl From<crate::tilemap::TileGridProjection2d> for ProjectionKey {
+    fn from(projection: crate::tilemap::TileGridProjection2d) -> Self {
+        use crate::tilemap::TileGridProjection2d;
+        match projection {
+            TileGridProjection2d::Orthogonal => Self::Orthogonal,
+            TileGridProjection2d::IsometricDiamond => Self::IsometricDiamond,
+            TileGridProjection2d::IsometricStaggered { axis, index } => {
+                Self::IsometricStaggered { axis, index }
+            }
+            TileGridProjection2d::HexPointy {
+                stagger_index,
+                hex_side_length,
+            } => Self::HexPointy {
+                stagger_index,
+                hex_side_length: canonical_f32_bits(hex_side_length),
+            },
+            TileGridProjection2d::HexFlat {
+                stagger_index,
+                hex_side_length,
+            } => Self::HexFlat {
+                stagger_index,
+                hex_side_length: canonical_f32_bits(hex_side_length),
+            },
+        }
+    }
+}
 
 /// Disposable renderer state has no valid partial result after a failed update.
 /// Detach it under the lock and release its allocations outside the critical section.
@@ -176,9 +240,6 @@ fn xy_has_area(affine: nara_core::Affine2) -> bool {
 fn projected_affine(global: &nara_scene::spatial::GlobalTransform) -> Option<nara_core::Affine2> {
     finite_xy_affine(global).filter(|&affine| xy_has_area(affine))
 }
-
-#[cfg(feature = "runtime")]
-mod inclusive_query;
 
 #[cfg(feature = "sprites")]
 fn register_resetting_state<T, R>(
