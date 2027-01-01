@@ -43,6 +43,7 @@ use crate::{SurfaceAccumulation3d, SurfaceAccumulationOverrides3d};
 
 mod apron;
 mod clipmap;
+mod elevation_field;
 mod prepare;
 mod resources;
 mod uniforms;
@@ -68,7 +69,8 @@ struct TerrainUniform {
     slope: [f32; 4],
     projection: [f32; 4],
     macro_phase: [f32; 4],
-    cutout: [f32; 4],
+    coverage: [u32; 4],
+    elevation: elevation_field::Uniform,
     edge_steps: [f32; 4],
     edge_half: [f32; 4],
     edge_camera: [f32; 4],
@@ -111,6 +113,7 @@ struct TerrainGpu {
     lighting: WorldLighting,
     grids: HashMap<(u32, bool), Grid>,
     textures: TerrainTextureCache,
+    elevation: elevation_field::Cache,
     uniforms: Option<nara_render_core::gpu::ResidentBuffer>,
     local_shadow_uniforms: Option<nara_render_core::gpu::ResidentBuffer>,
     material_splats: HashMap<Entity, (Arc<Terrain3d>, Arc<crate::heightfield::IndexedSplat>)>,
@@ -128,6 +131,7 @@ struct TerrainBindingKey {
     textures: super::textures::TerrainArrays,
     coverage: wgpu::TextureView,
     coverage_id: Option<GpuAllocationId>,
+    elevation: elevation_field::Binding,
 }
 
 struct TerrainBinding {
@@ -149,6 +153,7 @@ struct PendingDraw {
     pipeline: wgpu::RenderPipeline,
     samples: Arc<[f32]>,
     surface_index: usize,
+    elevation: elevation_field::Binding,
     uniform_offset: u32,
     quadrants: [u8; MAX_RINGS],
     textures: super::textures::TerrainArrays,
@@ -177,6 +182,7 @@ struct TerrainSnapshot {
     tick: Option<Tick>,
     terrain: Arc<Terrain3d>,
     snow_material: OnceLock<Option<u64>>,
+    hole_signature: Option<u64>,
 }
 
 #[derive(Default)]
@@ -295,6 +301,7 @@ impl TerrainFeature3d {
                 tick: revision,
                 terrain: Arc::clone(&terrain),
                 snow_material: OnceLock::new(),
+                hole_signature: resources::hole_signature(&terrain),
             });
             terrain
         });
@@ -443,11 +450,13 @@ impl RenderFeature3d for TerrainFeature3d {
             .first()
             .and_then(|frame| frame.presentation_stamp().submission_id);
 
-        apron::refresh(
+        apron::refresh_tiles(
             world,
             &mut self.geometry,
             &self.extraction.surfaces,
             frames.first().map_or([0.; 3], |f| f.world_origin_offset()),
+            None,
+            |tile| self.snapshots[&tile.entity].hole_signature,
         );
         self.textures.clear();
         self.textures.extend(
@@ -464,6 +473,7 @@ impl RenderFeature3d for TerrainFeature3d {
                     .unwrap_or_default()
             }));
         if let Some(gpu) = &mut self.gpu {
+            gpu.elevation.begin_extraction(gpu.frame);
             gpu.begin_submission(self.submission);
             gpu.textures.retain(&self.textures);
             if self.extraction.surfaces.is_empty() {
