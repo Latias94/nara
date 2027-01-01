@@ -70,6 +70,8 @@ struct TerrainUniform {
     macro_phase: [f32; 4],
     cutout: [f32; 4],
     edge_steps: [f32; 4],
+    edge_half: [f32; 4],
+    edge_camera: [f32; 4],
     rings: [[f32; 4]; MAX_RINGS],
     layers: [LayerUniform; MAX_LAYERS],
     texture_masks: [[u32; 4]; MAX_LAYERS / 4],
@@ -651,13 +653,9 @@ impl TerrainFeature3d {
         };
         let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
         let view = views.entry(id).or_default();
-        let visible = view.tiles.get(
-            &self.extraction.surfaces,
-            &self.geometry,
-            mask,
-            origin,
-            clip,
-        );
+        let visible = view
+            .tiles
+            .get(&self.extraction.surfaces, mask, origin, clip);
         let snow = view.snow.as_ref().map_or(0, SnowRevision::get);
         let mut union: Option<Aabb3d> = None;
         let mut hash = DefaultHasher::new();

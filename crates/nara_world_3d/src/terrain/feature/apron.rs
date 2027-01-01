@@ -8,6 +8,7 @@ pub(super) struct TileGeometry {
     pub anchor: [f64; 3],
     pub revision: u64,
     pub steps: [f32; 4],
+    pub half_grids: [f32; 4],
     padded: Option<Arc<[f32]>>,
     pose: Option<([f64; 3], [f32; 3])>,
 }
@@ -53,15 +54,20 @@ impl TileGeometry {
     }
 }
 
-// Opposite sides share an axis, plane, tangential interval and cell spacing.
-// Keep coordinates in f64 all the way through the edge lookup.
-#[derive(Hash, PartialEq, Eq)]
-struct Edge {
+// Opposite sides share an axis, render layers, plane, tangential interval, and cell spacing
+// within a small relative tolerance so non-dyadic offsets/scales never miss on 1-ULP rounding.
+struct EdgeDesc {
+    tile_index: usize,
+    side: usize,
     axis: usize,
-    coordinates: [u64; 5],
+    render_layers: RenderLayers,
+    plane: f64,
+    tangent_center: f64,
+    tangent_size: f64,
+    cell: [f64; 2],
 }
 
-fn edge(tile: &Tile, anchor: [f64; 3], side: usize) -> Option<Edge> {
+fn edge(tile_index: usize, tile: &Tile, anchor: [f64; 3], side: usize) -> Option<EdgeDesc> {
     let m = tile.world_from_local.matrix3;
     if tile.component.settings.is_vista
         || m.x_axis.y != 0.
@@ -83,17 +89,37 @@ fn edge(tile: &Tile, anchor: [f64; 3], side: usize) -> Option<Edge> {
         f64::from(f.size().y) * f64::from(m.z_axis.z),
     ];
     let plane = anchor[axis * 2] + if side < 2 { -0.5 } else { 0.5 } * size[axis];
-    let coordinates = [
-        plane,
-        anchor[tangent * 2],
-        size[tangent],
-        size[0] / (f.columns() - 1) as f64,
-        size[1] / (f.rows() - 1) as f64,
-    ];
-    Some(Edge {
+    Some(EdgeDesc {
+        tile_index,
+        side,
         axis,
-        coordinates: coordinates.map(|v| if v == 0. { 0 } else { v.to_bits() }),
+        render_layers: tile.component.settings.render_layers,
+        plane,
+        tangent_center: anchor[tangent * 2],
+        tangent_size: size[tangent],
+        cell: [
+            size[0] / (f.columns() - 1) as f64,
+            size[1] / (f.rows() - 1) as f64,
+        ],
     })
+}
+
+fn edges_match(a: &EdgeDesc, b: &EdgeDesc) -> bool {
+    if a.tile_index == b.tile_index
+        || a.axis != b.axis
+        || a.side != (b.side ^ 2)
+        || a.render_layers != b.render_layers
+    {
+        return false;
+    }
+    let cell_ref = a.cell[0].max(a.cell[1]).max(1e-6);
+    let pos_eps = 1e-3 * cell_ref;
+    let cell_eps = 1e-4 * cell_ref;
+    (a.plane - b.plane).abs() <= pos_eps
+        && (a.tangent_center - b.tangent_center).abs() <= pos_eps
+        && (a.tangent_size - b.tangent_size).abs() <= pos_eps
+        && (a.cell[0] - b.cell[0]).abs() <= cell_eps
+        && (a.cell[1] - b.cell[1]).abs() <= cell_eps
 }
 
 fn outer_step(tile: &Tile) -> usize {
@@ -111,7 +137,8 @@ pub(super) fn refresh(
     origin: [f64; 3],
 ) {
     let mut path = Vec::new();
-    let mut edges = HashMap::<Edge, [Option<usize>; 2]>::new();
+    let mut low_edges = [Vec::<EdgeDesc>::new(), Vec::<EdgeDesc>::new()];
+    let mut high_edges = [Vec::<EdgeDesc>::new(), Vec::<EdgeDesc>::new()];
     let mut neighbors = vec![[None; 4]; tiles.len()];
     let mut resident = HashSet::with_capacity(tiles.len());
     for (i, tile) in tiles.iter().enumerate() {
@@ -119,14 +146,37 @@ pub(super) fn refresh(
         let geometry = cache.entry(tile.entity).or_default();
         geometry.locate(world, tile, origin, &mut path);
         for side in 0..4 {
-            let Some(key) = edge(tile, geometry.anchor, side) else {
+            let Some(desc) = edge(i, tile, geometry.anchor, side) else {
                 continue;
             };
-            let pair = edges.entry(key).or_default();
-            pair[side / 2] = Some(i);
-            if let Some(other) = pair[1 - side / 2] {
-                neighbors[i][side] = Some(other);
-                neighbors[other][side ^ 2] = Some(i);
+            if side < 2 {
+                low_edges[desc.axis].push(desc);
+            } else {
+                high_edges[desc.axis].push(desc);
+            }
+        }
+    }
+    for axis in 0..2 {
+        low_edges[axis].sort_unstable_by(|a, b| a.plane.total_cmp(&b.plane));
+        high_edges[axis].sort_unstable_by(|a, b| a.plane.total_cmp(&b.plane));
+        let mut lo_start = 0usize;
+        for hi in &high_edges[axis] {
+            let cell_ref = hi.cell[0].max(hi.cell[1]).max(1e-6);
+            let pos_eps = 1e-3 * cell_ref;
+            while lo_start < low_edges[axis].len()
+                && low_edges[axis][lo_start].plane < hi.plane - pos_eps
+            {
+                lo_start += 1;
+            }
+            for lo in &low_edges[axis][lo_start..] {
+                if lo.plane > hi.plane + pos_eps {
+                    break;
+                }
+                if edges_match(hi, lo) {
+                    neighbors[hi.tile_index][hi.side] = Some(lo.tile_index);
+                    neighbors[lo.tile_index][lo.side] = Some(hi.tile_index);
+                    break;
+                }
             }
         }
     }
@@ -137,7 +187,9 @@ pub(super) fn refresh(
         field.id().hash(&mut hash);
         let y = cache[&tile.entity].anchor[1];
         let scale = f64::from(tile.world_from_local.matrix3.y_axis.y);
+        let self_res = ring_resolution(tile.component.settings.ring_grid_resolution);
         let mut steps = [0.; 4];
+        let mut half_grids = [0.; 4];
         let sources = std::array::from_fn(|side| {
             adjacent[side].map(|index| {
                 let neighbor = &tiles[index];
@@ -145,16 +197,20 @@ pub(super) fn refresh(
                 let offset = (cache[&neighbor.entity].anchor[1] - y) / scale;
                 let factor = f64::from(neighbor.world_from_local.matrix3.y_axis.y) / scale;
                 steps[side] = outer_step(tile).max(outer_step(neighbor)) as f32;
+                let other_res = ring_resolution(neighbor.component.settings.ring_grid_resolution);
+                half_grids[side] = self_res.min(other_res) as f32 * 0.5;
                 (side, field.id(), offset.to_bits(), factor.to_bits()).hash(&mut hash);
                 (field.as_ref(), offset, factor)
             })
         });
         steps.map(f32::to_bits).hash(&mut hash);
+        half_grids.map(f32::to_bits).hash(&mut hash);
         let revision = hash.finish();
         let geometry = cache.get_mut(&tile.entity).unwrap();
         if geometry.revision != revision {
             geometry.revision = revision;
             geometry.steps = steps;
+            geometry.half_grids = half_grids;
             geometry.padded = adjacent
                 .iter()
                 .any(Option::is_some)
@@ -259,4 +315,33 @@ fn exact_anchor_survives_a_sixteen_kilometre_rebase() {
         geometry.locate(&world, &tile, offset, &mut Vec::new());
         assert_eq!(geometry.anchor, anchor);
     }
+}
+
+#[test]
+fn non_dyadic_offsets_scaled_tiles_match_and_disjoint_layers_stay_isolated() {
+    use nara_scene::spatial::{DAffine3, SpatialAffineOverride};
+    let mut world = World::new();
+    let field = crate::Heightfield3dAsset::flat(65, 65, Vec2::splat(100.), 0.).unwrap();
+    // Scaled by 0.3 -> world extent 30.0 (previously missed due to exact f64::to_bits).
+    let make_scaled = |world: &mut World, x: f64, layers: RenderLayers| {
+        let mut t = Terrain3d::new(field.clone());
+        t.settings.render_layers = layers;
+        let id = world.spawn_empty().id();
+        let mut exact = DAffine3::from_scale(Vec3::splat(0.3).as_dvec3());
+        exact.translation = [x, 0., 0.].into();
+        world.entity_mut(id).insert(SpatialAffineOverride(exact));
+        Surface::new(id, Arc::new(t), exact.as_affine3a()).unwrap()
+    };
+    let tiles = [
+        make_scaled(&mut world, 16320.1, RenderLayers::layer(0)),
+        make_scaled(&mut world, 16350.1, RenderLayers::layer(0)),
+        make_scaled(&mut world, 16350.1, RenderLayers::layer(1)),
+    ];
+    let mut cache = HashMap::new();
+    refresh(&world, &mut cache, &tiles, [0.; 3]);
+    assert!(cache[&tiles[0].entity].padded.is_some());
+    assert!(cache[&tiles[1].entity].padded.is_some());
+    assert!(cache[&tiles[0].entity].half_grids[2] > 0.);
+    // Layer 1 tile at the exact same position must never stitch to layer 0 tile.
+    assert!(cache[&tiles[2].entity].padded.is_none());
 }

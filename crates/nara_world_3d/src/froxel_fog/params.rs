@@ -64,6 +64,33 @@ impl FogParameters {
         } else {
             0.5
         };
+        let raw_horizon = view
+            .lighting
+            .sky_horizon
+            .to_vec3()
+            .map(|value| finite(value, 0.0).max(0.0));
+        let raw_zenith = view
+            .lighting
+            .sky_zenith
+            .to_vec3()
+            .map(|value| finite(value, 0.0).max(0.0));
+        let use_ambient_fallback = fog.has_image_skybox
+            && raw_horizon == nara_core::Vec3::ZERO
+            && raw_zenith == nara_core::Vec3::ZERO;
+        let (sky_horizon, sky_zenith, sky_intensity) = if use_ambient_fallback {
+            let ambient = view
+                .lighting
+                .ambient_color
+                .to_vec3()
+                .map(|value| finite(value, 0.0).max(0.0));
+            (ambient, ambient, 1.0)
+        } else {
+            (
+                raw_horizon,
+                raw_zenith,
+                finite(fog.environment_intensity, 1.0).max(0.0),
+            )
+        };
         Ok(Self {
             clip_to_relative: clip_to_relative.to_cols_array_2d(),
             relative_to_prev_clip: relative_to_prev_clip.to_cols_array_2d(),
@@ -99,20 +126,8 @@ impl FogParameters {
                 .to_vec3()
                 .extend(settings.sky_coupling)
                 .to_array(),
-            sky_horizon: view
-                .lighting
-                .sky_horizon
-                .to_vec3()
-                .map(|value| finite(value, 0.0).max(0.0))
-                .extend(0.0)
-                .to_array(),
-            sky_zenith: view
-                .lighting
-                .sky_zenith
-                .to_vec3()
-                .map(|value| finite(value, 0.0).max(0.0))
-                .extend(0.0)
-                .to_array(),
+            sky_horizon: sky_horizon.extend(0.0).to_array(),
+            sky_zenith: sky_zenith.extend(0.0).to_array(),
             emissive: settings.emissive_color.to_vec3().extend(0.0).to_array(),
             temporal: [
                 jitter,
@@ -125,7 +140,7 @@ impl FogParameters {
             sky_flags: [
                 f32::from(fog.sky.is_some()),
                 f32::from(settings.aerial_perspective.enabled),
-                0.,
+                sky_intensity,
                 0.,
             ],
             cloud_bounds,

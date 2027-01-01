@@ -28,7 +28,7 @@ struct FogParameters {
     cloud_direction: vec4f,
     atmosphere: AtmosphereParams,
     aerial: AerialMedium,
-    sky_flags: vec4f, // Atmospheric background, aerial enabled.
+    sky_flags: vec4f, // Atmospheric background, aerial enabled, sky intensity, reserved.
 
 }
 
@@ -44,15 +44,16 @@ fn aerial_transmission(medium: AerialMedium, direction: vec3f, ds: f32) -> f32 {
 }
 
 fn aerial_sky(fog: FogParameters, direction: vec3f) -> vec3f {
+    let intensity = min(max(fog.sky_flags.z, 0.0), HALF_FLOAT_MAX);
     if fog.sky_flags.x == 0.0 {
-        return hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction);
+        return min(hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction) * intensity, vec3f(HALF_FLOAT_MAX));
     }
     let sky = fog.atmosphere;
     let scatter = Scattering(sky.rayleigh_mie.xyz,
         sky.rayleigh_mie.w * sky.ground_turbidity.w * (1.0 + sky.appearance.y),
         sky.ozone_anisotropy.xyz, sky.ozone_anisotropy.w);
     let moon_fraction = 0.5 * (1.0 - cos(6.28318530718 * sky.appearance.x));
-    return min(atmosphere_diffuse(direction, sky, scatter, moon_fraction) * exp2(sky.appearance.w), vec3f(HALF_FLOAT_MAX));
+    return min(atmosphere_diffuse(direction, sky, scatter, moon_fraction) * exp2(sky.appearance.w) * intensity, vec3f(HALF_FLOAT_MAX));
 }
 
 struct FogRay {

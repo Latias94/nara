@@ -4,7 +4,7 @@ import package::pbr::scene_lighting::{scene_lighting_surface, scene_local_light,
 import package::world3d::light_cookies::world_directional_radiance;
 import package::world3d::lighting::{
     WorldView, sky_radiance, to_eye, world_screen_indirect, world_cloud_visibility, world_fog,
-    world_visibility_components,
+    world_visibility_components_grad,
 };
 
 struct Layer {
@@ -34,7 +34,9 @@ struct Terrain {
     projection: vec4f, // Steep slope interval, macro repeats per metre and strength.
     macro_phase: vec4f, // XYZ phase and maximum shadow distance.
     cutout: vec4f, // Half-open world XZ bounds relative to the terrain anchor.
-    edge_steps: vec4f, // -X, -Z, +X, +Z. Zero means no neighbor.
+    edge_steps: vec4f, // -X, -Z, +X, +Z max outer step. Zero means no neighbor.
+    edge_half: vec4f, // -X, -Z, +X, +Z min(self, neighbor) clipmap half-resolution.
+    edge_camera: vec4f, // Unclamped local eye in source grid coordinates (xy), reserved (zw).
     rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     layers: array<Layer, 16>,
     texture_masks: array<vec4u, 4>,
@@ -234,6 +236,84 @@ fn displaced_height(p: vec2f) -> vec2f {
     return vec2f(y, y + lift);
 }
 
+// Choose the finest power-of-two lattice step along a shared border that is guaranteed
+// at or above both tiles' active ring step across the dyadic interval containing `t`,
+// using only inputs that are symmetric across the shared edge.
+fn edge_step_at(max_step: f32, min_half: f32, t: f32, last_t: f32, d_perp: f32, eye_t: f32) -> f32 {
+    if max_step <= 1.0 {
+        return 1.0;
+    }
+    let reach = max(min_half * 0.5 - 1.5, 1.0);
+    var s = 1.0;
+    for (var k = 0u; k < 10u; k += 1u) {
+        let next_s = s * 2.0;
+        if next_s > max_step {
+            break;
+        }
+        let a = floor(t / next_s) * next_s;
+        let b = min(a + next_s, last_t);
+        let d_far = max(d_perp, max(abs(a - eye_t), abs(b - eye_t)));
+        if d_far < reach * s {
+            break;
+        }
+        s = next_s;
+    }
+    return s;
+}
+
+// Keep border vertices on their undistorted clipmap XZ grid (eliminating intra-tile
+// ring seam holes) and interpolate height linearly along the symmetric coarse lattice.
+fn stitched_height(p: vec2f) -> vec2f {
+    let last = last_sample();
+    let on_w = p.x == 0.0 && surface.edge_steps.x > 0.0;
+    let on_e = p.x == last.x && surface.edge_steps.z > 0.0;
+    let on_n = p.y == 0.0 && surface.edge_steps.y > 0.0;
+    let on_s = p.y == last.y && surface.edge_steps.w > 0.0;
+    let on_x = on_w || on_e;
+    let on_y = on_n || on_s;
+    if (!on_x && !on_y) || (on_x && on_y) {
+        return displaced_height(p);
+    }
+    if on_x {
+        let max_step = select(surface.edge_steps.z, surface.edge_steps.x, on_w);
+        let min_half = select(surface.edge_half.z, surface.edge_half.x, on_w);
+        let border_x = select(last.x, 0.0, on_w);
+        let s = edge_step_at(
+            max_step,
+            min_half,
+            p.y,
+            last.y,
+            abs(surface.edge_camera.x - border_x),
+            surface.edge_camera.y,
+        );
+        if s <= 1.0 {
+            return displaced_height(p);
+        }
+        let y0 = floor(p.y / s) * s;
+        let y1 = min(y0 + s, last.y);
+        let t = select(0.0, (p.y - y0) / (y1 - y0), y1 > y0);
+        return mix(displaced_height(vec2f(p.x, y0)), displaced_height(vec2f(p.x, y1)), t);
+    }
+    let max_step = select(surface.edge_steps.w, surface.edge_steps.y, on_n);
+    let min_half = select(surface.edge_half.w, surface.edge_half.y, on_n);
+    let border_y = select(last.y, 0.0, on_n);
+    let s = edge_step_at(
+        max_step,
+        min_half,
+        p.x,
+        last.x,
+        abs(surface.edge_camera.y - border_y),
+        surface.edge_camera.x,
+    );
+    if s <= 1.0 {
+        return displaced_height(p);
+    }
+    let x0 = floor(p.x / s) * s;
+    let x1 = min(x0 + s, last.x);
+    let t = select(0.0, (p.x - x0) / (x1 - x0), x1 > x0);
+    return mix(displaced_height(vec2f(x0, p.y)), displaced_height(vec2f(x1, p.y)), t);
+}
+
 // The coarse inner edge uses the fine ring's center. Evaluate its triangular surface
 // after clipping the endpoints so the entire shared edge lies on the same coarse segment.
 fn coarse_height(p: vec2f, ring: vec4f) -> vec2f {
@@ -242,12 +322,12 @@ fn coarse_height(p: vec2f, ring: vec4f) -> vec2f {
     let a = clamp(base, vec2f(0.0), last_sample());
     let b = clamp(base + step, vec2f(0.0), last_sample());
     let f = (p - a) / max(b - a, vec2f(1.0));
-    let ne = displaced_height(vec2f(b.x, a.y));
-    let sw = displaced_height(vec2f(a.x, b.y));
+    let ne = stitched_height(vec2f(b.x, a.y));
+    let sw = stitched_height(vec2f(a.x, b.y));
     if f.x + f.y <= 1.0 {
-        return displaced_height(a) * (1.0 - f.x - f.y) + ne * f.x + sw * f.y;
+        return stitched_height(a) * (1.0 - f.x - f.y) + ne * f.x + sw * f.y;
     }
-    return displaced_height(b) * (f.x + f.y - 1.0) + ne * (1.0 - f.y) + sw * (1.0 - f.x);
+    return stitched_height(b) * (f.x + f.y - 1.0) + ne * (1.0 - f.y) + sw * (1.0 - f.x);
 }
 
 struct TerrainVertex {
@@ -262,13 +342,6 @@ struct TerrainVertex {
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) level: u32) -> TerrainVertex {
     return terrain_vertex(index, level);
-}
-
-// Quantize only the tangent. Both tiles use the coarser shared lattice,
-// including the clipped final interval on non-power-of-two grids.
-fn snap_edge(t: f32, last: f32, spacing: f32) -> f32 {
-    if t >= last { return last; }
-    return min(floor(t / spacing + 0.5) * spacing, last);
 }
 
 fn terrain_vertex(index: u32, level: u32) -> TerrainVertex {
@@ -299,14 +372,9 @@ fn terrain_vertex(index: u32, level: u32) -> TerrainVertex {
     }
     // Fully outside triangles collapse onto a footprint edge (or a corner).
     let last = last_sample();
-    var p = clamp(source, vec2f(0.0), last);
-    let lo = p == vec2f(0.0);
-    let hi = p == last;
-    let spacing = select(vec2f(0.0), surface.edge_steps.xy, lo) + select(vec2f(0.0), surface.edge_steps.zw, hi);
-    if spacing.x > 0.0 { p.y = snap_edge(p.y, last.y, spacing.x); }
-    if spacing.y > 0.0 { p.x = snap_edge(p.x, last.x, spacing.y); }
-    var height = displaced_height(p);
-    if all(spacing == vec2f(0.0)) && level + 1u < surface.grid.w && edge > 0.75 {
+    let p = clamp(source, vec2f(0.0), last);
+    var height = stitched_height(p);
+    if level + 1u < surface.grid.w && edge > 0.75 {
         height = mix(height, coarse_height(p, ring), smoothstep(0.75, 1.0, edge));
     }
     if on_skirt {
@@ -428,8 +496,12 @@ fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
     let origin = local.xz + 0.5 * size;
     let cell = size / last_sample();
     let stride = reach / f32(steps);
-    let fade_width = max(cell, abs(direction.xz) * stride);
-    let edge = min(origin, size - origin) / fade_width;
+    let fade_width = min(max(cell * 2.0, abs(direction.xz) * stride), size * 0.25);
+    let exit_dist = vec2f(
+        select(origin.x, size.x - origin.x, direction.x > 0.0),
+        select(origin.y, size.y - origin.y, direction.z > 0.0),
+    );
+    let edge = exit_dist / max(fade_width, vec2f(1e-4));
     let fade = smoothstep(0.0, 1.0, min(edge.x, edge.y));
     if fade == 0.0 { return 1.0; }
     // A coarse triangle may lie below the source at the receiver. Starting
@@ -444,7 +516,10 @@ fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
         if h > receiver + direction.y * distance + 0.02 {
             let blocker = vec4f(point.x - 0.5 * size.x, h, point.y - 0.5 * size.y, 0.0);
             if terrain_cutout_discard((surface.world_from_local * blocker).xz) { continue; }
-            let remaining = min(point, size - point) / fade_width;
+            let remaining = vec2f(
+                select(point.x, size.x - point.x, direction.x > 0.0),
+                select(point.y, size.y - point.y, direction.z > 0.0),
+            ) / max(fade_width, vec2f(1e-4));
             occlusion = max(occlusion, smoothstep(0.0, 1.0, min(remaining.x, remaining.y)));
             if occlusion >= 1.0 { break; }
         }
@@ -457,18 +532,29 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
 }
 
 @fragment fn fs_main(input: TerrainVertex) -> @location(0) vec4f {
-    if terrain_cutout_discard(input.anchor_xz) { discard; }
+    // Evaluate all implicit screen-space derivatives in uniform control flow
+    // BEFORE any non-uniform cutout discard (WGSL derivative_uniformity = error).
     let p = clamp(input.grid_position, vec2f(0.0), last_sample());
     let local_normal = terrain_normal(p);
     let terrain_up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let geometric_normal = unit(surface.normal_from_local * local_normal, terrain_up);
-    let v = to_eye(surface.view, input.world);
-    let up = clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);
-    let layers = top_layers(palette_weights(p, 1.0 - up), surface.material_grid.z);
     let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
     let position = vec3f(xz.x, input.local_height, xz.y);
     let dx = dpdx(position);
     let dy = dpdy(position);
+    let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
+        surface.world_from_local[2].xyz);
+    let lifted = vec3f(xz.x, input.lifted_height, xz.y);
+    let lifted_dx = world_axes * dpdx(lifted);
+    let lifted_dy = world_axes * dpdy(lifted);
+    let world_dx = dpdx(input.world);
+    let world_dy = dpdy(input.world);
+    let relative = world_axes * lifted + surface.world_from_local[3].xyz;
+    let receiver = scene_lighting_surface(input.position.xy, relative, geometric_normal);
+    if terrain_cutout_discard(input.anchor_xz) { discard; }
+    let v = to_eye(surface.view, input.world);
+    let up = clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);
+    let layers = top_layers(palette_weights(p, 1.0 - up), surface.material_grid.z);
     let footprint = max(length(dx), length(dy));
     let sx = select(-1.0, 1.0, local_normal.x >= 0.0);
     let sz = select(-1.0, 1.0, local_normal.z >= 0.0);
@@ -553,12 +639,8 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     let n = unit(geometric_normal + normal_offset, geometric_normal);
     let frost_sheen = surface.accumulation.frost.rgb * (frost * grazing * 0.03);
     let f0 = mix(vec3f(0.04) + frost_sheen, base, metal);
-    let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
-        surface.world_from_local[2].xyz);
-    let lifted = vec3f(xz.x, input.lifted_height, xz.y);
-    let relative = world_axes * lifted + surface.world_from_local[3].xyz;
-    let radiance = world_directional_radiance(surface.view, relative, world_axes * dpdx(lifted), world_axes * dpdy(lifted));
-    let visibility = world_visibility_components(surface.view, input.world, geometric_normal, input.position.xy);
+    let radiance = world_directional_radiance(surface.view, relative, lifted_dx, lifted_dy);
+    let visibility = world_visibility_components_grad(surface.view, input.world, geometric_normal, input.position.xy, world_dx, world_dy);
     var csm = visibility.csm;
     var sun = world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz);
     if surface.material_grid.w > 0u {
@@ -578,7 +660,6 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     var direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz)
         * (radiance.sun * sun)
         + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * radiance.caster * caster;
-    let receiver = scene_lighting_surface(input.position.xy, relative, geometric_normal);
     let local_range = scene_local_range(input.position.xy, relative);
     for (var word = local_range.x; word < local_range.y; word += 1u) {
         let incident = scene_local_light(word, receiver);

@@ -128,3 +128,130 @@ fn reset_and_retry_never_accept_tokens_from_another_ledger_or_attempt() {
     assert_eq!(ledger.commit_ready(latest, 3), Published { replaced: None });
     assert_eq!(ledger.cancel_activation(visit(1)), vec![3]);
 }
+
+#[test]
+fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_stale_snapshot() {
+    let mut ledger = PartitionActivationLedger::default();
+    let key_a = visit(1);
+    let scene_b: nara_core::AssetId = "0193f100-2222-7000-8000-000000000002".parse().unwrap();
+    let key_b = SceneActivationKey::new(
+        RegionId::new(scene_b, [0; 3]),
+        SceneInstanceId::from_raw(1),
+        1,
+    );
+
+    let t0 = ledger.begin_prepare(key_a, [0, 0, 0], bounds(0.));
+    let t1 = ledger.begin_prepare(key_a, [0, 1, 0], bounds(1.));
+    assert_eq!(ledger.commit_ready(t0, 10), Published { replaced: None });
+    assert_eq!(ledger.commit_ready(t1, 11), Published { replaced: None });
+
+    // Region B overlaps bounds(0.) while Region A's own cell at bounds(0.) is released:
+    // Region A's released chunk must still be evicted.
+    let cross_region = PartitionResidencySnapshot::from_cells(
+        1.,
+        [
+            (
+                WorldPartitionCell {
+                    coord: [0, 0, 0],
+                    bounds: None,
+                    scene: key_a.region.scene,
+                    priority: 0,
+                },
+                None,
+                false,
+            ),
+            (
+                WorldPartitionCell {
+                    coord: [0, 1, 0],
+                    bounds: None,
+                    scene: key_a.region.scene,
+                    priority: 0,
+                },
+                Some(key_a),
+                false,
+            ),
+            (
+                WorldPartitionCell {
+                    coord: [0, 0, 0],
+                    bounds: None,
+                    scene: scene_b,
+                    priority: 1,
+                },
+                Some(key_b),
+                false,
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ledger.reconcile_snapshot(&cross_region), vec![10]);
+    assert_eq!(ledger.published([0, 1, 0]), Some((key_a, &11)));
+
+    // A pinned retiring cell (activation = None, pinned = true) keeps its payload mounted
+    // until unpinned or explicitly retired.
+    let pinned_retire = PartitionResidencySnapshot::from_cells(
+        1.,
+        [(
+            WorldPartitionCell {
+                coord: [0, 1, 0],
+                bounds: None,
+                scene: key_a.region.scene,
+                priority: 0,
+            },
+            None,
+            true,
+        )],
+    )
+    .unwrap();
+    assert!(ledger.reconcile_snapshot(&pinned_retire).is_empty());
+    assert_eq!(ledger.published([0, 1, 0]), Some((key_a, &11)));
+
+    // A mixed-generation snapshot carrying both visit(1) and visit(2) must evict visit(1).
+    let mixed = PartitionResidencySnapshot::from_cells(
+        1.,
+        [
+            (
+                WorldPartitionCell {
+                    coord: [0, 1, 0],
+                    bounds: None,
+                    scene: key_a.region.scene,
+                    priority: 0,
+                },
+                Some(key_a),
+                false,
+            ),
+            (
+                WorldPartitionCell {
+                    coord: [0, 2, 0],
+                    bounds: None,
+                    scene: key_a.region.scene,
+                    priority: 0,
+                },
+                Some(visit(2)),
+                false,
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ledger.reconcile_snapshot(&mixed), vec![11]);
+
+    // Advancing generation via begin_prepare also causes a delayed visit(1) snapshot to evict visit(1).
+    let mut fresh = PartitionActivationLedger::default();
+    let f1 = fresh.begin_prepare(visit(1), [0, 0, 0], bounds(0.));
+    assert_eq!(fresh.commit_ready(f1, 21), Published { replaced: None });
+    let _ = fresh.begin_prepare(visit(2), [0, 1, 0], bounds(1.));
+    let delayed = PartitionResidencySnapshot::from_cells(
+        1.,
+        [(
+            WorldPartitionCell {
+                coord: [0, 0, 0],
+                bounds: None,
+                scene: key_a.region.scene,
+                priority: 0,
+            },
+            Some(visit(1)),
+            false,
+        )],
+    )
+    .unwrap();
+    assert_eq!(fresh.reconcile_snapshot(&delayed), vec![21]);
+}

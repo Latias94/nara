@@ -121,7 +121,6 @@ impl TerrainFeature3d {
         let views = self.views.get_mut().unwrap_or_else(PoisonError::into_inner);
         let surfaces = views.entry(view.view.id).or_default().tiles.get(
             &self.extraction.surfaces,
-            &self.geometry,
             mask,
             view.raster_origin(),
             view.raster_relative_world_to_clip,
@@ -129,11 +128,19 @@ impl TerrainFeature3d {
         if surfaces.is_empty() {
             return Ok(());
         }
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|state| !state.pipeline.resident(key.with_lighting(shade)))
-        {
+        let needs_admit = self.gpu.as_ref().is_none_or(|state| {
+            surfaces.iter().any(|(index, _)| {
+                let surface = &self.extraction.surfaces[*index];
+                if key.is_shadow() && !surface.component.settings.cast_shadows {
+                    return false;
+                }
+                let variant = key
+                    .with_lighting(shade)
+                    .with_depth_coverage(surface.component.settings.vista_cutout_rect.is_some());
+                !state.pipeline.resident(variant)
+            })
+        });
+        if needs_admit {
             resources::admit(gpu, key, shade)?;
         }
         let state = self
@@ -249,7 +256,7 @@ impl TerrainFeature3d {
         };
         let frustum =
             SurfaceFrustum::relative(view.raster_relative_world_to_clip, view.raster_origin());
-        let mut surfaces = self
+        let surfaces = self
             .extraction
             .surfaces
             .iter()
@@ -264,24 +271,22 @@ impl TerrainFeature3d {
                 if !local_eye.into_iter().all(f64::is_finite) {
                     return None;
                 }
-                let tiles = visible_tiles(
-                    surface,
-                    local_eye,
-                    frustum.as_ref(),
-                    self.geometry[&surface.entity].steps,
-                )?;
+                let tiles = visible_tiles(surface, local_eye, frustum.as_ref())?;
                 Some((index, surface, tiles))
             })
-            .peekable();
-        if surfaces.peek().is_none() {
+            .collect::<Vec<_>>();
+        if surfaces.is_empty() {
             self.local_shadow_tiles.push(draw_start..draw_start);
             return Ok(());
         }
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|state| !state.pipeline.resident(key))
-        {
+        let needs_admit = self.gpu.as_ref().is_none_or(|state| {
+            surfaces.iter().any(|(_, surface, _)| {
+                let variant =
+                    key.with_depth_coverage(surface.component.settings.vista_cutout_rect.is_some());
+                !state.pipeline.resident(variant)
+            })
+        });
+        if needs_admit {
             resources::admit(gpu, key, false)?;
         }
         let state = self

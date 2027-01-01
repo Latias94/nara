@@ -124,8 +124,10 @@ impl Cooker {
             document,
             version,
         } = self.expand_scene(asset, inputs.as_deref_mut(), options)?;
-        #[cfg(feature = "3d")]
-        let (version, biome) = {
+        #[cfg(feature = "schema-3d")]
+        let (version, biome) = if self.inspection_unknowns.is_some() {
+            (version, None)
+        } else {
             let mut version = version;
             let biome = self.biome_inputs(asset, &document, &mut version, inputs, options)?;
             (version, biome)
@@ -137,7 +139,7 @@ impl Cooker {
             NpakEntryKind::Scene,
             options,
             || {
-                #[cfg(feature = "3d")]
+                #[cfg(feature = "schema-3d")]
                 let document = if let Some(biome) = biome {
                     biome.expand(asset, document)?
                 } else {

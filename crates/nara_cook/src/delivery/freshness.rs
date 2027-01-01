@@ -37,13 +37,13 @@ pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
 const COOK_ABI: &str = "nara.cook.texture-target.v5";
 fn cook_abi() -> String {
-    #[cfg(feature = "3d")]
+    #[cfg(feature = "schema-3d")]
     return format!(
         "{COOK_ABI}.biome{}.impostor{}",
         super::assets::biome::SOLVER_VERSION,
         nara_render_data_3d::IMPOSTOR_BAKER_VERSION
     );
-    #[cfg(not(feature = "3d"))]
+    #[cfg(not(feature = "schema-3d"))]
     COOK_ABI.to_owned()
 }
 const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;

@@ -63,9 +63,14 @@ struct WorldVisibility {
     cloud: f32,
 }
 
-fn world_visibility_components(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> WorldVisibility {
-    let dx = dpdx(world);
-    let dy = dpdy(world);
+fn world_visibility_components_grad(
+    view: WorldView,
+    world: vec3f,
+    normal: vec3f,
+    pixel: vec2f,
+    dx: vec3f,
+    dy: vec3f,
+) -> WorldVisibility {
     let cloud = world_cloud_visibility(view, world, view.caster_direction.xyz);
     if view.caster_direction.w == 0.0 {
         return WorldVisibility(1.0, 1.0, cloud);
@@ -75,6 +80,10 @@ fn world_visibility_components(view: WorldView, world: vec3f, normal: vec3f, pix
     let csm = directional_visibility(world_csm, world_csm_sampler, view.csm, world, normal,
         view.caster_direction.xyz, shadow_rotation(pixel), dx, dy, 16u);
     return WorldVisibility(csm, contact, cloud);
+}
+
+fn world_visibility_components(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> WorldVisibility {
+    return world_visibility_components_grad(view, world, normal, pixel, dpdx(world), dpdy(world));
 }
 
 fn world_visibility(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 {

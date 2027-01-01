@@ -1,5 +1,5 @@
 //! Ownership of asynchronous chunk work for one scene manager and one payload layer.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::PartitionResidencySnapshot;
@@ -41,12 +41,45 @@ struct Visit {
 
 struct Residency {
     snapshot: PartitionResidencySnapshot,
-    visits: BTreeSet<SceneActivationKey>,
 }
 
 impl Residency {
-    fn retains<T>(&self, chunk: &Chunk<T>) -> bool {
-        self.visits.contains(&chunk.token.activation) && !self.snapshot.is_released(chunk.bounds)
+    fn retains<T>(&self, chunk: &Chunk<T>, latest: &BTreeMap<RegionId, Visit>) -> bool {
+        let key = chunk.token.activation;
+        if latest
+            .get(&key.region)
+            .is_some_and(|v| v.key != key || v.retired)
+        {
+            return false;
+        }
+        let (min, max) = (chunk.bounds.min(), chunk.bounds.max());
+        let mut any_covered = false;
+        let mut owner_covered = false;
+        let mut owner_retained = false;
+        let mut owner_has_any_cell = false;
+        for row in self.snapshot.cells() {
+            let same_scene = row.cell.scene == key.region.scene;
+            owner_has_any_cell |= same_scene;
+            let overlaps =
+                (0..3).all(|i| min[i].max(row.bounds.min()[i]) < max[i].min(row.bounds.max()[i]));
+            if !overlaps {
+                continue;
+            }
+            any_covered = true;
+            if same_scene {
+                owner_covered = true;
+                if row.activation == Some(key) || (row.pinned && row.activation.is_none()) {
+                    owner_retained = true;
+                }
+            }
+        }
+        if owner_covered {
+            return owner_retained;
+        }
+        // Unmanaged footprints (no cells in snapshot at all) stay live, matching
+        // `PartitionResidencySnapshot::is_released`. If the snapshot covers this footprint
+        // under another scene or tracks other cells for this scene, this chunk is released.
+        !any_covered && !owner_has_any_cell
     }
 }
 
@@ -116,7 +149,12 @@ impl<T> PartitionActivationLedger<T> {
             bounds,
             payload: (),
         };
-        if activation.generation != 0 && self.residency.as_ref().is_none_or(|r| r.retains(&chunk)) {
+        if activation.generation != 0
+            && self
+                .residency
+                .as_ref()
+                .is_none_or(|r| r.retains(&chunk, &self.latest))
+        {
             let visit = self.observe(activation);
             if visit.key == activation && !visit.retired {
                 self.pending.insert(coord, chunk);
@@ -172,21 +210,17 @@ impl<T> PartitionActivationLedger<T> {
     /// Losing either spatial coverage or the owning visit invalidates work permanently,
     /// even if another snapshot restores coverage before a late completion arrives.
     pub fn reconcile_snapshot(&mut self, snapshot: &PartitionResidencySnapshot) -> Vec<T> {
-        let visits = snapshot
-            .resident_cells()
-            .filter_map(|row| row.activation)
-            .collect::<BTreeSet<_>>();
-        for &key in &visits {
+        for key in snapshot.resident_cells().filter_map(|row| row.activation) {
             self.observe(key);
         }
         let residency = Residency {
             snapshot: snapshot.clone(),
-            visits,
         };
-        self.pending.retain(|_, c| residency.retains(c));
+        let latest = &self.latest;
+        self.pending.retain(|_, c| residency.retains(c, latest));
         let retired = self
             .mounted
-            .extract_if(.., |_, c| !residency.retains(c))
+            .extract_if(.., |_, c| !residency.retains(c, latest))
             .map(|(_, c)| c.payload)
             .collect();
         self.residency = Some(residency);

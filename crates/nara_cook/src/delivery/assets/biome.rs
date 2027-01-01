@@ -12,7 +12,7 @@ use nara_reflect::Schema;
 use nara_render_data_3d::{
     BiomePlacement3d, BiomeScatter3d, BiomeSpeciesRule3d, HydrologyField3d, HydrologyWaterBody3d,
     LodGroup3d, LodLevel3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d,
-    River3d, Terrain3dSource, Water3d, WaterExclusion3d, WorldRectXz3d,
+    River3d, Terrain3dSource, Water3d, WorldRectXz3d,
 };
 use nara_scene::{
     WorldPartitionGridSource,
@@ -78,7 +78,6 @@ impl Cooker {
         let mut tiles = Vec::new();
         let mut rivers = Vec::new();
         let mut bodies = Vec::new();
-        let mut exclusions = Vec::new();
         let mut fields = BTreeMap::<AssetProductRef, Heightfield3dAsset>::new();
         let mut digest = blake3::Hasher::new_derive_key("nara.biome.scene");
         digest.update(&SOLVER_VERSION.to_le_bytes());
@@ -107,6 +106,7 @@ impl Cooker {
         for (id, scene) in &neighbours {
             digest.update(id.as_uuid().as_bytes());
             digest.update(blake3::hash(&scene.source).as_bytes());
+            digest.update(&(scene.version.len() as u64).to_le_bytes());
             digest.update(scene.version.as_bytes());
         }
         let mut documents: BTreeMap<_, _> = neighbours
@@ -133,20 +133,13 @@ impl Cooker {
                         .calm(),
                     );
                 }
-                if let Some(exclusion) = row
-                    .typed::<WaterExclusion3d>()
-                    .map_err(|e| asset.error(e))?
-                {
-                    let inverse = world_transform(asset, &rows, row)?.inverse();
-                    if !inverse.is_finite() {
-                        return Err(asset.error("singular water exclusion transform"));
-                    }
-                    exclusions.push((exclusion, inverse));
-                }
                 let Some(terrain) = row.typed::<Terrain3dSource>().map_err(|e| asset.error(e))?
                 else {
                     continue;
                 };
+                if terrain.settings.is_vista {
+                    continue;
+                }
                 let Some(key) = terrain.heightfield else {
                     continue;
                 };
@@ -191,7 +184,6 @@ impl Cooker {
         }
         let mut water = HydrologyField3d::default();
         water.rebuild(&rivers, bodies, Default::default());
-        water.set_exclusions([0.; 3], exclusions);
         version.push_str(&digest.finalize().to_hex());
         Ok(Some(Biome {
             generators,
@@ -235,7 +227,18 @@ impl Biome {
                     vertical: Some(low..high),
                 });
             }
-            chunks.sort_by_key(|c| c.coord);
+            chunks.sort_by_key(|c| {
+                (
+                    c.coord,
+                    c.rect.min_x.to_bits(),
+                    c.rect.min_z.to_bits(),
+                    c.rect.max_x.to_bits(),
+                    c.rect.max_z.to_bits(),
+                    c.vertical
+                        .as_ref()
+                        .map(|y| (y.start.to_bits(), y.end.to_bits())),
+                )
+            });
             return Ok(chunks);
         }
         let mut coords = BTreeSet::new();
@@ -285,6 +288,10 @@ impl Biome {
             row.components
                 .retain(|id, _| id.as_str() != BiomeScatter3d::COMPONENT_ID);
         }
+        let mut coord_counts = BTreeMap::<[i32; 3], usize>::new();
+        for chunk in &chunks {
+            *coord_counts.entry(chunk.coord).or_default() += 1;
+        }
         for (generator, scatter) in self.generators {
             let rules: BTreeMap<_, _> = scatter
                 .species
@@ -292,7 +299,7 @@ impl Biome {
                 .map(|r| (r.stable_hash(), r))
                 .collect();
             let mut owned = BTreeSet::new();
-            for chunk in &chunks {
+            for (chunk_idx, chunk) in chunks.iter().enumerate() {
                 let terrain = Terrain {
                     tiles: &self.tiles,
                     vertical: chunk.vertical.as_ref(),
@@ -329,7 +336,14 @@ impl Biome {
                     if doc.entities.len() >= MAX_EXPANDED_ENTITIES {
                         return Err(asset.error("scatter entity budget exceeded"));
                     }
-                    let key = format!("biome/{generator}/{:?}/{hash:016x}", chunk.coord);
+                    let key = if coord_counts[&chunk.coord] > 1 {
+                        format!(
+                            "biome/{generator}/{:?}/{chunk_idx}/{hash:016x}",
+                            chunk.coord
+                        )
+                    } else {
+                        format!("biome/{generator}/{:?}/{hash:016x}", chunk.coord)
+                    };
                     let uuid = AssetProductRef::named(asset.id, &key)
                         .and_then(|r| r.product().as_subproduct())
                         .expect("nonempty batch identity");
@@ -352,16 +366,11 @@ fn emit(
     placements: Vec<BiomePlacement3d>,
 ) -> Result<(), DeliveryError> {
     let r = chunk.rect;
-    let y = chunk.vertical.as_ref().map_or_else(
-        || {
-            let heights = placements.iter().map(|p| p.position[1]);
-            heights
-                .clone()
-                .fold(f64::INFINITY, f64::min)
-                .midpoint(heights.fold(f64::NEG_INFINITY, f64::max))
-        },
-        |y| y.start.midpoint(y.end),
-    );
+    let heights = placements.iter().map(|p| p.position[1]);
+    let y = heights
+        .clone()
+        .fold(f64::INFINITY, f64::min)
+        .midpoint(heights.fold(f64::NEG_INFINITY, f64::max));
     let anchor = Vec3::new(
         r.min_x.midpoint(r.max_x) as f32,
         y as f32,
@@ -392,6 +401,7 @@ fn emit(
     let instances = MultiMesh3dInstances::new(records).map_err(|e| asset.error(e))?;
     let mut batch = MultiMesh3d::new(rule.mesh.expect("validated mesh"), instances);
     batch.material = rule.material.map(Into::into);
+    batch.displacement_margin = (rule.wind.sway + rule.wind.flutter).max(0.0);
     // Species v1 supplies products only. Use fixed world-metre cutoffs for rigid LODs and
     // a separate material-bearing far band on the same entity for the billboard.
     for (mesh, min_distance) in [(rule.lod1, 32.), (rule.lod2, 64.)] {

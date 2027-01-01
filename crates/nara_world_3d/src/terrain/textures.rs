@@ -351,10 +351,9 @@ impl TerrainTextureCache {
             {
                 let max_extent = first.extent().width.max(first.extent().height);
                 let max_mip = first.mip_level_count().saturating_sub(1);
-                let macro_scale = if slot == TextureSlot::Albedo as usize
-                    && terrain.settings.macro_blend_strength > 0.0
-                {
-                    terrain.settings.macro_uv_scale
+                let macro_blend = crate::gpu::finite(terrain.settings.macro_blend_strength, 0.0);
+                let macro_scale = if slot == TextureSlot::Albedo as usize && macro_blend > 0.0 {
+                    crate::gpu::finite(terrain.settings.macro_uv_scale, 0.01).max(0.0)
                 } else {
                     f32::INFINITY
                 };

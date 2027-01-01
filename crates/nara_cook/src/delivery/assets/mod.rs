@@ -28,7 +28,7 @@ pub(super) use pack::Payload;
 pub(super) use pack::{ArchiveKind, Pack};
 pub use pack::{CookPackLimits, DEFAULT_COOK_TOTAL_BYTES, DEFAULT_MAX_PACK_BYTES};
 
-#[cfg(feature = "3d")]
+#[cfg(feature = "schema-3d")]
 pub(super) mod biome;
 mod discovery;
 pub(super) mod importers;

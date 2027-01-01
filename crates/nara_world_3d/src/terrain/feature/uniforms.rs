@@ -30,6 +30,28 @@ impl TerrainUniform {
         let end = terrain.settings.slope_end;
         let world_from_local = Mat4::from(surface.world_from_local);
         let absolute = geometry.anchor;
+        // Shader UVs scale local coordinates; express anchor in local units for scaled tiles.
+        let axis_scales = [
+            f64::from(surface.world_from_local.matrix3.x_axis.length()),
+            f64::from(surface.world_from_local.matrix3.y_axis.length()),
+            f64::from(surface.world_from_local.matrix3.z_axis.length()),
+        ];
+        let phase_anchor = std::array::from_fn(|i| {
+            if axis_scales[i].is_finite() && axis_scales[i] > 1e-6 {
+                absolute[i] / axis_scales[i]
+            } else {
+                absolute[i]
+            }
+        });
+        let eye = surface.local_eye(view.raster_origin());
+        let edge_camera = [
+            ((eye[0] / f64::from(field.size().x) + 0.5) * f64::from((field.columns() - 1) as u32))
+                as f32,
+            ((eye[2] / f64::from(field.size().y) + 0.5) * f64::from((field.rows() - 1) as u32))
+                as f32,
+            0.0,
+            0.0,
+        ];
         let config = &terrain.settings;
         let macro_scale = finite(config.macro_uv_scale, 0.01).max(0.0);
         let start_steep = finite(config.steep_triplanar_start, 1.).clamp(0., 1.);
@@ -68,7 +90,7 @@ impl TerrainUniform {
                 finite(config.macro_blend_strength, 0.).clamp(0., 1.),
             ],
             macro_phase: phase(
-                absolute,
+                phase_anchor,
                 macro_scale,
                 finite(config.far_shadow_max_distance, 0.).max(0.),
             ),
@@ -81,16 +103,18 @@ impl TerrainUniform {
                 ]
             }),
             edge_steps: geometry.steps,
+            edge_half: geometry.half_grids,
+            edge_camera,
             rings: tiles.transforms,
             layers: std::array::from_fn(|i| {
-                LayerUniform::new(layers.get(i).unwrap_or(&fallback_layer), absolute)
+                LayerUniform::new(layers.get(i).unwrap_or(&fallback_layer), phase_anchor)
             }),
             texture_masks: std::array::from_fn(|i| texture_masks[i * 4..][..4].try_into().unwrap()),
             material_grid: [
                 material_grid[0],
                 material_grid[1],
                 layers.len().max(1) as u32,
-                config.far_shadow_steps,
+                config.far_shadow_steps.min(64),
             ],
             blend: [
                 terrain.settings.height_blend_sharpness,

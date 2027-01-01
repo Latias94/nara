@@ -510,7 +510,10 @@ fn neighbour_only_height_and_splat_edits_invalidate_the_owning_cell() {
             .rows()
             .find(|r| r.get::<MultiMesh3d>().is_some())
             .unwrap();
-        assert_eq!(row.get::<Transform>().unwrap().translation, Vec3::splat(8.));
+        assert_eq!(
+            row.get::<Transform>().unwrap().translation,
+            Vec3::new(8., 1., 8.)
+        );
         row.get::<MultiMesh3d>().unwrap().instances.as_slice().len()
     };
     neighbour(0);
@@ -541,7 +544,7 @@ fn compressed_source_bakes_exact_cell_mips_and_hashes_nonvisual_inputs() {
     .unwrap();
     let texture = material.image_dependencies().next().unwrap();
     let image = ImageAsset::from_cooked(&source.get(texture).unwrap().bytes).unwrap();
-    let compressed = image.compress(ImageFormat::Bc7).unwrap();
+    let compressed = image.clone().compress(ImageFormat::Bc7).unwrap();
     let base = compressed.materialize_base_rgba8().unwrap();
     let images = BTreeMap::from([(texture, compressed)]);
     let baked = cook_impostor(id(4), &mesh, &material, &images, config).unwrap();
@@ -575,5 +578,98 @@ fn compressed_source_bakes_exact_cell_mips_and_hashes_nonvisual_inputs() {
     );
     assert!(
         matches!(cook_impostor(id(4),&mesh,&material,&BTreeMap::new(),config),Err(ImpostorCookError::MissingImage(key)) if key==texture)
+    );
+    // Unrelated extra images in the map must not invalidate the impostor digest.
+    let unrelated_key = AssetProductRef::named(id(9), "unrelated").unwrap();
+    let mut with_extra = images.clone();
+    with_extra.insert(unrelated_key, image.clone());
+    let baked_extra = cook_impostor(id(4), &mesh, &material, &with_extra, config).unwrap();
+    assert_eq!(baked_extra.digest, baked.digest);
+
+    // BC4 lacks required RGB/green channels and must return UnsupportedFormat.
+    let linear = ImageAsset::new(
+        image.extent(),
+        ImageFormat::Rgba8,
+        nara_asset::image::ImageColorSpace::Linear,
+        image.pixels().to_vec(),
+    )
+    .unwrap();
+    let bc4 = linear.clone().compress(ImageFormat::Bc4).unwrap();
+    let bc4_images = BTreeMap::from([(texture, bc4)]);
+    assert!(matches!(
+        cook_impostor(id(4), &mesh, &material, &bc4_images, config),
+        Err(ImpostorCookError::UnsupportedFormat(ImageFormat::Bc4))
+    ));
+    // BC5 on a normal slot must reconstruct Z > 0 (never invert normals to -n).
+    let tangent_mesh = MeshAsset::new(
+        vec![
+            Vec3::new(-0.5, -0.5, 0.0),
+            Vec3::new(0.5, -0.5, 0.0),
+            Vec3::new(0.5, 0.5, 0.0),
+            Vec3::new(-0.5, 0.5, 0.0),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        nara_asset::model::MeshAttributes {
+            normals: Some(vec![Vec3::Z; 4]),
+            tangents: Some(vec![nara_core::Vec4::new(1.0, 0.0, 0.0, 1.0); 4]),
+            tex_coords_0: Some(vec![
+                nara_core::Vec2::new(0.0, 0.0),
+                nara_core::Vec2::new(1.0, 0.0),
+                nara_core::Vec2::new(1.0, 1.0),
+                nara_core::Vec2::new(0.0, 1.0),
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bc5_key = AssetProductRef::named(id(9), "normal_bc5").unwrap();
+    let flat_normal_rgba = ImageAsset::new(
+        image.extent(),
+        ImageFormat::Rgba8,
+        nara_asset::image::ImageColorSpace::Linear,
+        vec![128, 128, 255, 255]
+            .into_iter()
+            .cycle()
+            .take(image.pixels().len())
+            .collect(),
+    )
+    .unwrap();
+    let flat_normal_bc5 = flat_normal_rgba.clone().compress(ImageFormat::Bc5).unwrap();
+    let mut normal_images_rgba = images.clone();
+    normal_images_rgba.insert(bc5_key, flat_normal_rgba);
+    let mut normal_images_bc5 = images.clone();
+    normal_images_bc5.insert(bc5_key, flat_normal_bc5);
+    let with_normal = Material3dAsset::new(Material3dDescriptor {
+        normal_texture: nara_asset::TextureRef::product(bc5_key).into(),
+        ..material.descriptor().clone()
+    })
+    .unwrap();
+    let baked_rgba = cook_impostor(
+        id(4),
+        &tangent_mesh,
+        &with_normal,
+        &normal_images_rgba,
+        config,
+    )
+    .unwrap();
+    let baked_bc5 = cook_impostor(
+        id(4),
+        &tangent_mesh,
+        &with_normal,
+        &normal_images_bc5,
+        config,
+    )
+    .unwrap();
+    assert_eq!(
+        baked_bc5
+            .bundle
+            .get(baked_bc5.normal_depth_roughness)
+            .unwrap()
+            .bytes,
+        baked_rgba
+            .bundle
+            .get(baked_rgba.normal_depth_roughness)
+            .unwrap()
+            .bytes
     );
 }

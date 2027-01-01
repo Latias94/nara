@@ -35,6 +35,8 @@ pub(super) struct FogExtraction {
 
 pub(super) struct FogView {
     pub sky: Option<nara_render_data_3d::atmosphere3d::AtmosphereParams>,
+    pub environment_intensity: f32,
+    pub has_image_skybox: bool,
     pub settings: VolumetricFog3d,
     pub layers: RenderLayers,
     pub volumes: Vec<Candidate>,
@@ -263,6 +265,8 @@ impl FogExtraction {
             }
             let captured = self.views.entry(view.id).or_insert_with(|| FogView {
                 sky: None,
+                environment_intensity: 1.0,
+                has_image_skybox: false,
                 volumes: Vec::new(),
                 noise_revision: None,
                 elapsed: 0.0,
@@ -272,6 +276,20 @@ impl FogExtraction {
             });
             captured.sky = nara_render_3d::atmospheric_sky_for_view(world, view.camera_entity)
                 .map(|(_, sky)| (&sky).into());
+            captured.environment_intensity =
+                nara_render_data_3d::atmosphere3d::environment_intensity(
+                    world
+                        .get::<nara_render_3d::EnvironmentSettings3d>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            captured.has_image_skybox = captured.sky.is_none()
+                && (world
+                    .get::<nara_render_3d::EnvironmentMap>(view.camera_entity)
+                    .is_some()
+                    || world
+                        .get::<nara_render_3d::Skybox>(view.camera_entity)
+                        .is_some_and(|skybox| skybox.image.is_some()));
             captured.settings = settings;
             captured.layers = layers;
             captured.stats = stats;

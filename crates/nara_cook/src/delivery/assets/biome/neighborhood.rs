@@ -40,60 +40,71 @@ impl Cooker {
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<Neighborhood, DeliveryError> {
         let mut grid = None;
+        let mut local_grid = false;
         let mut neighbours = BTreeMap::new();
         for local in grids(doc, asset) {
             if grid.replace(local?).is_some() {
                 return Err(asset.error("ambiguous scatter partition grid"));
             }
+            local_grid = true;
         }
-        if grid.is_some() {
-            return Ok((grid, neighbours));
-        }
-        // One cell scene can own several disjoint footprints in a delivery root.
-        for root in &self.delivery_scenes {
-            if root.entry_uuid == asset.id || root.baked_asset_id.is_some() {
-                continue;
-            }
-            let source = self.asset(root.entry_uuid)?;
-            if source.meta.importer() != SCENE_IMPORTER {
-                continue;
-            }
-            let expanded = self.expand_scene(source, inputs.as_deref_mut(), options)?;
-            let mut matched = false;
-            for candidate in grids(&expanded.document, source) {
-                let candidate = candidate?;
-                if candidate.cells.iter().any(|c| c.scene == asset.id) {
-                    if grid.replace(candidate).is_some() {
-                        return Err(asset.error("multiple grids own this scatter scene"));
-                    }
-                    matched = true;
+        if grid.is_none() {
+            // One cell scene can own several disjoint footprints in a delivery root.
+            // Resolve through `authored_scene_id` so baked roots still expose their grid.
+            for root in &self.delivery_scenes {
+                let root_id = root.authored_scene_id;
+                if root_id == asset.id {
+                    continue;
                 }
-            }
-            if matched {
-                neighbours.insert(source.id, expanded);
+                let Ok(source) = self.asset(root_id) else {
+                    continue;
+                };
+                if source.meta.importer() != SCENE_IMPORTER {
+                    continue;
+                }
+                let expanded = self.expand_scene(source, inputs.as_deref_mut(), options)?;
+                let mut matched = false;
+                for candidate in grids(&expanded.document, source) {
+                    let candidate = candidate?;
+                    if candidate.cells.iter().any(|c| c.scene == asset.id) {
+                        if grid.replace(candidate).is_some() {
+                            return Err(asset.error("multiple grids own this scatter scene"));
+                        }
+                        matched = true;
+                    }
+                }
+                if matched {
+                    neighbours.insert(source.id, expanded);
+                }
             }
         }
         let Some(mut grid) = grid else {
             return Ok((None, neighbours));
         };
-        // A blocker cannot influence a placement beyond the larger exclusion radius.
-        // Water distance tests may reach further, including across several narrow cells.
-        let radius = generators
+        // A blocker up to `max_exclusion` outside this cell can itself query hydrology up to
+        // `max_bank` further away; pad horizontally by the sum so adjacent cells agree on blockers.
+        let max_exclusion = generators
             .iter()
             .flat_map(|(_, s)| &s.species)
-            .map(|r| {
-                r.min_spacing
-                    .max(r.cross_species_exclusion)
-                    .max(r.bank_distance.map_or(0., |b| b.max))
-            })
-            .fold(0., f32::max) as f64;
+            .map(|r| r.min_spacing.max(r.cross_species_exclusion))
+            .fold(0.0_f32, f32::max) as f64;
+        let max_bank = generators
+            .iter()
+            .flat_map(|(_, s)| &s.species)
+            .filter_map(|r| r.bank_distance.map(|b| b.max))
+            .fold(0.0_f32, f32::max) as f64;
+        let radius = max_exclusion + max_bank;
         let size = f64::from(grid.cell_size);
+        let owns_any_cell = grid.cells.iter().any(|c| c.scene == asset.id);
         let owned: Vec<_> = grid
             .cells
             .iter()
-            .filter(|c| c.scene == asset.id)
+            .filter(|c| !local_grid || !owns_any_cell || c.scene == asset.id)
+            .filter(|c| local_grid || c.scene == asset.id)
             .map(|c| bounds(c, size))
             .collect();
+        // Match halo neighbors purely in XZ: BiomeScatter3d exclusion and hydrology proximity are
+        // 2D XZ queries, and sloping terrains can cross cell Y boundaries.
         let halo: BTreeSet<_> = grid
             .cells
             .iter()
@@ -103,22 +114,28 @@ impl Cooker {
                 }
                 let (lo, hi) = bounds(c, size);
                 owned.iter().any(|(a, b)| {
-                    lo[1] < b[1]
-                        && a[1] < hi[1]
-                        && [0, 2]
-                            .into_iter()
-                            .all(|i| lo[i] <= b[i] + radius && a[i] <= hi[i] + radius)
+                    [0, 2]
+                        .into_iter()
+                        .all(|i| lo[i] <= b[i] + radius && a[i] <= hi[i] + radius)
                 })
             })
             .map(|c| c.scene)
             .collect();
-        grid.cells.retain(|c| c.scene == asset.id);
+        if !local_grid || owns_any_cell {
+            grid.cells.retain(|c| c.scene == asset.id);
+        }
         for id in halo {
             crate::delivery::check_stop(options.stop)?;
-            let source = self.asset(id)?;
+            let authored = self
+                .delivery_scene_indices
+                .get(&id)
+                .map_or(id, |&index| self.delivery_scenes[index].authored_scene_id);
+            let Ok(source) = self.asset(authored) else {
+                continue;
+            };
             if source.meta.importer() == SCENE_IMPORTER {
                 neighbours.insert(
-                    id,
+                    authored,
                     self.expand_scene(source, inputs.as_deref_mut(), options)?,
                 );
             }
