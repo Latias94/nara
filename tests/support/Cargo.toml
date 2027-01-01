@@ -29,10 +29,6 @@ cross-track = [
     "dep:nara_video_render", "dep:serde_json",
 ]
 desktop-gpu = ["nara_render_host/offscreen"]
-# archipelago_stress decodes trace events through runtime_wire.
-trace = ["nara_reflect/serde"]
-# pbr_demo builds custom materials from WGSL in its skin and MSAA probes.
-shader-3d = ["nara_render_3d/shader-reflect"]
 video-gpu = [
     "nara_render_core/gpu-timestamps",
     "nara_render_host/render-diagnostics", "nara_ui/wgpu", "nara_ui/fret-authoring", "dep:wgpu",
@@ -61,7 +57,6 @@ nara_input = { workspace = true, optional = true }
 nara_net = { workspace = true, optional = true }
 nara_platform = { workspace = true, optional = true }
 nara_project = { workspace = true, optional = true }
-nara_render_3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
 nara_render_host = { workspace = true, optional = true }
 nara_save = { workspace = true, optional = true }

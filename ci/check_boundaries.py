@@ -1847,6 +1847,13 @@ def gpu_selector_ids(selector):
     raise SystemExit(f"unsupported nextest GPU selector: {selector}")
 
 
+def nextest_rule_binaries(line):
+    selector, separator, predicate = gpu_rule_body(line).partition(" & ")
+    if separator and not re.fullmatch(r"test\((?:=[\w:]+|/[^/]+/)\)", predicate):
+        raise SystemExit(f"unsupported nextest GPU selector: {line}")
+    return gpu_selector_ids(selector)
+
+
 def gpu_rule_matches(line, binary, test):
     """Match one positive disjunct in the repository's line-oriented nextest filters."""
     selector, _, predicate = gpu_rule_body(line).partition(" & ")
@@ -1911,6 +1918,14 @@ def rust_test_cases(path, binary, prefix="", ancestors=()):
     yield from walk(0, len(tokens), base, prefix, path.parent)
 
 
+def integration_targets(package):
+    tests = package / "tests"
+    for path in sorted(tests.glob("*.rs")):
+        yield path.stem, path
+    for path in sorted(tests.glob("*/main.rs")):
+        yield path.parent.name, path
+
+
 def workspace_test_cases(root):
     """Enumerate test targets without requiring nextest or compiling all features in CI."""
     for package, name, _ in workspace_members(root):
@@ -1921,11 +1936,8 @@ def workspace_test_cases(root):
         for target in data.get("bin", [{"name": name}]):
             path = package / target.get("path", "src/main.rs")
             yield from rust_test_cases(path, name + "::bin/" + target["name"])
-        tests = package / "tests"
-        for path in sorted(tests.glob("*.rs")):
-            yield from rust_test_cases(path, name + "::" + path.stem)
-        for path in sorted(tests.glob("*/main.rs")):
-            yield from rust_test_cases(path, name + "::" + path.parent.name)
+        for target, path in integration_targets(package):
+            yield from rust_test_cases(path, name + "::" + target)
 
 
 MEMORY_HEAVY_TESTS = {
@@ -1933,33 +1945,69 @@ MEMORY_HEAVY_TESTS = {
         "flat_expansion_rejected_before_mutation",
         "mirrored_uv_splits_preserve_full_mesh_on_capacity_error",
         "zero_blend_without_aux_needs_no_storage",
+        "excessive_proxy_triangle_count_is_rejected_before_expansion",
         "distinct_signatures_still_pay_for_weld_storage",
     },
-    "nara_nav_bake": {"large_source_triangle_stream_is_bounded_before_allocation"},
+    "nara_nav_bake": {
+        "large_source_triangle_stream_is_bounded_before_allocation",
+        "static_physics_restores_the_input_when_a_later_collider_exceeds_the_limit",
+    },
     "nara_nav_bake::integration": {"heightfield_append_rejects_invalid_transforms_and_oversized_grids_atomically"},
     "nara_audio": {"release_reaches_unity_at_192_khz"},
     "nara_audio::integration": {"thousand_prepared_transitions_have_no_accumulated_drift"},
+    "nara_video::playback": {"intra_checks_expanded_planes_even_when_chroma_is_shared"},
 }
+
+
+def check_memory_group_priority(profiles, memory_rule, cases):
+    # nextest takes the first matching group, with child overrides before inherited ones.
+    # Only accept competing rules whose disjointness we can prove using the same
+    # line-oriented binary selectors as the GPU checks. Fail closed on broad filters.
+    for profile, config in profiles.items():
+        for entry in config.get("overrides", []):
+            if entry is memory_rule and profile == "default":
+                break
+            if "test-group" not in entry:
+                continue
+            reason = f"nextest {profile} override may preempt memory-heavy: {entry}"
+            if entry["test-group"] == "memory-heavy" or not entry.get("filter", "").strip():
+                raise SystemExit(reason)
+            for line in entry["filter"].strip().splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    binaries = nextest_rule_binaries(line)
+                except SystemExit:
+                    raise SystemExit(reason) from None
+                for binary in binaries:
+                    if any(gpu_rule_matches(line, binary, test) for test in cases.get(binary, ())):
+                        raise SystemExit(reason)
 
 
 def check_nextest_memory_heavy(data, root=Path(".")):
     if data.get("test-groups", {}).get("memory-heavy", {}).get("max-threads") != 2:
         raise SystemExit("nextest memory-heavy must have max-threads = 2")
     # Resolve module paths from Rust so a rename cannot silently disable a limit.
-    expected = set()
+    cases = {}
     for binary, names in MEMORY_HEAVY_TESTS.items():
         package, _, target = binary.partition("::")
-        source = f"tests/{target}/main.rs" if target else "src/lib.rs"
-        cases = rust_test_cases(root / "crates" / package / source, binary)
-        tests = {test for _, test, *_ in cases if test.split("::")[-1] in names}
+        directory = root / "crates" / package
+        source = dict(integration_targets(directory)).get(target) if target else directory / "src/lib.rs"
+        if source is None:
+            raise SystemExit(f"missing memory-heavy target {binary}")
+        tests = {test for _, test, *_ in rust_test_cases(source, binary) if test.split("::")[-1] in names}
         missing = names - {test.split("::")[-1] for test in tests}
         if missing:
             raise SystemExit(f"{binary} missing memory-heavy tests: {sorted(missing)}")
-        expected.update(f"(binary_id(={binary}) & test(={test}))" for test in tests)
+        cases[binary] = tests
+    expected = {f"(binary_id(={binary}) & test(={test}))" for binary, tests in cases.items() for test in tests}
     overrides = data["profile"]["default"]["overrides"]
-    filters = [entry["filter"] for entry in overrides if entry.get("test-group") == "memory-heavy"]
-    if len(filters) != 1 or set(map(str.strip, filters[0].split("|"))) != expected:
+    rules = [entry for entry in overrides if entry.get("test-group") == "memory-heavy"]
+    if len(rules) != 1 or set(map(str.strip, rules[0].get("filter", "").split("|"))) != expected:
         raise SystemExit("nextest memory-heavy must select exactly the designated stress tests")
+    if "platform" in rules[0]:
+        raise SystemExit("nextest memory-heavy must apply on every platform")
+    check_memory_group_priority(data["profile"], rules[0], cases)
 
 
 def check_nextest_gpu_coverage(root=Path(".")):
@@ -2000,11 +2048,7 @@ def check_nextest_gpu_coverage(root=Path(".")):
         for line in flt.splitlines():
             if not line.strip():
                 continue
-            rule = gpu_rule_body(line)
-            selector, separator, predicate = rule.partition(" & ")
-            if separator and not re.fullmatch(r"test\((?:=[\w:]+|/[^/]+/)\)", predicate):
-                raise SystemExit(f"unsupported nextest GPU selector: {line}")
-            for binary in gpu_selector_ids(selector):
+            for binary in nextest_rule_binaries(line):
                 rules[binary].append(line)
         for binary, test in sorted(required):
             if not any(gpu_rule_matches(line, binary, test) for line in rules[binary]):

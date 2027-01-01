@@ -704,14 +704,14 @@ class PackagingEscapeTests(unittest.TestCase):
 class NextestMemoryHeavyTests(unittest.TestCase):
     def setUp(self):
         self.data = check_boundaries.tomllib.loads(Path(".config/nextest.toml").read_text(encoding="utf-8"))
+        self.overrides = self.data["profile"]["default"]["overrides"]
+        self.rule = next(entry for entry in self.overrides if entry.get("test-group") == "memory-heavy")
 
     def test_stress_cases_match_rust_modules_and_exclude_light_tests(self):
         check_boundaries.check_nextest_memory_heavy(self.data)
-        overrides = self.data["profile"]["default"]["overrides"]
-        rule = next(entry for entry in overrides if entry.get("test-group") == "memory-heavy")
-        original = rule["filter"]
+        original = self.rule["filter"]
         for changed in (original.replace("budget_tests::", "renamed::"), original + " | binary_id(=nara_audio)"):
-            rule["filter"] = changed
+            self.rule["filter"] = changed
             with self.assertRaisesRegex(SystemExit, "memory-heavy"):
                 check_boundaries.check_nextest_memory_heavy(self.data)
 
@@ -719,6 +719,44 @@ class NextestMemoryHeavyTests(unittest.TestCase):
         self.data["test-groups"]["memory-heavy"]["max-threads"] = 32
         with self.assertRaisesRegex(SystemExit, "max-threads"):
             check_boundaries.check_nextest_memory_heavy(self.data)
+
+    def test_flat_and_directory_integration_targets(self):
+        crates = Path("crates")
+        for package, target, path in (
+            ("nara_video", "playback", "tests/playback.rs"),
+            ("nara_nav_bake", "integration", "tests/integration/main.rs"),
+        ):
+            targets = dict(check_boundaries.integration_targets(crates / package))
+            self.assertEqual(targets[target], crates / package / path)
+        self.assertIn("binary_id(=nara_video::playback) & test(=intra_checks_expanded_planes_even_when_chroma_is_shared)",
+                      self.rule["filter"])
+
+    def test_rejects_platform_restrictions(self):
+        self.rule["platform"] = "cfg(windows)"
+        with self.assertRaisesRegex(SystemExit, "platform"):
+            check_boundaries.check_nextest_memory_heavy(self.data)
+
+    def test_only_earlier_group_overrides_take_priority(self):
+        competing = {"test-group": "gpu", "filter": "binary_id(=nara_video::playback)"}
+        self.overrides.append(competing)
+        self.overrides.insert(0, {"filter": "all()", "retries": 1})
+        check_boundaries.check_nextest_memory_heavy(self.data)
+        self.overrides.insert(0, competing)
+        with self.assertRaisesRegex(SystemExit, "default.*preempt memory-heavy"):
+            check_boundaries.check_nextest_memory_heavy(self.data)
+
+    def test_child_overrides_cannot_preempt_inherited_group(self):
+        for profile, expression in (
+            ("fast", "all()"),
+            ("ci", "package(nara_geometry_gen)"),
+            ("ci-sw-gpu", "(binary_id(=nara_audio) & test(/^dsp::/))"),
+        ):
+            with self.subTest(profile=profile):
+                overrides = self.data["profile"][profile].setdefault("overrides", [])
+                overrides.append({"test-group": "desktop", "filter": expression})
+                with self.assertRaisesRegex(SystemExit, f"{profile}.*preempt memory-heavy"):
+                    check_boundaries.check_nextest_memory_heavy(self.data)
+                overrides.pop()
 
 
 class FretLockfileTests(unittest.TestCase):
@@ -2256,13 +2294,74 @@ class ProfileFeatureTests(unittest.TestCase):
         for path in Path("tests").glob("*.rs"):
             self.assertIn(path.stem, gates)
         self.assertEqual(enabled("default"), set())
+        for target, required in {
+            "ai_root_observe": {"ai", "dev-agent"},
+            "dw9_cross_track": {"dw9-cross-track", "runtime-core"},
+            "dw10_cross_track": {"platform-mock", "runtime-core"},
+            "gallery_first_game_capture": {"full-2d"},
+            "net": {"net"},
+            "partition_ledger_save": {"scene-cooked", "save"},
+            "runtime_profiles": {"runtime-profile"},
+        }.items():
+            with self.subTest(target=target):
+                self.assertEqual(gates[target], required)
+                self.assertIn(target, enabled(*required))
+                for omitted in required:
+                    self.assertNotIn(target, enabled(*(required - {omitted})))
         for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
             self.assertIn("runtime_profiles", enabled(profile))
+        self.assertNotIn("runtime_profiles", enabled("runtime-core"))
+        self.assertNotIn("gallery_first_game_capture", enabled("2d"))
+        self.assertNotIn("dw10_cross_track", enabled("runtime-window", "video-render"))
+        self.assertIn("ai_root_observe", enabled("full-2d", "ai", "dev-agent"))
+        self.assertIn("net", enabled("net-udp"))
+        self.assertIn("partition_ledger_save", enabled("full-3d"))
         self.assertIn("dw9_cross_track", enabled("net-rollback", "audio", "scene-cooked"))
         self.assertIn("dw9_cross_track", enabled("presentation-ui", "ui-source", "dev-agent"))
         self.assertIn("dw9_cross_track", enabled("runtime-ui", "narrative", "content"))
         self.assertIn("dw10_cross_track", enabled("headless", "platform-mock"))
         self.assertIn("dw10_cross_track", enabled("video-render", "platform-mock"))
+
+    def test_core_ci_covers_dw10_codec_and_world_ui(self):
+        lines = Path(".github/workflows/ci.yml").read_text(encoding="utf-8").splitlines()
+        workflow = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+        steps = [" ".join(step.split()) for step in workflow.split("\n      - name: ")]
+        core, = [step for step in steps if "cargo nextest run --locked --workspace " in step]
+        self.assertIn("matrix.suite == 'core'", core)
+        features = {flag for group in re.findall(r"--features (\S+)", core) for flag in group.split(",")}
+        self.assertTrue({"nara/platform-mock", "nara_video/reference-codec"} <= features)
+        self.assertIn("--tests", core)
+        self.assertNotRegex(core, r"--exclude (?:nara|nara_video)\b")
+        for profile, required in (("ci", "headless"), ("ci-sw-gpu", "video-render")):
+            prefix = f"cargo nextest run --locked --profile {profile} -p nara --test dw10_cross_track "
+            command, = [line.strip() for line in workflow.splitlines() if line.strip().startswith(prefix)]
+            flags = command.split("--features ", 1)[1].split()[0].split(",")
+            self.assertIn(required, flags)
+            self.assertIn("platform-mock", flags)
+            self.assertIn("--no-tests fail", command)
+            self.assertEqual("--run-ignored only" in command, profile == "ci-sw-gpu")
+        world_ui, = [step for step in steps if "minimal_plugins_registers_world_ui_3d_without_render_3d" in step]
+        self.assertIn("matrix.suite == 'core'", world_ui)
+        self.assertIn(
+            "cargo nextest run --locked -p nara --test integration --no-default-features "
+            "--features scene-3d,runtime-ui,scene-cooked "
+            "-E 'test(=plugins::minimal_plugins_registers_world_ui_3d_without_render_3d)' --no-tests fail",
+            world_ui,
+        )
+
+    def test_public_examples_declare_their_runtime_features(self):
+        manifest = check_boundaries.tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+        examples = {example["name"]: example["required-features"] for example in manifest["example"]}
+        for name, feature in (
+            ("pbr_demo", "shader-reflect"),
+            ("archipelago_stress", "serde"),
+            ("tideport", "render-diagnostics"),
+            ("character_physics_showcase", "render-diagnostics"),
+        ):
+            with self.subTest(example=name):
+                self.assertIn(feature, examples[name])
+        for feature in ("runtime-window", "render-3d", "world-3d"):
+            self.assertFalse(any(edge.startswith("nara_test_support/") for edge in manifest["features"][feature]))
 
     def test_manifest_declares_the_dev_aliases_outside_shipping_profiles(self):
         with Path("Cargo.toml").open("rb") as manifest:
