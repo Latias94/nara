@@ -26,7 +26,7 @@ fn froxel_apply_sample_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
     if nara_surface_skip_froxel(range, depth) {
         return vec4f(0.0, 0.0, 0.0, 1.0);
     }
-    let coords = nara_surface_froxel_coords(textureDimensions(integrated), uv, depth, range);
+    let coords = nara_surface_froxel_coords(fog.grid.xyz, uv, depth, range);
     let back = froxel_apply_boundary(uv, coords.slice, coords.slices);
     if coords.distance >= range.y {
         return vec4f(back.rgb, exp(-back.a));
@@ -39,7 +39,7 @@ fn froxel_apply_sample_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
 }
 
 fn composite(position: vec4f, depth: f32) -> vec4f {
-    let uv = clamp((position.xy - fog.viewport.xy) / fog.viewport.zw, vec2f(0.0), vec2f(1.0));
+    let uv = clamp((position.xy - vec2f(fog.region.active_rect.xy)) / vec2f(fog.region.active_rect.zw), vec2f(0.0), vec2f(1.0));
     // Cleared depth represents sky. It receives the full finite fog path.
     var unclamped_depth = fog.distance.y;
     if depth > 0.0 {

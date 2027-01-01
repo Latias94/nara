@@ -1,3 +1,4 @@
+import package::core::region::ImageRegionUniform;
 import package::pbr::froxel_lut::{nara_surface_depth_slice, nara_surface_slice_depth};
 
 import package::pbr::atmosphere::{AtmosphereParams, Scattering, atmosphere_diffuse};
@@ -11,7 +12,7 @@ struct AerialMedium {
 struct FogParameters {
     clip_to_relative: mat4x4f,
     relative_to_prev_clip: mat4x4f,
-    viewport: vec4f,
+    region: ImageRegionUniform,
     grid: vec4u, // Dimensions and local volume count.
     view_depth_axis: vec4f,
     prev_depth_axis: vec4f,

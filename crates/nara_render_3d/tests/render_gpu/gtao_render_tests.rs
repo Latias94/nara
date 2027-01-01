@@ -16,7 +16,7 @@ use crate::common::{read_image, wait_for_submission};
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
+fn e05_gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
     let mut world = World::new();
     world.spawn(AmbientLight {
         intensity: 0.65,
@@ -85,6 +85,7 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
         let position = active.world_to_viewport_3d(Vec3::new(x, 0.0, z)).unwrap();
         pixel(position.x as u32, position.y as u32)
     };
+    let poison_id = RenderViewId::try_acquire().unwrap();
     let mut frame = 0u64;
     let mut next_frame = || {
         let current = frame;
@@ -138,6 +139,39 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
             "{msaa:?}: evaluate and blur should share one camera upload"
         );
         let lit = read_image(&gpu, &lit);
+        // Load a distinct clear outside the offset odd-sized viewport. Its own
+        // clear and camera stay identical, including the ceil-half filter tail.
+        let mut poisoned = ExtractedViews::default();
+        poisoned.push(ExtractedView {
+            id: poison_id,
+            viewport: ViewportRect::from_extent(extent).unwrap(),
+            order: -1,
+            view_layers: nara_render_core::RenderLayerMask::NONE,
+            load: ViewLoadOp::Clear(Color::rgb(0.95, 0.1, 0.95)),
+            ..extracted[1]
+        });
+        poisoned.push(ExtractedView {
+            load: ViewLoadOp::ClearViewport(Color::rgb(0.03, 0.07, 0.20)),
+            ..active
+        });
+        poisoned.push(extracted[1]);
+        let packet = build_image_render_frame_packet(generation, next_frame(), &poisoned, image)
+            .unwrap()
+            .unwrap();
+        let (output, _) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        let alternate = read_image(&gpu, &output);
+        assert_ne!(alternate[0], lit[0]);
+        for y in 9..118 {
+            for x in 7..110 {
+                assert_eq!(
+                    alternate[pixel(x, y)],
+                    lit[pixel(x, y)],
+                    "{x},{y} {msaa:?} half={half_resolution}"
+                );
+            }
+        }
         let delta = neighbors.clone().map(|x| {
             let near = ground_sample(x as f32 * 0.28, -0.7);
             base[near][0].saturating_sub(lit[near][0])

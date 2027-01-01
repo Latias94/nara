@@ -129,6 +129,7 @@ pub struct VolumetricCloudsFeature3d {
     atmospheres: VolumeAtmospheres,
     shadows: CloudShadowProjections,
     history: ViewHistory<CloudSample>,
+    versions: nara_render_3d::ProducerHistory3d<CloudSample>,
     // The retirement callback distinguishes replaced presentations of the same image.
     presentations: HashMap<RenderViewId, (RenderTarget, RenderPresentationStamp)>,
     reflections: std::collections::HashSet<RenderViewId>,
@@ -210,6 +211,9 @@ impl VolumetricCloudsFeature3d {
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
+    fn history_hook(&mut self) -> Option<&mut dyn nara_render_core::gpu::HistoryHook> {
+        Some(&mut self.versions)
+    }
     fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
         if self.config.is_some() {
             self.recipes(view, out, !self.shadows.views.is_empty());
@@ -305,7 +309,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH,
+            flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH
+                | nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK,
             shared_writes: &[nara_render_3d::FeatureTextureWrite {
                 key: crate::CLOUD_LIGHT_MASK,
                 hook: nara_render_3d::FeatureHook::Compute,
@@ -324,6 +329,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     ) {
         if self.world.replace(world.id()) != Some(world.id()) {
             self.history = ViewHistory::default();
+            self.versions = Default::default();
             self.presentations.clear();
         }
         let retained = |target| {
@@ -568,10 +574,12 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             ),
             advection: advection.to_array(),
         };
-        let offset = self
-            .history
-            .previous(frame, view.view, view.temporal)
-            .and_then(|previous| sample.displacement_since(previous));
+        let offset = match view.plan.transaction {
+            Some(_) if view.temporal.reset_lighting || view.temporal.reset_geometry => None,
+            Some(tx) => self.versions.previous(tx),
+            None => self.history.previous(frame, view.view, view.temporal),
+        }
+        .and_then(|previous| sample.displacement_since(previous));
         let extent = volume_extent(view.view, clouds.resolution_scale);
         let mut uniform = CloudUniform::new(
             clouds,
@@ -601,6 +609,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             gpu,
             VolumeInputs {
                 extent,
+                scale: clouds.resolution_scale,
                 depth,
                 source: &state.noise,
                 sampler: &state.sampler,
@@ -612,15 +621,19 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 wind_field,
             },
             offset.is_some() && clouds.temporal_blend > 0.0,
-            |valid, grid| {
-                uniform.view = uniform.view.with_history(valid).with_extent(grid);
+            |valid, writable, grid| {
+                uniform.view = uniform.view.with_history(valid, writable).with_extent(grid);
                 uniform.hero_noise_phase[2..]
                     .copy_from_slice(&offset.unwrap_or_default().to_array());
                 uniform
             },
         )?;
         if state.pass.history_written() {
-            self.history.stage(frame, view.view, view.temporal, sample);
+            if let Some(tx) = view.plan.transaction {
+                self.versions.stage(tx, sample)?;
+            } else {
+                self.history.stage(frame, view.view, view.temporal, sample);
+            }
         }
         Ok(())
     }
@@ -636,11 +649,38 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         Ok(())
     }
 
+    fn prepare_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+            && let Some(state) = &mut self.gpu
+        {
+            state.pass.prepare_mask(gpu, view);
+        }
+        Ok(())
+    }
+    fn draw_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+            && let Some(state) = &self.gpu
+        {
+            state.pass.record_mask(pass);
+        }
+        Ok(())
+    }
     fn clear_caches(&mut self) {
         self.shared.clear();
         self.pipelines = None;
         self.gpu = None;
         self.history = ViewHistory::default();
+        self.versions = Default::default();
         self.presentations.clear();
     }
 }

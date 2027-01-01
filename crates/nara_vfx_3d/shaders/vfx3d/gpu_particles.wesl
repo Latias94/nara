@@ -1,3 +1,4 @@
+import package::core::region::ImageRegionUniform;
 import package::vfx3d::lighting::lit_vfx;
 import package::pbr::relative_space::relative_translation;
 import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
@@ -16,7 +17,7 @@ struct Params {
     rotation: vec4f,
     right: vec4f,
     up: vec4f,
-    viewport: vec4f,
+    region: ImageRegionUniform,
     shape: vec4f,
     initial_velocity: vec4f,
     spread: vec4f,
@@ -299,18 +300,18 @@ fn relative_center(particle: Particle) -> vec3f {
 fn project(relative: vec3f) -> vec4f { return p.view_proj * vec4f(relative, 1.0); }
 
 fn unproject(pixel: vec2f, depth: f32) -> vec3f {
-    let uv = (pixel - p.viewport.xy) / p.viewport.zw;
+    let uv = (pixel - vec4f(p.region.active_rect).xy) / vec4f(p.region.active_rect).zw;
     let relative = p.inv_view_proj * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), depth, 1.0);
     return relative.xyz / relative.w;
 }
 
 fn sample_pixel(clip: vec4f) -> vec2f {
-    return p.viewport.xy + (clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * p.viewport.zw;
+    return vec4f(p.region.active_rect).xy + (clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5) * vec4f(p.region.active_rect).zw;
 }
 
 fn depth_normal(pixel: vec2i, depth: f32, point: vec3f, fallback: vec3f) -> vec3f {
-    let lo = vec2i(p.viewport.xy);
-    let hi = lo + vec2i(p.viewport.zw) - 1;
+    let lo = vec2i(vec4f(p.region.active_rect).xy);
+    let hi = lo + vec2i(vec4f(p.region.active_rect).zw) - 1;
     let px = min(pixel + vec2i(1, 0), hi);
     let py = min(pixel + vec2i(0, 1), hi);
     let dx = textureLoad(opaque_depth, max(px, lo), 0);
@@ -332,8 +333,8 @@ fn collide_point(old: vec3f, step: vec3f, velocity: ptr<function, vec3f>, contac
     if clip.w <= 0.0 { return step; }
     let uv = clip.xy / clip.w;
     if any(abs(uv) >= vec2f(1.0)) { return step; }
-    let lo = vec2i(p.viewport.xy);
-    let hi = max(lo + vec2i(p.viewport.zw) - 1, lo);
+    let lo = vec2i(vec4f(p.region.active_rect).xy);
+    let hi = max(lo + vec2i(vec4f(p.region.active_rect).zw) - 1, lo);
     let pixel = clamp(vec2i(sample_pixel(clip)), lo, hi);
     let depth = textureLoad(opaque_depth, pixel, 0);
     if depth <= 0.0 || clip.z / clip.w >= depth { return step; }
@@ -853,7 +854,7 @@ fn cs_trail_scatter(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup
 }
 
 fn raster_unproject(pixel: vec2f, depth: f32) -> vec3f {
-    let uv = (pixel - raster.viewport.xy) / raster.viewport.zw;
+    let uv = (pixel - vec4f(raster.region.active_rect).xy) / vec4f(raster.region.active_rect).zw;
     let relative = raster.inv_view_proj * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), depth, 1.0);
     return relative.xyz / relative.w;
 }
@@ -958,7 +959,7 @@ fn particle_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
 }
 
 fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
-    let uv = (input.position.xy - raster.viewport.xy) / raster.viewport.zw;
+    let uv = (input.position.xy - vec4f(raster.region.active_rect).xy) / vec4f(raster.region.active_rect).zw;
     let distance = dot(input.relative, raster.depth_axis.xyz);
     let fog = particle_sample_froxel_fog(uv, distance, raster.froxel_range);
     // Additive particles contribute only light attenuated along their own path.

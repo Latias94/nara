@@ -455,6 +455,26 @@ mod compiled {
         }
     }
 
+    struct TemporalProbe;
+    impl PostProcessPass for TemporalProbe {
+        fn required_view_transients(&self) -> &[&'static str] {
+            &[
+                Render3dShared::VELOCITY_LABEL,
+                Render3dShared::REACTIVE_MASK_LABEL,
+            ]
+        }
+        fn record(&mut self, _: &mut RenderPassContext<'_>, pass: GraphPass<'_>) -> GpuResult {
+            assert_eq!(
+                pass.read(1)?.target.format,
+                nara_render_core::gpu::TEMPORAL_VELOCITY_FORMAT
+            );
+            assert_eq!(
+                pass.read(2)?.target.format,
+                nara_render_core::gpu::REACTIVE_MASK_FORMAT
+            );
+            Ok(())
+        }
+    }
     struct Normals;
     impl PostProcessPass for Normals {
         fn view_scope(&self, _: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
@@ -473,6 +493,7 @@ mod compiled {
     #[derive(Clone, Copy, PartialEq)]
     enum Scene {
         Foundry,
+        ZeroMask,
         OpaqueOnly,
         Both,
         Snapshots,
@@ -511,6 +532,25 @@ mod compiled {
             Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
             Transform::from_translation(Vec3::new(0., 0., -3.)),
         ));
+        if matches!(scene, Scene::Foundry | Scene::ZeroMask) {
+            world
+                .entity_mut(camera)
+                .insert(crate::MotionVectors3d { enabled: true });
+        }
+        if scene == Scene::Foundry {
+            world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::Indirect));
+            let glass = crate::Material3dAsset::new(crate::Material3dDescriptor {
+                transmission_factor: 0.8,
+                thickness_factor: 0.1,
+                ..Default::default()
+            })
+            .unwrap();
+            world.spawn((
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+                Transform::from_translation(Vec3::new(0., 0., -3.)),
+                crate::StandardMaterial::from_asset(std::sync::Arc::new(glass)),
+            ));
+        }
         if scene == Scene::Both {
             use nara_asset::{
                 BlendMode,
@@ -555,9 +595,12 @@ mod compiled {
         )
         .unwrap()
         .unwrap();
-        let mut renderer = Renderer::new(gpu);
+        let mut renderer = Renderer::new(gpu.clone());
         let mut pass = Gpu3dPass::default();
         pass.register_feature(Fog);
+        if scene == Scene::Foundry {
+            pass.driven.enable_noop_culling(&gpu);
+        }
         if scene == Scene::Snapshots {
             for stage in [
                 RenderFeature3dStage::BeforeTransparent,
@@ -590,6 +633,16 @@ mod compiled {
                         Render3dShared::SSR_F0_LABEL,
                         Render3dShared::SSR_ENVIRONMENT_LABEL,
                     ]),
+                )
+                .unwrap();
+        }
+        if matches!(scene, Scene::Foundry | Scene::ZeroMask) {
+            registry
+                .register_pipeline_post_process(
+                    pipeline,
+                    PassId("test.temporal"),
+                    PostProcessStage::AfterView,
+                    TemporalProbe,
                 )
                 .unwrap();
         }
@@ -642,7 +695,28 @@ mod compiled {
     }
 
     #[test]
-    fn final_normals_follow_ssr_and_fog_at_four_samples() {
+    fn e14_empty_mask_is_zero_and_does_not_alias_scene_color() {
+        inspect(Scene::ZeroMask, MsaaSamples::Off, |graph| {
+            let clear = index(graph, "nara.reactive.zero");
+            edge(
+                graph,
+                clear,
+                index(graph, "3d.export_reactive"),
+                nara_render_core::gpu::REACTIVE_MASK.name,
+            );
+            assert_eq!(
+                graph
+                    .passes
+                    .iter()
+                    .filter(|p| p.name == "nara.reactive.zero")
+                    .count(),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn e15_foundry_x4_indirect_glass_final_normals_follow_ssr_and_fog() {
         inspect(Scene::Foundry, MsaaSamples::X4, |graph| {
             let reflectance = index(graph, "3d.reflectance");
             let ssr = index(graph, "nara.3d.ssr");
@@ -656,6 +730,18 @@ mod compiled {
             edge(graph, ssr, delta, "post.color");
             let fog = index(graph, "3d.opaque_composite");
             edge(graph, delta, fog, texture::COLOR.name);
+            assert!(index(graph, "3d.cull_main") < reflectance);
+            let glass = index(graph, "3d.scene_color_mips");
+            assert!(fog < glass && glass < index(graph, "3d.material_reactive"));
+            assert!(
+                glass
+                    < graph
+                        .passes
+                        .iter()
+                        .rposition(|p| p.name == "3d.velocity_samples")
+                        .unwrap()
+            );
+            assert!(graph.passes.iter().all(|p| p.name != "nara.reactive.zero"));
             check_normals(graph, false, true, MsaaSamples::X4);
         });
     }

@@ -149,7 +149,12 @@ impl GtaoPipelines {
         ),
         neutral: &wgpu::TextureView,
     ) -> GpuResult<(SsilHistoryAdmission, Evaluation)> {
-        let extent = raw_extent(view.viewport, depth.extent, ao);
+        let active = raw_extent(view.viewport, depth.extent, ao);
+        let extent = raw_extent(
+            ViewportRect::from_extent(depth.extent).required("invalid GTAO capacity")?,
+            depth.extent,
+            ao,
+        );
         validate_viewport(view.viewport, depth.extent)?;
         if raw.extent != extent || raw.format != FORMAT || depth.format != DEPTH_FORMAT {
             return Err(WgpuRenderError::InvalidTarget(
@@ -167,6 +172,27 @@ impl GtaoPipelines {
         )
         .required("3D screen-space lighting requires a valid camera")?;
         uniform.half_resolution = u32::from(half);
+        let sampling = context
+            .view_plan(view.id)
+            .required("missing GTAO view plan")?
+            .sampling;
+        let previous = sampling.previous.unwrap_or(sampling.current).resolution;
+        uniform.previous =
+            nara_render_core::gpu::RegionUniform::try_from(nara_render_core::ImageRegion {
+                active: previous.render_rect,
+                allocation: previous.render_allocation,
+            })
+            .map_err(|_| WgpuRenderError::InvalidTarget("invalid SSIL history region"))?;
+        uniform.raw =
+            nara_render_core::gpu::RegionUniform::try_from(nara_render_core::ImageRegion {
+                active: if half {
+                    ViewportRect::from_extent(active).required("invalid GTAO grid")?
+                } else {
+                    view.viewport
+                },
+                allocation: extent,
+            })
+            .map_err(|_| WgpuRenderError::InvalidTarget("invalid GTAO region"))?;
         let history = if ssil.is_some() {
             history::OpaqueHistory::previous(context, view, temporal, neutral)?
         } else {
@@ -214,7 +240,7 @@ impl GtaoPipelines {
             context,
             (pipeline, EVALUATE, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
             if half {
-                ViewportRect::from_extent(extent).expect("nonempty GTAO extent")
+                ViewportRect::from_extent(active).expect("nonempty GTAO extent")
             } else {
                 view.viewport
             },
@@ -388,6 +414,8 @@ struct GtaoView {
     ssil: [f32; 4],
     origin_delta: [f32; 3],
     bounce_limit: f32,
+    previous: nara_render_core::gpu::RegionUniform,
+    raw: nara_render_core::gpu::RegionUniform,
 }
 
 const VIEW_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<GtaoView>() as u64);
@@ -395,7 +423,7 @@ const VIEW_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<Gtao
 impl GtaoView {
     fn set_history(&mut self, previous: Mat4, settings: SsilSettings) {
         let delta = Vec3::from_array(self.origin_delta);
-        let relative_to_prev = previous * Mat4::from_translation(delta);
+        let relative_to_prev = super::scene::rebase_clip(previous, delta, Vec3::ZERO);
         let Some(prev_inv) = previous.try_inverse() else {
             return;
         };
@@ -513,6 +541,7 @@ pub(super) fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> 
         "fs_gtao_blur" => vec![view, depth, texture(2)],
         "fs_view_normal" => vec![view, depth],
         "fs_opaque_history" => vec![
+            view,
             depth,
             texture(2),
             texture(6),
@@ -524,4 +553,4 @@ pub(super) fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> 
 
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/passes/gtao.rs"]
-mod tests;
+pub(in crate::gpu) mod tests;

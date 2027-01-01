@@ -14,6 +14,7 @@ pub(super) struct Uniform {
     current: Matrix,
     previous: Matrix,
     normal_view: Matrix,
+    previous_depth: V,
     eye: V,
     forward: V,
     sun: V,
@@ -58,6 +59,17 @@ impl Uniform {
         };
         if let Some(camera) = view.view.mapping_3d().and_then(CameraGeometry3d::new) {
             u.current = camera.relative_clip(origin).to_cols_array_2d();
+            u.previous_depth = if camera.eye.w == 0.0 {
+                (view
+                    .temporal
+                    .prev_relative_world_to_clip
+                    .inverse()
+                    .transpose()
+                    * view.temporal.prev_forward.extend(0.0))
+                .to_array()
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
             u.normal_view = Mat4::from_mat3(camera.world_to_view_normal()).to_cols_array_2d();
         }
         if let Some(c) = view.shadow_cascades {

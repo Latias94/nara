@@ -183,12 +183,13 @@ impl GpuVfx {
         let per_sample = common::per_sample_shading(context.adapter);
         common::admit_samples(samples, per_sample)?;
         let epoch = Some(context.gpu_context().epoch());
-        let uniform = self.view.prepare_with_origin(
+        let mut uniform = self.view.prepare_with_origin(
             scene,
             (view, visibility, jitter),
             Some(raster_origin),
             fog,
         )?;
+        uniform.region.allocation = [depth.extent.width, depth.extent.height, 0, 0];
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.records().views.insert(
                 (context.frame.target().logical_id(), view.id),

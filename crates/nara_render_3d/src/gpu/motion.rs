@@ -46,10 +46,10 @@ use pose_buffer::{PoseBuffer, PoseUploadStats};
 use pose_buffer::{PoseMirror, pose_changes};
 pub(super) use uniform::{MotionInputs, MotionUniform};
 
-pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+pub(super) const FORMAT: wgpu::TextureFormat = nara_render_core::gpu::TEMPORAL_VELOCITY_FORMAT;
 // Alias the 4x HDR color slot after transparent resolve instead of allocating a
-// separate 4x Rg16Float attachment on 4K MSAA views.
-pub(super) const MSAA_FORMAT: wgpu::TextureFormat = super::reflectance::FORMAT;
+// separate 4x velocity attachment on 4K MSAA views.
+pub(super) const MSAA_FORMAT: wgpu::TextureFormat = FORMAT;
 pub(super) const FEATURE_VELOCITY: super::schedule::SurfaceOutput = (
     crate::FeatureSurfaceOutputs::Velocity,
     crate::Render3dShared::VELOCITY_LABEL,
@@ -58,7 +58,6 @@ pub(super) const FEATURE_VELOCITY: super::schedule::SurfaceOutput = (
 pub(super) const VIEW_BINDING: u32 = 18;
 pub(super) const POSE_BINDING: u32 = 19;
 pub(super) const JOINT_BINDING: u32 = 20;
-const CAMERA_ONLY: u32 = u32::MAX;
 const INVALID_POSE: u32 = u32::MAX - 1;
 const HISTORY_CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D motion history");
 
@@ -260,7 +259,7 @@ impl DeviceData {
     ) -> GpuResult<MotionGeometry> {
         // FrameData has uploaded the shared weights for all views of this target.
         motion.pose_upload_bytes += std::mem::take(&mut motion.pending_morph_bytes);
-        let batches = record.batches.all_opaque();
+        let batches = record.batches.surface_batches(true);
         let instances = instance_range(batches).map(|range| {
             (
                 record.scene.instances,
@@ -317,7 +316,7 @@ impl DeviceData {
         graph: ViewPassResources<'_>,
         inputs: MotionInputs,
         motion: &mut MotionFrame,
-        seed_mrt: bool,
+        step: nara_render_core::gpu::ViewStepId,
     ) -> GpuResult {
         let geometry = if let Some(cached) = record.recording.motion.borrow().clone() {
             cached
@@ -329,8 +328,10 @@ impl DeviceData {
         let upload = &geometry.upload;
         // MRT only needs the fullscreen sky/depth seed. Geometry consumes the same upload
         // in the color pass, including the reset variant with no previous palette.
-        let replay = !seed_mrt && geometry.poses.is_some();
-        let batches = record.batches.all_opaque();
+        let replay = step != super::schedule::MOTION_SEED && geometry.poses.is_some();
+        let batches = record
+            .batches
+            .surface_replay(step == super::schedule::MOTION, false);
         let mut views = super::frame::PbrViewGroups::default();
         if replay {
             let scene_color = super::raster::opaque_scene_color(
@@ -340,7 +341,7 @@ impl DeviceData {
             self.prepare_commands(
                 context,
                 record,
-                batches,
+                batches.clone(),
                 DrawPass::Motion(
                     record.samples,
                     record.batches.shading == CameraShading3d::Wireframe,

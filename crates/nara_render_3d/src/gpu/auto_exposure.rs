@@ -8,6 +8,9 @@ use nara_render_core::{
 
 use nara_render_data_3d::AutoExposure3d;
 
+pub(super) const OUTPUT: nara_render_core::gpu::GraphResourceKey =
+    nara_render_core::gpu::GraphResourceKey::new("nara.3d", "display_exposure");
+
 const BIN_COUNT: u64 = 64;
 
 #[repr(C)]
@@ -202,6 +205,7 @@ impl Exposure {
         hdr: nara_render_core::gpu::GraphTexture<'_>,
         temporal: ViewTemporalContext,
         settings: AutoExposure3d,
+        display: &wgpu::Texture,
     ) -> GpuResult {
         let [histogram_stage, adapt_stage] = &mut self.pipelines;
         let stages = [
@@ -302,6 +306,11 @@ impl Exposure {
             pass.dispatch_workgroups(x, y, z);
         }
         drop(pass);
+        context.encoder.copy_texture_to_texture(
+            current.texture().as_image_copy(),
+            display.as_image_copy(),
+            display.size(),
+        );
         context.mark_history_written(view.id, slot);
         context.publish_view_exposure(view.id, current);
         Ok(())

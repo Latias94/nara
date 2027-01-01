@@ -137,6 +137,10 @@ impl ViewFog {
         self.near_center[..3].copy_from_slice(&center.to_array());
     }
 
+    pub(super) fn pre_exposure(&self) -> f32 {
+        self.near_center[3]
+    }
+
     pub(super) fn with_exposure(mut self, stops: f32) -> Self {
         self.near_center[3] = if stops.is_finite() {
             stops.clamp(-32.0, 32.0).exp2()

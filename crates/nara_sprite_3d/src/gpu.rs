@@ -128,6 +128,7 @@ pub struct Sprite3dFeature {
     histories: HashMap<RenderViewId, History>,
     picks: Option<CommittedPicks>,
     resources: Resources,
+    reactive_outline: Option<draw::SilhouetteDraw>,
     silhouettes: Silhouettes,
     // One ownership record covers camera/shadow slots, history and submitted picks.
     targets: HashMap<RenderViewId, SubmittedView>,
@@ -591,7 +592,13 @@ impl RenderFeature3d for Sprite3dFeature {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_view(gpu, view, output.into(), None)
+        self.prepare_view(gpu, view, output.into(), None)?;
+        self.reactive_outline = if output == FeatureSurfaceOutputs::ReactiveMask {
+            self.resources.silhouette(gpu, view)
+        } else {
+            None
+        };
+        Ok(())
     }
     fn draw_surface_output(
         &mut self,
@@ -600,6 +607,9 @@ impl RenderFeature3d for Sprite3dFeature {
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
         self.resources.draw(pass, view.view.id, Slot::Camera);
+        if let Some(outline) = self.reactive_outline.take() {
+            outline.draw(pass);
+        }
         Ok(())
     }
     fn clear_caches(&mut self) {

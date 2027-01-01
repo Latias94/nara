@@ -129,7 +129,7 @@ impl PostProcessPass for Probe {
         let velocity = graph.read(1)?.texture.unwrap();
         let depth = graph.read(2)?.texture.unwrap();
         let normal = graph.read(3)?.texture.unwrap();
-        assert_eq!(velocity.format(), wgpu::TextureFormat::Rg16Float);
+        assert_eq!(velocity.format(), wgpu::TextureFormat::Rgba16Float);
         assert_eq!(
             velocity.usage(),
             wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -186,8 +186,8 @@ impl PostProcessPass for Probe {
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.buffer,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: u64::from(self.row) * u64::from(EXTENT.height) * index as u64,
-                        bytes_per_row: Some(self.row),
+                        offset: 2 * u64::from(self.row) * u64::from(EXTENT.height) * index as u64,
+                        bytes_per_row: Some(if index == 0 { 2 * self.row } else { self.row }),
                         rows_per_image: None,
                     },
                 },
@@ -202,7 +202,7 @@ impl PostProcessPass for Probe {
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.buffer,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: 2 * u64::from(self.row) * u64::from(EXTENT.height),
+                        offset: 3 * u64::from(self.row) * u64::from(EXTENT.height),
                         bytes_per_row: Some(2 * self.row),
                         rows_per_image: None,
                     },
@@ -217,7 +217,7 @@ impl PostProcessPass for Probe {
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.buffer,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: 4 * u64::from(self.row) * u64::from(EXTENT.height),
+                        offset: 5 * u64::from(self.row) * u64::from(EXTENT.height),
                         bytes_per_row: Some(2 * self.row),
                         rows_per_image: None,
                     },
@@ -233,7 +233,7 @@ impl PostProcessPass for Probe {
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.buffer,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset: 6 * u64::from(self.row) * u64::from(EXTENT.height),
+                        offset: 7 * u64::from(self.row) * u64::from(EXTENT.height),
                         bytes_per_row: Some(2 * self.row),
                         rows_per_image: None,
                     },
@@ -286,7 +286,7 @@ impl Fixture {
         let row = (EXTENT.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("test motion readback"),
-            size: 8 * u64::from(row) * u64::from(EXTENT.height),
+            size: 9 * u64::from(row) * u64::from(EXTENT.height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -427,10 +427,10 @@ impl Harness {
             .unwrap()
             .unwrap();
         let data = slice.get_mapped_range().unwrap();
-        let (velocity, tail) = data.split_at((self.row * EXTENT.height) as usize);
-        let (depth, tail) = tail.split_at(velocity.len());
-        let (color, tail) = tail.split_at(2 * velocity.len());
-        let (normal, reflectance) = tail.split_at(2 * velocity.len());
+        let (velocity, tail) = data.split_at((2 * self.row * EXTENT.height) as usize);
+        let (depth, tail) = tail.split_at(velocity.len() / 2);
+        let (color, tail) = tail.split_at(velocity.len());
+        let (normal, reflectance) = tail.split_at(velocity.len());
         let texels = |plane: &[u8]| -> Vec<[u8; 4]> {
             plane
                 .chunks_exact(self.row as usize)
@@ -443,12 +443,9 @@ impl Harness {
                 })
                 .collect()
         };
-        let velocity = texels(velocity)
-            .into_iter()
-            .map(|[r0, r1, g0, g1]| Vec2::new(half([r0, r1]), half([g0, g1])))
-            .collect();
+
         let depth = texels(depth).into_iter().map(f32::from_le_bytes).collect();
-        let rgba = |plane: &[u8]| {
+        let rgba = |plane: &[u8]| -> Vec<[f32; 4]> {
             plane
                 .chunks_exact(2 * self.row as usize)
                 .flat_map(|row| row[..EXTENT.width as usize * 8].as_chunks::<8>().0)
@@ -463,6 +460,12 @@ impl Harness {
                 .collect()
         };
         let observed = self.observations.borrow();
+        let motion = rgba(velocity);
+        let velocity = motion
+            .iter()
+            .copied()
+            .map(|[x, y, _, _]| Vec2::new(x, y))
+            .collect();
         let color = observed.capture_color.then(|| rgba(color));
         let reflectance = observed.capture_reflectance.then(|| rgba(reflectance));
         let normal = observed.capture_normals.then(|| rgba(normal));
@@ -470,6 +473,7 @@ impl Harness {
         self.buffer.unmap();
         Pixels {
             reflectance,
+            motion,
             velocity,
             depth,
             color,
@@ -493,6 +497,7 @@ fn half(bytes: [u8; 2]) -> f32 {
 
 struct Pixels {
     reflectance: Option<Vec<[f32; 4]>>,
+    motion: Vec<[f32; 4]>,
     velocity: Vec<Vec2>,
     depth: Vec<f32>,
     color: Option<Vec<[f32; 4]>>,
@@ -572,13 +577,13 @@ fn spawn_mesh(world: &mut World, mesh: Arc<MeshAsset>, position: Vec3) -> Entity
 
 #[test]
 #[ignore = "requires native Vulkan"]
-fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
+fn e19_floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
     use nara_core::Color;
     use nara_render_3d::{AmbientLight, DirectionalLight, TaaSettings};
     use nara_scene::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
     use nara_vfx_3d::GpuParticleEmitter3d;
 
-    let base = Vec3::X * 10_000.0;
+    let base = Vec3::X * 50_000.0;
     let render = |rebase: bool| {
         let mut fixture = Fixture::new();
         fixture.observations.borrow_mut().capture_color = true;
@@ -688,6 +693,11 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
     let (before, after) = render(true);
     for x in [28, 64] {
         assert!(after.at(x, 48).1 > 0.0, "opaque mesh at x={x}");
+        let i = (48 * EXTENT.width + x) as usize;
+        let motion = after.motion[i];
+        assert_eq!(motion[3], 1., "{motion:?}");
+        assert_half(motion[2], 3.5_f32.log2());
+        assert_eq!(motion, control.motion[i]);
     }
     let max_motion = after
         .velocity
@@ -716,7 +726,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
         .flat_map(|(a, b)| (0..3).map(|ch| (a[ch] - b[ch]).abs()))
         .fold(0.0, f32::max);
     eprintln!(
-        "10 km rebase: max UV motion {max_motion:.8}, max linear RGB difference {max_color:.8}"
+        "50 km rebase: max UV motion {max_motion:.8}, max linear RGB difference {max_color:.8}"
     );
     assert!(max_color < 0.002);
 
@@ -739,11 +749,11 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
                 })
                 .collect();
             let path =
-                std::path::PathBuf::from(&directory).join(format!("origin-10km-{label}.png"));
+                std::path::PathBuf::from(&directory).join(format!("origin-50km-{label}.png"));
             write_rgba8_png(path, EXTENT.width, EXTENT.height, &rgba).unwrap();
         }
     }
-    after.capture("origin-10km-motion", MsaaSamples::Off);
+    after.capture("origin-50km-motion", MsaaSamples::Off);
 }
 
 #[test]
@@ -1050,6 +1060,10 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
         let expected = projected(mapping, point) - projected(previous, point);
         assert!(expected.x < -0.05);
         assert_velocity(actual, expected, current.viewport);
+        let motion = pixels.motion[(y * EXTENT.width + x) as usize];
+        assert_eq!(motion[3], 1.0, "{samples:?} {motion:?}");
+        assert!((motion[2] - (-point.z).log2()).abs() < 0.001);
+        assert_eq!(pixels.motion[(y * EXTENT.width + 8) as usize][3], 2.0);
         assert_eq!(pixels.at(8, y), (Vec2::ZERO, 0.0));
         pixels.capture("feature-camera-translation", samples);
     }
@@ -1827,7 +1841,7 @@ fn temporal_slot_gaps_preserve_motion_and_jitter_continuity() {
 
 #[test]
 #[ignore = "requires native Vulkan"]
-fn rejected_frame_preserves_last_submission_and_new_entities_use_camera_only_motion() {
+fn rejected_frame_preserves_last_submission_and_new_entities_reject_untrusted_motion() {
     let mut fixture = Fixture::new();
     let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::default());
     fixture
@@ -1871,6 +1885,13 @@ fn rejected_frame_preserves_last_submission_and_new_entities_use_camera_only_mot
         let screen = projected(mapping, point);
         let (velocity, depth) = readback.at((screen.x * EXTENT.width as f32) as u32, 48);
         assert!(depth > 0.0);
+        let x = (screen.x * EXTENT.width as f32) as usize;
+        let motion = readback.motion[48 * EXTENT.width as usize + x];
+        if current_x < 0.0 {
+            assert_eq!(motion, [0.; 4]);
+            continue;
+        }
+        assert_eq!(motion[3], 1.0);
         let expected = screen - projected(previous, point.with_x(previous_x));
         assert_velocity(velocity, expected, current.view.viewport);
     }
@@ -2107,4 +2128,114 @@ fn hook_v2_replays_the_previous_origin_and_direction_basis() {
         projected(mapping, Vec3::X) - projected(mapping, Vec3::X * 0.375),
         view.viewport,
     );
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn e13_depth_writing_transparent_translates_under_a_fixed_camera() {
+    use nara_asset::{
+        BlendMode,
+        model::{AlphaMode, MToonDescriptor, ShadingModel3d},
+    };
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        let mut fixture = Fixture::new();
+        fixture.camera(samples, ORTHO, Transform::IDENTITY);
+        let material = nara_render_3d::Material3dAsset::new(nara_render_3d::Material3dDescriptor {
+            shading_model: ShadingModel3d::MToon,
+            alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+            mtoon: Some(Box::new(MToonDescriptor {
+                transparent_with_z_write: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+        let id = fixture
+            .world()
+            .spawn((
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+                Transform::from_xyz(0., 0., -4.),
+                StandardMaterial::from_asset(Arc::new(material)),
+            ))
+            .id();
+        let mut harness = fixture.start();
+        harness.frame();
+        harness.change(|world| world.get_mut::<Transform>(id).unwrap().translation.x = 0.25);
+        harness.frame();
+        let pixels = harness.readback();
+        let center = ((EXTENT.height / 2) * EXTENT.width + EXTENT.width / 2) as usize;
+        let motion = pixels.motion[center];
+        assert!(pixels.depth[center] > 0.0);
+        assert_eq!(motion[3], 1.0, "{samples:?} {motion:?}");
+        assert!(motion[0] > 0.04 && motion[1].abs() < 0.001, "{motion:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn e13_equal_depth_transmission_owns_motion_and_normals_after_z_write() {
+    use nara_asset::{
+        BlendMode,
+        model::{
+            AlphaMode, MToonDescriptor, Material3dAsset, Material3dDescriptor, ShadingModel3d,
+        },
+    };
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        let mut fixture = Fixture::new();
+        fixture.observations.borrow_mut().capture_normals = true;
+        fixture.camera(samples, ORTHO, Transform::IDENTITY);
+        let mesh = geometry::quad(Vec2::splat(2.)).unwrap();
+        let tilted = MeshAsset::from_streams(
+            mesh.positions().to_vec(),
+            mesh.indices().clone(),
+            MeshAttributes {
+                normals: Some(vec![Vec3::new(0.6, 0., 0.8); 4]),
+                ..mesh.attributes().clone()
+            },
+            mesh.topology(),
+            Vec::new(),
+        )
+        .unwrap();
+        let world = fixture.world();
+        let layer = spawn_mesh(world, mesh, Vec3::NEG_Z * 4.);
+        let glass = spawn_mesh(world, Arc::new(tilted), Vec3::NEG_Z * 4.);
+        let material = |descriptor| {
+            StandardMaterial::from_asset(Arc::new(Material3dAsset::new(descriptor).unwrap()))
+        };
+        world
+            .entity_mut(layer)
+            .insert(material(Material3dDescriptor {
+                shading_model: ShadingModel3d::MToon,
+                alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+                mtoon: Some(Box::new(MToonDescriptor {
+                    transparent_with_z_write: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }));
+        world
+            .entity_mut(glass)
+            .insert(material(Material3dDescriptor {
+                transmission_factor: 1.,
+                ..Default::default()
+            }));
+        let mut harness = fixture.start();
+        harness.frame();
+        harness.change(|world| {
+            world.get_mut::<Transform>(layer).unwrap().translation.x = -0.25;
+            world.get_mut::<Transform>(glass).unwrap().translation.x = 0.25;
+        });
+        let frame = harness.frame();
+        let passes = frame.report.pass_ids(harness.target());
+        let at = |name| passes.iter().position(|id| *id == PassId(name)).unwrap();
+        assert!(at("3d.transparent_z_write") < at("3d.scene_color_mips"));
+        let pixels = harness.readback();
+        let index = (48 * EXTENT.width + 64) as usize;
+        let motion = pixels.motion[index];
+        let normal = pixels.normal.unwrap()[index];
+        assert_eq!(motion[3], 1.);
+        assert_half(motion[0], 6. / 128.);
+        assert_half(motion[2], 2.);
+        assert!((normal[0] - 0.6).abs() < 0.005, "{samples:?} {normal:?}");
+    }
 }

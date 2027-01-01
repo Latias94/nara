@@ -7,7 +7,7 @@ use nara_render_core::{Extent2d, ExtractedView};
 pub(super) struct ScreenCamera {
     relative_to_clip: [[f32; 4]; 4],
     clip_to_relative: [[f32; 4]; 4],
-    viewport: [u32; 4],
+    region: nara_render_core::gpu::RegionUniform,
     forward: [f32; 4],
     eye: [f32; 4],
 }
@@ -15,16 +15,10 @@ pub(super) struct ScreenCamera {
 impl ScreenCamera {
     pub(super) fn new(view: &RenderFeature3dView<'_>) -> Self {
         let projection = view.raster_relative_world_to_clip;
-        let viewport = view.viewport;
         Self {
             relative_to_clip: projection.to_cols_array_2d(),
             clip_to_relative: projection.inverse().to_cols_array_2d(),
-            viewport: [
-                viewport.physical_x,
-                viewport.physical_y,
-                viewport.physical_width,
-                viewport.physical_height,
-            ],
+            region: view.render_region(),
             forward: view.forward.extend(0.0).to_array(),
             eye: (view.eye.truncate() - view.raster_origin())
                 .extend(view.eye.w)

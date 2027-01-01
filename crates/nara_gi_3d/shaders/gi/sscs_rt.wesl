@@ -31,7 +31,7 @@ fn visibility(pixel: vec2i) -> f32 {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    let viewport = view.camera.viewport;
+    let viewport = view.camera.region.active_rect;
     if any(id.xy >= viewport.zw) { return; }
     let pixel = vec2i(viewport.xy + id.xy);
     textureStore(mask, pixel, vec4f(visibility(pixel)));

@@ -24,3 +24,8 @@ fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let rgb = hdr_output(hdr_output(accum.rgb) / weight);
     return vec4f(rgb, saturate(1.0 - finite_scalar(revealage, 1.0)));
 }
+
+@fragment
+fn fs_reactive(@builtin(position) position: vec4f) -> @location(0) f32 {
+    return saturate(1.0 - finite_scalar(textureLoad(reveal_tex, vec2i(position.xy), 0).r, 1.0));
+}

@@ -67,7 +67,7 @@ pub(super) struct ViewData {
     pub(super) cluster: ClusterView,
     // Camera reflection slot index, probe cluster word offset + 1, shading mode, outline RGBA8.
     pub(super) reflection_view: [u32; 4],
-    environment: [f32; 4],
+    pub(super) environment: [f32; 4],
     scene_color_bounds: [f32; 4],
     attachment_inverse_size: [f32; 4],
     // --- Wave 10B-1: Temporal & Camera-Relative ---
@@ -1053,6 +1053,39 @@ pub(super) fn post_projection(camera: ViewGeometry, settings: Option<&ViewSettin
     })
 }
 
+// The implicit native plan carries sample_count=1 regardless of the camera's MSAA.
+pub(super) fn admitted_samples(
+    plan: &nara_render_core::gpu::ResolvedViewPlan,
+    native: crate::MsaaSamples,
+) -> u32 {
+    if *plan == nara_render_core::gpu::ResolvedViewPlan::native(plan.resolution) {
+        native.count()
+    } else {
+        plan.sample_count
+    }
+}
+
+pub(super) fn temporal_kernel(plan: &nara_render_core::gpu::ResolvedViewPlan) -> bool {
+    use nara_render_core::gpu::ReconstructionMode::*;
+    matches!(
+        plan.reconstruction,
+        BuiltinTier0 | BuiltinTier1 | External(_)
+    )
+}
+
+pub(super) fn rebase_clip(
+    previous: nara_core::Mat4,
+    origin: Vec3,
+    prior_origin: Vec3,
+) -> nara_core::Mat4 {
+    let translation =
+        previous.as_dmat4() * (origin.as_dvec3() - prior_origin.as_dvec3()).extend(1.0);
+    nara_core::Mat4 {
+        w_axis: translation.as_vec4(),
+        ..previous
+    }
+}
+
 pub(super) fn prepare_temporal(
     camera: ViewGeometry,
     context: &mut nara_render_core::gpu::RenderPassContext<'_>,
@@ -1064,7 +1097,8 @@ pub(super) fn prepare_temporal(
     let world_to_clip = camera.mapping.world_to_clip_matrix();
     let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
     let relative_world_to_clip = camera.relative_clip(origin);
-    context.prepare_view_temporal(
+    let plan = context.view_plan(view.id);
+    let mut temporal = context.prepare_view_temporal(
         view,
         settings
             .map_or(RenderLayers::DEFAULT, |settings| settings.visibility.layers)
@@ -1076,8 +1110,8 @@ pub(super) fn prepare_temporal(
             position: origin,
             forward: camera.forward,
             right: relative_world_to_clip.row(0).truncate().normalize_or_zero(),
-            extent,
-            viewport: view.viewport,
+            extent: plan.map_or(extent, |p| p.resolution.display_allocation),
+            viewport: plan.map_or(view.viewport, |p| p.resolution.display_rect),
         },
         settings.is_some_and(|s| s.camera_origin_exempt),
         nara_render_core::gpu::ViewTemporalCuts {
@@ -1085,13 +1119,21 @@ pub(super) fn prepare_temporal(
             geometry: settings.map(|settings| {
                 use std::hash::{DefaultHasher, Hash, Hasher};
                 let mut key = DefaultHasher::new();
-                (settings.cut, settings.samples).hash(&mut key);
+                let samples = plan.map_or(settings.samples.count(), |p| {
+                    admitted_samples(&p, settings.samples)
+                });
+                (settings.cut, samples).hash(&mut key);
                 key.finish()
             }),
             lighting: settings.and_then(|settings| settings.lighting_cut),
             upscaler: None,
         },
-    )
+    );
+    if let Some(p) = plan {
+        temporal.reset_geometry |= p.reset.geometry;
+        temporal.reset_lighting |= temporal.reset_geometry || p.reset.lighting;
+    }
+    temporal
 }
 
 pub(super) use CameraGeometry3d as ViewGeometry;

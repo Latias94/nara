@@ -13,8 +13,17 @@ use nara_shader_build::build::{
 const PBR_FEATURES: &[(&str, bool)] = &pbr_features(false, false);
 
 #[cfg(feature = "render")]
-const fn pbr_features(water_hook: bool, water_reactive: bool) -> [(&'static str, bool); 10] {
+const fn pbr_features(water_hook: bool, water_reactive: bool) -> [(&'static str, bool); 11] {
+    features(water_hook, water_reactive, false)
+}
+#[cfg(feature = "render")]
+const fn features(
+    water_hook: bool,
+    water_reactive: bool,
+    per_sample: bool,
+) -> [(&'static str, bool); 11] {
     [
+        ("PER_SAMPLE", per_sample),
         ("WATER_HOOK", water_hook),
         ("WATER_REACTIVE", water_reactive),
         ("PBR_LIT", true),
@@ -41,6 +50,10 @@ const SHADERS: &[BuiltinShader] = &[
         capabilities: BuiltinCapabilities::Empty,
         features: PBR_FEATURES,
         ..BuiltinShader::stock("FOLIAGE_3D", "world3d::foliage")
+    },
+    BuiltinShader {
+        features: &features(false, false, true),
+        ..BuiltinShader::stock("FOLIAGE_3D_MSAA", "world3d::foliage")
     },
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,

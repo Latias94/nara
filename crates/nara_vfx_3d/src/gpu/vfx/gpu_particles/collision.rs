@@ -6,7 +6,7 @@ use nara_render_3d::{Camera, CameraCut3d, RenderFeature3dPrepare, RenderFeature3
 use nara_render_core::view::CameraViewIdentity;
 use nara_render_core::{
     RenderFramePacket, RenderFrameSourceGeneration, RenderPresentationStamp, RenderTarget,
-    RenderViewId, ViewportRect,
+    RenderViewId,
     gpu::{GpuByteBudget, MeteredAllocation, WgpuRenderError},
 };
 use nara_render_data::{CameraBinding, RenderLayers};
@@ -19,7 +19,7 @@ use super::Emitter;
 #[derive(Clone, Copy)]
 pub(super) struct ParticleCamera {
     pub clip: Mat4,
-    pub viewport: ViewportRect,
+    pub region: nara_render_core::gpu::RegionUniform,
     pub origin: [f64; 3],
 }
 
@@ -27,7 +27,7 @@ impl ParticleCamera {
     pub fn new(view: &RenderFeature3dView<'_>) -> Self {
         Self {
             clip: view.raster_relative_world_to_clip,
-            viewport: view.viewport,
+            region: view.render_region(),
             origin: view.raster_origin().as_dvec3().to_array(),
         }
     }
@@ -371,7 +371,7 @@ mod tests {
             Extent2d::new(8, 8).unwrap(),
         )
         .unwrap();
-        let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+        let viewport = nara_render_core::ViewportRect::from_extent(image.extent()).unwrap();
         let mut views = ExtractedViews::default();
         views.push(ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),

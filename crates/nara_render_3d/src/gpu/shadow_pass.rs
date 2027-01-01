@@ -227,7 +227,10 @@ impl DeviceData {
             &mut [FeatureSlice<'_>],
             &mut crate::ViewMetadata,
         ),
-        history: &mut nara_render_core::gpu::ViewHistory<shadows::Cache>,
+        (history, budget): (
+            &mut super::history::Producer<shadows::Cache>,
+            nara_render_core::gpu::RenderMemoryBudget,
+        ),
     ) -> GpuResult {
         let view = record.view;
         let cascades = record.data.cascades(view.id);
@@ -275,23 +278,34 @@ impl DeviceData {
             tile: None,
         };
         let temporal = feature_base.frame_context.temporal;
-        let mut cache = layout.is_none().then(|| {
-            let stability = std::array::from_fn(|i| {
-                let layer = cascade(i);
-                features
-                    .iter()
-                    .flat_map(|stage| stage.iter())
-                    .map(|feature| {
-                        if active(feature.as_ref()) {
-                            feature.shadow_stability(&layer)
-                        } else {
-                            crate::ShadowStability::Inactive
-                        }
-                    })
-                    .collect()
-            });
-            shadows::Cache::prepare(context, history, record, temporal, driven.config, stability)
-        });
+        let mut cache = layout
+            .is_none()
+            .then(|| {
+                let stability = std::array::from_fn(|i| {
+                    let layer = cascade(i);
+                    features
+                        .iter()
+                        .flat_map(|stage| stage.iter())
+                        .map(|feature| {
+                            if active(feature.as_ref()) {
+                                feature.shadow_stability(&layer)
+                            } else {
+                                crate::ShadowStability::Inactive
+                            }
+                        })
+                        .collect()
+                });
+                shadows::Cache::prepare(
+                    context,
+                    history,
+                    record,
+                    temporal,
+                    driven.config,
+                    stability,
+                    budget,
+                )
+            })
+            .transpose()?;
         let dirty = cache
             .as_ref()
             .map_or(u64::MAX, |cache| dirty_mask(cache.stats.redrawn_cascades));
@@ -623,7 +637,7 @@ impl DeviceData {
                     texture.size(),
                 );
             }
-            history.stage(context.frame, view, temporal, cache);
+            history.record(context, view, temporal, cache)?;
         }
         context.record_draw_calls(draws);
         self.commands.clear();

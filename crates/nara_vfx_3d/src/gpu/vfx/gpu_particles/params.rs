@@ -8,7 +8,7 @@ pub(super) struct Params {
     pub(super) rotation: [f32; 4],
     pub(super) right: [f32; 4],
     pub(super) up: [f32; 4],
-    pub(super) viewport: [f32; 4],
+    pub(super) region: nara_render_core::gpu::RegionUniform,
     pub(super) shape: [f32; 4],
     pub(super) initial_velocity: [f32; 4],
     pub(super) spread: [f32; 4],
@@ -60,7 +60,7 @@ impl Params {
         froxel_range: [f32; 4],
         ParticleCamera {
             clip,
-            viewport: vp,
+            region,
             origin,
         }: ParticleCamera,
         field_origin: [f64; 3],
@@ -129,12 +129,7 @@ impl Params {
             rotation: emitter.transform.rotation().to_array(),
             right: right.extend(0.0).to_array(),
             up: up.extend(0.0).to_array(),
-            viewport: [
-                vp.physical_x as f32,
-                vp.physical_y as f32,
-                vp.physical_width as f32,
-                vp.physical_height as f32,
-            ],
+            region,
             shape: size.extend(0.0).to_array(),
             initial_velocity: sane_vec(settings.initial_velocity).extend(0.0).to_array(),
             spread: sane_vec(settings.velocity_spread)

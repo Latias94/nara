@@ -293,6 +293,25 @@ pub fn run_bench(extent: Extent2d, frames: u64, resolution: DynamicResolutionCon
     )?;
     let image = builder.primary_image();
     install_app(builder.app_mut(), RenderTarget::Image(image.image()), false)?;
+    if resolution.enabled {
+        let app = builder.app_mut();
+        app.insert_resource(resolution)?
+            .insert_resource(DynamicResolutionController::default())?;
+        let world = app.world_mut()?;
+        let handles = *world.resource::<crate::world::TideportWorld>();
+        let request = TemporalUpscaler {
+            scale: RenderScalePolicy::Dynamic {
+                min: resolution.min_scale,
+                max: resolution.max_scale,
+            },
+            ..Default::default()
+        };
+        world.entity_mut(handles.camera).insert(request);
+        if let Some(rig) = world.get::<WaterPlanarReflectionRig3d>(handles.reflection_rig) {
+            let camera = rig.camera_entity;
+            world.entity_mut(camera).insert(request);
+        }
+    }
     let mut runner = builder.start()?;
     let raster_bytes = u64::from(extent.width) * u64::from(extent.height) * 128;
     runner.renderer_mut().set_idle_texture_budget_bytes(
@@ -324,7 +343,7 @@ fn adaptive_bench(
     let extent = image.extent();
     let mut controller = DynamicResolutionController::default();
     let mut current = extent;
-    let mut warmup_until = WARMUP_FRAMES;
+    let warmup_until = WARMUP_FRAMES;
     let mut measured = 0;
     while measured < frames {
         let start = Instant::now();
@@ -348,25 +367,20 @@ fn adaptive_bench(
         let (width, height) = controller.scaled_extent(extent.width, extent.height);
         let next = Extent2d { width, height };
         if current != next && measured < frames {
-            let packet =
-                RenderImagePacket::new(image.image(), next).expect("nonzero scaled extent");
+            let feedback = controller.clone();
             let change = runner
                 .runtime_mut()
                 .apply_command(move |world: &mut World| {
-                    world.resource_mut::<RenderImageTargets>().insert(packet);
+                    world.insert_resource(feedback);
                 })?;
             if let Some(fault) = change.post_operation_fault {
                 return Err(nara::app::RuntimeScopeError::Faulted { fault }.into());
             }
             current = next;
-            // Both temporal history images may need new storage.
-            warmup_until = warmup_until.max(runner.frame_index() + 2);
-            let remaining = warmup_until - runner.frame_index();
-            runner.warm_up_again(remaining);
         }
     }
     println!(
-        "dyn_res_scale={:.3} ema_gpu_ms={:.2} extent={}x{}",
+        "dyn_res_scale={:.3} ema_gpu_ms={:.2} requested_extent={}x{}",
         controller.current_scale(),
         controller.ema_frame_time_ms().unwrap_or_default(),
         current.width,

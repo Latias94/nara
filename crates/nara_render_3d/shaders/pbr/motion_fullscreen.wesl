@@ -24,12 +24,12 @@ fn vs_fullscreen_msaa(@builtin(vertex_index) index: u32) -> MotionFullscreenMsaa
 }
 
 @fragment
-fn fs_background(input: MotionFullscreen) -> @location(0) vec2f {
+fn fs_background(input: MotionFullscreen) -> @location(0) vec4f {
     return background_velocity(input.ndc, 0.0);
 }
 
 @fragment
-fn fs_surface(input: MotionFullscreen) -> @location(0) vec2f {
+fn fs_surface(input: MotionFullscreen) -> @location(0) vec4f {
     let depth = textureLoad(scene_depth, vec2i(input.position.xy), 0);
     return background_velocity(input.ndc, depth);
 }
@@ -37,12 +37,12 @@ fn fs_surface(input: MotionFullscreen) -> @location(0) vec2f {
 @fragment
 fn fs_surface_msaa(input: MotionFullscreenMsaa, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let depth = textureLoad(depth_samples, vec2i(input.position.xy), i32(sample));
-    return vec4f(background_velocity(input.ndc, depth), 0.0, 0.0);
+    return background_velocity(input.ndc, depth);
 }
 
 @fragment
-fn fs_resolve(input: MotionFullscreen) -> @location(0) vec2f {
+fn fs_resolve(input: MotionFullscreen) -> @location(0) vec4f {
     let pixel = vec2i(input.position.xy);
     let nearest = nearest_sample(depth_samples, pixel);
-    return textureLoad(velocity_samples, pixel, nearest).xy;
+    return textureLoad(velocity_samples, pixel, nearest);
 }

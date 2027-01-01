@@ -41,6 +41,25 @@ impl ViewJitters3d {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn stage_plan(
+        &self,
+        frame: &RenderFramePacket,
+        view: &ExtractedView,
+        temporal: ViewTemporalContext,
+        plan: &nara_render_core::gpu::ResolvedViewPlan,
+    ) {
+        let jitter = planned_jitter(plan.sampling, temporal.reset_geometry);
+        self.lock().stage(
+            frame,
+            view,
+            temporal,
+            JitterSample {
+                jitter,
+                disabled: false,
+            },
+        );
+    }
+
     pub(crate) fn needs_sample(&self, view: RenderViewId, enabled: bool) -> bool {
         let history = self.lock();
         history.staged(view).is_none()
@@ -73,6 +92,25 @@ impl ViewJitters3d {
         let disabled = !settings.is_some_and(|settings| settings.enabled)
             && jitter.previous_pixels == Vec2::ZERO;
         history.stage(frame, view, temporal, JitterSample { jitter, disabled });
+    }
+}
+
+pub(crate) fn planned_jitter(
+    sampling: nara_render_core::TemporalSampling,
+    reset: bool,
+) -> ViewJitter3d {
+    let current = sampling.current;
+    let previous = sampling.previous.filter(|_| !reset).unwrap_or(current);
+    let ndc = |sample: nara_render_core::SamplingPoint| {
+        sample.jitter_pixels * Vec2::new(2.0, -2.0)
+            / sample.resolution.render_rect.extent().as_vec2()
+    };
+    ViewJitter3d {
+        current_pixels: current.jitter_pixels,
+        previous_pixels: previous.jitter_pixels,
+        current_ndc: ndc(current),
+        previous_ndc: ndc(previous),
+        sample_index: current.phase_index,
     }
 }
 

@@ -152,7 +152,7 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
         ("rotation", offset_of!(Params, rotation)),
         ("right", offset_of!(Params, right)),
         ("up", offset_of!(Params, up)),
-        ("viewport", offset_of!(Params, viewport)),
+        ("region", offset_of!(Params, region)),
         ("shape", offset_of!(Params, shape)),
         ("initial_velocity", offset_of!(Params, initial_velocity)),
         ("spread", offset_of!(Params, spread)),

@@ -253,6 +253,11 @@ pub fn setup_world(
                 reflection_extent,
             )?;
             terrain_river::spawn_terrain_and_river(world, Some(&mut reflection_rig), &climate)?;
+            if quality.dyn_res {
+                world
+                    .entity_mut(reflection_rig.camera_entity)
+                    .insert(upscaler(quality));
+            }
             world.spawn(reflection_rig);
         }
         architecture::spawn_architecture(world, &climate)?;
@@ -261,6 +266,9 @@ pub fn setup_world(
         let cam = cameras::spawn_cameras(world, target, &initial_ctrl);
         ecosystem::bind_particle_collision_camera(world, cam);
         atmosphere::install_camera_effects(world, cam);
+        if quality.dyn_res {
+            world.entity_mut(cam).insert(upscaler(quality));
+        }
         sync_world_now(world);
         if install_interactive_hud && !quality.skip_post {
             atmosphere::stage_interactive_luts(world, &climate)?;
@@ -326,19 +334,29 @@ fn render_shortcuts(
     Ok(())
 }
 
+fn upscaler(quality: ShowcaseQuality) -> TemporalUpscaler {
+    let config = quality.resolution_config();
+    TemporalUpscaler {
+        scale: RenderScalePolicy::Dynamic {
+            min: config.min_scale,
+            max: config.max_scale,
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 fn scaled_extent(controller: &DynamicResolutionController, base: Extent2d) -> Extent2d {
     let (width, height) = controller.scaled_extent(base.width, base.height);
     Extent2d { width, height }
 }
 
 fn adapt_reflection(
-    quality: Res<ShowcaseQuality>,
     config: Res<DynamicResolutionConfig>,
     mut controller: ResMut<DynamicResolutionController>,
     telemetry: Res<GpuTelemetry>,
     time: Res<RealTime>,
     mut last_frame: Local<Option<u64>>,
-    mut rigs: Query<&mut WaterPlanarReflectionRig3d>,
 ) {
     let elapsed = match telemetry.frame_timing.filter(|t| !t.duration.is_zero()) {
         Some(timing) => {
@@ -352,16 +370,6 @@ fn adapt_reflection(
         None => return,
     };
     controller.record_gpu_frame_ms(&config, elapsed.as_secs_f32() * 1000.0);
-    let extent = scaled_extent(&controller, quality.reflection_extent());
-    for mut rig in &mut rigs {
-        let target = rig.target;
-        if target.extent() != extent {
-            rig.target = RenderImagePacket::new(target.image(), extent)
-                .expect("scaled dimensions are nonzero")
-                .with_hdr()
-                .with_post_process_mode(target.post_process_mode());
-        }
-    }
 }
 
 /// Immediately pushes the current [`SeasonController`] state into `EnvironmentHistory3d` and every

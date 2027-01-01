@@ -1,3 +1,4 @@
+import package::core::region::{ImageRegionUniform, region_clamp_texel};
 import package::core::math::{PI, unit};
 import package::post::fullscreen::fullscreen_position;
 
@@ -17,6 +18,8 @@ struct GtaoView {
     ssil: vec4f,
     origin_delta: vec3f,
     bounce_limit: f32,
+    previous: ImageRegionUniform,
+    raw: ImageRegionUniform,
 }
 
 @group(0) @binding(0) var<uniform> gtao_view: GtaoView;
@@ -40,11 +43,16 @@ struct OpaqueHistory {
 fn fs_opaque_history(@builtin(position) fragment: vec4f) -> OpaqueHistory {
     let pixel = vec2i(fragment.xy);
     let depth = textureLoad(view_depth, pixel, 0);
-    let prior = textureLoad(raw_visibility, min(pixel, vec2i(textureDimensions(raw_visibility)) - 1), 0);
+    let prior = textureLoad(raw_visibility, select(vec2i(0), pixel, normalization.y > 0.0), 0);
     let color = textureLoad(opaque_color, pixel, 0).rgb * normalization.x;
     let finite = (bitcast<vec3u>(color) & vec3u(0x7f800000u)) != vec3u(0x7f800000u);
     let radiance = clamp(select(vec3f(0.0), color, finite), vec3f(0.0), vec3f(65504.0));
-    return OpaqueHistory(vec4f(radiance, 1.0), depth, prior);
+    // Store a world-space octahedral normal in the two unused alpha lanes.
+    // This keeps the previous surface atomic with its depth and lighting.
+    let n = transpose(gtao_view.world_to_view_normal) * reconstruct_normal(pixel);
+    var oct = n.xy / max(dot(abs(n), vec3f(1.0)), 1e-6);
+    if n.z < 0.0 { oct = (1.0 - abs(oct.yx)) * select(vec2f(-1.0), vec2f(1.0), oct >= vec2f(0.0)); }
+    return OpaqueHistory(vec4f(radiance, oct.x), depth, vec4f(prior.rgb, oct.y));
 }
 
 @vertex
@@ -185,6 +193,13 @@ fn horizon_sample(
     return mix(open_horizon, cosine, 1.0 - smoothstep(0.5, 1.0, distance));
 }
 
+fn history_facing(pixel: vec2i, normal: vec3f) -> bool {
+    let oct = vec2f(textureLoad(prev_radiance, pixel, 0).a, textureLoad(prev_indirect, pixel, 0).a);
+    let z = 1.0 - dot(abs(oct), vec2f(1.0));
+    let xy = oct - select(vec2f(-1.0), vec2f(1.0), oct >= vec2f(0.0)) * max(-z, 0.0);
+    return dot(normalize(vec3f(xy, z)), normal) > 0.75;
+}
+
 fn history_pixel(relative: vec3f) -> vec2i {
     let clip = gtao_view.relative_to_prev * vec4f(relative, 1.0);
     if clip.w <= 0.0 {
@@ -195,7 +210,8 @@ fn history_pixel(relative: vec3f) -> vec2i {
     if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || ndc.z <= 0.0 || ndc.z > 1.0 {
         return vec2i(-1);
     }
-    let pixel = vec2i(gtao_view.viewport.xy) + vec2i(uv * vec2f(gtao_view.viewport.zw));
+    let region = gtao_view.previous;
+    let pixel = region_clamp_texel(region, vec2i(region.active_rect.xy) + vec2i(uv * vec2f(region.active_rect.zw)));
     let depth = textureLoad(prev_depth, pixel, 0).r;
     if depth <= 0.0 {
         return vec2i(-1);
@@ -349,7 +365,7 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
     indirect *= gtao_view.ssil.y / f32(2u * SLICE_COUNT);
     if gtao_view.ssil.y > 0.0 && any(indirect > vec3f(0.0)) {
         let prior = history_pixel(center);
-        if prior.x >= 0 {
+        if prior.x >= 0 && history_facing(prior, normal) {
             let history = min(textureLoad(prev_indirect, prior, 0).rgb, indirect * 2.0);
             indirect = mix(indirect, history, gtao_view.ssil.w);
         }
@@ -387,7 +403,7 @@ fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
                 let separation = select(abs(dot(delta, normal)), length(delta), all(normal == vec3f(0.0))) / sigma;
                 let offset = vec2f(neighbor - pixel);
                 let weight = exp2(-0.25 * dot(offset, offset) - 2.0 * separation * separation);
-                total += weight * textureLoad(raw_visibility, tap, 0);
+                total += weight * textureLoad(raw_visibility, region_clamp_texel(gtao_view.raw, tap), 0);
                 weights += weight;
             }
         }
@@ -417,7 +433,7 @@ fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
             let delta = position_at(neighbor, neighbor_depth) - center;
             let plane_distance = abs(dot(delta, normal)) / plane_sigma;
             let weight = exp2(-0.5 * f32(x * x + y * y) - 2.0 * plane_distance * plane_distance);
-            sum += weight * textureLoad(raw_visibility, neighbor, 0);
+            sum += weight * textureLoad(raw_visibility, region_clamp_texel(gtao_view.raw, neighbor), 0);
             weight_sum += weight;
         }
     }

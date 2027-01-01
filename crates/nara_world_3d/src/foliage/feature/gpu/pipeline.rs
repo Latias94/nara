@@ -328,6 +328,7 @@ impl FoliageGpu {
             compute_layout,
             scratch_layout,
             scratch: None,
+            sample_shader: Default::default(),
             render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D()),
             pipeline_layout: None,
             depth_layout,
@@ -354,6 +355,17 @@ impl FoliageGpu {
         view: &RenderFeature3dView<'_>,
         pass: BladePass<'_>,
     ) -> wgpu::RenderPipeline {
+        let module = if view.sample_count > 1 {
+            self.sample_shader.get_or_init(|| {
+                shader(
+                    device,
+                    "nara_foliage3d_msaa",
+                    crate::shader::builtin::FOLIAGE_3D_MSAA(),
+                )
+            })
+        } else {
+            &self.render_shader
+        };
         let velocity = matches!(pass, BladePass::Velocity);
         let shadow = matches!(pass, BladePass::Shadow { .. });
         let depth_coverage = matches!(pass, BladePass::Shadow { coverage: true });
@@ -384,14 +396,14 @@ impl FoliageGpu {
                 });
                 let fragment = if format.is_some() {
                     Some(wgpu::FragmentState {
-                        module: &self.render_shader,
+                        module,
                         entry_point: Some(if velocity { "fs_velocity" } else { "fs_main" }),
                         compilation_options: Default::default(),
                         targets: std::slice::from_ref(&targets),
                     })
                 } else if depth_coverage {
                     Some(wgpu::FragmentState {
-                        module: &self.render_shader,
+                        module,
                         entry_point: Some("fs_depth_coverage"),
                         compilation_options: Default::default(),
                         targets: &[],
@@ -409,7 +421,7 @@ impl FoliageGpu {
                         }),
                         layout: Some(layout),
                         vertex: wgpu::VertexState {
-                            module: &self.render_shader,
+                            module,
                             entry_point: Some(if velocity { "vs_velocity" } else { "vs_main" }),
                             compilation_options: Default::default(),
                             buffers: &[],

@@ -44,7 +44,7 @@ import package::world3d::froxel_grid::{
         froxel_position(fog, next_y, cell.z) - relative, ray.per_metre * span);
     let direction = normalize(ray.per_metre);
 
-    let pixel = fog.viewport.xy + uv * fog.viewport.zw;
+    let pixel = vec2f(fog.region.active_rect.xy) + uv * vec2f(fog.region.active_rect.zw);
     let sky = hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction);
     var incoming = fog.ambient_sky.rgb + view.ambient.rgb + sky * fog.ambient_sky.w;
     let local_range = cluster_lights(pixel, relative);

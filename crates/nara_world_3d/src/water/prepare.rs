@@ -59,13 +59,6 @@ impl WaterFeature3d {
                     (-cloud.light_direction).extend(0.0).to_array(),
                 )
             });
-        let vp = view.viewport;
-        let viewport = [
-            vp.physical_x as f32,
-            vp.physical_y as f32,
-            vp.physical_width as f32,
-            vp.physical_height as f32,
-        ];
         let width = view.attachment_extent.width as f32;
         let height = view.attachment_extent.height as f32;
         let (seconds, delta) = water_clock(view.temporal.time_seconds, view.temporal.delta_seconds);
@@ -109,20 +102,22 @@ impl WaterFeature3d {
                         output.native_view()?.clone(),
                         exposure,
                         output.allocation_id(),
+                        output.extent(),
                     ))
                 });
             if let Some(output) = retain_reflection {
                 gpu.retain_for_submission(output);
             }
             if let Some((handle, cached)) = stage_reflection
-                && !self
-                    .device
-                    .staged_reflections
-                    .iter()
-                    .any(|staged| staged.target == target_key && staged.image == handle)
+                && !self.device.staged_reflections.iter().any(|staged| {
+                    staged.target == target_key
+                        && staged.image == handle
+                        && staged.transaction == view.plan.transaction.map(|t| t.id())
+                })
             {
                 self.device.staged_reflections.push(StagedReflection {
                     target: target_key,
+                    transaction: view.plan.transaction.map(|t| t.id()),
                     image: handle,
                     output: cached,
                 });
@@ -208,8 +203,7 @@ impl WaterFeature3d {
                 relative_from_local,
                 normal_from_local: padded_mat3(normal_from_local),
                 world_normal_to_view,
-                viewport,
-                scene_bounds: view.scene_color_bounds.to_array(),
+                region: view.render_region(),
                 attachment: [width, height, width.recip(), height.recip()],
                 geometry: [size.x, size.y, grid.resolution as f32, waves.amplitude],
                 phase: [
@@ -298,7 +292,7 @@ impl WaterFeature3d {
                     finite(water.ssr_strength, Water3d::default().ssr_strength).clamp(0.0, 1.0),
                     reflection
                         .as_ref()
-                        .map_or(1.0, |(_, exposure, _)| *exposure),
+                        .map_or(1.0, |(_, exposure, _, _)| *exposure),
                     hydrology_height,
                     0.0,
                 ],
@@ -313,6 +307,16 @@ impl WaterFeature3d {
                 }),
                 pixel: PixelWater::new(water, absolute_origin),
                 exclusions: Default::default(),
+                // Reflection history retains the reconstructed display output. Its
+                // published extent is independent of this view's raster scale.
+                jitter_pixels: [view.jitter_pixels.x, view.jitter_pixels.y, 0., 0.],
+                planar_region: reflection.as_ref().map_or_else(
+                    nara_render_core::gpu::RegionUniform::zeroed,
+                    |(_, _, _, size)| nara_render_core::gpu::RegionUniform {
+                        active_rect: [0, 0, size.width, size.height],
+                        allocation: [size.width, size.height, 0, 0],
+                    },
+                ),
             };
             let exclusion_stats = uniform.pack_exclusions(
                 &self.exclusions,
@@ -345,7 +349,7 @@ impl WaterFeature3d {
                 absolute_foam_region,
                 foam_pose,
                 wakes,
-                reflection: reflection.map(|(view, _, residency)| (view, residency)),
+                reflection: reflection.map(|(view, _, residency, _)| (view, residency)),
                 spectrum,
                 time,
             });

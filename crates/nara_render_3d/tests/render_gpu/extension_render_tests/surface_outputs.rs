@@ -53,7 +53,7 @@ impl Feature {
 }
 @fragment fn opaque() -> @location(0) vec4f { return vec4f(0.25, 0.2, 0.1, 1.0); }
 @fragment fn normal() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
-@fragment fn velocity() -> @location(0) vec4f { return vec4f(0.125, -0.25, 0.0, 0.0); }
+@fragment fn velocity() -> @location(0) vec4f { return vec4f(0.125, -0.25, 2.0, 1.0); }
 @fragment fn reactive() -> @location(0) f32 { return 0.75; }
 "
                     .into(),
@@ -162,7 +162,7 @@ impl PostProcessPass for SurfaceProbe {
     ) -> Result<(), WgpuRenderError> {
         for (index, format) in [
             wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureFormat::Rg16Float,
+            wgpu::TextureFormat::Rgba16Float,
             wgpu::TextureFormat::R8Unorm,
         ]
         .into_iter()
@@ -289,6 +289,8 @@ fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
         }
         assert_eq!(half(2, 0), 0x3000);
         assert_eq!(half(2, 1), 0xb400);
+        assert_eq!(half(2, 2), 0x4000);
+        assert_eq!(half(2, 3), 0x3c00);
         for (channel, bits) in [0, 0, 0x3c00, 0x3c00].into_iter().enumerate() {
             assert_eq!(half(1, channel) & 0x7fff, bits);
         }

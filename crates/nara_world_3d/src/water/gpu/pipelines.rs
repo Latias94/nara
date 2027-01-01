@@ -209,7 +209,15 @@ impl WaterPipelineCache {
                         },
                         fragment: Some(wgpu::FragmentState {
                             module: shader,
-                            entry_point: Some(if reactive { "fs_reactive" } else { "fs_main" }),
+                            entry_point: Some(if !reactive {
+                                "fs_main"
+                            } else if view.color_format
+                                == nara_render_core::gpu::TEMPORAL_VELOCITY_FORMAT
+                            {
+                                "fs_invalid_motion"
+                            } else {
+                                "fs_reactive"
+                            }),
                             compilation_options: Default::default(),
                             targets: &[Some(water_target(view.color_format, reactive))],
                         }),
@@ -223,7 +231,7 @@ impl WaterPipelineCache {
 }
 
 fn water_target(format: wgpu::TextureFormat, reactive: bool) -> wgpu::ColorTargetState {
-    if !reactive {
+    if !reactive || format == nara_render_core::gpu::TEMPORAL_VELOCITY_FORMAT {
         return format.into();
     }
     let max = wgpu::BlendComponent {

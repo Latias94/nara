@@ -1,3 +1,4 @@
+import package::core::region::{ImageRegionUniform, region_clamp_texel, region_clamp_uv, region_is_in_bounds};
 @if(!WATER_REACTIVE) import package::pbr::cluster_grid::cluster_table_start;
 import package::core::math::{PI, unit};
 @if(!WATER_REACTIVE) import package::pbr::bindings::Light;
@@ -60,8 +61,7 @@ struct Water {
     relative_from_local: mat4x4f,
     normal_from_local: mat3x3f,
     world_normal_to_view: mat3x3f,
-    viewport: vec4f,
-    scene_bounds: vec4f,
+    region: ImageRegionUniform,
     attachment: vec4f, // Dimensions and inverse dimensions.
     geometry: vec4f, // XZ size, subdivisions, amplitude.
     phase: vec4f, // Three phases at the lattice anchor and the base wave number.
@@ -93,6 +93,8 @@ struct Water {
     specular_steps: u32,
     grid_phase: vec2f,
     exclusions: array<WaterExclusion, 32>,
+    jitter_pixels: vec4f,
+    planar_region: ImageRegionUniform,
 }
 
 @group(0) @binding(0) var<uniform> surface: Water;
@@ -456,7 +458,7 @@ fn wave_normal(xz: vec2f, up: vec3f, weight: f32) -> vec3f {
 
 @if(!WATER_REACTIVE)
 fn view_uv(pixel: vec2f) -> vec2f {
-    return (pixel - surface.viewport.xy) / surface.viewport.zw;
+    return (pixel - vec2f(surface.region.active_rect.xy)) / vec2f(surface.region.active_rect.zw);
 }
 
 @if(!WATER_REACTIVE)
@@ -468,9 +470,7 @@ fn unproject(pixel: vec2f, depth: f32) -> vec3f {
 
 @if(!WATER_REACTIVE)
 fn viewport_texel(pixel: vec2i) -> vec2i {
-    let start = vec2i(surface.viewport.xy);
-    let end = start + vec2i(surface.viewport.zw) - 1;
-    return clamp(pixel, start, end);
+    return region_clamp_texel(surface.region, pixel);
 }
 
 @if(!WATER_REACTIVE)
@@ -487,9 +487,9 @@ fn ssr_probe(clip: vec4f) -> SsrProbe {
         return SsrProbe(vec2f(0.0), 0.0, 0.0, false);
     }
     let ndc = clip.xyz / clip.w;
-    let pixel = surface.viewport.xy + (ndc.xy * vec2f(0.5, -0.5) + 0.5) * surface.viewport.zw;
+    let pixel = vec2f(surface.region.active_rect.xy) + (ndc.xy * vec2f(0.5, -0.5) + 0.5) * vec2f(surface.region.active_rect.zw);
     let uv = pixel * surface.attachment.zw;
-    if any(uv < surface.scene_bounds.xy) || any(uv > surface.scene_bounds.zw) {
+    if !region_is_in_bounds(surface.region, uv) {
         return SsrProbe(uv, 0.0, 0.0, false);
     }
     let texel = viewport_texel(vec2i(pixel));
@@ -925,6 +925,13 @@ fn sample_water(input: WaterVertex) -> WaterSample {
         behind_water, bottom, column, path, shore, base.foam, base.fade);
 }
 
+// Reuse the displaced surface and its exact holes. No previous wave field is retained.
+@if(WATER_REACTIVE)
+@fragment fn fs_invalid_motion(input: WaterVertex) -> @location(0) vec4f {
+    _ = sample_water_waves(input, reactive_view.forward_exposure.xyz, relative_eye(reactive_view.clip_to_world));
+    return vec4f(0.0);
+}
+
 @if(WATER_REACTIVE)
 @fragment fn fs_reactive(input: WaterVertex) -> @location(0) f32 {
     let water = sample_water_waves(
@@ -994,8 +1001,7 @@ fn sample_water(input: WaterVertex) -> WaterSample {
     let offset = vec2f(nv.x, -nv.y) * surface.optical.x;
     let shallow_fade = smoothstep(0.0, max(surface.foam.w, 0.15), column);
     let uv = pixel * surface.attachment.zw;
-    let refracted_uv = clamp(uv + offset * shallow_fade * surface.viewport.zw * surface.attachment.zw,
-        surface.scene_bounds.xy, surface.scene_bounds.zw);
+    let refracted_uv = region_clamp_uv(surface.region, uv + offset * shallow_fade * vec2f(surface.region.active_rect.zw) * surface.attachment.zw);
     let exposure = pbr_view.fog.near_center.w;
     let fog = pbr_view.fog;
     let camera_path = fog_path(input.relative, fog, eye, pbr_view.forward.xyz);
@@ -1017,11 +1023,12 @@ fn sample_water(input: WaterVertex) -> WaterSample {
     let reflected_ray = reflect(-v, n);
     var planar_sample = vec4f(0.0);
     if surface.optical.w != 0.0 {
-        var base_uv = view_uv(pixel);
+        var base_uv = view_uv(pixel - surface.jitter_pixels.xy);
         if surface.optical.w < 0.0 {
             base_uv.x = 1.0 - base_uv.x;
         }
-        let reflection_uv = clamp(base_uv + offset * 0.25, vec2f(0.0), vec2f(1.0));
+        // The published planar RTT is a full display image after reconstruction.
+        let reflection_uv = region_clamp_uv(surface.planar_region, base_uv + offset * 0.25);
         planar_sample = textureSampleLevel(planar_reflection, reflection_sampler, reflection_uv, 0.0);
     }
     var reflection = water_reflection(reflected_ray, surface.optical.z, pixel, input.relative);

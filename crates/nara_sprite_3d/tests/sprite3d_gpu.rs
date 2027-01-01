@@ -486,3 +486,130 @@ fn occluded_silhouette_draws_warm_outline_behind_solid_bridge() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn e12_moving_cutout_partial_samples_own_all_surfaces() {
+    let mut scene = Scene::new(MsaaSamples::X4, true, false);
+    scene.probe_raster_depth();
+    let id = scene.sprite;
+    // A moving opaque plane fills every hole and has a different normal and velocity.
+    let mut behind = None;
+    scene.change(|world| {
+        let mut sprite = world.get_mut::<Sprite3d>(id).unwrap();
+        let pixels = (0..64)
+            .flat_map(|i| [255, 255, 255, if i % 8 >= 4 { 255 } else { 0 }])
+            .collect();
+        sprite.image = support::image(8, pixels).into();
+        sprite.sharp_bilinear = false;
+        sprite.alpha_cutoff = 0.5;
+        behind = Some(
+            world
+                .spawn((
+                    Mesh3d::from_mesh(geometry::quad(Vec2::splat(3.)).unwrap()),
+                    StandardMaterial::default(),
+                    Transform::from_xyz(0., 0., -1.),
+                ))
+                .id(),
+        );
+    });
+    let behind = behind.unwrap();
+    let angle = -1.25_f32;
+    let old_angle = 0.8_f32;
+    let pitch = 4. / WIDTH as f32;
+    for (coverage, edge) in [(1, 0.75), (2, 0.5), (0, 1.)] {
+        let center = edge * pitch;
+        scene.change(|world| {
+            *world.get_mut::<Transform>(id).unwrap() = Transform::from_xyz(center - 0.25, 0., 0.)
+                .with_rotation(nara_core::Quat::from_rotation_y(old_angle));
+            world.get_mut::<Transform>(behind).unwrap().translation.x = 0.25;
+        });
+        scene.surface_sample();
+        scene.change(|world| {
+            *world.get_mut::<Transform>(id).unwrap() = Transform::from_xyz(center, 0., 0.)
+                .with_rotation(nara_core::Quat::from_rotation_y(angle));
+            world.get_mut::<Transform>(behind).unwrap().translation.x = 0.;
+        });
+        let (normal, velocity, _, depth) = scene.surface_sample();
+        let samples = scene.samples;
+        let z = |d: f32| 24. - d * (24. - 0.1);
+        assert_eq!(
+            samples.iter().filter(|d| z(**d) < 6.5).count(),
+            coverage,
+            "{samples:?}"
+        );
+        let winner = (0..4)
+            .reduce(|i, j| if samples[i] >= samples[j] { i } else { j })
+            .unwrap();
+        assert_eq!(depth, samples[winner]);
+        assert_eq!(velocity[3], 1.);
+        assert_eq!(normal[3], 1.);
+        if coverage == 0 {
+            assert!((z(depth) - 7.).abs() < 0.001);
+            assert!((velocity[0] + 0.0625).abs() < 0.0002 && normal[2] > 0.99);
+            assert!((velocity[2] - 7_f32.log2()).abs() < 0.002);
+        } else {
+            // Standard X4 locations. The rightmost covered sample is nearest.
+            let x = [0.375, 0.875, 0.125, 0.625][winner];
+            assert_eq!(winner, 1);
+            let local = (x - edge) * pitch / angle.cos();
+            let previous_depth = 6. + local * old_angle.sin();
+            let expected = (0.25 + local * (angle.cos() - old_angle.cos())) / 4.;
+            assert!(
+                (z(depth) - (6. + local * angle.sin())).abs() < 0.0001,
+                "{samples:?}"
+            );
+            assert!((normal[0] - angle.sin()).abs() < 0.002, "{normal:?}");
+            assert!(
+                (velocity[0] - expected).abs() < 0.0001 && velocity[1].abs() < 0.0001,
+                "{velocity:?} vs {expected}"
+            );
+            assert!(
+                (velocity[2] - previous_depth.log2()).abs() < 0.002,
+                "{velocity:?} vs {previous_depth}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter"]
+fn e14_occluded_silhouette_reacts_only_behind_a_nearer_surface() {
+    let mut scene = Scene::new(MsaaSamples::X4, true, false);
+    let id = scene.sprite;
+    scene.change(|w| {
+        // A fully opaque left frame requires space for a rim beyond the original quad.
+        // The transparent right frame must remain empty despite its opaque neighbor.
+        let pixels = (0..8)
+            .flat_map(|_| [vec![255; 32], vec![0; 32]].concat())
+            .collect();
+        let atlas = ImageAsset::new(
+            ImageExtent::new(16, 8),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            pixels,
+        )
+        .unwrap();
+        let mut s = w.get_mut::<Sprite3d>(id).unwrap();
+        s.image = atlas.into();
+        s.size = Vec2::ONE;
+        s.uv_rect = nara_sprite_anim::TextureRegion::new(Vec2::ZERO, Vec2::new(0.5, 1.));
+        s.sharp_bilinear = false;
+        s.alpha_cutoff = 0.1;
+        // Position the rim over the single-pixel mask probe.
+        w.get_mut::<Transform>(id).unwrap().translation.x = 35.0 / 64.0;
+        w.spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(3., 3., 0.2)).unwrap()),
+            StandardMaterial::from_color(Color::BLACK),
+            Transform::from_xyz(0., 0., 1.),
+        ));
+    });
+    assert_eq!(scene.surface_sample().2, 0);
+    scene.change(|w| {
+        w.get_mut::<Sprite3d>(id).unwrap().occluded_silhouette =
+            Some(Sprite3dOccludedSilhouette::warm_default())
+    });
+    assert!(scene.surface_sample().2 > 0);
+    scene.change(|w| w.get_mut::<Transform>(id).unwrap().translation.z = 2.);
+    assert_eq!(scene.surface_sample().2, 0);
+}

@@ -94,6 +94,7 @@ mod frame;
 mod frame_images;
 pub(crate) mod gi_status;
 mod gpu_driven;
+mod history;
 pub(super) mod ibl;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/ibl_capture_tests.rs"]
@@ -110,6 +111,7 @@ mod material;
 mod mesh_replay;
 mod morph;
 mod motion;
+pub use history::Versions as ProducerHistory3d;
 mod obb;
 pub use obb::ObbInverseAxes;
 mod oit;
@@ -205,13 +207,14 @@ pub struct Gpu3dPass {
     force_bindful: bool,
     frame: u64,
     wind_noise: Option<crate::wind::WindNoise>,
-    wind_history: nara_render_core::gpu::ViewHistory<crate::wind::CommittedWind>,
+    exposures: history::Versions<f32>,
+    wind_history: history::Producer<crate::wind::CommittedWind>,
     extraction_started: bool,
     lod_views: LodViews,
     lightmap_views: RefCell<LightmapViews>,
     view_jitters: ViewJitters3d,
     motion: motion::MotionFrame,
-    csm: nara_render_core::gpu::ViewHistory<shadows::Cache>,
+    csm: history::Producer<shadows::Cache>,
 
     mesh_presentation: presentation::MeshPresentation,
     target_captures: FrameTargets,
@@ -848,6 +851,7 @@ impl DeviceData {
 
 #[derive(Clone, Copy)]
 pub(super) struct FeatureViewBase<'a> {
+    plan: nara_render_core::gpu::ResolvedViewPlan,
     view: &'a ExtractedView,
     camera_origin_exempt: bool,
     frame_context: &'a nara_render_core::gpu::ViewFrameContext3d,
@@ -872,6 +876,7 @@ impl<'a> FeatureViewBase<'a> {
         'a: 'v,
     {
         RenderFeature3dView {
+            plan: self.plan,
             view: self.view,
             camera_origin_exempt: self.camera_origin_exempt,
             viewport: self.view.viewport,

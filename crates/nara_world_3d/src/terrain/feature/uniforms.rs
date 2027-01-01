@@ -120,7 +120,7 @@ impl TerrainUniform {
                 terrain.settings.height_blend_sharpness,
                 f32::from(padded),
                 f32::from(config.vista_cutout_rect.is_some()),
-                0.0,
+                view.temporal_mip_bias(),
             ],
             accumulation,
         }

@@ -22,7 +22,16 @@ impl Gpu3dPass {
                         .get_or_insert_with(|| {
                             auto_exposure::Exposure::new(context.device, context.pipeline_cache())
                         })
-                        .record(context, view, color, temporal, exposure)
+                        .record(
+                            context,
+                            view,
+                            color,
+                            temporal,
+                            exposure,
+                            pass.write(auto_exposure::OUTPUT)?
+                                .texture
+                                .required("missing display exposure")?,
+                        )
                 })?;
             }
             return Ok(true);
@@ -122,7 +131,9 @@ impl AuxiliaryPass<'_> {
         };
         let input = |key| pass.has_read(key).then(|| pass.read(key)).transpose();
         match step {
-            schedule::OIT_COMPOSITE => {
+            schedule::OIT_COMPOSITE | schedule::OIT_REACTIVE => {
+                let mask = nara_render_core::gpu::REACTIVE_MASK;
+                let reactive = step == schedule::OIT_REACTIVE;
                 gpu.oit.record(
                     context,
                     view.viewport,
@@ -131,10 +142,14 @@ impl AuxiliaryPass<'_> {
                         pass.read(texture::OIT_REVEAL)?,
                     ),
                     (
-                        pass.write(texture::COLOR)?.target,
+                        pass.write(if reactive { mask } else { texture::COLOR })?
+                            .target,
                         output(texture::RESOLVE_COLOR)?,
                     ),
-                    samples.count(),
+                    (
+                        if reactive { 1 } else { samples.count() },
+                        !reactive || pass.has_read(mask),
+                    ),
                 );
                 return Ok(true);
             }
@@ -226,6 +241,7 @@ impl AuxiliaryPass<'_> {
                     context,
                     view,
                     OpaqueHistoryInputs {
+                        jitter,
                         depth: pass.read(texture::DEPTH)?,
                         opaque_color: pass.read(texture::OPAQUE_COLOR)?,
                         indirect: input(texture::GTAO)?,

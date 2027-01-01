@@ -336,6 +336,9 @@ impl Gpu3dPass {
 }
 
 impl RenderViewPass for Gpu3dPass {
+    fn history_hook(&mut self) -> Option<&mut dyn nara_render_core::gpu::HistoryHook> {
+        Some(self)
+    }
     #[cfg(not(target_family = "wasm"))]
     fn pipelined_transfer(
         &self,
@@ -466,6 +469,7 @@ impl RenderViewPass for Gpu3dPass {
                 self.motion = Default::default();
                 self.wind_history = Default::default();
                 self.csm = Default::default();
+                self.exposures = Default::default();
                 self.gi = Default::default();
                 Default::default()
             };
@@ -610,6 +614,7 @@ impl RenderViewPass for Gpu3dPass {
         self.motion.history = Default::default();
         self.wind_history = Default::default();
         self.csm = Default::default();
+        self.exposures = Default::default();
     }
 
     fn abort_frame(&mut self) {
@@ -733,22 +738,67 @@ impl RenderViewPass for Gpu3dPass {
                 );
             }
         }
-        if self
-            .target_captures
-            .active()
-            .scene
-            .views
-            .get(&view.id)
-            .is_some_and(|settings| settings.auto_exposure.is_some())
-        {
+        use nara_render_core::gpu::{ReconstructionSources, RegionTexture, TemporalExposure};
+        let capture = self.target_captures.active();
+        let settings = capture.scene.views.get(&view.id);
+        let display_exposure = if settings.is_some_and(|s| s.auto_exposure.is_some()) {
             for i in 0..2 {
                 self.plan_step(super::pso_delivery::Auxiliary::Exposure(i));
             }
-            graph.history_textures([super::auto_exposure::history_texture()], false);
-            graph.read_final_color(
+            let request = super::auto_exposure::history_texture();
+            graph.history_textures([request], false);
+            let mut desc = request.1;
+            desc.usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+            let texture = graph.transient(super::auto_exposure::OUTPUT, desc);
+            graph.add_pass(
                 nara_render_core::graph::PassId("nara.3d.auto_exposure"),
                 schedule::AUTO_EXPOSURE,
+                &[graph.scene_color()],
+                &[texture],
             );
+            Some(RegionTexture {
+                texture,
+                region: nara_render_core::ImageRegion::full(nara_render_core::Extent2d {
+                    width: 1,
+                    height: 1,
+                })
+                .unwrap(),
+            })
+        } else {
+            None
+        };
+        let plan = *graph.resolved_view_plan();
+        if super::scene::temporal_kernel(&plan) {
+            let region = graph.render_region();
+            let camera = capture.draws.view(view.id)?.camera;
+            let current = self
+                .scene
+                .view(&capture.scene)
+                .view_fog(view.id, camera)
+                .pre_exposure();
+            let previous = plan
+                .transaction
+                .filter(|_| !plan.reset.upscaler && !plan.reset.lighting && !plan.reset.geometry)
+                .and_then(|h| self.exposures.previous(h))
+                .copied()
+                .unwrap_or(current);
+            let (depth, motion) = schedule::reconstruction_surfaces(graph)?;
+            graph.set_reconstruction_sources(ReconstructionSources {
+                depth: RegionTexture {
+                    texture: depth,
+                    region,
+                },
+                motion: RegionTexture {
+                    texture: motion,
+                    region,
+                },
+                exposure: TemporalExposure {
+                    scene_pre_exposure: current,
+                    previous_pre_exposure: previous,
+                    display_exposure,
+                },
+                previous: None,
+            })?;
         }
         Ok(())
     }
@@ -790,7 +840,14 @@ impl RenderViewPass for Gpu3dPass {
         step: ViewStepId,
         pass: ViewPassResources<'_>,
     ) -> GpuResult {
-        self.record_step(context, view, step, pass)
+        let plan = context
+            .view_plan(view.id)
+            .required("missing 3D view resolution")?;
+        let raster = ExtractedView {
+            viewport: plan.resolution.render_rect,
+            ..*view
+        };
+        self.record_step(context, &raster, step, pass)
     }
 
     fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {

@@ -155,6 +155,7 @@ struct PendingWater {
 }
 
 struct StagedReflection {
+    transaction: Option<nara_render_core::gpu::HistoryTransactionId>,
     target: (RenderTarget, RenderPresentationStamp),
     image: Handle<RenderImage2d>,
     output: CachedReflectionOutput,
@@ -260,7 +261,30 @@ impl WaterFeature3d {
     }
 }
 
+impl nara_render_core::gpu::HistoryHook for WaterFeature3d {
+    fn commit(&mut self, id: nara_render_core::gpu::HistoryTransactionId) {
+        if let Some(history) = &self.reflection_history {
+            for staged in self
+                .device
+                .staged_reflections
+                .iter()
+                .filter(|s| s.transaction == Some(id))
+            {
+                ReflectionHistoryCache::store_gpu(history, staged.image, staged.output.clone());
+            }
+        }
+    }
+    fn abort(&mut self, _: nara_render_core::gpu::HistoryTransactionId) {}
+    fn retire(&mut self, id: nara_render_core::gpu::HistoryTransactionId) {
+        self.device
+            .staged_reflections
+            .retain(|s| s.transaction != Some(id));
+    }
+}
 impl RenderFeature3d for WaterFeature3d {
+    fn history_hook(&mut self) -> Option<&mut dyn nara_render_core::gpu::HistoryHook> {
+        Some(self)
+    }
     fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
         self.collect_recipes(view, out)
     }
@@ -289,6 +313,7 @@ impl RenderFeature3d for WaterFeature3d {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK
+                | nara_render_3d::FeatureFlags::WRITE_SURFACE_VELOCITY
                 | nara_render_3d::FeatureFlags::SCENE_COLOR
                 | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::SCENE_LIGHTING
@@ -340,7 +365,9 @@ impl RenderFeature3d for WaterFeature3d {
         let target = (frame.target().logical_id(), frame.presentation_stamp());
         let mut index = 0;
         while index < self.device.staged_reflections.len() {
-            if self.device.staged_reflections[index].target == target {
+            if self.device.staged_reflections[index].transaction.is_none()
+                && self.device.staged_reflections[index].target == target
+            {
                 let staged = self.device.staged_reflections.swap_remove(index);
                 if submitted && let Some(history) = &self.reflection_history {
                     ReflectionHistoryCache::store_gpu(history, staged.image, staged.output);
@@ -356,7 +383,9 @@ impl RenderFeature3d for WaterFeature3d {
         self.device.reactive_views.clear();
         self.device.lighting = None;
         if !submitted {
-            self.device.staged_reflections.clear();
+            self.device
+                .staged_reflections
+                .retain(|s| s.transaction.is_some());
         }
         if let Some(gpu) = &mut self.device.gpu {
             gpu.finish_frame(submitted);
@@ -416,7 +445,7 @@ impl RenderFeature3d for WaterFeature3d {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if output != nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
+        if output == nara_render_3d::FeatureSurfaceOutputs::Normals {
             return Ok(());
         }
         let Some(reactive_view) = self.device.reactive_views.get_mut(&view.view.id) else {
@@ -440,7 +469,8 @@ impl RenderFeature3d for WaterFeature3d {
             depth_format: Some(view.depth_format),
             sample_count: view.sample_count,
         };
-        let msaa_depth_bias = reactive_view.raster_sample_count > 1;
+        let msaa_depth_bias = output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+            && reactive_view.raster_sample_count > 1;
         let mut count = 0;
         for draw in &mut reactive_view.draws {
             let river = draw.vertices.is_some();
@@ -472,7 +502,7 @@ impl RenderFeature3d for WaterFeature3d {
         pass: &mut wgpu::RenderPass<'_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+        if output != nara_render_3d::FeatureSurfaceOutputs::Normals
             && let Some(reactive_view) = self.device.reactive_views.get(&view.view.id)
             && let Some(state) = &self.device.gpu
         {
