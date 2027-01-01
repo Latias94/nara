@@ -24,7 +24,7 @@ impl MenuScopes {
             .iter()
             .rposition(|e| e.scope.window == window && e.scope.seat == seat)
     }
-    #[cfg(feature = "wgpu")]
+    #[cfg(any(feature = "wgpu", feature = "a11y"))]
     pub(crate) fn admits(
         &self,
         window: WindowId,
@@ -184,9 +184,12 @@ impl MenuFocusCoordinator<'_> {
         let restore = stack.next().and_then(|e| e.saved.node_id);
         self.ui.causal.menu(window, seat, top, depth, restore);
         let endpoint = (window, seat);
-        self.ui
-            .active_scopes
-            .insert(endpoint, (top, crate::collection::identity()));
+        let epoch = crate::collection::identity();
+        if top.is_some() {
+            self.ui.active_scopes.insert(endpoint, (top, epoch));
+        } else {
+            self.ui.active_scopes.remove(&endpoint);
+        }
         #[cfg(feature = "wgpu")]
         if let Some(routes) = &mut self.routes {
             routes.revoke_occluded(&self.ui, &self.scopes, window, seat);
@@ -198,16 +201,13 @@ impl MenuFocusCoordinator<'_> {
         for surface in self.ui.surfaces.borrow_mut().values_mut() {
             surface.document.capture_row_actions();
             if surface.presented.is_none_or(|p| p.window == window) {
-                surface
-                    .document
-                    .invalidate_hit(seat, self.ui.active_scopes[&endpoint].1);
+                surface.document.invalidate_hit(seat, epoch);
             }
             surface
                 .document
                 .inner
                 .collections
-                .scopes
-                .clone_from(&self.ui.active_scopes);
+                .publish_scope(endpoint, top, epoch);
         }
     }
     fn sync(&mut self, window: WindowId, seat: InputSeatId) {

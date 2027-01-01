@@ -39,6 +39,7 @@ impl PendingResources {
     ) -> Result<Self, WgpuRenderError> {
         // The async transaction borrows its renderer across WebGPU validation. Keep the live
         // renderer and its pass states available while validation owns a candidate renderer.
+        // Shader-only reloads probe staged pipelines against the live layout after polling.
         if staged.textures.is_some() {
             let mut candidate = admission
                 .budget

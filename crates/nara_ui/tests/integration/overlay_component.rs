@@ -689,3 +689,57 @@ fn invalid_world_geometry_and_manual_path_conflicts_leave_no_registration() {
         app.bind_ui_resource::<ProjectedScore>(id, "hud").unwrap();
     }
 }
+
+#[test]
+fn component_missing_source_tracks_availability_and_recovers() {
+    use nara_ecs::Disabled;
+    use nara_ui::{UiBindingDiagnostics, UiBindingIssue};
+    #[derive(UiBindable, Component)]
+    struct Score {
+        score: i32,
+    }
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let id = world.non_send_mut::<Ui>().mount_overlay(document());
+    let entity = world.spawn_empty().id();
+    app.bind_ui_component::<Score>(id, entity, "hud").unwrap();
+    let check = |app: &mut App, missing: bool| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let diagnostics = app.world().resource::<UiBindingDiagnostics>();
+        assert_eq!(
+            diagnostics.entries.iter().any(|e| e.ui == id
+                && e.path == "hud.score"
+                && e.issue == UiBindingIssue::MissingSource),
+            missing
+        );
+        diagnostics.revision
+    };
+    let initial = check(&mut app, true);
+    assert_eq!(check(&mut app, true), initial);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(Score { score: 4 });
+    assert!(check(&mut app, false) > initial);
+    app.world_mut().unwrap().entity_mut(entity).insert(Disabled);
+    check(&mut app, true);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<Disabled>();
+    check(&mut app, false);
+    app.world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .set_bound_entity(id, None);
+    check(&mut app, true);
+    app.world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .set_bound_entity(id, Some(entity));
+    check(&mut app, false);
+    app.world_mut().unwrap().despawn(entity);
+    check(&mut app, true);
+}

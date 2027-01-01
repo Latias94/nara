@@ -206,3 +206,44 @@ fn exact_stick_enter_release_and_long_frame_repeat() {
         assert_eq!(events, expected);
     }
 }
+
+#[test]
+fn nonfinite_stick_samples_release_repeat_and_allow_reengagement() {
+    let mut route = NavigationRoute::new(WindowId::PRIMARY, InputSeatId::PRIMARY);
+    let edge = InputEdge::new(
+        nara_input::InputWindowId::PRIMARY,
+        InputSeatId::PRIMARY,
+        InputEdgeKind::Gamepad {
+            gamepad: 9,
+            kind: GamepadInputKind::Axis {
+                axis: LeftStickY,
+                value: nara_input::AxisValue::new(0.9).unwrap(),
+            },
+        },
+    );
+    let settings = UiNavigationRepeatSettings::default();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for vector in [Vec2::Y, Vec2::new(bad, 1.), Vec2::new(0., bad)] {
+            let mut fired = false;
+            route.route_edge(
+                NavigationInput {
+                    edge: &edge,
+                    consumed: false,
+                    sample: Some(NavigationSample::Vector(vector)),
+                    editing: false,
+                    now: Duration::ZERO,
+                    settings,
+                },
+                |_, _| {
+                    fired = true;
+                    (InputResponse::default(), Some(UiId(1)))
+                },
+            );
+            assert_eq!(fired, vector.is_finite());
+        }
+        assert_eq!(route.sticks[&9].axes, Vec2::ZERO);
+        route.repeat(Duration::from_secs(5), settings, |_, _, _| {
+            panic!("phantom repeat")
+        });
+    }
+}

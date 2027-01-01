@@ -2003,3 +2003,12 @@ fn captured_window_layout_tracks_source_dpi_and_insets_without_presenting() {
     overlay.prepare(&world, &captured);
     assert_eq!(overlay.layout_resolution(&captured), None);
 }
+
+#[test]
+fn projected_ime_rejects_overflow_after_viewport_scaling() {
+    let view = view(Mat4::IDENTITY);
+    let mode = panel(Mat4::from_translation(Vec3::Z * 0.5));
+    let rect = fret_render::Rect::new(20., 20., 5., 5.);
+    assert!(ime::project_ime_rect(&view, mode, rect, 1.).is_some());
+    assert!(ime::project_ime_rect(&view, mode, rect, f32::MIN_POSITIVE).is_none());
+}
