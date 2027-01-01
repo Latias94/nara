@@ -344,15 +344,17 @@ impl super::ClusterLists {
         output.bytes = bytes;
         let result = output.clone();
         let masks = culler.masks.as_ref().expect("allocated masks");
-        context
-            .encoder
-            .clear_buffer(masks, 0, Some(input.mask_bytes()));
-        culler.encode(gpu, context, input, &source, masks, &result.buffer);
-        if let Some((frame, offset, len)) = suffix {
+        context.record_scope("3d.clusters", |context| {
             context
                 .encoder
-                .copy_buffer_to_buffer(frame, offset, &result.buffer, prefix, len);
-        }
+                .clear_buffer(masks, 0, Some(input.mask_bytes()));
+            culler.encode(gpu, context, input, &source, masks, &result.buffer);
+            if let Some((frame, offset, len)) = suffix {
+                context
+                    .encoder
+                    .copy_buffer_to_buffer(frame, offset, &result.buffer, prefix, len);
+            }
+        });
         Ok(result)
     }
 }

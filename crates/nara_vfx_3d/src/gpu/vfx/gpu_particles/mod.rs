@@ -218,6 +218,10 @@ impl GpuParticles {
 const OWNER: nara_render_3d::EffectPsoOwnerId =
     nara_render_3d::EffectPsoOwnerId("nara.vfx.3d.particles");
 impl RenderFeature3d for GpuParticles {
+    fn name(&self) -> &'static str {
+        "3d.particles"
+    }
+
     fn pso_shader_fingerprint(&self) -> [u8; 32] {
         OWNER.shader_fingerprint(&[GPU_PARTICLES()])
     }

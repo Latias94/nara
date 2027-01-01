@@ -401,34 +401,41 @@ impl OceanMaps {
             FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, dispatch,
         };
         let extent = [self.resolution, self.resolution, CASCADE_COUNT];
-        gpu.insert_debug_marker("world.water.ocean_fft");
-        if initialize {
+        gpu.record_scope("world.water.ocean_fft", |gpu| {
+            if initialize {
+                let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("nara_ocean_init"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(compute.pipelines[0].as_ref().unwrap());
+                pass.set_bind_group(0, &self.bindings, &[]);
+                let [x, y, z] =
+                    dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE);
+                pass.dispatch_workgroups(x, y, z);
+            }
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_ocean_init"),
+                label: Some(OCEAN_LABEL),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(compute.pipelines[0].as_ref().unwrap());
-            pass.set_bind_group(0, &self.bindings, &[]);
-            let [x, y, z] =
-                dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE);
-            pass.dispatch_workgroups(x, y, z);
-        }
-        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(OCEAN_LABEL),
-            timestamp_writes: None,
+            // Each FFT workgroup processes one complete row or column.
+            let fft = [self.resolution, 1, CASCADE_COUNT];
+            for (pipeline, [x, y, z]) in compute.pipelines[1..].iter().zip([
+                dispatch::dispatch_workgroups_3d(
+                    extent,
+                    FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE,
+                ),
+                fft,
+                fft,
+                dispatch::dispatch_workgroups_3d(
+                    extent,
+                    FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE,
+                ),
+            ]) {
+                pass.set_pipeline(pipeline.as_ref().unwrap());
+                pass.set_bind_group(0, &self.bindings, &[]);
+                pass.dispatch_workgroups(x, y, z);
+            }
         });
-        // Each FFT workgroup processes one complete row or column.
-        let fft = [self.resolution, 1, CASCADE_COUNT];
-        for (pipeline, [x, y, z]) in compute.pipelines[1..].iter().zip([
-            dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE),
-            fft,
-            fft,
-            dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE),
-        ]) {
-            pass.set_pipeline(pipeline.as_ref().unwrap());
-            pass.set_bind_group(0, &self.bindings, &[]);
-            pass.dispatch_workgroups(x, y, z);
-        }
     }
 }
 

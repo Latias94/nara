@@ -866,37 +866,39 @@ impl ScalarPacker {
             ..Default::default()
         });
         if let Some(parameters) = &parameters {
-            let device = context.device;
-            let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_pbr_pack_layer"),
-                timestamp_writes: None,
+            context.record_scope("3d.material_eval", |context| {
+                let device = context.device;
+                let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("nara_pbr_pack_layer"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                for (index, (image, extent)) in dispatches.into_iter().enumerate() {
+                    let bindings = bind_group(
+                        device,
+                        "nara_pbr_pack_layer",
+                        &self.layout,
+                        &[
+                            texture_binding(0, image),
+                            texture_binding(1, &view),
+                            binding(
+                                2,
+                                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: parameters,
+                                    offset: index as u64 * stride,
+                                    size: wgpu::BufferSize::new(PARAM_BYTES),
+                                }),
+                            ),
+                        ],
+                    );
+                    pass.set_bind_group(0, &bindings, &[]);
+                    let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                        extent,
+                        crate::shader::builtin::PBR_PACK_LAYER_PACK_WORKGROUP_SIZE,
+                    );
+                    pass.dispatch_workgroups(x, y, z);
+                }
             });
-            pass.set_pipeline(&self.pipeline);
-            for (index, (image, extent)) in dispatches.into_iter().enumerate() {
-                let bindings = bind_group(
-                    device,
-                    "nara_pbr_pack_layer",
-                    &self.layout,
-                    &[
-                        texture_binding(0, image),
-                        texture_binding(1, &view),
-                        binding(
-                            2,
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: parameters,
-                                offset: index as u64 * stride,
-                                size: wgpu::BufferSize::new(PARAM_BYTES),
-                            }),
-                        ),
-                    ],
-                );
-                pass.set_bind_group(0, &bindings, &[]);
-                let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(
-                    extent,
-                    crate::shader::builtin::PBR_PACK_LAYER_PACK_WORKGROUP_SIZE,
-                );
-                pass.dispatch_workgroups(x, y, z);
-            }
         }
         Ok(PackedScalars {
             view,

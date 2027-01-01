@@ -466,33 +466,34 @@ impl DeviceParticles {
         if work.is_empty() {
             return;
         }
-        ctx.insert_debug_marker("3d.particles.simulate");
-        let mut pass = ctx.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(LABEL),
-            timestamp_writes: None,
-        });
-        for job in work.drain(..) {
-            let n = job.groups;
-            pass.set_bind_group(0, &job.compute, &[]);
-            for (i, count) in [1, 1, n, 1, n, n, 1, n].into_iter().enumerate() {
-                if i == 1 {
-                    let Some(group) = &job.expansion else {
-                        continue;
-                    };
-                    pass.set_bind_group(0, group, &[]);
-                } else if i == 2 && job.expansion.is_some() {
-                    pass.set_bind_group(0, &job.compute, &[]);
-                }
-                pass.set_pipeline(self.compute[i].as_ref().unwrap());
-                pass.dispatch_workgroups(count, 1, 1);
-            }
-            if let Some((group, size, blend)) = job.trail {
-                pass.set_bind_group(0, &group, &[]);
-                for (i, count) in size.dispatches(blend) {
+        ctx.record_scope("3d.particles.simulate", |ctx| {
+            let mut pass = ctx.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(LABEL),
+                timestamp_writes: None,
+            });
+            for job in work.drain(..) {
+                let n = job.groups;
+                pass.set_bind_group(0, &job.compute, &[]);
+                for (i, count) in [1, 1, n, 1, n, n, 1, n].into_iter().enumerate() {
+                    if i == 1 {
+                        let Some(group) = &job.expansion else {
+                            continue;
+                        };
+                        pass.set_bind_group(0, group, &[]);
+                    } else if i == 2 && job.expansion.is_some() {
+                        pass.set_bind_group(0, &job.compute, &[]);
+                    }
                     pass.set_pipeline(self.compute[i].as_ref().unwrap());
                     pass.dispatch_workgroups(count, 1, 1);
                 }
+                if let Some((group, size, blend)) = job.trail {
+                    pass.set_bind_group(0, &group, &[]);
+                    for (i, count) in size.dispatches(blend) {
+                        pass.set_pipeline(self.compute[i].as_ref().unwrap());
+                        pass.dispatch_workgroups(count, 1, 1);
+                    }
+                }
             }
-        }
+        });
     }
 }

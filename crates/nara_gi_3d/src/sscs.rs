@@ -108,6 +108,10 @@ impl ContactShadows {
     }
 }
 impl RenderFeature3d for ContactShadows {
+    fn name(&self) -> &'static str {
+        "3d.sscs"
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
             flags: FeatureFlags::SCREEN_DEPTH
@@ -340,21 +344,22 @@ impl RenderFeature3d for ContactShadows {
                 )
             },
         );
-        gpu.insert_debug_marker("3d.sscs");
-        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(LABEL),
-            ..Default::default()
+        gpu.record_scope("3d.sscs.trace", |gpu| {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(LABEL),
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            if let Some(group) = &selected.scene {
+                pass.set_bind_group(1, group, &[]);
+            }
+            let [x, y, z] = crate::shader::dispatch::dispatch_workgroups_2d(
+                [extent.width, extent.height],
+                selected.workgroup,
+            );
+            pass.dispatch_workgroups(x, y, z);
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        if let Some(group) = &selected.scene {
-            pass.set_bind_group(1, group, &[]);
-        }
-        let [x, y, z] = crate::shader::dispatch::dispatch_workgroups_2d(
-            [extent.width, extent.height],
-            selected.workgroup,
-        );
-        pass.dispatch_workgroups(x, y, z);
         Ok(())
     }
 

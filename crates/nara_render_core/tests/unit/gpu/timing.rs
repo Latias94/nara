@@ -38,8 +38,8 @@ fn late_and_duplicate_frames_keep_their_tickets_without_replacing_latest() {
                     submitted_at,
                     scopes: GpuScopeTimings {
                         scopes: Arc::from([]),
-                        empty_scopes: 0,
-                        incomplete_scopes: 0,
+                        empty_scopes: ScopeMask::default(),
+                        incomplete_scopes: ScopeMask::default(),
                         frame_index,
                         submitted_at,
                     },
@@ -897,8 +897,8 @@ fn continuous_gpu_lag_and_timestamp_only_publish_completed_tickets() {
                         submitted_at: TraceInstant::now(),
                         scopes: GpuScopeTimings {
                             scopes: Arc::from([]),
-                            empty_scopes: 0,
-                            incomplete_scopes: 0,
+                            empty_scopes: ScopeMask::default(),
+                            incomplete_scopes: ScopeMask::default(),
                             frame_index: frame.frame_index,
                             submitted_at: TraceInstant::now(),
                         },
@@ -947,8 +947,8 @@ fn dropped_and_invalid_children_only_invalidate_their_own_parent() {
     let sample = GpuScopeTimings {
         frame_index: 7,
         submitted_at: now,
-        empty_scopes: 0,
-        incomplete_scopes: 0,
+        empty_scopes: ScopeMask::default(),
+        incomplete_scopes: ScopeMask::default(),
         scopes: Arc::from([
             scope(0, None, 0, Some(Duration::from_nanos(100))),
             scope(1, Some(0), 1, Some(Duration::from_nanos(10))),
@@ -1015,6 +1015,72 @@ fn samples(owners: &[u16]) -> Vec<PassSample> {
 }
 
 #[test]
+fn full_scope_budget_keeps_pass_presence_and_failures_in_separate_words() {
+    assert_eq!(MAX_PROFILED_SCOPES, 256);
+    let mut parents = [Some(0); MAX_PROFILED_SCOPES];
+    parents[0] = None;
+    parents[255] = Some(128);
+    let mut scopes = scope_tree(&parents);
+    let rolled = roll_up_passes(
+        &ticks(&[(10, 20), (20, 30), (u64::MAX, 40)]),
+        &samples(&[127, 128, 255]),
+        &mut scopes,
+        &mut TickFloor::Unseen,
+        1.0,
+    )
+    .unwrap();
+    for i in 0..256 {
+        assert_eq!(
+            rolled.empty_scopes.contains(i),
+            !matches!(i, 0 | 127 | 128 | 255)
+        );
+        assert_eq!(rolled.incomplete_scopes.contains(i), matches!(i, 128 | 255));
+    }
+    assert_eq!(scopes[127].gpu_duration, Some(Duration::from_nanos(10)));
+    assert_eq!(scopes[128].gpu_duration, Some(Duration::from_nanos(10)));
+    assert_eq!(scopes[255].gpu_duration, None);
+}
+
+#[cfg(feature = "render-diagnostics")]
+#[test]
+fn filtering_targets_remaps_upper_word_flags_and_parent_indices() {
+    let mut parents = [Some(0); MAX_PROFILED_SCOPES];
+    parents[0] = None;
+    parents[255] = Some(128);
+    let mut scopes = scope_tree(&parents);
+    for scope in &mut scopes[1..128] {
+        scope.target = Some(RenderTarget::PrimaryWindow);
+    }
+    let mut empty_scopes = ScopeMask::default();
+    empty_scopes.insert(129);
+    let mut incomplete_scopes = ScopeMask::default();
+    incomplete_scopes.insert(128);
+    incomplete_scopes.insert(255);
+    let submitted_at = TraceInstant::now();
+    let mut timings = GpuPassTimings {
+        frame: GpuFrameTiming {
+            source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+            frame_index: 1,
+            duration: Duration::ZERO,
+        },
+        passes: Arc::from([]),
+        submitted_at,
+        scopes: GpuScopeTimings {
+            scopes: scopes.into(),
+            empty_scopes,
+            incomplete_scopes,
+            frame_index: 1,
+            submitted_at,
+        },
+    };
+    timings.retain_targets(|target| target != RenderTarget::PrimaryWindow);
+    assert_eq!(timings.scopes.flat().len(), 129);
+    assert_eq!(timings.scopes.flat()[128].parent, Some(1));
+    assert_eq!(timings.scopes.empty_scopes, ScopeMask([1 << 2, 0]));
+    assert_eq!(timings.scopes.incomplete_scopes, ScopeMask([1 << 1, 1]));
+}
+
+#[test]
 fn pass_boundary_rollup_includes_gaps_direct_passes_and_grandchildren() {
     let mut scopes = scope_tree(&[None, Some(0), Some(1), Some(2), Some(1), Some(0)]);
     let mut floor = TickFloor::Unseen;
@@ -1028,8 +1094,8 @@ fn pass_boundary_rollup_includes_gaps_direct_passes_and_grandchildren() {
     .unwrap();
     assert_eq!(floor, TickFloor::Monotonic(90));
     assert_eq!(rolled.duration, Duration::from_nanos(80));
-    assert_eq!(rolled.empty_scopes, 1u128 << 4);
-    assert_eq!(rolled.incomplete_scopes, 0);
+    assert_eq!(rolled.empty_scopes, ScopeMask([1 << 4, 0]));
+    assert_eq!(rolled.incomplete_scopes, ScopeMask::default());
     for (i, start, len) in [
         (0, 0, 80),
         (1, 0, 45),
@@ -1116,8 +1182,8 @@ fn pass_boundary_filters_invalid_pairs_and_preserves_the_floor_on_total_failure(
     )
     .unwrap();
     assert_eq!(rolled.duration, Duration::from_nanos(3));
-    assert_ne!(rolled.incomplete_scopes & (1u128 << 1), 0);
-    assert_ne!(rolled.incomplete_scopes & (1u128 << 0), 0);
+    assert!(rolled.incomplete_scopes.contains(1));
+    assert!(rolled.incomplete_scopes.contains(0));
     assert_eq!(scopes[1].gpu_duration, None);
     assert_eq!(scopes[2].gpu_duration, Some(Duration::from_nanos(3)));
     assert_eq!(

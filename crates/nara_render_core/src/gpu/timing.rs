@@ -31,7 +31,21 @@ use super::{
 
 const SLOT_COUNT: usize = 4;
 const COMPLETED_TIMING_LIMIT: usize = 32;
-pub const MAX_PROFILED_SCOPES: usize = 128;
+pub const MAX_PROFILED_SCOPES: usize = 256;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ScopeMask([u128; MAX_PROFILED_SCOPES.div_ceil(128)]);
+
+impl ScopeMask {
+    fn insert(&mut self, index: u16) {
+        self.0[usize::from(index / 128)] |= 1u128 << (index % 128);
+    }
+
+    fn contains(&self, index: u16) -> bool {
+        self.0[usize::from(index / 128)] & (1u128 << (index % 128)) != 0
+    }
+}
+
 const ENCODER_QUERY_COUNT: u32 = 2 * MAX_PROFILED_SCOPES as u32;
 const MAX_PASS_BOUNDARY_PASSES: usize = 1024;
 const PASS_BOUNDARY_QUERY_COUNT: u32 = 2 * MAX_PASS_BOUNDARY_PASSES as u32;
@@ -97,8 +111,8 @@ impl GpuPassTimings {
             .collect();
         let mut indices = vec![None; self.scopes.flat().len()];
         let mut kept = Vec::new();
-        let mut empty_scopes = 0u128;
-        let mut incomplete_scopes = 0u128;
+        let mut empty_scopes = ScopeMask::default();
+        let mut incomplete_scopes = ScopeMask::default();
         for &scope in self.scopes.flat() {
             if !scope.target.is_none_or(&keep) {
                 continue;
@@ -110,14 +124,12 @@ impl GpuPassTimings {
                 },
                 None => None,
             };
-            let old_bit = 1u128 << scope.index;
             let index = kept.len() as u16;
-            let new_bit = 1u128 << index;
-            if self.scopes.empty_scopes & old_bit != 0 {
-                empty_scopes |= new_bit;
+            if self.scopes.empty_scopes.contains(scope.index) {
+                empty_scopes.insert(index);
             }
-            if self.scopes.incomplete_scopes & old_bit != 0 {
-                incomplete_scopes |= new_bit;
+            if self.scopes.incomplete_scopes.contains(scope.index) {
+                incomplete_scopes.insert(index);
             }
             indices[usize::from(scope.index)] = Some(index);
             kept.push(GpuTimingScope {
@@ -163,9 +175,9 @@ pub struct GpuScopeTimings {
     scopes: Arc<[GpuTimingScope]>,
     /// Bit `i` is set when scope `i` and all its descendants executed zero GPU passes
     /// in `PassBoundary` mode, so `gpu_duration == None` is expected rather than missing.
-    empty_scopes: u128,
+    empty_scopes: ScopeMask,
     /// Bit `i` is set when scope `i` had GPU passes whose timestamps failed or were dropped.
-    incomplete_scopes: u128,
+    incomplete_scopes: ScopeMask,
     frame_index: u64,
     submitted_at: TraceInstant,
 }
@@ -186,9 +198,8 @@ impl GpuScopeTimings {
         let mut scopes = Vec::with_capacity(self.scopes.len());
         for s in self.flat() {
             dropped_scopes = dropped_scopes.saturating_add(s.dropped_children);
-            let bit = 1u128 << s.index;
-            let is_empty = self.empty_scopes & bit != 0;
-            let is_incomplete = self.incomplete_scopes & bit != 0 || s.dropped_children != 0;
+            let is_empty = self.empty_scopes.contains(s.index);
+            let is_incomplete = self.incomplete_scopes.contains(s.index) || s.dropped_children != 0;
             let nanos = |d: Duration| u64::try_from(d.as_nanos()).ok();
             let interval = s
                 .gpu_start_offset
@@ -221,7 +232,9 @@ impl GpuScopeTimings {
             ticket,
             frame_key,
             gpu_duration_ns,
-            complete: dropped_scopes == 0 && !has_missing_measured && self.incomplete_scopes == 0,
+            complete: dropped_scopes == 0
+                && !has_missing_measured
+                && self.incomplete_scopes == ScopeMask::default(),
             scopes,
             alignment: ClockAlignment::EstimatedSubmission,
             dropped_scopes,

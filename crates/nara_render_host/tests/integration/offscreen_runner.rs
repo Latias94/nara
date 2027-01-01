@@ -1640,6 +1640,86 @@ fn exercise_pipelined_frames(gpu: GpuContext, rasterizes: bool) {
 mod gpu_native {
     use super::*;
 
+    #[cfg(feature = "timestamp-support")]
+    #[test]
+    #[ignore = "requires a native WGPU adapter with timestamp queries"]
+    fn pass_boundary_timings_keep_distinct_subpasses_beyond_128_scopes() {
+        use nara_render_core::gpu::{GpuProfilerConfig, GpuScopeKind};
+
+        const LABELS: [&str; 2] = ["test.clear_a", "test.clear_b"];
+        const PAIRS: usize = 65;
+        struct Clears;
+        impl RenderPass for Clears {
+            fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+                for _ in 0..PAIRS {
+                    for label in LABELS {
+                        ctx.record_scope(label, |ctx| {
+                            drop(
+                                ctx.begin_color_pass(
+                                    label,
+                                    wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                ),
+                            );
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let Some(shared) = request_shared_gpu(
+            instance_descriptor(None),
+            Some(wgpu::Features::TIMESTAMP_QUERY),
+        ) else {
+            return;
+        };
+        let mut app = App::new();
+        app.add_plugins(RenderPlugin::default()).unwrap();
+        let mut builder = OffscreenRunner::builder(
+            shared.context(),
+            app,
+            Extent2d::new(8, 8).unwrap(),
+            OffscreenRunnerConfig::default(),
+        )
+        .unwrap();
+        let world = builder.app_mut().world_mut().unwrap();
+        world
+            .get_resource_or_init::<GpuProfilerConfig>()
+            .scope_profiling = true;
+        let mut registry = RenderPassRegistry::default();
+        let id = PassId("test.clear_pairs");
+        registry.register_overlay(id, Clears).unwrap();
+        world.insert_non_send(registry);
+        let mut runner = builder.start().unwrap();
+        let report = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap().report;
+        let timings = runner
+            .renderer()
+            .gpu_timings_for_submission(report.ticket.ticket())
+            .and_then(|(_, timings)| timings)
+            .expect("completed GPU pass timings");
+        let scopes = timings.scopes();
+        assert!(
+            scopes
+                .flat()
+                .iter()
+                .all(|scope| scope.dropped_children == 0)
+        );
+        let parent = scopes
+            .flat()
+            .iter()
+            .find(|scope| scope.kind == GpuScopeKind::Pass(id))
+            .unwrap();
+        assert_eq!(scopes.children(parent.index).count(), PAIRS * LABELS.len());
+        for (child, label) in scopes
+            .children(parent.index)
+            .zip(LABELS.into_iter().cycle())
+        {
+            assert_eq!(child.kind, GpuScopeKind::Subpass(label));
+            assert!(child.gpu_duration.is_some());
+        }
+        runner.finish().unwrap();
+    }
+
     #[test]
     #[ignore = "requires a native WGPU adapter"]
     fn step_frames_completes_multi_frame_staged_image_uploads_while_single_step_rejects() {

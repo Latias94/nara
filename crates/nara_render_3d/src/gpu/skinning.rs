@@ -390,48 +390,50 @@ impl RasterPass {
             return Ok(());
         }
         let pose = context.upload_buffer("nara_skin_pose", wgpu::BufferUsages::STORAGE, bytes)?;
-        let device = context.device;
-        let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("nara_deform_pre_skin"),
-            timestamp_writes: None,
+        context.record_scope("3d.skinning", |context| {
+            let device = context.device;
+            let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_deform_pre_skin"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.shader);
+            for job in jobs {
+                let source = &self.sources[&job.mesh];
+                let range = &job.range;
+                let output = self.pool.buffer().expect("prepared arena").buffer();
+                let group = |index, entries: &[wgpu::BindGroupEntry<'_>]| {
+                    nara_render_core::gpu::bind_group(
+                        device,
+                        "nara_skin_bindings",
+                        &self.shader.get_bind_group_layout(index),
+                        entries,
+                    )
+                };
+                let data = group(
+                    0,
+                    &[
+                        buffer_binding(0, &source.rest, 0, None),
+                        job.params.entry(1, &pose),
+                        buffer_binding(
+                            2,
+                            output,
+                            range.start,
+                            wgpu::BufferSize::new(range.end - range.start),
+                        ),
+                    ],
+                );
+                let inputs = group(
+                    1,
+                    &[
+                        job.joints.entry(1, &pose),
+                        buffer_binding(4, &source.morph, 0, None),
+                    ],
+                );
+                pass.set_bind_group(0, &data, &[]);
+                pass.set_bind_group(1, &inputs, &[]);
+                pass.dispatch_workgroups(job.groups, 1, 1);
+            }
         });
-        pass.set_pipeline(&self.shader);
-        for job in jobs {
-            let source = &self.sources[&job.mesh];
-            let range = &job.range;
-            let output = self.pool.buffer().expect("prepared arena").buffer();
-            let group = |index, entries: &[wgpu::BindGroupEntry<'_>]| {
-                nara_render_core::gpu::bind_group(
-                    device,
-                    "nara_skin_bindings",
-                    &self.shader.get_bind_group_layout(index),
-                    entries,
-                )
-            };
-            let data = group(
-                0,
-                &[
-                    buffer_binding(0, &source.rest, 0, None),
-                    job.params.entry(1, &pose),
-                    buffer_binding(
-                        2,
-                        output,
-                        range.start,
-                        wgpu::BufferSize::new(range.end - range.start),
-                    ),
-                ],
-            );
-            let inputs = group(
-                1,
-                &[
-                    job.joints.entry(1, &pose),
-                    buffer_binding(4, &source.morph, 0, None),
-                ],
-            );
-            pass.set_bind_group(0, &data, &[]);
-            pass.set_bind_group(1, &inputs, &[]);
-            pass.dispatch_workgroups(job.groups, 1, 1);
-        }
         Ok(())
     }
 }

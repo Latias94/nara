@@ -210,6 +210,10 @@ impl VolumetricCloudsFeature3d {
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
+    fn name(&self) -> &'static str {
+        "world.clouds"
+    }
+
     fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
         if self.config.is_some() && (!self.shadow_only || !self.shadows.views.is_empty()) {
             self.recipes(view, out, !self.shadows.views.is_empty());

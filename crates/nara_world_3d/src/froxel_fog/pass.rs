@@ -137,6 +137,10 @@ impl VolumetricFogFeature3d {
 }
 
 impl RenderFeature3d for VolumetricFogFeature3d {
+    fn name(&self) -> &'static str {
+        "world.froxel_fog"
+    }
+
     fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
         if !self.extraction.views.is_empty() {
             self.recipes(view, out);
@@ -616,17 +620,19 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 )
             },
         ));
-        gpu.insert_debug_marker("world.froxel_fog");
-        dispatch(
-            gpu,
-            "nara_froxel_injection",
-            pipelines.inject.as_ref().unwrap(),
-            &inject,
-            crate::shader::builtin::dispatch::dispatch_workgroups_3d(
-                [width, height, slices],
-                crate::shader::builtin::FROXEL_INJECT_CS_MAIN_WORKGROUP_SIZE,
-            ),
-        );
+
+        gpu.record_scope("world.froxel_fog.inject", |gpu| {
+            dispatch(
+                gpu,
+                "nara_froxel_injection",
+                pipelines.inject.as_ref().unwrap(),
+                &inject,
+                crate::shader::builtin::dispatch::dispatch_workgroups_3d(
+                    [width, height, slices],
+                    crate::shader::builtin::FROXEL_INJECT_CS_MAIN_WORKGROUP_SIZE,
+                ),
+            );
+        });
         {
             // The stock PBR lighting layout exposes its cluster and shadow resources to
             // fragment shaders. Shade each froxel once in a viewport-independent atlas.
@@ -648,16 +654,18 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             pass.set_bind_group(1, &light, &[]);
             pass.draw(0..3, 0..1);
         }
-        dispatch(
-            gpu,
-            "nara_froxel_integration",
-            pipelines.integrate.as_ref().unwrap(),
-            &integrate,
-            crate::shader::builtin::dispatch::dispatch_workgroups_2d(
-                [width, height],
-                crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_CS_MAIN_WORKGROUP_SIZE,
-            ),
-        );
+        gpu.record_scope("world.froxel_fog.integrate", |gpu| {
+            dispatch(
+                gpu,
+                "nara_froxel_integration",
+                pipelines.integrate.as_ref().unwrap(),
+                &integrate,
+                crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                    [width, height],
+                    crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_CS_MAIN_WORKGROUP_SIZE,
+                ),
+            );
+        });
         gpu.record_draw_calls(if fog.medium.horizon[3] > 0.0 { 3 } else { 2 });
         resources.pending_sample = Some(HistorySample {
             submerged: fog.medium.water[3] > 0.0,
