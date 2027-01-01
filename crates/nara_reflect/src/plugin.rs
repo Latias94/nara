@@ -65,6 +65,20 @@ impl RegisterSchema for App {
 
 type BuildSchema = fn() -> Result<crate::TypeSchema, ComponentCodecError>;
 
+fn checked_schema(
+    id: &'static str,
+    build: BuildSchema,
+) -> Result<crate::TypeSchema, SchemaRegistrationError> {
+    let schema = build()?;
+    if schema.id().as_str() != id {
+        return Err(SchemaRegistrationError::ComponentIdMismatch {
+            expected: id,
+            actual: schema.id().clone(),
+        });
+    }
+    Ok(schema)
+}
+
 #[inline(never)]
 fn register_schema<'a>(
     app: &'a mut App,
@@ -75,13 +89,7 @@ fn register_schema<'a>(
         .world_mut()?
         .get_resource_mut::<RegisteredSchemas>()
         .ok_or(SchemaRegistrationError::MissingRegistry)?;
-    let schema = build()?;
-    if schema.id().as_str() != id {
-        return Err(SchemaRegistrationError::ComponentIdMismatch {
-            expected: id,
-            actual: schema.id().clone(),
-        });
-    }
+    let schema = checked_schema(id, build)?;
     registry.0.insert(schema)?;
     Ok(app)
 }
@@ -95,7 +103,7 @@ fn ensure_schema<'a>(
     let catalog =
         component_registry(app.world()).ok_or(SchemaRegistrationError::MissingRegistry)?;
     if let Some(existing) = catalog.get(id) {
-        let mut expected = build()?;
+        let mut expected = checked_schema(id, build)?;
         expected.canonicalize();
         if *existing == expected {
             return Ok(app);

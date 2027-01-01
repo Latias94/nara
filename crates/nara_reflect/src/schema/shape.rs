@@ -152,7 +152,9 @@ impl ComponentValueShape {
                 }
             }
             (Self::DynamicMap { .. }, [Field(_), rest @ ..])
-                if rest.iter().all(|segment| !matches!(segment, Variant(_))) =>
+                if rest
+                    .iter()
+                    .all(|segment| !matches!(segment, Variant(_) | Key(_))) =>
             {
                 Some(None)
             }
@@ -338,6 +340,17 @@ impl ComponentValueShape {
         }
     }
 
+    // A bitmask's wire kind (U64) would admit numeric constraints and lose the registry.
+    // Use a kind that is always invalid for a scalar when rejecting such a constraint.
+    fn invalid_scalar_kind(&self) -> ComponentValueKind {
+        match self {
+            Self::Bitmask { .. } => ComponentValueKind::Map,
+            _ => self.value_kind(),
+        }
+    }
+
+    /// Sets or clears the domain of a scalar, optionally wrapped in Optional.
+    /// For non-scalars, including bitmasks, Some produces an invalid schema and None preserves the shape.
     #[must_use]
     pub fn with_numeric_domain(
         mut self,
@@ -355,7 +368,7 @@ impl ComponentValueShape {
                 shape => {
                     if domain.is_some() && shape.validate().is_ok() {
                         *shape = Self::Scalar {
-                            kind: shape.value_kind(),
+                            kind: shape.invalid_scalar_kind(),
                             numeric_domain: domain,
                             numeric_interval: None,
                         };
@@ -367,10 +380,8 @@ impl ComponentValueShape {
         self
     }
 
-    /// Adds a validation interval to a scalar, optionally wrapped in Optional.
-    ///
-    /// Applying an interval to another shape produces an invalid schema candidate rather than
-    /// silently ignoring the constraint or propagating it into container children.
+    /// Sets or clears the interval of a scalar, optionally wrapped in Optional.
+    /// For non-scalars, including bitmasks, Some produces an invalid schema and None preserves the shape.
     #[must_use]
     pub fn with_numeric_interval(
         mut self,
@@ -390,7 +401,7 @@ impl ComponentValueShape {
                 shape => {
                     if interval.is_some() && shape.validate().is_ok() {
                         *shape = Self::Scalar {
-                            kind: shape.value_kind(),
+                            kind: shape.invalid_scalar_kind(),
                             numeric_domain: None,
                             numeric_interval: interval,
                         };

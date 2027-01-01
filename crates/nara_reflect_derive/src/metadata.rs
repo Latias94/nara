@@ -163,7 +163,7 @@ impl AttributeValue {
         match self {
             Self::Bool(value) => quote!(#support::ComponentValue::Bool(#value)),
             Self::String(value) => {
-                quote!(#support::ComponentValue::String(::std::string::String::from(#value)))
+                quote!(#support::ComponentValue::String(<::std::string::String as ::core::convert::From<_>>::from(#value)))
             }
             Self::I64(value) => quote!(#support::ComponentValue::I64(#value)),
             Self::U64(value) => quote!(#support::ComponentValue::U64(#value)),
@@ -212,11 +212,25 @@ impl FieldMetadata {
             set_once(&mut self.color_srgb, span, span, "color_srgb")?;
         } else if meta.path.is_ident("step") {
             let step: Expr = meta.value()?.parse()?;
-            if !matches!(
-                initial_scalar_literal(&step),
-                Ok(Lit::Int(_) | Lit::Float(_))
-            ) {
-                return Err(meta.error("step must be a numeric literal"));
+            let (digits, suffix) = match initial_scalar_literal(&step) {
+                Ok(Lit::Int(v)) => (v.base10_digits(), v.suffix()),
+                Ok(Lit::Float(v)) => (v.base10_digits(), v.suffix()),
+                _ => return Err(meta.error("step must be a numeric literal")),
+            };
+            let positive = if suffix == "f32" {
+                digits
+                    .parse::<f32>()
+                    .is_ok_and(|v| v.is_finite() && v > 0.0)
+            } else {
+                digits
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && v > 0.0)
+            };
+            if !positive || matches!(step, Expr::Unary(_)) {
+                return Err(Error::new_spanned(
+                    &step,
+                    "step must be finite and positive",
+                ));
             }
             set_once(&mut self.step, step, span, "step")?;
         } else if meta.path.is_ident("unit") {
@@ -266,7 +280,7 @@ impl FieldMetadata {
         let step = self
             .step
             .as_ref()
-            .map(|step| quote!(.with_step(#support::ComponentFloat::new((#step) as f64)?)));
+            .map(|step| quote!(.with_step(#support::ComponentFloat::new((#step) as ::core::primitive::f64)?)));
         let unit = self.unit.as_ref().map(|unit| quote!(.with_unit(#unit)));
         let tooltip = self
             .tooltip

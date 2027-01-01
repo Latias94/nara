@@ -16,6 +16,13 @@ pub fn cached_schema(
     cache: &'static OnceLock<TypeSchema>,
     build: fn() -> CodecResult<TypeSchema>,
 ) -> CodecResult<Cow<'static, TypeSchema>> {
+    cached_metadata(cache, build)
+}
+
+pub fn cached_metadata<T: Clone>(
+    cache: &'static OnceLock<T>,
+    build: fn() -> CodecResult<T>,
+) -> CodecResult<Cow<'static, T>> {
     // Defaults can reenter this codec. Publish only after construction succeeds.
     if let Some(schema) = cache.get() {
         return Ok(Cow::Borrowed(schema));

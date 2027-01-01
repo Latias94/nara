@@ -64,11 +64,6 @@ pub struct KeyedListReorder {
 /// the same key, duplicate inserts/reorders, self-referencing or deleted anchors, or mutating the
 /// declared key member) fail cleanly without modifying the target value.
 #[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(
-    any(feature = "serde", feature = "postcard"),
-    derive(serde::Deserialize),
-    serde(default)
-)]
 pub struct KeyedListPatch {
     pub remove: BTreeSet<ComponentPropertyKey>,
     pub insert: Vec<KeyedListInsert>,
@@ -77,36 +72,7 @@ pub struct KeyedListPatch {
 }
 
 #[cfg(any(feature = "serde", feature = "postcard"))]
-impl serde::Serialize for KeyedListPatch {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        // Only named fields can be omitted. Postcard reads all four positions in order.
-        let binary = !serializer.is_human_readable();
-        let present = [
-            !self.remove.is_empty(),
-            !self.insert.is_empty(),
-            !self.reorder.is_empty(),
-            !self.patch.is_empty(),
-        ]
-        .map(|used| binary || used);
-        let mut fields = serializer
-            .serialize_struct("KeyedListPatch", present.iter().filter(|&&p| p).count())?;
-        let [remove, insert, reorder, patch] = present;
-        if remove {
-            fields.serialize_field("remove", &self.remove)?;
-        }
-        if insert {
-            fields.serialize_field("insert", &self.insert)?;
-        }
-        if reorder {
-            fields.serialize_field("reorder", &self.reorder)?;
-        }
-        if patch {
-            fields.serialize_field("patch", &self.patch)?;
-        }
-        fields.end()
-    }
-}
+mod wire;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyedListPatchError {
@@ -326,6 +292,24 @@ impl KeyedListPatch {
             .saturating_add(patch_ops)
     }
 
+    fn validate_anchor(
+        &self,
+        key: &ComponentPropertyKey,
+        anchor: &InsertAnchor,
+    ) -> Result<(), KeyedListPatchError> {
+        if let InsertAnchor::Before(target) | InsertAnchor::After(target) = anchor {
+            if target == key {
+                return Err(KeyedListPatchError::SelfReferencingAnchor { key: key.clone() });
+            }
+            if self.remove.contains(target) {
+                return Err(KeyedListPatchError::MissingAnchor {
+                    anchor: target.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically validates and applies this patch to a clone of `current`, verifying the final
     /// list against `shape` before returning.
     pub fn validate_and_apply(
@@ -371,6 +355,7 @@ impl KeyedListPatch {
             if self.remove.contains(&ins_key) {
                 return Err(KeyedListPatchError::ConflictingKeyOperation { key: ins_key });
             }
+            self.validate_anchor(&ins_key, &ins.anchor)?;
             if !seen_inserts.insert(ins_key.clone()) {
                 return Err(KeyedListPatchError::DuplicateInsertKey { key: ins_key });
             }
@@ -389,23 +374,7 @@ impl KeyedListPatch {
                     key: reorder.key.clone(),
                 });
             }
-            match &reorder.anchor {
-                InsertAnchor::Before(anchor) | InsertAnchor::After(anchor)
-                    if anchor == &reorder.key =>
-                {
-                    return Err(KeyedListPatchError::SelfReferencingAnchor {
-                        key: reorder.key.clone(),
-                    });
-                }
-                InsertAnchor::Before(anchor) | InsertAnchor::After(anchor)
-                    if self.remove.contains(anchor) =>
-                {
-                    return Err(KeyedListPatchError::MissingAnchor {
-                        anchor: anchor.clone(),
-                    });
-                }
-                _ => {}
-            }
+            self.validate_anchor(&reorder.key, &reorder.anchor)?;
         }
 
         for (target_key, field_patches) in &self.patch {
@@ -422,11 +391,23 @@ impl KeyedListPatch {
                 }
                 if matches!(
                     field_path.segments().first(),
-                    Some(ComponentFieldPathSegment::Field(name)) if name == &member.name
+                    Some(ComponentFieldPathSegment::Field(name) | ComponentFieldPathSegment::Variant(name))
+                        if name == &member.name
                 ) {
                     return Err(KeyedListPatchError::CannotMutateKeyMember {
                         key: target_key.clone(),
                         member: member.name.clone(),
+                    });
+                }
+                if !matches!(
+                    field_path.segments().first(),
+                    Some(ComponentFieldPathSegment::Field(_))
+                ) {
+                    return Err(KeyedListPatchError::Path {
+                        key: target_key.clone(),
+                        source: ComponentFieldPathError::ExpectedMap {
+                            path: ComponentFieldPath::empty(),
+                        },
                     });
                 }
             }
@@ -571,7 +552,9 @@ pub fn same_set_members(
             .map(|value| SetItemKey::new(item, value.into()))
             .collect::<Option<BTreeSet<_>>>()
     };
-    keys(left).zip(keys(right)).is_some_and(|(a, b)| a == b)
+    keys(left)
+        .zip(keys(right))
+        .is_some_and(|(a, b)| a.len() == left.len() && b.len() == right.len() && a == b)
 }
 
 /// Sets and clears bits. Clearing takes precedence on overlap.
