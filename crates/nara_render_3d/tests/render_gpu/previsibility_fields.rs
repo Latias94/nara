@@ -96,6 +96,9 @@ struct FieldProducer {
 }
 
 impl RenderFeature3d for FieldProducer {
+    fn name(&self) -> &'static str {
+        PRE_VISIBILITY.0
+    }
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor::new(RenderFeature3dStage::PreVisibility)
     }
