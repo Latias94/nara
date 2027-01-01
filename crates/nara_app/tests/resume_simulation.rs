@@ -654,7 +654,10 @@ fn timeline_restore_preserves_host_availability_and_faults() {
     }
     r.fault_reporter()
         .report(RuntimeFault::engine(RuntimeFaultKind::AppFrame, "test"));
-    r.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(
+        r.restore_fixed_timeline(&saved),
+        Err(FixedCheckpointError::RuntimeUnavailable)
+    );
     assert_eq!(r.state(), RuntimeState::Faulted);
     assert_eq!(r.simulation_availability(), SimulationAvailability::Closing);
     r.request_control(RuntimeControl::Stop);
@@ -662,7 +665,10 @@ fn timeline_restore_preserves_host_availability_and_faults() {
         r.drive(Duration::ZERO).unwrap().state(),
         RuntimeState::Stopping
     );
-    r.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(
+        r.restore_fixed_timeline(&saved),
+        Err(FixedCheckpointError::RuntimeUnavailable)
+    );
     assert_eq!(r.state(), RuntimeState::Stopping);
     assert_eq!(r.simulation_availability(), SimulationAvailability::Closing);
 }
@@ -769,8 +775,13 @@ fn timeline_restore_cancels_pause_and_resume_but_keeps_stop() {
         let RuntimeControlRequestResult::Accepted(ticket) = r.request_control(control) else {
             panic!()
         };
-        r.restore_fixed_timeline(&saved).unwrap();
         if control == RuntimeControl::Stop {
+            let generation = *r.world().resource::<FixedRestoreGeneration>();
+            assert_eq!(
+                r.restore_fixed_timeline(&saved),
+                Err(FixedCheckpointError::RuntimeUnavailable)
+            );
+            assert_eq!(*r.world().resource::<FixedRestoreGeneration>(), generation);
             assert_eq!(
                 r.control_status(ticket),
                 Some(RuntimeControlStatus::Pending)
@@ -779,7 +790,17 @@ fn timeline_restore_cancels_pause_and_resume_but_keeps_stop() {
                 r.drive_elapsed(ms(0)).unwrap().state(),
                 RuntimeState::Stopping
             );
+            assert_eq!(
+                r.drive_elapsed(ms(0)).unwrap().state(),
+                RuntimeState::Stopped
+            );
+            assert_eq!(
+                r.restore_fixed_timeline(&saved),
+                Err(FixedCheckpointError::RuntimeUnavailable)
+            );
+            assert_eq!(*r.world().resource::<FixedRestoreGeneration>(), generation);
         } else {
+            r.restore_fixed_timeline(&saved).unwrap();
             assert_eq!(
                 r.control_status(ticket),
                 Some(RuntimeControlStatus::Failed(

@@ -1,5 +1,21 @@
 use super::*;
 
+struct PluginHookGuard<'a>(&'a mut App);
+
+impl<'a> PluginHookGuard<'a> {
+    fn enter(app: &'a mut App, id: PluginId) -> Self {
+        debug_assert!(app.active_plugin_hook.is_none());
+        app.active_plugin_hook = Some(id);
+        Self(app)
+    }
+}
+
+impl Drop for PluginHookGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_plugin_hook = None;
+    }
+}
+
 impl App {
     pub const fn world(&self) -> &World {
         &self.world
@@ -103,6 +119,7 @@ impl App {
         }
         if self.fixed_message_types.insert(message_type) {
             self.world.init_resource::<Messages<M>>();
+            self.fixed_registration_generation += 1;
             self.clear_fixed_messages.push(|world| {
                 if let Some(mut messages) = world.get_resource_mut::<Messages<M>>() {
                     messages.clear();
@@ -282,7 +299,7 @@ impl App {
             if let Err(error) = plugin::run_hook(id, PluginHook::Preflight, || {
                 installed.plugin.preflight(&context)
             }) {
-                if index == 0 && !matches!(error, PluginError::HookPanicked { .. }) {
+                if index == 0 {
                     return Err(error.into());
                 }
                 let error = PluginError::CommittedPreflightRejected {
@@ -294,11 +311,10 @@ impl App {
             let plugin = installed.plugin.clone();
             self.bump_configuration();
             self.plugins.push(installed);
-            self.in_hook = true;
-            self.active_plugin_hook = Some(id);
-            let result = plugin::run_hook(id, PluginHook::Build, || plugin.build(self));
-            self.active_plugin_hook = None;
-            self.in_hook = false;
+            let result = plugin::run_hook(id, PluginHook::Build, || {
+                let guard = PluginHookGuard::enter(self, id);
+                plugin.build(guard.0)
+            });
             if let Err(error) = result {
                 return Err(self.fail_configuration(error).into());
             }
@@ -406,11 +422,10 @@ impl App {
             let installed = &self.plugins[index];
             let plugin = installed.plugin.clone();
             let id = installed.entry.plugin_id();
-            self.in_hook = true;
-            self.active_plugin_hook = Some(id);
-            let result = plugin::run_hook(id, PluginHook::Finish, || plugin.finish(self));
-            self.active_plugin_hook = None;
-            self.in_hook = false;
+            let result = plugin::run_hook(id, PluginHook::Finish, || {
+                let guard = PluginHookGuard::enter(self, id);
+                plugin.finish(guard.0)
+            });
             result?;
         }
         self.execution_profile.validate()?;

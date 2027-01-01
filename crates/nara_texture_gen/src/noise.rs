@@ -163,8 +163,9 @@ impl Worley {
     }
 }
 
-/// One jittered site per cell in [0.2, 0.8]². Search a second ring for F2:
-/// wrapping the hash alone keeps displacement local even at a seam.
+/// One jittered site per cell in [0.2, 0.8]². For distance d to the nearest
+/// cell edge, both this cell and its neighbor across that edge have squared
+/// distances at most (0.8+d)² + (0.8-d)² < (1.2+d)², the outer ring minimum.
 pub fn periodic_worley(
     u: impl Into<f64>,
     v: impl Into<f64>,
@@ -173,9 +174,13 @@ pub fn periodic_worley(
     seed: u32,
 ) -> Worley {
     let (x, y) = (Axis::new(u.into(), period_x), Axis::new(v.into(), period_y));
+    worley_neighborhood::<1>(x, y, seed)
+}
+
+fn worley_neighborhood<const R: i32>(x: Axis, y: Axis, seed: u32) -> Worley {
     let (mut first, mut second, mut cell_id) = (f32::INFINITY, f32::INFINITY, 0);
-    for dy in -2..=2 {
-        for dx in -2..=2 {
+    for dy in -R..=R {
+        for dx in -R..=R {
             let (cx, cy) = (x.index(dx), y.index(dy));
             let px = x.t - dx as f32 - 0.2 - 0.6 * hash_unit(cx, cy, seed);
             let py = y.t - dy as f32 - 0.2 - 0.6 * hash_unit(cx, cy, seed.wrapping_add(2));
@@ -254,6 +259,24 @@ fn extreme_gain_reaches_the_last_permitted_octave() {
                 periodic_ridged_fbm(u, v, config),
                 sign * (1. - n.abs()).powi(2)
             );
+        }
+    }
+}
+
+#[test]
+fn first_ring_matches_full_worley_search_bit_for_bit() {
+    for (px, py) in [(0, 1), (1, 2), (2, 3), (7, 11), (u32::MAX, 31)] {
+        for seed in [0, 1, 42, 0xdead_beef, u32::MAX] {
+            for i in -32..=32 {
+                for j in -32..=32 {
+                    let (u, v) = (f64::from(i) / 32., f64::from(j) / 32.);
+                    let expected =
+                        worley_neighborhood::<2>(Axis::new(u, px), Axis::new(v, py), seed);
+                    let actual = periodic_worley(u, v, px, py, seed);
+                    let bits = |w: Worley| (w.f1.to_bits(), w.f2.to_bits(), w.cell_id);
+                    assert_eq!(bits(actual), bits(expected));
+                }
+            }
         }
     }
 }

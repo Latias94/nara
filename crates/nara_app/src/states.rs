@@ -264,7 +264,7 @@ impl App {
         Ok(())
     }
 
-    /// Register after all sources. Sub-state requests use fixed ticks if any source is fixed.
+    /// Register after all sources. They must share one cadence, which the sub-state inherits.
     pub fn add_sub_state<S: SubStates>(&mut self) -> Result<&mut Self, PluginError> {
         self.register_derived::<S, S::SourceStates>(
             |app| {
@@ -351,6 +351,9 @@ impl App {
             if driver.owns_schedule_type((**label).type_id()) {
                 execution.mark_lifecycle();
             }
+        }
+        if driver.checkpoint.is_some() {
+            self.fixed_registration_generation += 1;
         }
         self.state_drivers.push(driver);
     }

@@ -28,33 +28,44 @@ use thiserror::Error;
 use states::StateCadence;
 use time::FrameDrive;
 
+#[deny(unsafe_code)]
 mod ambiguity;
 pub use ambiguity::{
     ScheduleAmbiguity, ScheduleAmbiguityPolicy, ScheduleHealth, ScheduleInspectionError,
     ScheduleReport, ScheduleSystemInfo,
 };
+#[deny(unsafe_code)]
 mod clocks;
+#[deny(unsafe_code)]
 mod configuration;
+#[deny(unsafe_code)]
 mod pause;
 pub use pause::*;
 
 #[cfg(feature = "telemetry")]
 pub use profiling::RuntimeTelemetry;
 
+#[deny(unsafe_code)]
 mod confirmed_effects;
 pub use confirmed_effects::*;
 #[cfg(feature = "diagnostics")]
+#[deny(unsafe_code)]
 pub mod diagnostics;
 #[cfg(feature = "diagnostics")]
 pub use diagnostics::{DiagnosticCorrelation, DiagnosticCorrelator};
 #[cfg(feature = "diagnostics")]
 pub use nara_core::diagnostics::*;
+#[deny(unsafe_code)]
 mod drive;
+#[deny(unsafe_code)]
 mod lifecycle_bridge;
 pub use lifecycle_bridge::*;
 mod execution;
+#[deny(unsafe_code)]
 mod failure_metadata;
+#[deny(unsafe_code)]
 mod fixed_checkpoint;
+#[deny(unsafe_code)]
 mod fixed_hooks;
 pub use fixed_hooks::{
     AssetDigestKey, CheckpointRegistrationError, DescriptorKind, FixedBytes,
@@ -62,17 +73,26 @@ pub use fixed_hooks::{
     FixedDigestError, FixedResourceCheckpoint, FixedResourceRestore, FixedRestore,
     FixedRestorePhase, FixedRestorePreflight, capture_fixed_components_with_related,
 };
+#[deny(unsafe_code)]
 mod plugin;
+#[deny(unsafe_code)]
 pub mod presentation_cue;
 pub use presentation_cue::*;
+#[deny(unsafe_code)]
 pub mod profiling;
+#[deny(unsafe_code)]
 mod runtime;
+#[deny(unsafe_code)]
 mod scaled_time;
+#[deny(unsafe_code)]
 mod states;
 #[cfg(feature = "tasks")]
+#[deny(unsafe_code)]
 pub mod tasks;
 #[cfg(all(feature = "parallel-executor", not(feature = "tasks")))]
+#[deny(unsafe_code)]
 mod tasks;
+#[deny(unsafe_code)]
 mod time;
 
 pub use clocks::{
@@ -496,9 +516,11 @@ pub struct App {
     reporter: RuntimeFaultReporter,
     app_id: nara_ecs::bevy_ecs::world::WorldId,
     config_generation: u64,
+    // Only changes to the set of captured or cleared slots invalidate snapshots.
+    // Configuration edits also include ordinary world borrows and startup.
+    fixed_registration_generation: u64,
     generation: Option<RuntimeGeneration>,
     configuration_error: Option<PluginError>,
-    in_hook: bool,
     active_plugin_hook: Option<PluginId>,
     execution_profile: ExecutionProfile,
     runner: Option<Runner>,
@@ -649,9 +671,9 @@ impl App {
             reporter,
             app_id: world.id(),
             config_generation: 0,
+            fixed_registration_generation: 0,
             generation: None,
             configuration_error: None,
-            in_hook: false,
             active_plugin_hook: None,
             execution_profile: ExecutionProfile::Serial,
             runner: None,

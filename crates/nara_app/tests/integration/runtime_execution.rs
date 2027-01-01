@@ -506,3 +506,94 @@ fn unpausing_through_a_command_settles_only_the_previous_interval_as_paused() {
     assert_eq!(active.frame().unwrap().status.fixed_steps, 1);
     runtime.finish().unwrap();
 }
+
+#[cfg(all(feature = "parallel-executor", not(target_arch = "wasm32")))]
+#[test]
+fn parallel_errors_from_preinitialized_graphs_and_compiled_schedules_are_managed() {
+    use nara_ecs::bevy_ecs::schedule::{Schedule, Schedules};
+    for compiled in [false, true] {
+        let mut app = App::new();
+        app.set_execution_profile(ExecutionProfile::Parallel)
+            .unwrap();
+        app.init_resource::<Calls>().unwrap();
+        let world = app.world_mut().unwrap();
+        let mut schedule = Schedule::new(CoreStage::Update);
+        schedule.add_systems((|_: Res<Calls>| fail(), mark("after error")).chain());
+        if compiled {
+            schedule.initialize(world).unwrap();
+        } else {
+            schedule.graph_mut().initialize(world);
+        }
+        world.resource_mut::<Schedules>().insert(schedule);
+        let error = app.update_with_delta(Duration::ZERO).unwrap_err();
+        assert_eq!(error.runtime_fault_detail(), Some(detail()));
+        assert_eq!(
+            app.world()
+                .resource::<RuntimeFaultReporter>()
+                .fault()
+                .unwrap()
+                .kind(),
+            RuntimeFaultKind::System
+        );
+        assert!(app.world().resource::<Calls>().0.is_empty());
+    }
+}
+
+#[test]
+fn raw_observer_binds_its_owner_even_outside_a_schedule() {
+    use nara_ecs::bevy_ecs::observer::Observer;
+    let mut app = App::new();
+    app.add_observer(Observer::new(|_: On<FaultEvent>| fail()))
+        .unwrap();
+    app.initialize_simulation().unwrap();
+    let mut other = RuntimeInstance::start(App::new()).unwrap();
+    other
+        .with_driver_scope(|_| app.world_mut().unwrap().trigger(FaultEvent))
+        .unwrap();
+    assert!(other.fault().is_none());
+    let fault = app
+        .world()
+        .resource::<RuntimeFaultReporter>()
+        .fault()
+        .unwrap();
+    assert_eq!(fault.kind(), RuntimeFaultKind::Observer);
+    assert_eq!(fault.detail(), Some(detail()));
+}
+
+#[test]
+fn simulation_cleanup_preserves_the_inner_error_and_removes_the_marker() {
+    let mut app = App::new();
+    app.on_fixed_commit(|world| {
+        world.remove_resource::<FixedTime>();
+        world.remove_resource::<AppExitRequests>();
+    });
+    app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+        .unwrap_err();
+    let fault = app
+        .world()
+        .resource::<RuntimeFaultReporter>()
+        .fault()
+        .unwrap();
+    assert_eq!(
+        fault.app_error(),
+        Some(&nara_app::AppRunError::Time {
+            error: nara_app::TimeFrameError::MissingResource {
+                resource: std::any::type_name::<AppExitRequests>(),
+            },
+        })
+    );
+    assert!(!app.world().contains_resource::<nara_app::FixedSimulation>());
+}
+
+#[test]
+fn panic_in_commit_removes_simulation_marker() {
+    let mut app = App::new();
+    app.on_fixed_commit(|_| panic!("commit failed"));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+        ))
+        .is_err()
+    );
+    assert!(!app.world().contains_resource::<nara_app::FixedSimulation>());
+}
