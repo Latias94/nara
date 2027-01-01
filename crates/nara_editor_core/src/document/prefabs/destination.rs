@@ -137,16 +137,37 @@ impl<'a> Destination<'a> {
         path: &ComponentFieldPath,
         value: &ComponentValue,
     ) -> Result<(), EditorError> {
-        if collider::is_collider(self.schema.id()) {
-            for (name, companion) in
-                collider::companions(self.current()?, self.schema.id(), path, value)?
-            {
-                let other = ComponentFieldPath::from_fields([name]);
-                check_editable_field(self.schema, &other)?;
-                self.write_field(&other, &companion)?;
-            }
+        let schema = self.schema;
+        if !collider::is_collider(schema.id()) {
+            return self.write_field(path, value);
         }
-        self.write_field(path, value)
+        let current = self.current()?;
+        let companions = collider::companions(current, schema.id(), path, value)?;
+        if companions.is_empty() {
+            return self.write_field(path, value);
+        }
+        // A shape and its companion fields form one candidate. Validating either
+        // against the old shape in isolation can reject a legal transition.
+        let mut changed = current.clone();
+        for (name, companion) in &companions {
+            let other = ComponentFieldPath::from_fields([*name]);
+            check_editable_field(schema, &other)?;
+            changed.set_path_with_schema(&other, companion.clone(), schema)?;
+        }
+        changed.set_path_with_schema(path, value.clone(), schema)?;
+        validate_change(schema, current, &changed)?;
+        if let Storage::Records(_, records) = &mut self.storage {
+            self.context.scope.remap_in_place(&mut changed)?;
+            records.insert(
+                schema.id().clone(),
+                SceneComponent::known(schema.version(), changed),
+            );
+            return Ok(());
+        }
+        for (name, companion) in companions {
+            self.store(&ComponentFieldPath::from_fields([name]), &companion, None)?;
+        }
+        self.store(path, value, None)
     }
 
     pub(in crate::document) fn patch_list(
@@ -179,9 +200,7 @@ impl<'a> Destination<'a> {
         }
         let mut changed = current.clone();
         changed.set_path_with_schema(&canonical, value.clone(), schema)?;
-        check_read_only_fields(schema, current, &changed)?;
-        validate_component_value(schema, &changed)?;
-        crate::document::edits::validate_compact_assets(schema, &changed)?;
+        validate_change(schema, current, &changed)?;
         self.store(&canonical, value, None)
     }
 
@@ -237,13 +256,15 @@ pub(in crate::document) fn set_component(
     let expanded = projection(scene, prefabs, registry, previous, entity)?;
     let mut destination =
         Destination::resolve(scene, registry, expanded.as_deref(), entity, schema)?;
-    if let Storage::Records(_, records) = &mut destination.storage
-        && matches!(destination.context.scope, OverrideScope::Document)
-    {
+    if let Storage::Records(_, records) = &mut destination.storage {
+        let candidate = destination.context.scope.remap(replacement)?;
         if let Some(current) = records.get(component) {
-            check_read_only_fields(schema, known(component, current, schema)?, replacement)?;
+            validate_change(schema, known(component, current, schema)?, &candidate)?;
         }
-        records.insert(component.clone(), record.clone());
+        records.insert(
+            component.clone(),
+            SceneComponent::known(record.version(), candidate.into_owned()),
+        );
         return Ok(());
     }
     let target = destination
@@ -256,7 +277,7 @@ pub(in crate::document) fn set_component(
             if let Ok(value) = replacement.get_path(field.path())
                 && from.get_path(field.path()).ok() != Some(value)
             {
-                if destination.in_variant {
+                if destination.in_variant && !collider::is_collider(component) {
                     destination.write_field(field.path(), value)?;
                 } else {
                     destination.store(field.path(), value, None)?;
@@ -361,11 +382,19 @@ pub(super) fn set_record_field(
     let current = known(component, record, schema)?;
     let mut replacement = current.clone();
     replacement.set_path_with_schema(path, value.clone(), schema)?;
-    check_read_only_fields(schema, current, &replacement)?;
-    validate_component_value(schema, &replacement)?;
-    crate::document::edits::validate_compact_assets(schema, &replacement)?;
+    validate_change(schema, current, &replacement)?;
     *record = SceneComponent::known(record.version(), replacement);
     Ok(())
+}
+
+fn validate_change(
+    schema: &ComponentSchema,
+    original: &ComponentValue,
+    next: &ComponentValue,
+) -> Result<(), EditorError> {
+    check_read_only_fields(schema, original, next)?;
+    validate_component_value(schema, next)?;
+    crate::document::edits::validate_compact_assets(schema, next)
 }
 
 fn check_read_only_fields(

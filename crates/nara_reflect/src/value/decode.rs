@@ -11,56 +11,82 @@ use crate::{ComponentShapeError, ComponentShapeErrorKind, schema::ShapeBudget};
 
 /// A shared decoding budget for the nodes, payload bytes, and depth of one dynamic value tree.
 /// Use a fresh budget for each dynamic field and pass it through every recursively decoded node.
-pub struct ComponentValueDecodeBudget(Option<ShapeBudget>);
-
-impl Default for ComponentValueDecodeBudget {
-    fn default() -> Self {
-        Self(Some(ShapeBudget::default()))
-    }
+#[derive(Default)]
+pub struct ComponentValueDecodeBudget {
+    usage: ShapeBudget,
+    standalone: bool,
 }
 
 impl ComponentValueDecodeBudget {
-    pub(super) const fn unbounded() -> Self {
-        Self(None)
+    // Standalone wire values allow 64 levels. Schema fields retain their stricter
+    // field-relative depth limit. Both paths charge every node and payload byte.
+    pub(super) fn standalone() -> Self {
+        Self {
+            standalone: true,
+            ..Self::default()
+        }
     }
 
     /// Accounts for a node at its field-relative depth before decoding its contents.
     pub fn begin_node<E: de::Error>(&mut self, depth: usize, bytes: usize) -> Result<(), E> {
-        if let Some(budget) = &mut self.0 {
-            budget.add_node(depth, bytes).map_err(budget_error)?;
-        }
-        Ok(())
+        self.check_depth(depth)?;
+        self.usage.charge_node(bytes).map_err(budget_error)
     }
 
     /// Checks a container's depth even when its representation uses a tagged payload.
-    #[cfg(feature = "serde")]
     pub fn check_depth<E: de::Error>(&self, depth: usize) -> Result<(), E> {
-        if self.0.is_some() {
-            ShapeBudget::check_depth(depth).map_err(budget_error)?;
+        if !self.standalone {
+            return ShapeBudget::check_depth(depth).map_err(budget_error);
+        }
+        if depth >= 64 {
+            return Err(budget_error(ComponentShapeErrorKind::DepthLimit));
         }
         Ok(())
     }
 
     /// Checks the advertised minimum number of children before allocating a collection.
     pub fn check_children<E: de::Error>(&self, count: Option<usize>) -> Result<(), E> {
-        if let (Some(budget), Some(count)) = (&self.0, count) {
-            budget.check_nodes(count).map_err(budget_error)?;
+        if let Some(count) = count {
+            self.usage.check_nodes(count).map_err(budget_error)?;
         }
         Ok(())
+    }
+
+    // Only standalone tagged lists can carry runtime primitive vectors. Dynamic schema
+    // fields and all structural nodes retain the ordinary shared node limit.
+    pub(super) fn check_list<E: de::Error>(&self, count: Option<usize>) -> Result<(), E> {
+        if !self.standalone {
+            return self.check_children(count);
+        }
+        if let Some(count) = count {
+            check_wire_bytes(list_bytes(count)).map_err(E::custom)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_item<E: de::Error>(&mut self, value: &ComponentValue) -> Result<(), E> {
+        if !self.standalone {
+            return Ok(());
+        }
+        let payload = match value {
+            ComponentValue::Bool(_)
+            | ComponentValue::U64(_)
+            | ComponentValue::I64(_)
+            | ComponentValue::F64(_) => 8,
+            ComponentValue::AssetReference(_) | ComponentValue::EntityReference(_) => 16,
+            _ => return Ok(()),
+        };
+        self.usage
+            .account_scalar_slot(payload)
+            .map_err(budget_error)
     }
 
     pub(super) fn check_bytes<E: de::Error>(&self, bytes: usize) -> Result<(), E> {
-        if let Some(budget) = &self.0 {
-            budget.check_bytes(bytes).map_err(budget_error)?;
-        }
-        Ok(())
+        self.usage.check_bytes(bytes).map_err(budget_error)
     }
 
     pub(super) fn add_bytes<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
-        if let Some(budget) = &mut self.0 {
-            budget.add_bytes(bytes).map_err(budget_error)?;
-        }
-        Ok(())
+        self.usage.add_bytes(bytes).map_err(budget_error)
     }
 
     /// Decodes a string map key and charges its length before copying it into the tree.
@@ -99,6 +125,23 @@ impl ComponentValueDecodeBudget {
             "enable the postcard feature for binary component values",
         ))
     }
+}
+
+// A tagged list has an eight-byte container charge in both codecs. Primitive
+// elements occupy full ComponentValue slots, even when the wire uses varints.
+pub(super) fn list_bytes(count: usize) -> usize {
+    count
+        .saturating_mul(size_of::<ComponentValue>())
+        .saturating_add(8)
+}
+
+pub(super) fn check_wire_bytes(bytes: usize) -> Result<(), ComponentShapeError> {
+    ShapeBudget::default()
+        .check_bytes(bytes)
+        .map_err(|kind| ComponentShapeError {
+            path: Default::default(),
+            kind,
+        })
 }
 
 pub(super) fn budget_error<E: de::Error>(kind: ComponentShapeErrorKind) -> E {

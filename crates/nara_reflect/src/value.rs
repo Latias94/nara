@@ -126,6 +126,16 @@ impl TryFrom<f64> for ComponentValue {
 #[cfg(any(feature = "serde", feature = "postcard"))]
 impl serde::Serialize for ComponentValue {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes = match self {
+            Self::List(items) => decode::list_bytes(items.len()),
+            Self::PackedU16(items) => std::mem::size_of_val(items.as_slice()),
+            Self::PackedU32(items) => std::mem::size_of_val(items.as_slice()),
+            Self::PackedI32(items) => std::mem::size_of_val(items.as_slice()),
+            Self::PackedF32(items) => std::mem::size_of_val(items.as_slice()),
+            Self::Bytes(items) => items.len(),
+            _ => 0,
+        };
+        decode::check_wire_bytes(bytes).map_err(serde::ser::Error::custom)?;
         if serializer.is_human_readable() {
             #[cfg(feature = "serde")]
             return wire::serialize(self, serializer);
@@ -146,20 +156,7 @@ impl serde::Serialize for ComponentValue {
 #[cfg(any(feature = "serde", feature = "postcard"))]
 impl<'de> serde::Deserialize<'de> for ComponentValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            #[cfg(feature = "serde")]
-            return wire::deserialize(deserializer);
-            #[cfg(not(feature = "serde"))]
-            return Err(serde::de::Error::custom(
-                "enable the serde feature for human-readable component values",
-            ));
-        }
-        #[cfg(feature = "postcard")]
-        return binary_wire::deserialize(deserializer);
-        #[cfg(not(feature = "postcard"))]
-        Err(serde::de::Error::custom(
-            "enable the postcard feature for binary component values",
-        ))
+        ComponentValueDecodeBudget::standalone().deserialize_tagged(deserializer, 0)
     }
 }
 
@@ -532,6 +529,7 @@ impl ComponentValue {
         shape: &ComponentValueShape,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
         self.resolve_segments_with_shape(path.segments(), Some(shape), false, false, None)
+            .map(|(path, _)| path)
     }
 
     /// Resolves a mutation path against a known root `shape`, allowing missing leaf map/optional
@@ -542,6 +540,7 @@ impl ComponentValue {
         shape: &ComponentValueShape,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
         self.resolve_segments_with_shape(path.segments(), Some(shape), true, true, None)
+            .map(|(path, _)| path)
     }
 
     /// Canonicalizes any `Index` segments targeting a declared `KeyedList` in `schema` into
@@ -733,7 +732,7 @@ impl ComponentValue {
             return Ok(path.clone());
         }
         let current = self.get_path_segments(prefix)?;
-        let tail = current.resolve_segments_with_shape(
+        let (tail, _) = current.resolve_segments_with_shape(
             &segments[prefix_len..],
             shape,
             allow_missing_leaf_field,
@@ -745,14 +744,15 @@ impl ComponentValue {
         Ok(ComponentFieldPath::new(out))
     }
 
-    fn resolve_segments_with_shape(
+    fn resolve_segments_with_shape<'a>(
         &self,
         segments: &[ComponentFieldPathSegment],
-        root_shape: Option<&ComponentValueShape>,
+        root_shape: Option<&'a ComponentValueShape>,
         allow_missing_leaf_field: bool,
         forbid_key_member_mutation: bool,
         mut indexes: Option<&mut NestedIndexes>,
-    ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
+    ) -> Result<(ComponentFieldPath, Option<&'a ComponentValueShape>), ComponentFieldPathError>
+    {
         let mut current = self;
         let mut current_shape = root_shape;
         let mut out = Vec::with_capacity(segments.len());
@@ -783,6 +783,7 @@ impl ComponentValue {
                         current_shape = step_field_shape(current_shape, field);
                         out.push(segment.clone());
                     } else if is_last && allow_missing_leaf_field {
+                        current_shape = step_field_shape(current_shape, field);
                         out.push(segment.clone());
                         break;
                     } else {
@@ -800,6 +801,7 @@ impl ComponentValue {
                 ComponentFieldPathSegment::Index(index) => {
                     if is_last && current.packed_len().is_some() {
                         packed_index(&child_path(), *index, current.packed_len().unwrap())?;
+                        current_shape = None;
                         out.push(segment.clone());
                         break;
                     }
@@ -863,7 +865,7 @@ impl ComponentValue {
                 }
             }
         }
-        Ok(ComponentFieldPath::new(out))
+        Ok((ComponentFieldPath::new(out), current_shape))
     }
 
     fn get_path_mut_segments(
@@ -1185,13 +1187,14 @@ impl NestedIndexes {
             .copied()
     }
 
-    pub(crate) fn resolve_write(
+    pub(crate) fn resolve_write<'a>(
         &mut self,
         target: &ComponentValue,
         path: &ComponentFieldPath,
-        shape: &ComponentValueShape,
-    ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
-        let resolved = target.resolve_segments_with_shape(
+        shape: &'a ComponentValueShape,
+    ) -> Result<(ComponentFieldPath, Option<&'a ComponentValueShape>), ComponentFieldPathError>
+    {
+        let (resolved, leaf) = target.resolve_segments_with_shape(
             path.segments(),
             Some(shape),
             true,
@@ -1199,7 +1202,7 @@ impl NestedIndexes {
             Some(self),
         )?;
         self.invalidate(resolved.segments());
-        Ok(resolved)
+        Ok((resolved, leaf))
     }
 
     fn invalidate(&mut self, path: &[ComponentFieldPathSegment]) {

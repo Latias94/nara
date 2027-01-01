@@ -445,6 +445,149 @@ fn equal_fixed_timelines_have_equal_digests_despite_display_debt_and_rounding() 
 struct UnhandledSolver;
 
 #[test]
+fn duplicate_confirmation_cannot_consume_an_identical_new_message() {
+    let mut app = app_with_input();
+    app.add_rollback_message::<Move>().unwrap();
+    let mut session = session(app);
+    let sim = &mut session.sim;
+    sim.register_message::<Move>(1, "move").unwrap();
+    let frame = reelback_core::BeforeFrame(0);
+    sim.queue_fixed_message(Move(7)).unwrap();
+    let first = sim.local_frame(Default::default()).unwrap();
+    assert!(sim.commit_local_at(&first, REMOTE, frame).is_err());
+    assert!(
+        sim.commit_local_at(&first, LOCAL, reelback_core::BeforeFrame(1))
+            .is_err()
+    );
+    sim.commit_local_at(&first, LOCAL, frame).unwrap();
+    sim.queue_fixed_message(Move(7)).unwrap();
+    assert!(sim.commit_local_at(&first, LOCAL, frame).is_err());
+    let second = sim.local_frame(Default::default()).unwrap();
+    assert_eq!(first, second);
+    assert!(sim.commit_local_at(&first, LOCAL, frame).is_err());
+    sim.commit_local_at(&second, LOCAL, frame).unwrap();
+    assert!(
+        sim.local_frame(Default::default())
+            .unwrap()
+            .host_messages
+            .is_empty()
+    );
+}
+
+#[test]
+fn gate_rejecting_published_messages_restores_the_buffer_before_retry() {
+    #[derive(Resource)]
+    struct Closed;
+    let mut app = app_with_input();
+    app.add_rollback_message::<Move>().unwrap();
+    app.add_fixed_tick_gate(|w| {
+        !w.contains_resource::<Closed>() || w.resource::<nara_ecs::Messages<Move>>().is_empty()
+    });
+    let mut session = session(app);
+    let sim = &mut session.sim;
+    sim.register_message::<Move>(1, "move").unwrap();
+    sim.queue_fixed_message(Move(7)).unwrap();
+    let inputs = [sim.local_frame(Default::default()).unwrap()];
+    let frame = reelback_core::BeforeFrame(0);
+    sim.runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .insert_resource(Closed);
+    assert!(matches!(
+        sim.step_standalone(frame, &inputs),
+        Err(NetError::FixedTickBlocked)
+    ));
+    let world = sim.runner_mut().app_mut().world_mut().unwrap();
+    assert!(world.resource::<nara_ecs::Messages<Move>>().is_empty());
+    world.remove_resource::<Closed>();
+    sim.step_standalone(frame, &inputs).unwrap();
+    assert!(matches!(
+        sim.runner()
+            .app()
+            .world()
+            .resource::<FixedEventLog<Move>>()
+            .at(1),
+        [Move(7)]
+    ));
+}
+
+#[test]
+fn rejected_override_preserves_message_generations_order_and_ids() {
+    use nara_ecs::Messages;
+    let mut app = app_with_input();
+    app.add_rollback_message::<Move>().unwrap();
+    app.add_fixed_tick_gate(|w| !w.contains_resource::<nara_input::FixedInputOverride>());
+    let mut session = session(app);
+    let sim = &mut session.sim;
+    sim.register_message::<Move>(1, "move").unwrap();
+    let mut messages = sim
+        .runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Messages<Move>>();
+    messages.write(Move(0));
+    messages.clear();
+    messages.write(Move(1));
+    messages.update();
+    messages.write_batch([Move(2), Move(3)]);
+    let mut cursor = messages.get_cursor_current();
+    sim.queue_fixed_message(Move(7)).unwrap();
+    sim.queue_fixed_message(Move(8)).unwrap();
+    let inputs = [sim.local_frame(Default::default()).unwrap()];
+    assert!(matches!(
+        sim.step_standalone(reelback_core::BeforeFrame(0), &inputs),
+        Err(NetError::FixedTickBlocked)
+    ));
+    let messages = sim.runner().app().world().resource::<Messages<Move>>();
+    assert_eq!(messages.oldest_message_count(), 1);
+    assert_eq!(
+        messages
+            .get_cursor()
+            .read(messages)
+            .map(|m| m.0)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        messages
+            .iter_current_update_messages()
+            .map(|m| m.0)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    assert_eq!(cursor.read(messages).count(), 0);
+}
+
+#[test]
+fn failed_checkpoint_admission_does_not_publish_fixed_messages_before_retry() {
+    let mut app = app_with_input();
+    app.add_rollback_message::<Move>().unwrap();
+    let mut session = session(app);
+    let sim = &mut session.sim;
+    sim.register_message::<Move>(1, "move").unwrap();
+    sim.queue_fixed_message(Move(7)).unwrap();
+    let inputs = [sim.local_frame(Default::default()).unwrap()];
+    let frame = reelback_core::BeforeFrame(0);
+    sim.runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .insert_resource(UnhandledSolver);
+    assert!(matches!(
+        sim.step_standalone(frame, &inputs),
+        Err(NetError::UnsupportedRollbackResource(_))
+    ));
+    let world = sim.runner_mut().app_mut().world_mut().unwrap();
+    assert!(world.resource::<nara_ecs::Messages<Move>>().is_empty());
+    world.remove_resource::<UnhandledSolver>();
+    sim.step_standalone(frame, &inputs).unwrap();
+    let log = sim.runner().app().world().resource::<FixedEventLog<Move>>();
+    assert!(matches!(log.at(1), [Move(7)]));
+}
+
+#[test]
 fn runner_refuses_an_installed_solver_without_a_checkpoint_hook() {
     let mut app = app_with_input();
     let world = app.world_mut().unwrap();

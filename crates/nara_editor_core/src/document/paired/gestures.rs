@@ -184,7 +184,7 @@ impl DocumentWorkspace {
                         &session.document.scene
                     },
                     session.asset_id,
-                    &session.registry,
+                    session.registry.draft_catalog(),
                     |requested| {
                         if requested == asset {
                             Some(&updated)

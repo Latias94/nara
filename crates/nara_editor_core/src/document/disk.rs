@@ -475,9 +475,12 @@ impl EditorSession {
         let scene = changed_scene.unwrap_or(&self.document.scene);
         let mut library = self.prefabs.clone();
         library.extend(replacements);
+        if let Some(saved) = reload.scene().or(self.document.saved_scene.as_deref()) {
+            prefabs::expand_strict(saved, self.asset_id, &library, &self.registry)?;
+        }
         let changed = changed_scene.is_some() || self.prefabs != library;
         if changed {
-            let expanded = prefabs::expand(scene, &library, &self.registry)?;
+            let expanded = prefabs::expand_preview(scene, &library, &self.registry)?;
             let history = match changed_scene {
                 Some(scene) => self.disk_history(scene)?,
                 None => self.history.clone(),
@@ -694,6 +697,12 @@ impl EditorSession {
 
     pub(crate) fn stage_new_admitted(&self, path: &Path) -> Result<StagedDocument, EditorError> {
         self.require_idle()?;
+        prefabs::expand_strict(
+            &self.document.scene,
+            self.asset_id,
+            &self.prefabs,
+            &self.registry,
+        )?;
         stage_document(
             &self.document.scene,
             path,
@@ -780,7 +789,7 @@ fn validate_reload_history(
     let (undo, redo) = history.entries.split_at(history.cursor);
     let validate = |scene: &SceneDocument| -> Result<(), EditorError> {
         scene.validate()?;
-        prefabs::expand(scene, library, registry)?;
+        prefabs::expand_preview(scene, library, registry)?;
         Ok(())
     };
     let history_error = |error| EditorError::ReloadHistoryConflict(Box::new(error));

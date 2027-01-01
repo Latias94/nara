@@ -220,9 +220,13 @@ pub struct QuantizedHostMessage {
     pub payload: Vec<u8>,
 }
 
+/// Unique identity shared by clones of a locally frozen message batch.
+#[derive(Clone, Debug)]
+pub struct LocalMessageReceipt(pub(crate) std::sync::Arc<()>);
+
 /// Orphan-rule-safe deterministic wire input bundle for one player (supporting one or more local
 /// seats, ordered host fixed messages, and replay buffer-clear decisions bound to a single frame).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct QuantizedInputFrame {
     pub layout_version: u16,
     pub held: Vec<QuantizedHeldAction>,
@@ -232,7 +236,25 @@ pub struct QuantizedInputFrame {
     pub buffer_discards: Vec<u32>,
     pub replay_buffer_clear: bool,
     pub host_messages: Vec<QuantizedHostMessage>,
+    /// Local receipt for a frozen queue prefix. Excluded from prediction, equality and wire data.
+    pub receipt: Option<LocalMessageReceipt>,
 }
+
+// Reelback compares deterministic input, including after a wire round trip.
+impl PartialEq for QuantizedInputFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout_version == other.layout_version
+            && self.held == other.held
+            && self.continuous == other.continuous
+            && self.edges == other.edges
+            && self.progress == other.progress
+            && self.buffer_discards == other.buffer_discards
+            && self.replay_buffer_clear == other.replay_buffer_clear
+            && self.host_messages == other.host_messages
+    }
+}
+
+impl Eq for QuantizedInputFrame {}
 
 impl Default for QuantizedInputFrame {
     fn default() -> Self {
@@ -245,6 +267,7 @@ impl Default for QuantizedInputFrame {
             buffer_discards: Vec::new(),
             replay_buffer_clear: false,
             host_messages: Vec::new(),
+            receipt: None,
         }
     }
 }
@@ -269,6 +292,11 @@ pub trait NetworkInput: Clone + PartialEq + Default + InputCodec + Send + Sync +
     }
     fn host_messages(&self) -> &[QuantizedHostMessage] {
         &[]
+    }
+    /// Match a local submission to its frozen queue prefix. Only inputs frozen by
+    /// the simulation can acknowledge pending host messages.
+    fn same_local_sample(&self, other: &Self) -> bool {
+        self.host_messages().is_empty() && self == other
     }
     /// Optional frame-bound `replay_buffer_clear` override.
     fn replay_buffer_clear(&self) -> Option<bool> {
@@ -299,6 +327,52 @@ pub(crate) fn validate_arena_actions(
     Ok(())
 }
 
+#[derive(Default)]
+struct FrameCapacity {
+    held: usize,
+    continuous: usize,
+    edges: usize,
+    progress: usize,
+    discards: usize,
+}
+
+impl FrameCapacity {
+    fn include(&mut self, input: &QuantizedInputFrame, predicted: bool) -> Result<(), NetError> {
+        fn add(total: &mut usize, count: usize, limit: usize) -> Result<(), NetError> {
+            *total = total
+                .checked_add(count)
+                .filter(|&n| n <= limit)
+                .ok_or(nara_input::RecordedActionsError::InvalidSnapshot)?;
+            Ok(())
+        }
+        let continuous = input.continuous.as_ref().unwrap_or(&input.held).len();
+        add(
+            &mut self.held,
+            if predicted {
+                continuous
+            } else {
+                input.held.len()
+            },
+            MAX_FIXED_HELD_ACTIONS,
+        )?;
+        add(&mut self.continuous, continuous, MAX_FIXED_HELD_ACTIONS)?;
+        add(
+            &mut self.progress,
+            input.progress.len(),
+            MAX_FIXED_HELD_ACTIONS,
+        )?;
+        if !predicted {
+            add(&mut self.edges, input.edges.len(), MAX_FIXED_EDGES)?;
+            add(
+                &mut self.discards,
+                input.buffer_discards.len(),
+                MAX_SEAT_ACTION_MAPS,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl QuantizedInputFrame {
     /// Quantizes a validated [`RecordedActions`] snapshot into canonical wire form.
     pub fn from_recorded_actions(
@@ -323,28 +397,15 @@ impl QuantizedInputFrame {
                 });
             }
         }
-        let mut held = Vec::with_capacity(actions.held().len());
-        for (seat, action, context, value) in actions.held() {
-            held.push(QuantizedHeldAction {
-                seat: seat.get(),
-                action: action.as_str().to_owned(),
-                context: context.as_str().to_owned(),
-                value: QuantizedActionValue::from_action_value(*value)?,
-            });
-        }
-        held.sort();
-
-        let mut continuous_vec = Vec::with_capacity(actions.continuous().len());
-        for (seat, action, context, value) in actions.continuous() {
-            continuous_vec.push(QuantizedHeldAction {
-                seat: seat.get(),
-                action: action.as_str().to_owned(),
-                context: context.as_str().to_owned(),
-                value: QuantizedActionValue::from_action_value(*value)?,
-            });
-        }
-        continuous_vec.sort();
-        let continuous = (continuous_vec != held).then_some(continuous_vec);
+        let held = quantize_held(actions.held())?;
+        // RecordedActions aliases held when prediction needs no separate baseline.
+        // Distinct floats can still collapse to the same lattice point.
+        let continuous = if std::ptr::eq(actions.continuous(), actions.held()) {
+            None
+        } else {
+            let baseline = quantize_held(actions.continuous())?;
+            (baseline != held).then_some(baseline)
+        };
 
         let mut edges = Vec::with_capacity(actions.edges().len());
         for edge in actions.edges() {
@@ -366,12 +427,10 @@ impl QuantizedInputFrame {
                 progress: quantize_progress(*fraction)?,
             });
         }
-        progress.sort();
+        progress.sort_unstable();
 
-        let mut buffer_discards: Vec<u32> =
-            actions.buffer_discards().iter().map(|s| s.get()).collect();
-        buffer_discards.sort_unstable();
-        buffer_discards.dedup();
+        // validate() already requires strictly increasing discard seats.
+        let buffer_discards = actions.buffer_discards().iter().map(|s| s.get()).collect();
 
         let frame = Self {
             layout_version: QUANTIZED_INPUT_LAYOUT_VERSION,
@@ -382,6 +441,7 @@ impl QuantizedInputFrame {
             buffer_discards,
             replay_buffer_clear,
             host_messages,
+            receipt: None,
         };
         frame.validate()?;
         Ok(frame)
@@ -447,18 +507,29 @@ impl QuantizedInputFrame {
 
     /// Merges multiple disjoint player frames into one deterministic [`RecordedActions`] snapshot.
     pub fn merge_to_recorded_actions(frames: &[Self]) -> Result<RecordedActions, NetError> {
-        let mut by_seat: BTreeMap<InputSeatId, RecordedActions> = BTreeMap::new();
+        let mut capacity = FrameCapacity::default();
         for frame in frames {
-            let decoded = frame.to_recorded_actions()?;
-            for (seat, seat_actions) in decoded.split_by_seat() {
-                if by_seat.insert(seat, seat_actions).is_some() {
-                    return Err(NetError::InvalidConfig(
-                        "duplicate input seat across player frames",
-                    ));
-                }
-            }
+            capacity.include(frame, false)?;
+        }
+        let mut by_seat = BTreeMap::new();
+        for frame in frames {
+            frame.collect_seats(&mut by_seat)?;
         }
         Ok(RecordedActions::merge_seats(by_seat)?)
+    }
+
+    fn collect_seats(
+        &self,
+        by_seat: &mut BTreeMap<InputSeatId, RecordedActions>,
+    ) -> Result<(), NetError> {
+        for (seat, actions) in self.to_recorded_actions()?.split_by_seat() {
+            if by_seat.insert(seat, actions).is_some() {
+                return Err(NetError::InvalidConfig(
+                    "duplicate input seat across player frames",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Check merged action capacity before publishing any (player, frame, input) confirmations.
@@ -490,7 +561,6 @@ impl QuantizedInputFrame {
         // Keep only a borrowed prediction source per player. A later confirmed input
         // supersedes it, including when both confirmations belong to this batch.
         let mut sources = vec![None; queues.len()];
-        let mut inputs = Vec::with_capacity(queues.len());
         let default = Self::default();
         let mut pending = pending.into_iter().peekable();
         for raw in first.get()..=through.get() {
@@ -513,34 +583,45 @@ impl QuantizedInputFrame {
                 }
                 *source = Some((frame, input));
             }
-            inputs.clear();
+            // Keep borrowed confirmations and prediction sources until the complete frame
+            // fits. Only Reelback can resolve evicted predecessors and retired players.
+            let mut capacity = FrameCapacity::default();
+            let mut inputs = Vec::with_capacity(queues.len());
             for (player, queue) in queues.iter().enumerate() {
-                let input = if let Some(confirmed) = queue.get_confirmed(frame) {
+                use std::borrow::Cow;
+                let (input, prediction) = if let Some(confirmed) = queue.get_confirmed(frame) {
                     sources[player] = None;
-                    confirmed.clone()
+                    (Cow::Borrowed(confirmed), None)
                 } else if let Some((at, proposed)) = sources[player] {
-                    if at == frame {
-                        proposed.clone()
-                    } else {
-                        NaraInputPredictor.predict(
+                    (Cow::Borrowed(proposed), (at != frame).then_some(at))
+                } else {
+                    let (input, _) = queue
+                        .peek_for_sim(player, frame, &NaraInputPredictor, &default)
+                        .map_err(|_| NetError::InvalidConfig("missing retained player input"))?;
+                    (Cow::Owned(input), None)
+                };
+                capacity.include(&input, prediction.is_some())?;
+                inputs.push((input, prediction));
+            }
+            let mut by_seat = BTreeMap::new();
+            for (player, (input, prediction)) in inputs.into_iter().enumerate() {
+                if let Some(at) = prediction {
+                    NaraInputPredictor
+                        .predict(
                             PredictionContext {
                                 player,
                                 target_frame: frame,
                                 last_confirmed_frame: Some(at),
                             },
-                            Some(proposed),
+                            Some(&input),
                             &default,
                         )
-                    }
+                        .collect_seats(&mut by_seat)?;
                 } else {
-                    queue
-                        .peek_for_sim(player, frame, &NaraInputPredictor, &default)
-                        .map_err(|_| NetError::InvalidConfig("missing retained player input"))?
-                        .0
-                };
-                inputs.push(input);
+                    input.collect_seats(&mut by_seat)?;
+                }
             }
-            Self::merge_to_recorded_actions(&inputs)?;
+            RecordedActions::merge_seats(by_seat)?;
         }
         Ok(())
     }
@@ -619,6 +700,11 @@ impl NetworkInput for QuantizedInputFrame {
         Ok(recorded)
     }
 
+    fn same_local_sample(&self, other: &Self) -> bool {
+        self == other
+            && (self.host_messages.is_empty()
+                || matches!((&self.receipt, &other.receipt), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.0,&b.0)))
+    }
     fn host_messages(&self) -> &[QuantizedHostMessage] {
         &self.host_messages
     }
@@ -688,6 +774,7 @@ impl InputPredictor<QuantizedInputFrame> for NaraInputPredictor {
             buffer_discards: Vec::new(),
             replay_buffer_clear: false,
             host_messages: Vec::new(),
+            receipt: None,
         }
     }
 }
@@ -832,6 +919,7 @@ impl InputCodec for QuantizedInputFrame {
             buffer_discards,
             replay_buffer_clear,
             host_messages,
+            receipt: None,
         };
         frame.validate().map_err(|_| DecodeError::ValueOutOfRange)?;
         Ok(frame)
@@ -843,6 +931,23 @@ fn validate_ident(s: &str) -> Result<(), NetError> {
         return Err(NetError::QuantizationInvalid("invalid action identifier"));
     }
     Ok(())
+}
+
+fn quantize_held(
+    rows: &[nara_input::RecordedHeldAction],
+) -> Result<Vec<QuantizedHeldAction>, NetError> {
+    let mut held = Vec::with_capacity(rows.len());
+    for (seat, action, context, value) in rows {
+        held.push(QuantizedHeldAction {
+            seat: seat.get(),
+            action: action.as_str().to_owned(),
+            context: context.as_str().to_owned(),
+            value: QuantizedActionValue::from_action_value(*value)?,
+        });
+    }
+    // The wire orders unique keys by action before context, unlike RecordedActions.
+    held.sort_unstable();
+    Ok(held)
 }
 
 fn validate_held_entries(entries: &[QuantizedHeldAction]) -> Result<(), NetError> {
@@ -1031,6 +1136,32 @@ mod tests {
         assert!(dequantize_axis1d(i16::MIN).is_err());
         assert!(dequantize_axis2d(i16::MIN, 0).is_err());
         assert!(dequantize_axis2d(32_767, 32_767).is_err());
+    }
+
+    #[test]
+    fn wire_orders_by_action_and_omits_equivalent_continuous_values() {
+        let row = |action: &str, context: &str, value| {
+            (
+                InputSeatId::PRIMARY,
+                ActionId::new(action).unwrap(),
+                ActionContext::new(context).unwrap(),
+                ActionValue::Axis(AxisValue::new(value).unwrap()),
+            )
+        };
+        let original =
+            RecordedActions::from_parts([row("z", "a", 0.5), row("a", "z", 1.0)], [], []).unwrap();
+        let encode = |actions: &RecordedActions| {
+            QuantizedInputFrame::from_recorded_actions(actions, false, vec![]).unwrap()
+        };
+        let frame = encode(&original);
+        assert_eq!(frame.held[0].action, "a");
+        assert!(frame.continuous.is_none());
+        let equivalent = original
+            .with_continuous([row("z", "a", 0.500001), row("a", "z", 1.0)])
+            .unwrap();
+        assert_eq!(encode(&equivalent), frame);
+        let different = equivalent.with_continuous([]).unwrap();
+        assert_eq!(encode(&different).continuous, Some(vec![]));
     }
 
     #[test]

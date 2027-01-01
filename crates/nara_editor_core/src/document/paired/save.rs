@@ -86,9 +86,8 @@ impl DocumentWorkspace {
                     SaveRecoveryReport::Committed(paths)
                     | SaveRecoveryReport::RolledBack(paths) => paths,
                 };
-                let mut updates = Vec::new();
+                let published = matches!(report, SaveRecoveryReport::Committed(_));
                 let mut staged = BTreeMap::new();
-                let mut saved_changes = BTreeSet::new();
                 for path in paths {
                     let Some((&id, session)) = self.sessions.iter().find(|(_, s)| {
                         s.document.path().is_some_and(|p| same_target_path(p, path))
@@ -104,7 +103,21 @@ impl DocumentWorkspace {
                         return Err(std::io::Error::other(EditorError::ReloadedDocumentId));
                     }
                     if transaction_id.is_some_and(|tx| self.pending_saves.get(&id) == Some(&tx)) {
-                        updates.push((id, disk));
+                        // A local recovery changes the baseline only. Validate it together
+                        // with external reloads before touching any live tab or autosave.
+                        let mut next = session.stage_edit();
+                        if published {
+                            committed.push(id);
+                        }
+                        if published || next.document.baseline_hash != disk.baseline_hash {
+                            next.save_warning = None;
+                            next.durability_pending = false;
+                            next.saved_revision = (next.document.scene == disk.scene)
+                                .then(|| next.history.revision());
+                        }
+                        DiskReload::Adopt(Box::new(disk)).publish(&mut next.document);
+                        next.document.reload_conflict = None;
+                        staged.insert(id, next);
                         continue;
                     }
                     // Recovery already holds the document locks. Stage external changes
@@ -120,35 +133,17 @@ impl DocumentWorkspace {
                         .stage_reload(reload, conflict)
                         .map_err(std::io::Error::other)?
                     {
-                        if next.document.saved_scene != session.document.saved_scene {
-                            saved_changes.insert(id);
-                        }
                         staged.insert(id, next);
                     }
                 }
-                self.publish_reloads(staged, &saved_changes)
+                self.publish_reloads(staged)
                     .map_err(std::io::Error::other)?;
-                for (id, disk) in updates {
-                    let session = self.sessions.get_mut(&id).expect("open document");
-                    let published = matches!(report, SaveRecoveryReport::Committed(_));
-                    if published {
-                        committed.push(id);
-                        session.refresh_asset_hints(|asset| project.asset_hint(asset));
-                    }
-                    // Rollback may restore older bytes after a failed directory barrier.
-                    if published || session.document.baseline_hash != disk.baseline_hash {
-                        session.save_warning = None;
-                        session.durability_pending = false;
-                        session.saved_revision = (session.document.scene == disk.scene)
-                            .then(|| session.history.revision());
-                    }
-                    DiskReload::Adopt(Box::new(disk)).publish(&mut session.document);
-                    session.document.reload_conflict = None;
-                    if published && !session.is_dirty() {
+                for id in &committed {
+                    let session = self.sessions.get_mut(id).expect("open document");
+                    if !session.is_dirty() {
                         session.finish_saved_autosave();
                     }
                 }
-                self.prune_obligations();
                 Ok(())
             })?;
         warnings.extend(warning);
@@ -347,7 +342,8 @@ impl DocumentWorkspace {
                 continue;
             }
             let result = (|| -> Result<(), EditorError> {
-                let expanded = prefabs::expand(source, &library, &session.registry)?;
+                let expanded =
+                    prefabs::expand_strict(source, session.asset_id, &library, &session.registry)?;
                 let document = expanded.as_ref().map_or(source, |scene| &scene.document);
                 let ids: BTreeSet<_> = document.entities.iter().map(|r| r.id).collect();
                 summary.cook_diagnostics.extend(
@@ -623,30 +619,39 @@ impl DocumentWorkspace {
         replacements: &[(DocumentId, &EditorSession)],
         changed: &BTreeSet<DocumentId>,
     ) -> Result<(), EditorError> {
-        if changed.is_empty() {
-            return Ok(());
-        }
+        let previous = self.save_state();
         let state = SaveState {
             sessions: self.session_overlay(replacements),
             sources: &self.sources,
             obligations: &self.obligations,
         };
-        let changed_sources: BTreeSet<_> = self
+        let mut changed_sources: BTreeSet<_> = self
             .sources
             .iter()
             .filter_map(|(&asset, id)| changed.contains(id).then_some(asset))
             .collect();
+        for &(id, next) in replacements {
+            let old = &self.sessions[&id].prefabs;
+            changed_sources.extend(next.prefabs.iter().filter_map(|(&asset, scene)| {
+                (!self.sources.contains_key(&asset) && old.get(&asset) != Some(scene))
+                    .then_some(asset)
+            }));
+        }
         for (&id, &session) in &state.sessions {
             let Some(scene) = &session.document.saved_scene else {
                 continue;
             };
-            let (_, library) = state.libraries(session);
-            if changed.contains(&id)
-                || (!changed_sources.is_empty()
-                    && !dependencies(scene, [&library, &library]).is_disjoint(&changed_sources))
-            {
-                project(session, scene, &library).map_err(|error| document_error(id, error))?;
+            if !changed.contains(&id) && changed_sources.is_empty() {
+                continue;
             }
+            let (_, library) = state.libraries(session);
+            if !changed.contains(&id) {
+                let (_, old) = previous.libraries(previous.sessions[&id]);
+                if dependencies(scene, [&old, &library]).is_disjoint(&changed_sources) {
+                    continue;
+                }
+            }
+            project(session, scene, &library).map_err(|error| document_error(id, error))?;
         }
         Ok(())
     }
@@ -1128,7 +1133,7 @@ fn project(
     scene: &SceneDocument,
     library: &Library,
 ) -> Result<Option<std::sync::Arc<ExpandedScene>>, EditorError> {
-    prefabs::expand(scene, library, &tab.registry)
+    prefabs::expand_strict(scene, tab.asset_id, library, &tab.registry)
 }
 
 fn value(

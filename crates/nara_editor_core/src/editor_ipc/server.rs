@@ -14,7 +14,7 @@ use crate::spatial_ai::{ProposalError, ProposalStatus, ProposalWorkspace};
 use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorIpcEndpointRecord,
     EditorIpcErrorCode, MAX_PROPOSAL_ID_BYTES,
-    transport::{ControlTransport, ReplyPort},
+    transport::{ControlTransport, DiscoveredEndpoint, ReplyPort},
 };
 use std::{cell::RefCell, path::Path, sync::mpsc};
 
@@ -27,6 +27,8 @@ impl From<ProposalError> for EditorIpcError {
 /// Publishes an endpoint and dispatches bounded batches of requests on the editor tick.
 pub struct EditorControlServer {
     transport: ControlTransport,
+    runtime_dir: std::path::PathBuf,
+    workspace_root: std::path::PathBuf,
     service: EditorPlayService,
     authoring_leases: AuthoringLeaseStore,
 }
@@ -41,6 +43,8 @@ impl EditorControlServer {
     ) -> Result<Self, EditorIpcError> {
         Ok(Self {
             transport: ControlTransport::bind(runtime_dir, workspace_root, boot_epoch)?,
+            runtime_dir: runtime_dir.to_owned(),
+            workspace_root: workspace_root.to_owned(),
             service: EditorPlayService::default(),
             authoring_leases: AuthoringLeaseStore::default(),
         })
@@ -50,6 +54,8 @@ impl EditorControlServer {
     pub fn bind_next(runtime_dir: &Path, workspace_root: &Path) -> Result<Self, EditorIpcError> {
         Ok(Self {
             transport: ControlTransport::bind_next(runtime_dir, workspace_root)?,
+            runtime_dir: runtime_dir.to_owned(),
+            workspace_root: workspace_root.to_owned(),
             service: EditorPlayService::default(),
             authoring_leases: AuthoringLeaseStore::default(),
         })
@@ -111,8 +117,20 @@ impl EditorControlServer {
         let path = self.discovery_path().to_owned();
         let (tx, rx) = mpsc::sync_channel(8);
         let (stop, shutdown) = mpsc::channel::<()>();
+        // At most one additional wake is needed while the host is being notified.
+        let (notify, notifications) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("nara-editor-wake".into())
+            .spawn(move || {
+                while notifications.recv().is_ok() {
+                    wake();
+                }
+            })?;
         let mut transport = self.transport;
-        let worker = std::thread::Builder::new()
+        let discovery = path.clone();
+        let published = endpoint.clone();
+        let (released, stopped) = mpsc::channel();
+        std::thread::Builder::new()
             .name("nara-editor-ipc".into())
             .spawn(move || {
                 // The transport exposes a nonblocking drain but no readiness handle.
@@ -123,7 +141,13 @@ impl EditorControlServer {
                     if !batch.is_empty() {
                         last_request = Some(std::time::Instant::now());
                         match tx.try_send(batch) {
-                            Ok(()) => wake(),
+                            Ok(()) => {
+                                if let Err(mpsc::TrySendError::Disconnected(_)) =
+                                    notify.try_send(())
+                                {
+                                    break;
+                                }
+                            }
                             Err(mpsc::TrySendError::Disconnected(_)) => break,
                             Err(mpsc::TrySendError::Full(batch)) => {
                                 for (_, port) in batch {
@@ -152,6 +176,20 @@ impl EditorControlServer {
                         break;
                     }
                 }
+                drop(transport);
+                // Publication::drop is best effort. A successor may already own the path.
+                let cleanup = discovery.try_exists().and_then(|exists| {
+                    if exists
+                        && !DiscoveredEndpoint::discover(&self.runtime_dir, &self.workspace_root)
+                            .is_ok_and(|current| current.record() != &published)
+                    {
+                        return Err(std::io::Error::other(
+                            "could not verify editor endpoint removal",
+                        ));
+                    }
+                    Ok(())
+                });
+                let _ = released.send(cleanup);
             })?;
         Ok(EditorControlInbox {
             endpoint,
@@ -159,7 +197,7 @@ impl EditorControlServer {
             rx,
             pending: RefCell::default(),
             stop,
-            worker: Some(worker),
+            stopped: Some(stopped),
             authoring_leases: RefCell::new(self.authoring_leases),
         })
     }
@@ -173,18 +211,36 @@ pub struct EditorControlInbox {
     rx: mpsc::Receiver<Batch>,
     pending: RefCell<Option<Batch>>,
     stop: mpsc::Sender<()>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    stopped: Option<mpsc::Receiver<std::io::Result<()>>>,
     authoring_leases: RefCell<AuthoringLeaseStore>,
 }
 impl Drop for EditorControlInbox {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        // Allow the discovery lock's two-second deadline plus scheduling slack.
+        if let Err(error) = self.shutdown_timeout(std::time::Duration::from_secs(3)) {
+            eprintln!("Editor IPC shutdown failed: {error}");
         }
     }
 }
 impl EditorControlInbox {
+    /// Stop accepting requests and wait for endpoint cleanup, independently of host wakes.
+    /// A timeout leaves the completion available for a later wait.
+    pub fn shutdown_timeout(&mut self, timeout: std::time::Duration) -> std::io::Result<()> {
+        let Some(stopped) = &self.stopped else {
+            return Ok(());
+        };
+        let _ = self.stop.send(());
+        let result = match stopped.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(std::io::ErrorKind::TimedOut.into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+                "editor transport exited without acknowledging cleanup",
+            )),
+        };
+        self.stopped = None;
+        result
+    }
+
     /// Peek without losing the batch so an idle UI can skip inspecting every tab and history.
     pub fn has_pending(&self) -> bool {
         let mut pending = self.pending.borrow_mut();
@@ -287,6 +343,8 @@ impl EditorPlayService {
 }
 impl Drop for EditorPlayService {
     fn drop(&mut self) {
+        // No session poll or socket I/O here. ReplyPort only tries to enqueue the
+        // terminal UnknownOutcome frame, even when the client has disconnected.
         self.poll(None);
     }
 }

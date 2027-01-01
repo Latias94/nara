@@ -440,7 +440,33 @@ fn has_local_component(entity: &SceneEntity, component: &ComponentTypeId) -> boo
             .is_some_and(|mount| mount.added_components.contains_key(component))
 }
 
-pub(super) fn expand(
+pub(super) fn expand_strict(
+    scene: &SceneDocument,
+    self_asset: Option<AssetId>,
+    prefabs: &Library,
+    registry: &EditorRegistry,
+) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
+    let catalog = registry.catalog();
+    let expanded =
+        expand_resolving_for_asset(scene, self_asset, catalog, |asset| prefabs.get(&asset))?;
+    // Sparse overrides are serialized as raw fields. Check the resulting components,
+    // including inherited companion fields, before accepting a persisted version.
+    let document = expanded.as_ref().map_or(scene, |view| &view.document);
+    for row in &document.entities {
+        for (id, record) in &row.components {
+            if let Some(schema) = registry.schema(id)
+                && schema.has_value_validator()
+                && record.version() == schema.version()
+                && let Some(value) = record.value()
+            {
+                validate_component_value(schema, value)?;
+            }
+        }
+    }
+    Ok(expanded)
+}
+
+pub(super) fn expand_preview(
     scene: &SceneDocument,
     prefabs: &Library,
     registry: &EditorRegistry,
@@ -458,7 +484,9 @@ pub(super) fn expand_with_asset(
     prefabs: &Library,
     registry: &EditorRegistry,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
-    expand_resolving_for_asset(scene, self_asset, registry, |asset| prefabs.get(&asset))
+    expand_resolving_for_asset(scene, self_asset, registry.draft_catalog(), |asset| {
+        prefabs.get(&asset)
+    })
 }
 
 pub(super) fn expand_resolving<'a>(
@@ -466,13 +494,13 @@ pub(super) fn expand_resolving<'a>(
     registry: &EditorRegistry,
     load: impl FnMut(AssetId) -> Option<&'a SceneDocument>,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
-    expand_resolving_for_asset(scene, None, registry, load)
+    expand_resolving_for_asset(scene, None, registry.draft_catalog(), load)
 }
 
 pub(super) fn expand_resolving_for_asset<'a>(
     scene: &SceneDocument,
     self_asset: Option<AssetId>,
-    registry: &EditorRegistry,
+    catalog: &ComponentSchemaCatalog,
     mut load: impl FnMut(AssetId) -> Option<&'a SceneDocument>,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
     let load = |asset| {
@@ -480,7 +508,6 @@ pub(super) fn expand_resolving_for_asset<'a>(
             .cloned()
             .ok_or(EditorError::MissingPrefab(asset))
     };
-    let catalog = registry.catalog();
     let expanded = if scene.variant.is_some() {
         let asset = self_asset
             .or_else(|| AssetId::try_from_uuid(scene.id.as_uuid()).ok())
@@ -792,7 +819,7 @@ pub(super) fn projection(
     let expanded = if let Some(previous) = previous {
         Some(Arc::clone(previous))
     } else {
-        expand(scene, prefabs, registry)?
+        expand_preview(scene, prefabs, registry)?
     };
     if scene.variant.is_some() {
         return expanded

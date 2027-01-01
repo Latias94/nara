@@ -270,10 +270,12 @@ impl VirtualControls {
         });
     }
     pub(crate) fn contact_count(&self, window: InputWindowId, seat: InputSeatId) -> u32 {
-        self.contacts
+        let count = self
+            .contacts
             .keys()
             .filter(|key| key.window == window && key.seat == seat)
-            .count() as u32
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
     }
     pub fn owner(&self, key: TouchKey) -> Option<TouchOwner> {
         self.contacts.get(&key).map(|c| c.owner)

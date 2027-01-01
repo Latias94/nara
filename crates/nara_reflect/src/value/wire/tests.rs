@@ -6,6 +6,24 @@ use serde::Deserialize;
 use crate::{ComponentFloat, ComponentValue};
 
 #[test]
+fn standalone_ron_limits_apply_even_without_the_parser_recursion_guard() {
+    let nested = |levels: usize| {
+        format!(
+            r#"{}(type:"null"){}"#,
+            r#"(type:"list",value:["#.repeat(levels),
+            "])".repeat(levels)
+        )
+    };
+    let options = ron::Options::default().without_recursion_limit();
+    let err = options.from_str::<ComponentValue>(&nested(80)).unwrap_err();
+    assert!(err.to_string().contains("DepthLimit"), "{err}");
+    let large = "x".repeat(4 * 1024 * 1024 + 1);
+    let err = ron::from_str::<ComponentValue>(&format!(r#"(value:"{large}",type:"string")"#))
+        .unwrap_err();
+    assert!(err.to_string().contains("ByteLimit"), "{err}");
+}
+
+#[test]
 fn toml_component_value_sequences_reject_extra_elements() {
     #[derive(Deserialize)]
     struct Document {

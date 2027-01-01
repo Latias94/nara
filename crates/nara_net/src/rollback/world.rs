@@ -735,7 +735,7 @@ impl RollbackWorldRunner {
         actions: RecordedActions,
     ) -> Result<AppFrameOutcome, NetError> {
         let clear = self.replay_buffer_clear_pending();
-        let result = self.step_with_replay_buffer_clear(delta, actions, Some(clear))?;
+        let result = self.step_with_inputs(delta, actions, clear, |_| |_| {})?;
         if clear {
             self.commit_buffer_clear()?;
         }
@@ -768,33 +768,35 @@ impl RollbackWorldRunner {
             .is_some_and(FixedInputReplay::buffer_clear_pending)
     }
 
-    pub(super) fn step_with_replay_buffer_clear(
+    pub(super) fn step_with_inputs<R: FnOnce(&mut World)>(
         &mut self,
         delta: Duration,
         actions: RecordedActions,
-        replay_buffer_clear: Option<bool>,
+        replay_buffer_clear: bool,
+        publish: impl FnOnce(&mut World) -> R,
     ) -> Result<AppFrameOutcome, NetError> {
         self.validate_checkpoint_resources()?;
         if !self.app.fixed_tick_admitted() {
             return Err(NetError::FixedTickBlocked);
         }
         let tick = next_nara_tick(self.tick()?)?;
-        let input = FixedInputOverride::new(tick, actions)?;
-        let input = if let Some(clear) = replay_buffer_clear {
-            input.with_replay_buffer_clear(clear)
-        } else {
-            input
-        };
+        let input =
+            FixedInputOverride::new(tick, actions)?.with_replay_buffer_clear(replay_buffer_clear);
         let previous = self
             .app
             .world_mut()?
             .remove_resource::<FixedInputOverride>();
         self.app.insert_resource(input)?;
+        // The app rechecks admission with the override and host messages visible.
+        let rollback = publish(self.app.world_mut()?);
         let result = self.app.step_fixed_simulation(delta);
         let world = self.app.world_mut()?;
         world.remove_resource::<FixedInputOverride>();
         if let Some(previous) = previous {
             world.insert_resource(previous);
+        }
+        if !matches!(&result, Ok(outcome) if outcome.status.fixed_steps > 0) {
+            rollback(world);
         }
         let outcome = result.map_err(Box::new)?;
         if outcome.status.fixed_steps == 0 {

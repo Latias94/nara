@@ -223,6 +223,35 @@ fn capacity_input(seat: InputSeatId, field: InputField, count: usize) -> Recorde
 }
 
 #[test]
+fn capacity_is_checked_before_materializing_any_player_actions() {
+    use nara_net::{
+        NetError,
+        input::QuantizedInputFrame,
+        reelback_core::{BeforeFrame, InputQueue},
+    };
+    let frame = BeforeFrame(1);
+    let queues = [(); 2].map(|_| InputQueue::new(12, BeforeFrame::ZERO));
+    let mut batch = [(0, VALUE_LIMIT), (1, 1)].map(|(player, count)| {
+        let actions = capacity_input(
+            nara_input::InputSeatId::new(player as u32),
+            InputField::Held,
+            count,
+        );
+        (
+            player,
+            frame,
+            QuantizedInputFrame::from_recorded_actions(&actions, false, vec![]).unwrap(),
+        )
+    });
+    // Materializing even the first player would fail on this invalid identifier.
+    batch[0].2.held[0].action.clear();
+    assert!(matches!(
+        QuantizedInputFrame::preflight_input_batch(&queues, &batch, frame),
+        Err(NetError::Input(RecordedActionsError::InvalidSnapshot))
+    ));
+}
+
+#[test]
 fn confirming_a_batch_rejects_overflow_in_each_merged_input_field() {
     use nara_input::{FixedActionState, InputSeatId, RecordedActions};
     use nara_net::{

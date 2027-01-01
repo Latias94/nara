@@ -78,16 +78,6 @@ impl<'de> Visitor<'de> for FieldVisitor {
     }
 }
 
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<ComponentValue, D::Error> {
-    deserialize_bounded(
-        deserializer,
-        0,
-        &mut ComponentValueDecodeBudget::unbounded(),
-    )
-}
-
 pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
     deserializer: D,
     depth: usize,
@@ -314,7 +304,7 @@ impl<'de> Visitor<'de> for PayloadSeed<'_> {
         }
         if self.kind == Some("list") {
             self.node.budget.add_bytes(8)?;
-            self.node.budget.check_children(sequence.size_hint())?;
+            self.node.budget.check_list(sequence.size_hint())?;
             return read_list(sequence, &mut self.node, Vec::new());
         }
         if self.kind.is_some() {
@@ -325,7 +315,10 @@ impl<'de> Visitor<'de> for PayloadSeed<'_> {
             node: self.node.reborrow(),
             length,
         })? {
-            Some(FirstItem::Value(value)) => read_list(sequence, &mut self.node, vec![value]),
+            Some(FirstItem::Value(value)) => {
+                self.node.budget.list_item(&value)?;
+                read_list(sequence, &mut self.node, vec![value])
+            }
             Some(FirstItem::Number(number)) => {
                 PackedBuffer::read(sequence, None, Some(number), self.node.budget)
                     .map(Payload::Numbers)
@@ -377,6 +370,7 @@ fn read_list<'de, A: SeqAccess<'de>>(
     mut values: Vec<ComponentValue>,
 ) -> Result<Payload, A::Error> {
     while let Some(value) = sequence.next_element_seed(node.child())? {
+        node.budget.list_item(&value)?;
         values.push(value);
     }
     Ok(Payload::List(values))
@@ -395,7 +389,7 @@ struct FirstItemSeed<'a> {
 impl<'a> FirstItemSeed<'a> {
     fn begin_list<E: de::Error>(self) -> Result<ValueSeed<'a>, E> {
         self.node.budget.add_bytes(8)?;
-        self.node.budget.check_children(self.length)?;
+        self.node.budget.check_list(self.length)?;
         let ValueSeed { depth, budget } = self.node;
         budget.begin_node(depth + 1, 0)?;
         Ok(ValueSeed {

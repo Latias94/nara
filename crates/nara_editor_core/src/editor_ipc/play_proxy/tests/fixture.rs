@@ -110,6 +110,7 @@ fn bridge_process() {
     loop {
         let frame = match channel.try_recv() {
             Ok(Some(frame)) => frame,
+            Ok(None) if root.join(EXIT_AFTER_REPLY).is_file() => std::process::exit(23),
             Ok(None) => {
                 thread::park_timeout(std::time::Duration::from_millis(1));
                 continue;
@@ -134,9 +135,6 @@ fn bridge_process() {
                 ))
                 .unwrap();
             channel.flush(TEST_TIMEOUT).unwrap();
-            if root.join(EXIT_AFTER_REPLY).is_file() {
-                std::process::exit(23);
-            }
         } else {
             assert_eq!(
                 DevControlCommand::from_frame(&frame).unwrap(),

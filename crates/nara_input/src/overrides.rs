@@ -167,14 +167,12 @@ impl crate::InputSettingsModel {
             };
             let b = &base.bindings()[slot];
             if let BindingOverride::Input(input) = edit {
-                let mut test = b.clone();
-                test.input = input;
                 let invalid = match input {
                     InputBinding::GamepadButton(c) => crate::GamepadButton::from_code(c).is_none(),
                     InputBinding::GamepadAxis(c) => crate::GamepadAxis::from_code(c).is_none(),
                     _ => false,
                 };
-                if invalid || !test.is_transform_valid() {
+                if invalid || !b.is_transform_valid_for(input) {
                     rejected.push(RejectedInputSetting {
                         binding_id: Some(id),
                         reason: if invalid {
@@ -278,7 +276,7 @@ impl crate::InputSettingsModel {
             };
             envelope.calibration = (pointer_ok || gamepad_ok).then_some(profile);
         }
-        accepted.sort();
+        accepted.sort_unstable();
         Ok(InputSettingsRecovery {
             model: Self::from_overrides(defaults, envelope)?,
             accepted,

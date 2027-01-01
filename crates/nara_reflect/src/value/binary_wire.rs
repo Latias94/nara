@@ -21,8 +21,6 @@ use super::{
     decode::{ComponentValueDecodeBudget, TextSeed},
 };
 
-const GENERIC_DEPTH_LIMIT: usize = 64;
-
 #[derive(Serialize)]
 enum BinaryValue<'a> {
     Null,
@@ -95,19 +93,6 @@ pub(super) fn serialize<S: Serializer>(
         ComponentValue::Bytes(value) => BinaryValue::Bytes(value),
     };
     binary.serialize(serializer)
-}
-
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<ComponentValue, D::Error> {
-    ValueSeed {
-        depth: 0,
-        elements: None,
-        budget: &mut ComponentValueDecodeBudget::unbounded(),
-        native: false,
-        map_root: false,
-    }
-    .deserialize(deserializer)
 }
 
 pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
@@ -226,9 +211,6 @@ impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
         {
             budget.reserve(1).map_err(de::Error::custom)?;
         }
-        if !self.native && self.depth >= GENERIC_DEPTH_LIMIT {
-            return Err(de::Error::custom("component value exceeds maximum depth"));
-        }
         self.budget.begin_node(self.depth, 0)?;
         deserializer.deserialize_enum("BinaryValue", &[], self)
     }
@@ -327,9 +309,10 @@ impl<'de> Visitor<'de> for CollectionSeed<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut sequence: A) -> Result<Self::Value, A::Error> {
-        self.node.budget.check_children(sequence.size_hint())?;
+        self.node.budget.check_list(sequence.size_hint())?;
         let mut values = Vec::new();
         while let Some(value) = sequence.next_element_seed(self.node.child())? {
+            self.node.budget.list_item(&value)?;
             values.push(value);
         }
         Ok(ComponentValue::List(values))

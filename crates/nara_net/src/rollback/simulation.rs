@@ -117,6 +117,7 @@ pub(super) struct MessageCodec {
     pub(super) key: &'static str,
     pub(super) install: fn(&mut RollbackWorldRunner, u32, &'static str) -> Result<(), NetError>,
     decode: Decode,
+    stage_buffer: fn(&mut World) -> StagedMessage,
 }
 struct MessageSection<M>(&'static str, PhantomData<M>);
 impl<M: Message + Clone + serde::Serialize + serde::de::DeserializeOwned>
@@ -668,6 +669,25 @@ impl<I: NetworkInput> NaraSimulation<I> {
                 id,
                 key,
                 install: install_message::<M>,
+                stage_buffer: |world| {
+                    // Messages is not Clone. Keep the original buffer (including its cursor
+                    // positions) for abort and stage both generations in delivery order.
+                    let mut messages = world.resource_mut::<Messages<M>>();
+                    let original = std::mem::take(&mut *messages);
+                    let previous = original.len() - original.iter_current_update_messages().len();
+                    if previous != 0 {
+                        messages.write_batch(
+                            original
+                                .get_cursor()
+                                .read(&original)
+                                .take(previous)
+                                .cloned(),
+                        );
+                        messages.update();
+                    }
+                    messages.write_batch(original.iter_current_update_messages().cloned());
+                    Box::new(move |world| world.insert_resource(original))
+                },
                 decode: |world, b| {
                     let (m, rest) = postcard::take_from_bytes::<M>(b)?;
                     if !rest.is_empty() {
@@ -760,22 +780,32 @@ impl<I: NetworkInput> NaraSimulation<I> {
         }
         let actions = RecordedActions::merge_seats(seats)
             .inspect_err(|_| self.input_conflict = self.arena)?;
-        let w = self.runner.app_mut().world_mut()?;
+        let w = self.runner.app().world();
         let mut writes = Vec::new();
+        let mut buffers = BTreeMap::new();
         for msg in inputs.iter().flat_map(NetworkInput::host_messages) {
             let codec = self
                 .codecs
                 .get(&msg.type_tag)
                 .ok_or(NetError::Malformed("unknown host message tag"))?;
+            buffers.insert(msg.type_tag, codec.stage_buffer);
             writes.push((codec.decode)(w, &msg.payload)?);
-        }
-        w.insert_resource(StagedEffects::default());
-        for write in writes {
-            write(w);
         }
         let result = self
             .runner
-            .step_with_replay_buffer_clear(self.dt, actions, Some(false));
+            .step_with_inputs(self.dt, actions, false, |world| {
+                world.insert_resource(StagedEffects::default());
+                let restore: Vec<_> = buffers.into_values().map(|stage| stage(world)).collect();
+                for write in writes {
+                    write(world);
+                }
+                move |world: &mut World| {
+                    for rollback in restore {
+                        rollback(world);
+                    }
+                }
+            });
+        // Discard scratch even when a system or the post-step resource check fails.
         let staged = std::mem::take(
             &mut *self
                 .runner
@@ -932,8 +962,13 @@ impl NaraSimulation<QuantizedInputFrame> {
         } else {
             actions
         };
-        let input =
+        let mut input =
             QuantizedInputFrame::from_recorded_actions(&actions, clear, self.pending.clone())?;
+        if !input.host_messages.is_empty() {
+            // Each freeze identifies one queue prefix even if the same bytes are queued
+            // again at the same frame, target and seat after confirmation.
+            input.receipt = Some(crate::input::LocalMessageReceipt(std::sync::Arc::new(())));
+        }
         sample.frozen.insert(key, input.clone());
         Ok(input)
     }
@@ -946,12 +981,14 @@ impl<I: NetworkInput> NaraSimulation<I> {
             .sample
             .iter()
             .flat_map(|s| s.frozen.iter())
-            .filter(|(_, value)| *value == input);
+            .filter(|(_, value)| input.same_local_sample(value));
         let key = keys
             .next()
             .and_then(|((frame, seats), _)| seats.first().map(|seat| (*seat, *frame)));
-        if input.replay_buffer_clear().unwrap_or(false) && keys.next().is_some() {
-            return Err(NetError::InvalidConfig("ambiguous reset submission"));
+        if (input.replay_buffer_clear().unwrap_or(false) || !input.host_messages().is_empty())
+            && keys.next().is_some()
+        {
+            return Err(NetError::InvalidConfig("ambiguous local submission"));
         }
         self.finish_local(input, key)
     }
@@ -968,27 +1005,32 @@ impl<I: NetworkInput> NaraSimulation<I> {
         input: &I,
         key: Option<(InputSeatId, BeforeFrame)>,
     ) -> Result<(), NetError> {
-        if input.replay_buffer_clear().unwrap_or(false) {
-            let Some((seat, target)) = key else {
-                return Err(NetError::InvalidConfig("missing reset target"));
-            };
+        let reset = input.replay_buffer_clear().unwrap_or(false);
+        let messages = input.host_messages();
+        if reset || !messages.is_empty() {
+            let (seat, target) = key.ok_or(NetError::InvalidConfig("missing local target"))?;
             let sample = self
                 .sample
                 .as_ref()
                 .ok_or(NetError::InvalidConfig("missing frozen input"))?;
-            let sequence = sample
-                .reset
-                .ok_or(NetError::InvalidConfig("missing reset sequence"))?;
-            let frozen = sample.frozen.iter().any(|((frame, seats), value)| {
-                *frame == target && seats.contains(&seat) && input == value
+            let frame = self.tick()?;
+            let frozen = sample.frozen.iter().any(|((at, seats), value)| {
+                *at == target && seats.contains(&seat) && input.same_local_sample(value)
             });
-            if !frozen {
-                return Err(NetError::InvalidConfig("reset submission mismatch"));
+            // A host may confirm immediately or after the containing step commits.
+            if !(frame == sample.frame || Some(frame) == sample.frame.checked_add(1))
+                || !frozen
+                || !self.pending.starts_with(messages)
+            {
+                return Err(NetError::InvalidConfig("local submission mismatch"));
             }
-            self.runner.acknowledge_reset(sequence)?;
-        }
-        if self.pending.starts_with(input.host_messages()) {
-            self.pending.drain(..input.host_messages().len());
+            if reset {
+                let sequence = sample
+                    .reset
+                    .ok_or(NetError::InvalidConfig("missing reset sequence"))?;
+                self.runner.acknowledge_reset(sequence)?;
+            }
+            self.pending.drain(..messages.len());
         }
         self.sample = None;
         Ok(())

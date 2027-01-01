@@ -24,6 +24,40 @@ fn add(session: &mut EditorSession) {
 }
 
 #[test]
+fn recovery_accepts_one_cr_before_lf_and_hashes_the_exact_body() {
+    let project = setup();
+    let relative = VfsPath::new(SCENE).unwrap();
+    let mut session = open(project.path());
+    add(&mut session);
+    assert!(session.write_autosave().unwrap());
+    let path = ProjectWorkspaceLayout::new(project.path())
+        .autosave_dir()
+        .join(filename(&relative));
+    let original = fs::read_to_string(&path).unwrap();
+    let (line, body) = original.split_once('\n').unwrap();
+    fs::write(&path, format!("{line}\r\n{body}")).unwrap();
+    assert_eq!(read(project.path(), &relative).unwrap().1, body);
+    let mut reopened = open(project.path());
+    assert!(reopened.restore_autosave_recovery().unwrap());
+    assert_eq!(reopened.document().scene(), session.document().scene());
+    for malformed in [
+        line.to_owned(),
+        format!("{line}\r\r\n{body}"),
+        format!("{line}\r \n{body}"),
+        format!("{line}\r\n\r\n{body}"),
+        format!("{line}\r\n{body}\r"),
+        format!("{HEADER}(bad)\n{body}"),
+        format!("{line:<width$}\r\n{body}", width = MAX_HEADER - 1),
+    ] {
+        fs::write(&path, malformed).unwrap();
+        assert_eq!(
+            read(project.path(), &relative).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
 fn recovery_is_atomic_undoable_and_cleared_only_after_commit() {
     let project = setup();
     let root = project.path();

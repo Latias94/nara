@@ -164,7 +164,7 @@ impl Replay<'_> {
             let expanded = prefabs::expand_resolving_for_asset(
                 scene,
                 self_asset,
-                &self.sessions[&id].registry,
+                self.sessions[&id].registry.draft_catalog(),
                 |asset| {
                     self.sources
                         .get(&asset)

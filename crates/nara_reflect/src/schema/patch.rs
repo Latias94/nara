@@ -66,29 +66,46 @@ pub struct KeyedListReorder {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(
     any(feature = "serde", feature = "postcard"),
-    derive(serde::Serialize, serde::Deserialize)
+    derive(serde::Deserialize),
+    serde(default)
 )]
 pub struct KeyedListPatch {
-    #[cfg_attr(
-        any(feature = "serde", feature = "postcard"),
-        serde(default, skip_serializing_if = "BTreeSet::is_empty")
-    )]
     pub remove: BTreeSet<ComponentPropertyKey>,
-    #[cfg_attr(
-        any(feature = "serde", feature = "postcard"),
-        serde(default, skip_serializing_if = "Vec::is_empty")
-    )]
     pub insert: Vec<KeyedListInsert>,
-    #[cfg_attr(
-        any(feature = "serde", feature = "postcard"),
-        serde(default, skip_serializing_if = "Vec::is_empty")
-    )]
     pub reorder: Vec<KeyedListReorder>,
-    #[cfg_attr(
-        any(feature = "serde", feature = "postcard"),
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
-    )]
     pub patch: BTreeMap<ComponentPropertyKey, BTreeMap<ComponentFieldPath, ComponentValue>>,
+}
+
+#[cfg(any(feature = "serde", feature = "postcard"))]
+impl serde::Serialize for KeyedListPatch {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Only named fields can be omitted. Postcard reads all four positions in order.
+        let binary = !serializer.is_human_readable();
+        let present = [
+            !self.remove.is_empty(),
+            !self.insert.is_empty(),
+            !self.reorder.is_empty(),
+            !self.patch.is_empty(),
+        ]
+        .map(|used| binary || used);
+        let mut fields = serializer
+            .serialize_struct("KeyedListPatch", present.iter().filter(|&&p| p).count())?;
+        let [remove, insert, reorder, patch] = present;
+        if remove {
+            fields.serialize_field("remove", &self.remove)?;
+        }
+        if insert {
+            fields.serialize_field("insert", &self.insert)?;
+        }
+        if reorder {
+            fields.serialize_field("reorder", &self.reorder)?;
+        }
+        if patch {
+            fields.serialize_field("patch", &self.patch)?;
+        }
+        fields.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,14 +377,14 @@ impl KeyedListPatch {
             insert_entries.push((ins_key, ins));
         }
 
-        let mut seen_reorders = HashSet::new();
+        let mut seen_reorders = HashSet::with_capacity(self.reorder.len());
         for reorder in &self.reorder {
             if self.remove.contains(&reorder.key) {
                 return Err(KeyedListPatchError::ConflictingKeyOperation {
                     key: reorder.key.clone(),
                 });
             }
-            if !seen_reorders.insert(reorder.key.clone()) {
+            if !seen_reorders.insert(&reorder.key) {
                 return Err(KeyedListPatchError::DuplicateReorderKey {
                     key: reorder.key.clone(),
                 });
@@ -448,7 +465,7 @@ impl KeyedListPatch {
             let mut indexes = crate::value::NestedIndexes::default();
             let target_val = &mut working.nodes[index].value;
             for (field_path, replacement) in field_patches {
-                let resolved = indexes
+                let (resolved, leaf) = indexes
                     .resolve_write(target_val, field_path, item)
                     .map_err(|source| match source {
                         ComponentFieldPathError::CannotMutateKeyMember { member, .. } => {
@@ -462,6 +479,11 @@ impl KeyedListPatch {
                             source: other,
                         },
                     })?;
+                match leaf {
+                    Some(shape) => shape.validate_value(replacement),
+                    None => replacement.validate(),
+                }
+                .map_err(|err| KeyedListPatchError::Validation(err.to_string()))?;
                 target_val
                     .set_path(&resolved, replacement.clone())
                     .map_err(|source| KeyedListPatchError::Path {
@@ -499,25 +521,31 @@ impl SetPatch {
         let ComponentValue::List(current) = current else {
             unreachable!()
         };
-        let entries = |values: &[ComponentValue]| {
+        // Work with borrowed members until overlap and removal have been resolved.
+        fn entries<'a>(
+            item: &ComponentValueShape,
+            values: &'a [ComponentValue],
+        ) -> Result<BTreeMap<SetItemKey, &'a ComponentValue>, crate::ComponentShapeError> {
             let mut entries = BTreeMap::new();
             for value in values {
                 item.validate_value(value)?;
                 let key = SetItemKey::new(item, value.into()).ok_or_else(|| {
                     shape_error(&[], ComponentShapeErrorKind::InvalidSetItemShape)
                 })?;
-                if entries.insert(key, value.clone()).is_some() {
+                if entries.insert(key, value).is_some() {
                     return Err(shape_error(&[], ComponentShapeErrorKind::DuplicateSetItem));
                 }
             }
             Ok(entries)
-        };
-        let mut result = entries(current)?;
-        result.extend(entries(&self.add)?);
-        for key in entries(&self.remove)?.into_keys() {
+        }
+        let mut result = entries(item, current)?;
+        result.extend(entries(item, &self.add)?);
+        for key in entries(item, &self.remove)?.into_keys() {
             result.remove(&key);
         }
-        Ok(ComponentValue::List(result.into_values().collect()))
+        Ok(ComponentValue::List(
+            result.into_values().cloned().collect(),
+        ))
     }
 }
 
@@ -857,6 +885,49 @@ mod keyed_list_tests {
     }
 
     #[test]
+    fn insert_and_patch_accept_the_same_large_typed_list() {
+        let id = ComponentFieldId::new("id");
+        let scalar = ComponentValueShape::scalar(ComponentValueKind::U64);
+        let shape = ComponentValueShape::keyed_list(
+            ComponentValueShape::Record {
+                members: vec![
+                    ComponentShapeMember::new("id", scalar.clone()).with_id(id.clone()),
+                    ComponentShapeMember::new("data", ComponentValueShape::list(scalar))
+                        .with_id(ComponentFieldId::new("data")),
+                ],
+            },
+            id,
+        );
+        let data = ComponentValue::List((0..17_000).map(ComponentValue::U64).collect());
+        let item = |data| ComponentValue::map([("id", ComponentValue::U64(1)), ("data", data)]);
+        let insert = KeyedListPatch {
+            insert: vec![KeyedListInsert {
+                value: item(data.clone()),
+                anchor: InsertAnchor::End,
+            }],
+            ..Default::default()
+        };
+        let patch = KeyedListPatch {
+            patch: BTreeMap::from([(
+                ComponentPropertyKey::U64(1),
+                BTreeMap::from([(ComponentFieldPath::from_fields(["data"]), data)]),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            insert
+                .validate_and_apply(&ComponentValue::List(vec![]), &shape)
+                .unwrap(),
+            patch
+                .validate_and_apply(
+                    &ComponentValue::List(vec![item(ComponentValue::List(vec![]))]),
+                    &shape
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn nested_batch_resolves_children_once_and_invalidates_replaced_lists() {
         let count = MAX_KEYED_LIST_PATCH_OPS;
         let key = ComponentPropertyKey::String("parent".into());
@@ -902,7 +973,7 @@ mod keyed_list_tests {
             indexes.resolve_write(&target, &path(i), &item).unwrap();
         }
         assert_eq!(indexes.builds(), 1);
-        let replacement = indexes
+        let (replacement, _) = indexes
             .resolve_write(
                 &target,
                 &ComponentFieldPath::from_fields(["children"]),
@@ -919,6 +990,7 @@ mod keyed_list_tests {
             indexes
                 .resolve_write(&target, &path(2), &item)
                 .unwrap()
+                .0
                 .to_string(),
             "children[0].damage"
         );
@@ -1011,6 +1083,61 @@ mod keyed_list_tests {
                 .unwrap(),
             list(&["a", "c", "b", "x", "y", "z"])
         );
+    }
+
+    #[cfg(feature = "postcard")]
+    #[test]
+    fn sparse_patch_keeps_all_postcard_positions_and_the_following_field() {
+        let base = ComponentValue::List(vec![socket_item("a", 1, "A")]);
+        let key = ComponentPropertyKey::String("a".into());
+        for patch in [
+            KeyedListPatch::default(),
+            KeyedListPatch {
+                remove: BTreeSet::from([key.clone()]),
+                ..Default::default()
+            },
+            KeyedListPatch {
+                insert: vec![KeyedListInsert {
+                    anchor: InsertAnchor::Start,
+                    value: socket_item("b", 2, "B"),
+                }],
+                ..Default::default()
+            },
+            KeyedListPatch {
+                reorder: vec![KeyedListReorder {
+                    key: key.clone(),
+                    anchor: InsertAnchor::End,
+                }],
+                ..Default::default()
+            },
+            KeyedListPatch {
+                patch: BTreeMap::from([(
+                    key,
+                    BTreeMap::from([(
+                        ComponentFieldPath::from_fields(["damage"]),
+                        ComponentValue::I64(7),
+                    )]),
+                )]),
+                ..Default::default()
+            },
+        ] {
+            let bytes = postcard::to_stdvec(&(&patch, 42u8)).unwrap();
+            let (decoded, tail): (KeyedListPatch, u8) = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(tail, 42);
+            assert_eq!(decoded, patch);
+            assert_eq!(
+                decoded.validate_and_apply(&base, &socket_shape()).unwrap(),
+                patch.validate_and_apply(&base, &socket_shape()).unwrap()
+            );
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn human_readable_patch_keeps_empty_phases_implicit() {
+        let patch = KeyedListPatch::default();
+        assert_eq!(serde_json::to_string(&patch).unwrap(), "{}");
+        assert_eq!(ron::from_str::<KeyedListPatch>("()").unwrap(), patch);
     }
 
     #[test]

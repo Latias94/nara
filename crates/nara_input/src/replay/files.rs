@@ -115,13 +115,30 @@ fn replay_file_version_must_be_at_the_top_level() {
 
 #[test]
 fn oversized_replay_has_the_cli_diagnostic() {
-    let path = std::env::temp_dir().join(format!("nara-replay-{}.json", std::process::id()));
+    struct ReplayDir(std::path::PathBuf);
+    impl Drop for ReplayDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Only take ownership after an exclusive create, even across concurrent test runs.
+    let dir = loop {
+        let id = nara_core::EntityUuid::try_random().unwrap();
+        let path = std::env::temp_dir().join(format!("nara-replay-{id}"));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break ReplayDir(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create replay directory: {e}"),
+        }
+    };
+    let path = dir.0.join("oversized.json");
     std::fs::File::create_new(&path)
         .unwrap()
         .set_len(MAX_REPLAY_JSON_BYTES as u64 + 1)
         .unwrap();
     let result = read_replay_json(&path);
-    std::fs::remove_file(path).unwrap();
+    drop(dir);
+    assert!(!path.parent().unwrap().try_exists().unwrap());
     let err = result.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
     assert_eq!(err.to_string(), "replay JSON exceeds 64 MiB");
