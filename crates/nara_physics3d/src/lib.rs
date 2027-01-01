@@ -344,19 +344,12 @@ fn build_physics3d_plugin(
                     .in_set(Physics3dSet::SimulateBodies),
             ),
         )?;
+    let hydrate_colliders = authored::hydrate_model_mesh_colliders
+        .in_set(nara_scene::spatial::SpatialTaskSet::Colliders)
+        .after(nara_asset::AssetLoadSet::Refresh);
     #[cfg(feature = "scene-runtime")]
-    app.add_systems(
-        CoreStage::TaskUpdate,
-        authored::hydrate_model_mesh_colliders
-            .in_set(nara_scene::spatial::SpatialTaskSet::Colliders)
-            .after(nara_asset::AssetLoadSet::Publish)
-            .after(nara_scene::SceneUpdateSet),
-    )?;
-    #[cfg(not(feature = "scene-runtime"))]
-    app.add_systems(
-        CoreStage::TaskUpdate,
-        authored::hydrate_model_mesh_colliders.after(nara_asset::AssetLoadSet::Publish),
-    )?;
+    let hydrate_colliders = hydrate_colliders.after(nara_scene::SceneUpdateSet);
+    app.add_systems(CoreStage::TaskUpdate, hydrate_colliders)?;
     let world = app.world_mut()?;
     register_spatial(world);
     simulation::register_structural_edits(world);

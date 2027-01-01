@@ -155,6 +155,53 @@ pub(crate) fn assert_strict_schedule(app: &mut App, label: impl ScheduleLabel) {
     );
 }
 
+#[cfg(feature = "nav-2d")]
+#[test]
+fn standalone_nav2d_task_update_is_strict() {
+    let mut app = App::new();
+    app.add_plugins((
+        nara::asset::AssetPlugin,
+        SpatialPlugin,
+        nara::nav::Nav2dPlugin,
+    ))
+    .unwrap();
+    assert_strict_schedule(&mut app, CoreStage::TaskUpdate);
+}
+
+#[cfg(all(feature = "nav-3d", feature = "physics-3d"))]
+#[test]
+fn navigation_and_model_colliders_have_strict_task_order() {
+    let mut app = App::new();
+    app.add_plugins(nara::MinimalPlugins).unwrap();
+    app.add_plugins((Physics3dPlugin, nara::nav::Nav3dPlugin))
+        .unwrap();
+    assert_strict_schedule(&mut app, CoreStage::TaskUpdate);
+}
+
+#[cfg(all(feature = "nav-2d", feature = "nav-3d"))]
+#[test]
+fn mixed_navigation_has_strict_origin_order() {
+    let mut app = App::new();
+    app.add_plugins(nara::MinimalPlugins).unwrap();
+    app.add_plugins((nara::nav::Nav3dPlugin, nara::nav::Nav2dPlugin))
+        .unwrap();
+    assert_strict_schedule(&mut app, nara::app::FrameIntent);
+    assert_strict_schedule(&mut app, CoreStage::TaskUpdate);
+}
+
+#[cfg(all(feature = "nav-2d", feature = "nav-3d", feature = "scene-cooked"))]
+#[test]
+fn mixed_navigation_bridges_have_strict_task_order() {
+    let mut app = App::new();
+    app.add_plugins(nara::MinimalPlugins).unwrap();
+    app.add_plugins((
+        nara::nav::PartitionNav3dBridgePlugin,
+        nara::nav::PartitionNav2dBridgePlugin,
+    ))
+    .unwrap();
+    assert_strict_schedule(&mut app, CoreStage::TaskUpdate);
+}
+
 #[cfg(feature = "render-wgpu")]
 #[test]
 fn offscreen_plugin_group_extracts_without_ambiguity() {

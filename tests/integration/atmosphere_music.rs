@@ -458,6 +458,10 @@ fn camera_order_rtt_reflection_pause_and_repeated_extract_do_not_drive_the_score
 }
 
 fn check_repeated_extract(view: Camera) {
+    use nara::render_core::{
+        ViewportRect,
+        view::{AdditionalViews, ViewDimension},
+    };
     use nara::render_data::{CameraPipelines, InternalViewProducer, RenderTarget};
     #[derive(Resource, Default)]
     struct Extracts(Vec<u64>);
@@ -475,11 +479,6 @@ fn check_repeated_extract(view: Camera) {
         app.get_schedule_mut(RenderExtract).unwrap().unwrap(),
         Schedule::new(RenderExtract),
     );
-    app.add_systems(RenderExtract, move |world: &mut World| {
-        extract.run(world);
-        extract.run(world);
-    })
-    .unwrap();
     let world = app.world_mut().unwrap();
     for (x, state) in [(30., "peak"), (60., "base"), (90., "mirror")] {
         let zone = world.spawn(volume(x, 0)).id();
@@ -492,14 +491,25 @@ fn check_repeated_extract(view: Camera) {
         world.resource::<CameraPipelines>().require(view.kind()),
         Ok(())
     );
-    let camera = world.spawn((view, Transform::from_xyz(30., 0., 0.))).id();
+    world.init_resource::<nara::window::PrimaryWindowId>();
+    let main_viewport = ViewportRect::new(0, 0, 640, 360).unwrap();
+    let rtt_viewport = ViewportRect::new(0, 0, 256, 256).unwrap();
+    let camera = world
+        .spawn((
+            view.with_viewport(main_viewport),
+            Transform::from_xyz(30., 0., 0.),
+        ))
+        .id();
     let target = RenderTarget::Image(allocate_anonymous_handle().unwrap());
     let rtt = world
-        .spawn((view.with_target(target), Transform::from_xyz(60., 0., 0.)))
+        .spawn((
+            view.with_target(target).with_viewport(rtt_viewport),
+            Transform::from_xyz(60., 0., 0.),
+        ))
         .id();
     let mirror = world
         .spawn((
-            view.with_enabled(false),
+            view.with_viewport(main_viewport).with_enabled(false),
             Transform::from_xyz(90., 0., 0.),
             InternalViewProducer,
         ))
@@ -509,6 +519,31 @@ fn check_repeated_extract(view: Camera) {
         .entity_mut(mirror)
         .insert(nara::world3d::PlanarReflectionGuard);
     world.remove_resource::<PrimaryMusicObserver>();
+    let dimension = if view.flat().is_some() {
+        ViewDimension::TwoD
+    } else {
+        ViewDimension::ThreeD
+    };
+    app.add_systems(RenderExtract, move |world: &mut World| {
+        for _ in 0..2 {
+            extract.run(world);
+            let views = world
+                .resource::<AdditionalViews>()
+                .views(dimension)
+                .unwrap();
+            assert_eq!(views.len(), 2);
+            for (entity, target, viewport) in [
+                (camera, RenderTarget::PrimaryWindow, main_viewport),
+                (rtt, target, rtt_viewport),
+            ] {
+                let extracted = views.iter().find(|v| v.camera_entity == entity).unwrap();
+                assert_eq!(extracted.target, target);
+                assert_eq!(extracted.viewport, viewport);
+                assert_eq!(extracted.order, world.get::<Camera>(entity).unwrap().order);
+            }
+        }
+    })
+    .unwrap();
     frame(&mut app, 0);
     assert_eq!(app.world().resource::<Extracts>().0, [1, 1]);
     app.world_mut().unwrap().insert_resource(Player(player));
