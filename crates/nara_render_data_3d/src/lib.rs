@@ -32,6 +32,8 @@ mod gi3d;
 pub mod gpu_particles3d;
 mod heightfield_sources;
 mod hydrology3d;
+pub mod impostor;
+pub use impostor::*;
 #[cfg(feature = "runtime")]
 pub mod light_extraction;
 mod lighting3d;
@@ -97,12 +99,12 @@ pub use gpu_particles3d::{
 pub use heightfield_sources::{
     FoliageField3dSource, FoliageSettings3d, FoliageSpeciesKind3d, FoliageSpeciesMix3d,
     FoliageSpeciesWeight3d, Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d,
-    TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
+    TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d, WorldRectXz3d,
 };
 pub use hydrology3d::{
     HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, PreparedHydrologyWaterBody3d,
-    River3d, RiverControlPoint3d, WaterPhase3d, WaterSurfaceQuery, WorldBudgetCount3d,
-    freeze_potential,
+    River3d, RiverControlPoint3d, WaterPhase3d, WaterProximitySample, WaterSurfaceQuery,
+    WorldBudgetCount3d, freeze_potential,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CameraLightingCut3d, CookieAtlasLayout, CookieAtlasLimits,
@@ -167,10 +169,11 @@ pub use visibility::{
 pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
 pub use volumes3d::*;
 pub use volumetric_fog3d::{
-    FogGridDimensions, FogNoiseChannel3d, FogNoiseSpace3d, FogVolume3d, FogVolumeBlend3d,
-    FogVolumeNoise3d, FogVolumeShape3d, VolumetricFog3d,
+    AerialPerspectiveSettings3d, FogGridDimensions, FogNoiseChannel3d, FogNoiseSpace3d,
+    FogVolume3d, FogVolumeBlend3d, FogVolumeNoise3d, FogVolumeShape3d, VolumetricFog3d,
 };
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
+pub use world3d::biome_scatter::*;
 pub use world3d::{
     InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
     WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceEvaluator,
@@ -243,6 +246,7 @@ macro_rules! render_components_3d {
             VolumetricGodrays3d,
             WorldInteractor3d,
             WaterFloater3d,
+            BiomeScatter3d,
             Terrain3dSource,
             SurfaceAccumulation3d,
             SurfaceAccumulationOverrides3d,
@@ -377,6 +381,7 @@ pub fn register_render_data_3d_schemas(
         LightCookie3d,
         LodGroup3d,
         MultiMesh3d,
+        BiomeScatter3d,
         Terrain3dSource,
         FoliageField3dSource,
         WorldUi3d,
@@ -434,6 +439,7 @@ mod catalog_tests {
             "nara.AreaLight3d",
             "nara.AtmosphericSky3d",
             "nara.AutoExposure3d",
+            "nara.BiomeScatter3d",
             "nara.CameraOcclusionFade3d",
             "nara.CloudWeatherMap3d",
             "nara.DayNightCycle3d",

@@ -30,6 +30,11 @@ fn material_shader_rejects_invalid_wire_and_limits() {
         Err(Error::HookAbi(0))
     ));
     bytes[8] = 1;
+    assert!(matches!(
+        Shader3dAsset::from_cooked(&bytes),
+        Err(Error::HookAbi(1))
+    ));
+    bytes[8] = 2;
     bytes[4] = 2;
     assert!(matches!(
         Shader3dAsset::from_cooked(&bytes),

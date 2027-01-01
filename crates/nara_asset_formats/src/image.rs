@@ -23,8 +23,8 @@ mod cooked;
 mod decode;
 #[cfg(any(feature = "authoring", feature = "hdr-import"))]
 mod hdr;
-#[cfg(any(feature = "image-import", feature = "mip-bake"))]
 mod mipmap;
+pub use mipmap::dilate_transparent_rgb;
 mod mobile;
 pub mod selection;
 pub use nara_asset_core::texture::*;
@@ -790,6 +790,8 @@ pub enum ImageAssetCreateError {
     MipExtentLimit { extent: ImageExtent },
     #[error("texture baking requires RGBA8 input with linear channels for normals")]
     InvalidMipSource,
+    #[error("transparent RGB dilation requires straight alpha")]
+    PremultipliedDilation,
     #[error("unsupported block codec for {format:?}")]
     UnsupportedBlockCodec { format: ImageFormat },
     #[error("invalid or unsupported LDR block for {format:?}")]

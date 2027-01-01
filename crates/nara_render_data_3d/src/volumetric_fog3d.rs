@@ -9,6 +9,56 @@ use nara_scene::spatial::Transform;
 const MAX_FROXELS: u32 = 1_048_576;
 const MAX_GRID_DIMENSIONS: [u32; 3] = [256, 256, 128];
 
+/// Mean atmospheric extinction in inverse metres. Blend toward the sky as the
+/// absolute vertical component of the view direction falls from end to start.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct AerialPerspectiveSettings3d {
+    pub enabled: bool,
+    pub rayleigh_extinction_per_meter: LinearRgb,
+    pub mie_extinction_per_meter: f32,
+    pub horizon_blend_start: f32,
+    pub horizon_blend_end: f32,
+    pub horizon_blend_strength: f32,
+}
+
+impl Default for AerialPerspectiveSettings3d {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rayleigh_extinction_per_meter: LinearRgb::new(5.8e-6, 13.5e-6, 33.1e-6),
+            mie_extinction_per_meter: 2e-5,
+            horizon_blend_start: 0.0,
+            horizon_blend_end: 0.15,
+            horizon_blend_strength: 1.0,
+        }
+    }
+}
+
+impl AerialPerspectiveSettings3d {
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let start = finite(self.horizon_blend_start, d.horizon_blend_start).clamp(0.0, 0.999);
+        Self {
+            enabled: self.enabled,
+            rayleigh_extinction_per_meter: rgb(
+                self.rayleigh_extinction_per_meter,
+                d.rayleigh_extinction_per_meter,
+                64.0,
+            ),
+            mie_extinction_per_meter: finite(
+                self.mie_extinction_per_meter,
+                d.mie_extinction_per_meter,
+            )
+            .clamp(0.0, 64.0),
+            horizon_blend_start: start,
+            horizon_blend_end: finite(self.horizon_blend_end, d.horizon_blend_end)
+                .clamp(start + 0.001, 1.0),
+            horizon_blend_strength: finite(self.horizon_blend_strength, d.horizon_blend_strength)
+                .clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// Height fog and froxel sampling settings. The first enabled scene-wide or layer-matching
 /// component supplies the settings for a camera. Local volumes also work on their own.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
@@ -42,6 +92,8 @@ pub struct VolumetricFog3d {
     pub emissive_color: LinearRgb,
     /// Contribution of the camera's sky hemisphere to ambient in-scattering.
     pub sky_coupling: f32,
+    #[schema(default)]
+    pub aerial_perspective: AerialPerspectiveSettings3d,
 }
 
 impl Default for VolumetricFog3d {
@@ -62,6 +114,7 @@ impl Default for VolumetricFog3d {
             extinction_scale: 1.0,
             emissive_color: LinearRgb::BLACK,
             sky_coupling: 0.25,
+            aerial_perspective: AerialPerspectiveSettings3d::default(),
         }
     }
 }
@@ -102,6 +155,7 @@ impl VolumetricFog3d {
                 defaults.emissive_color,
                 nara_core::MAX_HALF_FLOAT,
             ),
+            aerial_perspective: self.aerial_perspective.sanitized(),
             sky_coupling: finite(self.sky_coupling, defaults.sky_coupling).clamp(0.0, 1.0),
         }
     }

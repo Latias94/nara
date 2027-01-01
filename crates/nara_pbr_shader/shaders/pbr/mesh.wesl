@@ -6,6 +6,8 @@ import package::pbr::mesh_output::{blend_output, clip_lod, outline_color, covera
 @if(PBR_LIT && VIEW_CLOUD_SHADOW) import package::pbr::bindings::cloud_shadow_map;
 @if(PBR_LIT) import package::pbr::reflections::ibl_sampler;
 import package::pbr::vertex::toward_camera;
+@if(CUSTOM_SHADOW_COVERAGE) import package::pbr::vertex::local_direction;
+@if(CUSTOM_SHADOW_COVERAGE) import package::pbr::relative_space::relative_translation;
 import package::core::math::unit;
 import package::pbr::bindings::{
     SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, USES_SCENE_COLOR, Vertex,
@@ -86,24 +88,24 @@ fn mesh_fog(shaded: vec3f, relative: vec3f) -> vec3f {
 
 @vertex
 fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
+    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false, false);
 }
 
 @vertex
 fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }
 
 @vertex
 fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false);
+    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
 }
 
 @vertex
 fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }
@@ -111,24 +113,24 @@ fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vert
 // Auxiliary vertex entry points share the same hooks and fragment stages as the base stream.
 @vertex
 fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, true, false);
 }
 
 @vertex
 fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, aux, true, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }
 
 @vertex
 fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
+    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
 }
 
 @vertex
 fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }
@@ -578,7 +580,7 @@ fn coverage_surface(input: Varyings, front: bool) -> SurfaceOverrideOutput {
 }
 
 @if(CUSTOM_SHADOW_COVERAGE)
-fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool) {
+fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool, direction: vec3f, is_shadow_pass: bool) {
     // Only triplanar base color needs the facing normal. Never sample a normal map here.
     var facing = vec3f(0.0);
     if (surfaces[surface_index].flags.w & TRIPLANAR) != 0u {
@@ -589,6 +591,7 @@ fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, surface_index: u32, g: 
     let alpha = shadow_coverage(ShadowCoverageInput(
         mapped.world, mapped.relative, raw_uv.xy, raw_uv.zw, mapped.color, base_alpha, cutoff, front,
         view.globals.wind_motion.z, mapped.instance_custom, mapped.instance_color,
+        local_direction(mapped.draw_index, direction), is_shadow_pass,
     ));
     if coverage_value(alpha, 0.0) < coverage_value(cutoff, 1.0) {
         discard;
@@ -599,7 +602,8 @@ fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, surface_index: u32, g: 
 fn clip_depth_coverage(input: Varyings, front: bool) {
     let surface_index = draws[input.draw_index].surface_index;
     let g = material_gradients(input);
-    clip_custom_coverage(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
+    clip_custom_coverage(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front,
+        toward_camera(input.relative), false);
 }
 
 @fragment
@@ -612,7 +616,18 @@ fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
         shadow_camera.light_source.xyz - input.relative * shadow_camera.light_source.w);
     @if(!PBR_FULL) let mapped = input;
     // Transmissive shadows also need the authored metallic value for attenuation.
-    @if(CUSTOM_SHADOW_COVERAGE && !PBR_TRANSMISSION) clip_custom_coverage(mapped, input.uv, surface_index, g, front);
+    @if(CUSTOM_SHADOW_COVERAGE && !PBR_TRANSMISSION) {
+        var direction = shadow_camera.light_source.xyz;
+        if shadow_camera.light_source.w == 1.0 {
+            let draw = draws[input.draw_index];
+            let rows = draw.world_from_local_rows;
+            let low = draw.local_from_world_rows;
+            let center = relative_translation(vec3f(rows[0].w, rows[1].w, rows[2].w),
+                shadow_camera.world_origin.xyz, vec3f(low[0].w, low[1].w, low[2].w));
+            direction = unit(direction - center, vec3f(0.0, 0.0, 1.0));
+        }
+        clip_custom_coverage(mapped, input.uv, surface_index, g, front, direction, true);
+    }
     @if(!CUSTOM_SHADOW_COVERAGE || PBR_TRANSMISSION) let surface = material_surface(mapped, input.uv, surface_index, g, front);
     @if(!CUSTOM_SHADOW_COVERAGE || PBR_TRANSMISSION) clip_alpha(surface);
     @if(PBR_TRANSMISSION || (PBR_FULL && !CUSTOM_MATERIAL)) if surfaces[surface_index].transmission.x > 0.0 && (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {

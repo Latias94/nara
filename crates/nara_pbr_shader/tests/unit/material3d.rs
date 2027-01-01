@@ -159,6 +159,20 @@ fn shadow_coverage_enforces_surface_resources_signature_and_discard_rules() {
         material(&COVERAGE.replace("return", "if input.front_facing { discard; } return")),
         Err(ShaderCompileError::FragmentDiscard { .. })
     ));
+    for hook in [
+        COVERAGE.replace("input.instance_custom.x", "shadow_camera.light_source.x"),
+        SURFACE.replace("input.uv0.x", "shadow_camera.light_source.x"),
+        VERTEX.replace("0.5", "shadow_camera.light_source.x"),
+    ] {
+        assert!(matches!(
+            material(&hook),
+            Err(ShaderCompileError::HookResource {
+                group: 0,
+                binding: 6,
+                ..
+            })
+        ));
+    }
     let scene = COVERAGE.replace(
         "input.base_color_alpha",
         "textureLoad(scene_color_image, vec2i(0), 0).a",
@@ -195,7 +209,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> vec3f {
 
 #[test]
 fn lighting_hook_screen_indirect_and_ao_have_distinct_accessors() {
-    assert_eq!(MATERIAL_3D_HOOK_ABI_VERSION, 1);
+    assert_eq!(MATERIAL_3D_HOOK_ABI_VERSION, 2);
     let old = material(
         r"
 fn lighting_custom(input: LightingCustomInput) -> vec3f {
@@ -334,7 +348,7 @@ fn direct_and_indirect_lighting_hooks_are_independent_and_require_a_lit_tier() {
 
 #[cfg(feature = "shader-wesl")]
 #[test]
-fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v1() {
+fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v2() {
     use nara_render_frame::shader::WeslSource;
 
     let source = format!(
@@ -359,7 +373,7 @@ fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v1() {
     let encoded = Shader3dAsset::from_compiled(compiled)
         .encode_cooked()
         .unwrap();
-    assert_eq!(&encoded[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+    assert_eq!(&encoded[..12], b"NM3S\x01\0\0\0\x02\0\0\0");
     let decoded = Shader3dAsset::from_cooked(&encoded).unwrap();
     assert!(hooks.direct_light_custom && hooks.indirect_light_custom);
     assert_eq!(decoded.compiled().hooks(), hooks);

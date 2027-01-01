@@ -646,3 +646,152 @@ fn verify_mask_override(glb: &[u8]) {
         "{error}"
     );
 }
+
+#[test]
+fn decoded_cutout_tail_failure_pins_lossless_storage_across_export_and_cache_hits() {
+    use nara_asset::{
+        NpakEntryKind,
+        image::{ImageAsset, decode_block_compressed_to_rgba8},
+    };
+    // The base survives ASTC. Mip 1 has two RGB values and uniform alpha 100,
+    // which the 48-level endpoint quantizer rounds below the inclusive cutoff.
+    let pixels: Vec<_> = (0..16)
+        .flat_map(|i| {
+            let rgb = if i % 4 < 2 { 90 } else { 150 };
+            [rgb, rgb, rgb, if i / 4 % 2 == 0 { 0 } else { 200 }]
+        })
+        .collect();
+    let expected = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        pixels.clone(),
+    )
+    .unwrap()
+    .generate_alpha_coverage_mips(100.0 / 255.0)
+    .unwrap();
+    let candidate = expected
+        .clone()
+        .compress(ImageFormat::Astc4x4UnormSrgb)
+        .unwrap();
+    let count = |bytes: &[u8]| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] >= 100)
+            .count()
+    };
+    let counts: Vec<_> = candidate
+        .mips()
+        .map(|m| count(&decode_block_compressed_to_rgba8(candidate.format(), m).unwrap()))
+        .collect();
+    assert_eq!(counts[0], count(&pixels));
+    assert_ne!(counts[1], count(expected.mips().nth(1).unwrap().bytes));
+    let project = project_with_asset(
+        "leaf.png",
+        "nara.image",
+        "(compression:Astc4x4,mipmaps:true,alpha_cutoff:Some(100))",
+        &encode_rgba8_png(4, 4, &pixels).unwrap(),
+    );
+    for hits in [0, 1] {
+        let report = targeted(project.path(), "mobile_astc");
+        assert_eq!(report.cache_hits, hits);
+        assert_eq!(report.required_textures, Default::default());
+        let bytes = NpakArchive::open(report.archive)
+            .unwrap()
+            .read_kind(SOURCE.parse().unwrap(), NpakEntryKind::Image)
+            .unwrap();
+        assert_eq!(ImageAsset::from_cooked(&bytes).unwrap(), expected);
+    }
+}
+
+#[cfg(feature = "schema-3d")]
+#[test]
+fn shared_mask_and_lut_override_explicit_cutout_and_keep_exact_rgb() {
+    use nara_asset::{AssetProductRef, NpakEntryKind, image::ImageAsset};
+    use nara_render_data::{ColorGradingLut, ColorGradingSettings};
+    use nara_scene::authoring::{SceneDocument, SceneEntity};
+    let mut pixels = [80, 140, 220, 255].repeat(64);
+    pixels[..4].copy_from_slice(&[20, 30, 40, 0]);
+    let project = project_with_asset(
+        "leaf.png",
+        "nara.image",
+        "(compression:Bc7,mipmaps:true,srgb:false,alpha_cutoff:Some(128),alpha_edge_dilation:Some(2))",
+        &encode_rgba8_png(16, 4, &pixels).unwrap(),
+    );
+    let root = project.path();
+    let assets = root.join("assets");
+    let manifest = root.join("nara.toml");
+    let material = "0193a100-1111-7000-8000-000000000044";
+    let scene = "0193a100-1111-7000-8000-000000000045";
+    let second = "0193a100-1111-7000-8000-000000000046";
+    let base = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("assets=[", &format!("assets=['{material}','{second}',"));
+    fs::write(
+        assets.join("second.mat3d.ron.meta"),
+        format!(r#"AssetMeta(id:"{second}",importer:"nara.material-3d",settings:())"#),
+    )
+    .unwrap();
+    fs::write(assets.join("second.mat3d.ron"),format!(r#"(alpha_mode:Mask(cutoff:0.4),base_color:(r:1.0,g:1.0,b:1.0,a:0.5),base_color_texture:Some((texture:(source:"{SOURCE}",product:(kind:"primary")))))"#)).unwrap();
+    fs::write(
+        assets.join("leaf.mat3d.ron.meta"),
+        format!(r#"AssetMeta(id:"{material}",importer:"nara.material-3d",settings:())"#),
+    )
+    .unwrap();
+    fs::write(assets.join("leaf.mat3d.ron"),format!(r#"(alpha_mode:Mask(cutoff:0.5),base_color_texture:Some((texture:(source:"{SOURCE}",product:(kind:"primary")))))"#)).unwrap();
+    fs::write(&manifest, &base).unwrap();
+    let image = AssetProductRef::primary(SOURCE.parse().unwrap());
+    let read = |preset, conflict| {
+        let report = targeted(root, preset);
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "nara.image.alpha_cutoff_conflict"
+                    && d.message.contains("{128, 204}")),
+            conflict,
+            "{:?}",
+            report.diagnostics
+        );
+        let bytes = NpakArchive::open(report.archive)
+            .unwrap()
+            .read_product_kind(image, NpakEntryKind::Image)
+            .unwrap();
+        ImageAsset::from_cooked(&bytes).unwrap()
+    };
+    assert_eq!(read("desktop", true).format(), ImageFormat::Bc7);
+    assert_eq!(
+        read("mobile_astc", true).format(),
+        ImageFormat::Astc4x4Unorm
+    );
+    fs::write(
+        &manifest,
+        base.replace("[delivery]", &format!("[delivery]\nscenes=['{scene}']")),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("entry.scene.ron.meta"),
+        format!(r#"AssetMeta(id:"{scene}",importer:"nara.scene",settings:())"#),
+    )
+    .unwrap();
+    let mut doc = SceneDocument::new(scene.parse().unwrap());
+    let mut row = SceneEntity::new(scene.parse().unwrap(), "grading");
+    row.set(&ColorGradingSettings {
+        secondary_lut: Some(ColorGradingLut::try_from_image(4, image).unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    doc.entities.push(row);
+    doc.write_with(
+        assets.join("entry.scene.ron"),
+        &nara_cook::schema::scene_schemas(&Default::default()).unwrap(),
+    )
+    .unwrap();
+    for preset in ["desktop", "mobile_astc"] {
+        let exact = read(preset, false);
+        assert_eq!(exact.format(), ImageFormat::Rgba8);
+        assert_eq!(exact.pixels(), pixels);
+    }
+}

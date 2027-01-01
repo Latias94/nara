@@ -112,6 +112,10 @@ pub struct VolumetricGodraysFeature3d {
     world: Option<nara_ecs::bevy_ecs::world::WorldId>,
 }
 
+fn cache_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
 fn history_key(config: &VolumetricGodrays3d) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
@@ -128,7 +132,7 @@ fn history_key(config: &VolumetricGodrays3d) -> u64 {
         config.dust_scale,
         config.dust_strength,
     ]
-    .map(f32::to_bits)
+    .map(cache_bits)
     .hash(&mut hash);
     config.ray_steps.hash(&mut hash);
     hash.finish()
@@ -198,6 +202,8 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
     fn finish_frame_extraction(&mut self, submitted: bool) {
         if submitted {
             self.history.finish_retirements(true);
+            self.presentations
+                .retain(|id, _| self.history.submitted(*id).is_some());
         } else {
             self.history.abort();
         }
@@ -228,7 +234,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         // Only discrete sampling changes cut shared lighting. The raymarch checks
         // its own per-view history against the full scattering configuration.
         self.configs.get(&view.id).map(|config| {
-            (u64::from(config.resolution_scale.to_bits()) << 32) | u64::from(config.ray_steps)
+            (u64::from(cache_bits(config.resolution_scale)) << 32) | u64::from(config.ray_steps)
         })
     }
 
@@ -449,6 +455,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
     fn clear_caches(&mut self) {
         self.prepared = None;
         self.gpu = None;
+        self.presentations.clear();
         self.history = Default::default();
     }
 }
@@ -509,4 +516,55 @@ fn ray_history_changes_with_scattering_configuration() {
         .ray_steps += 1;
     rays.extract(&world, &[&frame]);
     assert_ne!(rays.lighting_history_key(&frame.views()[0]), Some(first));
+}
+
+#[test]
+fn godray_history_ignores_signed_zero_and_prunes_retired_presentations() {
+    let mut config = VolumetricGodrays3d {
+        anisotropy: 0.0,
+        ..Default::default()
+    };
+    let key = history_key(&config);
+    config.anisotropy = -0.0;
+    assert_eq!(key, history_key(&config));
+    let mut world = World::new();
+    let camera = world.spawn(config).id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(
+            camera,
+            nara_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+        )],
+    );
+    let mut rays = VolumetricGodraysFeature3d::default();
+    let id = frame.views()[0].id;
+    let target = (frame.temporal_target(), frame.presentation_stamp());
+    rays.begin_frame_extraction(&world, &[&frame], true);
+    let temporal = nara_render_core::gpu::ViewTemporalContext {
+        prev_world_to_clip: nara_core::Mat4::IDENTITY,
+        prev_relative_world_to_clip: nara_core::Mat4::IDENTITY,
+        prev_origin: nara_core::Vec3::ZERO,
+        prev_forward: nara_core::Vec3::NEG_Z,
+        world_origin_offset: [0.0; 3],
+        time_seconds: 0.0,
+        delta_seconds: 0.0,
+        frame_index: 0,
+        reset_geometry: false,
+        reset_lighting: false,
+        target: frame.temporal_target(),
+        target_sequence: 1,
+    };
+    rays.history.stage(&frame, &frame.views()[0], temporal, key);
+    rays.finish_target(&frame, true);
+    rays.finish_frame_extraction(true);
+    assert_eq!(rays.presentations.get(&id), Some(&target));
+    rays.begin_frame_extraction(&world, &[], true);
+    rays.finish_frame_extraction(false);
+    assert_eq!(rays.presentations.len(), 1);
+    rays.begin_frame_extraction(&world, &[], true);
+    rays.finish_frame_extraction(true);
+    assert!(rays.presentations.is_empty());
+    rays.presentations.insert(id, target);
+    rays.clear_caches();
+    assert!(rays.presentations.is_empty());
 }

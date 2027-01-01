@@ -53,6 +53,28 @@ impl SceneAssetLinks for MultiMesh3d {
         }
     }
 }
+impl SceneAssetLinks for crate::BiomeScatter3d {
+    fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
+        for rule in &self.species {
+            for (name, product, kind) in [
+                ("species.mesh", rule.mesh, Mesh),
+                ("species.lod1", rule.lod1, Mesh),
+                ("species.lod2", rule.lod2, Mesh),
+                ("species.material", rule.material, NpakEntryKind::Material3d),
+                ("species.impostor", rule.impostor, Mesh),
+                (
+                    "species.impostor_material",
+                    rule.impostor_material,
+                    NpakEntryKind::Material3d,
+                ),
+            ] {
+                if let Some(product) = product {
+                    visit(name, product, kind);
+                }
+            }
+        }
+    }
+}
 impl SceneAssetLinks for Terrain3dSource {
     fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
         if let Some(field) = self.heightfield {
@@ -214,6 +236,29 @@ mod tests {
         assert_eq!(
             links(&particles),
             [("mesh", a, Mesh), ("atlas_texture", c, Image)]
+        );
+        let scatter = crate::BiomeScatter3d {
+            seed: 1,
+            species: vec![crate::BiomeSpeciesRule3d {
+                mesh: Some(a),
+                lod1: Some(b),
+                lod2: Some(c),
+                material: Some(a),
+                impostor: Some(b),
+                impostor_material: Some(c),
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            links(&scatter),
+            [
+                ("species.mesh", a, Mesh),
+                ("species.lod1", b, Mesh),
+                ("species.lod2", c, Mesh),
+                ("species.material", a, NpakEntryKind::Material3d),
+                ("species.impostor", b, Mesh),
+                ("species.impostor_material", c, NpakEntryKind::Material3d),
+            ]
         );
     }
 }

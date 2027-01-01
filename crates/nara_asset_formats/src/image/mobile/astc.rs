@@ -131,14 +131,20 @@ fn endpoints(mode: usize, values: &[u8], srgb: bool) -> Option<Endpoints> {
         _ => return None, // HDR endpoint mode
     }
     Some(colors.map(|color| {
-        color.map(|c| {
-            let c = c.clamp(0, 255) as u32;
-            if srgb { c * 256 + 128 } else { c * 257 }
+        std::array::from_fn(|channel| {
+            let c = color[channel].clamp(0, 255) as u32;
+            // Khronos ASTC §C.2.19: sRGB expansion ((c << 8) | 0x80) applies to RGB only;
+            // alpha always expands as linear UNORM16 (c * 257).
+            if srgb && channel < 3 {
+                c * 256 + 128
+            } else {
+                c * 257
+            }
         })
     }))
 }
 
-fn void_extent(bits: u128, output: &mut [u8]) -> Option<()> {
+fn void_extent(bits: u128, output: &mut [u8], alpha16: Option<&mut [u16]>) -> Option<()> {
     if bits & 0xfff != 0xdfc {
         return None;
     }
@@ -150,13 +156,38 @@ fn void_extent(bits: u128, output: &mut [u8]) -> Option<()> {
     for pixel in output.as_chunks_mut::<4>().0.iter_mut() {
         pixel.copy_from_slice(&[bytes[9], bytes[11], bytes[13], bytes[15]]);
     }
+    if let Some(alpha16) = alpha16 {
+        alpha16.fill(u16::from_le_bytes([bytes[14], bytes[15]]));
+    }
     Some(())
 }
 
 pub(super) fn decode(bits: u128, side: usize, srgb: bool, out: &mut [u8; 256]) -> Option<()> {
+    decode_with_alpha16(bits, side, srgb, out, None)
+}
+
+#[cfg(all(feature = "authoring", feature = "image-import", feature = "mip-bake"))]
+pub(super) fn decode_alpha_unorm16(
+    bits: u128,
+    side: usize,
+    srgb: bool,
+    out_alpha: &mut [u16; 64],
+) -> Option<()> {
+    let mut scratch = [0u8; 256];
+    decode_with_alpha16(bits, side, srgb, &mut scratch, Some(out_alpha))
+}
+
+fn decode_with_alpha16(
+    bits: u128,
+    side: usize,
+    srgb: bool,
+    out: &mut [u8; 256],
+    out_alpha: Option<&mut [u16; 64]>,
+) -> Option<()> {
     let output = &mut out[..side * side * 4];
+    let mut alpha_slice = out_alpha.map(|buf| &mut buf[..side * side]);
     if bits & 511 == 508 {
-        return void_extent(bits, output);
+        return void_extent(bits, output, alpha_slice);
     }
     let header = bits as usize;
     let grid = Grid::parse(header & 2047, side)?;
@@ -223,7 +254,13 @@ pub(super) fn decode(bits: u128, side: usize, srgb: bool, out: &mut [u8; 256]) -
             } else {
                 first
             };
-            *value = ((lo[c] * (64 - w) + hi[c] * w + 32) >> 14) as u8;
+            let c16 = (lo[c] * (64 - w) + hi[c] * w + 32) >> 6;
+            *value = (c16 >> 8) as u8;
+            if c == 3
+                && let Some(alpha) = alpha_slice.as_deref_mut()
+            {
+                alpha[i] = c16 as u16;
+            }
         }
     }
     Some(())

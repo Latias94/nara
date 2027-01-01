@@ -17,7 +17,7 @@ use crate::{
         shader_module, texture_entry, texture_layout, uniform_entry,
     },
     interactors::{GpuWorldInteractor3d, MAX_WORLD_INTERACTORS},
-    shader::builtin::WATER_3D,
+    shader::builtin::{WATER_3D, WATER_REACTIVE},
 };
 
 use super::{
@@ -62,7 +62,9 @@ pub(super) struct WaterGpu {
     pub(super) epoch: nara_render_core::gpu::GpuEpoch,
     pub(super) cache: WaterPipelineCache,
     parameters: Option<wgpu::Buffer>,
+    reactive_view: wgpu::Buffer,
     pub(super) bindings: HashMap<WaterBindingKey, WaterBindings>,
+    pub(super) reactive_bindings: HashMap<WaterReactiveBindingKey, WaterReactiveBinding>,
     pub(super) foam_jobs: Vec<(wgpu::BindGroup, [u32; 2])>,
     sampler: wgpu::Sampler,
     ocean_sampler: wgpu::Sampler,
@@ -163,6 +165,12 @@ impl WaterGpu {
             usage: wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
+        let reactive_view = gpu.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_water3d_reactive_view"),
+            size: size_of::<WaterReactiveViewUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let foam = cache
             .foam
             .take()
@@ -170,7 +178,9 @@ impl WaterGpu {
         Self {
             cache,
             parameters: None,
+            reactive_view,
             bindings: HashMap::new(),
+            reactive_bindings: HashMap::new(),
             foam_jobs: Vec::new(),
             sampler,
             ocean_sampler,
@@ -205,6 +215,7 @@ impl WaterGpu {
         {
             self.parameters = None;
             self.bindings.clear();
+            self.reactive_bindings.clear();
         }
         let destination = self.parameters.get_or_insert_with(|| {
             gpu.create_buffer(&wgpu::BufferDescriptor {
@@ -223,6 +234,22 @@ impl WaterGpu {
         gpu.encoder()
             .copy_buffer_to_buffer(&source, 0, destination, 0, size);
         Ok((source, destination.clone()))
+    }
+
+    pub(super) fn upload_reactive_view(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        uniform: &WaterReactiveViewUniform,
+    ) -> Result<(), WgpuRenderError> {
+        let bytes = bytemuck::bytes_of(uniform);
+        let source = gpu.upload_buffer(
+            "nara_water3d_reactive_view_upload",
+            wgpu::BufferUsages::COPY_SRC,
+            bytes,
+        )?;
+        gpu.encoder()
+            .copy_buffer_to_buffer(&source, 0, &self.reactive_view, 0, bytes.len() as u64);
+        Ok(())
     }
 
     pub(super) fn begin_frame(&mut self, world: &World) {
@@ -267,6 +294,7 @@ impl WaterGpu {
         ) {
             self.parameters = None;
             self.bindings.clear();
+            self.reactive_bindings.clear();
         }
         if submitted {
             self.frame = self.frame.saturating_add(1);

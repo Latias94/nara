@@ -28,6 +28,13 @@ struct VertexDisplaceInput {
     aux_normal_thickness: vec4f,
     aux_motion_accumulation: vec4f,
     aux_cluster_flags: vec2u,
+    // Undisplaced origin and direction columns from the frame being evaluated.
+    instance_center_camera_relative: vec3f,
+    world_from_local_x: vec3f,
+    world_from_local_y: vec3f,
+    world_from_local_z: vec3f,
+    is_shadow_pass: bool,
+    is_previous_frame: bool,
 };
 
 struct VertexDisplacement {
@@ -56,6 +63,11 @@ struct SurfaceOverrideInput {
     time_seconds: f32,
     instance_custom: vec4f,
     instance_color: vec4f,
+    // Unit vector toward the eye in instance space.
+    local_view_direction: vec3f,
+    world_from_local_x: vec3f,
+    world_from_local_y: vec3f,
+    world_from_local_z: vec3f,
 };
 
 @if(CUSTOM_SHADOW_COVERAGE)
@@ -71,6 +83,9 @@ struct ShadowCoverageInput {
     time_seconds: f32,
     instance_custom: vec4f,
     instance_color: vec4f,
+    // Toward the eye for depth, toward the light for shadows.
+    local_view_direction: vec3f,
+    is_shadow_pass: bool,
 };
 
 @if(CUSTOM_SHADOW_COVERAGE)

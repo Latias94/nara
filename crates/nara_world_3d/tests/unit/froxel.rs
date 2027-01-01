@@ -259,9 +259,21 @@ fn world_recipes_require_active_media_and_match_linked_sources() {
         GlobalTransform::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));
-    assert_eq!(collect(&world).len(), 7);
+    let check_water = |keys: Vec<nara_render_3d::EffectPsoRecipeKey3d>, total, masks| {
+        assert_eq!(keys.len(), total);
+        let reactive = keys.iter().filter(|key| {
+            key.owner == EffectPsoOwnerId("nara.world.water")
+                && key.pass == nara_render_3d::EffectPsoPassKind::ReactiveMask
+        });
+        assert_eq!(reactive.clone().count(), masks);
+        for key in reactive {
+            assert_eq!(key.view.color_format, wgpu::TextureFormat::R8Unorm);
+            assert_eq!(key.view.sample_count, 1);
+        }
+    };
+    check_water(collect(&world), 8, 1);
     world.spawn(crate::River3d::default());
-    assert_eq!(collect(&world).len(), 8);
+    check_water(collect(&world), 10, 2);
     let hook = crate::WaterSurfaceHook::from_wgsl(
         "fn water_surface(input: WaterSurfaceInput) -> vec3f { return input.base_color * 0.5; }",
     );
@@ -272,7 +284,7 @@ fn world_recipes_require_active_media_and_match_linked_sources() {
         InheritedVisibility::VISIBLE,
         hook,
     ));
-    assert_eq!(collect(&world).len(), 9);
+    check_water(collect(&world), 11, 2);
     assert_eq!(
         clouds.pso_shader_fingerprint(),
         EffectPsoOwnerId("nara.world.clouds").shader_fingerprint(&[CLOUDS_3D(), CLOUDS_NOISE_3D()])
@@ -282,6 +294,7 @@ fn world_recipes_require_active_media_and_match_linked_sources() {
         EffectPsoOwnerId("nara.world.water").shader_fingerprint(&[
             WATER_3D(),
             WATER_CUSTOM(),
+            WATER_REACTIVE(),
             FFT_OCEAN_3D()
         ])
     );

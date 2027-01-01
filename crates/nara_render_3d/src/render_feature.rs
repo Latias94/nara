@@ -93,7 +93,11 @@ impl Render3dShared {
     pub const REACTIVE_MASK_LABEL: &str = "3d.reactive_mask";
 }
 
-/// Single-sample outputs drawn against the final, read-only reverse-Z depth.
+/// Auxiliary surface outputs drawn against read-only reverse-Z depth.
+/// `Normals` and `ReactiveMask` render at 1× against final resolved depth.
+/// `Velocity` renders at the camera's raster sample count (`1× Rg16Float` or `4× Rgba16Float`
+/// before `MOTION_RESOLVE`), so velocity shaders should output `vec4f(vx, vy, 0.0, 0.0)` and
+/// specialize on `view.color_format` and `view.sample_count`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeatureSurfaceOutputs {
     Normals,

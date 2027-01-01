@@ -53,7 +53,7 @@ impl Feature {
 }
 @fragment fn opaque() -> @location(0) vec4f { return vec4f(0.25, 0.2, 0.1, 1.0); }
 @fragment fn normal() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
-@fragment fn velocity() -> @location(0) vec2f { return vec2f(0.125, -0.25); }
+@fragment fn velocity() -> @location(0) vec4f { return vec4f(0.125, -0.25, 0.0, 0.0); }
 @fragment fn reactive() -> @location(0) f32 { return 0.75; }
 "
                     .into(),

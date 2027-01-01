@@ -178,7 +178,7 @@ fn clear_rejection(entity: &mut EntityWorldMut<'_>) {
         entity.remove::<(RejectedModelSource, ModelSceneFailure)>();
         if entity
             .get::<Attempt>()
-            .is_some_and(|attempt| attempt.failed)
+            .is_some_and(|attempt| attempt.failure.is_some())
         {
             entity.remove::<Attempt>();
         }

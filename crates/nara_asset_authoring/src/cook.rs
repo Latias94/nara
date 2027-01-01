@@ -39,7 +39,7 @@ use crate::{
 
 /// Version of the raster image-to-NIMG importer, for cache keys.
 #[cfg(feature = "cook")]
-pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v1.raster.2";
+pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v1.raster.3";
 
 /// Version of the HDR/EXR-to-NIMG importer, for cache keys.
 #[cfg(feature = "cook")]
@@ -84,18 +84,25 @@ pub fn register_image_importer(importers: &mut ImporterRegistry) -> Result<(), I
                     "KTX2 image decoding is not supported by the built-in raster importer; register a custom KTX2 importer or convert to PNG/JPEG/WebP",
                 ));
             }
-            let cooked = cook_image_for_profile(
-                bytes,
-                context.meta(),
-                context.texture_profile(),
-                context.texture_constraints().and_then(|c| c.alpha_cutoff()),
-            )
-            .map_err(ImportError::adapter)?;
+            let primary = AssetProductRef::primary(context.source_id());
+            let mut settings = ImageImportSettings::from_meta(context.meta()).map_err(ImportError::adapter)?;
+            let constraints = context.texture_constraints();
+            let profile = context.resolve_texture_profile(primary, settings.allows_cutout_compression());
+            let cutoff = if constraints.is_some_and(|c| c.rgba8.contains(&primary)) {
+                // Exact readers may use RGB even where alpha is zero.
+                settings.alpha_edge_dilation = None;
+                settings.alpha_cutoff = None;
+                None
+            } else {
+                constraints.and_then(|c| c.alpha_cutoff())
+            };
+            let cooked = cook_image_for_profile(bytes, settings, profile, cutoff)
+                .map_err(ImportError::adapter)?;
             let compression = ImageAsset::inspect_cooked(&cooked)
                 .map_err(ImportError::adapter)?
                 .recommended_product_compression();
             let primary = ImportedProduct::new(
-                AssetProductRef::primary(context.source_id()),
+                primary,
                 NpakEntryKind::Image,
                 cooked,
                 Vec::new(),
@@ -140,17 +147,21 @@ pub fn register_hdr_image_importer(importers: &mut ImporterRegistry) -> Result<(
 /// Decodes source raster bytes (PNG/JPEG/WebP) and encodes base pixels and generated mips as NIMG.
 #[cfg(feature = "cook")]
 pub fn cook_image(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, ImageImportError> {
-    cook_image_for_profile(source, meta, TextureProfile::Default, None)
+    cook_image_for_profile(
+        source,
+        ImageImportSettings::from_meta(meta)?,
+        TextureProfile::Default,
+        None,
+    )
 }
 
 #[cfg(feature = "cook")]
 fn cook_image_for_profile(
     source: &[u8],
-    meta: &AssetMeta,
+    settings: ImageImportSettings,
     profile: TextureProfile,
     alpha_cutoff: Option<u8>,
 ) -> Result<Vec<u8>, ImageImportError> {
-    let settings = ImageImportSettings::from_meta(meta)?;
     let image = decode_image_with_coverage(source, settings, profile, alpha_cutoff)?;
     Ok(image.encode_cooked_with(NimgEncodeOptions {
         compression: settings.container_compression.into(),

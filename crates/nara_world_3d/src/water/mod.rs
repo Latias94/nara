@@ -91,6 +91,53 @@ struct WaterDraw {
     offsets: [u32; 2],
 }
 
+impl WaterDraw {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, grid_defaults: &wgpu::Buffer) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.vertices.as_ref().unwrap_or(grid_defaults).slice(..));
+        pass.set_bind_group(0, &self.bindings, &self.offsets);
+        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.count, 0, 0..1);
+        if self.ring_count > 1 {
+            pass.draw_indexed(self.ring_start..self.count, 0, 1..self.ring_count);
+        }
+    }
+}
+
+struct WaterReactiveDraw {
+    pipeline: Option<wgpu::RenderPipeline>,
+    bindings: Option<wgpu::BindGroup>,
+    parameters: wgpu::Buffer,
+    binding_key: gpu::WaterReactiveBindingKey,
+    index: wgpu::Buffer,
+    vertices: Option<wgpu::Buffer>,
+    count: u32,
+    ring_start: u32,
+    ring_count: u32,
+    offsets: [u32; 2],
+}
+
+impl WaterReactiveDraw {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, grid_defaults: &wgpu::Buffer) {
+        let (Some(pipeline), Some(bindings)) = (&self.pipeline, &self.bindings) else {
+            return;
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, self.vertices.as_ref().unwrap_or(grid_defaults).slice(..));
+        pass.set_bind_group(0, bindings, &self.offsets);
+        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.count, 0, 0..1);
+        if self.ring_count > 1 {
+            pass.draw_indexed(self.ring_start..self.count, 0, 1..self.ring_count);
+        }
+    }
+}
+
+struct WaterReactiveView {
+    raster_sample_count: u32,
+    draws: Vec<WaterReactiveDraw>,
+}
+
 struct PendingWater {
     entity: Entity,
     is_river: bool,
@@ -152,6 +199,7 @@ struct WaterDeviceState {
     lighting: Option<wgpu::BindGroup>,
     pending: Vec<PendingWater>,
     draws: Vec<WaterDraw>,
+    reactive_views: HashMap<nara_render_core::RenderViewId, WaterReactiveView>,
 }
 
 struct ExtractedWater {
@@ -224,8 +272,8 @@ impl RenderFeature3d for WaterFeature3d {
         self.prewarm_pipeline(ctx, key)
     }
     fn pso_shader_fingerprint(&self) -> [u8; 32] {
-        use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D, WATER_CUSTOM};
-        OWNER.shader_fingerprint(&[WATER_3D(), WATER_CUSTOM(), FFT_OCEAN_3D()])
+        use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D, WATER_CUSTOM, WATER_REACTIVE};
+        OWNER.shader_fingerprint(&[WATER_3D(), WATER_CUSTOM(), WATER_REACTIVE(), FFT_OCEAN_3D()])
     }
 
     fn prepare_device(
@@ -240,7 +288,8 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::SCENE_COLOR
+            flags: nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK
+                | nara_render_3d::FeatureFlags::SCENE_COLOR
                 | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
@@ -304,6 +353,7 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
         self.device.draws.clear();
+        self.device.reactive_views.clear();
         self.device.lighting = None;
         if !submitted {
             self.device.staged_reflections.clear();
@@ -354,17 +404,80 @@ impl RenderFeature3d for WaterFeature3d {
                 pass.set_bind_group(1, lighting, &[]);
             }
             for draw in &self.device.draws {
-                pass.set_pipeline(&draw.pipeline);
-                pass.set_vertex_buffer(
-                    0,
-                    draw.vertices.as_ref().unwrap_or(grid_defaults).slice(..),
-                );
-                pass.set_bind_group(0, &draw.bindings, &draw.offsets);
-                pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.count, 0, 0..1);
-                if draw.ring_count > 1 {
-                    pass.draw_indexed(draw.ring_start..draw.count, 0, 1..draw.ring_count);
-                }
+                draw.record(pass, grid_defaults);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output != nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
+            return Ok(());
+        }
+        let Some(reactive_view) = self.device.reactive_views.get_mut(&view.view.id) else {
+            return Ok(());
+        };
+        let Some(state) = &mut self.device.gpu else {
+            return Ok(());
+        };
+        let clip = view.raster_relative_world_to_clip;
+        let uniform = gpu::WaterReactiveViewUniform {
+            world_to_clip: clip.to_cols_array_2d(),
+            clip_to_world: clip.inverse().to_cols_array_2d(),
+            forward_exposure: view.forward.extend(view.fog_uniform[3][3]).to_array(),
+            sun_direction: view.lighting.sun_direction.extend(0.0).to_array(),
+            sun_radiance: view.lighting.sun_radiance.to_vec3().extend(0.0).to_array(),
+        };
+        state.upload_reactive_view(gpu, &uniform)?;
+        let target = crate::gpu::PipelineKey::from(view);
+        let formats = EffectPsoView3d {
+            color_format: view.color_format,
+            depth_format: Some(view.depth_format),
+            sample_count: view.sample_count,
+        };
+        let msaa_depth_bias = reactive_view.raster_sample_count > 1;
+        let mut count = 0;
+        for draw in &mut reactive_view.draws {
+            let river = draw.vertices.is_some();
+            if !state
+                .cache
+                .resident(target, river, true, msaa_depth_bias, None)
+            {
+                gpu::admit_reactive(gpu.gpu_context().into(), target, river)?;
+            }
+            draw.pipeline = Some(state.cache.pipeline(
+                gpu.device(),
+                formats,
+                river,
+                true,
+                msaa_depth_bias,
+                None,
+            ));
+            draw.bindings =
+                Some(state.bind_reactive(gpu.device(), &draw.parameters, draw.binding_key.clone()));
+            count += 1 + usize::from(draw.ring_count > 1);
+        }
+        gpu.record_draw_calls(count);
+        Ok(())
+    }
+
+    fn draw_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+            && let Some(reactive_view) = self.device.reactive_views.get(&view.view.id)
+            && let Some(state) = &self.device.gpu
+        {
+            for draw in &reactive_view.draws {
+                draw.record(pass, &state.grid_vertex_defaults);
             }
         }
         Ok(())

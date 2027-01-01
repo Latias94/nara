@@ -5,6 +5,30 @@ pub(crate) mod builtin {
 }
 
 #[cfg(test)]
+pub(crate) fn audit_surface_layout(
+    name: &str,
+    groups: &[&[wgpu::BindGroupLayoutEntry]],
+    expected: [[u32; 5]; 2],
+) {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    nara_render_3d::assert_webgpu_core_layout(name, groups);
+    let layout = PipelineRequirements::from_bind_group_layouts(groups);
+    let actual = [layout.vertex, layout.fragment].map(|c| {
+        [
+            c.sampled_textures,
+            c.samplers,
+            c.storage_buffers + c.writable_storage_buffers,
+            c.storage_textures + c.writable_storage_textures,
+            c.uniform_buffers,
+        ]
+    });
+    assert_eq!(
+        actual, expected,
+        "{name} vertex and fragment layout budgets"
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
@@ -33,6 +57,40 @@ mod tests {
 
         check_volume_layouts("Clouds", true, &clouds::raymarch_inputs());
         check_volume_layouts("Godrays", false, &godrays::raymarch_inputs());
+    }
+
+    #[test]
+    fn webgpu_core_temporal_surface_entries() {
+        use nara_pbr_shader::binding_budget::assert_webgpu_core;
+        let foliage = assert_webgpu_core("grass", builtin::FOLIAGE_3D(), false);
+        let water = assert_webgpu_core("water", builtin::WATER_3D(), false);
+        let water_reactive = assert_webgpu_core("water_reactive", builtin::WATER_REACTIVE(), false);
+        let counts = |name: &str| {
+            foliage
+                .iter()
+                .chain(&water)
+                .chain(&water_reactive)
+                .find(|(entry, _)| entry == name)
+                .unwrap()
+                .1
+        };
+        assert_eq!(counts("grass/vs_velocity"), [2, 2, 2, 0, 1]);
+        assert_eq!(counts("grass/fs_velocity"), [0, 0, 0, 0, 1]);
+        let reactive = counts("water_reactive/fs_reactive");
+        assert_eq!(reactive, [3, 2, 1, 0, 2]);
+        assert_eq!(counts("water_reactive/vs_main"), [2, 1, 1, 0, 2]);
+        assert_eq!(counts("water/vs_main"), [2, 1, 1, 0, 2]);
+        let color = counts("water/fs_main");
+        assert!(
+            reactive[0] < color[0],
+            "mask should skip reflection, refraction, and transient lighting textures"
+        );
+        assert!(
+            reactive
+                .into_iter()
+                .zip(color)
+                .all(|(mask, lit)| mask <= lit)
+        );
     }
 
     #[test]
@@ -71,6 +129,8 @@ mod tests {
                     (Vertex, "vs_main"),
                     (Fragment, "fs_main"),
                     (Fragment, "fs_depth_coverage"),
+                    (Vertex, "vs_velocity"),
+                    (Fragment, "fs_velocity"),
                 ][..],
             ),
             (
@@ -87,6 +147,11 @@ mod tests {
                 "WATER_3D",
                 builtin::WATER_3D(),
                 &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "WATER_REACTIVE",
+                builtin::WATER_REACTIVE(),
+                &[(Vertex, "vs_main"), (Fragment, "fs_reactive")][..],
             ),
             (
                 "FFT_OCEAN_3D",

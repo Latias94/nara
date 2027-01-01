@@ -1,5 +1,5 @@
 use super::*;
-use crate::image::{ImageAsset, ImageFormat::*};
+use crate::image::{ImageAsset, ImageFormat::*, MAX_IMPORT_DIMENSION};
 
 const MOBILE: [ImageFormat; 10] = [
     Etc2Rgb8Unorm,
@@ -543,4 +543,135 @@ fn nimg_v1_mobile_directory_round_trips_and_rejects_bad_ranges() {
             }
         }
     }
+}
+
+#[test]
+fn astc_alpha_endpoints_preserve_fourteen_passing_texels_despite_rgb_extremes() {
+    let mut pixels = [128, 128, 128, 255].repeat(16);
+    pixels[..8].copy_from_slice(&[0, 0, 0, 1, 255, 255, 255, 1]);
+    for format in [Astc4x4Unorm, Astc4x4UnormSrgb] {
+        let decoded = round_trip(format, ImageExtent::new(4, 4), &pixels);
+        assert_eq!(
+            decoded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] >= 128)
+                .count(),
+            14
+        );
+    }
+}
+
+#[cfg(all(feature = "mip-bake", feature = "authoring", feature = "image-import"))]
+#[test]
+fn astc_unorm16_alpha_and_xor_mask_verification_and_straight_dilated_mips() {
+    use crate::image::{
+        ImageImportCompression, ImageImportSettings, decode_image_with_settings, encode_rgba8_png,
+    };
+    // 1. ASTC sRGB alpha expands identically to linear UNORM16 (c * 257), not sRGB (c * 256 + 128).
+    let mut tile = [[100, 100, 100, 100]; 16];
+    tile[0] = [0, 0, 0, 0];
+    tile[15] = [255, 255, 255, 255];
+    let mut lin_block = [0u8; 16];
+    let mut srgb_block = [0u8; 16];
+    encode_mobile_block_rgba8(Astc4x4Unorm, tile.as_flattened(), &mut lin_block).unwrap();
+    encode_mobile_block_rgba8(Astc4x4UnormSrgb, tile.as_flattened(), &mut srgb_block).unwrap();
+    let lin_a16 = decode_block_compressed_alpha_unorm16(
+        Astc4x4Unorm,
+        ImageMip {
+            extent: ImageExtent::new(4, 4),
+            bytes: &lin_block,
+        },
+    )
+    .unwrap();
+    let srgb_a16 = decode_block_compressed_alpha_unorm16(
+        Astc4x4UnormSrgb,
+        ImageMip {
+            extent: ImageExtent::new(4, 4),
+            bytes: &srgb_block,
+        },
+    )
+    .unwrap();
+    assert_eq!(lin_a16, srgb_a16);
+    // At weight w=25 between 0 and 65535, a16 = 25600 < 100 * 257 = 25700 even though 25600 >> 8 == 100.
+    assert_eq!(lin_a16[1] >> 8, 100);
+    assert!(lin_a16[1] < 100 * 257);
+    let png = encode_rgba8_png(4, 4, tile.as_flattened()).unwrap();
+    let imported = decode_image_with_settings(
+        &png,
+        ImageImportSettings {
+            srgb: false,
+            mipmaps: true,
+            compression: ImageImportCompression::Astc4x4,
+            alpha_cutoff: Some(100),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        imported.format(),
+        Rgba8,
+        "UNORM16 mismatch must fall back to lossless Rgba8"
+    );
+
+    // 2. Opposite-sign per-texel flips (net zero coverage drift, non-zero XOR) must reject lossy cutout.
+    let mut xor_pixels = Vec::with_capacity(8 * 4 * 4);
+    for y in 0..4 {
+        for x in 0..8 {
+            let p = if x < 4 {
+                // Block 0: alpha 100 quantizes below cutoff 100 (false negative).
+                if x == 0 && y == 0 {
+                    [0, 0, 0, 0]
+                } else if x == 3 && y == 3 {
+                    [255, 255, 255, 255]
+                } else {
+                    [100, 100, 100, 100]
+                }
+            } else {
+                // Block 1: alpha 99 rounds up to passing on endpoints (false positive).
+                if x == 4 && y == 0 {
+                    [0, 0, 0, 0]
+                } else if x == 7 && y == 3 {
+                    [255, 255, 255, 255]
+                } else {
+                    [99, 99, 99, 103]
+                }
+            };
+            xor_pixels.extend_from_slice(&p);
+        }
+    }
+    let xor_png = encode_rgba8_png(8, 4, &xor_pixels).unwrap();
+    let xor_imported = decode_image_with_settings(
+        &xor_png,
+        ImageImportSettings {
+            srgb: false,
+            mipmaps: true,
+            compression: ImageImportCompression::Astc4x4,
+            alpha_cutoff: Some(100),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(xor_imported.format(), Rgba8);
+
+    // 2. Straight-alpha sRGB image with alpha_edge_dilation and no alpha_cutoff must keep
+    // pure opaque green on coarse mips instead of blending with transparent black.
+    let mut green = [[0u8, 0, 0, 0]; 16];
+    green[0] = [0, 255, 0, 255];
+    let green_png = encode_rgba8_png(4, 4, green.as_flattened()).unwrap();
+    let dilated = decode_image_with_settings(
+        &green_png,
+        ImageImportSettings {
+            srgb: true,
+            mipmaps: true,
+            compression: ImageImportCompression::Rgba8,
+            alpha_cutoff: None,
+            alpha_edge_dilation: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mip1 = dilated.mips().nth(1).unwrap().bytes;
+    assert_eq!(&mip1[..3], &[0, 255, 0], "mip1 RGB must stay pure green");
 }

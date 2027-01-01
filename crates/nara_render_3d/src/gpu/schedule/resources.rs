@@ -91,6 +91,8 @@ pub(in crate::gpu) const MOTION_INPUTS: ViewStepId = ViewStepId::new("motion_inp
 pub(in crate::gpu) const MOTION_BACKGROUND: ViewStepId = ViewStepId::new("motion_background");
 pub(in crate::gpu) const MOTION_OPAQUE: ViewStepId = ViewStepId::new("motion_opaque");
 pub(in crate::gpu) const MOTION: ViewStepId = ViewStepId::new("motion");
+pub(in crate::gpu) const FEATURE_VELOCITY_MSAA: ViewStepId =
+    ViewStepId::new("feature_velocity_msaa");
 pub(in crate::gpu) const MOTION_RESOLVE: ViewStepId = ViewStepId::new("motion_resolve");
 pub(in crate::gpu) const REFLECTANCE: ViewStepId = ViewStepId::new("reflectance");
 pub(in crate::gpu) const SSR_DELTA: ViewStepId = ViewStepId::new("ssr_delta");

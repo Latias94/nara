@@ -8,6 +8,9 @@ use nara_scene::{EnvironmentFrame3d, WorldWind3d};
 use crate::sanitize::{clamp_finite, nonneg_finite};
 use crate::world3d::horizontal;
 
+mod proximity;
+pub use proximity::WaterProximitySample;
+
 const SUBDIVISIONS: usize = 16;
 const GRID_SIDE: usize = 32;
 // Bound index amplification even for rivers folded back over the entire grid.
@@ -467,6 +470,7 @@ pub struct HydrologyField3d {
     anchors: Vec<[f64; 3]>,
     river_layers: nara_render_data::RenderLayers,
     bodies: Vec<PreparedHydrologyWaterBody3d>,
+    static_bodies: Vec<HydrologyWaterBody3d>,
     exclusions: Vec<(crate::WaterExclusion3d, Affine3A)>,
     exclusion_stats: WorldBudgetCount3d,
     exclusion_origin: [f64; 3],
@@ -492,8 +496,15 @@ impl HydrologyField3d {
         self.anchors.clear();
         self.river_layers = nara_render_data::RenderLayers::NONE;
         self.bodies.clear();
-        self.bodies
-            .extend(bodies.into_iter().filter_map(HydrologyWaterBody3d::prepare));
+        self.static_bodies.clear();
+        for body in bodies {
+            let mut mean = body.calm();
+            mean.water.size = mean.water.size.abs();
+            if mean.water.has_surface() && mean.origin_offset.into_iter().all(f64::is_finite) {
+                self.static_bodies.push(mean);
+            }
+            self.bodies.extend(body.prepare());
+        }
         self.potential = freeze_potential(frame);
         self.min = [f64::INFINITY; 2];
         self.max = [f64::NEG_INFINITY; 2];

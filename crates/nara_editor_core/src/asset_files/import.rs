@@ -14,13 +14,54 @@ pub enum ImageFilter {
     Linear,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub enum ImageCompression {
+    #[default]
     Rgba8,
     Bc4,
     Bc5,
     Bc7,
     Auto,
+}
+
+// Unified wire parser for all desktop and mobile compression values so malformed sidecars
+// report the actual field error instead of blaming a desktop codec against a mobile-only enum.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+enum WireImageCompression {
+    #[default]
+    Rgba8,
+    Bc4,
+    Bc5,
+    Bc7,
+    Etc2Rgb8,
+    Etc2Rgba8,
+    Astc4x4,
+    Auto,
+}
+
+impl WireImageCompression {
+    fn split(self) -> (ImageCompression, Option<MobileCompression>) {
+        match self {
+            Self::Rgba8 => (ImageCompression::Rgba8, None),
+            Self::Bc4 => (ImageCompression::Bc4, None),
+            Self::Bc5 => (ImageCompression::Bc5, None),
+            Self::Bc7 => (ImageCompression::Bc7, None),
+            Self::Auto => (ImageCompression::Auto, None),
+            Self::Astc4x4 => (ImageCompression::Auto, Some(MobileCompression::Astc4x4)),
+            Self::Etc2Rgb8 => (ImageCompression::Auto, Some(MobileCompression::Etc2Rgb8)),
+            Self::Etc2Rgba8 => (ImageCompression::Auto, Some(MobileCompression::Etc2Rgba8)),
+        }
+    }
+}
+
+// The native inspector cycles through a closed set of desktop choices. Preserve a
+// mobile sidecar's original codec when editing unrelated fields through that inspector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+enum MobileCompression {
+    #[default]
+    Astc4x4,
+    Etc2Rgb8,
+    Etc2Rgba8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -41,19 +82,59 @@ pub enum ImageColorUsage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename = "ImageImportSettings")]
-pub struct ImageSettings {
+pub struct ImageSettingsFields<C> {
     pub srgb: bool,
     pub filter: ImageFilter,
     pub mipmaps: bool,
-    pub compression: ImageCompression,
+    pub compression: C,
+    pub alpha_cutoff: Option<u8>,
+    pub alpha_edge_dilation: Option<u8>,
     pub normal_map: bool,
     pub premultiplied_alpha: bool,
     pub container_compression: ContainerCompression,
 }
 
+pub type ImageSettings = ImageSettingsFields<ImageCompression>;
+
+impl<C> ImageSettingsFields<C> {
+    fn with_compression<T>(self, compression: T) -> ImageSettingsFields<T> {
+        ImageSettingsFields {
+            srgb: self.srgb,
+            filter: self.filter,
+            mipmaps: self.mipmaps,
+            compression,
+            alpha_cutoff: self.alpha_cutoff,
+            alpha_edge_dilation: self.alpha_edge_dilation,
+            normal_map: self.normal_map,
+            premultiplied_alpha: self.premultiplied_alpha,
+            container_compression: self.container_compression,
+        }
+    }
+}
+
 impl ImageSettings {
     /// Validates mutually exclusive color/normal-map/alpha combinations before persisting.
     pub const fn validate(&self) -> Result<(), &'static str> {
+        if let Some(code) = self.alpha_cutoff {
+            if code == 0 || code == 255 {
+                return Err("alpha_cutoff must be in 1..=254");
+            }
+            if !self.mipmaps {
+                return Err("alpha_cutoff requires mipmaps: true");
+            }
+            if matches!(
+                self.compression,
+                ImageCompression::Bc4 | ImageCompression::Bc5
+            ) {
+                return Err("Cutouts require a format that preserves alpha");
+            }
+        }
+        if self.premultiplied_alpha && self.alpha_edge_dilation.is_some() {
+            return Err("Transparent RGB dilation requires straight alpha");
+        }
+        if self.premultiplied_alpha && matches!(self.compression, ImageCompression::Bc4) {
+            return Err("Bc4 discards alpha and cannot encode premultiplied alpha");
+        }
         if self.normal_map && self.srgb {
             return Err("Normal maps require linear color");
         }
@@ -107,13 +188,15 @@ impl ImageSettings {
     }
 }
 
-impl Default for ImageSettings {
+impl<C: Default> Default for ImageSettingsFields<C> {
     fn default() -> Self {
         Self {
             srgb: true,
             filter: ImageFilter::Nearest,
             mipmaps: false,
-            compression: ImageCompression::Rgba8,
+            compression: C::default(),
+            alpha_cutoff: None,
+            alpha_edge_dilation: None,
             normal_map: false,
             premultiplied_alpha: false,
             container_compression: ContainerCompression::Auto,
@@ -156,6 +239,8 @@ pub struct AssetImportDraft {
     asset_digest: [u8; 32],
     baseline: Option<[u8; 32]>,
     original: Option<ImageSettings>,
+    original_mobile: Option<MobileCompression>,
+    mobile: Option<MobileCompression>,
     image: Option<ImageSettings>,
 }
 
@@ -177,14 +262,19 @@ impl AssetImportDraft {
         } else {
             default_meta(path)?
         };
+        let mut mobile = None;
         let image = if meta.importer() == IMAGE_IMPORTER
             && classification.is_some_and(|rule| rule.suffix() == "png")
         {
             Some(if meta.settings::<()>().is_ok() {
                 ImageSettings::default()
             } else {
-                meta.settings()
-                    .map_err(|e| AssetFileError::Settings(e.to_string()))?
+                let parsed = meta
+                    .settings::<ImageSettingsFields<WireImageCompression>>()
+                    .map_err(|e| AssetFileError::Settings(e.to_string()))?;
+                let (compression, preserved_mobile) = parsed.compression.split();
+                mobile = preserved_mobile;
+                parsed.with_compression(compression)
             })
         } else {
             None
@@ -197,6 +287,8 @@ impl AssetImportDraft {
             asset_digest,
             baseline: bytes.as_deref().map(content_digest),
             original: image,
+            original_mobile: mobile,
+            mobile,
             image,
         })
     }
@@ -217,8 +309,34 @@ impl AssetImportDraft {
         self.image.as_mut()
     }
 
+    /// Drops any preserved mobile-only codec so `ImageCompression::Auto` persists as `Auto`.
+    pub fn clear_mobile_compression(&mut self) {
+        self.mobile = None;
+    }
+
+    fn effective_mobile(&self) -> Option<MobileCompression> {
+        self.mobile.filter(|_| {
+            self.image
+                .is_some_and(|settings| settings.compression == ImageCompression::Auto)
+        })
+    }
+
+    /// Validates the full draft, including preserved mobile codecs such as `Etc2Rgb8`.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let Some(settings) = self.image else {
+            return Ok(());
+        };
+        settings.validate()?;
+        if self.effective_mobile() == Some(MobileCompression::Etc2Rgb8)
+            && settings.alpha_cutoff.is_some()
+        {
+            return Err("Etc2Rgb8 discards cutout alpha");
+        }
+        Ok(())
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.original != self.image
+        self.original != self.image || self.original_mobile != self.effective_mobile()
     }
 
     pub fn can_apply(&self) -> bool {
@@ -234,16 +352,25 @@ impl AssetImportDraft {
         if !self.can_apply() {
             return Ok(());
         }
+        self.validate()
+            .map_err(|message| AssetFileError::Settings(message.into()))?;
         let meta = match self.image {
             Some(settings) => {
-                settings
-                    .validate()
-                    .map_err(|message| AssetFileError::Settings(message.into()))?;
-                encode(Sidecar {
-                    id: self.meta.id(),
-                    importer: self.meta.importer(),
-                    settings,
-                })?
+                let id = self.meta.id();
+                let importer = self.meta.importer();
+                if let Some(codec) = self.effective_mobile() {
+                    encode(Sidecar {
+                        id,
+                        importer,
+                        settings: settings.with_compression(codec),
+                    })?
+                } else {
+                    encode(Sidecar {
+                        id,
+                        importer,
+                        settings,
+                    })?
+                }
             }
             None => self.meta.clone(),
         };
@@ -267,6 +394,8 @@ impl AssetImportDraft {
         })?;
         self.baseline = Some(content_digest(bytes));
         self.meta = meta;
+        self.mobile = self.effective_mobile();
+        self.original_mobile = self.mobile;
         self.original = self.image;
         Ok(())
     }

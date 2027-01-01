@@ -366,3 +366,133 @@ fn etc2_array_layers_keep_one_format_and_bc4_rejects_premultiplication() {
             .contains("Bc4")
     );
 }
+
+#[test]
+fn cutout_settings_validate_before_decoding() {
+    use nara_asset_formats::image::ImageImportSettings;
+    for code in [0, 255] {
+        assert!(matches!(
+            ImageImportSettings::from_meta(&sidecar(&format!(
+                "(mipmaps:true,alpha_cutoff:Some({code}))"
+            ))),
+            Err(ImageImportError::InvalidAlphaCutoff(_))
+        ));
+    }
+    for codec in ["Bc4", "Bc5", "Etc2Rgb8"] {
+        assert!(matches!(
+            ImageImportSettings::from_meta(&sidecar(&format!(
+                "(mipmaps:true,alpha_cutoff:Some(128),compression:{codec})"
+            ))),
+            Err(ImageImportError::CutoutLosesAlpha(_))
+        ));
+    }
+    assert!(matches!(
+        ImageImportSettings::from_meta(&sidecar("(alpha_cutoff:Some(1))")),
+        Err(ImageImportError::CutoffRequiresMips)
+    ));
+    assert!(matches!(
+        ImageImportSettings::from_meta(&sidecar(
+            "(premultiplied_alpha:true,alpha_edge_dilation:Some(1))"
+        )),
+        Err(ImageImportError::Mipmaps(
+            ImageAssetCreateError::PremultipliedDilation
+        ))
+    ));
+}
+
+#[test]
+fn cache_distinguishes_cutout_settings_material_inputs_and_exact_consumers() {
+    use nara_asset_authoring::cook::ImportCache;
+    use nara_asset_core::{AssetProductRef, TextureConstraints, TextureProfile};
+    let dir = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(dir.path()).unwrap();
+    let mut registry = ImporterRegistry::default();
+    register_image_importer(&mut registry).unwrap();
+    let mut pixels = [32, 92, 130, 0].repeat(16);
+    pixels[..4].copy_from_slice(&[90, 10, 255, 255]);
+    let source = png(4, 4, &pixels);
+    let mut constraints = TextureConstraints::default();
+    let primary = AssetProductRef::primary(sidecar("()").id());
+    let run = |constraints: &TextureConstraints, cutoff, radius, codec: &str, hit| {
+        let meta = sidecar(&format!(
+            "(mipmaps:true,compression:{codec},alpha_cutoff:Some({cutoff}),alpha_edge_dilation:Some({radius}))"
+        ));
+        let ctx = ImportContext::new(&meta, "host")
+            .with_texture_profile(TextureProfile::Astc)
+            .with_texture_constraints(constraints);
+        let (bundle, cached) = cache
+            .get_or_import_bundle(&registry, &source, &ctx)
+            .unwrap();
+        assert_eq!(cached, hit);
+        ImageAsset::from_cooked(&bundle.primary().bytes).unwrap()
+    };
+    constraints.masks.insert(primary);
+    constraints.alpha_cutoffs.insert(128);
+    let image = run(&constraints, 128, 1, "Astc4x4", false);
+    assert_eq!(image.format(), ImageFormat::Astc4x4UnormSrgb);
+    run(&constraints, 128, 1, "Astc4x4", true);
+    run(&constraints, 129, 1, "Astc4x4", false);
+    run(&constraints, 128, 2, "Astc4x4", false);
+    let lossless = run(&constraints, 128, 2, "Rgba8", false);
+    assert_eq!(lossless.format(), ImageFormat::Rgba8);
+    assert_eq!(&lossless.pixels()[8..12], &[90, 10, 255, 0]);
+    assert_eq!(
+        &lossless.mips().nth(1).unwrap().bytes[4..8],
+        &[90, 10, 255, 0]
+    );
+    constraints.alpha_cutoffs.insert(192);
+    run(&constraints, 128, 1, "Astc4x4", false);
+    constraints.alpha_cutoffs.insert(200);
+    run(&constraints, 128, 1, "Astc4x4", false);
+    constraints.rgba8.insert(primary);
+    let exact = run(&constraints, 128, 1, "Astc4x4", false);
+    assert_eq!(exact.format(), ImageFormat::Rgba8);
+    assert_eq!(exact.pixels(), pixels);
+}
+
+#[test]
+fn bc7_cutouts_verify_the_decoded_chain_at_the_authored_threshold() {
+    use nara_asset_formats::image::{ImageExtent, decode_block_compressed_to_rgba8};
+    let pixels: Vec<_> = (0..16)
+        .flat_map(|i| {
+            [
+                (i * 41) as u8,
+                (i * 127) as u8,
+                (i * 73) as u8,
+                97 + (i % 7) as u8,
+            ]
+        })
+        .collect();
+    let expected = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        pixels.clone(),
+    )
+    .unwrap()
+    .generate_alpha_coverage_mips(100.0 / 255.0)
+    .unwrap();
+    let candidate = expected.clone().compress(ImageFormat::Bc7).unwrap();
+    let count = |bytes: &[u8]| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] >= 100)
+            .count()
+    };
+    let drift = expected
+        .mips()
+        .zip(candidate.mips())
+        .any(|(original, compressed)| {
+            let decoded = decode_block_compressed_to_rgba8(ImageFormat::Bc7, compressed).unwrap();
+            count(original.bytes) != count(&decoded)
+        });
+    assert!(drift, "fixture must exercise BC7 coverage loss");
+    let result = decode_png_source(
+        &png(4, 4, &pixels),
+        &sidecar("(mipmaps:true,alpha_cutoff:Some(100),compression:Bc7)"),
+    )
+    .unwrap();
+    assert_eq!(result, expected);
+}

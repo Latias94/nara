@@ -645,6 +645,7 @@ impl Cooker {
             }
         }
         if let Some(diagnostics) = diagnostics {
+            diagnostics.extend(std::mem::take(&mut links.texture_warnings));
             links.check_mix_audio(self, stop, |error, reference| {
                 diagnostics.push(Diagnostic::from(&walk.locate(error, reference)));
             })?;

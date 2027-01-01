@@ -35,7 +35,7 @@ type ExternalImporters = BTreeMap<String, crate::external_importer::ExternalImpo
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
-const COOK_ABI: &str = "nara.cook.texture-target.v4";
+const COOK_ABI: &str = "nara.cook.texture-target.v5";
 const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]

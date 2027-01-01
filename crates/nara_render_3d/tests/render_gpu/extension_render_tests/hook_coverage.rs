@@ -290,6 +290,16 @@ fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
+    check_local_shadow(false);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn hook_v2_local_shadow_uses_light_relative_to_the_undisplaced_instance() {
+    check_local_shadow(true);
+}
+
+fn check_local_shadow(masked: bool) {
     use nara_render_3d::PointLight;
     use nara_scene::WorldWind3d;
 
@@ -324,12 +334,25 @@ fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
     world.entity_mut(receiver).insert(NotShadowCaster);
     let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
-    let shader = ShaderMaterial3d::from_wgsl_with_options(
-        r"
+    let displacement = r"
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let offset = input.instance_custom.xyz * input.wind_direction_speed.z * 0.25;
     return VertexDisplacement(offset, input.world_normal, input.world_tangent);
-}",
+}";
+    let coverage = r"
+fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
+    // Orthographic camera, point light at (0, 0.7, -1), and a 2x local X scale.
+    let expected_light = select(vec3f(0.0, 0.35, 2.0), vec3f(0.25, 0.6, 2.0), input.instance_custom.x > 0.0);
+    let expected = select(vec3f(0.0, 0.0, 1.0), normalize(expected_light), input.is_shadow_pass);
+    return select(0.0, 1.0, distance(input.local_view_direction, expected) < 0.0001);
+}";
+    let source = if masked {
+        format!("{displacement}{coverage}")
+    } else {
+        displacement.to_owned()
+    };
+    let shader = ShaderMaterial3d::from_wgsl_with_options(
+        &source,
         Material3dOptions {
             tier: MaterialLayoutTier::UnlitCustom,
             vertex_bounds_padding: 1.0,
@@ -339,11 +362,21 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     .unwrap();
     let center = Vec3::new(-0.5, 0.1, -3.0);
     let offset = Vec3::new(0.5, 0.25, 0.0);
+    let transform = |translation| Transform {
+        translation,
+        scale: Vec3::new(if masked { 2.0 } else { 1.0 }, 1.0, 1.0),
+        ..Default::default()
+    };
+    let alpha = if masked {
+        AlphaMode::Mask { cutoff: 0.5 }
+    } else {
+        AlphaMode::Opaque
+    };
     let caster = world
         .spawn((
             quad(Vec2::splat(0.20)),
-            Transform::from_translation(center),
-            unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Opaque),
+            transform(center),
+            unlit(Color::rgb(0.0, 1.0, 0.0), alpha),
             MaterialInstanceData3d(offset.extend(0.0)),
             shader,
         ))
@@ -360,7 +393,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     world
         .entity_mut(caster)
         .remove::<MaterialInstanceData3d>()
-        .insert(Transform::from_translation(center + offset));
+        .insert(transform(center + offset));
     propagate_scene(&mut world);
     let translated = render(&world);
     world.entity_mut(caster).insert(NotShadowCaster);

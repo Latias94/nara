@@ -76,6 +76,7 @@ pub(super) struct ProductLinks {
     pub(super) policy: crate::delivery::DeliveryPolicy,
     // Set union gives exact-pixel consumers precedence over ordinary sampled uses.
     pub(super) textures: BTreeMap<AssetId, nara_asset::image::TextureConstraints>,
+    pub(super) texture_warnings: Vec<crate::diagnostics::Diagnostic>,
     #[cfg(feature = "3d")]
     pub(super) pso: pso::PsoProducts,
     pub(super) meshes: BTreeMap<AssetProductRef, MeshTopology>,
@@ -142,15 +143,14 @@ impl ProductLinks {
     }
 
     pub(super) fn require_mask(&mut self, image: AssetProductRef, alpha: f32, cutoff: f32) {
-        self.require_rgba8(image);
-        if image.is_primary()
-            && let Some(code) = (0..=u8::MAX).find(|&a| f32::from(a) / 255.0 * alpha >= cutoff)
-        {
-            self.textures
-                .entry(image.source_id())
-                .or_default()
-                .alpha_cutoffs
-                .insert(code);
+        let constraints = self.textures.entry(image.source_id()).or_default();
+        constraints.masks.insert(image);
+        if image.is_primary() {
+            if let Some(code) = (0..=u8::MAX).find(|&a| f32::from(a) / 255.0 * alpha >= cutoff) {
+                constraints.alpha_cutoffs.insert(code);
+            } else {
+                constraints.unpassable_mask = true;
+            }
         }
     }
 
@@ -318,7 +318,7 @@ impl ProductLinks {
     }
     pub(super) fn finish(
         mut self,
-        cooker: &Cooker,
+        cooker: &mut Cooker,
         mut pack: BTreeMap<AssetProductRef, Payload>,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
@@ -740,6 +740,8 @@ impl ProductLinks {
                 Ok((id, path))
             })
             .collect::<Result<_, DeliveryError>>()?;
+        // Publish import diagnostics through the Cook report on both misses and hits.
+        cooker.cache_warnings.extend(self.texture_warnings);
         Ok(Pack {
             policy: self.policy,
             limits: cooker.limits,

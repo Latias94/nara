@@ -970,14 +970,15 @@ fn old_camera_receipt_requires_recook_with_identical_inputs() {
     verify().unwrap();
     let receipt = archive.with_file_name("game.npak.receipt.json");
     let text = fs::read_to_string(&receipt).unwrap();
-    assert!(text.contains("nara.cook.texture-target.v4"));
+    assert!(text.contains("nara.cook.texture-target.v5"));
     for old in [
+        "nara.cook.texture-target.v4",
         "nara.cook.texture-target.v3",
         "nara.cook.mtoon.v2",
         "nara.cook.unified-camera.v1",
         "nara.cook.unified-spatial.v1",
     ] {
-        fs::write(&receipt, text.replace("nara.cook.texture-target.v4", old)).unwrap();
+        fs::write(&receipt, text.replace("nara.cook.texture-target.v5", old)).unwrap();
         assert!(
             matches!(verify(), Err(DeliveryError::RecookRequired(reason)) if reason.to_string().contains("ABI"))
         );

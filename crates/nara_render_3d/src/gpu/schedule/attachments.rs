@@ -100,6 +100,7 @@ pub(super) fn plan_motion(
     depth: Option<(GraphTextureHandle, MsaaSamples)>,
     scene_color: Option<GraphTextureHandle>,
     preserves_outside: bool,
+    feature_velocity: bool,
     mut reads: Vec<GraphTextureHandle>,
 ) -> GpuResult {
     let descriptor = PooledTextureDescriptor::target(graph.extent(), motion::FORMAT);
@@ -133,8 +134,20 @@ pub(super) fn plan_motion(
             &reads,
             &[multisampled.with_key(texture::VELOCITY)],
         );
+        let resolved_source = if feature_velocity {
+            let next = graph.next_version(multisampled);
+            graph.add_pass(
+                PassId("3d.feature_velocity_samples"),
+                FEATURE_VELOCITY_MSAA,
+                &[depth, multisampled.with_key(texture::VELOCITY)],
+                &[next.with_key(texture::VELOCITY)],
+            );
+            next
+        } else {
+            multisampled
+        };
         let reads = [
-            multisampled,
+            resolved_source,
             depth,
             prior.unwrap_or(depth).with_key(texture::PREVIOUS_VELOCITY),
         ];

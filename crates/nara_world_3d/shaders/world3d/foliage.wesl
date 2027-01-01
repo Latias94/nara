@@ -18,7 +18,7 @@ struct Foliage {
     normal_from_local: mat3x3f,
     frustum: array<vec4f, 6>,
     local_from_grid: array<vec4f, 2>,
-    camera_spacing: vec4f, // Reserved xyz and grid cell size.
+    camera_spacing: vec4f, // Current origin relative to the previous origin and grid cell size.
     grid_offsets: vec4f, // First grid cell relative to the eye and to the field origin.
     cell_origin: vec4u, // Low integer bits of the first absolute world cell.
     cells: vec4u, // Cell counts and ceil(log2(count)) on X and Z.
@@ -47,6 +47,11 @@ struct Foliage {
     sway_quantize_steps: f32,
     phases: vec4f, // Rolling wind and gust phases, then NDC units per viewport pixel.
     colors: array<vec4f, 4>, // Root, tip, dry tip, and subsurface colors in linear RGB.
+    previous_clip: mat4x4f,
+    previous_clip_to_view_depth: vec4f,
+    previous_globals: GlobalShaderParams,
+    previous_wind: vec4f, // Local phases and zeroed wind tile shift.
+    jitter: vec4f, // Current and previous NDC jitter.
 }
 
 struct Blade {
@@ -200,32 +205,32 @@ fn species_coverage(kind: u32, u: f32, t: f32, variant: f32) -> f32 {
 
 // Project a world direction into the screen plane at the current point. The common
 // denominator can be omitted when only the projected direction is needed.
-fn screen_direction(point_clip: vec4f, direction: vec3f) -> vec2f {
-    let clip_delta = grass.view.view_proj * vec4f(direction, 0.0);
+fn screen_direction(projection: mat4x4f, point_clip: vec4f, direction: vec3f) -> vec2f {
+    let clip_delta = projection * vec4f(direction, 0.0);
     return (clip_delta.xy * point_clip.w - point_clip.xy * clip_delta.w) / grass.phases.zw;
 }
 
-fn wind_bend(blade: Blade, tint: f32, clump_phase: f32) -> vec2f {
+fn wind_bend(blade: Blade, tint: f32, clump_phase: f32, globals: GlobalShaderParams, phases: vec2f, shift: vec2f) -> vec2f {
     if grass.wind.z == 0.0 {
         return vec2f(0.0);
     }
-    if grass.globals.wind_tile.z > 0.0 {
-        if grass.globals.wind.z == 0.0 {
+    if globals.wind_tile.z > 0.0 {
+        if globals.wind.z == 0.0 {
             return vec2f(0.0);
         }
-        let uv = grass.globals.wind_tile.xy + blade.position_from_eye.xz * grass.globals.wind_tile.z;
+        let uv = globals.wind_tile.xy + (blade.position_from_eye.xz + shift) * globals.wind_tile.z;
         let noise = textureSampleLevel(wind_noise, wind_repeat, uv, 0.0) * 2.0 - 1.0;
-        let gust = (0.75 * noise.x + 0.25 * noise.y) * grass.globals.wind_tile.w;
-        let velocity = (grass.globals.wind.xy * (1.0 + gust) + noise.zw * grass.globals.wind_motion.w)
-            * grass.globals.wind.z;
+        let gust = (0.75 * noise.x + 0.25 * noise.y) * globals.wind_tile.w;
+        let velocity = (globals.wind.xy * (1.0 + gust) + noise.zw * globals.wind_motion.w)
+            * globals.wind.z;
         return grass.wind.z * velocity / (2.0 + length(velocity));
     }
     let breeze = grass.wind.xy;
     let wind_side = vec2f(-breeze.y, breeze.x);
     let uv = blade.position_from_eye.xz * grass.wind.w;
-    let wave = sin(dot(uv, breeze) - grass.phases.x);
+    let wave = sin(dot(uv, breeze) - phases.x);
     let gust_phase = mix(tint, clump_phase, grass.clump_params.y * 0.5);
-    let gust = sin(dot(uv, breeze * 0.63 + wind_side * 0.84) - grass.phases.y + gust_phase);
+    let gust = sin(dot(uv, breeze * 0.63 + wind_side * 0.84) - phases.y + gust_phase);
     return grass.wind.z * (breeze * (0.42 + 0.48 * wave) + wind_side * (0.24 * gust));
 }
 
@@ -295,7 +300,7 @@ fn sample_trail(blade: Blade, terrain_normal: vec3f) -> vec4f {
     return vec4f(outward, final_crush);
 }
 
-@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> BladeVertex {
+fn blade_vertex(vertex: u32, instance: u32, projection: mat4x4f, globals: GlobalShaderParams, motion: vec4f, origin_delta: vec3f) -> BladeVertex {
     let blade = blades[instance];
     let terrain_normal = unpack_octahedral_normal(blade.packed_normal);
     let variation = unpack4x8unorm(blade.packed_variation);
@@ -319,7 +324,7 @@ fn sample_trail(blade: Blade, terrain_normal: vec3f) -> vec4f {
     let blade_up = normalize(mix(vec3f(0.0, 1.0, 0.0), terrain_normal, 0.22));
     let lean = vec2f(-horizontal.z, horizontal.x) * blade.lean;
     let clump_bend = unpack2x16snorm(blade.clump_bend_xy) * CLUMP_LEAN_MAX;
-    var wind = wind_bend(blade, tint, clump_phase);
+    var wind = wind_bend(blade, tint, clump_phase, globals, motion.xy, motion.zw);
     if grass.sway_quantize_steps > 0.0 {
         let steps = clamp(grass.sway_quantize_steps, 1e-6, 1e6);
         wind = floor(wind * steps + 0.5) / steps;
@@ -364,7 +369,7 @@ fn sample_trail(blade: Blade, terrain_normal: vec3f) -> vec4f {
         let point = center + across * (side * blade.width * 0.9);
         let flat_normal = unit(cross(across, span + curve), terrain_normal);
         return BladeVertex(
-            grass.view.view_proj * vec4f(point, 1.0),
+            projection * vec4f(point, 1.0),
             point,
             flat_normal,
             terrain_normal,
@@ -403,14 +408,14 @@ fn sample_trail(blade: Blade, terrain_normal: vec3f) -> vec4f {
 
     let edge = across * half_width;
     let point = center + side * edge;
-    let center_clip = grass.view.view_proj * vec4f(center, 1.0);
-    var clip = grass.view.view_proj * vec4f(point, 1.0);
+    let center_clip = projection * vec4f(center, 1.0);
+    var clip = projection * vec4f(point, 1.0);
     if allow_edge_widening && center_clip.w > 0.0 {
         let taper = (1.0 - t) * (1.0 + t * 0.62);
-        let vertical = screen_direction(center_clip, tangent);
+        let vertical = screen_direction(projection, center_clip, tangent);
         let lateral = unit(vec3f(vertical.y, -vertical.x, 0.0), vec3f(1.0, 0.0, 0.0)).xy;
-        let half_px = dot(screen_direction(center_clip, edge), lateral) / max(center_clip.w * center_clip.w, 1.0e-8);
-        let distance_fade = smoothstep(grass.limits.w, grass.limits.z, length(blade.position_from_eye));
+        let half_px = dot(screen_direction(projection, center_clip, edge), lateral) / max(center_clip.w * center_clip.w, 1.0e-8);
+        let distance_fade = smoothstep(grass.limits.w, grass.limits.z, length(blade.position_from_eye + origin_delta));
         let minimum = mix(0.50, 0.18, distance_fade) * taper * min(blade.width / grass.blade.x, 1.0);
         let widening = clamp(minimum - abs(half_px), 0.0, mix(0.50, 0.10, distance_fade));
         let delta = lateral * grass.phases.zw * (select(-side, side, half_px >= 0.0) * widening * clip.w);
@@ -447,17 +452,55 @@ fn directional_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f
     return blade_light(base, n, facing, terrain_normal, v, t, light);
 }
 
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> BladeVertex {
+    return blade_vertex(vertex, instance, grass.view.view_proj, grass.globals, vec4f(grass.phases.xy, 0.0, 0.0), vec3f(0.0));
+}
+
+struct VelocityVertex {
+    @invariant @builtin(position) position: vec4f,
+    @location(0) current: vec4f,
+    @location(1) previous: vec4f,
+    @location(2) shape: vec2f,
+    @location(3) @interpolate(flat) species_variation: vec2u,
+}
+
+@vertex fn vs_velocity(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VelocityVertex {
+    let now = blade_vertex(vertex, instance, grass.view.view_proj, grass.globals, vec4f(grass.phases.xy, 0.0, 0.0), vec3f(0.0));
+    let prior = blade_vertex(vertex, instance, grass.previous_clip, grass.previous_globals, grass.previous_wind, grass.camera_spacing.xyz);
+    return VelocityVertex(now.position,
+        vec4f(now.position.xy - grass.jitter.xy * now.position.w, now.position.zw),
+        vec4f(prior.position.xy - grass.jitter.zw * prior.position.w, prior.position.zw),
+        vec2f(now.blade_side, now.height_fraction), vec2u(now.packed_ground_species, now.packed_variation));
+}
+
 @fragment fn fs_depth_coverage(input: BladeVertex) {
+    clip_species(input.blade_side, input.height_fraction, input.packed_ground_species, input.packed_variation);
+}
+
+@fragment fn fs_velocity(input: VelocityVertex) -> @location(0) vec4f {
+    clip_species(input.shape.x, input.shape.y, input.species_variation.x, input.species_variation.y);
+    // Match `pbr/motion_view.wesl`: orthographic clip W stays positive behind the camera,
+    // so test signed previous view depth when `cell_origin.z != 0u`, and `w <= 0` otherwise.
+    if (grass.cell_origin.z != 0u && dot(input.previous, grass.previous_clip_to_view_depth) <= 0.0)
+        || input.previous.w <= 0.0
+    {
+        return vec4f(0.0);
+    }
+    let delta = (input.current.xy / input.current.w - input.previous.xy / input.previous.w) * vec2f(0.5, -0.5);
+    return vec4f(clamp(delta, vec2f(-65504.0), vec2f(65504.0)), 0.0, 0.0);
+}
+
+fn clip_species(side: f32, height: f32, species: u32, variation: u32) {
     if grass.pixel_card_mode != 0u {
         return;
     }
-    let species_slot = unpack_species_slot(input.packed_ground_species);
+    let species_slot = unpack_species_slot(species);
     let kind = species_kind_for_slot(species_slot);
     if kind == 0u {
         return;
     }
-    let variant = unpack4x8unorm(input.packed_variation).w;
-    if species_coverage(kind, input.blade_side, input.height_fraction, variant) < 0.5 {
+    let variant = unpack4x8unorm(variation).w;
+    if species_coverage(kind, side, height, variant) < 0.5 {
         discard;
     }
 }

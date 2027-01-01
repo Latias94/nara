@@ -2033,3 +2033,49 @@ fn occlusion_dither_intersects_lod_per_view_without_changing_velocity() {
 
 #[path = "gpu_consumers.rs"]
 mod gpu_consumers;
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+#[cfg(feature = "shader-reflect")]
+fn hook_v2_replays_the_previous_origin_and_direction_basis() {
+    let mut fixture = Fixture::new();
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform::default());
+    let wall = spawn_mesh(
+        fixture.world(),
+        geometry::quad(Vec2::splat(2.0)).unwrap(),
+        Vec3::NEG_Z * 4.0,
+    );
+    let shader = ShaderMaterial3d::from_wgsl_with_options(
+        r"
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            let x = input.instance_center_camera_relative.x + 0.25 * input.world_from_local_z.z
+                + select(0.0, 0.125, input.is_previous_frame);
+            return VertexDisplacement(vec3f(x, 0.0, 0.0), input.world_normal, input.world_tangent);
+        }
+    ",
+        Material3dOptions {
+            vertex_bounds_padding: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fixture.world().entity_mut(wall).insert(shader);
+    let mut harness = fixture.start();
+    harness.frame();
+    harness.change(|world| {
+        let mut transform = world.get_mut::<Transform>(wall).unwrap();
+        transform.translation.x = 0.25;
+        transform.scale.z = 2.0;
+    });
+    harness.frame();
+    let view = harness.observe(camera).view;
+    let mapping = view.mapping_3d().unwrap();
+    let (velocity, depth) = harness.readback().at(64, 48);
+    assert!(depth > 0.0);
+    // Current X = 0.25 + 0.25 + 0.5. Previous X = 0 + 0 + 0.25 + 0.125.
+    assert_velocity(
+        velocity,
+        projected(mapping, Vec3::X) - projected(mapping, Vec3::X * 0.375),
+        view.viewport,
+    );
+}

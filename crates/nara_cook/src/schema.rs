@@ -72,6 +72,7 @@ pub(crate) fn builtin_scene_catalog() -> Result<&'static ComponentSchemaCatalog,
 /// Built-in 3D components whose asset-product links are validated only when `schema-3d` is compiled in.
 #[cfg(not(feature = "schema-3d"))]
 const SCHEMA_3D_LINK_VALIDATED_IDS: &[&str] = &[
+    "nara.BiomeScatter3d",
     "nara.CloudWeatherMap3d",
     "nara.DetailLayer3d",
     "nara.FoliageField3dSource",

@@ -2115,3 +2115,5 @@ fn full_trail_budget_migrates_contacts_between_views_after_commit() {
         assert_eq!(*sink.lock().unwrap(), expected, "frame {tick}");
     }
 }
+
+mod temporal;

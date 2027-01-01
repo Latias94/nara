@@ -34,6 +34,11 @@ pub(in crate::foliage::feature) struct FoliageUniform {
     controls: BladeControls,
     phases: [f32; 4],
     colors: [[f32; 4]; 4],
+    previous_clip: [[f32; 4]; 4],
+    previous_clip_to_view_depth: [f32; 4],
+    previous_globals: nara_render_data::GlobalShaderParams,
+    previous_wind: [f32; 4],
+    jitter: [f32; 4],
 }
 
 // Fill the three previously unused lanes next to the interactor count.
@@ -205,6 +210,29 @@ impl FoliageUniform {
         } else {
             Default::default()
         };
+        // Blades stay in the current camera basis (honoring `surface.origin_exempt`).
+        // Evaluate previous wind at the exact same `f64` `world_camera` origin so
+        // `blade.position_from_eye.xz` indexes the previous wind field directly with
+        // zero shift and stays immune to `OriginExempt3d` mismatch and origin rebases.
+        let delta = view.temporal.delta_seconds;
+        let previous_globals = if field.settings.use_world_wind {
+            wind_field.previous_globals(delta, world_camera.to_array())
+        } else {
+            Default::default()
+        };
+        let origin_delta = camera - view.temporal.prev_origin;
+        let orthographic = view.eye.w == 0.0;
+        let previous_clip_to_view_depth = if orthographic {
+            view.temporal
+                .prev_relative_world_to_clip
+                .inverse()
+                .transpose()
+                * view.temporal.prev_forward.extend(0.0)
+        } else {
+            Vec4::ZERO
+        };
+        let previous_phase =
+            f64::from(finite(field.settings.wind_speed, 1.8)) * (elapsed - f64::from(delta));
         let minimum_height = finite(field.settings.blade_height_min, 0.38).clamp(0.01, 64.0);
 
         let [row_x, row_y, row_z, row_w] = view
@@ -317,10 +345,11 @@ impl FoliageUniform {
             ),
             frustum,
             local_from_grid: from_grid,
-            camera_spacing: [0., 0., 0., spacing],
+            camera_spacing: origin_delta.extend(spacing).to_array(),
             grid_offsets: [x.from_eye, z.from_eye, x.from_field, z.from_field],
             // The low bits identify the absolute world cell for the shader's wrapping hash.
-            cell_origin: [x.first as u32, z.first as u32, 0, 0],
+            // Lane 2 records whether the view projection is orthographic for velocity behind-camera checks.
+            cell_origin: [x.first as u32, z.first as u32, u32::from(orthographic), 0],
             cells: [x.count, z.count, x_bits, z_bits],
             field: [
                 terrain.columns() as u32,
@@ -388,6 +417,28 @@ impl FoliageUniform {
             species_colors,
             controls: BladeControls::from(&field.settings),
             phases: [rolling, gust, pixel_x, pixel_y],
+            previous_clip: crate::gpu::rebase_previous_raster_clip(
+                view.prev_raster_relative_world_to_clip,
+                camera,
+                view.temporal.prev_origin,
+            )
+            .to_cols_array_2d(),
+            previous_clip_to_view_depth: previous_clip_to_view_depth.to_array(),
+            previous_globals,
+            previous_wind: [
+                (previous_phase - spatial_phase(direction)).rem_euclid(std::f64::consts::TAU)
+                    as f32,
+                (previous_phase * 0.61 - spatial_phase(gust_direction))
+                    .rem_euclid(std::f64::consts::TAU) as f32,
+                0.0,
+                0.0,
+            ],
+            jitter: [
+                view.jitter_pixels.x * pixel_x,
+                -view.jitter_pixels.y * pixel_y,
+                view.previous_jitter_pixels.x * pixel_x,
+                -view.previous_jitter_pixels.y * pixel_y,
+            ],
             colors: [
                 field.settings.root_color,
                 field.settings.tip_color,

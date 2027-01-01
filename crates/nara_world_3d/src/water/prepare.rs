@@ -21,6 +21,7 @@ impl WaterFeature3d {
         }
         let view = board.attachments();
         self.device.draws.clear();
+        self.device.reactive_views.remove(&view.view.id);
         self.device.lighting = None;
         self.device.pending.clear();
         let Some(mask) = self
@@ -424,6 +425,7 @@ impl WaterFeature3d {
         let (source, parameters) = state.upload_parameters(gpu, &self.bytes)?;
         self.device.lighting = Some(state.cache.lighting.prepare(gpu, view, board)?);
         state.begin_bindings();
+        let mut reactive_draws = Vec::with_capacity(self.device.pending.len());
         for (ordinal, draw) in self.device.pending.drain(..).enumerate() {
             let offset = ordinal * layout.stride;
             let (index, count, ring_start, vertices) = if draw.is_river {
@@ -437,7 +439,10 @@ impl WaterFeature3d {
                 (grid.indices.clone(), grid.count, grid.ring_start, None)
             };
             let hook = self.hooks.get(&draw.entity).map(|(shader, _)| shader);
-            if !state.cache.resident(target, draw.is_river, hook) {
+            if !state
+                .cache
+                .resident(target, draw.is_river, false, false, hook)
+            {
                 gpu::admit_surface(gpu.gpu_context().into(), Some(target), draw.is_river)?;
             }
             let pipeline = state.cache.pipeline(
@@ -448,6 +453,8 @@ impl WaterFeature3d {
                     sample_count: view.sample_count,
                 },
                 draw.is_river,
+                false,
+                false,
                 hook,
             );
             let (displacement, normal, ocean_id) = if let Some(config) = draw.spectrum {
@@ -474,6 +481,24 @@ impl WaterFeature3d {
                 &state.flat_ocean
             }
             .clone();
+            let hydrology_view = field.as_ref().map_or_else(
+                || state.flat_hydrology.clone(),
+                |field| field.texture.target.view.clone(),
+            );
+            let hydrology_residency = field.as_ref().and_then(|field| field.texture.allocation_id);
+            let reactive_binding_key = gpu::WaterReactiveBindingKey {
+                textures: [
+                    displacement.clone(),
+                    normal.clone(),
+                    foam.clone(),
+                    hydrology_view.clone(),
+                ],
+                residency: [
+                    ocean_id,
+                    use_foam.then_some(targets.current_residency),
+                    hydrology_residency,
+                ],
+            };
             let (reflection, reflection_residency) = draw
                 .reflection
                 .map_or_else(|| (color.clone(), None), |(view, id)| (view, Some(id)));
@@ -485,10 +510,7 @@ impl WaterFeature3d {
                 normal,
                 foam.clone(),
                 targets.previous.clone(),
-                field.as_ref().map_or_else(
-                    || state.flat_hydrology.clone(),
-                    |field| field.texture.target.view.clone(),
-                ),
+                hydrology_view,
             ];
             let residency = [
                 view.opaque_scene_color_residency,
@@ -497,7 +519,7 @@ impl WaterFeature3d {
                 ocean_id,
                 use_foam.then_some(targets.current_residency),
                 targets.previous_residency,
-                field.as_ref().and_then(|field| field.texture.allocation_id),
+                hydrology_residency,
             ];
             let binding = state.bind(
                 gpu.device(),
@@ -514,6 +536,19 @@ impl WaterFeature3d {
                     .push((binding.foam, [(offset + layout.foam) as u32, wake_offset]));
             }
             let bindings = binding.group;
+            let offsets = [offset as u32, wake_offset];
+            reactive_draws.push(WaterReactiveDraw {
+                pipeline: None,
+                bindings: None,
+                parameters: parameters.clone(),
+                binding_key: reactive_binding_key,
+                index: index.clone(),
+                vertices: vertices.clone(),
+                count,
+                ring_start,
+                ring_count: draw.uniform.control[3],
+                offsets,
+            });
             self.device.draws.push(WaterDraw {
                 pipeline,
                 entity: draw.entity,
@@ -525,8 +560,17 @@ impl WaterFeature3d {
                 count,
                 ring_start,
                 ring_count: draw.uniform.control[3],
-                offsets: [offset as u32, wake_offset],
+                offsets,
             });
+        }
+        if !reactive_draws.is_empty() {
+            self.device.reactive_views.insert(
+                view.view.id,
+                WaterReactiveView {
+                    raster_sample_count: view.sample_count,
+                    draws: reactive_draws,
+                },
+            );
         }
         state.foam.update(gpu, &state.foam_jobs);
         state.foam_jobs.clear();

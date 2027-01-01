@@ -11,7 +11,7 @@ use nara_render_data::{
 };
 #[cfg(feature = "schema-3d")]
 use nara_render_data_3d::{
-    CloudWeatherMap3d, DetailLayer3d, FoliageField3dSource, GpuParticleEmitter3d,
+    BiomeScatter3d, CloudWeatherMap3d, DetailLayer3d, FoliageField3dSource, GpuParticleEmitter3d,
     IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, MultiMesh3d, Terrain3dSource,
     WorldUi3d, WorldUiSource,
 };
@@ -28,7 +28,7 @@ use nara_scene::{
 };
 
 // Dependency edges are cached independently of the component schema fingerprint.
-pub(crate) const LINK_VERSION: &str = "links3";
+pub(crate) const LINK_VERSION: &str = "links4";
 
 static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
 
@@ -57,6 +57,7 @@ pub(crate) fn registry() -> Result<&'static CookedRegistry, CookedSceneError> {
         .register::<ParticleEmitter2d>()?;
     #[cfg(feature = "schema-3d")]
     built
+        .register::<BiomeScatter3d>()?
         .register::<CloudWeatherMap3d>()?
         .register::<DetailLayer3d>()?
         .register::<GpuParticleEmitter3d>()?
@@ -106,6 +107,10 @@ pub(crate) fn visit_component_links(
     if let Some(layer) = row.get::<DetailLayer3d>() {
         layer.visit_asset_links(&mut immediate);
     }
+    #[cfg(feature = "schema-3d")]
+    if let Some(scatter) = row.get::<BiomeScatter3d>() {
+        scatter.visit_asset_links(&mut immediate);
+    }
     if let Some(source) = row.get::<SpriteSource>() {
         source.visit_asset_links(&mut immediate);
     }
@@ -135,8 +140,6 @@ pub(crate) fn visit_component_links(
         surface.visit_asset_links(&mut immediate);
     }
     for image in [
-        row.get::<AtmosphereSettings>()
-            .and_then(|settings| settings.lut.as_ref()?.image().product_ref()),
         row.get::<MeshSkin2d>()
             .and_then(|skin| skin.normal_map.as_ref()?.product_ref()),
         row.get::<GpuParticleEmitter2d>()
@@ -271,6 +274,12 @@ pub(crate) fn visit_rgba8_links(
     row: &PreparedSceneRow<'_>,
     mut visit: impl FnMut(AssetProductRef),
 ) {
+    if let Some(image) = row
+        .get::<AtmosphereSettings>()
+        .and_then(|settings| settings.lut.as_ref()?.image().product_ref())
+    {
+        visit(image);
+    }
     for image in row
         .get::<ColorGradingSettings>()
         .into_iter()
