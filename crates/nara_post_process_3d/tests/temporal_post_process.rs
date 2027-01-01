@@ -1980,6 +1980,19 @@ fn ssr_uses_the_anisotropic_reflection_axes() {
 #[test]
 #[ignore = "requires a native Vulkan or DX12 adapter"]
 fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
+    // The final sRGB pass dithers in attachment coordinates. Compare the
+    // pre-dither estimates so moving a viewport does not change the test signal.
+    // Match hash_pixel and output_color in post/composite.wesl, in 8-bit units.
+    fn dither(x: u32, y: u32) -> f32 {
+        let hash = |salt: u32| {
+            let mut bits = x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b) ^ salt;
+            bits = (bits ^ (bits >> 16)).wrapping_mul(0x7feb352d);
+            bits = (bits ^ (bits >> 15)).wrapping_mul(0x846ca68b);
+            ((bits ^ (bits >> 16)) & 0x00ff_ffff) as f32 / 16777216.0
+        };
+        hash(0x243f6a88) + hash(0x85a308d3) - 1.0
+    }
+
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut builder = fixture();
         let primary = builder.primary_image();
@@ -2122,21 +2135,26 @@ fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
                         .any(|pixel| pixel[channel] > pixel[other].saturating_add(100)),
                     "{samples:?}, frame {index}, view {view} missing its layer's emitter"
                 );
-                let mut max_difference = 0;
+                let mut max_difference = 0.0_f32;
                 for y in 0..half.height {
                     for x in 0..half.width {
-                        let delta = split
-                            .at(view_start + x, y + 1)
-                            .into_iter()
-                            .zip(independent.at(x, y))
-                            .map(|(a, b)| a.abs_diff(b))
-                            .max()
-                            .unwrap();
-                        max_difference = max_difference.max(delta);
+                        let actual = split.at(view_start + x, y + 1);
+                        let expected = independent.at(x, y);
+                        let noise = dither(view_start + x, y + 1) - dither(x, y);
+                        for (channel, (a, b)) in actual.into_iter().zip(expected).enumerate() {
+                            let raw = f32::from(a) - f32::from(b);
+                            let delta =
+                                if channel == 3 || matches!(a, 0 | 255) || matches!(b, 0 | 255) {
+                                    raw
+                                } else {
+                                    raw - noise
+                                };
+                            max_difference = max_difference.max(delta.abs());
+                        }
                     }
                 }
                 assert!(
-                    max_difference <= 2,
+                    max_difference <= 2.0,
                     "{samples:?}, frame {index}, view {view}, split vs RTT difference {max_difference}"
                 );
             }
@@ -2539,4 +2557,82 @@ fn stock_3d_registry_supports_pipelined_execution() {
     .unwrap();
     let passes = app.world().non_send::<RenderPassRegistry>();
     assert!(passes.supports_pipelined_execution());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_taa_dejitters_first_frame_and_cuts() {
+    use nara_render_core::{
+        RenderFramePacket, ViewPipelineId,
+        gpu::{
+            GraphPass, PostProcessStage, RenderPassContext, RenderPassRegistry, WgpuRenderError,
+            post_process::{PostProcessPass, PostProcessViewScope},
+        },
+    };
+    use std::sync::{Arc, Mutex};
+    struct Observe(Arc<Mutex<Vec<bool>>>);
+    impl PostProcessPass for Observe {
+        fn view_scope(&self, _: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+            PostProcessViewScope::Views(frame.views().iter().map(|v| v.id).collect())
+        }
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(context.scene_color_dejittered());
+            context.begin_color_pass("observe TAA", wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+            Ok(())
+        }
+    }
+    let gpu = match OffscreenRunner::request_gpu(Some(wgpu::Backends::METAL), None) {
+        Ok(gpu) => gpu,
+        Err(nara_render_core::gpu::WgpuRenderError::Device(message))
+            if message.contains("metal found no adapters")
+                && std::env::var_os("MTL_DEBUG_LAYER").is_none() =>
+        {
+            eprintln!("Skipping Metal execution on a host without an adapter");
+            return;
+        }
+        Err(error) => panic!("Metal initialization failed: {error}"),
+    };
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = fixture_with_gpu(gpu);
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    world
+        .get_non_send_mut::<RenderPassRegistry>()
+        .unwrap()
+        .register_pipeline_post_process(
+            ViewPipelineId::RENDER_3D,
+            PassId("test.after_taa"),
+            PostProcessStage::AfterView,
+            Observe(observed.clone()),
+        )
+        .unwrap();
+    let entity = world
+        .spawn((
+            camera(primary, ORTHOGRAPHIC),
+            TaaSettings::default(),
+            HdrSettings::linear(),
+        ))
+        .id();
+    let mut runner = builder.start().unwrap();
+    frame(&mut runner);
+    change(&mut runner, |world| {
+        world
+            .entity_mut(entity)
+            .insert(nara_render_data::CameraCut3d::default());
+    });
+    frame(&mut runner);
+    change(&mut runner, |world| {
+        world
+            .entity_mut(entity)
+            .insert(CameraLightingCut3d::default());
+    });
+    frame(&mut runner);
+    assert_eq!(*observed.lock().unwrap(), vec![true; 3]);
 }

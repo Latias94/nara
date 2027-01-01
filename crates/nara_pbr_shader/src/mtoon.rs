@@ -7,7 +7,7 @@ use nara_asset_formats::model::{
     AlphaMode, MToonDescriptor, MToonOutlineWidthMode, Material3dDescriptor, TextureBinding3d,
     TextureUvSet, UvTransform2d,
 };
-use nara_render_frame::{Pod, Zeroable};
+use nara_render_frame as bytemuck;
 
 /// Exact WGSL uniform byte size of [`MToonParams`].
 pub const MTOON_PARAMS_SIZE: usize = 320;
@@ -65,7 +65,8 @@ pub const MTOON_MATERIAL_SHARP_BILINEAR: u32 = 128;
 /// Every field is a 16-byte aligned 4-lane vector (`vec4<f32>` or `vec4<u32>`) matching
 /// `shaders/mtoon/bindings.wesl::MToonParams` byte for byte under WebGPU `uniform` layout rules.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[bytemuck(crate = "nara_render_frame")]
 pub struct MToonParams {
     /// Linear RGBA `baseColorFactor`.
     pub base_color: [f32; 4],
@@ -109,14 +110,6 @@ const _: () = {
     assert!(offset_of!(MToonParams, uv_offset_scale) == 160);
     assert!(offset_of!(MToonParams, uv_rotations) == 288);
 };
-
-// SAFETY: `MToonParams` is `#[repr(C)]` and composed exclusively of tightly packed `[f32; 4]`,
-// `[u32; 4]`, and `[[f32; 4]; N]` fields (all 4-byte aligned, total size 320 = sum of field sizes),
-// verified by the compile-time layout assertions above, so it has no padding bytes and every bit
-// pattern is valid.
-unsafe impl Zeroable for MToonParams {}
-// SAFETY: Same zero-padding, all-`Pod`-fields invariant proven by the compile-time assertions above.
-unsafe impl Pod for MToonParams {}
 
 impl Default for MToonParams {
     fn default() -> Self {
@@ -323,7 +316,7 @@ impl MToonParams {
         self
     }
 
-    /// Serializes this uniform block into little-endian GPU bytes without unsafe callers.
+    /// Serializes this uniform block into little-endian GPU bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; MTOON_PARAMS_SIZE] {
         fn push_f4(out: &mut [u8; MTOON_PARAMS_SIZE], cursor: &mut usize, values: [f32; 4]) {

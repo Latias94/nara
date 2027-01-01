@@ -35,6 +35,8 @@ struct Candidate {
     layers: RenderLayers,
     center: Vec3,
     half_bounds: Vec3,
+    radius: f64,
+    flux: f64,
     volume: Volume,
 }
 
@@ -54,13 +56,32 @@ impl Candidate {
             matrix.y_axis.truncate() * extents.y,
             matrix.z_axis.truncate() * extents.z,
         );
-        let determinant = axes.as_dmat3().determinant();
-        if !center.is_finite() || !determinant.is_finite() || determinant == 0.0 {
-            return None;
-        }
-        let inverse = axes.as_dmat3().inverse().transpose().as_mat3();
+        let inverse = nara_render_3d::ObbInverseAxes::new(axes)?.0.transpose();
+        let [x, y, z] = [axes.x_axis, axes.y_axis, axes.z_axis].map(|v| v.as_dvec3());
+        let faces = x.cross(y).length() + y.cross(z).length() + z.cross(x).length();
+        // Exact parallelepiped area and a three-plane estimate for transformed spheres.
+        let area = faces
+            * if is_box {
+                8.
+            } else {
+                4. * std::f64::consts::PI / 3.
+            };
+        let luminance = Vec3::from_slice(&parameters).dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let radius = if is_box {
+            [x + y + z, x + y - z, x - y + z, x - y - z]
+                .map(|v| v.length())
+                .into_iter()
+                .fold(0., f64::max)
+        } else {
+            // Bound the largest singular value by the maximum row sum of the Gram matrix.
+            [x, y, z]
+                .map(|v| v.dot(x).abs() + v.dot(y).abs() + v.dot(z).abs())
+                .into_iter()
+                .fold(0., f64::max)
+                .sqrt()
+        };
         let half_bounds = axes.x_axis.abs() + axes.y_axis.abs() + axes.z_axis.abs();
-        if !inverse.is_finite() || !half_bounds.is_finite() {
+        if !center.is_finite() || !half_bounds.is_finite() {
             return None;
         }
         Some(Self {
@@ -68,6 +89,8 @@ impl Candidate {
             layers,
             center,
             half_bounds,
+            radius,
+            flux: f64::from(luminance) * area,
             volume: Volume {
                 center_box: [0.0, 0.0, 0.0, if is_box { 1.0 } else { 0.0 }],
                 inverse_axes: inverse
@@ -199,7 +222,13 @@ impl ExtractedInfluences {
                 }) {
                     continue;
                 }
-                self.selection.push((index, offset.length_squared()));
+                let score = if kind == 0 {
+                    offset.length_squared()
+                } else {
+                    let distance = (offset.length() - candidate.radius).max(0.);
+                    (1. + distance * distance) / candidate.flux
+                };
+                self.selection.push((index, score));
             }
             let compare = |&(left, distance): &(usize, f64),
                            &(right, other_distance): &(usize, f64)| {
@@ -317,16 +346,17 @@ mod tests {
         assert!(first.dirty.iter().all(|region| region.center_box[0] == 0.0));
         assert_eq!(first.dirty[0].parameters[0], 39.0 / 40.0);
         assert_eq!(first.dirty[15].parameters[0], 9.0 / 40.0);
-        assert!(
-            first.proxies[..20]
-                .iter()
-                .all(|proxy| proxy.center_box[0] == 0.0)
-        );
-        assert!(
-            first.proxies[20..]
-                .iter()
-                .all(|proxy| proxy.center_box[0] == 0.5)
-        );
+        // Both nearby spheres touch the eye. The brighter proxies win regardless of center.
+        let ranked = (1..=40).rev().flat_map(|intensity| {
+            std::iter::repeat_n(intensity as f32, 1 + usize::from(intensity % 2 == 0))
+        });
+        for (proxy, expected) in first.proxies.iter().zip(ranked) {
+            assert_eq!(proxy.parameters[0], expected);
+            assert!(matches!(proxy.center_box[0], 0.0 | 0.5));
+            if expected % 2.0 != 0.0 {
+                assert_eq!(proxy.center_box[0], 0.5);
+            }
+        }
         for mut transform in world.query::<&mut GlobalTransform>().iter_mut(&mut world) {
             *transform = GlobalTransform::from_transform(Transform::from_translation(
                 transform.translation() - origin,

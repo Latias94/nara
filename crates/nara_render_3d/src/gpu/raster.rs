@@ -123,6 +123,7 @@ impl DeviceData {
                     irradiance_probes: &record.scene.irradiance_probes,
                     ambient_cubes: &record.scene.ambient_cubes,
                     grids: &record.data.irradiance_grids,
+                    origins: &record.data.raster_origins,
                 },
                 !record.scene.disable_ibl,
                 |id| record.scene.camera_environment(id),

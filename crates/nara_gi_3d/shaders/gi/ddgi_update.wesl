@@ -94,10 +94,12 @@ fn trace_screen(origin: vec3f, direction: vec3f) -> vec4f {
         let raster = project(view.camera, position);
         let pixel = vec2i(floor(raster.xy));
         if raster.z <= 0.0 || raster.z > 1.0 || !on_screen(view.camera, pixel) {
+            previous_gap = -thickness;
             continue;
         }
         let z = depth_at(view.camera, resolved_depth, pixel);
         if z <= 0.0 {
+            previous_gap = -thickness;
             continue;
         }
         let hit = unproject(view.camera, pixel, z);
@@ -195,6 +197,11 @@ fn closest_hit(origin: vec3f, direction: vec3f, hit: vec4f) -> vec4f {
             proxy_hit = true;
         }
     }
+    // Compare proxy intersections against the actual hit before shortening its
+    // visibility distance. Negative normalized distances tag backfaces for classification.
+    if valid_hit && hit.x < 0.0 && !proxy_hit {
+        return vec4f(0.0, 0.0, 0.0, -clamp(0.2 * closest / max_distance, 0.001, 1.0));
+    }
     // In attribution modes the irradiance atlas carries cosine-weighted source
     // fractions. Preserve real hit distances for the normal visibility tests.
     if view.ambient.w == 1.0 || view.ambient.w == 3.0 {
@@ -226,13 +233,16 @@ fn adaptive_hysteresis(sample: vec3f, history: vec3f, base: f32) -> f32 {
 
 fn irradiance(texel: vec2u, oct: u32) -> vec4f {
     let normal = oct_direction(texel, oct);
+    var backfaces = 0u;
     var value = vec3f(0.0);
     var total = 0.0;
     for (var ray = 0u; ray < RAYS; ray += 1u) {
         let weight = max(dot(normal, ray_directions[ray].xyz), 0.0);
+        backfaces += u32(ray_results[ray].w < 0.0);
         value += ray_results[ray].rgb * weight;
         total += weight;
     }
+    if backfaces * 4u > RAYS { return vec4f(0.0); }
     return vec4f(radiance_rgb(value / max(total, 1e-6)), 1.0);
 }
 
@@ -243,7 +253,7 @@ fn distance_moments(texel: vec2u, oct: u32) -> vec4f {
     for (var ray = 0u; ray < RAYS; ray += 1u) {
         let cosine = max(dot(direction, ray_directions[ray].xyz), 0.0);
         let weight = pow(cosine, 24.0);
-        let distance = ray_results[ray].w;
+        let distance = abs(ray_results[ray].w);
         value += weight * vec2f(distance, distance * distance);
         total += weight;
     }
@@ -365,7 +375,7 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
         if ray.refresh {
             let sample = irradiance(texel, ir_oct);
             let adaptive = adaptive_hysteresis(sample.rgb, value.rgb, lattice.blending.x);
-            value = atlas_texel(mix(sample, value, min(adaptive, ray.hysteresis) * value.a), 65504.0);
+            value = atlas_texel(mix(sample, value, min(adaptive, ray.hysteresis) * value.a * sample.a), 65504.0);
         }
         tile_scratch[index_in_tile] = value;
         textureStore(current_irradiance, pixel, value);

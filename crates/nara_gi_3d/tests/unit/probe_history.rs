@@ -21,6 +21,7 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
     )
     .unwrap();
     let device = gpu.device();
+    check_occluded_cascade_and_backface_threshold(&gpu);
     let queue = gpu.queue();
     let pipeline = crate::compute_pipeline(
         device,
@@ -246,4 +247,134 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
         }
         readback.unmap();
     }
+}
+
+fn check_occluded_cascade_and_backface_threshold(gpu: &GpuContext) {
+    use nara_render_core::gpu::sampler_binding;
+    let device = gpu.device();
+    // Constant one-texel atlases with clamp-to-edge emulate a fully occluded
+    // neighborhood. Compare seeded and unseeded corners at the same position.
+    let source = format!(
+        "{}{}",
+        shader::DDGI_RESOLVE(),
+        r#"
+@group(0) @binding(9) var<storage,read_write> samples: array<vec4f,2>;
+@compute @workgroup_size(1) fn check_cascade() {
+    var lattice: Lattice;
+    lattice.first_probe_spacing = vec4f(0.,0.,0.,1.);
+    lattice.counts = vec4u(4u);
+    lattice.oct_phase_valid = vec4u(4u);
+    lattice.blending = vec4f(3.);
+    let p = vec3f(1.5);
+    let n = vec3f(0.,1.,0.);
+    let fine = cascade(lattice, near_irradiance, near_distance, p, n);
+    let empty = cascade(lattice, far_irradiance, near_distance, p, n);
+    samples[0] = vec4f(mix(vec3f(8.), fine.rgb, fine.a),fine.a);
+    samples[1] = vec4f(mix(vec3f(8.), empty.rgb, empty.a),empty.a);
+}"#
+    );
+    let kernel = |source: String, entry_point| {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    };
+    let pipeline = kernel(source, "check_cascade");
+    // Two workgroups straddle the 25% backface threshold with otherwise identical rays.
+    let classify = kernel(
+        format!(
+            "{}{}",
+            shader::DDGI_UPDATE(),
+            r#"
+@group(0) @binding(9) var<storage, read_write> samples: array<vec4f,4>;
+@compute @workgroup_size(64) fn classify(@builtin(workgroup_id) group: vec3u,
+    @builtin(local_invocation_index) lane: u32) {
+    let back = lane < 16u + group.x;
+    ray_directions[lane] = vec4f(0.,0.,1.,0.);
+    ray_results[lane] = select(vec4f(1.), vec4f(0.,0.,0.,-0.2), back);
+    workgroupBarrier();
+    if lane == 0u { samples[2u + group.x] = irradiance(vec2u(0u), 1u); }
+}"#
+        ),
+        "classify",
+    );
+    let atlas = |alpha: u8| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d::default(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue().write_texture(
+            tex.as_image_copy(),
+            &[0, 0, 0, alpha],
+            wgpu::TexelCopyBufferLayout::default(),
+            tex.size(),
+        );
+        tex.create_view(&Default::default())
+    };
+    let seeded = atlas(255);
+    let empty = atlas(0);
+    let sampler = device.create_sampler(&Default::default());
+    let buffer = |usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+    let readback = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+    let group = bind_group(
+        device,
+        RESOLVE,
+        &pipeline.get_bind_group_layout(0),
+        &[
+            texture_binding(3, &seeded),
+            texture_binding(4, &seeded),
+            texture_binding(5, &empty),
+            sampler_binding(8, &sampler),
+            buffer_binding(9, &output, 0, None),
+        ],
+    );
+    let classifiers = bind_group(
+        device,
+        UPDATE,
+        &classify.get_bind_group_layout(0),
+        &[buffer_binding(9, &output, 0, None)],
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&classify);
+        pass.set_bind_group(0, &classifiers, &[]);
+        pass.dispatch_workgroups(2, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 64);
+    gpu.queue().submit([encoder.finish()]);
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = readback.slice(..).get_mapped_range().unwrap();
+    let samples = bytemuck::cast_slice::<u8, [f32; 4]>(&bytes);
+    assert_eq!(samples[..2], [[0., 0., 0., 1.], [8., 8., 8., 0.]]);
+    assert_eq!(samples[2], [0.75, 0.75, 0.75, 1.]);
+    assert_eq!(samples[3], [0.; 4]);
 }

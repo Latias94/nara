@@ -187,7 +187,7 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
             let highlight_weight = 1.0 - settings.extra.y * spill;
             let weight = exp(-2.0 * radius_squared) * surface * highlight_weight * highlight_weight;
             let lobes = vec4f(1.0) + vec4f(offset.x, offset.y, -offset.x, -offset.y);
-            let sector = weight * lobes * lobes;
+            let sector = weight * saturate(sample_color.a) * lobes * lobes;
             let log_luma = log2(1.0 + sample_luma);
             weights += sector;
             luma_sum += sector * log_luma;

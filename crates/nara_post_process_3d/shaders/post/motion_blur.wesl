@@ -1,4 +1,4 @@
-import package::post::camera_inputs::{aux_at, camera, depth_at, jittered_raster_pixel, linear_depth, scene_at, scratch};
+import package::post::camera_inputs::{aux_at, camera, interleaved_gradient_noise, depth_at, jittered_raster_pixel, linear_depth, scene_at, scratch};
 import package::post::finite::finite_pair;
 import package::post::sanitize::sanitize_post_color;
 
@@ -65,10 +65,11 @@ fn blur_motion(position: vec2f) -> vec4f {
     let direction = ray / speed;
     var color = vec4f(0.0);
     var weight = 0.0;
+    let jitter = interleaved_gradient_noise(position - camera.viewport.xy) - 0.5;
     for (var i = 1; i < count; i++) {
-        let distance = speed * f32(i) / f32(count - 1);
+        let distance = speed * (f32(i) + jitter) / (f32(count) - 0.5);
         let offset = direction * distance;
-        let tap = vec2i(floor(position + offset));
+        let tap = pixel + vec2i(floor(vec2f(0.5) + offset));
         let tap_depth = linear_depth(depth_at(jittered_raster_pixel(tap, camera.extra.yz)));
         let soft_z = max(0.015, min(z, tap_depth) * 0.025);
         let foreground = 1.0 - smoothstep(-soft_z, soft_z, tap_depth - z);

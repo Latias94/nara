@@ -85,6 +85,7 @@ pub(super) struct DiffuseProbes {
     world: Option<nara_ecs::bevy_ecs::world::WorldId>,
     settings: HashMap<RenderViewId, ViewSettings>,
     scene: Option<ActiveRtScene>,
+    anchor: nara_render_3d::RtSceneAnchor,
     status: Option<DdgiRuntimeStatus>,
     influences: ExtractedInfluences,
     committed: ViewResourceMap<ViewKey, Committed>,
@@ -253,6 +254,7 @@ impl RenderFeature3d for DiffuseProbes {
                 }),
         );
         let active = self.settings.values().any(ViewSettings::probes_active);
+        self.anchor = nara_render_3d::RtSceneAnchor::capture(world);
         self.scene = if active {
             world.get_resource::<ActiveRtScene>().cloned()
         } else {
@@ -339,7 +341,7 @@ impl RenderFeature3d for DiffuseProbes {
         };
         let coverage = settings.environment.pack(
             view.raster_origin(),
-            offset,
+            view.temporal.world_origin_offset,
             view.lighting.ambient_color.to_vec3(),
         );
         let key = (view.temporal.target, view.view.id);
@@ -417,6 +419,7 @@ impl RenderFeature3d for DiffuseProbes {
         let requests = textures(volume)
             .map(|(slot, descriptor)| (slot, descriptor, view.temporal.reset_lighting));
         resources.recording_stamp = stamp;
+        resources.fallback = None;
         pipelines.neutral.0.get(gpu.epoch)?;
         let neutral = (&pipelines.neutral.1, Some(pipelines.neutral.0.id()));
         let fallback = (
@@ -425,6 +428,11 @@ impl RenderFeature3d for DiffuseProbes {
             coverage,
         );
         if !settings.probes_active() || !pipelines.update_admitted {
+            resources.fallback = Some(if settings.probes_active() {
+                "probe updates exceed the device contract"
+            } else {
+                "probe updates disabled"
+            });
             board.report_ddgi_active(false);
             return resolve(
                 gpu,
@@ -444,6 +452,7 @@ impl RenderFeature3d for DiffuseProbes {
                 history.map(|pair| (pair.current.clone(), Some(pair.current_residency))),
             ),
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
+                resources.fallback = Some("probe history unavailable");
                 board.report_ddgi_history_budget(false);
                 return resolve(
                     gpu,
@@ -575,7 +584,13 @@ impl RenderFeature3d for DiffuseProbes {
                     .map_or(neutral, |(tex, id)| (tex, Some(*id)))
             };
             resources::CascadeDispatch {
-                uniform: update_uniform(&view, lattice, mode, hardware, scene_history.is_some()),
+                uniform: update_uniform(
+                    &view,
+                    lattice,
+                    mode,
+                    hardware.then_some(self.anchor),
+                    scene_history.is_some(),
+                ),
                 textures: [
                     history(maps),
                     history(maps + 1),
@@ -630,14 +645,22 @@ impl RenderFeature3d for DiffuseProbes {
             let target = frame.temporal_target();
             let stamp = frame.presentation_stamp();
             if let Some(status) = &self.status
-                && let Some(sample) = frame
-                    .views()
-                    .iter()
-                    .rev()
-                    .filter_map(|v| self.committed.get(&(target, v.id)))
-                    .find(|v| v.stamp == stamp)
+                && let Some(sample) = frame.views().iter().rev().find_map(|v| {
+                    let key = (target, v.id);
+                    self.gpu_views
+                        .get(&key)
+                        .filter(|gpu| gpu.recording_stamp == stamp)
+                        .and_then(|gpu| gpu.fallback)
+                        .map(|reason| DdgiTracingBackend::ScreenAndProxyFallback { reason })
+                        .or_else(|| {
+                            self.committed
+                                .get(&key)
+                                .filter(|sample| sample.stamp == stamp)
+                                .map(|s| s.backend)
+                        })
+                })
             {
-                status.publish(sample.backend);
+                status.publish(sample);
             }
             self.committed
                 .retain(|&(resident, _), sample| resident != target || sample.stamp == stamp);
@@ -805,7 +828,7 @@ fn update_uniform(
     view: &RenderFeature3dView<'_>,
     lattice: LatticeUniform,
     mode: GiDebugViewMode,
-    hardware: bool,
+    hardware: Option<nara_render_3d::RtSceneAnchor>,
     history: bool,
 ) -> Update {
     let delta = (view.raster_origin().as_dvec3() - view.temporal.prev_origin.as_dvec3()).as_vec3();
@@ -813,11 +836,7 @@ fn update_uniform(
         view.prev_raster_relative_world_to_clip * Mat4::from_translation(delta);
     let lighting = view.lighting;
     // Reuse the three padding lanes of the shared lighting ABI for the RT ray origin.
-    let anchor = if hardware {
-        view.raster_origin()
-    } else {
-        Vec3::ZERO
-    };
+    let anchor = hardware.map_or(Vec3::ZERO, |tile| tile.relative(view.raster_origin()));
     Update {
         camera: ScreenCamera::new(view),
         lattice,
@@ -870,9 +889,9 @@ fn resolve(
         &uniform,
         [
             (depth, view.opaque_depth_residency),
-            (
-                view.screen_indirect_ao.unwrap_or(&pipelines.neutral.1),
-                view.screen_indirect_ao_residency,
+            view.screen_indirect_ao.map_or(
+                (&pipelines.neutral.1, Some(pipelines.neutral.0.id())),
+                |texture| (texture, view.screen_indirect_ao_residency),
             ),
             maps[0],
             maps[1],

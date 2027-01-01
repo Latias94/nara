@@ -1,3 +1,4 @@
+import package::pbr::mesh_output::{blend_output, clip_lod, outline_color, coverage_threshold};
 @if(PBR_LIT) import package::pbr::decals::apply_clustered_decals;
 @if(PBR_LIT) import package::pbr::view_lighting::shadow_rotation;
 @if(PBR_LIT) import package::pbr::view_lighting::cloud_shadow_visibility;
@@ -7,7 +8,7 @@
 import package::pbr::vertex::toward_camera;
 import package::core::math::unit;
 import package::pbr::bindings::{
-    SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, STRAIGHT_BLEND_OUTPUT, USES_SCENE_COLOR, Vertex,
+    SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, USES_SCENE_COLOR, Vertex,
     draws, instance_draws, shadow_camera, surfaces, view,
 };
 @if(PBR_LIT) import package::pbr::bindings::{MATERIAL_UNLIT, NO_SHADOW_RECEIVER, lights};
@@ -210,11 +211,10 @@ fn shade_radiance(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: S
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
     @if(PBR_LIT) if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {
         let lit = shade_lit(input, raw_uv, surface_index, surface, g, front, v, screen, opaque_depth);
-        @if(PBR_TRANSMISSION && !CUSTOM_MATERIAL) return lit;
-        @if(PBR_TRANSMISSION && CUSTOM_MATERIAL) if nara_spec_tier2 && surfaces[surface_index].transmission.x > 0.0 {
+        @if(PBR_TRANSMISSION) if nara_spec_tier2 && surfaces[surface_index].transmission.x > 0.0 {
             return lit;
         }
-        @if(!PBR_TRANSMISSION || CUSTOM_MATERIAL) shaded = lit;
+        shaded = lit;
     }
     @if(!PBR_LIT) var shaded = surface.base_color.rgb + surface.emissive;
     @if(MATERIAL_HOOKS) {
@@ -270,24 +270,24 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
         var specular: EnvironmentSpecular;
         @if(PBR_FULL) if nara_spec_tier2 {
             let reflection = anisotropic_reflection(n, v, rough, anisotropy);
-            specular = tier2_specular_environment(reflection, n, v, rough, f0, input.position.xy, input.world);
+            specular = tier2_specular_environment(reflection, n, v, rough, f0, input.position.xy, input.relative);
         } else {
-            specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
+            specular = specular_environment(n, v, rough, f0, input.position.xy, input.relative);
         }
-        @if(!PBR_FULL) specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
+        @if(!PBR_FULL) specular = specular_environment(n, v, rough, f0, input.position.xy, input.relative);
         ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
         specular_light = specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
         @if(MATERIAL_HOOKS) {
             @if(INDIRECT_LIGHT_HOOK) specular_radiance = specular.radiance;
         }
         @if(PBR_FULL) if nara_spec_tier2 && coat.amount > 0.0 {
-            let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04), input.position.xy, input.world);
+            let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04), input.position.xy, input.relative);
             let coat_no_v = clamp(dot(coat.normal, v), 0.0, 1.0);
             coat_light += reflected.radiance * reflected.reflectance * (ao * specular_occlusion(coat_no_v, visibility, coat.roughness));
         }
         @if(PBR_FULL) if nara_spec_tier2 && has_sheen {
             let spread = max(0.45, sheen.roughness);
-            let radiance = environment_radiance(n, v, spread, input.position.xy, input.world);
+            let radiance = environment_radiance(n, v, spread, input.position.xy, input.relative);
             sheen_light += sheen.color * radiance * (sheen_view_albedo * ao * specular_occlusion(no_v, visibility, spread));
         }
     } else if has_diffuse {
@@ -300,7 +300,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
     if has_diffuse {
         var irradiance = screen.rgb;
         if nara_spec_gi {
-            irradiance += diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n, input.position.xy);
+            irradiance += diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.relative, n, input.position.xy);
         } else if view.counts.y != 0u {
             irradiance += diffuse_environment(n);
         }
@@ -324,7 +324,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
     @else var outgoing = (diffuse_light + specular_light) * (ao * sheen_scale);
     let receives_shadows = (draw.flags & NO_SHADOW_RECEIVER) == 0u;
     let rotation = shadow_rotation(input.position.xy);
-    let local_range = cluster_lights(input.position.xy, input.world);
+    let local_range = cluster_lights(input.position.xy, input.relative);
     let light_count = view.counts.w + local_range.y - local_range.x;
     @if(PBR_FULL) var sheen_smith: CharlieSmith;
     @if(PBR_FULL) var sheen_lambda = 0.0;
@@ -333,7 +333,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
         sheen_lambda = charlie_lambda(no_v, sheen_smith);
     }
     @if(PBR_LIT && VIEW_CLOUD_SHADOW) let cloud_visibility = cloud_shadow_visibility(
-        cloud_shadow_map, ibl_sampler, view.cloud_shadow_bounds, input.world.xz,
+        cloud_shadow_map, ibl_sampler, view.cloud_shadow_bounds, input.relative.xz,
     );
     for (var visit = 0u; visit < light_count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
@@ -397,7 +397,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
                 let l = area_light_specular(light, input.relative, coat.normal, v, coat.roughness);
                 if l.w > 0.0 {
                     coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz)
-                        * (light.radiance * cookie * l.w);
+                        * (light.radiance * (l.w * shadow) * cookie);
                 }
             }
         }
@@ -523,11 +523,7 @@ fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
 }
 
 fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
-    let flags = surfaces[draws[input.draw_index].surface_index].flags.w;
-    if (flags & STRAIGHT_BLEND_OUTPUT) != 0u && color.a > 0.0 {
-        return vec4f(hdr_output(color.rgb / color.a), color.a);
-    }
-    return vec4f(hdr_output(color.rgb), color.a);
+    return blend_output(color, surfaces[draws[input.draw_index].surface_index].flags.w);
 }
 
 @fragment
@@ -546,34 +542,6 @@ fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) 
 fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let g = material_gradients(input);
     return nara_blend_output(input, blended_color(input, front, g));
-}
-
-fn coverage_threshold(pixel: vec2f) -> f32 {
-    return fract(52.9829189 * fract(dot(floor(pixel), vec2f(0.06711056, 0.00583715))));
-}
-
-// Both levels use the same pixel mask. Depth, color and outline keep identical coverage.
-fn clip_lod(input: Varyings) {
-    let draw = draws[input.draw_index];
-    let t = select(bitcast<f32>(draw.morph.w), input.indirect_lod_fade, input.indirect_lod_fade != 0.0);
-    if t != 0.0 && ((coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0)) {
-        discard;
-    }
-    // Interleave three bit pairs for an 8x8 Bayer mask independent of LOD.
-    let loss = draw.flags >> 16u;
-    if loss > 0u {
-        let pixel = vec2u(input.position.xy);
-        let q = pixel.x ^ pixel.y;
-        let bayer = ((q & 1u) << 5u)
-            | ((pixel.y & 1u) << 4u)
-            | ((q & 2u) << 2u)
-            | ((pixel.y & 2u) << 1u)
-            | ((q & 4u) >> 1u)
-            | ((pixel.y & 4u) >> 2u);
-        if ((bayer * 2u + 1u) * 65535u) / 128u < loss {
-            discard;
-        }
-    }
 }
 
 @fragment
@@ -667,13 +635,6 @@ fn fs_depth_mask(input: Varyings, @builtin(front_facing) front: bool) {
 @fragment
 fn fs_wireframe() -> @location(0) vec4f {
     return vec4f(0.18, 0.85, 0.96, 1.0);
-}
-
-fn outline_color(input: Varyings, coverage: f32) -> vec4f {
-    let packed = draws[input.draw_index].outline_color;
-    let color = unpack4x8unorm(select(packed, view.reflection_view.w, packed == 1u));
-    let opacity = color.a * coverage;
-    return vec4f(color.rgb * opacity, opacity);
 }
 
 @fragment

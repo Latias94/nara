@@ -16,6 +16,7 @@ pub(super) type TextureBinding<'a> = (&'a wgpu::TextureView, Option<GpuAllocatio
 pub(super) struct ViewGpu {
     pub(super) camera: Entity,
     pub(super) stamp: RenderPresentationStamp,
+    pub(super) fallback: Option<&'static str>,
     pub(super) recording_stamp: RenderPresentationStamp,
     uniforms: MeteredAllocation<wgpu::Buffer>,
     resolve_groups: Groups,
@@ -48,6 +49,7 @@ impl ViewGpu {
             camera,
             stamp,
             recording_stamp: stamp,
+            fallback: None,
             uniforms,
             resolve_groups: Groups::default(),
             probes: None,

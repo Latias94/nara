@@ -1,11 +1,15 @@
 //! Shared, view-independent acceleration structures for rigid opaque geometry.
 
+#[cfg(not(target_family = "wasm"))]
+pub mod trace;
+
 use std::collections::{HashMap, HashSet};
 
 use nara_asset::{
     AssetResolver, AssetSnapshots,
     model::{MeshAsset, MeshTopology},
 };
+use nara_core::Vec3;
 use nara_ecs::{Without, World};
 use nara_render_core::gpu::{
     GpuContext, GpuEpoch,
@@ -55,9 +59,82 @@ fn material_meta(material: &Material3dDescriptor) -> RtGeometryMeta {
     }
 }
 
-fn rows(global: &GlobalTransform) -> [[f32; 4]; 3] {
+/// Origin of the shared TLAS in the current floating-origin domain. Capture
+/// this alongside the scene. External, world-space scenes default to zero.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub struct RtSceneAnchor([f64; 3]);
+
+#[derive(nara_ecs::Resource)]
+struct PublishedAnchor {
+    scene: std::sync::Weak<nara_render_core::gpu::ray_tracing::RtSceneResources>,
+    anchor: RtSceneAnchor,
+}
+
+impl RtSceneAnchor {
+    fn tile(position: Vec3) -> Self {
+        const SIZE: f64 = 32.0;
+        Self(
+            position
+                .to_array()
+                .map(|v| (f64::from(v) / SIZE).round() * SIZE),
+        )
+    }
+
+    fn for_world(world: &World) -> Self {
+        let Some(views) = world.get_resource::<nara_render_core::ExtractedViews>() else {
+            return Self::default();
+        };
+        let mut cameras = views.as_slice().iter().filter_map(|view| {
+            let camera = crate::CameraGeometry3d::new(view.mapping_3d()?)?;
+            let position = camera.relative_origin(
+                world
+                    .get::<GlobalTransform>(view.camera_entity)
+                    .map(GlobalTransform::translation),
+            );
+            position.is_finite().then_some((view, position))
+        });
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((_, position)) = cameras
+            .clone()
+            .find(|(view, _)| automatic::requested(world, view))
+        {
+            return Self::tile(position);
+        }
+        cameras
+            .next()
+            .map_or_else(Self::default, |(_, p)| Self::tile(p))
+    }
+
+    fn publish(self, world: &mut World, scene: ActiveRtScene) {
+        world.insert_resource(PublishedAnchor {
+            scene: std::sync::Arc::downgrade(&scene.0),
+            anchor: self,
+        });
+        world.insert_resource(scene);
+    }
+
+    pub fn capture(world: &World) -> Self {
+        world
+            .get_resource::<PublishedAnchor>()
+            .filter(|p| {
+                world
+                    .get_resource::<ActiveRtScene>()
+                    .is_some_and(|s| std::ptr::eq(p.scene.as_ptr(), std::sync::Arc::as_ptr(&s.0)))
+            })
+            .map_or_else(Self::default, |p| p.anchor)
+    }
+
+    pub fn relative(self, position: Vec3) -> Vec3 {
+        Vec3::from_array(std::array::from_fn(|i| {
+            (f64::from(position[i]) - self.0[i]) as f32
+        }))
+    }
+}
+
+fn rows(global: &GlobalTransform, anchor: RtSceneAnchor) -> [[f32; 4]; 3] {
     let matrix = global.matrix();
-    std::array::from_fn(|i| matrix.row(i).to_array())
+    let translation = anchor.relative(global.translation());
+    std::array::from_fn(|i| matrix.row(i).truncate().extend(translation[i]).to_array())
 }
 
 // Static refers to the vertex stream. Rigid instances can move without rebuilding BLAS.
@@ -78,6 +155,7 @@ fn extract(
     meshes: &mut AssetSnapshots<MeshAsset>,
     query: &mut MeshQuery,
     items: &mut Vec<Item>,
+    anchor: RtSceneAnchor,
 ) {
     items.clear();
     items.extend(query.iter(world).filter_map(
@@ -113,7 +191,7 @@ fn extract(
             Some(Item {
                 mask,
                 key: MeshKey(mesh),
-                transform: rows(global),
+                transform: rows(global, anchor),
                 meta: material_meta(material),
             })
         },
@@ -160,6 +238,7 @@ pub struct RtSceneCollector {
     meshes: AssetSnapshots<MeshAsset>,
     query: Option<(nara_ecs::bevy_ecs::world::WorldId, MeshQuery)>,
     scratch: Vec<Item>,
+    anchor: RtSceneAnchor,
     blas: BlasPool,
     tlas: TlasBuilder,
     standalone: HashMap<MeshKey, (BlasMeshKey, u32)>,
@@ -186,6 +265,7 @@ impl RtSceneCollector {
         world: &mut World,
     ) -> Result<(), RtSceneError> {
         world.remove_resource::<ActiveRtScene>();
+        world.remove_resource::<PublishedAnchor>();
         if !gpu.supports_inline_ray_query() {
             *self = Self::default();
             return Ok(());
@@ -199,7 +279,7 @@ impl RtSceneCollector {
                 ))
             };
             match self.build(gpu, &lookup, encoder, &items) {
-                Ok(scene) => world.insert_resource(scene),
+                Ok(scene) => self.anchor.publish(world, scene),
                 Err(error) => {
                     // Never retain pending spans from a failed submission.
                     *self = Self::default();
@@ -222,11 +302,13 @@ impl RtSceneCollector {
         if self.query.as_ref().is_none_or(|(id, _)| *id != world.id()) {
             self.query = Some((world.id(), MeshQuery::new_in(world)));
         }
+        self.anchor = RtSceneAnchor::for_world(world);
         extract(
             world,
             &mut self.meshes,
             &mut self.query.as_mut().unwrap().1,
             &mut items,
+            self.anchor,
         );
         if items.is_empty() {
             // Drop obsolete acceleration structures without losing the registered query.
@@ -561,7 +643,7 @@ pub(super) mod automatic {
         assert!(binding(b).upgrade().is_none());
     }
 
-    fn requested(world: &World, view: &ExtractedView) -> bool {
+    pub(super) fn requested(world: &World, view: &ExtractedView) -> bool {
         if view.mapping_3d().is_none() || view.pipeline(world) != ViewPipelineId::RENDER_3D {
             return false;
         }
@@ -616,6 +698,7 @@ pub(super) mod automatic {
                 .is_some_and(|scene| std::ptr::eq(Arc::as_ptr(&scene.0), self.published.as_ptr()))
             {
                 world.remove_resource::<ActiveRtScene>();
+                world.remove_resource::<PublishedAnchor>();
             }
             world.remove_resource::<AutomaticRtStats>();
             *self = Self::default();
@@ -703,6 +786,7 @@ pub(super) mod automatic {
                 .previous_pool
                 .as_ref()
                 .is_some_and(|old| Arc::ptr_eq(&old.0, &pool.0));
+        let previous_anchor = state.collector.anchor;
         let items = state.collector.prepare(gpu, world);
         if items.is_empty() {
             state.collector.scratch = items;
@@ -713,7 +797,11 @@ pub(super) mod automatic {
         }
         let mut built = None;
         let alive = (pool.0)(&mut |revision, lookup| {
-            if reusable && state.previous_pool_revision == revision && state.previous == items {
+            if reusable
+                && state.collector.anchor == previous_anchor
+                && state.previous_pool_revision == revision
+                && state.previous == items
+            {
                 return;
             }
             let mut encoder =
@@ -748,7 +836,7 @@ pub(super) mod automatic {
                     standalone_blas_count: state.collector.standalone_blas_count(),
                     first_geometry: state.collector.first_geometry,
                 });
-                world.insert_resource(scene);
+                state.collector.anchor.publish(world, scene);
             }
             Err(error) => state.build_failed(world, error),
         }
@@ -807,6 +895,7 @@ mod tests {
             &mut AssetSnapshots::default(),
             &mut query,
             &mut items,
+            RtSceneAnchor::for_world(world),
         );
         items
     }
@@ -861,6 +950,18 @@ mod tests {
     }
 
     #[test]
+    fn tlas_and_ray_origins_share_a_nearby_tile_at_100_km() {
+        let eye = Vec3::new(100_000., -100_000., 100_000.);
+        let anchor = RtSceneAnchor::tile(eye);
+        let global =
+            GlobalTransform::from_transform(Transform::from_translation(eye + Vec3::X * 0.125));
+        let ray = anchor.relative(eye);
+        assert_eq!(ray, Vec3::ZERO);
+        assert_eq!(rows(&global, anchor).map(|r| r[3]), [0.125, 0., 0.]);
+        assert_eq!(ray + Vec3::X * 0.001, Vec3::X * 0.001);
+    }
+
+    #[test]
     fn affine_rows_preserve_translation_and_nonuniform_scale() {
         let pose = Transform {
             translation: Vec3::new(4., 5., 6.),
@@ -869,7 +970,8 @@ mod tests {
         };
         let global = GlobalTransform::from_transform(pose);
         let p = Vec3::new(2., 1., 3.);
-        let result = rows(&global).map(|r| nara_core::Vec4::from_array(r).dot(p.extend(1.)));
+        let result = rows(&global, RtSceneAnchor::default())
+            .map(|r| nara_core::Vec4::from_array(r).dot(p.extend(1.)));
         assert!(Vec3::from_array(result).abs_diff_eq(global.matrix().transform_point3(p), 1e-5));
     }
 

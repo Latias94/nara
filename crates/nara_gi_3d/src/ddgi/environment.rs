@@ -100,15 +100,12 @@ impl Environment {
                     continue;
                 }
                 let axes = Mat3::from_mat4(pose.matrix()) * Mat3::from_diagonal(probe.half_extents);
-                if axes.determinant() != 0.0 && axes.is_finite() && pose.translation().is_finite() {
-                    let inverse = axes.inverse();
-                    if inverse.is_finite() {
-                        result.boxes.push((
-                            pose.translation().as_dvec3().to_array(),
-                            inverse,
-                            false,
-                        ));
-                    }
+                if pose.translation().is_finite()
+                    && let Some(inverse) = nara_render_3d::ObbInverseAxes::new(axes)
+                {
+                    result
+                        .boxes
+                        .push((pose.translation().as_dvec3().to_array(), inverse.0, false));
                 }
             }
         }
@@ -116,7 +113,13 @@ impl Environment {
             for (entity, grid) in query.iter(world) {
                 if grid.enabled && visible(entity) && grid.is_valid() {
                     let center = ((grid.min.as_dvec3() + grid.max.as_dvec3()) * 0.5).to_array();
-                    let inverse = Mat3::from_diagonal(Vec3::splat(2.) / (grid.max - grid.min));
+                    let inv_half_extent = ((grid.max.as_dvec3() - grid.min.as_dvec3()) * 0.5)
+                        .recip()
+                        .as_vec3();
+                    if !inv_half_extent.is_finite() {
+                        continue;
+                    }
+                    let inverse = Mat3::from_diagonal(inv_half_extent);
                     let absolute = !nara_render_3d::is_origin_exempt(world, entity);
                     result.boxes.push((center, inverse, absolute));
                 }
@@ -191,7 +194,7 @@ fn exempt_grids_inherit_the_scene_origin_policy() {
     use nara_ecs::bevy_ecs::hierarchy::ChildOf;
     use nara_scene::spatial::OriginExempt;
     let mut world = World::new();
-    let camera = world.spawn_empty().id();
+    let camera = world.spawn(OriginExempt).id();
     let parent = world.spawn_empty().id();
     let grid = world
         .spawn((
@@ -214,4 +217,20 @@ fn exempt_grids_inherit_the_scene_origin_policy() {
     world.entity_mut(parent).remove::<OriginExempt>();
     world.entity_mut(grid).insert(OriginExempt);
     assert_eq!(center(&world), [1., 1., 1., 0.]);
+}
+
+#[test]
+fn subnormal_grid_does_not_claim_environment_coverage() {
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    world.spawn(AmbientCubeGrid3d {
+        min: Vec3::ZERO,
+        max: Vec3::splat(f32::from_bits(1)),
+        ..Default::default()
+    });
+    assert!(
+        Environment::capture(&world, camera, &RenderLayers::DEFAULT.into())
+            .boxes
+            .is_empty()
+    );
 }

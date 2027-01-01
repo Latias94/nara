@@ -63,7 +63,7 @@ fn anisotropic_reflection(n: vec3f, v: vec3f, rough: f32, lobe: AnisotropicLobe)
 }
 
 fn tier2_specular_environment(reflection: AnisotropicReflection, n: vec3f, v: vec3f, rough: f32,
-    f0: vec3f, pixel: vec2f, world: vec3f,
+    f0: vec3f, pixel: vec2f, relative: vec3f,
 ) -> EnvironmentSpecular {
     // The cubemap mips supply the narrow-axis filter. Offset two taps along the wide axis.
     let normal = reflection.normal;
@@ -78,7 +78,7 @@ fn tier2_specular_environment(reflection: AnisotropicReflection, n: vec3f, v: ve
         } else if tap == 2u {
             direction = unit(normal + spread, normal);
         }
-        let sample_radiance = environment_radiance(direction, v, rough, pixel, world);
+        let sample_radiance = environment_radiance(direction, v, rough, pixel, relative);
         if tap == 0u {
             radiance = sample_radiance;
             if all(spread == vec3f(0.0)) {

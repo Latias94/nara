@@ -212,6 +212,7 @@ const SSR_HISTORY: &str = "nara.ssr.virtual_image";
 struct SsrInputs {
     settings: SsrSettings,
     scene: Option<ActiveRtScene>,
+    anchor: nara_render_3d::RtSceneAnchor,
     status: Option<SsrRuntimeStatus>,
 }
 impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommits>> {
@@ -238,6 +239,7 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
         SsrInputs {
             settings,
             scene: world.get_resource().cloned(),
+            anchor: nara_render_3d::RtSceneAnchor::capture(world),
             status: world.get_resource().cloned(),
         }
     }
@@ -323,7 +325,7 @@ impl CameraEffect<SsrInputs> for CameraPostAdapter<SsrInputs, 4, Option<SsrCommi
                 .unwrap_or_else(|| {
                     (view.inv_view_proj.as_dmat4() * view.projection.as_dmat4()).as_mat4()
                 });
-            if !uniform.set_ssr_pose(pose, view.camera_position) {
+            if !uniform.set_ssr_pose(pose, inputs.anchor.relative(view.camera_position)) {
                 rt = Err("invalid SSR camera pose");
             }
         }
@@ -440,6 +442,7 @@ fn ssr_backend_publishes_only_for_the_submitted_packet() {
             SsrInputs {
                 settings: SsrSettings::default(),
                 scene: None,
+                anchor: Default::default(),
                 status: Some(status.clone()),
             },
         );
