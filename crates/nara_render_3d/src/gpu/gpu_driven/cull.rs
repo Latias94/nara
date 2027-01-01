@@ -205,7 +205,9 @@ impl CullScratch {
                 lod2_transition: lod.transitions[1],
                 lod3_transition: lod.transitions[2],
                 max_distance: lod.max_distance,
-                surface_index_override: lod.surface_index_override,
+                // Keep the one-based surface and impostor bit. The compactor supplies
+                // the actual emitted level for both halves of a transition.
+                surface_index_override: lod.surface_index_override & 0x04ff_ffff,
             };
         }
     }

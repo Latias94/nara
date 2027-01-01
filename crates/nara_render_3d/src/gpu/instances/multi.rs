@@ -45,6 +45,7 @@ type Query = (
 #[derive(Default)]
 pub(super) struct MultiExtractor {
     query: CachedQuery<Query>,
+    debug_views: CachedQuery<&'static crate::RenderDebugView3d>,
     pub(super) hosts: HashMap<Entity, CachedHost>,
     pub(super) work: SpatialWork,
 }
@@ -89,11 +90,20 @@ struct Fingerprint {
     origin: Option<nara_scene::spatial::WorldOriginOffset3d>,
 }
 
-#[derive(PartialEq)]
 pub(in crate::gpu) struct ResolvedMultiLod {
     pub(in crate::gpu) mesh: MeshKey,
     pub(in crate::gpu) transition: [f32; 2],
     material: Option<LodMaterial>,
+    debug_bits: u32,
+}
+
+// A camera diagnostic must not invalidate spatial caches or reset LOD hysteresis.
+impl PartialEq for ResolvedMultiLod {
+    fn eq(&self, other: &Self) -> bool {
+        self.mesh == other.mesh
+            && self.transition == other.transition
+            && self.material == other.material
+    }
 }
 
 // The material table owns the corresponding surface, coverage and texture snapshot.
@@ -112,7 +122,10 @@ impl ResolvedMultiLod {
     }
 
     pub(in crate::gpu) fn surface_override(&self) -> u32 {
-        self.material.as_ref().map_or(0, |m| m.slot as u32 + 1)
+        // CPU-selected MultiMesh draws consume the same slot word as GPU compaction.
+        let surface = self.material.as_ref().map_or(0, |m| m.slot as u32 + 1);
+        debug_assert!(surface < 1 << 24);
+        surface | (self.debug_bits << 24)
     }
 
     pub(in crate::gpu) fn draw(&self, base: &super::Draw) -> super::Draw {
@@ -404,6 +417,12 @@ impl MultiExtractor {
         table: &mut InstanceTable,
     ) -> Result<(), &'static str> {
         self.work = SpatialWork::default();
+        // A bare zero keeps material-less levels on the direct shadow path.
+        // CPU camera slots need a level tag only when a LOD overlay is requested.
+        let show_lods = self
+            .debug_views
+            .iter(world)
+            .any(|mode| *mode == crate::RenderDebugView3d::LodLevel);
         for host in self.hosts.values_mut() {
             host.seen = false;
         }
@@ -468,8 +487,22 @@ impl MultiExtractor {
                         None
                     };
                     bounds = union_bounds(bounds, lod.bounds());
+                    let impostor = revision.is_some()
+                        || material.as_ref().is_some_and(|m| {
+                            table
+                                .materials
+                                .get(m.slot)
+                                .custom
+                                .as_ref()
+                                .is_some_and(super::pod::is_impostor)
+                        });
                     *slot = Some(ResolvedMultiLod {
                         mesh: MeshKey(lod),
+                        debug_bits: if show_lods || material.is_some() {
+                            (index as u32 + 1) | (u32::from(impostor) << 2)
+                        } else {
+                            0
+                        },
                         material,
                         transition: [
                             level.min_distance,

@@ -148,11 +148,12 @@ pub use nara_render_data_3d::{
     MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, MultiMeshLod3d,
     OcclusionFadeViewPolicy, OutlineSettings3d, PortalLink3d, PortalRoom3d, PortalRoomId,
     PortalVisibilityCamera3d, PortalVisibilityConfig, ReflectionCapture3d, ReflectionCaptureError,
-    ReflectionCaptureMode, RenderScalePolicy, ShadowMobility3d, SkinnedMultiMesh3d,
-    SkinnedPaletteBuffer3d, SoftwareOccluder3d, SoftwareOccluderConfig, Sprite3dPickHit,
-    Sprite3dPickQuad, Sprite3dPickSnapshot, SsilSettings, SsrSettings, StandardMaterial,
-    SurfaceMapping3d, TaaSettings, TemporalJitter3d, TemporalUpscaler, UpscalerPreference,
-    ViewOcclusionFades3d, builtin_render_data_3d_schemas, register_visibility_schemas,
+    ReflectionCaptureMode, RenderDebugView3d, RenderScalePolicy, ShadowMobility3d,
+    SkinnedMultiMesh3d, SkinnedPaletteBuffer3d, SoftwareOccluder3d, SoftwareOccluderConfig,
+    Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot, SsilSettings, SsrSettings,
+    StandardMaterial, SurfaceMapping3d, TaaSettings, TemporalJitter3d, TemporalUpscaler,
+    UpscalerPreference, ViewOcclusionFades3d, builtin_render_data_3d_schemas,
+    register_visibility_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
@@ -196,9 +197,10 @@ pub mod prelude {
         CameraOcclusionFade3d, CameraPipeline, CameraProjection, CameraShading3d, CameraShadows3d,
         CameraShotOverrides, DepthOfFieldSettings, Material3dAsset, Material3dDescriptor,
         MotionBlurSettings, MsaaSamples, OcclusionFadeViewPolicy, OutlineSettings3d,
-        Pbr3dCameraConfig, PbrViewSet, RenderScalePolicy, ShotOverride, Sprite3dPickHit,
-        Sprite3dPickQuad, Sprite3dPickSnapshot, SsrSettings, StandardMaterial, TaaSettings,
-        TemporalUpscaler, UpscalerPreference, ViewOcclusionFades3d, install_pbr_view_extraction,
+        Pbr3dCameraConfig, PbrViewSet, RenderDebugView3d, RenderScalePolicy, ShotOverride,
+        Sprite3dPickHit, Sprite3dPickQuad, Sprite3dPickSnapshot, SsrSettings, StandardMaterial,
+        TaaSettings, TemporalUpscaler, UpscalerPreference, ViewOcclusionFades3d,
+        install_pbr_view_extraction,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{AmbientCubeGrid3d, DetailLayer3d, SsilSettings, SurfaceMapping3d};

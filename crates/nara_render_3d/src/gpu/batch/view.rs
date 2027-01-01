@@ -88,6 +88,7 @@ pub(in crate::gpu) struct ViewBatches {
     pub(in crate::gpu) cull: RelativeViewCull,
     pub(in crate::gpu) frustum: Frustum,
     pub(in crate::gpu) shading: CameraShading3d,
+    pub(in crate::gpu) debug: crate::RenderDebugView3d,
     pub(in crate::gpu) visibility: ViewVisibility,
     pub(in crate::gpu) has_decal_exclusions: bool,
     pub(in crate::gpu) uses_scene_color: bool,
@@ -262,7 +263,7 @@ impl ViewBatches {
                 }
                 if multi.lod_count > 0
                     && let Some(last) = scene.instances.multi_lods(draw.entity).last()
-                    && last.surface_override() != 0
+                    && last.material_id().is_some()
                     && (self_dist >= last.transition[0]) != (other_dist >= last.transition[0])
                 {
                     return false;
@@ -366,16 +367,24 @@ impl ViewBatches {
         self.batches.is_empty()
     }
 
+    pub(in crate::gpu) fn effective_shading(&self) -> crate::gpu::scene::EffectiveShading {
+        crate::gpu::scene::EffectiveShading {
+            camera: self.shading,
+            debug: self.debug,
+        }
+    }
+
     pub(in crate::gpu) fn needs_lighting(&self) -> bool {
-        self.shadows.feature_lighting || self.mesh_needs_lighting()
+        self.shadows.feature_lighting
+            || (self.effective_shading().uses_clusters() && self.mesh_needs_lighting())
     }
 
     pub(super) fn mesh_needs_lighting(&self) -> bool {
-        self.shading == CameraShading3d::Lit && self.has_visible_pbr
+        self.effective_shading().uses_pbr_lit_layout() && self.has_visible_pbr
     }
 
     pub(in crate::gpu) fn has_decal_receivers(&self, after_opaque: bool) -> bool {
-        self.shading == CameraShading3d::Lit && (!self.all_opaque().is_empty() || after_opaque)
+        self.effective_shading().is_lit() && (!self.all_opaque().is_empty() || after_opaque)
     }
 
     pub(in crate::gpu) fn mesh_slots<'a>(

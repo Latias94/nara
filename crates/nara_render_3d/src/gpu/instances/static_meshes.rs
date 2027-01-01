@@ -453,6 +453,15 @@ impl StaticMeshes {
 }
 
 impl InstanceTable {
+    /// Finalize changed records after material resolution, including dither and fade copies.
+    pub(in crate::gpu) fn pack_lod_debug_bits(&mut self) {
+        for &slot in &self.dirty {
+            let draw = &self.draws[slot];
+            let shader = self.materials.get(draw.material).custom.as_ref();
+            self.data[slot].set_lod_debug(draw.variant, shader.is_some_and(pod::is_impostor));
+        }
+    }
+
     fn descriptor_changed(&mut self, world: &World, entity: Entity, order: usize) -> bool {
         let draw = &self.draws[self.order[order]];
         let old = self.materials.get(draw.material);

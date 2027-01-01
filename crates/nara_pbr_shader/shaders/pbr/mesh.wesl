@@ -11,7 +11,7 @@ import package::pbr::vertex::toward_camera;
 @if(CUSTOM_SHADOW_COVERAGE) import package::pbr::relative_space::relative_translation;
 import package::core::math::unit;
 import package::pbr::bindings::{
-    SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, USES_SCENE_COLOR, Vertex,
+    SURFACE_MASK, SHADING_SHADOW_CASCADES, SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, USES_SCENE_COLOR, Vertex,
     draws, instance_draws, shadow_camera, surfaces, view,
 };
 @if(PBR_LIT) import package::pbr::bindings::{MATERIAL_UNLIT, NO_SHADOW_RECEIVER, lights};
@@ -48,7 +48,7 @@ import package::pbr::numeric::{hdr_output, surface_ior};
 @if(PBR_FULL && !CUSTOM_MATERIAL && !PBR_TRANSMISSION) import package::pbr::transmission::transmission_amount;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
-import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
+import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings, indirect_surface, debug_color};
 
 // The authored ABI validates without pipeline overrides. GPU variants default to full lighting.
 @if(PBR_FULL && !COOK_MATERIAL_ABI) @id(0) override nara_spec_tier2: bool = true;
@@ -68,14 +68,16 @@ import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 
 fn material_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, front: bool) -> Varyings {
     @if(PBR_FULL) if nara_spec_tier2 {
-        return parallax_varyings(input, surface_index, g, front,
+        return parallax_varyings(input, surface_index & SURFACE_MASK, g, front,
             toward_camera(input.relative));
     }
     return input;
 }
 
 fn lit_material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: MaterialGradients, front: bool) -> SurfaceOverrideOutput {
-    let surface = material_surface(input, raw_uv, surface_index, g, front);
+    // MRT replay passes the flat varying directly, including its debug byte.
+    let surface = material_surface(input, raw_uv, surface_index & SURFACE_MASK, g, front);
+    if view.reflection_view.z >= SHADING_SHADOW_CASCADES { return surface; }
     @if(PBR_LIT) if (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u {
         return apply_clustered_decals(input, g, surface);
     }
@@ -96,7 +98,7 @@ fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(inst
 fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
-    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
+    out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
 }
 
@@ -109,7 +111,7 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
-    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
+    out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
 }
 
@@ -123,7 +125,7 @@ fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index
 fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, aux, true, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
-    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
+    out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
 }
 
@@ -136,7 +138,7 @@ fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_ind
 fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
     var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
-    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
+    out.draw_surface.y = indirect_surface(out.draw_surface.y, slot_data.w);
     return out;
 }
 
@@ -203,6 +205,9 @@ fn shade(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOve
 
 fn shade_radiance(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
     let shading = view.reflection_view.z;
+    if shading >= SHADING_SHADOW_CASCADES {
+        return debug_color(input, surface.world_normal, input.draw_surface.y >> 24u);
+    }
     if shading == SHADING_UNLIT {
         return surface.base_color.rgb;
     }
@@ -525,7 +530,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
 
 fn opaque_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_surface.x];
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     return vec4(shade(mapped, input.uv, surface_index, surface, g, front, (draw.flags & USES_SCENE_COLOR) == 0u), 1.0);
@@ -533,7 +538,7 @@ fn opaque_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
 
 fn opaque_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_surface.x];
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     clip_lod(input);
@@ -542,7 +547,7 @@ fn opaque_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f
 
 fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_surface.x];
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     clip_alpha(surface);
@@ -552,7 +557,7 @@ fn masked_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
 
 fn masked_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
     let draw = draws[input.draw_surface.x];
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     clip_alpha(surface);
@@ -562,7 +567,7 @@ fn masked_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f
 }
 
 fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = material_surface(mapped, input.uv, surface_index, g, front);
     let alpha = surface.base_color.a;
@@ -570,7 +575,7 @@ fn blended_color(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
 }
 
 fn blended_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4f {
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = material_surface(mapped, input.uv, surface_index, g, front);
     clip_lod(input);
@@ -579,7 +584,7 @@ fn blended_color_lod(input: Varyings, front: bool, g: MaterialGradients) -> vec4
 }
 
 fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
-    return blend_output(color, surfaces[input.draw_surface.y].flags.w);
+    return blend_output(color, surfaces[input.draw_surface.y & SURFACE_MASK].flags.w);
 }
 
 @fragment
@@ -625,7 +630,7 @@ fn clip_alpha(surface: SurfaceOverrideOutput) {
 }
 
 fn coverage_surface(input: Varyings, front: bool) -> SurfaceOverrideOutput {
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let g = material_gradients(input);
     return material_surface(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front);
 }
@@ -651,7 +656,7 @@ fn clip_custom_coverage(mapped: Varyings, raw_uv: vec4f, surface_index: u32, g: 
 
 @if(CUSTOM_SHADOW_COVERAGE)
 fn clip_depth_coverage(input: Varyings, front: bool) {
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let g = material_gradients(input);
     clip_custom_coverage(material_varyings(input, surface_index, g, front), input.uv, surface_index, g, front,
         toward_camera(input.relative), false);
@@ -659,7 +664,7 @@ fn clip_depth_coverage(input: Varyings, front: bool) {
 
 @fragment
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let g = material_gradients_with_bias(input, 0.0);
     // Local shadow cameras use the raster origin. Directional shadows may use a
     // cached projection origin, but their light vector is independent of position.

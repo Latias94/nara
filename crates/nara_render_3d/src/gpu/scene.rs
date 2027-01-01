@@ -20,8 +20,8 @@ use nara_scene::{
 
 use crate::{
     Camera, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
-    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, RadianceMap, ShadowConfig3d,
-    Skybox, resolve_image_product,
+    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, RadianceMap,
+    RenderDebugView3d, ShadowConfig3d, Skybox, resolve_image_product,
     sky::{environment_intensity, scale_atmosphere_radiance},
 };
 
@@ -125,6 +125,7 @@ pub(super) struct CapturedScene {
     pub(super) has_outlines: bool,
     pub(super) first_outline_view: usize,
     pub(super) views: HashMap<RenderViewId, ViewSettings>,
+    debug_views: HashMap<RenderViewId, RenderDebugView3d>,
     pub(super) view_order: Vec<RenderViewId>,
     lights: HashMap<RenderLayers, ViewLights>,
     area_layers: Vec<RenderLayers>,
@@ -144,6 +145,16 @@ pub(super) struct CapturedScene {
 }
 
 impl CapturedScene {
+    pub(super) fn effective_shading(&self, id: RenderViewId) -> EffectiveShading {
+        EffectiveShading {
+            camera: self
+                .views
+                .get(&id)
+                .map_or(CameraShading3d::Lit, |s| s.shading),
+            debug: self.debug_views.get(&id).copied().unwrap_or_default(),
+        }
+    }
+
     pub(super) fn camera_origin(&self, id: RenderViewId) -> nara_scene::WorldOriginOffset3d {
         if self.views.get(&id).is_some_and(|s| s.camera_origin_exempt) {
             Default::default()
@@ -155,6 +166,7 @@ impl CapturedScene {
     pub(super) fn clear(&mut self) {
         self.has_outlines = false;
         self.views.clear();
+        self.debug_views.clear();
         self.view_order.clear();
         self.lights.clear();
         self.area_layers.clear();
@@ -261,6 +273,42 @@ impl ViewSupport {
             msaa_outline: gpu.supports_msaa_4x(&[super::pipeline::OUTLINE_FORMAT]),
             transient_saves_memory: gpu.transient_saves_memory(),
             storage_compute: caps.supports_compute_storage_textures(),
+        }
+    }
+}
+
+/// Diagnostics override both the shader selector and the ordinary raster path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EffectiveShading {
+    pub(super) camera: CameraShading3d,
+    pub(super) debug: RenderDebugView3d,
+}
+
+impl EffectiveShading {
+    pub(super) fn is_lit(self) -> bool {
+        self.debug == RenderDebugView3d::None && self.camera == CameraShading3d::Lit
+    }
+
+    pub(super) fn uses_pbr_lit_layout(self) -> bool {
+        self.uses_shadow_cascades() || self.uses_clusters()
+    }
+
+    pub(super) fn uses_shadow_cascades(self) -> bool {
+        self.is_lit() || self.debug == RenderDebugView3d::ShadowCascades
+    }
+
+    pub(super) fn uses_clusters(self) -> bool {
+        self.is_lit() || self.debug == RenderDebugView3d::ClusterDensity
+    }
+
+    pub(super) fn uses_gtao(self) -> bool {
+        self.debug == RenderDebugView3d::None && self.camera.uses_gtao()
+    }
+
+    pub(super) fn raster(self) -> CameraShading3d {
+        match self.debug {
+            RenderDebugView3d::None => self.camera,
+            _ => CameraShading3d::Unlit,
         }
     }
 }
@@ -545,7 +593,18 @@ impl SceneWorld {
                 .get::<Camera>(view.camera_entity)
                 .and_then(Camera::pbr);
             let samples = camera.map_or(MsaaSamples::Off, |camera| camera.msaa);
-            let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
+            let effective = EffectiveShading {
+                camera: camera.map_or(CameraShading3d::Lit, |camera| camera.shading),
+                debug: world
+                    .get::<RenderDebugView3d>(view.camera_entity)
+                    .copied()
+                    .unwrap_or_default(),
+            };
+            if effective.debug != RenderDebugView3d::None {
+                target.debug_views.insert(view.id, effective.debug);
+            }
+            // Existing consumers of this field (including SSR) require an ordinary raster mode.
+            let shading = effective.raster();
             let background = Background::capture(world, view.camera_entity);
             let fog = frame
                 .view_override::<nara_render_data_3d::ResolvedAtmosphere>(view.id)
@@ -585,13 +644,13 @@ impl SceneWorld {
                     gtao: world
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()
-                        .filter(|settings| shading.uses_gtao() && settings.is_active()),
+                        .filter(|settings| effective.uses_gtao() && settings.is_active()),
                     ssil: world
                         .get::<nara_render_data_3d::SsilSettings>(view.camera_entity)
                         .copied()
                         .map(nara_render_data_3d::SsilSettings::sanitized)
                         .filter(|settings| shading == CameraShading3d::Lit && settings.is_active()),
-                    fog,
+                    fog: fog.filter(|_| effective.debug == RenderDebugView3d::None),
                     visibility: ViewVisibility::capture(world, view),
                     cut: camera
                         .and_then(|camera| camera.history_cut)
@@ -622,7 +681,8 @@ impl SceneWorld {
                             exposure
                         })
                         .filter(|settings| {
-                            settings.enabled
+                            effective.debug == RenderDebugView3d::None
+                                && settings.enabled
                                 && frame.post_process_mode()
                                     == nara_render_core::PostProcessMode::Inherit
                         }),
@@ -658,6 +718,7 @@ impl SceneWorld {
                     .map(|source| (source.consumer, source.camera))
             })
         {
+            self.instances.pack_lod_debug_bits();
             self.outlined = None;
         }
         if outlines {
@@ -716,6 +777,9 @@ impl CapturedScene {
         view: &super::batch::ViewBatches,
     ) -> super::pipeline::PbrSpecialization {
         use super::pipeline::PbrSpecialization as Spec;
+        if view.debug != RenderDebugView3d::None {
+            return Spec::default().with(Spec::DIRECTIONAL_SHADOW, view.shadows.cascades.is_some());
+        }
         let layers = view.visibility.layers;
         let settings = self.views.get(&id);
         let mask = self
@@ -793,7 +857,7 @@ impl SceneWorld {
         let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
             let &id = target.view_order.get(index)?;
             let view = draws.view(id).ok()?;
-            view.needs_lighting()
+            (view.debug == RenderDebugView3d::None && view.needs_lighting())
                 .then_some((view.visibility.layers, view.cull))
         });
         let views = lit_views.iter().enumerate().filter_map(|(index, view)| {
@@ -958,7 +1022,10 @@ impl CapturedScene {
             reflection_view: [
                 0,
                 0,
-                settings.map_or(CameraShading3d::Lit, |view| view.shading) as u32,
+                {
+                    let mode = self.effective_shading(view.id);
+                    mode.debug.shading_id(mode.camera)
+                },
                 settings.map_or(0, |view| pack_outline_color(view.outline.color)),
             ],
             ..ViewData::zeroed()

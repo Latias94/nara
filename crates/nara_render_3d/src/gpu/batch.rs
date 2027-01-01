@@ -211,7 +211,8 @@ impl ViewDraws {
                 continue;
             };
             let slot = self.views.len();
-            let shading = settings.map_or(CameraShading3d::Lit, |view| view.shading);
+            let effective = scene.effective_shading(view.id);
+            let shading = effective.raster();
             if self.batches.len() == slot {
                 self.batches
                     .try_reserve(1)
@@ -223,6 +224,7 @@ impl ViewDraws {
                     frustum,
                     cull,
                     shading,
+                    debug: effective.debug,
                     visibility: ViewVisibility::default(),
                     batches: Vec::new(),
                     materials: Vec::new(),
@@ -264,7 +266,14 @@ impl ViewDraws {
             batches.replacements.clear();
             batches.frustum = frustum;
             batches.cull = cull;
-            batches.shading = shading;
+            batches.debug = effective.debug;
+            // The clustered decal planner needs the Lit route to populate the count table.
+            // Surface shading and composited decals still follow the effective selector.
+            batches.shading = if effective.uses_clusters() {
+                CameraShading3d::Lit
+            } else {
+                shading
+            };
             batches.visibility = settings
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();
@@ -279,7 +288,9 @@ impl ViewDraws {
             let inputs = ViewInput {
                 stock_shadows: self.stock_shadows,
                 sample_shadows: batches.projection.is_some()
-                    || policy.local_enabled() && !lighting.local_shadow_candidates().is_empty(),
+                    || (effective.debug == crate::RenderDebugView3d::None
+                        && policy.local_enabled()
+                        && !lighting.local_shadow_candidates().is_empty()),
                 target: frame.target().logical_id(),
                 view,
                 camera,
@@ -359,7 +370,9 @@ impl ViewDraws {
             batches.has_pbr = false;
             batches.has_unlit = false;
             batches.has_visible_pbr = false;
-            batches.lit_decal_receiver = false;
+            // Density is a property of the cell, even on terrain and excluded receivers.
+            batches.lit_decal_receiver =
+                effective.debug == crate::RenderDebugView3d::ClusterDensity;
             batches.decals.get_mut().reset();
             let viewport_size = [
                 view.viewport.physical_width as f32,
@@ -399,13 +412,16 @@ impl ViewDraws {
                                 })
                             },
                         ));
+                if effective.debug != crate::RenderDebugView3d::None {
+                    batches.has_visible_pbr |= mip_visible && route.pbr;
+                }
                 batches.lit_decal_receiver |= mip_visible && route.pbr && !draw.no_decal_receiver;
                 if mip_visible {
                     if draw.multi.is_some() {
                         for level in scene
                             .instances
                             .multi_lods(draw.entity)
-                            .filter(|level| level.surface_override() != 0)
+                            .filter(|level| level.material_id().is_some())
                         {
                             let lod = level.draw(draw);
                             batches.has_pbr |= lod.route.pbr;
@@ -564,12 +580,18 @@ impl ViewDraws {
             let requested = flags | demand.conditional;
             let eye = b.cull.origin;
             let casts = requested.contains(F::CAST_SHADOWS);
-            let want = demand.publish
-                || b.mesh_needs_lighting()
-                || casts
+            // Terrain requests both lighting and CSM for its normal color pass. Density
+            // and LOD need neither a private shadow map nor the corresponding draws.
+            let mode = b.effective_shading();
+            let feature_shadows = casts
                 || requested.intersects(
                     F::SCENE_LIGHTING | F::SHADOW_CASCADES | F::REQUIRE_SHADOW_CASCADES,
                 );
+            let want = demand.publish
+                || (mode.uses_shadow_cascades() && b.mesh_needs_lighting())
+                || (feature_shadows
+                    && (mode.debug == crate::RenderDebugView3d::None
+                        || mode.uses_shadow_cascades()));
             let mut raw_lighting_cut = None;
             let cascades = projection
                 .filter(|_| want && (casts || b.shadow_casters))
@@ -609,7 +631,8 @@ impl ViewDraws {
             }
             let feature_lighting = flags.contains(F::SCENE_LIGHTING);
             let feature_local = policy.local_enabled() && flags.contains(F::CAST_LOCAL_SHADOWS);
-            let local = if policy.local_enabled()
+            let local = if b.debug == crate::RenderDebugView3d::None
+                && policy.local_enabled()
                 && (feature_lighting || b.mesh_needs_lighting())
                 && (b.shadow_casters || feature_local)
             {
@@ -657,7 +680,7 @@ impl ViewDraws {
                 .filter(|(draw, _)| draw.multi.is_some())
             {
                 for (index, level) in scene.instances.multi_lods(draw.entity).enumerate() {
-                    if level.surface_override() == 0 {
+                    if level.material_id().is_none() {
                         continue;
                     }
                     let lod = level.draw(draw);
@@ -727,8 +750,12 @@ impl ViewDraws {
                     selected != sample.selected
                         || draw.route != sample.route
                         || mesh != sample.mesh
-                        || DrawLayer::for_view(material, draw, view.shading, scene.transparency)
-                            != sample.layer
+                        || DrawLayer::for_view(
+                            material,
+                            draw,
+                            view.effective_shading().raster(),
+                            scene.transparency,
+                        ) != sample.layer
                 })
             {
                 continue;
@@ -748,8 +775,12 @@ impl ViewDraws {
                     let index = index as usize;
                     let draw = &scene.instances.draws[index];
                     let material = scene.instances.materials.get(draw.material);
-                    let layer =
-                        DrawLayer::for_view(material, draw, view.shading, scene.transparency);
+                    let layer = DrawLayer::for_view(
+                        material,
+                        draw,
+                        view.effective_shading().raster(),
+                        scene.transparency,
+                    );
                     (
                         index,
                         layer,

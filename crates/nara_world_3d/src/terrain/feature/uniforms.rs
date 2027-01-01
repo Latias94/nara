@@ -113,9 +113,9 @@ impl TerrainUniform {
                 terrain.settings.height_blend_sharpness,
                 f32::from(padded),
                 geometry.coverage[1] as f32,
-                0.0,
+                accumulation.shading as f32,
             ],
-            accumulation,
+            accumulation: accumulation.packed,
         }
     }
 }
@@ -153,7 +153,28 @@ impl LayerUniform {
     }
 }
 
+// CPU inputs travel together until the final uniform is assembled. The camera
+// selector remains valid even when the accumulation texture is unavailable.
+pub(super) struct AccumulationUniform {
+    packed: PackedAccumulation,
+    shading: u32,
+}
+
 impl AccumulationUniform {
+    pub(super) fn new(
+        metadata: Option<&WorldAccumulationFieldMetadata>,
+        settings: SurfaceAccumulation3d,
+        overrides: TerrainOverrides,
+        origin: [f64; 3],
+    ) -> Self {
+        Self {
+            packed: PackedAccumulation::new(metadata, settings, overrides.accumulation, origin),
+            shading: overrides.shading,
+        }
+    }
+}
+
+impl PackedAccumulation {
     pub(super) fn new(
         metadata: Option<&WorldAccumulationFieldMetadata>,
         settings: SurfaceAccumulation3d,

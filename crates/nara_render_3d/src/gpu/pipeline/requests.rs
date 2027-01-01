@@ -39,8 +39,8 @@ pub(in crate::gpu) struct MaterialRequests {
     pub(in crate::gpu) pre_skin: bool,
     inputs: Vec<RequestInput>,
     previous: Vec<RequestInput>,
-    views: Vec<(CameraShading3d, bool, bool, bool)>,
-    previous_views: Vec<(CameraShading3d, bool, bool, bool)>,
+    views: Vec<(crate::gpu::scene::EffectiveShading, bool, bool, bool)>,
+    previous_views: Vec<(crate::gpu::scene::EffectiveShading, bool, bool, bool)>,
     spare: Vec<(HashSet<PassPipeline>, HashSet<PassPipeline>)>,
     pub(in crate::gpu) specialization: super::ResolvedLighting,
     pub(in crate::gpu) probe_specialization: super::ResolvedLighting,
@@ -151,9 +151,9 @@ impl MaterialRequests {
         (format, samples, mrt): (wgpu::TextureFormat, crate::MsaaSamples, super::OpaqueMrt),
         (outlines, cloud): (bool, bool),
     ) {
-        self.lit = view.shading == CameraShading3d::Lit;
+        self.lit = view.effective_shading().is_lit();
         self.views.push((
-            view.shading,
+            view.effective_shading(),
             outlines,
             view.shadows.cascades.is_some(),
             view.shadows.local.is_some(),

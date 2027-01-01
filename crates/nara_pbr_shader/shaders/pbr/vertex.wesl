@@ -1,7 +1,11 @@
 import package::core::math::{unit};
 import package::pbr::bindings::{
     REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, appearances, draws, view,
+    SURFACE_MASK, SHADING_LOD_LEVEL, SHADING_SHADOW_CASCADES, SHADING_CLUSTER_DENSITY,
+    cascade_color, density_color, debug_form,
 };
+@if(PBR_LIT) import package::pbr::bindings::cluster_words;
+@if(PBR_LIT) import package::pbr::cluster_grid::{cluster_cell, cluster_table_start};
 import package::pbr::relative_space::{relative_eye, relative_translation};
 import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::morph::morph_vertex;
@@ -58,6 +62,43 @@ struct Varyings {
     @location(10) @interpolate(flat) instance_color: vec4f,
     @location(11) @interpolate(flat) indirect_lod_fade: f32,
 };
+
+// The low 24 bits remain a one-based override (zero inherits the draw surface).
+fn indirect_surface(base: u32, packed: u32) -> u32 {
+    let index = packed & SURFACE_MASK;
+    let surface = select(base, index - 1u, index != 0u);
+    return surface | select(0u, packed & ~SURFACE_MASK, view.reflection_view.z == SHADING_LOD_LEVEL);
+}
+
+fn debug_color(input: Varyings, normal: vec3f, indirect_bits: u32) -> vec3f {
+    let mode = view.reflection_view.z;
+    if mode == SHADING_SHADOW_CASCADES {
+        let depth = dot(vec4f(input.relative, 1.0), view.shadow_depth_axis);
+        return cascade_color(view.shadow_splits, depth) * debug_form(normal);
+    }
+    if mode == SHADING_CLUSTER_DENSITY {
+        var count = 0u;
+        @if(PBR_LIT) if view.counts.x > view.counts.w || view.decal_view.x != 0u {
+            let cell = cluster_cell(input.position.xy, input.relative, view.cluster);
+            if view.counts.x > view.counts.w {
+                count = cluster_words[cell + 1u] - cluster_words[cell];
+            }
+            if view.decal_view.x != 0u {
+                let index = cluster_table_start(view.decal_view.x) + cell;
+                count += cluster_words[index + 1u] - cluster_words[index];
+            }
+        }
+        return density_color(count);
+    }
+    let draw = draws[input.draw_surface.x];
+    let lod_debug_bits = select((draw.flags >> 7u) & 7u, indirect_bits, indirect_bits != 0u);
+    let palette = array<vec3f, 4>(vec3f(0.04, 0.92, 0.12), vec3f(0.98, 0.90, 0.04),
+        vec3f(1.0, 0.31, 0.02), vec3f(0.98, 0.035, 0.025));
+    let color = select(palette[lod_debug_bits & 3u], vec3f(0.95, 0.15, 0.90), (lod_debug_bits & 4u) != 0u);
+    let fading = input.indirect_lod_fade != 0.0 || bitcast<f32>(draw.morph.w) != 0.0;
+    let stripe = fract((input.position.x + input.position.y) / 10.0) < 0.4;
+    return color * debug_form(normal) * select(1.0, 0.72, fading && stripe);
+}
 
 fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool, is_shadow_pass: bool) -> Varyings {
     let draw = draws[draw_index];

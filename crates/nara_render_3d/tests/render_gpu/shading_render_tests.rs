@@ -790,3 +790,255 @@ fn visibility_readback_reacts_to_portals_and_software_depth() {
         assert_eq!(probe.pixel(&pixels, 0, 0)[..3], [0; 3]);
     }
 }
+
+fn diagnostic_view(
+    probe: &Probe,
+    world: &mut World,
+    mode: nara_render_3d::RenderDebugView3d,
+) -> ExtractedView {
+    let camera = world
+        .spawn((Camera::pbr_3d(), HdrSettings::linear(), mode))
+        .id();
+    // Verify that a diagnostic also overrides the wireframe raster path.
+    set_shading(world, camera, CameraShading3d::Wireframe);
+    probe.view(
+        camera,
+        ViewportRect::from_extent(probe.image.extent()).unwrap(),
+        Mat4::IDENTITY,
+        CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 8.,
+            near: 0.1,
+            far: 50.,
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn cascade_debug_colors_follow_receiver_depth_and_overlap() {
+    let mut world = World::new();
+    let mut probe = Probe::new(Extent2d::new(192, 128).unwrap());
+    let view = diagnostic_view(
+        &probe,
+        &mut world,
+        nara_render_3d::RenderDebugView3d::ShadowCascades,
+    );
+    world.insert_resource(nara_render_3d::ShadowConfig3d {
+        shadow_distance: 30.,
+        cascade_overlap: 0.1,
+        cascade_resolution: 512,
+        ..Default::default()
+    });
+    world.spawn(DirectionalLight {
+        shadows_enabled: true,
+        ..Default::default()
+    });
+    let points = [5., 9.7, 15., 25., 35.].map(|depth| Vec3::NEG_Z * depth);
+    let points = std::array::from_fn::<_, 5, _>(|i| points[i] + Vec3::X * (2. * i as f32 - 4.));
+    for point in points {
+        world.spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(1.5, 2., 0.2)).unwrap()),
+            Transform::from_translation(point),
+            StandardMaterial::default(),
+        ));
+    }
+    propagate_scene(&mut world);
+    let (pixels, _) = probe.read(&world, [view]);
+    let [green, cyan, amber, sky, far] = points.map(|p| probe.at(&pixels, view, p));
+    assert!(
+        green[1] > 190 && green[0] < 100 && green[2] < 140,
+        "{green:?}"
+    );
+    assert!(
+        cyan[1] > 200 && cyan[2] > 200 && cyan[0] < cyan[1],
+        "{cyan:?}"
+    );
+    assert!(
+        amber[0] > amber[1] && amber[1] > 160 && amber[2] < 95,
+        "{amber:?}"
+    );
+    assert!(sky[2] > 200 && sky[1] > 135 && sky[0] < 100, "{sky:?}");
+    assert!(
+        far[2] > far[0] && far[0] > far[1] && far[2] < 150,
+        "{far:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn cluster_debug_counts_local_lights_and_lit_decals_without_directionals() {
+    let mut world = World::new();
+    let mut probe = Probe::new(Extent2d::new(96, 96).unwrap());
+    let view = diagnostic_view(
+        &probe,
+        &mut world,
+        nara_render_3d::RenderDebugView3d::ClusterDensity,
+    );
+    let point = Vec3::NEG_Z * 5.;
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(2.)).unwrap()),
+        Transform::from_translation(point),
+        StandardMaterial::default(),
+    ));
+    world.spawn(DirectionalLight::default());
+    propagate_scene(&mut world);
+    let (pixels, _) = probe.read(&world, [view]);
+    assert_color(
+        probe.at(&pixels, view, point),
+        Vec3::new(0.015, 0.028, 0.07),
+    );
+    for _ in 0..8 {
+        world.spawn((
+            PointLight {
+                range: 10.,
+                ..Default::default()
+            },
+            Transform::from_translation(point + Vec3::Z * 2.),
+        ));
+    }
+    propagate_scene(&mut world);
+    let (pixels, _) = probe.read(&world, [view]);
+    assert_color(probe.at(&pixels, view, point), Vec3::new(1., 0.375, 0.015));
+    // The ninth entry must contribute to density without painting its own white tint.
+    world.spawn((
+        Decal3d {
+            mode: nara_vfx_3d::DecalMode3d::ClusteredLitPbr,
+            ..Decal3d::new(Vec3::splat(2.))
+        },
+        Transform::from_translation(point + Vec3::Z),
+    ));
+    propagate_scene(&mut world);
+    let (pixels, _) = probe.read(&world, [view]);
+    assert_color(probe.at(&pixels, view, point), Vec3::new(1., 0.33, 0.015));
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn lod_debug_distinguishes_mesh_bands_and_baked_impostors_on_both_draw_paths() {
+    use nara_asset::{
+        TextureRef,
+        model::{AlphaMode, CustomShaderBinding3d, CustomShaderTexture3d},
+    };
+    use nara_pbr_shader::{
+        OctahedralImpostorParameters, Shader3dAsset, builtin_octahedral_impostor_material,
+    };
+    use nara_render_3d::{
+        GpuDrivenConfig, GpuDrivenMode, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+        MultiMeshLod3d, RenderDebugView3d,
+    };
+    use nara_render_data_3d::impostor::{
+        ImpostorSubMesh, OctahedralImpostorBakeConfig, OctahedralImpostorFrameMode,
+        bake_octahedral_impostor, build_impostor_billboard_mesh,
+    };
+    let mut world = World::new();
+    let mut probe = Probe::new(Extent2d::new(192, 128).unwrap());
+    let view = diagnostic_view(&probe, &mut world, RenderDebugView3d::LodLevel);
+    let mesh = geometry::cuboid(Vec3::new(1.8, 1.7, 1.)).unwrap();
+    let config = OctahedralImpostorBakeConfig {
+        grid_size: 5,
+        cell_size: 64,
+        gutter_px: 2,
+        mode: OctahedralImpostorFrameMode::FullOctahedron,
+    };
+    let atlas = bake_octahedral_impostor(config, &[ImpostorSubMesh::new(&mesh)]).unwrap();
+    let quad = build_impostor_billboard_mesh(&atlas.manifest).unwrap();
+    let shader = AssetProductRef::from_bytes([21; 32]).unwrap();
+    let handle = world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<Shader3dAsset>(shader)
+        .unwrap();
+    world
+        .get_resource_or_init::<Assets<Shader3dAsset>>()
+        .insert(handle, builtin_octahedral_impostor_material().unwrap());
+    let material = Material3dAsset::new(Material3dDescriptor {
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+        double_sided: true,
+        emissive: nara_core::LinearRgb::new(1., 0., 0.),
+        custom_shader: Some(Box::new(CustomShaderBinding3d {
+            shader,
+            interface_digest: None,
+            parameters: OctahedralImpostorParameters {
+                grid_size: config.grid_size,
+                cell_size: config.cell_size,
+                gutter_px: config.gutter_px,
+                full_sphere: true,
+            }
+            .parameters(),
+            textures: [atlas.base_color_alpha, atlas.normal_depth_roughness]
+                .into_iter()
+                .enumerate()
+                .map(|(slot, image)| CustomShaderTexture3d {
+                    slot: slot as u32,
+                    texture: TextureRef::inline(image),
+                    sampler: SamplerDescriptor::LINEAR_CLAMP,
+                })
+                .collect(),
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    let points = [
+        Vec3::new(-3., 0., -4.),
+        Vec3::new(0., 0., -10.),
+        Vec3::new(3., 0., -16.),
+    ];
+    let instances = MultiMesh3dInstances::new(
+        points
+            .map(|position| MultiMesh3dInstance {
+                transform: nara_core::Affine3A::from_translation(position),
+                ..Default::default()
+            })
+            .to_vec(),
+    )
+    .unwrap();
+    let multi = MultiMesh3d::from_mesh(mesh.clone(), instances).with_lods([
+        MultiMeshLod3d {
+            mesh: mesh.into(),
+            material: None,
+            min_distance: 7.,
+            max_screen_fraction: None,
+        },
+        MultiMeshLod3d {
+            mesh: quad.0,
+            material: Some(Arc::new(material).into()),
+            min_distance: 13.,
+            max_screen_fraction: None,
+        },
+    ]);
+    world.spawn((multi, StandardMaterial::default()));
+    propagate_scene(&mut world);
+    for mode in [GpuDrivenMode::CpuDirect, GpuDrivenMode::Indirect] {
+        world.insert_resource(GpuDrivenConfig::new(mode));
+        // Allow asynchronous admission of the cooked custom material.
+        for _ in 0..4 {
+            probe.read(&world, [view]);
+        }
+        let (pixels, _) = probe.read(&world, [view]);
+        let submitted = probe
+            .renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .view_submission_stats(view.target, view.id)
+            .unwrap();
+        assert_eq!(
+            submitted.indirect_draw_calls + submitted.native_mdi_calls > 0,
+            mode == GpuDrivenMode::Indirect,
+            "{mode:?}: {submitted:?}"
+        );
+        let [green, yellow, magenta] = points.map(|p| probe.at(&pixels, view, p));
+        assert!(
+            green[1] > 190 && green[0] < 100 && green[2] < 130,
+            "{mode:?}: {green:?}"
+        );
+        assert!(
+            yellow[0] > 190 && yellow[1] > 190 && yellow[2] < 100,
+            "{mode:?}: {yellow:?}"
+        );
+        assert!(
+            magenta[0] > 190 && magenta[2] > 190 && magenta[1] < 135,
+            "{mode:?}: {magenta:?}"
+        );
+    }
+}

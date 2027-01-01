@@ -2730,3 +2730,153 @@ fn indirect_state_and_page_runs_are_contiguous_after_admission_and_rebatch() {
         assert_eq!(runs.len(), 32);
     }
 }
+
+#[test]
+fn debug_views_override_camera_raster_and_select_only_required_lighting() {
+    use crate::{DirectionalLight, GtaoSettings, RenderDebugView3d as Debug};
+    let mut world = World::new();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(32, 32).unwrap(),
+    )
+    .unwrap();
+    let packet = shadow_packet(&mut world, image, &[3.; 5]);
+    let modes = [
+        Debug::None,
+        Debug::ShadowCascades,
+        Debug::ClusterDensity,
+        Debug::LodLevel,
+        Debug::None,
+    ];
+    for (i, view) in packet.views().iter().enumerate() {
+        let mut entity = world.entity_mut(view.camera_entity);
+        if i > 0 {
+            let shading = if i == 4 {
+                CameraShading3d::AmbientOcclusion
+            } else {
+                CameraShading3d::Wireframe
+            };
+            entity
+                .get_mut::<Camera>()
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .shading = shading;
+            entity.insert(modes[i]);
+        }
+        entity.insert(GtaoSettings {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+        GlobalTransform::IDENTITY,
+        crate::StandardMaterial::default(),
+    ));
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &packet, false);
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &packet, None, 0.0);
+    draws.plan_shadows(&scene, packet.views(), [&[]; 4], 1024, |_| false);
+    for (view, code) in packet.views().iter().zip([0, 5, 6, 7, 3]) {
+        let batch = draws.view(view.id).unwrap();
+        let mode = batch.effective_shading();
+        assert_eq!(scene.view_data(view, batch.camera).reflection_view[2], code);
+        assert_ne!(mode.raster(), CameraShading3d::Wireframe);
+        assert_eq!(mode.uses_pbr_lit_layout(), matches!(code, 0 | 5 | 6));
+        assert_eq!(batch.shadows.cascades.is_some(), matches!(code, 0 | 5));
+        assert_eq!(batch.mesh_needs_lighting(), matches!(code, 0 | 5 | 6));
+        assert_eq!(batch.needs_lighting(), matches!(code, 0 | 6));
+        assert_eq!(scene.views[&view.id].gtao.is_some(), matches!(code, 0 | 3));
+        assert_eq!(batch.has_decal_receivers(true), code == 0);
+    }
+}
+
+#[test]
+fn lod_debug_flags_follow_both_halves_of_a_cpu_crossfade() {
+    use crate::{LodGroup3d, LodLevel3d, LodSettings3d, RenderDebugView3d};
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    world.entity_mut(frame.views()[0].camera_entity).insert((
+        RenderDebugView3d::LodLevel,
+        GlobalTransform::from_transform(Transform::from_translation(Vec3::Z * 2.)),
+    ));
+    let mesh = geometry::cuboid(Vec3::ONE).unwrap();
+    world.spawn((
+        LodGroup3d {
+            levels: [Some(2.), None]
+                .map(|max_distance| LodLevel3d {
+                    max_distance,
+                    mesh: mesh.clone().into(),
+                    material: None,
+                })
+                .to_vec(),
+            hysteresis: 0.,
+        },
+        LodSettings3d {
+            transition_width: 1.,
+            ..Default::default()
+        },
+        GlobalTransform::IDENTITY,
+        crate::StandardMaterial::default(),
+        nara_render_data_3d::NotDecalReceiver,
+    ));
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
+    let mut fades: Vec<_> = scene
+        .instances
+        .data
+        .iter()
+        .filter(|data| data.lod_fade() != 0.)
+        .map(|data| (data.lod_debug_bits(), data.lod_fade().is_sign_positive()))
+        .collect();
+    fades.sort_unstable();
+    assert_eq!(fades, [(0, true), (1, false)]);
+}
+
+#[test]
+fn toggling_lod_debug_preserves_multimesh_history_and_inherited_surface_slots() {
+    use crate::RenderDebugView3d;
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let camera = frame.views()[0].camera_entity;
+    let mut multi = multi_quads(&[nara_core::Affine3A::IDENTITY; 2]);
+    for distance in [4., 8., 12.] {
+        multi.lods.push(crate::MultiMeshLod3d {
+            mesh: geometry::quad(Vec2::ONE).unwrap().into(),
+            material: None,
+            min_distance: distance,
+            max_screen_fraction: None,
+        });
+    }
+    let owner = world
+        .spawn((multi, crate::StandardMaterial::default()))
+        .id();
+    let mut fixture = BatchFixture::default();
+    let mut generation = None;
+    for enabled in [false, true, false] {
+        if enabled {
+            world.entity_mut(camera).insert(RenderDebugView3d::LodLevel);
+        } else {
+            world.entity_mut(camera).remove::<RenderDebugView3d>();
+        }
+        let scene = fixture.capture(&world, &frame, false);
+        let current = scene.instances.multi_lod_params(owner).2;
+        assert_eq!(*generation.get_or_insert(current), current);
+        let slots: Vec<_> = scene
+            .instances
+            .multi_lods(owner)
+            .map(|level| level.surface_override())
+            .collect();
+        let expected = if enabled { [1, 2, 3] } else { [0; 3] };
+        assert_eq!(slots, expected.map(|level| level << 24));
+    }
+}

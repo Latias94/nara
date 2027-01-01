@@ -1,5 +1,8 @@
 import package::core::math::unit;
 import package::pbr::brdf::direct_brdf;
+import package::pbr::bindings::{SHADING_UNLIT, SHADING_NORMALS, SHADING_SHADOW_CASCADES,
+    SHADING_CLUSTER_DENSITY, SHADING_LOD_LEVEL, cascade_color, density_color, debug_form};
+import package::pbr::scene_lighting::{pbr_view, cluster_words, scene_cluster_cell};
 import package::pbr::scene_lighting::{scene_lighting_surface, scene_local_light, scene_local_range};
 import package::world3d::light_cookies::world_directional_radiance;
 import package::world3d::lighting::{
@@ -41,7 +44,7 @@ struct Terrain {
     layers: array<Layer, 16>,
     texture_masks: array<vec4u, 4>,
     material_grid: vec4u, // Indexed grid columns/rows, palette length, far shadow steps.
-    blend: vec4f, // Height sharpness, ghost width, cutout enabled, reserved.
+    blend: vec4f, // Height sharpness, ghost width, cutout enabled, camera shading mode.
     accumulation: Accumulation,
 }
 
@@ -334,7 +337,7 @@ struct TerrainVertex {
     @invariant @builtin(position) position: vec4f,
     @location(0) world: vec3f,
     @location(1) grid_position: vec2f,
-    @location(2) local_height: f32,
+    @location(2) height_or_level: f32,
     @location(3) field_position: vec2f,
     @location(4) lifted_height: f32,
     @location(5) anchor_xz: vec2f,
@@ -384,7 +387,10 @@ fn terrain_vertex(index: u32, level: u32) -> TerrainVertex {
     let field_position = (surface.world_from_local * vec4f(xz.x, height.x, xz.y, 0.0)).xz;
     let local = vec4f(xz.x, height.y, xz.y, 1.0);
     let world = surface.world_from_local * local;
-    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, height.x, field_position, height.y, (surface.world_from_local * vec4f(local.xyz, 0.0)).xz);
+    // Ring diagnostics skip material sampling, so the unused texture height can
+    // carry the same instance index on all three vertices without a new varying.
+    let height_or_level = select(height.x, f32(level), u32(surface.blend.w) == SHADING_LOD_LEVEL);
+    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, height_or_level, field_position, height.y, (surface.world_from_local * vec4f(local.xyz, 0.0)).xz);
 }
 
 fn terrain_normal(p: vec2f) -> vec3f {
@@ -580,7 +586,7 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     let terrain_up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let geometric_normal = unit(surface.normal_from_local * local_normal, terrain_up);
     let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
-    let position = vec3f(xz.x, input.local_height, xz.y);
+    let position = vec3f(xz.x, input.height_or_level, xz.y);
     let dx = dpdx(position);
     let dy = dpdy(position);
     let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
@@ -593,6 +599,29 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     let relative = world_axes * lifted + surface.world_from_local[3].xyz;
     let receiver = scene_lighting_surface(input.position.xy, relative, geometric_normal);
     if uncovered(surface.coverage.xyz, input.anchor_xz, p, surface.grid.xy - 1u) { discard; }
+    let mode = u32(surface.blend.w);
+    if mode == SHADING_SHADOW_CASCADES {
+        let csm = surface.view.csm;
+        let depth = dot(vec4f(input.world, 1.0), csm.depth_axis);
+        return vec4f(cascade_color(csm.splits, depth) * debug_form(geometric_normal), 1.0);
+    }
+    if mode == SHADING_CLUSTER_DENSITY {
+        let lights = scene_local_range(input.position.xy, relative);
+        var count = lights.y - lights.x;
+        if pbr_view.decal_view.x != 0u {
+            let cell = pbr_view.decal_view.x - 1u + scene_cluster_cell(input.position.xy, relative);
+            count += cluster_words[cell + 1u] - cluster_words[cell];
+        }
+        return vec4f(density_color(count), 1.0);
+    }
+    if mode == SHADING_LOD_LEVEL {
+        let rings = array<vec3f, 11>(
+            vec3f(0.04, 0.92, 0.12), vec3f(0.98, 0.90, 0.04), vec3f(1.0, 0.31, 0.02),
+            vec3f(0.98, 0.035, 0.025), vec3f(0.57, 0.12, 0.92), vec3f(0.06, 0.51, 1.0),
+            vec3f(0.02, 0.85, 0.74), vec3f(0.5, 0.9, 0.18), vec3f(0.98, 0.51, 0.15),
+            vec3f(0.94, 0.13, 0.39), vec3f(0.24, 0.18, 0.66));
+        return vec4f(rings[u32(round(input.height_or_level))] * debug_form(geometric_normal), 1.0);
+    }
     let v = to_eye(surface.view, input.world);
     let up = clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);
     let layers = top_layers(palette_weights(p, 1.0 - up), surface.material_grid.z);
@@ -678,6 +707,8 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     roughness = clamp(mix(roughness, surface.accumulation.snow.w, snow), 0.045, 1.0);
     metal *= (1.0 - snow) * (1.0 - litter);
     let n = unit(geometric_normal + normal_offset, geometric_normal);
+    if mode == SHADING_UNLIT { return vec4f(base, 1.0); }
+    if mode == SHADING_NORMALS { return vec4f(n * 0.5 + 0.5, 1.0); }
     let frost_sheen = surface.accumulation.frost.rgb * (frost * grazing * 0.03);
     let f0 = mix(vec3f(0.04) + frost_sheen, base, metal);
     let radiance = world_directional_radiance(surface.view, relative, lifted_dx, lifted_dy);
