@@ -11,19 +11,46 @@ pub enum DdgiTracingBackend {
     },
 }
 
-/// Backend of the last submitted DDGI resolve across views. The renderer extracts
-/// through a shared World, so clones publish to the same world-local status.
+#[derive(Clone, Copy)]
+struct PublishedBackend {
+    target: super::RenderTarget,
+    stamp: super::RenderPresentationStamp,
+    ambient_only: bool,
+    backend: DdgiTracingBackend,
+}
+
+/// Backend of the last submitted DDGI resolve. Probe updates take precedence over
+/// ambient diagnostics on the same target and submission. Clones share world-local status.
 #[derive(Clone, Default, nara_ecs::Resource)]
-pub struct DdgiRuntimeStatus(crate::tracing::Status<DdgiTracingBackend>);
+pub struct DdgiRuntimeStatus(crate::tracing::Status<PublishedBackend>);
 
 impl DdgiRuntimeStatus {
     /// None until a view has submitted a resolve, including fallback.
     pub fn backend(&self) -> Option<DdgiTracingBackend> {
-        *self.0.lock()
+        self.0.lock().map(|sample| sample.backend)
     }
 
-    pub(super) fn publish(&self, backend: DdgiTracingBackend) {
-        *self.0.lock() = Some(backend);
+    pub(super) fn publish(
+        &self,
+        target: super::RenderTarget,
+        stamp: super::RenderPresentationStamp,
+        ambient_only: bool,
+        backend: DdgiTracingBackend,
+    ) {
+        let mut published = self.0.lock();
+        if ambient_only
+            && published.is_some_and(|previous| {
+                previous.target == target && previous.stamp == stamp && !previous.ambient_only
+            })
+        {
+            return;
+        }
+        *published = Some(PublishedBackend {
+            target,
+            stamp,
+            ambient_only,
+            backend,
+        });
     }
 }
 

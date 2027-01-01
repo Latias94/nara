@@ -119,13 +119,15 @@ fn static_cascade_extreme_low_res_and_large_snap_keeps_all_corners_inside_uv_and
                 corners,
                 light_from_world,
                 &[],
-                resolution,
-                margin,
-                [123.45, -67.89, 12.34],
-                guard_band,
-                snap_texels,
-                Vec3::ZERO,
-                [0; 3],
+                StaticFit {
+                    resolution,
+                    margin,
+                    absolute_origin: [123.45, -67.89, 12.34],
+                    guard_band,
+                    snap_texels,
+                    origin: Vec3::ZERO,
+                    world_origin_offset: [0; 3],
+                },
             )
             .expect("fit_static_cascade must succeed at resolution=32, snap=64");
 
@@ -148,4 +150,97 @@ fn static_cascade_extreme_low_res_and_large_snap_keeps_all_corners_inside_uv_and
             );
         }
     }
+}
+
+#[test]
+fn six_row_cascade_action_table_matches_contract() {
+    // Row 1: Invalid, any, !dyn -> Clear + Static draw + Copy.
+    assert_eq!(
+        CascadeAction::resolve(false, false, false),
+        CascadeAction::RedrawStaticThenCopy
+    );
+    assert_eq!(
+        CascadeAction::resolve(false, true, false),
+        CascadeAction::RedrawStaticThenCopy
+    );
+    // Row 2: Invalid, any, dyn -> Clear + Static draw + Copy + Dynamic Load.
+    assert_eq!(
+        CascadeAction::resolve(false, false, true),
+        CascadeAction::RedrawStaticCopyDynamic
+    );
+    assert_eq!(
+        CascadeAction::resolve(false, true, true),
+        CascadeAction::RedrawStaticCopyDynamic
+    );
+    // Row 3: Valid, !prev_dyn, !curr_dyn -> Reuse final depth.
+    assert_eq!(
+        CascadeAction::resolve(true, false, false),
+        CascadeAction::ReuseFinal
+    );
+    // Row 4: Valid, !prev_dyn, curr_dyn -> Copy + Dynamic Load.
+    assert_eq!(
+        CascadeAction::resolve(true, false, true),
+        CascadeAction::CopyThenDynamic
+    );
+    // Row 5: Valid, prev_dyn, curr_dyn -> Copy + Dynamic Load.
+    assert_eq!(
+        CascadeAction::resolve(true, true, true),
+        CascadeAction::CopyThenDynamic
+    );
+    // Row 6: Valid, prev_dyn, !curr_dyn -> Copy static to clear stale dynamic shadow.
+    assert_eq!(
+        CascadeAction::resolve(true, true, false),
+        CascadeAction::CopyStaticOnly
+    );
+    assert!(!CascadeAction::CopyStaticOnly.needs_static_redraw());
+    assert!(CascadeAction::CopyStaticOnly.needs_copy());
+    assert!(!CascadeAction::CopyStaticOnly.needs_dynamic_overlay());
+}
+
+#[test]
+fn exhausted_or_nonfinite_shadow_margins_cannot_fit() {
+    let corners = [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::ZERO,
+        Vec3::ZERO,
+    ];
+    let fit = |margin| {
+        fit_static_cascade(
+            corners,
+            Mat4::IDENTITY,
+            &[],
+            StaticFit {
+                resolution: 32,
+                margin,
+                absolute_origin: [0.; 3],
+                guard_band: 0.15,
+                snap_texels: 1,
+                origin: Vec3::ZERO,
+                world_origin_offset: [0; 3],
+            },
+        )
+    };
+    assert!(fit(3.).is_some());
+    for margin in [16., 17., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(fit(margin).is_none());
+    }
+}
+
+#[test]
+fn static_shadow_keys_ignore_signed_zero_but_preserve_changes() {
+    let key = |zero| {
+        stable_feature_key(&crate::ShadowStability::Stable {
+            revision: 7,
+            bounds: Aabb3d::new(Vec3::new(zero, -1., zero), Vec3::new(1., zero, 1.)).unwrap(),
+        })
+    };
+    assert_eq!(key(-0.), key(0.));
+    assert_ne!(key(0.), key(0.25));
+    assert_eq!(origin_key([-0., 1., -0.]), origin_key([0., 1., 0.]));
+    assert_ne!(origin_key([0.; 3]), origin_key([f64::EPSILON; 3]));
 }

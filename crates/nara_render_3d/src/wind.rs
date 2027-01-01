@@ -11,6 +11,20 @@ pub(crate) struct ExtractedWind3d {
     snapshot: EnvironmentSnapshot3d,
 }
 
+/// Exempt cameras already use the absolute basis, including during a rebase.
+pub(crate) fn wind_origin(
+    temporal: &crate::ViewTemporalContext,
+    origin: nara_core::Vec3,
+    camera_origin_exempt: bool,
+) -> [f64; 3] {
+    if camera_origin_exempt {
+        origin.as_dvec3()
+    } else {
+        temporal.world_position_f64(origin)
+    }
+    .to_array()
+}
+
 impl ExtractedWind3d {
     pub(crate) fn capture(world: &World) -> Self {
         Self {
@@ -69,6 +83,12 @@ impl WindField3d {
     /// Packs the extracted environment at the supplied absolute view origin.
     pub fn globals(&self, origin: [f64; 3]) -> GlobalShaderParams {
         self.wind.globals(origin)
+    }
+
+    /// Packs the previous environment at the supplied absolute view origin.
+    /// Uses the submitted environment history when available, otherwise rewinds virtual time.
+    pub fn previous_globals(&self, delta_seconds: f32, origin: [f64; 3]) -> GlobalShaderParams {
+        self.wind.previous_globals(delta_seconds, origin)
     }
 }
 
