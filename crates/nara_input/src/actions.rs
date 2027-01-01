@@ -54,6 +54,9 @@ pub struct ActionState {
     paused_real_time: Duration,
     generations: BTreeMap<InputSeatId, crate::BindingRevision>,
     last_barrier: u64,
+    fixed_barrier: u64,
+    // Standalone capture submits presses to a buffer owned by the rollback driver.
+    submitted_seats: BTreeSet<InputSeatId>,
     restored: bool,
     pub(crate) buffer_discards: Vec<InputSeatId>,
     suppressed: BTreeSet<(InputSeatId, Control)>,
@@ -200,7 +203,12 @@ impl PendingFixedInput {
             };
             maps.get(seat).and_then(|map| map.pause_policy(context)) != Some(PausePolicy::Discard)
         });
-        for seat in maps.discarding_buffer_on_pause() {
+        self.discard_buffers(maps.discarding_buffer_on_pause());
+        self.relative_tail_open = false;
+    }
+
+    fn discard_buffers(&mut self, seats: impl IntoIterator<Item = InputSeatId>) {
+        for seat in seats {
             if self.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
                 && !self.buffer_discards.contains(&seat)
             {
@@ -209,7 +217,6 @@ impl PendingFixedInput {
             }
             self.buffer_discards.insert(seat);
         }
-        self.relative_tail_open = false;
     }
 }
 
@@ -340,12 +347,17 @@ impl ActionState {
         for edge in &actions.edges {
             self.edges.push(edge.clone());
         }
-        #[cfg(feature = "replay")]
-        if let Some(pending) = &mut self.edges.pending {
-            *pending = PendingFixedInput::default();
-            for edge in &actions.edges {
-                pending.push(PendingEvent::Edge(edge.clone()));
-            }
+    }
+
+    #[cfg(feature = "replay")]
+    pub(crate) fn load_live_snapshot(&mut self, actions: &RecordedActions) {
+        self.load_recorded(actions);
+        let pending = self.edges.pending.insert(PendingFixedInput::default());
+        pending
+            .buffer_discards
+            .extend(actions.buffer_discards.iter().copied());
+        for edge in &actions.edges {
+            pending.push(PendingEvent::Edge(edge.clone()));
         }
     }
 

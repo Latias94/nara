@@ -680,3 +680,26 @@ fn ordinary_navigation_overrides_do_not_create_nested_focus_scopes() {
     assert!(maps.consumes(ONE, &navigation));
     assert!(!maps.blocked(ONE, &ActionContext::gameplay()));
 }
+
+#[test]
+fn custom_menu_context_inherits_parent_modal_until_parent_closes() {
+    for nested in [true, false] {
+        let mut app = fixture();
+        let mut maps = maps(&mut app);
+        let mut push = |priority, policy| {
+            let layer = InputContextLayer::new(context("menu"), priority, policy).for_seat(ONE);
+            if nested {
+                maps.push_context_if(layer, || true).unwrap().unwrap()
+            } else {
+                maps.push_context(layer).unwrap()
+            }
+        };
+        let parent = push(30, BlockLower);
+        let child = push(40, ConsumeMatched);
+        assert_eq!(maps.blocked(ONE, &ActionContext::gameplay()), nested);
+        assert!(maps.pop_context(child));
+        assert!(maps.blocked(ONE, &ActionContext::gameplay()));
+        assert!(maps.pop_context(parent));
+        assert!(!maps.blocked(ONE, &ActionContext::gameplay()));
+    }
+}

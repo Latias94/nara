@@ -471,10 +471,8 @@ impl InputSettingsModel {
                     .iter()
                     .enumerate()
                     .filter(|(i, b)| {
-                        d.is_binding_active(*i)
-                            && b.context.as_str() == crate::NAVIGATION_CONTEXT
-                            && b.action.as_str() == "ui.cancel"
-                            && crate::navigation::is_executable_navigation_binding(b)
+                        b.action.as_str() == "ui.cancel"
+                            && crate::navigation::reachable_navigation_slot(d, *i)
                     })
                     .map(|(_, b)| b.input)
                     .collect(),

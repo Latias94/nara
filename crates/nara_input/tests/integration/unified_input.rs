@@ -1079,3 +1079,203 @@ fn global_close_does_not_fence_an_already_unblocked_seat() {
         1
     );
 }
+
+#[test]
+fn retired_unmapped_seat_discards_buffered_press() {
+    let seat = InputSeatId::new(17);
+    let pulse = || VirtualActionPulse::new(seat, ActionId::new("jump").unwrap());
+    for global in [false, true] {
+        let cancel = |maps: &mut ActionMaps| {
+            let mut layer =
+                InputContextLayer::new(ActionContext::navigation(), 30, ModalPolicy::BlockLower);
+            if !global {
+                layer = layer.for_seat(seat);
+            }
+            let token = maps.push_context(layer).unwrap();
+            assert!(maps.pop_context(token));
+        };
+        let mut app = app();
+        let mut buffer = ActionBuffer::default().with_window("jump", STEP * 8);
+        buffer.record_for_seat(seat, "jump", STEP * 8);
+        app.insert_resource(buffer).unwrap();
+        cancel(&mut maps(&mut app));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        app.step_fixed(STEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<FixedActionState>()
+                .snapshot()
+                .buffer_discards()
+                .contains(&seat)
+        );
+        assert!(
+            !app.world_mut()
+                .unwrap()
+                .resource_mut::<ActionBuffer>()
+                .consume_for_seat(seat, "jump")
+        );
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<ActionState>()
+                .pulse(pulse())
+        );
+        app.step_fixed(STEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<FixedActionState>()
+                .snapshot()
+                .buffer_discards()
+                .is_empty()
+        );
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<ActionBuffer>()
+                .consume_for_seat(seat, "jump")
+        );
+
+        let mut maps = ActionMaps::default();
+        let mut state = ActionState::default();
+        assert!(state.pulse(pulse()));
+        assert_eq!(
+            state
+                .capture_fixed_input(&maps, STEP, 1)
+                .unwrap()
+                .edges()
+                .len(),
+            1
+        );
+        cancel(&mut maps);
+        state.invalidate_mappings(&maps);
+        let tick = state.capture_fixed_input(&maps, STEP * 2, 2).unwrap();
+        assert!(tick.buffer_discards().contains(&seat));
+        assert!(state.pulse(pulse()));
+        let tick = state.capture_fixed_input(&maps, STEP * 3, 3).unwrap();
+        assert!(tick.buffer_discards().is_empty());
+        assert_eq!(tick.edges().len(), 1);
+    }
+}
+
+#[test]
+fn override_rejects_cancel_shadowed_by_shift_alias() {
+    use KeyCode::{Enter, Escape, ShiftLeft, ShiftRight};
+    for (swapped, fallback) in [(false, false), (true, false), (false, true)] {
+        let mut builder = ActionMapBuilder::default();
+        let nav = ActionContext::navigation();
+        builder.declare_context(nav.clone(), true).unwrap();
+        let mut pair = [
+            ("ui.confirm", Enter, ShiftLeft),
+            ("ui.cancel", Escape, ShiftRight),
+        ];
+        if swapped {
+            pair.reverse();
+        }
+        for (name, key, shift) in pair {
+            builder
+                .bind_with_id(
+                    BindingId::new(name).unwrap(),
+                    ActionBinding::key(ActionId::new(name).unwrap(), key)
+                        .with_chord(&[InputBinding::Key(shift)])
+                        .with_context(nav.clone()),
+                )
+                .unwrap();
+        }
+        if fallback {
+            builder
+                .bind_key_in(nav, "ui.cancel", KeyCode::Backspace)
+                .unwrap();
+        }
+        let defaults = builder.clone().compile().unwrap();
+        let mut saved = InputSettingsModel::new(A, builder.compile().unwrap())
+            .overrides()
+            .unwrap();
+        saved
+            .bindings
+            .insert(
+                BindingId::new("ui.cancel").unwrap(),
+                BindingOverride::Input(InputBinding::Key(Enter)),
+            )
+            .unwrap();
+        let strict = defaults.compile_overrides(&saved.bindings, defaults.limits());
+        let mut recovered =
+            InputSettingsModel::recover_overrides(&defaults, saved.clone()).unwrap();
+        let accepted = swapped || fallback;
+        assert_eq!(strict.is_ok(), accepted);
+        assert_eq!(
+            InputSettingsModel::from_overrides(&defaults, saved).is_ok(),
+            accepted
+        );
+        assert_eq!(recovered.rejected.is_empty(), accepted);
+        let mut app = routed();
+        recovered
+            .model
+            .apply(&mut maps(&mut app), &mut DeviceCalibrations::default())
+            .unwrap();
+        for k in [
+            ShiftRight,
+            Enter,
+            if fallback { KeyCode::Backspace } else { Escape },
+        ] {
+            send(&mut app, A, key(k, Pressed));
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let seen = &app.world().resource::<Nav>().0;
+        assert_eq!(
+            seen[0].1,
+            NavigationSample::Button(if swapped {
+                NavigationAction::Cancel
+            } else {
+                NavigationAction::Confirm
+            })
+        );
+        assert!(seen.contains(&(A, NavigationSample::Button(NavigationAction::Cancel))));
+    }
+}
+
+#[test]
+fn direct_fixed_capture_sees_buffered_seats_without_a_display_frame() {
+    let mut app = app();
+    let seat = InputSeatId::new(17);
+    app.insert_resource(ActionBuffer::default()).unwrap();
+    let world = app.world_mut().unwrap();
+    for tick in 1..=2 {
+        if tick == 2 {
+            world.insert_resource(ActionMaps::default());
+            world.insert_resource(ActionState::default());
+        }
+        let mut buffer = world.resource_mut::<ActionBuffer>();
+        for id in [seat, B] {
+            buffer.record_for_seat(id, "jump", STEP * 4);
+        }
+        let mut maps = world.resource_mut::<ActionMaps>();
+        // B keeps a higher-priority local gameplay layer through the global modal.
+        maps.insert(B, jump()).unwrap();
+        let local = maps
+            .push_context(
+                InputContextLayer::new(ActionContext::gameplay(), 40, ModalPolicy::PassThrough)
+                    .for_seat(B),
+            )
+            .unwrap();
+        let global = maps
+            .push_context(InputContextLayer::new(
+                ActionContext::navigation(),
+                30,
+                ModalPolicy::BlockLower,
+            ))
+            .unwrap();
+        assert!(maps.pop_context(global));
+        assert!(maps.pop_context(local));
+        let captured = world.resource_scope(|world, mut live: nara_ecs::Mut<ActionState>| {
+            live.capture_fixed_input(world.resource::<ActionMaps>(), STEP, tick)
+                .unwrap()
+        });
+        assert!(captured.buffer_discards().contains(&seat));
+        assert!(!captured.buffer_discards().contains(&B));
+        let next = world.resource_scope(|world, mut live: nara_ecs::Mut<ActionState>| {
+            live.capture_fixed_input(world.resource::<ActionMaps>(), STEP * 2, tick + 1)
+                .unwrap()
+        });
+        assert!(next.buffer_discards().is_empty());
+    }
+}

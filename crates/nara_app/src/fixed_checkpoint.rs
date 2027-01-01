@@ -143,6 +143,7 @@ pub(super) struct RollbackMessage {
     name: &'static str,
     capture: fn(&World) -> Result<FixedRestore, FixedCheckpointError>,
     validate: fn(&World) -> Result<(), FixedCheckpointError>,
+    verify: fn(&World) -> Result<(), FixedCheckpointError>,
 }
 
 pub(super) fn capture_state<S: States>(world: &World) -> FixedRestore {
@@ -165,22 +166,32 @@ fn restore_resource<R: Resource + Clone + PartialEq>(world: &mut World, saved: O
     }
 }
 
-fn capture_rollback_messages<M: Message + Clone>(
+fn rollback_buffers<M: Message>(
     world: &World,
-) -> Result<FixedRestore, FixedCheckpointError> {
+) -> Result<(&FixedEventLog<M>, &Messages<M>), FixedCheckpointError> {
     let missing = || FixedCheckpointError::MissingMessageBuffer {
         message: type_name::<M>(),
     };
     let log = world
         .get_resource::<FixedEventLog<M>>()
-        .ok_or_else(missing)?
-        .clone();
-    let pending: Vec<_> = world
-        .get_resource::<Messages<M>>()
-        .ok_or_else(missing)?
-        .iter_current_update_messages()
-        .cloned()
-        .collect();
+        .ok_or_else(missing)?;
+    let messages = world.get_resource::<Messages<M>>().ok_or_else(missing)?;
+    // A newly registered log has no committed tick. Once published, even an
+    // empty tick must match the clock so the next reader sees the right boundary.
+    if let Some(tick) = log.tick
+        && world.get_resource::<FixedTime>().map(FixedTime::tick) != Some(tick)
+    {
+        return Err(FixedCheckpointError::InvalidClockSnapshot("event log tick"));
+    }
+    Ok((log, messages))
+}
+
+fn capture_rollback_messages<M: Message + Clone>(
+    world: &World,
+) -> Result<FixedRestore, FixedCheckpointError> {
+    let (log, messages) = rollback_buffers::<M>(world)?;
+    let log = log.clone();
+    let pending: Vec<_> = messages.iter_current_update_messages().cloned().collect();
     Ok(Box::new(move |world| {
         let unchanged = world
             .get_resource::<FixedEventLog<M>>()
@@ -325,6 +336,8 @@ impl App {
                 id: std::any::TypeId::of::<M>(),
                 name: type_name::<M>(),
                 capture: capture_rollback_messages::<M>,
+                verify: |world| rollback_buffers::<M>(world).map(|_| ()),
+                // The restore itself rebuilds a missing or out-of-date log.
                 validate: |world| {
                     world
                         .contains_resource::<Messages<M>>()
@@ -517,11 +530,18 @@ impl App {
         settings.set_if_neq(restored);
         // A later finalizer can invalidate a component that an earlier hook restored.
         // Only publish the generation after a read-only pass over the final world.
-        for part in &snapshot.components {
-            if let Err(error) = part.verify(&self.world) {
-                self.checkpoint_tainted = true;
-                return Err(error);
-            }
+        let verified = snapshot
+            .components
+            .iter()
+            .try_for_each(|part| part.verify(&self.world))
+            .and_then(|()| {
+                self.rollback_messages
+                    .iter()
+                    .try_for_each(|log| (log.verify)(&self.world))
+            });
+        if let Err(error) = verified {
+            self.checkpoint_tainted = true;
+            return Err(error);
         }
         self.world
             .get_resource_or_insert_with(FixedRestoreGeneration::default)

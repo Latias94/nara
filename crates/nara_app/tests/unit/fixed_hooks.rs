@@ -1127,3 +1127,128 @@ fn verification_distinguishes_missing_optional_rows_from_lost_fixed_scope() {
     );
     assert!(app.is_checkpoint_tainted());
 }
+
+#[derive(nara_ecs::bevy_ecs::message::Message, Clone)]
+struct RollbackEvent;
+
+fn verify_late_corruption(corrupt: fn(&mut World, Entity)) -> FixedCheckpointError {
+    #[derive(Component, Clone)]
+    struct Late(fn(&mut World, Entity));
+    impl FixedCheckpoint for Late {
+        const KEY: &'static str = "test.z";
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+        fn encode(&self, _: &World, _: Entity, _: &mut FixedBytes<'_>) {}
+        fn capture_related_restore(world: &World, owners: &[Entity]) -> FixedComponentRestore {
+            let owner = owners[0];
+            let corrupt = world.get::<Self>(owner).unwrap().0;
+            Box::new(move |world, phase, _| {
+                if phase == FixedRestorePhase::Finalize {
+                    corrupt(world, owner);
+                }
+                Ok(())
+            })
+        }
+    }
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Required>()
+        .unwrap()
+        .register_resource_checkpoint::<Score>()
+        .unwrap()
+        .register_fixed_checkpoint::<Late>()
+        .unwrap()
+        .add_rollback_message::<RollbackEvent>()
+        .unwrap()
+        .init_resource::<Score>()
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .spawn((Required(42), Late(corrupt)));
+    let saved = app.capture_fixed_timeline().unwrap();
+    let generation = app
+        .world()
+        .get_resource::<crate::FixedRestoreGeneration>()
+        .copied();
+    let error = app.restore_fixed_timeline(&saved).unwrap_err();
+    assert!(app.is_checkpoint_tainted());
+    assert_eq!(
+        generation,
+        app.world()
+            .get_resource::<crate::FixedRestoreGeneration>()
+            .copied()
+    );
+    assert_eq!(
+        app.restore_fixed_timeline(&saved),
+        Err(FixedCheckpointError::TaintedWorld)
+    );
+    error
+}
+
+#[test]
+fn late_finalize_overwriting_fixed_value_taints_restore() {
+    let error =
+        verify_late_corruption(|world, owner| world.get_mut::<Required>(owner).unwrap().0 = 99);
+    assert!(matches!(
+        error,
+        FixedCheckpointError::ComponentRestoreMismatch { .. }
+    ));
+}
+
+#[test]
+fn late_finalize_removing_required_resource_taints_restore() {
+    let error = verify_late_corruption(|world, _| {
+        world.remove_resource::<Score>();
+    });
+    assert!(matches!(
+        error,
+        FixedCheckpointError::ResourceRestoreMismatch { .. }
+    ));
+}
+
+#[test]
+fn late_finalize_removing_rollback_log_taints_restore() {
+    for corrupt in [
+        (|world: &mut World, _| {
+            world.remove_resource::<crate::FixedEventLog<RollbackEvent>>();
+        }) as fn(&mut World, Entity),
+        |world, _| {
+            world.remove_resource::<nara_ecs::bevy_ecs::message::Messages<RollbackEvent>>();
+        },
+    ] {
+        assert!(matches!(
+            verify_late_corruption(corrupt),
+            FixedCheckpointError::MissingMessageBuffer { .. }
+        ));
+    }
+}
+
+#[test]
+fn late_finalize_breaking_resource_contract_taints_restore() {
+    let error = verify_late_corruption(|world, _| world.resource_mut::<Score>().reject = true);
+    assert!(matches!(
+        error,
+        FixedCheckpointError::ResourceRestoreMismatch { .. }
+    ));
+}
+
+#[test]
+fn late_finalize_replacing_log_from_a_different_tick_taints_restore() {
+    let error = verify_late_corruption(|world, _| {
+        let mut other = App::new();
+        other.add_rollback_message::<RollbackEvent>().unwrap();
+        other
+            .step_fixed(crate::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        world.insert_resource(
+            other
+                .world()
+                .resource::<crate::FixedEventLog<RollbackEvent>>()
+                .clone(),
+        );
+    });
+    assert!(matches!(
+        error,
+        FixedCheckpointError::InvalidClockSnapshot(_)
+    ));
+}

@@ -230,27 +230,65 @@ pub(crate) fn is_executable_navigation_binding(b: &ActionBinding) -> bool {
     }
     b.input.is_button() && NavigationAction::from_action(b.action.as_str()).is_some()
 }
+// The default ShiftLeft chord accepts either Shift. An explicit ShiftRight
+// binding remains right-specific. Other keyboard modifiers belong to the host.
+fn navigation_rank(
+    binding: &ActionBinding,
+    slot: usize,
+    input: InputBinding,
+    held: impl Fn(InputBinding) -> bool,
+) -> Option<(usize, std::cmp::Reverse<usize>)> {
+    let modifiers = binding.trigger().modifiers();
+    if modifiers.contains(&input) {
+        return None;
+    }
+    modifiers
+        .iter()
+        .all(|&key| {
+            held(key)
+                || (key == InputBinding::Key(KeyCode::ShiftLeft)
+                    && held(InputBinding::Key(KeyCode::ShiftRight)))
+        })
+        .then_some((modifiers.len(), std::cmp::Reverse(slot)))
+}
+
+pub(crate) fn reachable_navigation_slot(d: &ActionMapDefinition, slot: usize) -> bool {
+    let binding = &d.bindings()[slot];
+    if !d.is_binding_active(slot)
+        || binding.context.as_str() != NAVIGATION_CONTEXT
+        || !is_executable_navigation_binding(binding)
+    {
+        return false;
+    }
+    // Press the primary with exactly the declared modifiers. Additional buttons
+    // or substituting right Shift for left can only admit more competitors.
+    let held = |key| key == binding.input || binding.trigger().modifiers().contains(&key);
+    d.indices_for_input(binding.input)
+        .filter_map(|i| {
+            let other = &d.bindings()[i];
+            if !d.is_binding_active(i)
+                || other.context != binding.context
+                || !is_executable_navigation_binding(other)
+            {
+                return None;
+            }
+            navigation_rank(other, i, binding.input, held)
+        })
+        .max()
+        .is_some_and(|(_, winner)| winner.0 == slot)
+}
+
 pub(crate) fn validate_navigation(d: &ActionMapDefinition) -> Result<(), ActionMapError> {
     if d.context_index(&ActionContext::navigation()).is_none() {
         return Ok(());
     }
     for name in ["ui.confirm", "ui.cancel"] {
-        if !d.bindings().iter().enumerate().any(|(i, b)| {
-            d.is_binding_active(i)
-                && b.context.as_str() == NAVIGATION_CONTEXT
-                && b.action.as_str() == name
-                && is_executable_navigation_binding(b)
-                && !d.indices_for_input(b.input).any(|j| {
-                    let other = &d.bindings()[j];
-                    let modifiers = b.trigger().modifiers();
-                    let required = other.trigger().modifiers();
-                    i != j
-                        && other.context == b.context
-                        && is_executable_navigation_binding(other)
-                        && modifiers.len() == required.len()
-                        && modifiers.iter().all(|key| required.contains(key))
-                })
-        }) {
+        if !d
+            .bindings()
+            .iter()
+            .enumerate()
+            .any(|(i, b)| b.action.as_str() == name && reachable_navigation_slot(d, i))
+        {
             return Err(ActionMapError::InvalidOverrides(format!(
                 "unreachable {name}"
             )));
@@ -311,16 +349,7 @@ impl NavigationState {
             .candidates(seat, control.binding, BindingPurpose::Navigation)
             .filter_map(|candidate| {
                 let b = candidate.binding;
-                let modifiers = b.trigger().modifiers();
-                if modifiers.contains(&control.binding)
-                    || !modifiers.iter().all(|&key| {
-                        held(key)
-                            || (key == InputBinding::Key(KeyCode::ShiftLeft)
-                                && held(InputBinding::Key(KeyCode::ShiftRight)))
-                    })
-                {
-                    return None;
-                }
+                let rank = navigation_rank(b, candidate.slot, control.binding, held)?;
                 let (value, _) = sample.value(control, b, nara_core::Vec2::ZERO)?;
                 let result = if b.action.as_str() == "ui.nav_vector" {
                     NavigationSample::Vector(value.as_axis_2d()?)
@@ -330,9 +359,9 @@ impl NavigationState {
                     }
                     NavigationSample::Button(NavigationAction::from_action(b.action.as_str())?)
                 };
-                Some((modifiers.len(), result, candidate.slot))
+                Some((rank, result, candidate.slot))
             })
-            .max_by_key(|v| (v.0, std::cmp::Reverse(v.2)))
+            .max_by_key(|v| v.0)
             .map(|(_, v, slot)| (v, slot))
     }
 }
@@ -345,10 +374,16 @@ impl BindingEvaluator<'_> {
         input: InputBinding,
     ) -> Option<NavigationAction> {
         self.candidates(seat, input, BindingPurpose::Navigation)
-            .find_map(|c| {
-                (c.binding.input == input && matches!(c.binding.trigger(), ActionTrigger::Down))
-                    .then(|| NavigationAction::from_action(c.binding.action.as_str()))
-                    .flatten()
+            .filter(|candidate| candidate.binding.input == input)
+            .filter_map(|candidate| {
+                let rank =
+                    navigation_rank(candidate.binding, candidate.slot, input, |key| key == input)?;
+                Some((
+                    rank,
+                    NavigationAction::from_action(candidate.binding.action.as_str())?,
+                ))
             })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, action)| action)
     }
 }
