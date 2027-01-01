@@ -196,8 +196,8 @@ impl Material3dOptions {
         self.uses_scene_color && self.tier == MaterialLayoutTier::FullPbr
     }
 
-    fn shader_base(self, hooks: Material3dHooks) -> &'static str {
-        if hooks.shadow_coverage {
+    fn shader_base(self, hooks: Material3dHooks) -> std::borrow::Cow<'static, str> {
+        let base = if hooks.shadow_coverage {
             match self.tier {
                 MaterialLayoutTier::FullPbr if self.uses_scene_color => {
                     PBR_MATERIAL_FULL_SCENE_COVERAGE()
@@ -211,7 +211,8 @@ impl Material3dOptions {
             PBR_MATERIAL_FULL_SCENE()
         } else {
             self.tier.shader_base()
-        }
+        };
+        hooks.link_base(base)
     }
 }
 
@@ -221,9 +222,23 @@ pub struct Material3dHooks {
     pub vertex_displace: bool,
     pub surface_override: bool,
     pub shadow_coverage: bool,
+    pub shadow_receiver_offset: bool,
     pub direct_light_custom: bool,
     pub indirect_light_custom: bool,
     pub lighting_custom: bool,
+}
+
+impl Material3dHooks {
+    // The build catalogue emits a complete default receiver in each lit base. Remove its
+    // declaration only for an authored replacement, identically at Cook, load and GPU replay.
+    fn link_base(self, base: &str) -> std::borrow::Cow<'_, str> {
+        if self.shadow_receiver_offset
+            && let Some(range) = tokens::receiver_declaration(base)
+        {
+            return [&base[..range.start], &base[range.end..]].concat().into();
+        }
+        base.into()
+    }
 }
 
 /// Validated, assembled WGSL and the GPU-independent metadata needed to bind it.
@@ -381,12 +396,12 @@ impl CompiledMaterial3d {
         ));
         let Some(suffix) = self
             .source
-            .strip_prefix(self.options.shader_base(self.hooks))
+            .strip_prefix(self.options.shader_base(self.hooks).as_ref())
         else {
             // Reject malformed built-in data without splicing unrelated WGSL into the view.
             return String::new();
         };
-        [base, suffix].concat()
+        [self.hooks.link_base(base).as_ref(), suffix].concat()
     }
 }
 
@@ -465,6 +480,9 @@ fn material_digest(source: &str, options: Material3dOptions, hooks: Material3dHo
         u8::from(hooks.indirect_light_custom),
     ]);
     // Keep the PSO identity of existing NM3S materials stable.
+    if hooks.shadow_receiver_offset {
+        hasher.update(b"shadow_receiver_offset");
+    }
     if hooks.shadow_coverage {
         hasher.update(b"shadow_coverage");
     }

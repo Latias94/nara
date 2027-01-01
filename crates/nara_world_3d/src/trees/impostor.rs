@@ -84,17 +84,19 @@ mod runtime {
                 .ok_or(ImpostorBakeError::InvalidSource)?;
             let config = atlas.manifest.config;
             let side = config.cell_size * config.grid_size;
-            for (image, space) in [
+            for (image, space, height) in [
                 (
                     &atlas.base_color_alpha,
                     nara_asset::image::ImageColorSpace::Srgb,
+                    side,
                 ),
                 (
                     &atlas.normal_depth_roughness,
                     nara_asset::image::ImageColorSpace::Linear,
+                    2 * side,
                 ),
             ] {
-                if image.extent() != nara_asset::image::ImageExtent::new(side, side)
+                if image.extent() != nara_asset::image::ImageExtent::new(side, height)
                     || image.mip_level_count() != config.mip_count()
                     || image.color_space() != space
                     || image.format() != ImageFormat::Rgba8
@@ -108,18 +110,30 @@ mod runtime {
                 .iter()
                 .chain(&self.lods.canopy)
                 .fold(mesh.bounds(), |all, m| all.union(m.bounds()));
-            let source = tree_product_source(&format!("impostor/v1/{:x?}", atlas.content_digest()));
-            let product = |name| AssetProductRef::named(source, name).expect("named tree product");
-            let shader = AssetProductRef::primary(tree_product_source("shader/octahedral/v1"));
+            let source = tree_product_source(&format!("impostor/v2/{:x?}", atlas.content_digest()));
+            let product =
+                |name: &str| AssetProductRef::named(source, name).expect("named tree product");
+            let shader = AssetProductRef::primary(tree_product_source("shader/octahedral/v2"));
             let parameters = OctahedralImpostorParameters {
                 grid_size: config.grid_size,
                 cell_size: config.cell_size,
                 gutter_px: config.gutter_px,
                 full_sphere: config.mode == OctahedralImpostorFrameMode::FullOctahedron,
             };
+            let seasons = self.lods.phenology().seasons;
+            let leaves = seasons.map(|s| s.leaf_tint.extend(s.leaf_density));
+            let snow = Vec4::from_array(seasons.map(|s| s.snow_cap_weight));
+            // A single atlas may be shared by trees with different climate curves.
+            let curve = leaves
+                .into_iter()
+                .chain([snow])
+                .flat_map(|v| v.to_array())
+                .map(f32::to_bits)
+                .collect::<Vec<_>>();
+            let material_key = product(&format!("material/{curve:x?}"));
             let binding = CustomShaderBinding3d {
                 shader,
-                parameters: parameters.parameters(),
+                parameters: parameters.parameters_with_foliage(leaves, snow, 1.),
                 textures: ["albedo", "normal-depth"]
                     .into_iter()
                     .enumerate()
@@ -155,7 +169,7 @@ mod runtime {
                 atlas.normal_depth_roughness.clone()
             })?;
             products.stage_missing(world, product("mesh"), || mesh.as_ref().clone())?;
-            products.stage_missing(world, product("material"), || material)?;
+            products.stage_missing(world, material_key, || material)?;
             products.commit(world)?;
             let grove = self.spawn_grove(world, instances, [middle, far])?;
             world.entity_mut(grove.canopy).insert(revision);
@@ -172,7 +186,7 @@ mod runtime {
                 } else {
                     batch.lods.push(MultiMeshLod3d {
                         mesh: product("mesh").into(),
-                        material: Some(product("material").into()),
+                        material: Some(material_key.into()),
                         min_distance: terminal,
                         max_screen_fraction: None,
                     });

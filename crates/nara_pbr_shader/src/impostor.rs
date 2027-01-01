@@ -44,16 +44,37 @@ impl OctahedralImpostorParameters {
     }
 
     pub fn parameters(self) -> std::collections::BTreeMap<String, CustomShaderParamValue3d> {
+        self.parameters_with_foliage([Vec4::ONE; 4], Vec4::ZERO, 0.)
+    }
+
+    /// Seasonal linear leaf tints and densities, snow weights, and gain on per-instance sway.
+    pub fn parameters_with_foliage(
+        self,
+        leaves: [Vec4; 4],
+        snow: Vec4,
+        sway_gain: f32,
+    ) -> std::collections::BTreeMap<String, CustomShaderParamValue3d> {
         let layout = Vec4::new(
             self.grid_size as f32,
             self.cell_size as f32,
             self.gutter_px as f32,
             f32::from(self.full_sphere),
         );
-        [(
-            "impostor_layout".into(),
-            CustomShaderParamValue3d::Vec4(layout.to_array()),
-        )]
+        [
+            ("impostor_layout", layout),
+            ("leaf_spring", leaves[0]),
+            ("leaf_summer", leaves[1]),
+            ("leaf_autumn", leaves[2]),
+            ("leaf_winter", leaves[3]),
+            ("snow", snow),
+            ("motion", Vec4::new(sway_gain, 0., 0., 0.)),
+        ]
+        .map(|(name, value)| {
+            (
+                name.to_owned(),
+                CustomShaderParamValue3d::Vec4(value.to_array()),
+            )
+        })
         .into()
     }
 }
@@ -75,7 +96,10 @@ fn builtin_impostor_matches_cook_and_core_budget() {
         },
     )
     .unwrap();
-    assert!(shader.previous_parameters_binding().is_none());
+    assert!(shader.previous_parameters_binding().is_some());
+    assert!(shader.view_resources().wind_field);
+    assert!(shader.hooks().shadow_receiver_offset);
+    assert!(shader.hooks().direct_light_custom);
     assert!(shader.hooks().shadow_coverage);
     assert!(!shader.view_resources().cloud_slot_occupied);
     for cloud in [false, true] {

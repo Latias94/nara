@@ -111,3 +111,19 @@ fn after_block_comment(mut text: &str) -> Option<&str> {
     }
     None
 }
+
+/// Match the declaration in validated stock WGSL, leaving references intact.
+pub(super) fn receiver_declaration(source: &str) -> Option<std::ops::Range<usize>> {
+    let start = source.find("fn shadow_receiver_offset(")?;
+    let mut rest = &source[start..];
+    let mut depth = 0;
+    while let Some(token) = next_token(&mut rest) {
+        match token {
+            "{" => depth += 1,
+            "}" if depth == 1 => return Some(start..source.len() - rest.len()),
+            "}" => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}

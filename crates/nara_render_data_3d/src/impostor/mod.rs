@@ -13,7 +13,11 @@ use nara_asset::{
 use nara_core::{Vec2, Vec3, Vec4};
 use nara_reflect::SchemaValue;
 
-pub const IMPOSTOR_BAKER_VERSION: u32 = 1;
+pub const IMPOSTOR_BAKER_VERSION: u32 = 2;
+
+/// MeshAuxVertex part flags shared with the tree geometry and seasonal shader.
+/// Untagged source meshes contribute no foliage response.
+pub const IMPOSTOR_CANOPY_PARTS: u32 = 2 | 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 pub enum OctahedralImpostorFrameMode {
@@ -57,7 +61,9 @@ pub struct OctahedralImpostorAtlas {
     pub manifest: OctahedralImpostorManifest,
     /// sRGB straight albedo, linear silhouette coverage (cutoff 0.5).
     pub base_color_alpha: ImageAsset,
-    /// Linear octahedral RG, depth B (near 0, far 1), perceptual roughness A.
+    /// Two vertically stacked linear planes at every mip. Top RGBA stores octahedral
+    /// normal, depth (near 0, far 1) and perceptual roughness. Bottom RGBA stores sky
+    /// visibility, canopy coverage, canopy transmission and snow receptivity.
     pub normal_depth_roughness: ImageAsset,
 }
 
@@ -101,7 +107,7 @@ pub struct ImpostorSubMesh<'a> {
     pub mesh: &'a MeshAsset,
     pub base_color: Vec4,
     pub alpha_mode: AlphaMode,
-    /// Validated for standard material input. V1 has no metallic output lane.
+    /// Validated for standard material input. The atlas has no metallic output lane.
     pub metallic: f32,
     pub roughness: f32,
     pub base_color_map: Option<&'a ImageAsset>,
@@ -293,19 +299,21 @@ pub fn bake_octahedral_impostor(
         .map(|l| ((side >> l) as usize).pow(2) * 4)
         .sum::<usize>();
     let mut color = vec![0; len];
-    let mut data = vec![0; len];
+    let mut data = vec![0; len * 2];
+    let sky = raster::sky_depths(manifest, meshes);
     for row in 0..config.grid_size {
         for column in 0..config.grid_size {
             let basis = config
                 .frame_basis(column, row)
                 .ok_or(ImpostorBakeError::InvalidLayout)?;
-            let pixels = raster::draw(&manifest, basis, meshes);
+            let mut pixels = raster::draw(&manifest, basis, meshes);
+            raster::ambient_visibility(&mut pixels, config, basis, &sky);
             mip::write_frame(config, column, row, pixels, &mut color, &mut data);
         }
     }
-    let image = |space, pixels| {
+    let image = |space, height, pixels| {
         ImageAsset::with_mips(
-            ImageExtent::new(side, side),
+            ImageExtent::new(side, height),
             ImageFormat::Rgba8,
             space,
             config.mip_count(),
@@ -314,8 +322,8 @@ pub fn bake_octahedral_impostor(
     };
     Ok(OctahedralImpostorAtlas {
         manifest,
-        base_color_alpha: image(ImageColorSpace::Srgb, color)?,
-        normal_depth_roughness: image(ImageColorSpace::Linear, data)?,
+        base_color_alpha: image(ImageColorSpace::Srgb, side, color)?,
+        normal_depth_roughness: image(ImageColorSpace::Linear, side * 2, data)?,
     })
 }
 

@@ -6,7 +6,8 @@ import package::pbr::mesh_output::{blend_output, clip_lod, outline_color, covera
 @if(PBR_LIT && VIEW_CLOUD_SHADOW) import package::pbr::bindings::cloud_shadow_map;
 @if(PBR_LIT) import package::pbr::reflections::ibl_sampler;
 import package::pbr::vertex::toward_camera;
-@if(CUSTOM_SHADOW_COVERAGE) import package::pbr::vertex::local_direction;
+@if(CUSTOM_SHADOW_COVERAGE || (MATERIAL_HOOKS && PBR_LIT)) import package::pbr::vertex::local_direction;
+@if(MATERIAL_HOOKS && PBR_LIT) import package::pbr::hooks::{ShadowReceiverInput, shadow_receiver_offset};
 @if(CUSTOM_SHADOW_COVERAGE) import package::pbr::relative_space::relative_translation;
 import package::core::math::unit;
 import package::pbr::bindings::{
@@ -380,10 +381,20 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
         }
         if needs_shadow {
             let primary = view.counts.z == index + 1u;
+            var receiver = input.relative;
+            @if(MATERIAL_HOOKS) if (nara_spec_directional_shadow && primary)
+                || (nara_spec_local_shadows && light.shadow_base != 0u) {
+                let rows = draw.world_from_local_rows;
+                receiver += shadow_receiver_offset(ShadowReceiverInput(
+                    input.relative, n, local_direction(input.draw_surface.x, v), incident.xyz,
+                    raw_uv.xy, raw_uv.zw, g.uv_dx.xy, g.uv_dy.xy,
+                    transpose(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz)),
+                ));
+            }
             if nara_spec_directional_shadow && primary {
-                shadow = directional_shadow(input.relative, geometric, incident.xyz, rotation, light.shadow_filter.xyz, g);
+                shadow = directional_shadow(receiver, geometric, incident.xyz, rotation, light.shadow_filter.xyz, g);
             } else if nara_spec_local_shadows && light.shadow_base != 0u {
-                shadow = local_shadow(light, input.relative, geometric, incident.xyz, rotation, g);
+                shadow = local_shadow(light, receiver, geometric, incident.xyz, rotation, g);
             }
             if nara_spec_gi {
                 shadow = min(shadow, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));

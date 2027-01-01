@@ -128,13 +128,14 @@ fn a5_fold_corners_survive_vector_filtering_with_zero_roughness() {
             mip::Pixel {
                 rgb: [255; 3],
                 data: [u, v, 77, 0],
+                lighting: [255, 0, 0, 0],
                 coverage: 1.0,
             }
         })
         .collect();
-    let mut data = vec![0; 4 * (64 + 16 + 4)];
+    let mut data = vec![0; 8 * (64 + 16 + 4)];
     mip::write_frame(c, 0, 0, cell, &mut vec![0; data.len()], &mut data);
-    for offset in [0, 64 * 4, 80 * 4] {
+    for offset in [0, 64 * 8, 80 * 8] {
         assert!(decode_impostor_normal([data[offset], data[offset + 1]]).y < -0.99);
         assert_eq!(&data[offset + 2..offset + 4], &[77, 0]);
     }
@@ -310,4 +311,62 @@ fn backface_normals_and_tangents_flip_and_negative_zero_digest_matches() {
     let mut pos_zero = baked;
     pos_zero.manifest.center = Vec3::ZERO;
     assert_eq!(neg_zero.content_digest(), pos_zero.content_digest());
+}
+
+#[test]
+fn overhead_occlusion_and_tagged_transmission_survive_filtering_and_dilation() {
+    use nara_asset::model::MeshAuxVertex;
+    let panel = quad(Vec3::ZERO, Vec3::X);
+    let roof = MeshAsset::new(
+        vec![
+            Vec3::new(-2., 1.1, -2.),
+            Vec3::new(2., 1.1, -2.),
+            Vec3::new(2., 1.1, 2.),
+            Vec3::new(-2., 1.1, 2.),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    let bake = |mesh: &MeshAsset| {
+        bake_octahedral_impostor(
+            config(),
+            &[ImpostorSubMesh::new(mesh), ImpostorSubMesh::new(&roof)],
+        )
+        .unwrap()
+    };
+    let rigid = bake(&panel);
+    let tagged = panel
+        .with_aux(Some(vec![
+            MeshAuxVertex {
+                part_flags: 2,
+                thickness: 0.4,
+                accumulation_weight: 0.8,
+                ..Default::default()
+            };
+            4
+        ]))
+        .unwrap();
+    let foliage = bake(&tagged);
+    assert_ne!(foliage.content_digest(), rigid.content_digest());
+    assert_eq!(foliage.content_digest(), bake(&tagged).content_digest());
+    for (level, (leaf, bark)) in foliage
+        .normal_depth_roughness
+        .mips()
+        .zip(rigid.normal_depth_roughness.mips())
+        .enumerate()
+    {
+        let side = 64 >> level;
+        assert_eq!(leaf.extent.height as usize, 2 * side);
+        // The roof is edge-on in +Z. Check every texel including dilated borders.
+        for y in side / 2..side {
+            for x in 0..side / 2 {
+                let i = 4 * ((side + y) * side + x);
+                assert_eq!(&leaf.bytes[i + 1..i + 4], &[255, 153, 204]);
+                assert_eq!(&bark.bytes[i + 1..i + 3], &[0, 0]);
+            }
+        }
+        let center = 4 * ((side + 3 * side / 4) * side + side / 4);
+        assert!(leaf.bytes[center] < 255);
+    }
 }
