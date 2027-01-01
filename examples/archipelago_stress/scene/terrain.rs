@@ -1,8 +1,9 @@
 //! Heightfield, splat weights, terrain collider and wind-driven grass.
 
 use super::smooth;
-use nara::prelude::*;
-use std::sync::Arc;
+use crate::DemoResult;
+use nara::{asset::AssetSlot, prelude::*};
+use std::{f32::consts::TAU, sync::Arc};
 
 const GRID: usize = 257;
 pub(super) const ISLAND_SIZE: f32 = 320.0;
@@ -104,8 +105,34 @@ pub(super) fn build_heightfield() -> Result<Heightfield3dAsset, HeightfieldError
     field.with_splat_weights(layers)
 }
 
-pub(super) fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) -> Entity {
+// Triplanar and macro sampling both need an albedo map. Share a seamless grain tile
+// across the splat layers, each sampled at its own detail scale.
+fn ground_grain() -> DemoResult<AssetSlot<ImageAsset>> {
+    const SIZE: u32 = 32;
+    let pixels = (0..SIZE * SIZE)
+        .flat_map(|i| {
+            let u = TAU * (i % SIZE) as f32 / SIZE as f32;
+            let v = TAU * (i / SIZE) as f32 / SIZE as f32;
+            let patches = (u + 1.4 * (2.0 * v).sin()).sin() * (v - u).cos();
+            let grain = (5.0 * u + 3.0 * v).sin() * (7.0 * v - 2.0 * u).cos();
+            let value = (239.0 + 10.0 * patches + 6.0 * grain).round() as u8;
+            [value, value, value, 255]
+        })
+        .collect();
+    Ok(AssetSlot::inline(ImageAsset::new(
+        ImageExtent::new(SIZE, SIZE),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        pixels,
+    )?))
+}
+
+pub(super) fn spawn_terrain(
+    world: &mut World,
+    field: &Arc<Heightfield3dAsset>,
+) -> DemoResult<Entity> {
     let mut terrain = Terrain3d::new(Arc::clone(field));
+    let grain = ground_grain()?;
     terrain.settings.layers = [
         (Color::rgb(0.77, 0.55, 0.28), 0.92, 0.95),
         (Color::rgb(0.062, 0.225, 0.026), 0.89, 0.48),
@@ -116,12 +143,21 @@ pub(super) fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) 
         base_color,
         roughness,
         uv_scale,
+        albedo_texture: Some(grain.clone()),
+        // Let the terrain-wide steep interval control the entire transition.
+        triplanar_cliff_weight: 0.0,
         ..Default::default()
     })
     .to_vec();
     terrain.settings.slope_layer = Some(3);
     terrain.settings.slope_start = 0.20;
     terrain.settings.slope_end = 0.56;
+    terrain.settings.steep_triplanar_start = 0.24;
+    terrain.settings.steep_triplanar_end = 0.54;
+    terrain.settings.macro_uv_scale = 0.012;
+    terrain.settings.macro_blend_strength = 0.22;
+    terrain.settings.far_shadow_steps = 12;
+    terrain.settings.far_shadow_max_distance = ISLAND_SIZE;
     terrain.settings.ring_grid_resolution = if cfg!(target_arch = "wasm32") {
         RenderQualityTier::Medium.terrain_ring_resolution()
     } else {
@@ -167,7 +203,7 @@ pub(super) fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) 
         grass.settings.lod_distance *= dist_scale;
         grass
     };
-    world
+    Ok(world
         .spawn((
             Name::new("Crescent island and reef"),
             terrain,
@@ -175,5 +211,5 @@ pub(super) fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) 
             RigidBody3d::Static,
             grass,
         ))
-        .id()
+        .id())
 }
