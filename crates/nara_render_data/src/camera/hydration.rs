@@ -62,6 +62,15 @@ pub fn install_camera_preparation(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<CameraCanvasInputs>()?
         .init_resource::<CameraShotOverrides>()?
         .init_resource::<CameraPresentationPoses>()?
+        .configure_sets(
+            CoreStage::Extract,
+            (
+                CameraCanvasSet::Collect,
+                CameraCanvasSet::Resolve,
+                SpatialExtractSet::Sky,
+            )
+                .chain(),
+        )?
         .add_systems(
             CoreStage::Extract,
             (
@@ -69,8 +78,7 @@ pub fn install_camera_preparation(app: &mut App) -> Result<(), PluginError> {
                 prepare
                     .in_set(CameraCanvasSet::Collect)
                     .after(SpatialSet::ExtractPropagate)
-                    .after(SpatialExtractSet::PrepareCamera)
-                    .before(SpatialExtractSet::Sky),
+                    .after(SpatialExtractSet::PrepareCamera),
             ),
         )?
         .init_resource::<PreparationInstalled>()?;

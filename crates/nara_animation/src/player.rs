@@ -78,6 +78,10 @@ pub enum AnimationSet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub struct AnimationHydrationSet;
 
+/// Finish exclusive IK and spring updates before independent graph and tween histories shift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub(crate) struct RebasePoseTargets;
+
 #[derive(Clone, Debug, PartialEq, Eq, Message)]
 pub enum PropertyAnimationEvent {
     Marker {
@@ -329,7 +333,9 @@ impl Plugin for AnimationPlugin {
         crate::pose2d::install_if_spatial(app)?;
         app.add_systems(
             nara_scene::WorldOriginRebase,
-            graph::rebase_graphs.in_set(nara_scene::spatial::OriginRebaseHandlerSet::Animation),
+            graph::rebase_graphs
+                .after(RebasePoseTargets)
+                .in_set(nara_scene::spatial::OriginRebaseHandlerSet::Animation),
         )?;
         app.register_fixed_checkpoint::<AnimationPlayer>()?;
         app.register_fixed_checkpoint::<crate::graph::AnimationGraphPlayer>()?;

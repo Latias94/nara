@@ -96,14 +96,14 @@ impl Plugin for PartitionNav3dBridgePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        let drive_3d = drive::<PartitionNav3dBridgeState>
+            .after(SceneUpdateSet)
+            .before(SpatialTaskSet::Partition);
+        #[cfg(feature = "2d")]
+        let drive_3d = drive_3d.after(drive::<PartitionNav2dBridgeState>);
         app.init_resource::<PartitionNav3dProvider>()?
             .init_resource::<PartitionNav3dBridgeState>()?
-            .add_systems(
-                CoreStage::TaskUpdate,
-                drive::<PartitionNav3dBridgeState>
-                    .after(SceneUpdateSet)
-                    .before(SpatialTaskSet::Partition),
-            )?;
+            .add_systems(CoreStage::TaskUpdate, drive_3d)?;
         app.world_mut()?
             .resource_mut::<SceneActivationGate>()
             .register_lifecycle_reader(PARTICIPANT_3D);

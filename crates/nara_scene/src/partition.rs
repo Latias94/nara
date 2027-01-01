@@ -89,26 +89,30 @@ impl Plugin for WorldPartitionPlugin {
                         propagate_spatial,
                         stream_chunks,
                         auto_migrate_tracked_entities,
-                        maintain_residency,
                     )
                         .chain()
                         .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
-                    (release_while_paused, maintain_residency).chain().run_if(
-                        |time: Res<FixedTime>,
-                         real: Res<nara_app::RealTime>,
-                         start: Option<Res<FrameExecutionStart>>| {
-                            !time.is_exact_frame()
-                                && start.is_some_and(|frame| {
-                                    frame.frame() == real.frame && frame.is_paused()
-                                })
-                        },
-                    ),
+                    release_while_paused.run_if(|time: Res<FixedTime>| !time.is_exact_frame()),
+                    maintain_residency,
                 )
+                    .chain()
+                    .run_if(partition_task_frame)
                     .after(SceneUpdateSet)
                     .in_set(crate::spatial::SpatialTaskSet::Partition),
             )?;
         Ok(())
     }
+}
+
+// Ordinary display frames maintain residency in PostUpdate. Exact steps and paused
+// frames instead commit their streaming or release decisions here, once per task pass.
+fn partition_task_frame(
+    time: Res<FixedTime>,
+    real: Res<nara_app::RealTime>,
+    start: Option<Res<FrameExecutionStart>>,
+) -> bool {
+    time.is_exact_frame()
+        || start.is_some_and(|frame| frame.frame() == real.frame && frame.is_paused())
 }
 
 enum ChunkPhase {

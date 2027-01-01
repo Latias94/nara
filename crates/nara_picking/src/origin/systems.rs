@@ -43,16 +43,18 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             )?
             .add_systems(
                 nara_app::CoreStage::FixedUpdate,
+                // The outgoing epoch needs only the committed offset. Snapshot it before
+                // camera solving so the post-solve window belongs to proxy synchronization.
                 remember_origin
                     .in_set(nara_app::FixedUpdateSet::Finalize)
-                    .after(nara_scene::spatial::SpatialFixedSet::CameraSolve)
-                    .before(nara_scene::spatial::WorldOriginRebaseSet),
+                    .after(nara_scene::spatial::SpatialFixedSet::CameraControls)
+                    .before(nara_scene::spatial::SpatialFixedSet::CameraSolve),
             )?
             .add_systems(
                 nara_app::CoreStage::PostUpdate,
                 remember_origin
-                    .after(nara_scene::spatial::SpatialSet::CameraBrain)
-                    .before(nara_scene::spatial::WorldOriginRebaseSet),
+                    .after(nara_scene::spatial::SpatialSet::SpatialPropagateAttachments)
+                    .before(nara_scene::spatial::SpatialSet::CameraBrain),
             )?
             .add_systems(nara_app::CoreStage::Extract, freeze)?
             .add_systems(

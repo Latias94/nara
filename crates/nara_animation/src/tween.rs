@@ -445,9 +445,9 @@ impl Plugin for TweenPlugin {
         app.register_fixed_checkpoint::<Tweens>()?;
         app.register_fixed_checkpoint::<TweenSequence>()?;
         crate::events::register::<TweenEvent>(app)?;
-        let rebase_system = rebase_tweens.in_set(OriginRebaseHandlerSet::Animation);
-        #[cfg(feature = "skeletal-3d")]
-        let rebase_system = rebase_system.after(crate::pose::rebase_ik);
+        let rebase_system = rebase_tweens
+            .after(crate::player::RebasePoseTargets)
+            .in_set(OriginRebaseHandlerSet::Animation);
         app.init_resource::<PropertyAppliers>()?
             .init_resource::<crate::AnimationIds>()?
             .init_resource::<DiscardedTweens>()?

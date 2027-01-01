@@ -245,11 +245,16 @@ struct Nav3dRollbackGuard;
 fn install_steering(app: &mut App) -> Result<(), PluginError> {
     use nara_scene::WorldOriginRebase;
     let rebase_navigation = origin::rebase_navigation;
-    let sync_navigation = origin::sync_navigation;
     #[cfg(feature = "2d")]
     let rebase_navigation = rebase_navigation.after(origin2d::rebase_navigation);
-    #[cfg(feature = "2d")]
-    let sync_navigation = sync_navigation.after(origin2d::sync_navigation);
+    // Both intent collection and presentation synchronize the planar origin before
+    // the exclusive 3D hierarchy pass, independently of plugin installation order.
+    let sync_navigation = || {
+        let sync = origin::sync_navigation;
+        #[cfg(feature = "2d")]
+        let sync = sync.after(origin2d::sync_navigation);
+        sync
+    };
     let steering = (
         ParamBuilder,
         ParamBuilder,
@@ -281,15 +286,18 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         )?
         .add_systems(
             CoreStage::TaskUpdate,
-            origin::sync_navigation.in_set(AssetLoadSet::Refresh),
+            // Resolve the live hierarchy exclusively before resident bindings refresh.
+            origin::sync_navigation
+                .after(AssetLoadSet::Publish)
+                .before(AssetLoadSet::Refresh),
         )?
         .add_systems(
             FrameIntent,
-            origin::sync_navigation.after(FrameIntentSet::Collect),
+            sync_navigation().after(FrameIntentSet::Collect),
         )?
         .add_systems(
             CoreStage::PostUpdate,
-            sync_navigation.in_set(SpatialConsumerSet::SyncNavigation),
+            sync_navigation().in_set(SpatialConsumerSet::SyncNavigation),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
@@ -350,7 +358,9 @@ impl Plugin for Nav2dPlugin {
             app.register_asset_loader(NavMesh2dLoader)?
                 .add_systems(
                     CoreStage::TaskUpdate,
-                    query2d::refresh_bound_mesh.in_set(AssetLoadSet::Refresh),
+                    query2d::refresh_bound_mesh
+                        .after(origin2d::sync_navigation)
+                        .in_set(AssetLoadSet::Refresh),
                 )?
                 .add_systems(
                     CoreStage::FixedUpdate,
@@ -362,7 +372,10 @@ impl Plugin for Nav2dPlugin {
         }
         app.add_systems(
             CoreStage::TaskUpdate,
-            grid2d::sync_tilemap_grids.after(nara_scene::spatial::SpatialTaskSet::Tilemaps),
+            grid2d::sync_tilemap_grids
+                .after(AssetLoadSet::Refresh)
+                .after(nara_scene::spatial::SpatialTaskSet::Tilemaps)
+                .before(nara_scene::spatial::SpatialTaskSet::Cameras),
         )?
         .add_systems(
             CoreStage::FixedUpdate,

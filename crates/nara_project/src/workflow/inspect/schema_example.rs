@@ -3,9 +3,9 @@ use std::path::Path;
 use nara_reflect::{
     ComponentFieldPathSegment as Segment, ComponentNumericBound as Bound, ComponentNumericDomain,
     ComponentNumericInterval as Interval, ComponentSchema, ComponentSchemaCatalog, ComponentTypeId,
-    ComponentValue as Value, ComponentValueKind as Kind, ComponentValueShape as Shape,
+    ComponentValue as Value, ComponentValueKind as Kind, ComponentValueShape as Shape, Schema,
 };
-use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity};
+use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity, TilemapSource};
 use serde::Serialize;
 
 use nara_cook::schema::scene_schema_refs;
@@ -161,7 +161,38 @@ fn example_id_error(error: nara_core::UuidIdError) -> String {
     error.to_string()
 }
 
+#[test]
+fn tilemap_example_does_not_supply_an_editor_add_component_template() {
+    let schemas = nara_scene::authoring::builtin_component_schemas().unwrap();
+    let schema = schemas
+        .iter()
+        .find(|schema| schema.id().as_str() == TilemapSource::COMPONENT_ID)
+        .unwrap();
+    assert!(schema.authoring_initial_value().is_none());
+    let value = sample_component(schema, false).unwrap();
+    let map = TilemapSource::decode_component((&value).into()).unwrap();
+    assert_eq!((map.width, map.height), (1, 1));
+    assert_eq!(map.cells.0, [0]);
+    assert_eq!(map.tileset.source_id().to_string(), ASSET);
+}
+
 fn sample_component(schema: &ComponentSchema, zero_ints: bool) -> Result<Value, String> {
+    // The grid dimensions and packed cells must agree. Only inspection may invent a tileset.
+    if !zero_ints && schema.id().as_str() == TilemapSource::COMPONENT_ID {
+        return TilemapSource {
+            tileset: nara_asset::AssetProductRef::primary(ASSET.parse().map_err(example_id_error)?),
+            tile_size: nara_core::Vec2::ONE,
+            width: 1,
+            height: 1,
+            origin_x: 0,
+            origin_y: 0,
+            layer: 0,
+            cells: vec![0].into(),
+            projection: Default::default(),
+        }
+        .encode_component()
+        .map_err(|error| error.to_string());
+    }
     let mut fields: Vec<_> = schema.fields().iter().collect();
     fields.sort_unstable_by(|left, right| left.path().segments().cmp(right.path().segments()));
     let mut result = if fields.is_empty() {

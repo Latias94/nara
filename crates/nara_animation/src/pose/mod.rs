@@ -135,7 +135,9 @@ fn install(app: &mut App) -> Result<(), PluginError> {
             WorldOriginRebase,
             (
                 refresh_rebased_sockets.in_set(OriginRebaseRefreshAttachments),
-                rebase_ik.in_set(OriginRebaseHandlerSet::Animation),
+                rebase_ik
+                    .in_set(crate::player::RebasePoseTargets)
+                    .in_set(OriginRebaseHandlerSet::Animation),
             ),
         )?
         .add_systems(

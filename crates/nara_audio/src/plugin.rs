@@ -283,7 +283,7 @@ fn advance_gameplay_clock(time: Res<FixedTime>, mut mixer: ResMut<AudioMixer>) {
     }
 }
 
-fn advance_realtime_clock(time: Res<RealTime>, mut mixer: ResMut<AudioMixer>) {
+pub(crate) fn advance_realtime_clock(time: Res<RealTime>, mut mixer: ResMut<AudioMixer>) {
     mixer.advance_clock(time.delta, AudioClockMode::Realtime);
 }
 
