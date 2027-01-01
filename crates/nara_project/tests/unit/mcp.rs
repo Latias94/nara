@@ -644,7 +644,7 @@ fn untrusted_calls_are_rejected_before_execution_or_async_dispatch() {
             result.value
         );
     }
-    assert!(session.ops.list_ops().is_empty());
+    assert!(session.ops.list_ops().unwrap().is_empty());
     let trusted = McpOptions {
         trusted: true,
         editor_ipc: false,
@@ -1618,7 +1618,7 @@ fn handshake_and_stop_fence_preloaded_lifecycle_calls() {
             "nara.mcp.cancelled"
         );
     }
-    assert!(session.ops.list_ops().is_empty());
+    assert!(session.ops.list_ops().unwrap().is_empty());
 }
 #[test]
 fn control_streak_is_bounded_and_emergencies_stay_first() {
@@ -1657,7 +1657,10 @@ fn edit_commit_rejects_async_before_selecting_the_worker() {
             .handle_or_spawn(call, &Arc::default(), &Arc::default(), &mut bytes)
             .unwrap();
         if flag == false {
-            job.unwrap().handle.join().unwrap();
+            job.unwrap()
+                .done
+                .wait_until(Instant::now() + Duration::from_secs(4))
+                .unwrap();
         } else if flag.is_string() {
             assert!(job.is_none());
             assert_eq!(
@@ -1904,4 +1907,68 @@ fn asset_cook_accepts_only_a_string_preset_and_reports_the_selected_package() {
             .len(),
         64
     );
+}
+
+#[test]
+fn eof_retires_executor_even_when_output_never_returns() {
+    struct Stalled(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Write for Stalled {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(());
+            let _ = self.1.recv();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let (entered, writing) = mpsc::channel();
+    let (release, stalled) = mpsc::channel();
+    let (reader, mut stdin) = io::pipe().unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = shutdown.clone();
+    let server = crate::workflow::Completion::spawn("test-server", move || {
+        serve_io_with_shutdown(
+            Path::new("."),
+            &McpOptions::default(),
+            None,
+            BufReader::new(reader),
+            Stalled(entered, stalled),
+            flag,
+        )
+    })
+    .unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap();
+    writing.recv_timeout(Duration::from_secs(2)).unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+    drop(stdin);
+    let end = Instant::now() + SHUTDOWN_TIMEOUT + Duration::from_secs(1);
+    let result = server.wait_until(end).unwrap();
+    assert!(shutdown.load(Ordering::Acquire));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    drop(release);
+    // Releasing the stalled write after shutdown must not publish the queued reply.
+    assert_eq!(
+        writing.recv_timeout(Duration::from_secs(2)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn full_reply_queue_observes_eof_and_preserves_queued_calls() {
+    let input = pipeline(vec![lifecycle_call(1, "status")]);
+    let (tx, _rx) = mpsc::sync_channel(0);
+    let mut schedule = Schedule::default();
+    let mut deadline = None;
+    schedule.ingest(&input, &mut deadline);
+    assert!(deadline.is_some());
+    let result = schedule.respond(
+        &tx,
+        vec![],
+        &input,
+        &AtomicBool::default(),
+        &mut Some(Instant::now()),
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(schedule.waiting.len(), 1);
 }

@@ -55,7 +55,15 @@ impl Report {
             .with(vec![Diagnostic::error(code, "cli", msg)])
             .failed(kind)
     }
-    pub fn emit(
+    pub fn emit(self, g: &Global, root: &Path) -> io::Result<ExitCode> {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = self.render(g, root, &mut out, &mut err)?;
+        console::write_report(out, err)?;
+        Ok(code)
+    }
+
+    pub fn render(
         mut self,
         g: &Global,
         root: &Path,
@@ -120,8 +128,11 @@ impl Report {
             }
             writeln!(out, "{data}")?;
         } else {
-            // A detached console writer may still hold the stderr lock indefinitely.
-            if g.console_drain.get() == DrainStatus::Completed {
+            // Avoid retrying a backpressured stream after the drain deadline.
+            if matches!(
+                g.console_drain.get(),
+                DrainStatus::Completed | DrainStatus::Failed
+            ) {
                 let color = g.color.unwrap_or_else(|| {
                     io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none()
                 });
@@ -321,7 +332,7 @@ fn warning_policy_does_not_erase_a_committed_write() {
             "warning",
         )])
         .executed(Execution::known(true))
-        .emit(&global, Path::new("."), &mut out, &mut Vec::new())
+        .render(&global, Path::new("."), &mut out, &mut Vec::new())
         .unwrap();
     assert_eq!(exit, ExitCode::from(1));
     let data: Value = serde_json::from_slice(&out).unwrap();
@@ -330,4 +341,41 @@ fn warning_policy_does_not_erase_a_committed_write() {
     assert_eq!(data["receipt"]["applied"], true);
     assert_eq!(data["receipt"]["retry_safe"], false);
     assert!(data["build"].is_object() && data["web_wasm"].is_object());
+}
+
+#[test]
+fn report_bytes_are_stable_across_console_timeouts() {
+    for (format, expected) in [
+        (
+            Format::Json,
+            "{\"diagnostics\":[],\"exit_code\":0,\"ok\":true,\"schema_version\":1,\"suppressed_count\":0}\n",
+        ),
+        (
+            Format::JsonLines,
+            "{\"exit_code\":0,\"ok\":true,\"schema_version\":1,\"suppressed_count\":0,\"type\":\"summary\"}\n",
+        ),
+        (Format::Human, "finished\n"),
+        (Format::Short, "finished\n"),
+    ] {
+        let g = Global {
+            format,
+            ..Default::default()
+        };
+        for status in [
+            DrainStatus::Completed,
+            DrainStatus::TimedOut,
+            DrainStatus::Failed,
+        ] {
+            g.console_drain.set(status);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit = Report::new(json!({}))
+                .text("finished")
+                .render(&g, Path::new("."), &mut out, &mut err)
+                .unwrap();
+            assert_eq!(exit, ExitCode::SUCCESS);
+            assert_eq!(out, expected.as_bytes());
+            assert!(err.is_empty());
+        }
+    }
 }

@@ -5,7 +5,6 @@ pub mod asset;
 #[cfg(feature = "replay")]
 pub mod clean;
 mod external_tools;
-#[cfg(feature = "replay")]
 pub mod operation;
 #[cfg(feature = "replay")]
 pub mod session;
@@ -56,6 +55,9 @@ pub use nara_cook::{
 };
 #[cfg(feature = "delivery")]
 pub use nara_manifest::ResolvedExportProfile;
+
+mod worker;
+pub(crate) use worker::{Completion, retire_group};
 
 #[cfg(feature = "replay")]
 fn sticky_cancellation(mut requested: impl FnMut() -> bool) -> impl FnMut() -> bool {

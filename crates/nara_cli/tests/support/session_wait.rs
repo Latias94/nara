@@ -1,5 +1,6 @@
 use super::*;
-use std::process::Command;
+use nara_cook::process::OutputStream;
+use std::{io::Write as _, process::Command, thread};
 
 #[path = "process.rs"]
 mod process;

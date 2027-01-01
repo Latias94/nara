@@ -25,6 +25,8 @@ impl Session<'_> {
                 if self
                     .ops
                     .status(&job.op_id)
+                    .ok()
+                    .flatten()
                     .is_none_or(|s| s.finished_ms.is_some())
                 {
                     let game = job.receiver.try_recv().ok().flatten();
@@ -37,7 +39,7 @@ impl Session<'_> {
                 previous,
                 cancelled,
             } => {
-                let status = self.ops.status(op_id);
+                let status = self.ops.status(op_id).ok().flatten();
                 if status.as_ref().is_some_and(|s| s.finished_ms.is_none()) {
                     return;
                 }
@@ -74,7 +76,13 @@ impl Session<'_> {
         }
         // Poll without waiting for a worker that currently owns the channel.
         let exited = self.managed.active().and_then(|game| {
-            let mut host = game.host.try_lock().ok()?;
+            let mut host = match game.host.try_lock() {
+                Ok(host) => host,
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Some("managed game state poisoned".into());
+                }
+            };
             match host.poll_exit() {
                 Ok(Some(status)) => Some(format!("managed game exited ({status})")),
                 Ok(None) => None,
@@ -95,13 +103,14 @@ impl Session<'_> {
         if let Some(count) = self.spool.cached_losses() {
             self.managed.cached_losses = count;
         }
-        if self
+        if let Some(result) = self
             .managed
             .runtime_poll
             .as_ref()
-            .is_some_and(thread::JoinHandle::is_finished)
+            .and_then(Completion::poll)
         {
-            match self.managed.runtime_poll.take().unwrap().join() {
+            self.managed.runtime_poll = None;
+            match result {
                 Ok((generation, control_gen, Some(paused)))
                     if generation == self.managed.session_gen =>
                 {
@@ -126,30 +135,24 @@ impl Session<'_> {
             let artifacts = game.artifacts.clone();
             let generation = self.managed.session_gen;
             let spool = self.spool.clone();
-            self.managed.runtime_poll = thread::Builder::new()
-                .name("nara-mcp-runtime-status".into())
-                .spawn(move || {
-                    let _artifacts = artifacts;
-                    let paused = host.upgrade().and_then(|host| {
-                        let mut host = host.try_lock().ok()?;
-                        let status = host.poll_status();
-                        let _ = host.drain_events(&spool);
-                        status.ok().map(|value| value.stamp.paused)
-                    });
-                    (generation, control_gen, paused)
-                })
-                .ok();
+            self.managed.runtime_poll = Completion::spawn("nara-mcp-runtime-status", move || {
+                let _artifacts = artifacts;
+                let paused = host.upgrade().and_then(|host| {
+                    let mut host = host.try_lock().ok()?;
+                    let status = host.poll_status();
+                    let _ = host.drain_events(&spool);
+                    status.ok().map(|value| value.stamp.paused)
+                });
+                (generation, control_gen, paused)
+            })
+            .ok();
         }
     }
 
     pub(super) fn editor_status(&mut self) -> Value {
-        if self
-            .managed
-            .editor_poll
-            .as_ref()
-            .is_some_and(thread::JoinHandle::is_finished)
-        {
-            match self.managed.editor_poll.take().unwrap().join() {
+        if let Some(result) = self.managed.editor_poll.as_ref().and_then(Completion::poll) {
+            self.managed.editor_poll = None;
+            match result {
                 Ok(status) => self.managed.editor_status = Some((Instant::now(), status)),
                 Err(_) => self
                     .managed
@@ -168,20 +171,18 @@ impl Session<'_> {
             let options = *self.options;
             let editor_dir = self.editor_ipc_dir.map(Path::to_path_buf);
             let shutdown = Arc::clone(&self.shutdown);
-            self.managed.editor_poll = thread::Builder::new()
-                .name("nara-mcp-editor-status".into())
-                .spawn(move || {
-                    let control = ToolControl::new(&shutdown, TOOL_TIMEOUT);
-                    let status = Tool::Observe.execute(
-                        &project,
-                        &options,
-                        editor_dir.as_deref(),
-                        json!({"view":"status"}),
-                        &control,
-                    );
-                    status.value
-                })
-                .ok();
+            self.managed.editor_poll = Completion::spawn("nara-mcp-editor-status", move || {
+                let control = ToolControl::new(&shutdown, TOOL_TIMEOUT);
+                let status = Tool::Observe.execute(
+                    &project,
+                    &options,
+                    editor_dir.as_deref(),
+                    json!({"view":"status"}),
+                    &control,
+                );
+                status.value
+            })
+            .ok();
         }
         self.managed
             .editor_status
@@ -289,8 +290,11 @@ impl Session<'_> {
             // The guard outlives the process even if stop fails or unwinds.
             let _retirement = retirement;
             let game = game;
-            let result = game.host().stop();
-            let _ = game.host().drain_events(&game.spool);
+            let result = game.host().and_then(|mut host| {
+                let result = host.stop();
+                let _ = host.drain_events(&game.spool);
+                result
+            });
             if let Some(reason) = reason {
                 control.event(EventChannel::Lifecycle, EventLevel::Warning, &reason);
             }

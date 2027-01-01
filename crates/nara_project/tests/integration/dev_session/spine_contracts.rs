@@ -111,10 +111,12 @@ fn background_op_manager_handles_panics_cancel_races_eviction_and_small_pages() 
     let mgr = BackgroundOpManager::new();
 
     // 1. Panic inside a worker settles to Failed instead of hanging Running forever.
-    let panicking = mgr.spawn("panic_op", |_| panic!("synthetic panic"));
+    let panicking = mgr
+        .spawn("panic_op", |_| panic!("synthetic panic"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let settled = loop {
-        let status = mgr.status(&panicking.op_id).unwrap();
+        let status = mgr.status(&panicking.op_id).unwrap().unwrap();
         if status.state != BackgroundOpState::Running {
             break status;
         }
@@ -126,20 +128,22 @@ fn background_op_manager_handles_panics_cancel_races_eviction_and_small_pages() 
     // 2. Late completion after cancel() never overwrites Cancelled with Completed.
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let op = mgr.spawn("cancel_race", move |_cancel| {
-        entered_tx.send(()).unwrap();
-        release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        Ok(json!({ "summary": "would have completed" }))
-    });
+    let op = mgr
+        .spawn("cancel_race", move |_cancel| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(json!({ "summary": "would have completed" }))
+        })
+        .unwrap();
     entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    let (cancelled, changed) = mgr.cancel(&op.op_id).expect("cancel existing op");
+    let (cancelled, changed) = mgr.cancel(&op.op_id).unwrap().expect("cancel existing op");
     assert!(changed);
     assert_eq!(cancelled.state, BackgroundOpState::CancelRequested);
-    assert!(!mgr.cancel(&op.op_id).unwrap().1);
+    assert!(!mgr.cancel(&op.op_id).unwrap().unwrap().1);
     release_tx.send(()).unwrap();
     // Report publication and the terminal state check share the manager lock.
     let deadline = Instant::now() + Duration::from_secs(3);
-    while mgr.status(&op.op_id).unwrap().report_id.is_none() {
+    while mgr.status(&op.op_id).unwrap().unwrap().report_id.is_none() {
         assert!(
             Instant::now() < deadline,
             "cancelled worker did not publish its report"
@@ -147,29 +151,34 @@ fn background_op_manager_handles_panics_cancel_races_eviction_and_small_pages() 
         thread::yield_now();
     }
     assert_eq!(
-        mgr.status(&op.op_id).unwrap().state,
+        mgr.status(&op.op_id).unwrap().unwrap().state,
         BackgroundOpState::Cancelled
     );
 
     // 3. Old completed ops evict cleanly even while the earliest op stays Running.
     let (hold_tx, hold_rx) = mpsc::channel();
-    let long_running = mgr.spawn("pinned_running", move |_| {
-        let _ = hold_rx.recv_timeout(Duration::from_secs(5));
-        Ok(json!({ "summary": "done" }))
-    });
+    let long_running = mgr
+        .spawn("pinned_running", move |_| {
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+            Ok(json!({ "summary": "done" }))
+        })
+        .unwrap();
     for i in 0..80 {
-        let short = mgr.spawn(format!("short-{i}"), |_| Ok(json!({ "ok": true })));
+        let short = mgr
+            .spawn(format!("short-{i}"), |_| Ok(json!({ "ok": true })))
+            .unwrap();
         let wait = Instant::now() + Duration::from_secs(2);
         while mgr
             .status(&short.op_id)
+            .unwrap()
             .is_some_and(|s| s.state == BackgroundOpState::Running)
         {
             assert!(Instant::now() < wait);
             thread::yield_now();
         }
     }
-    assert!(mgr.list_ops().len() <= 64);
-    assert!(mgr.status(&long_running.op_id).is_some());
+    assert!(mgr.list_ops().unwrap().len() <= 64);
+    assert!(mgr.status(&long_running.op_id).unwrap().is_some());
     let _ = hold_tx.send(());
 
     // 4. Revision-pinned pagination honors small max_bytes and rejects bad cursors.

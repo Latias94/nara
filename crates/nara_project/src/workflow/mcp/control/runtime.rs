@@ -108,7 +108,12 @@ pub(super) fn launch(
         extra_env: Vec::new(),
     };
     let deadline = Instant::now() + spec.startup_timeout;
-    let mut host = match DevSession::spawn_supervised(spec, "nara-mcp", || control.stop()) {
+    let mut host = match DevSession::spawn_guarded(
+        spec,
+        "nara-mcp",
+        || control.stop(),
+        Some(Box::new(Arc::clone(&artifacts))),
+    ) {
         Ok(host) => host,
         Err(error) => return session_error(error),
     };
@@ -153,21 +158,25 @@ pub(super) fn pause_game(
     pause: bool,
     cancel: impl Fn() -> bool,
 ) -> (ToolOutput, bool) {
-    let result = game.host().set_pause_cancellable(pause, cancel);
-    match result {
-        Ok(paused) => {
-            game.control_gen += 1;
-            game.paused = paused;
-            (
-                ToolOutput::report(
-                    &json!({ "state": if paused { "paused" } else { "running" } }),
-                    &[],
-                ),
-                false,
-            )
+    let paused = {
+        let mut host = match game.host() {
+            Ok(host) => host,
+            Err(error) => return rpc_error(error, true),
+        };
+        match host.set_pause_cancellable(pause, cancel) {
+            Ok(paused) => paused,
+            Err(error) => return rpc_error(error, host.outcome_unknown()),
         }
-        Err(error) => rpc_error(error, game.host().outcome_unknown()),
-    }
+    };
+    game.control_gen += 1;
+    game.paused = paused;
+    (
+        ToolOutput::report(
+            &json!({ "state": if paused { "paused" } else { "running" } }),
+            &[],
+        ),
+        false,
+    )
 }
 
 pub(in crate::workflow::mcp) fn execute_game_rpc(
@@ -182,7 +191,10 @@ pub(in crate::workflow::mcp) fn execute_game_rpc(
         };
         return pause_game(game, matches!(args.op, SessionOp::Pause), cancel);
     }
-    execute_rpc(&mut game.host(), &game.spool, tool, args, cancel)
+    match game.host() {
+        Ok(mut host) => execute_rpc(&mut host, &game.spool, tool, args, cancel),
+        Err(error) => rpc_error(error, true),
+    }
 }
 
 pub(in crate::workflow::mcp) fn execute_rpc(

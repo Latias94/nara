@@ -2,16 +2,13 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
-    fs,
-    io::{self, Write as _},
+    fs, io,
     path::Path,
     process::ExitCode,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{SyncSender, TrySendError, sync_channel},
+        atomic::{AtomicBool, Ordering},
     },
-    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -27,12 +24,12 @@ use nara_cook::delivery::{
 };
 use nara_cook::{
     baked_scene::DeliveryScene,
-    cargo::{BuildDiagnostic, BuildError, BuildEvent, BuildRequest, build_interruptible},
+    cargo::{BuildError, BuildEvent, BuildRequest, build_interruptible},
     diagnostics::{
         DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, FailureKind,
         collect_build_diagnostics, diagnostics_ok,
     },
-    process::{OutputLine, OutputStream, ProjectTrust},
+    process::{OutputLine, ProjectTrust},
     project::{CargoPackage, ProjectCheckError},
     schema::{
         SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, read_schema_cache,
@@ -57,6 +54,8 @@ use nara_project::workflow::{
 mod args;
 mod check;
 mod clean;
+mod console;
+use console::{DrainStatus, WorkflowConsole};
 mod inspect;
 mod render;
 mod session;
@@ -135,7 +134,7 @@ pub(super) fn run() -> ExitCode {
             .get_or_insert_with(|| Execution::known(false));
     }
     report
-        .emit(&global, &root, &mut io::stdout(), &mut io::stderr())
+        .emit(&global, &root)
         .unwrap_or_else(|_| ExitCode::from(3))
 }
 fn cli_failure(error: &(dyn Error + 'static)) -> (FailureKind, Vec<Diagnostic>) {
@@ -817,166 +816,6 @@ fn watch_interrupt() -> Result<Arc<AtomicBool>, ctrlc::Error> {
     Ok(interrupted)
 }
 
-enum ConsoleEvent {
-    Build(BuildEvent),
-    Game(OutputLine),
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum DrainStatus {
-    #[default]
-    Completed,
-    TimedOut,
-    Interrupted,
-}
-
-struct WorkflowConsole<'a> {
-    status: &'a std::cell::Cell<DrainStatus>,
-    sender: Option<SyncSender<ConsoleEvent>>,
-    omitted: Arc<AtomicUsize>,
-    writer: Option<JoinHandle<()>>,
-}
-
-impl<'a> WorkflowConsole<'a> {
-    fn start(g: &'a Global) -> io::Result<Self> {
-        let quiet = g.quiet;
-        let (sender, receiver) = sync_channel(256);
-        let omitted = Arc::new(AtomicUsize::new(0));
-        let skipped = Arc::clone(&omitted);
-        let writer = thread::Builder::new()
-            .name("nara-console".into())
-            .spawn(move || {
-                for event in receiver {
-                    if quiet {
-                        continue;
-                    }
-                    match event {
-                        ConsoleEvent::Build(event) => build_event(event),
-                        ConsoleEvent::Game(line) => game_output(line),
-                    }
-                }
-                let skipped = skipped.load(Ordering::Relaxed);
-                if skipped != 0 {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "omitted {skipped} buffered log entries"
-                    );
-                }
-            })?;
-        Ok(Self {
-            status: &g.console_drain,
-            sender: Some(sender),
-            omitted,
-            writer: Some(writer),
-        })
-    }
-
-    fn build(&self, event: BuildEvent) {
-        self.send(ConsoleEvent::Build(event));
-    }
-
-    fn game(&self, line: OutputLine) {
-        self.send(ConsoleEvent::Game(line));
-    }
-
-    fn stderr(&self, mut line: OutputLine) {
-        line.stream = OutputStream::Stderr;
-        self.game(line);
-    }
-
-    fn send(&self, event: ConsoleEvent) {
-        if let Some(sender) = &self.sender
-            && matches!(sender.try_send(event), Err(TrySendError::Full(_)))
-        {
-            self.omitted.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    fn finish(mut self, interrupted: &AtomicBool) -> DrainStatus {
-        self.drain(Some(interrupted))
-    }
-
-    fn drain(&mut self, interrupted: Option<&AtomicBool>) -> DrainStatus {
-        drop(self.sender.take());
-        let Some(writer) = self.writer.take() else {
-            return self.status.get();
-        };
-        let status = Self::wait_writer(writer, interrupted);
-        // Early errors (including spawn failures) drain through Drop.
-        self.status.set(status);
-        status
-    }
-
-    fn wait_writer(writer: JoinHandle<()>, interrupted: Option<&AtomicBool>) -> DrainStatus {
-        // A full stderr pipe can block a write forever. Only join a completed writer.
-        let deadline = std::time::Instant::now() + Duration::from_millis(150);
-        while !writer.is_finished() {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return DrainStatus::Interrupted;
-            }
-            if remaining.is_zero() {
-                return DrainStatus::TimedOut;
-            }
-            thread::sleep(remaining.min(Duration::from_millis(5)));
-        }
-        let _ = writer.join();
-        DrainStatus::Completed
-    }
-}
-
-impl Drop for WorkflowConsole<'_> {
-    fn drop(&mut self) {
-        self.drain(None);
-    }
-}
-
-fn build_event(event: BuildEvent) {
-    let mut stderr = io::stderr().lock();
-    match event {
-        BuildEvent::Output(line) => {
-            let _ = writeln!(stderr, "{}", line.text);
-        }
-        BuildEvent::Diagnostic { diagnostic, .. } => {
-            let _ = write_diagnostic(&mut stderr, &diagnostic);
-        }
-    }
-}
-
-fn write_diagnostic(output: &mut impl io::Write, diagnostic: &BuildDiagnostic) -> io::Result<()> {
-    if let Some(rendered) = &diagnostic.rendered {
-        return writeln!(output, "{}", rendered.trim_end_matches(['\r', '\n']));
-    }
-    let structured = diagnostic.diagnostic();
-    if let Some(location) = structured.location {
-        write!(output, "{}:", location.path.display())?;
-        if let Some((line, column)) = location.line_column {
-            write!(output, "{line}:{column}:")?;
-        }
-        write!(output, " ")?;
-    }
-    write!(output, "{}", diagnostic.level)?;
-    if let Some(code) = structured.code {
-        write!(output, "[{code}]")?;
-    }
-    writeln!(output, ": {}", structured.message)?;
-    for child in &diagnostic.children {
-        write_diagnostic(output, child)?;
-    }
-    Ok(())
-}
-
-fn game_output(line: OutputLine) {
-    match line.stream {
-        OutputStream::Stdout => {
-            let _ = writeln!(io::stdout().lock(), "{}", line.text);
-        }
-        OutputStream::Stderr => {
-            let _ = writeln!(io::stderr().lock(), "{}", line.text);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,7 +881,7 @@ mod tests {
         let mut stdout = Vec::new();
         let code = delivery_report(Ok(report), vec![])
             .unwrap()
-            .emit(&global, Path::new("."), &mut stdout, &mut Vec::new())
+            .render(&global, Path::new("."), &mut stdout, &mut Vec::new())
             .unwrap();
         assert_eq!(code, ExitCode::from(3));
         let data: Value = serde_json::from_slice(&stdout).unwrap();
@@ -1060,7 +899,7 @@ mod tests {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = delivery_report(Ok(report), vec![])
             .unwrap()
-            .emit(&Global::default(), Path::new("."), &mut stdout, &mut stderr)
+            .render(&Global::default(), Path::new("."), &mut stdout, &mut stderr)
             .unwrap();
         assert_eq!(code, ExitCode::from(1));
         assert!(String::from_utf8(stderr).unwrap().contains("asset invalid"));
@@ -1074,59 +913,6 @@ mod tests {
         assert_eq!(
             MAX_FRET_DOCUMENT_BYTES,
             nara_asset::fret::MAX_FRET_DOCUMENT_BYTES
-        );
-    }
-
-    #[test]
-    fn console_closes_and_joins_its_writer_during_unwind() {
-        let completed = Arc::new(AtomicBool::new(false));
-        let result = std::panic::catch_unwind(|| {
-            let (sender, receiver) = sync_channel::<ConsoleEvent>(1);
-            let worker_completed = completed.clone();
-            let _console = WorkflowConsole {
-                status: &Default::default(),
-                sender: Some(sender),
-                omitted: Arc::default(),
-                writer: Some(thread::spawn(move || {
-                    assert!(receiver.recv().is_err());
-                    worker_completed.store(true, Ordering::Relaxed);
-                })),
-            };
-            panic!("unexpected workflow failure");
-        });
-        assert!(result.is_err());
-        assert!(completed.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn fallback_preserves_cargo_levels_positions_and_rendered_children() {
-        let diagnostic = serde_json::from_value(serde_json::json!({
-            "level": "failure-note",
-            "code": { "code": "E0001" },
-            "message": "the build failed",
-            "rendered": null,
-            "spans": [{
-                "file_name": "game.rs",
-                "line_start": 2,
-                "line_end": 2,
-                "column_start": 3,
-                "column_end": 3,
-                "is_primary": true
-            }],
-            "children": [{
-                "level": "help",
-                "message": "original help",
-                "rendered": "rendered help\r\n",
-                "spans": [],
-                "children": []
-            }]
-        }))
-        .unwrap();
-        let mut output = Vec::new();
-        write_diagnostic(&mut output, &diagnostic).unwrap();
-        assert_eq!(
-            output,
-            b"game.rs:2:3: failure-note[E0001]: the build failed\nrendered help\n"
         );
     }
 }

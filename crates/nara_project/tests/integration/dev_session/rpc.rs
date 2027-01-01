@@ -16,6 +16,10 @@ fn rpc_guest() {
     if env::var_os("NARA_RPC_PEER").is_none() {
         return;
     }
+    let stall = std::fs::File::open("stall.lock").ok();
+    if let Some(lock) = &stall {
+        lock.lock().unwrap();
+    }
     let peer = DevChannelClient::connect_from_env().unwrap().unwrap();
     let ready = SessionReadiness {
         simulation_ready: true,
@@ -26,6 +30,13 @@ fn rpc_guest() {
     sender
         .send_frame(Event::Readiness(ready).into_frame(0))
         .unwrap();
+    if stall.is_some() {
+        peer.flush(Duration::from_secs(1)).unwrap();
+        // Ignore channel closure and termination requests. Only containment can
+        // release our file lock before the watchdog expires.
+        thread::park_timeout(Duration::from_secs(30));
+        return;
+    }
     let event = |tick| {
         wire::encode_event(&serde_json::from_value(json!({"channel":"runtime","level":"info","message":"progress","fixed_tick":tick,"session_epoch":7})).unwrap()).unwrap()
     };
@@ -308,6 +319,21 @@ fn spawn_guest(tmp: &tempfile::TempDir) -> DevSession {
         extra_env: vec![("NARA_RPC_PEER".into(), "1".into())],
     })
     .unwrap()
+}
+
+#[test]
+fn dropping_a_session_reaps_an_unresponsive_game() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = std::fs::File::create(tmp.path().join("stall.lock")).unwrap();
+    let session = spawn_guest(&tmp);
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let start = std::time::Instant::now();
+    drop(session);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    lock.try_lock().expect("game survived session drop");
 }
 
 #[test]

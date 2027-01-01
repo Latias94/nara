@@ -1,5 +1,57 @@
 use super::*;
 
+impl Schedule {
+    // Permits stay charged in the scheduler, bounding ingress even under backpressure.
+    pub(super) fn ingest(
+        &mut self,
+        receive: &mpsc::Receiver<IncomingCall>,
+        deadline: &mut Option<Instant>,
+    ) {
+        loop {
+            match receive.try_recv() {
+                Ok(item) => self.waiting.push_back(item),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_TIMEOUT);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn respond(
+        &mut self,
+        reply: &mpsc::SyncSender<Reply>,
+        bytes: Vec<u8>,
+        receive: &mpsc::Receiver<IncomingCall>,
+        shutdown: &AtomicBool,
+        deadline: &mut Option<Instant>,
+    ) -> io::Result<()> {
+        let mut pending = Reply::Encoded(bytes);
+        loop {
+            if shutdown.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match reply.try_send(pending) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Err(mpsc::TrySendError::Full(value)) => pending = value,
+            }
+            self.ingest(receive, deadline);
+            // Leave half the EOF budget for cancellation and process retirement
+            // when the peer has stopped consuming replies altogether.
+            if deadline.is_some_and(|end| {
+                end.saturating_duration_since(Instant::now()) <= SHUTDOWN_TIMEOUT / 2
+            }) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 impl Session<'_> {
     pub(super) fn dispatch(
         &mut self,
@@ -15,42 +67,17 @@ impl Session<'_> {
             // Completed background launches and RPCs must release their previous
             // owner even if the client keeps stdin open without sending another call.
             self.poll_handover();
-            if let Some(job) = active.as_ref()
-                && job.handle.is_finished()
-            {
-                match job.done.try_recv() {
-                    Ok(finished) => {
-                        let job = active.take().unwrap();
-                        job.handle
-                            .join()
-                            .map_err(|_| io::Error::other("MCP worker panicked"))?;
-                        let mut bytes = vec![];
-                        self.complete_in_flight(job.meta, finished, &mut bytes)?;
-                        if reply.send(Reply::Encoded(bytes)).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        return Err(io::Error::other("MCP worker exited without replying"));
-                    }
-                    Err(mpsc::TryRecvError::Empty) => (),
-                }
+            if let Some(result) = active.as_ref().and_then(|job| job.done.poll()) {
+                let job = active.take().unwrap();
+                let mut bytes = vec![];
+                self.complete_in_flight(job.meta, result?, &mut bytes)?;
+                queue.respond(reply, bytes, &receive, &shutdown, drain_deadline)?;
+                continue;
             }
-            // Permits remain charged in the scheduler, so draining ingress is bounded.
-            loop {
-                match receive.try_recv() {
-                    Ok(item) => queue.waiting.push_back(item),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        drain_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_TIMEOUT);
-                        break;
-                    }
-                }
-            }
+            queue.ingest(&receive, drain_deadline);
             if drain_deadline.is_some_and(|end| Instant::now() >= end) {
                 let reject = |id| {
-                    let _ = reply.send(Reply::Rejected(
+                    let _ = reply.try_send(Reply::Rejected(
                         id,
                         RpcError::new(RpcCode::Server, "MCP request cancelled at shutdown"),
                     ));
@@ -101,8 +128,8 @@ impl Session<'_> {
                 Err(error) => rpc::send_error(&mut bytes, &Value::Null, error)?,
             }
             self.permit = None;
-            if !bytes.is_empty() && reply.send(Reply::Encoded(bytes)).is_err() {
-                break;
+            if !bytes.is_empty() {
+                queue.respond(reply, bytes, &receive, &shutdown, drain_deadline)?;
             }
         }
         Ok(())
@@ -142,7 +169,6 @@ impl Session<'_> {
                 let _ = tools::take(&mut parsed.arguments, "async");
                 let cancel_flag = Arc::clone(cancelled);
                 let shutdown_flag = Arc::clone(shutdown);
-                let (tx, rx) = mpsc::sync_channel(1);
                 let mut meta = InFlightMeta {
                     causal,
                     perf: parsed.tool == Tool::Observe && parsed.arguments["view"] == "perf",
@@ -152,7 +178,7 @@ impl Session<'_> {
                     fingerprint: None,
                     channel: None,
                 };
-                let handle = if managed {
+                let done = if managed {
                     let Some((mut game, generation)) = self.take_active_game(cancelled) else {
                         let result = self.unavailable();
                         self.record_outcome(parsed.tool, &parsed.arguments, &result);
@@ -160,24 +186,14 @@ impl Session<'_> {
                         return Ok(None);
                     };
                     meta.channel = event_channel(tool, &parsed.arguments);
-                    thread::Builder::new()
-                        .name(tool.name().into())
-                        .spawn(move || {
-                            let (out, dead) = control::execute_game_rpc(
-                                &mut game,
-                                tool,
-                                &parsed.arguments,
-                                || {
-                                    cancel_flag.load(Ordering::Acquire)
-                                        || shutdown_flag.load(Ordering::Acquire)
-                                },
-                            );
-                            let _ = tx.send(InFlightResult::Game(
-                                out,
-                                generation,
-                                (!dead).then(|| Box::new(game)),
-                            ));
-                        })?
+                    super::super::Completion::spawn(tool.name(), move || {
+                        let (out, dead) =
+                            control::execute_game_rpc(&mut game, tool, &parsed.arguments, || {
+                                cancel_flag.load(Ordering::Acquire)
+                                    || shutdown_flag.load(Ordering::Acquire)
+                            });
+                        InFlightResult::Game(out, generation, (!dead).then(|| Box::new(game)))
+                    })?
                 } else {
                     let fingerprint = match self.check_cooldown(tool, &parsed.arguments) {
                         Ok(key) => key,
@@ -199,30 +215,26 @@ impl Session<'_> {
                         && parsed.arguments.get("proposal_id").is_none())
                     .then(|| std::mem::take(&mut self.edits));
                     let args = parsed.arguments;
-                    thread::Builder::new()
-                        .name("nara-mcp-tool".into())
-                        .spawn(move || {
-                            let mut tc = ToolControl::new(&cancel_flag, TOOL_TIMEOUT);
-                            tc.shutdown = Some(&shutdown_flag);
-                            tc.events = Some(&spool);
-                            if let Some(mut edits) = transaction.take() {
-                                let out = tc.stop_before_tool(tool).unwrap_or_else(|| {
-                                    edits.execute(&project, editor_dir.as_deref(), args)
-                                });
-                                let _ = tx.send(InFlightResult::Edit(out, edits));
-                                return;
-                            }
-                            let out =
-                                tool.execute(&project, &options, editor_dir.as_deref(), args, &tc);
-                            let _ = tx.send(InFlightResult::Tool(out));
-                        })?
+                    super::super::Completion::spawn("nara-mcp-tool", move || {
+                        let mut tc = ToolControl::new(&cancel_flag, TOOL_TIMEOUT);
+                        tc.shutdown = Some(&shutdown_flag);
+                        tc.events = Some(&spool);
+                        if let Some(mut edits) = transaction.take() {
+                            let out = tc.stop_before_tool(tool).unwrap_or_else(|| {
+                                edits.execute(&project, editor_dir.as_deref(), args)
+                            });
+                            return InFlightResult::Edit(out, edits);
+                        }
+                        let out =
+                            tool.execute(&project, &options, editor_dir.as_deref(), args, &tc);
+                        InFlightResult::Tool(out)
+                    })?
                 };
                 return Ok(Some(InFlightCall {
                     _permit: self.permit.clone(),
                     meta,
                     cancelled: cancelled.clone(),
-                    done: rx,
-                    handle,
+                    done,
                 }));
             }
         }

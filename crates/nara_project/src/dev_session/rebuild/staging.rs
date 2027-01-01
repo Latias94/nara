@@ -45,6 +45,7 @@ impl CleanupGuard {
         Ok(Some(Self { _file: file }))
     }
 
+    #[cfg(feature = "replay")]
     pub(crate) fn for_state_child(child: &Path) -> io::Result<Self> {
         Self::lock_parent(child, &|| false)
     }
