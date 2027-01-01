@@ -1010,17 +1010,49 @@ fn degenerate_colliders_are_diagnosed_before_cook() {
             SceneComponent::known(schema.version(), value),
         );
         assert!(row.typed::<ColliderSource>().is_err());
-        row.set(&Collider3dSource {
-            shape: if i == 0 { "convex_hull" } else { "trimesh" }.into(),
-            vertices: vec![Vec3::ZERO; 4],
-            indices: nara_reflect::PackedU32(vec![0, 0, 0]),
-            ..Default::default()
-        })
-        .unwrap();
+        let schema3d = Collider3dSource::type_schema().unwrap();
+        let mut value3d = Collider3dSource::default().encode_component().unwrap();
+        value3d
+            .set_path(
+                &"shape".parse().unwrap(),
+                String::from(if i == 0 { "convex_hull" } else { "trimesh" })
+                    .encode()
+                    .unwrap(),
+            )
+            .unwrap();
+        value3d
+            .set_path(
+                &"vertices".parse().unwrap(),
+                vec![Vec3::ZERO; 4].encode().unwrap(),
+            )
+            .unwrap();
+        value3d
+            .set_path(
+                &"indices".parse().unwrap(),
+                nara_reflect::PackedU32(vec![0, 0, 0]).encode().unwrap(),
+            )
+            .unwrap();
+        row.components.insert(
+            schema3d.id().clone(),
+            SceneComponent::known(schema3d.version(), value3d),
+        );
+        if i == 0 {
+            assert!(row.typed::<Collider3dSource>().is_err());
+        }
         scene.entities.push(row);
     }
     let model = InspectorModel::new(&scene, &[entity(1), entity(2)], &registry);
     assert_eq!(model.cook_diagnostics.len(), 4);
+    assert!(
+        model
+            .cook_diagnostics
+            .iter()
+            .any(|d| d.message.contains("non-coplanar vertices for convex_hull"))
+    );
+    assert!(model.cook_diagnostics.iter().any(|d| {
+        d.message
+            .contains("non-degenerate triangle indices for trimesh")
+    }));
 }
 
 #[test]

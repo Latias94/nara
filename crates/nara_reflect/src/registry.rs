@@ -347,28 +347,11 @@ fn validate_field(
             reason,
         }
     })?;
-    if !field.choices().is_empty() {
-        let mut seen = BTreeSet::new();
-        let mut shape = field.shape();
-        if let ComponentValueShape::Optional { value } = shape {
-            shape = value;
-        }
-        if !matches!(
-            shape,
-            ComponentValueShape::Scalar {
-                kind: ComponentValueKind::String,
-                ..
-            }
-        ) || field
-            .choices()
-            .iter()
-            .any(|choice| choice.trim().is_empty() || !seen.insert(choice))
-        {
-            return Err(ComponentRegistryError::InvalidFieldChoices {
-                component_id: schema.id.clone(),
-                field_id: field.id.clone(),
-            });
-        }
+    if !crate::schema::valid_string_choices(field.shape(), field.choices()) {
+        return Err(ComponentRegistryError::InvalidFieldChoices {
+            component_id: schema.id.clone(),
+            field_id: field.id.clone(),
+        });
     }
     if let Some(step) = field.step()
         && (step <= 0.0
@@ -476,6 +459,24 @@ fn validate_value(
     value: ComponentValueRef<'_>,
     require_all_fields: bool,
 ) -> Result<(), ComponentCodecError> {
+    validate_structure(schema, paths, value, require_all_fields)?;
+    validate_semantics(schema, value)
+}
+
+#[doc(hidden)]
+pub fn validate_component_structure<'a>(
+    schema: &ComponentSchema,
+    value: impl Into<ComponentValueRef<'a>>,
+) -> Result<(), ComponentCodecError> {
+    validate_structure(schema, &sorted_paths(schema), value.into(), false)
+}
+
+fn validate_structure(
+    schema: &ComponentSchema,
+    paths: &[&ComponentFieldPath],
+    value: ComponentValueRef<'_>,
+    require_all_fields: bool,
+) -> Result<(), ComponentCodecError> {
     for field in &schema.fields {
         match value.get_path(&field.path) {
             Ok(value) => field.validate_value(value).map_err(|error| {
@@ -505,6 +506,13 @@ fn validate_value(
     if !(paths.is_empty() && value.as_map().is_some_and(|fields| fields.is_empty())) {
         validate_coverage(paths, value, &mut Vec::new())?;
     }
+    Ok(())
+}
+
+pub(crate) fn validate_semantics(
+    schema: &ComponentSchema,
+    value: ComponentValueRef<'_>,
+) -> Result<(), ComponentCodecError> {
     if let Some(validate) = schema.value_validator {
         validate(schema, value)?;
     }

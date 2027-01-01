@@ -1,12 +1,12 @@
-use nara_app::{App, FixedTime};
+use nara_app::{App, CoreStage, FixedSimSet, FixedTime};
 use nara_core::{Quat, Vec3};
-use nara_ecs::{ChildOf, Disabled, Entity};
+use nara_ecs::{ChildOf, Disabled, Entity, IntoScheduleConfigs, World};
 use nara_gridmap_3d::{GridBlockShape::*, GridCellCoord as P, GridChunkCoord as C, *};
 use nara_gridmap_3d_bridge::{GridMap3dPlugins, physics::*};
 use nara_physics3d::{
     CharacterConfig3d, CharacterController3d, CharacterMotor3d, CharacterState3d, Collider3d,
-    CompoundCollider3d, Physics3dPlugin, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
-    RigidBody3d, Velocity3d,
+    CompoundCollider3d, Physics3dPlugin, Physics3dSet, PhysicsPose3d, PhysicsQueryFilter3d,
+    PhysicsWorld3d, RigidBody3d, Velocity3d,
 };
 use nara_scene::spatial::Transform;
 
@@ -57,7 +57,7 @@ fn physics(app: &App) -> &PhysicsWorld3d {
 }
 
 #[test]
-fn motor_sees_previous_commit_until_the_next_tick() {
+fn edits_after_the_sweep_reach_the_body_step_and_next_motor_tick() {
     let (mut app, owner) = setup(grid(Vec3::ONE, &[Solid]));
     let actor = app
         .world_mut()
@@ -88,18 +88,23 @@ fn motor_sees_previous_commit_until_the_next_tick() {
             .unwrap()
             .map(|hit| hit.entity)
     };
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &mut World| {
+            if world.resource::<FixedTime>().tick() == 2 {
+                let mut map = world.get_mut::<GridMap3d>(owner).unwrap();
+                GridMap3dPatch::new()
+                    .set_cell(&map, P::default(), value(1))
+                    .unwrap()
+                    .apply(&mut map)
+                    .unwrap();
+            }
+        })
+        .after(Physics3dSet::DriveCharacters)
+        .in_set(FixedSimSet::CharacterMotor),
+    )
+    .unwrap();
     step(&mut app);
-    assert_eq!(query(&app), None);
-    let mut map = app
-        .world_mut()
-        .unwrap()
-        .get_mut::<GridMap3d>(owner)
-        .unwrap();
-    GridMap3dPatch::new()
-        .set_cell(&map, P::default(), value(1))
-        .unwrap()
-        .apply(&mut map)
-        .unwrap();
     assert_eq!(query(&app), None);
     step(&mut app);
     let child = slot(&app, owner, 0);
@@ -704,13 +709,116 @@ fn explicit_backend_selection_builds_the_committed_hulls() {
 
 #[test]
 fn first_motor_sweep_hits_initial_terrain() {
+    first_sweep(1, false);
+}
+
+#[test]
+fn tick_one_preserves_registered_scene_bodies_and_sensors() {
+    first_sweep(1, true);
+}
+
+#[test]
+fn tick_five_spawn_supports_the_motor_without_stepping_live_actors() {
+    first_sweep(5, false);
+}
+
+fn first_sweep(tick: u64, preloaded: bool) {
     let mut map = grid(Vec3::ONE, &[Solid]);
     GridMap3dPatch::new()
         .fill_box(&map, P::default(), P::new(2, 0, 2), value(1))
         .unwrap()
         .apply(&mut map)
         .unwrap();
-    let (mut app, owner) = setup(map);
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    app.add_plugins(GridMap3dPlugins).unwrap();
+    let world = app.world_mut().unwrap();
+    let wall = world
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(6., 1., 0.),
+        ))
+        .id();
+    let ball = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(9., 1., 0.),
+        ))
+        .id();
+    let sensor = world
+        .spawn((
+            nara_physics3d::Sensor3d,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(12., 1., 0.),
+        ))
+        .id();
+    let owner = world.spawn_empty().id();
+    let mut terrain = Some(map);
+    let mut priming = preloaded;
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &mut World| {
+            if std::mem::take(&mut priming) {
+                return;
+            }
+            if world.resource::<FixedTime>().tick() == tick {
+                world.entity_mut(owner).insert(terrain.take().unwrap());
+            }
+        })
+        .in_set(FixedSimSet::GameplayIntent),
+    )
+    .unwrap();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &World| {
+            if world.resource::<FixedTime>().tick() != tick
+                || world.get::<GridMap3d>(owner).is_none()
+            {
+                return;
+            }
+            let physics = world.resource::<PhysicsWorld3d>();
+            let trace = |x, z| {
+                physics
+                    .cast_ray(
+                        Vec3::new(x, 4., z),
+                        Vec3::NEG_Y,
+                        6.,
+                        PhysicsQueryFilter3d::default(),
+                    )
+                    .unwrap()
+                    .map(|hit| hit.entity)
+            };
+            assert_eq!(trace(6., 0.), Some(wall));
+            assert_eq!(
+                trace(1.5, 1.5),
+                world
+                    .get::<GridMapColliders3d>(owner)
+                    .unwrap()
+                    .entity(key(0))
+            );
+            assert!(physics.colliders().any(|c| c.entity == sensor && c.sensor));
+            if preloaded || tick > 1 {
+                assert_eq!(trace(9., 0.), Some(ball));
+                assert_eq!(
+                    physics.body_pose(ball).unwrap().translation,
+                    world.get::<Transform>(ball).unwrap().translation
+                );
+            }
+        })
+        .in_set(Physics3dSet::DriveCharacters),
+    )
+    .unwrap();
+    if preloaded {
+        // Start a new fixed timeline with the registered scene still live.
+        let start = app.capture_fixed_clock().unwrap();
+        step(&mut app);
+        app.restore_fixed_clock(start).unwrap();
+    }
+    for _ in 1..tick {
+        step(&mut app);
+    }
     let actor = app
         .world_mut()
         .unwrap()
@@ -902,4 +1010,209 @@ fn physics_checkpoint_rejects_horizontal_rebase() {
 #[test]
 fn physics_checkpoint_rejects_vertical_rebase() {
     reject_physics_rebase(Vec3::Y * 64.);
+}
+
+#[test]
+fn capture_without_fixed_time_returns_a_typed_error() {
+    assert!(matches!(
+        GridMapColliderCheckpoint3d::try_capture(&World::new()),
+        Err(GridColliderError3d::MissingFixedTime)
+    ));
+}
+
+#[test]
+fn pre_sweep_edits_update_and_withdraw_the_same_slot() {
+    let (mut app, owner) = setup(grid(Vec3::ONE, &[Solid]));
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &World| {
+            let tick = world.resource::<FixedTime>().tick();
+            let physics = world.resource::<PhysicsWorld3d>();
+            let hit = physics
+                .cast_ray(
+                    Vec3::new(0.5, 5., 0.5),
+                    Vec3::NEG_Y,
+                    6.,
+                    PhysicsQueryFilter3d::default(),
+                )
+                .unwrap();
+            if tick == 1 || tick == 4 {
+                assert!(hit.is_none());
+            } else {
+                let hit = hit.unwrap();
+                assert_eq!(
+                    hit.entity,
+                    world
+                        .get::<GridMapColliders3d>(owner)
+                        .unwrap()
+                        .entity(key(0))
+                        .unwrap()
+                );
+                assert!((hit.point.y - (tick - 1) as f32).abs() < 1e-4);
+            }
+        })
+        .in_set(Physics3dSet::DriveCharacters),
+    )
+    .unwrap();
+    step(&mut app);
+    for y in 0..2 {
+        let mut map = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GridMap3d>(owner)
+            .unwrap();
+        GridMap3dPatch::new()
+            .set_cell(&map, P::new(0, y, 0), value(1))
+            .unwrap()
+            .apply(&mut map)
+            .unwrap();
+        step(&mut app);
+    }
+    app.world_mut().unwrap().entity_mut(owner).insert(Disabled);
+    step(&mut app);
+}
+
+#[test]
+fn owner_despawn_survives_a_render_frame_without_a_fixed_step() {
+    let mut map = grid(Vec3::ONE, &[Solid]);
+    GridMap3dPatch::new()
+        .set_cell(&map, P::default(), value(1))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let (mut app, owner) = setup(map);
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (|world: &World| {
+            let first_tick = world.resource::<FixedTime>().tick() == 1;
+            for x in [0.5, 16.5] {
+                let hit = world
+                    .resource::<PhysicsWorld3d>()
+                    .cast_ray(Vec3::new(x, 2., 0.5), Vec3::NEG_Y, 3., Default::default())
+                    .unwrap();
+                assert_eq!(hit.is_some(), first_tick && x == 0.5);
+            }
+        })
+        .in_set(Physics3dSet::DriveCharacters),
+    )
+    .unwrap();
+    // A second slot is first published by the late pass, after the sweep.
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &mut World| {
+            if world.resource::<FixedTime>().tick() == 1 {
+                let mut map = world.get_mut::<GridMap3d>(owner).unwrap();
+                GridMap3dPatch::new()
+                    .set_cell(&map, P::new(16, 0, 0), value(1))
+                    .unwrap()
+                    .apply(&mut map)
+                    .unwrap();
+            }
+        })
+        .in_set(FixedSimSet::CharacterMotor)
+        .after(Physics3dSet::DriveCharacters),
+    )
+    .unwrap();
+    step(&mut app);
+    assert!(physics(&app).body_pose(slot(&app, owner, 1)).is_some());
+    app.world_mut().unwrap().despawn(owner);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    app.world_mut().unwrap().clear_trackers();
+    assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
+    step(&mut app);
+}
+
+#[test]
+fn early_slot_physics_rejection_survives_the_late_pass_until_the_next_clean_tick() {
+    let mut map = grid(Vec3::ONE, &[Solid]);
+    GridMap3dPatch::new()
+        .set_cell(&map, P::default(), value(1))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let (mut app, owner) = setup(map);
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &mut World| {
+            if world.resource::<FixedTime>().tick() == 2 {
+                let child = world
+                    .get::<GridMapColliders3d>(owner)
+                    .unwrap()
+                    .entity(key(0))
+                    .unwrap();
+                assert!(matches!(
+                    world.resource::<GridColliderDiagnostics3d>().rejected,
+                    Some((id, GridColliderError3d::Physics(_))) if id == child
+                ));
+                world.entity_mut(child).remove::<Collider3d>();
+            }
+        })
+        .in_set(FixedSimSet::CharacterMotor)
+        .after(Physics3dSet::DriveCharacters),
+    )
+    .unwrap();
+    step(&mut app);
+    let child = slot(&app, owner, 0);
+    // A primitive conflicts with the generated compound. Repair it after the early pass.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(child)
+        .insert(Collider3d::sphere(1.));
+    app.step_fixed(STEP).unwrap();
+    assert!(matches!(
+        app.world().resource::<GridColliderDiagnostics3d>().rejected,
+        Some((id, GridColliderError3d::Physics(nara_physics3d::PhysicsError3d::ConflictingColliders))) if id == child
+    ));
+    assert_eq!(physics(&app).body_error(child), None);
+    step(&mut app);
+}
+
+#[test]
+fn replacing_slot_state_and_custom_disabling_do_not_leave_orphan_bodies() {
+    #[derive(nara_ecs::Component)]
+    struct Suspended;
+    let mut map = grid(Vec3::ONE, &[Solid]);
+    GridMap3dPatch::new()
+        .set_cell(&map, P::default(), value(1))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let (mut app, owner) = setup(map);
+    app.world_mut()
+        .unwrap()
+        .register_disabling_component::<Suspended>();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &World| {
+            let hits = world
+                .resource::<PhysicsWorld3d>()
+                .colliders_at_point(Vec3::splat(0.5), Default::default())
+                .unwrap();
+            if world.get::<Suspended>(owner).is_some() {
+                assert!(hits.is_empty());
+            } else {
+                let state = world.get::<GridMapColliders3d>(owner).unwrap();
+                assert_eq!(hits, [state.entity(key(0)).unwrap()]);
+            }
+        })
+        .in_set(Physics3dSet::DriveCharacters),
+    )
+    .unwrap();
+    step(&mut app);
+    let first = slot(&app, owner, 0);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<GridMapColliders3d>();
+    step(&mut app);
+    assert!(app.world().get_entity(first).is_err());
+    let replacement = slot(&app, owner, 0);
+    app.world_mut().unwrap().entity_mut(owner).insert(Suspended);
+    step(&mut app);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<Suspended>();
+    step(&mut app);
+    assert_eq!(slot(&app, owner, 0), replacement);
 }

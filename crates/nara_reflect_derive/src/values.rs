@@ -191,7 +191,7 @@ pub(super) fn expand_root_component(
         #implementation
 
         impl #support::Schema for #name {
-            const COMPONENT_ID: &'static str = #id;
+            const COMPONENT_ID: &'static ::core::primitive::str = #id;
 
             fn type_schema() -> ::core::result::Result<#support::TypeSchema, #support::ComponentCodecError> {
                 let field = #support::ComponentFieldSchema::required(
@@ -217,7 +217,7 @@ pub(super) fn expand_root_component(
                 input: #support::ComponentValueRef<'_>,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                 #support::validate_component_value(
-                    <Self as #support::Schema>::cached_type_schema()?.as_ref(), input,
+                    &*<Self as #support::Schema>::cached_type_schema()?, input,
                 )?;
                 let value = <#codec as #support::SchemaValue>::decode(input, "value")?;
                 ::core::result::Result::Ok(#wrap)
@@ -226,7 +226,7 @@ pub(super) fn expand_root_component(
             fn encode_component(&self) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
                 let value = #support::encode_persistent_field(#receiver)?;
                 #support::validate_component_value(
-                    <Self as #support::Schema>::cached_type_schema()?.as_ref(), &value,
+                    &*<Self as #support::Schema>::cached_type_schema()?, &value,
                 )?;
                 ::core::result::Result::Ok(value)
             }
@@ -244,7 +244,7 @@ pub(super) fn expand_root_component(
                 #support::update_schema_field(#receiver_mut, path, value, &schema.fields()[0])
             }
 
-            const NATIVE_TRANSACTION_FIELDS: bool = true;
+            const NATIVE_TRANSACTION_FIELDS: ::core::primitive::bool = true;
 
             fn prepare_field_write(
                 &self,
@@ -264,14 +264,14 @@ pub(super) fn expand_root_component(
 
             #support::__schema_postcard_methods! {
                 #defaults
-                fn encode_postcard_with_limits(&self, limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
+                fn encode_postcard_with_limits(&self, limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u8>, #support::ComponentCodecError> {
                     let mut bytes = ::std::vec::Vec::new();
                     let mut budget = #support::PostcardElementBudget::with_limit(limits.max_elements);
                     #support::write_postcard_field_with_budget(&mut bytes, #receiver, "<root>", &mut budget)?;
                     ::core::result::Result::Ok(bytes)
                 }
 
-                fn decode_postcard_with_limits(mut bytes: &[u8], limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+                fn decode_postcard_with_limits(mut bytes: &[::core::primitive::u8], limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                     let mut budget = #support::PostcardElementBudget::with_limit(limits.max_elements);
                     let value: #codec = #support::read_postcard_field_with_budget(&mut bytes, "<root>", &mut budget)?;
                     #support::finish_postcard(bytes)?;
@@ -295,6 +295,7 @@ fn newtype_field(data: Data, label: &str) -> Result<Field> {
         && fields.unnamed.len() == 1
     {
         let field = fields.unnamed.pop().expect("one tuple field").into_value();
+        reject_cfg_attrs(&field.attrs)?;
         if let Some(attribute) = field
             .attrs
             .iter()
@@ -340,6 +341,7 @@ fn value_impl(
                 .variants
                 .into_iter()
                 .map(|variant| {
+                    reject_cfg_attrs(&variant.attrs)?;
                     let discriminant = discriminant(&variant)?;
                     let value = discriminant.base10_parse::<u16>().map_err(|_| {
                         Error::new(
@@ -384,20 +386,20 @@ fn value_impl(
     let decoders = cases.iter().map(|case| case.decode(support));
     let decode = if tagged {
         quote! {
-            let #support::ComponentValueShape::Enum { variants } = shape else { unreachable!() };
-            let (tag, payload) = value.as_map().and_then(|values| values.iter().next())
+            let #support::ComponentValueShape::Enum { variants } = shape else { ::core::unreachable!() };
+            let (tag, payload) = value.as_map().and_then(|values| ::core::iter::Iterator::next(&mut values.iter()))
                 .ok_or_else(|| #support::ComponentCodecError::invalid_field(_field, "an externally tagged enum"))?;
-            let variant = variants.iter().find(|variant| variant.name == tag)
+            let variant = ::core::iter::Iterator::find(&mut variants.iter(), |variant| variant.name == tag)
                 .ok_or_else(|| #support::ComponentCodecError::invalid_field(_field, "a declared enum variant"))?;
             let _shape = variant.payload.as_ref();
             let value = payload;
             match tag {
                 #(#decoders,)*
-                _ => unreachable!(),
+                _ => ::core::unreachable!(),
             }
         }
     } else {
-        quote! { let _shape = ::core::option::Option::Some(&shape); #(#decoders)* }
+        quote! { let _shape = ::core::option::Option::Some(shape); #(#decoders)* }
     };
     let updates = cases
         .iter()
@@ -416,35 +418,45 @@ fn value_impl(
     Ok(quote! {
         #(#checks)*
         impl #support::SchemaValue for #name {
-            const HAS_ASSET_REFERENCES: bool = false #(|| <#types as #support::SchemaValue>::HAS_ASSET_REFERENCES)*;
-            const HAS_NESTED_OPTION: bool = false #(|| <#types as #support::SchemaValue>::HAS_NESTED_OPTION)*;
+            const HAS_ASSET_REFERENCES: ::core::primitive::bool = false #(|| <#types as #support::SchemaValue>::HAS_ASSET_REFERENCES)*;
+            const HAS_NESTED_OPTION: ::core::primitive::bool = false #(|| <#types as #support::SchemaValue>::HAS_NESTED_OPTION)*;
 
             fn value_shape() -> ::core::result::Result<#support::ComponentValueShape, #support::ComponentCodecError> {
                 #value_shape_body
             }
 
+            fn cached_value_shape() -> ::core::result::Result<
+                ::std::borrow::Cow<'static, #support::ValidatedShape>, #support::ComponentCodecError,
+            > {
+                static CACHE: ::std::sync::OnceLock<#support::ValidatedShape> = ::std::sync::OnceLock::new();
+                #support::cached_metadata(&CACHE, || {
+                    #support::ValidatedShape::new(<Self as #support::SchemaValue>::value_shape()?)
+                })
+            }
+
             fn encode(&self) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
                 let value = match self { #(#encoders,)* };
-                <Self as #support::SchemaValue>::value_shape()?.validate_value(&value)?;
+                <Self as #support::SchemaValue>::cached_value_shape()?.validate_value(<#support::ComponentValueRef as ::core::convert::From<_>>::from(&value))?;
                 ::core::result::Result::Ok(value)
             }
 
             fn prepare_update_path(
                 value: &#support::ComponentValue,
                 _path: &[#support::ComponentFieldPathSegment],
-                field: &str,
+                field: &::core::primitive::str,
             ) -> ::core::result::Result<#support::PreparedValueWrite<Self>, #support::ComponentCodecError> {
                 #prepare_update
-                let replacement = <Self as #support::SchemaValue>::decode(value.into(), field)?;
+                let replacement = <Self as #support::SchemaValue>::decode(<#support::ComponentValueRef as ::core::convert::From<_>>::from(value), field)?;
                 ::core::result::Result::Ok(::std::boxed::Box::new(move |target| *target = replacement))
             }
 
             fn decode(
                 value: #support::ComponentValueRef<'_>,
-                _field: &str,
+                _field: &::core::primitive::str,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-                let shape = <Self as #support::SchemaValue>::value_shape()?;
-                shape.validate_value(value)?;
+                let cached = <Self as #support::SchemaValue>::cached_value_shape()?;
+                cached.validate_value(value)?;
+                let shape = cached.shape();
                 #decode
             }
 
@@ -567,7 +579,7 @@ impl Case {
         let mut seen = BTreeMap::new();
         for mut field in fields {
             ReplaceSelf(name).visit_type_mut(&mut field.ty);
-            let field = parse_field(field, None)?;
+            let field = parse_field(field, matches!(style, Style::Tuple), None)?;
             if matches!(style, Style::Tuple)
                 && (field.metadata.skip.is_some() || field.metadata.choices.is_some())
             {
@@ -665,7 +677,7 @@ impl Case {
         };
         let name = self.variant_name();
         let discriminant = self.tag.as_ref().map(|(_, value)| value);
-        quote!(#support::ComponentEnumVariant { name: #name.into(), discriminant: #discriminant, payload: #payload })
+        quote!(#support::ComponentEnumVariant { name: <::std::string::String as ::core::convert::From<_>>::from(#name), discriminant: #discriminant, payload: #payload })
     }
 
     fn bind(ident: &Ident) -> Ident {
@@ -737,7 +749,7 @@ impl Case {
                 }
             };
             let bind = if refutable {
-                quote!(let #pattern = target else { unreachable!("prepared enum variant") };)
+                quote!(let #pattern = target else { ::core::unreachable!("prepared enum variant") };)
             } else {
                 quote!(let #pattern = target;)
             };
@@ -797,7 +809,7 @@ impl Case {
             false,
         );
         let members = (matches!(self.style, Style::Named) && !self.fields.is_empty()).then(|| quote! {
-            let ::core::option::Option::Some(#support::ComponentValueShape::Record { members }) = _shape else { unreachable!() };
+            let ::core::option::Option::Some(#support::ComponentValueShape::Record { members }) = _shape else { ::core::unreachable!() };
         });
         let body = quote!({ #members ::core::result::Result::Ok(#result) });
         self.variant_name()
@@ -823,8 +835,8 @@ impl Case {
         quote! {
             fn decode_record<'a>(
                 schema: &#support::ComponentRecordSchema,
-                cell: impl ::core::ops::Fn(usize) -> ::core::option::Option<#support::ComponentValueRef<'a>>,
-                field: &str,
+                cell: impl ::core::ops::Fn(::core::primitive::usize) -> ::core::option::Option<#support::ComponentValueRef<'a>>,
+                field: &::core::primitive::str,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                 let cells = schema.read_validated_cells(field, &[#(#ids),*], cell)?;
                 #members
@@ -933,7 +945,7 @@ fn postcard_impl(
     });
     let read = if tagged {
         quote! {
-            match #support::read_tuple_field::<u16, _>(&mut source, self.0, self.1, "discriminant")? {
+            match #support::read_tuple_field::<::core::primitive::u16, _>(&mut source, self.0, self.1, "discriminant")? {
                 #(#reads,)*
                 tag => ::core::result::Result::Err(#support::postcard_serde::de::Error::custom(
                     ::core::format_args!("unknown schema enum discriminant {tag}")
@@ -964,15 +976,15 @@ fn postcard_impl(
     quote! {
         #support::__schema_postcard_methods! {
             impl #support::PostcardField for #name {
-                const HAS_REFERENCES: bool = false #(|| <#types as #support::PostcardField>::HAS_REFERENCES)*;
+                const HAS_REFERENCES: ::core::primitive::bool = false #(|| <#types as #support::PostcardField>::HAS_REFERENCES)*;
 
-                fn write<#serializer_ty: #support::postcard_serde::Serializer>(&self, serializer: #serializer_ty, _depth: usize, _budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<#serializer_ty::Ok, #serializer_ty::Error> {
+                fn write<#serializer_ty: #support::postcard_serde::Serializer>(&self, serializer: #serializer_ty, _depth: ::core::primitive::usize, _budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<#serializer_ty::Ok, #serializer_ty::Error> {
                     use #support::postcard_serde::ser::SerializeTuple;
                     match self { #(#writes,)* }
                 }
 
-                fn read<'de, #deserializer_ty: #support::postcard_serde::Deserializer<'de>>(deserializer: #deserializer_ty, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, #deserializer_ty::Error> {
-                    struct #visitor<'a>(usize, &'a mut #support::PostcardElementBudget);
+                fn read<'de, #deserializer_ty: #support::postcard_serde::Deserializer<'de>>(deserializer: #deserializer_ty, depth: ::core::primitive::usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, #deserializer_ty::Error> {
+                    struct #visitor<'a>(::core::primitive::usize, &'a mut #support::PostcardElementBudget);
                     impl<'de> #support::postcard_serde::de::Visitor<'de> for #visitor<'_> {
                         type Value = #name;
 
@@ -1032,8 +1044,8 @@ fn bitmask_impl(
                 ::core::result::Result::Ok(shape)
             }
 
-            fn decode(value: #support::ComponentValueRef<'_>, field: &str) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-                let raw = <u64 as #support::SchemaValue>::decode(value, field)?;
+            fn decode(value: #support::ComponentValueRef<'_>, field: &::core::primitive::str) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+                let raw = <::core::primitive::u64 as #support::SchemaValue>::decode(value, field)?;
                 #read
                 ::core::result::Result::Ok(Self(inner))
             }
@@ -1047,16 +1059,16 @@ fn bitmask_impl(
 
         #support::__schema_postcard_methods! {
             impl #support::PostcardField for #name {
-                fn write<#serializer_ty: #support::postcard_serde::Serializer>(&self, serializer: #serializer_ty, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<#serializer_ty::Ok, #serializer_ty::Error> {
+                fn write<#serializer_ty: #support::postcard_serde::Serializer>(&self, serializer: #serializer_ty, depth: ::core::primitive::usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<#serializer_ty::Ok, #serializer_ty::Error> {
                     #raw
                     #support::validate_bitmask(#bits, raw).map_err(#support::postcard_serde::ser::Error::custom)?;
-                    <u64 as #support::PostcardField>::write(&raw, serializer, depth, budget)
+                    <::core::primitive::u64 as #support::PostcardField>::write(&raw, serializer, depth, budget)
                 }
 
-                fn read<'de, #deserializer_ty: #support::postcard_serde::Deserializer<'de>>(deserializer: #deserializer_ty, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, #deserializer_ty::Error> {
-                    let raw = <u64 as #support::PostcardField>::read(deserializer, depth, budget)?;
+                fn read<'de, #deserializer_ty: #support::postcard_serde::Deserializer<'de>>(deserializer: #deserializer_ty, depth: ::core::primitive::usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, #deserializer_ty::Error> {
+                    let raw = <::core::primitive::u64 as #support::PostcardField>::read(deserializer, depth, budget)?;
                     let value = #support::ComponentValue::U64(raw);
-                    <Self as #support::SchemaValue>::decode((&value).into(), "<bitmask>")
+                    <Self as #support::SchemaValue>::decode(<#support::ComponentValueRef as ::core::convert::From<_>>::from(&value), "<bitmask>")
                         .map_err(#support::postcard_serde::de::Error::custom)
                 }
             }

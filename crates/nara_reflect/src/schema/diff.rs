@@ -2,6 +2,20 @@ use std::{collections::BTreeMap, fmt};
 
 use crate::ComponentFieldPath;
 
+fn same_members<T: Ord>(left: &[T], right: &[T]) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left: Vec<_> = left.iter().collect();
+    let mut right: Vec<_> = right.iter().collect();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
 use super::{
     ComponentEnumVariant, ComponentFieldSchema, ComponentSchema, ComponentSchemaCatalog,
     ComponentShapeMember, ComponentTypeId, ComponentValue, ComponentValueShape,
@@ -239,11 +253,13 @@ impl Comparison<'_> {
         );
         if old.capabilities != new.capabilities
             || old.supports_postcard != new.supports_postcard
-            || old.field_tombstones != new.field_tombstones
+            || !same_members(&old.field_tombstones, &new.field_tombstones)
         {
             self.constraint("<root>", "component capabilities, codec or tombstones");
         }
-        if old.group != new.group || old.aliases != new.aliases || old.attributes != new.attributes
+        if old.group != new.group
+            || !same_members(&old.aliases, &new.aliases)
+            || old.attributes != new.attributes
         {
             self.display("<root>", "group, aliases or attributes");
         }
@@ -269,7 +285,7 @@ impl Comparison<'_> {
     fn field(&mut self, path: &str, old: &ComponentFieldSchema, new: &ComponentFieldSchema) {
         self.defaults(path, old.default_value(), new.default_value());
         self.shape(path, &old.shape, &new.shape);
-        if old.id != new.id || old.member_tombstones != new.member_tombstones {
+        if old.id != new.id || !same_members(&old.member_tombstones, &new.member_tombstones) {
             self.constraint(path, "field identity or member tombstones");
         }
         if old.required != new.required {
@@ -281,7 +297,7 @@ impl Comparison<'_> {
         if old.capabilities != new.capabilities {
             self.constraint(path, "field capabilities");
         }
-        if old.aliases != new.aliases
+        if !same_members(&old.aliases, &new.aliases)
             || old.attributes != new.attributes
             || old.tooltip != new.tooltip
             || old.unit != new.unit
@@ -409,7 +425,11 @@ impl Comparison<'_> {
                     if let (Some(before), Some(after)) = (&before.payload, &after.payload) {
                         self.shape(&format!("{path}#{variant}"), before, after);
                     }
-                    if before.payload != after.payload || self.changes.len() != start {
+                    if before.payload.is_some() != after.payload.is_some()
+                        || self.changes[start..]
+                            .iter()
+                            .any(|change| !matches!(change, Change::DisplayMetadataOnly { .. }))
+                    {
                         self.changes.push(Change::EnumVariantShapeChanged {
                             type_id,
                             path,

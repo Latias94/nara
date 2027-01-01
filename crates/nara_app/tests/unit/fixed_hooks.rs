@@ -1252,3 +1252,81 @@ fn late_finalize_replacing_log_from_a_different_tick_taints_restore() {
         FixedCheckpointError::InvalidClockSnapshot(_)
     ));
 }
+
+#[test]
+fn capture_clones_each_owner_once_and_checks_clocks_first() {
+    #[derive(Component)]
+    struct Counted(Arc<AtomicUsize>);
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Self(self.0.clone())
+        }
+    }
+    impl FixedCheckpoint for Counted {
+        const KEY: &'static str = "test.clone-count";
+        fn encode(&self, _: &World, _: Entity, _: &mut FixedBytes<'_>) {}
+        fn same_fixed_state(&self, saved: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &saved.0)
+        }
+    }
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Counted>().unwrap();
+    let counts = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    for count in &counts {
+        app.world_mut().unwrap().spawn(Counted(count.clone()));
+    }
+    let time = app
+        .world_mut()
+        .unwrap()
+        .remove_resource::<crate::FixedTime>()
+        .unwrap();
+    assert_eq!(
+        app.capture_fixed_timeline().err(),
+        Some(FixedCheckpointError::MissingClock)
+    );
+    app.insert_resource(time).unwrap();
+    let settings = app
+        .world_mut()
+        .unwrap()
+        .remove_resource::<crate::RuntimeTimeSettings>()
+        .unwrap();
+    assert!(matches!(
+        app.capture_fixed_timeline(),
+        Err(FixedCheckpointError::ResourceCaptureFailed { .. })
+    ));
+    app.insert_resource(settings).unwrap();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    for count in counts {
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn late_registration_rejects_before_any_writes_without_taint() {
+    #[derive(Clone, nara_ecs::bevy_ecs::message::Message)]
+    struct Late;
+    for message in [false, true] {
+        let mut app = App::new();
+        if message {
+            app.add_fixed_message::<Late>().unwrap();
+        }
+        let old = app.capture_fixed_timeline().unwrap();
+        if message {
+            app.add_rollback_message::<Late>().unwrap();
+        } else {
+            app.register_fixed_checkpoint::<Conflict>().unwrap();
+        }
+        app.step_fixed_simulation(crate::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        let current = app.capture_fixed_timeline().unwrap();
+        assert_eq!(
+            app.restore_fixed_timeline(&old),
+            Err(FixedCheckpointError::RegistrationsChanged)
+        );
+        assert_eq!(app.world().resource::<crate::FixedTime>().tick(), 1);
+        assert!(!app.is_checkpoint_tainted());
+        app.restore_fixed_timeline(&current).unwrap();
+    }
+}

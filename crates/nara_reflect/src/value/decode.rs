@@ -9,6 +9,8 @@ use serde::{
 use super::ComponentValue;
 use crate::{ComponentShapeError, ComponentShapeErrorKind, schema::ShapeBudget};
 
+const GENERIC_DEPTH_LIMIT: usize = 64;
+
 /// A shared decoding budget for the nodes, payload bytes, and depth of one dynamic value tree.
 /// Use a fresh budget for each dynamic field and pass it through every recursively decoded node.
 #[derive(Default)]
@@ -38,7 +40,7 @@ impl ComponentValueDecodeBudget {
         if !self.standalone {
             return ShapeBudget::check_depth(depth).map_err(budget_error);
         }
-        if depth >= 64 {
+        if depth >= GENERIC_DEPTH_LIMIT {
             return Err(budget_error(ComponentShapeErrorKind::DepthLimit));
         }
         Ok(())

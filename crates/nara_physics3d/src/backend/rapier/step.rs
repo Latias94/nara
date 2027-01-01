@@ -1,6 +1,50 @@
 use super::*;
 
 impl RapierWorld3d {
+    pub(crate) fn sync_static_queries(
+        &mut self,
+        entities: &[Entity],
+        bodies: &Query<BodyInput, BodyFilter>,
+        ancestors: &SpatialAncestors,
+    ) {
+        let mut visited = EntityHashSet::default();
+        let mut changed = Vec::with_capacity(entities.len());
+        for &entity in entities {
+            if self
+                .body_handle(entity)
+                .is_some_and(|h| !self.native.bodies[h].is_fixed())
+            {
+                continue;
+            }
+            let Ok(input) = bodies.get(entity) else {
+                self.retire(entity);
+                continue;
+            };
+            match self.synchronize(
+                input,
+                ancestors,
+                &mut visited,
+                crate::PhysicsInterpolation::None,
+            ) {
+                Ok(_) => {
+                    self.errors.remove(&entity);
+                    if let Some(collider) = self
+                        .bodies
+                        .get(&entity)
+                        .and_then(|entry| entry.collider.as_ref())
+                    {
+                        changed.push(collider.handle);
+                    }
+                }
+                Err(error) => {
+                    self.retire(entity);
+                    self.errors.insert(entity, error);
+                }
+            }
+        }
+        refresh_vehicle_queries(&mut self.native, changed);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_physics(
         &mut self,

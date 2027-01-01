@@ -341,3 +341,30 @@ fn installation_preserves_preflight_visibility_and_reverse_shutdown_on_failure()
         );
     }
 }
+
+#[test]
+fn first_preflight_panic_has_no_committed_predecessor() {
+    struct Panics;
+    impl Plugin for Panics {
+        fn declaration() -> &'static PluginDeclaration {
+            &DECLARATIONS[0]
+        }
+        fn preflight(&self, _: &PluginPreflightContext<'_>) -> Result<(), PluginError> {
+            panic!("preflight")
+        }
+        fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            unreachable!()
+        }
+    }
+    let mut app = App::new();
+    let plan = app.plan_plugins(Panics).unwrap();
+    assert!(matches!(
+        app.install_plan(plan),
+        Err(PluginError::HookPanicked {
+            plugin: SOURCE,
+            hook: PluginHook::Preflight
+        })
+    ));
+    assert!(!app.has_plugin(SOURCE));
+    app.add_plugin(Trace::default().plugin::<0>()).unwrap();
+}

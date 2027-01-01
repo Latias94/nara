@@ -219,16 +219,23 @@ pub enum RuntimeAccessRegistrationError {
 }
 
 type ReadComponent = fn(&World, Entity) -> Option<&dyn crate::schema_properties::NativeValues>;
-type WriteField = fn(
-    &mut World,
-    Entity,
-    &TypeSchema,
-    &ComponentFieldPath,
-    ComponentValue,
-) -> Result<(), RuntimeAccessError>;
 type InsertComponent =
     fn(&mut World, Entity, &TypeSchema, ComponentValue) -> Result<(), RuntimeAccessError>;
 type RemoveComponent = fn(&mut World, Entity) -> Result<bool, RuntimeAccessError>;
+
+impl RegisteredComponent {
+    // Handwritten codecs can include arbitrary candidate data in diagnostic strings.
+    // A scoped caller may only see the error category, including during inverse writes.
+    fn redact_error(&self, mut error: RuntimeAccessError) -> RuntimeAccessError {
+        if !matches!(self.permissions.read, FieldScope::All)
+            && let RuntimeAccessError::Codec { message, .. }
+            | RuntimeAccessError::Validation { message, .. } = &mut error
+        {
+            *message = "component details require full read access".into();
+        }
+        error
+    }
+}
 
 struct RegisteredComponent {
     type_id: TypeId,
@@ -236,7 +243,7 @@ struct RegisteredComponent {
     permissions: RuntimeComponentPermissions,
     contains: fn(&World, Entity) -> bool,
     read_component: ReadComponent,
-    write_field: WriteField,
+
     transaction: transaction::Codec,
     insert: InsertComponent,
     remove: RemoveComponent,
@@ -317,7 +324,12 @@ impl RuntimeCapabilities {
             let scope = match operation {
                 RuntimeAccessOperation::Read => &entry.permissions.read,
                 RuntimeAccessOperation::Write => &entry.permissions.write,
-                _ => return false,
+                RuntimeAccessOperation::Insert => {
+                    return fields.is_empty() && entry.permissions.insert;
+                }
+                RuntimeAccessOperation::Remove => {
+                    return fields.is_empty() && entry.permissions.remove;
+                }
             };
             if fields.is_empty() {
                 return matches!(scope, FieldScope::All);
@@ -376,6 +388,7 @@ impl RuntimeCapabilities {
         check_entity(world, entity)?;
         let native = entry.native(world, entity)?;
         read_component(native, &entry.schema, &entry.permissions.read)
+            .map_err(|e| entry.redact_error(e))
     }
 
     pub fn read_field(
@@ -391,7 +404,7 @@ impl RuntimeCapabilities {
         entry
             .native(world, entity)?
             .read_field(path)
-            .map_err(|error| codec_error(&entry.schema, error))
+            .map_err(|error| entry.redact_error(codec_error(&entry.schema, error)))
     }
 
     pub fn write_field(
@@ -402,10 +415,15 @@ impl RuntimeCapabilities {
         path: &ComponentFieldPath,
         value: ComponentValue,
     ) -> Result<(), RuntimeAccessError> {
-        let entry = self.authorized(world, component, RuntimeAccessOperation::Write, Some(path))?;
-        editable_field(&entry.schema, path)?;
-        check_entity(world, entity)?;
-        (entry.write_field)(world, entity, &entry.schema, path, value)
+        // A single request uses the same validation and disclosure policy as a batch.
+        let mut transaction = self.begin_transaction(world).with_undo_budget(0);
+        transaction
+            .write_field(entity, component, path, value)
+            .map_err(|failure| failure.error)?;
+        transaction
+            .commit()
+            .map(drop)
+            .map_err(|failure| failure.error)
     }
 
     /// An insert grant authorizes initial construction of an absent component, including
@@ -419,7 +437,7 @@ impl RuntimeCapabilities {
         value: ComponentValue,
     ) -> Result<(), RuntimeAccessError> {
         let entry = self.authorized(world, component, RuntimeAccessOperation::Insert, None)?;
-        (entry.insert)(world, entity, &entry.schema, value)
+        (entry.insert)(world, entity, &entry.schema, value).map_err(|e| entry.redact_error(e))
     }
 
     pub fn remove_component(
@@ -510,7 +528,7 @@ impl RegisteredComponent {
             permissions,
             contains: |world, entity| world.get::<T>(entity).is_some(),
             read_component: |world, entity| world.get::<T>(entity).map(|value| value as _),
-            write_field: write_field::<T>,
+
             transaction: transaction::Codec::new::<T>(),
             insert: insert_component::<T>,
             remove: remove_component::<T>,
@@ -604,25 +622,6 @@ fn read_component(
     component
         .encode()
         .map_err(|error| codec_error(schema, error))
-}
-
-fn write_field<T: Component<Mutability = Mutable> + Schema>(
-    world: &mut World,
-    entity: Entity,
-    schema: &TypeSchema,
-    path: &ComponentFieldPath,
-    value: ComponentValue,
-) -> Result<(), RuntimeAccessError> {
-    let mut component = world
-        .get_mut::<T>(entity)
-        .ok_or_else(|| RuntimeAccessError::MissingComponent(schema.id().clone()))?;
-    let prepared = component
-        .prepare_field_write(path, value, schema, &mut None)
-        .map_err(|error| write_error(schema, path, error))?;
-    if let Some(write) = prepared {
-        write(&mut component);
-    }
-    Ok(())
 }
 
 #[cold]

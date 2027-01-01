@@ -161,12 +161,7 @@ fn plan(grid: Res<TiledNavMesh3d>, mut seen: ResMut<Observed>) {
 }
 #[test]
 fn fixed_tick_hydration_connects_and_invalidates_crossers() {
-    let mut app = App::new();
-    app.insert_resource(config().create_grid().unwrap())
-        .unwrap();
-    app.add_plugin(GridMap3dPlugin).unwrap();
-    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
-    app.add_plugin(GridMap3dNavBridgePlugin).unwrap();
+    let mut app = nav_app();
     app.init_resource::<Observed>()
         .unwrap()
         .add_systems(CoreStage::FixedUpdate, plan.in_set(FixedSimSet::NavPlan))
@@ -669,4 +664,84 @@ fn nav_budget_rejects_quadratic_tactical_edges_before_allocation() {
     ));
     assert_eq!(state.graph, graph);
     assert_eq!(grid.view().topology_revision(), before.topology_revision());
+}
+
+fn nav_app() -> App {
+    let mut app = App::new();
+    app.insert_resource(config().create_grid().unwrap())
+        .unwrap();
+    app.add_plugin(GridMap3dPlugin).unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+    app.add_plugin(GridMap3dNavBridgePlugin).unwrap();
+    app
+}
+
+#[test]
+fn navigation_follows_ancestor_edits_through_transformless_relays() {
+    use nara_scene::spatial::{ChildOf, Transform};
+    let mut app = nav_app();
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn(Transform::from_xyz(16., 0., 0.)).id();
+    let relay = world.spawn(ChildOf(parent)).id();
+    world.spawn((
+        river(),
+        config(),
+        ChildOf(relay),
+        Transform::from_xyz(4., 0., 0.),
+    ));
+    for x in [16., 32.] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(parent)
+            .unwrap()
+            .translation
+            .x = x;
+        app.step_fixed(nara_app::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        let grid = app.world().resource::<TiledNavMesh3d>();
+        assert_eq!(grid.tile_count(), 2);
+        assert!(grid.find_nearest_point(point(x + 5., 1.), 0.05).is_some());
+        assert!(grid.find_nearest_point(point(5., 1.), 0.05).is_none());
+    }
+}
+
+#[test]
+fn disabled_map_can_shrink_and_return_after_another_owner_claims_its_tile() {
+    use nara_ecs::Disabled;
+    let mut app = nav_app();
+    let owner = app.world_mut().unwrap().spawn((river(), config())).id();
+    let step = |app: &mut App| {
+        app.step_fixed(nara_app::FixedTime::DEFAULT_TIMESTEP)
+            .unwrap()
+    };
+    step(&mut app);
+    app.world_mut().unwrap().entity_mut(owner).insert(Disabled);
+    step(&mut app);
+    assert_eq!(app.world().resource::<TiledNavMesh3d>().tile_count(), 0);
+    let world = app.world_mut().unwrap();
+    edit(
+        &mut world.get_mut::<GridMap3d>(owner).unwrap(),
+        P::new(8, 0, 0),
+        P::new(11, 0, 3),
+        0,
+    );
+    let mut other = river();
+    edit(&mut other, P::default(), P::new(3, 0, 3), 0);
+    world.spawn((
+        other,
+        GridMapNavBridgeConfig {
+            owner_id: 2,
+            ..config()
+        },
+    ));
+    step(&mut app);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<Disabled>();
+    step(&mut app);
+    let world = app.world();
+    let state = world.get::<GridMapTacticalState>(owner).unwrap();
+    assert!(state.last_error.is_none(), "{:?}", state.last_error);
+    assert_eq!(world.resource::<TiledNavMesh3d>().tile_count(), 2);
 }

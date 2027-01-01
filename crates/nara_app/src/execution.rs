@@ -1,5 +1,7 @@
 use std::{
     any::TypeId,
+    collections::{HashMap, HashSet},
+    ops::{Deref, Index},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,8 +13,11 @@ use nara_ecs::bevy_ecs::schedule::MultiThreadedExecutor;
 use nara_ecs::bevy_ecs::{
     change_detection::{CheckChangeTicks, Tick},
     schedule::{
-        ApplyDeferred, ConditionWithAccess, FixedBitSet, InternedSystemSet, Schedule,
-        SingleThreadedExecutor, SystemExecutor, SystemSchedule, SystemWithAccess,
+        ApplyDeferred, ConditionWithAccess, FixedBitSet, FlattenedDependencies, InternedSystemSet,
+        NodeId, Schedule, ScheduleBuildError, ScheduleBuildPass, ScheduleGraph,
+        SingleThreadedExecutor, SystemExecutor, SystemKey, SystemSchedule, SystemSetKey,
+        SystemWithAccess, Systems,
+        graph::{DagGroups, DiGraph},
     },
     system::{
         IntoSystem, ReadOnlySystem, RunSystemError, System, SystemAccess, SystemIn,
@@ -119,67 +124,135 @@ impl ScheduleExecution {
         self.enabled.load(Ordering::Relaxed) && self.reporter.fault_ref().is_none()
     }
 
-    /// Installs guards before Bevy moves new systems out of the graph and into its executor.
+    /// Bevy's change flag tracks pending builds, including on unmanaged schedules.
+    pub(crate) fn is_prepared(schedule: &Schedule) -> bool {
+        schedule.graph().system_sets.contains(ManagedSchedule)
+    }
+
+    /// A build pass sees both new systems and previously compiled systems returned
+    /// to the graph by Bevy. A private set marks this schedule instance and makes
+    /// a prebuilt schedule dirty exactly once, without changing any dependencies.
     pub(crate) fn prepare(&self, schedule: &mut Schedule) {
-        if !schedule.is_changed() {
+        if Self::is_prepared(schedule) {
             return;
         }
         #[cfg(feature = "profiling")]
         self.invocation.schedule(format!("{:?}", schedule.label()));
-        let graph = schedule.graph_mut();
+        schedule
+            .configure_sets(ManagedSchedule)
+            .add_build_pass(GuardPass {
+                execution: self.clone(),
+                guarded: HashSet::new(),
+                conditions: HashMap::new(),
+            });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::schedule::SystemSet)]
+struct ManagedSchedule;
+
+struct GuardPass {
+    execution: ScheduleExecution,
+    guarded: HashSet<SystemKey>,
+    conditions: HashMap<NodeId, usize>,
+}
+
+impl std::fmt::Debug for GuardPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardPass")
+            .field("guarded", &self.guarded)
+            .finish_non_exhaustive()
+    }
+}
+
+// Use Bevy's own group value type for the ordered membership set in collapse_set.
+type GroupMembers =
+    <<DagGroups<SystemSetKey, SystemKey> as Deref>::Target as Index<&'static SystemSetKey>>::Output;
+
+impl ScheduleBuildPass for GuardPass {
+    type EdgeOptions = ();
+    fn add_dependency(&mut self, _: NodeId, _: NodeId, _: Option<&()>) {}
+    fn collapse_set(
+        &mut self,
+        _: SystemSetKey,
+        _: &GroupMembers,
+        _: &DiGraph<NodeId>,
+    ) -> impl Iterator<Item = (NodeId, NodeId)> {
+        std::iter::empty()
+    }
+    fn build(
+        &mut self,
+        world: &mut World,
+        graph: &mut ScheduleGraph,
+        _: FlattenedDependencies<'_>,
+    ) -> Result<(), ScheduleBuildError> {
+        graph.initialize(world);
+        self.guarded.retain(|&key| graph.systems.get(key).is_some());
+        self.conditions.retain(|node, _| match *node {
+            NodeId::System(key) => graph.systems.has_conditions(key),
+            NodeId::Set(key) => graph.system_sets.has_conditions(key),
+        });
+        // SystemWithAccess has private fields. Let Bevy publish the original access
+        // through Systems::initialize without reinitializing the wrapped systems.
+        let mut wrappers = Systems::default();
+        let mut replacements = Vec::new();
         let keys: Vec<_> = graph.systems.iter().map(|(key, _, _)| key).collect();
         for key in keys {
             let system = &mut graph.systems[key];
-            let system_type = system.system_type();
-            // Bevy keeps initialized access private; replacing an initialized node
-            // would erase its access and invalidate parallel scheduling.
-            if system.access().is_none()
-                && !system.flags().contains(GUARDED)
-                && system_type != TypeId::of::<ApplyDeferred>()
-            {
+            if system.system_type() != TypeId::of::<ApplyDeferred>() && self.guarded.insert(key) {
                 let placeholder = SystemWithAccess::new(Box::new(IntoSystem::into_system(|| ())));
                 let inner = Box::new(std::mem::replace(system, placeholder));
-                *system = SystemWithAccess::new(Box::new(GuardedSystem {
+                let wrapper = GuardedSystem {
                     #[cfg(feature = "profiling")]
-                    name_id: self.invocation.intern(inner.name().to_string()),
+                    name_id: self.execution.invocation.intern(inner.name().to_string()),
+                    initialize: |system: &mut SystemWithAccess, _| system.access().clone(),
                     inner,
-                    execution: self.clone(),
+                    owner: ExecutionOwner::Schedule(self.execution.clone()),
                     kind: RuntimeFaultKind::System,
-                }));
+                };
+                replacements.push((key, wrappers.insert(Box::new(wrapper), Vec::new())));
             }
             if let Some(conditions) = graph.systems.get_conditions_mut(key) {
-                self.prepare_conditions(conditions);
+                self.prepare_conditions(key.into(), conditions);
             }
+        }
+        wrappers.initialize(world);
+        for (key, wrapper) in replacements {
+            std::mem::swap(&mut graph.systems[key], &mut wrappers[wrapper]);
         }
         let keys: Vec<_> = graph.system_sets.iter().map(|(key, _, _)| key).collect();
         for key in keys {
             if let Some(conditions) = graph.system_sets.get_conditions_mut(key) {
-                self.prepare_conditions(conditions);
+                self.prepare_conditions(key.into(), conditions);
             }
         }
-    }
-
-    fn prepare_conditions(&self, conditions: &mut [ConditionWithAccess]) {
-        for condition in conditions {
-            if !condition.flags().contains(GUARDED) {
-                let placeholder = Box::new(IntoSystem::into_system(|| false));
-                condition.condition = Box::new(GuardedCondition {
-                    #[cfg(feature = "profiling")]
-                    name_id: self
-                        .invocation
-                        .intern(condition.condition.name().to_string()),
-                    inner: std::mem::replace(&mut condition.condition, placeholder),
-                    execution: self.clone(),
-                    kind: RuntimeFaultKind::RunCondition,
-                });
-            }
-        }
+        Ok(())
     }
 }
 
-// Preserve original system type identity. This private marker is outside Bevy's
-// currently assigned flag bits and does not change its access requirements.
-const GUARDED: SystemStateFlags = SystemStateFlags::from_bits_retain(1 << 7);
+impl GuardPass {
+    fn prepare_conditions(&mut self, node: NodeId, conditions: &mut [ConditionWithAccess]) {
+        if conditions.is_empty() {
+            return;
+        }
+        // Bevy appends conditions when a set is configured again.
+        let start = self.conditions.insert(node, conditions.len()).unwrap_or(0);
+        for condition in conditions.iter_mut().skip(start) {
+            let placeholder = Box::new(IntoSystem::into_system(|| false));
+            condition.condition = Box::new(GuardedCondition {
+                #[cfg(feature = "profiling")]
+                name_id: self
+                    .execution
+                    .invocation
+                    .intern(condition.condition.name().to_string()),
+                inner: std::mem::replace(&mut condition.condition, placeholder),
+                initialize: System::initialize,
+                owner: ExecutionOwner::Schedule(self.execution.clone()),
+                kind: RuntimeFaultKind::RunCondition,
+            });
+        }
+    }
+}
 
 struct PermitExecutor<E> {
     inner: E,
@@ -226,8 +299,38 @@ struct GuardedSystem<S: ?Sized> {
     inner: Box<S>,
     #[cfg(feature = "profiling")]
     name_id: u32,
-    execution: ScheduleExecution,
+    initialize: fn(&mut S, &mut World) -> SystemAccess,
+    owner: ExecutionOwner,
     kind: RuntimeFaultKind,
+}
+
+enum ExecutionOwner {
+    Schedule(ScheduleExecution),
+    Observer(RuntimeFaultReporter),
+}
+
+impl ExecutionOwner {
+    fn reporter(&self) -> &RuntimeFaultReporter {
+        match self {
+            Self::Schedule(schedule) => &schedule.reporter,
+            Self::Observer(reporter) => reporter,
+        }
+    }
+
+    fn can_run(&self) -> bool {
+        match self {
+            Self::Schedule(schedule) => schedule.can_run(),
+            Self::Observer(reporter) => reporter.fault_ref().is_none(),
+        }
+    }
+
+    #[cfg(feature = "profiling")]
+    fn invocation(&self) -> Option<&crate::profiling::Invocation> {
+        match self {
+            Self::Schedule(schedule) => Some(&schedule.invocation),
+            Self::Observer(_) => None,
+        }
+    }
 }
 
 impl<S: System + ?Sized> System for GuardedSystem<S>
@@ -246,7 +349,7 @@ where
     }
 
     fn flags(&self) -> SystemStateFlags {
-        self.inner.flags() | GUARDED
+        self.inner.flags()
     }
 
     unsafe fn run_unsafe(
@@ -254,23 +357,25 @@ where
         input: SystemIn<'_, Self>,
         world: UnsafeWorldCell,
     ) -> Result<Self::Out, RunSystemError> {
-        if !self.execution.can_run() {
+        if !self.owner.can_run() {
             return Ok(Self::Out::default());
         }
-        let _scope = self.execution.reporter.scope();
+        let _scope = self.owner.reporter().scope();
         #[cfg(feature = "profiling")]
-        let _span = self.execution.invocation.begin(
-            self.name_id,
-            if matches!(self.kind, RuntimeFaultKind::RunCondition) {
-                2
-            } else {
-                1
-            },
-        );
+        let _span = self.owner.invocation().and_then(|invocation| {
+            invocation.begin(
+                self.name_id,
+                if matches!(self.kind, RuntimeFaultKind::RunCondition) {
+                    2
+                } else {
+                    1
+                },
+            )
+        });
         // SAFETY: Initialization returns exactly the inner system's access.
         match unsafe { self.inner.run_unsafe(input, world) } {
             Err(RunSystemError::Failed(error))
-                if self.execution.reporter.record_error(self.kind, &error) =>
+                if self.owner.reporter().record_error(self.kind, &error) =>
             {
                 Ok(Self::Out::default())
             }
@@ -279,22 +384,25 @@ where
     }
 
     fn apply_deferred(&mut self, world: &mut World) {
-        if self.execution.can_run() {
-            let _scope = self.execution.reporter.scope();
+        if self.owner.can_run() {
+            let _scope = self.owner.reporter().scope();
             #[cfg(feature = "profiling")]
-            let _span = self.execution.invocation.begin(self.name_id, 3);
+            let _span = self
+                .owner
+                .invocation()
+                .and_then(|invocation| invocation.begin(self.name_id, 3));
             self.inner.apply_deferred(world);
         }
     }
 
     fn queue_deferred(&mut self, world: DeferredWorld) {
-        if self.execution.can_run() {
+        if self.owner.can_run() {
             self.inner.queue_deferred(world);
         }
     }
 
     fn initialize(&mut self, world: &mut World) -> SystemAccess {
-        self.inner.initialize(world)
+        (self.initialize)(&mut self.inner, world)
     }
 
     fn check_change_tick(&mut self, check: CheckChangeTicks) {
@@ -319,6 +427,8 @@ unsafe impl ReadOnlySystem for GuardedCondition {}
 
 /// An observer that can be registered with [`crate::App::add_observer`].
 /// Typed observer systems bind their fault handling and deferred buffers to the app.
+/// Pass a typed system when nesting direct `world.trigger` calls across apps.
+/// A prebuilt raw `Observer` cannot preserve the outer app's error handler in that case.
 pub trait IntoAppObserver<M>: Send + 'static {
     fn into_app_observer(
         self,
@@ -328,7 +438,7 @@ pub trait IntoAppObserver<M>: Send + 'static {
 
 impl IntoAppObserver<()> for nara_ecs::bevy_ecs::observer::Observer {
     fn into_app_observer(self, reporter: RuntimeFaultReporter) -> Self {
-        self.run_if(move || reporter.fault_ref().is_none())
+        reporter.guard_observer(self)
     }
 }
 
@@ -345,7 +455,8 @@ where
             #[cfg(feature = "profiling")]
             name_id: 0,
             inner: Box::new(O::into_system(self)),
-            execution: ScheduleExecution::new(reporter, false),
+            initialize: System::initialize,
+            owner: ExecutionOwner::Observer(reporter),
             kind: RuntimeFaultKind::Observer,
         })
     }
@@ -387,6 +498,12 @@ mod tests {
         assert_eq!(before.len(), 2);
         assert!(!before[0].is_compatible(&before[1]));
         ScheduleExecution::new(RuntimeFaultReporter::new(), false).prepare(&mut schedule);
-        assert_eq!(before, access(&schedule));
+        schedule.initialize(&mut world).unwrap();
+        let after: Vec<_> = schedule
+            .systems_with_access()
+            .unwrap()
+            .map(|(_, s)| s.access().clone())
+            .collect();
+        assert_eq!(before, after);
     }
 }

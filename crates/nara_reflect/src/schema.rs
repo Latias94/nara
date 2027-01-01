@@ -9,8 +9,24 @@ use std::{
 use crate::{
     AssetReferenceDemand, ComponentCodecError, ComponentFieldPath, ComponentFieldPathError,
     ComponentFloat, ComponentNumericInterval, ComponentValue, ComponentValueRef,
-    validate_component_value,
+    registry::{validate_component_structure, validate_semantics},
 };
+
+#[cfg(feature = "serde")]
+fn deserialize_bounded_optional_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ComponentValue>, D::Error> {
+    struct Bounded(ComponentValue);
+    impl<'de> serde::Deserialize<'de> for Bounded {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            crate::ComponentValueDecodeBudget::default()
+                .deserialize_tagged(de, 0)
+                .map(Self)
+        }
+    }
+    <Option<Bounded> as serde::Deserialize>::deserialize(deserializer)
+        .map(|value| value.map(|v| v.0))
+}
 
 mod attributes;
 mod diff;
@@ -21,7 +37,7 @@ mod path;
 mod shape;
 mod validation;
 pub use diff::{SchemaChangeKind, SchemaDiff};
-pub use validation::ComponentRecordSchema;
+pub use validation::{ComponentRecordSchema, ValidatedShape};
 
 #[cfg(feature = "serde")]
 use attributes::deserialize_attributes;
@@ -37,8 +53,8 @@ use path::{SchemaIdErrorKind, insert_field_default, stable_schema_id, validate_s
 #[cfg(feature = "serde")]
 use shape::{default_immediate_demand, serialize_asset_reference_demand};
 pub(crate) use validation::{
-    record_geometry, validate_component_shape_budget, validate_component_value_tree,
-    validate_dynamic_map,
+    record_geometry, valid_string_choices, validate_component_shape_budget,
+    validate_component_value_tree, validate_dynamic_map,
 };
 
 pub(crate) const MAX_SHAPE_BYTES: usize = 4 * 1024 * 1024;
@@ -91,7 +107,11 @@ pub struct ComponentSchema {
     /// This does not supply missing fields when decoding stored components.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(
+            default,
+            deserialize_with = "deserialize_bounded_optional_value",
+            skip_serializing_if = "Option::is_none"
+        )
     )]
     pub authoring_initial_value: Option<ComponentValue>,
     /// Extension metadata keyed by portable identifiers such as `editor.group`.
@@ -320,12 +340,13 @@ impl ComponentSchema {
                 insert_field_default(&mut value, field.path(), default)?;
             }
         }
-        validate_component_value(self, &value)?;
+        validate_component_structure(self, &value)?;
         for field in &self.fields {
             if let Ok(value) = value.get_path_mut(field.path()) {
                 field.shape().materialize_defaults(value);
             }
         }
+        validate_semantics(self, (&value).into())?;
         Ok(value)
     }
 
@@ -547,7 +568,11 @@ pub struct ComponentShapeMember {
     pub shape: ComponentValueShape,
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(
+            default,
+            deserialize_with = "deserialize_bounded_optional_value",
+            skip_serializing_if = "Option::is_none"
+        )
     )]
     pub default_value: Option<ComponentValue>,
     #[cfg_attr(
@@ -579,13 +604,17 @@ pub(crate) fn keyed_list_member<'a>(
     if matches.next().is_some() {
         return Err(ComponentShapeErrorKind::AmbiguousListKey(key.clone()));
     }
-    if !matches!(
-        &member.shape,
-        ComponentValueShape::Scalar {
-            kind: ComponentValueKind::String | ComponentValueKind::I64 | ComponentValueKind::U64,
-            ..
-        }
-    ) {
+    if member.default_value.is_some()
+        || !matches!(
+            &member.shape,
+            ComponentValueShape::Scalar {
+                kind: ComponentValueKind::String
+                    | ComponentValueKind::I64
+                    | ComponentValueKind::U64,
+                ..
+            }
+        )
+    {
         return Err(ComponentShapeErrorKind::InvalidListKeyShape(key.clone()));
     }
     Ok(member)
@@ -633,6 +662,7 @@ pub enum ComponentShapeErrorKind {
     NumericIntervalBoundOutsideDomain,
     EmptyNumericInterval,
     InvalidRecordMember,
+    InvalidChoices,
     InvalidMemberId(ComponentFieldId),
     DuplicateMemberId(ComponentFieldId),
     InvalidMemberPath(ComponentMemberPathError),
@@ -705,7 +735,11 @@ pub struct ComponentFieldSchema {
     pub capabilities: BTreeSet<ComponentCapability>,
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(
+            default,
+            deserialize_with = "deserialize_bounded_optional_value",
+            skip_serializing_if = "Option::is_none"
+        )
     )]
     pub default_value: Option<ComponentValue>,
     /// Ordered, allowed string choices displayed by a generic Inspector.

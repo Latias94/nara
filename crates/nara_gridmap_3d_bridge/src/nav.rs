@@ -2,13 +2,13 @@
 mod surface;
 
 use nara_app::{App, CoreStage, FixedSimSet, FixedUpdateSet, PluginError};
-use nara_core::{Quat, Vec2, Vec3};
+use nara_core::{Vec2, Vec3};
 use nara_ecs::{Component, DetectChanges, Entity, IntoScheduleConfigs, Resource, World};
 use nara_gridmap_3d::prelude::*;
 use nara_nav::{
     NavTileBounds, NavTileConfig, NavTileCoord, NavTileError, TiledNavMesh3d, hodox::TileOwner,
 };
-use nara_scene::{WorldOriginOffset3d, WorldOriginRebaseSet, spatial::Transform};
+use nara_scene::{WorldOriginOffset3d, WorldOriginRebaseSet};
 use std::collections::{BTreeMap, BTreeSet};
 use surface::Frame;
 
@@ -196,7 +196,7 @@ impl GridMapTacticalState {
                 || self.token(c) != Some(&token)
                 || DOMAINS
                     .iter()
-                    .any(|&d| map.chunk(c).unwrap().dirty.contains(d))
+                    .any(|&d| map.chunk(c).is_some_and(|ch| ch.dirty.contains(d)))
             {
                 dirty.insert(c);
             }
@@ -212,14 +212,11 @@ impl GridMapTacticalState {
             grid.try_sync_world_origin(&origin)?;
             return Ok(None);
         }
-        if dirty.iter().any(|c| c.origin().is_none()) {
-            return Err(GridMap3dError::CoordinateOverflow.into());
-        }
         let bounds = dirty.iter().flat_map(|&c| {
             let old = self.frame.filter(|_| self.tokens.contains_key(&c));
             old.into_iter()
                 .chain(tokens.contains_key(&c).then_some(frame))
-                .map(move |f| f.bounds(c))
+                .map(move |f| f.bounds(map, c))
         });
         budget.reserve_owners(self.owners.len())?;
         let affected = budget.affected_tiles(source, bounds)?;
@@ -393,7 +390,9 @@ fn publish(world: &mut World) {
 }
 
 pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGate3d) {
-    if !world.contains_resource::<GridMapNavOwners3d>() {
+    if !world.contains_resource::<GridMapNavOwners3d>()
+        || !world.contains_resource::<TiledNavMesh3d>()
+    {
         return;
     }
     let retry = world
@@ -415,30 +414,42 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
                 Entity,
                 &mut GridMap3d,
                 &GridMapNavBridgeConfig,
-                &Transform,
                 &mut GridMapTacticalState,
             )>();
             installed.maps.retain(|entity, owners| {
                 if gate.rejected.contains(entity) || maps.get(world, *entity).is_ok() {
                     return true;
                 }
-                let Some(&owner) = owners.values().next() else {
-                    return false;
-                };
-                if grid
-                    .prepare_tile_replacement([], owner, owners.iter().map(|(&c, &o)| (c, o)))
-                    .and_then(|()| grid.decide_batch(true).map_err(NavTileError::Publication))
-                    .is_err()
+                if let Some(&owner) = owners.values().next()
+                    && grid
+                        .prepare_tile_replacement([], owner, owners.iter().map(|(&c, &o)| (c, o)))
+                        .and_then(|()| grid.decide_batch(true).map_err(NavTileError::Publication))
+                        .is_err()
                 {
                     gate.rejected.insert(*entity);
                     return true;
                 }
+                // A disabled entity keeps its components. The next publication
+                // must start without claims or a reusable graph, even after a shrink.
+                if let Some(mut state) = world.get_mut::<GridMapTacticalState>(*entity) {
+                    *state = GridMapTacticalState {
+                        generation: state.generation,
+                        ..Default::default()
+                    };
+                }
                 false
             });
-            for (entity, mut map, config, transform, mut state) in maps.iter_mut(world) {
+            let owners: Vec<_> = maps.iter(world).map(|(id, ..)| id).collect();
+            for entity in owners {
                 if gate.rejected.contains(&entity) {
                     continue;
                 }
+                let translation = crate::transform::world_frame(world, entity, |_, _| true)
+                    .filter(|frame| frame.matrix3 == nara_core::Affine3A::IDENTITY.matrix3)
+                    .map(|frame| Vec3::from(frame.translation));
+                let Ok((_, mut map, config, mut state)) = maps.get_mut(world, entity) else {
+                    continue;
+                };
                 if stable
                     && installed.maps.contains_key(&entity)
                     && state.last_error.is_none()
@@ -446,23 +457,20 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
                     && !map.is_changed()
                     && state.config == *config
                     && state.frame.is_some_and(|f| {
-                        origin.world_f64_to_local(f.translation) == transform.translation
+                        Some(origin.world_f64_to_local(f.translation)) == translation
                     })
-                    && transform.rotation == Quat::IDENTITY
-                    && transform.scale == Vec3::ONE
                 {
                     continue;
                 }
-                let result = if transform.rotation != Quat::IDENTITY || transform.scale != Vec3::ONE
-                {
-                    Err(GridMapNavError::UnsupportedTransform)
-                } else {
+                let result = if let Some(translation) = translation {
                     state
-                        .prepare(&map, *config, transform.translation, origin, &mut grid)
+                        .prepare(&map, *config, translation, origin, &mut grid)
                         .and_then(|batch| match batch {
                             Some(batch) => batch.decide(&mut map, true),
                             None => Ok(()),
                         })
+                } else {
+                    Err(GridMapNavError::UnsupportedTransform)
                 };
                 if result.is_err() {
                     gate.rejected.insert(entity);

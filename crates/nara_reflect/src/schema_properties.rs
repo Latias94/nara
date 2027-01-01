@@ -1,8 +1,5 @@
 use crate::authoring::PreparedValueWrite;
-use nara_ecs::{
-    Component, Entity, World,
-    bevy_ecs::{change_detection::MutUntyped, component::ComponentMutability},
-};
+use nara_ecs::{Component, Entity, World};
 use std::any::Any;
 
 use crate::{
@@ -255,9 +252,8 @@ trait PendingWrites {
         schema: &TypeSchema,
         staged: &mut Option<ComponentValue>,
     ) -> Result<bool, ComponentCodecError>;
-    fn mutable(&self) -> bool;
-    /// The caller must supply the same component type used for preparation.
-    unsafe fn apply(&mut self, target: MutUntyped<'_>);
+    fn finish_batch(&mut self, candidate: &ComponentValue) -> Result<(), ComponentCodecError>;
+    fn commit(&mut self, world: &mut World, entity: Entity) -> Result<(), SchemaPropertyError>;
 }
 
 impl<T: Component + Schema> PendingWrites for Writes<T> {
@@ -268,6 +264,10 @@ impl<T: Component + Schema> PendingWrites for Writes<T> {
         schema: &TypeSchema,
         staged: &mut Option<ComponentValue>,
     ) -> Result<bool, ComponentCodecError> {
+        if edit.deferred && !T::NATIVE_TRANSACTION_FIELDS {
+            let encoded = staged.as_mut().expect("complete batch candidate");
+            return crate::authoring::stage_component_field(encoded, schema, edit.path, edit.value);
+        }
         let component = (component as &dyn Any)
             .downcast_ref::<T>()
             .expect("registered schema type");
@@ -282,16 +282,24 @@ impl<T: Component + Schema> PendingWrites for Writes<T> {
         Ok(true)
     }
 
-    fn mutable(&self) -> bool {
-        T::Mutability::MUTABLE
+    fn finish_batch(&mut self, candidate: &ComponentValue) -> Result<(), ComponentCodecError> {
+        if !T::NATIVE_TRANSACTION_FIELDS {
+            let replacement = T::decode_component(candidate.into())?;
+            self.first = Some(Box::new(move |target| *target = replacement));
+        }
+        Ok(())
     }
 
-    unsafe fn apply(&mut self, target: MutUntyped<'_>) {
-        // SAFETY: the caller resolved this id from the checked native value.
-        let mut target = unsafe { target.with_type::<T>() };
-        for write in self.first.take().into_iter().chain(self.rest.drain(..)) {
-            write(&mut target);
+    fn commit(&mut self, world: &mut World, entity: Entity) -> Result<(), SchemaPropertyError> {
+        let result = nara_ecs::mutate_component::<T, _>(world, entity, |target| {
+            for write in self.first.take().into_iter().chain(self.rest.drain(..)) {
+                write(target);
+            }
+        });
+        if !matches!(result, Ok(Some(()))) || world.get::<T>(entity).is_none() {
+            return Err(SchemaPropertyError::MissingComponent(T::COMPONENT_ID));
         }
+        Ok(())
     }
 }
 
@@ -334,6 +342,9 @@ fn write_native(
             }
             if let Some(candidate) = staged.as_ref() {
                 validate_component_value(&schema, candidate)?;
+                if changed {
+                    writes.finish_batch(candidate)?;
+                }
             }
             changed
         }
@@ -341,22 +352,5 @@ fn write_native(
     if !changed {
         return Ok(());
     }
-    let id = world
-        .components()
-        .get_id(component.type_id())
-        .ok_or_else(missing)?;
-    let mutable = writes.mutable();
-    // SAFETY: a successful prepare checked the native value's type against T.
-    // Both access paths use its exact component id in this same world.
-    let mut apply = |target: MutUntyped<'_>| unsafe { writes.apply(target) };
-    if mutable {
-        apply(world.get_mut_by_id(entity, id).ok_or_else(missing)?);
-    } else if !matches!(
-        world.modify_component_by_id(entity, id, apply),
-        Ok(Some(()))
-    ) || world.get_by_id(entity, id).is_none()
-    {
-        return Err(missing());
-    }
-    Ok(())
+    writes.commit(world, entity)
 }

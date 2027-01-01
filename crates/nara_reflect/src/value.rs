@@ -518,7 +518,7 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         schema: &ComponentSchema,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
-        self.resolve_path_with_schema_inner(path, schema, false, false)
+        self.resolve_path_with_schema_inner(path, schema, Resolution::Read)
     }
 
     /// Resolves any [`ComponentFieldPathSegment::Key`] segments in `path` against a known root
@@ -528,7 +528,7 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         shape: &ComponentValueShape,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
-        self.resolve_segments_with_shape(path.segments(), Some(shape), false, false, None)
+        self.resolve_segments_with_shape(path.segments(), 0, Some(shape), Resolution::Read, None)
             .map(|(path, _)| path)
     }
 
@@ -539,7 +539,7 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         shape: &ComponentValueShape,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
-        self.resolve_segments_with_shape(path.segments(), Some(shape), true, true, None)
+        self.resolve_segments_with_shape(path.segments(), 0, Some(shape), Resolution::Set, None)
             .map(|(path, _)| path)
     }
 
@@ -551,102 +551,7 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         schema: &ComponentSchema,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
-        let segments = path.segments();
-        if segments.is_empty() {
-            return Ok(ComponentFieldPath::empty());
-        }
-        let (prefix_len, shape) = match_schema_field_prefix(segments, schema);
-        let mut current = self.get_path_segments(&segments[..prefix_len])?;
-        let mut out = segments[..prefix_len].to_vec();
-        let mut current_shape = shape;
-        for (offset, segment) in segments[prefix_len..].iter().enumerate() {
-            let depth = prefix_len + offset;
-            let parent_path = || ComponentFieldPath::new(segments[..depth].iter().cloned());
-            let child_path = || ComponentFieldPath::new(segments[..=depth].iter().cloned());
-            current_shape = unwrap_optional_shape(current_shape);
-            match segment {
-                ComponentFieldPathSegment::Field(name) => {
-                    let ComponentValue::Map(fields) = current else {
-                        return Err(ComponentFieldPathError::ExpectedMap {
-                            path: parent_path(),
-                        });
-                    };
-                    current =
-                        fields
-                            .get(name)
-                            .ok_or_else(|| ComponentFieldPathError::MissingField {
-                                path: child_path(),
-                                field: name.clone(),
-                            })?;
-                    current_shape = step_field_shape(current_shape, name);
-                    out.push(segment.clone());
-                }
-                ComponentFieldPathSegment::Variant(expected) => {
-                    current = current.variant_payload(expected, child_path)?;
-                    current_shape = step_variant_shape(current_shape, expected);
-                    out.push(segment.clone());
-                }
-                ComponentFieldPathSegment::Index(index) => {
-                    if depth + 1 == segments.len() && current.packed_len().is_some() {
-                        packed_index(&child_path(), *index, current.packed_len().unwrap())?;
-                        out.push(segment.clone());
-                        break;
-                    }
-                    let ComponentValue::List(items) = current else {
-                        return Err(ComponentFieldPathError::ExpectedList {
-                            path: parent_path(),
-                        });
-                    };
-                    let item_index = usize::try_from(*index).unwrap_or(usize::MAX);
-                    let item_value = items.get(item_index).ok_or_else(|| {
-                        ComponentFieldPathError::IndexOutOfBounds {
-                            path: child_path(),
-                            index: *index,
-                            len: items.len(),
-                        }
-                    })?;
-                    if let Some(ComponentValueShape::KeyedList { item, key }) = current_shape
-                        && let Ok(member) = keyed_list_member(item, key)
-                        && let Some(prop_key) = item_value
-                            .get(&member.name)
-                            .and_then(|v| ComponentPropertyKey::from_value(v.into()))
-                    {
-                        out.push(ComponentFieldPathSegment::Key(prop_key));
-                        current = item_value;
-                        current_shape = Some(item.as_ref());
-                    } else {
-                        out.push(segment.clone());
-                        current = item_value;
-                        current_shape = step_list_shape(current_shape);
-                    }
-                }
-                ComponentFieldPathSegment::Key(target_key) => {
-                    let Some(ComponentValueShape::KeyedList { item, key }) = current_shape else {
-                        return Err(ComponentFieldPathError::KeyRequiresSchema {
-                            path: child_path(),
-                        });
-                    };
-                    let member = keyed_list_member(item, key).map_err(|_| {
-                        ComponentFieldPathError::KeyRequiresSchema { path: child_path() }
-                    })?;
-                    let ComponentValue::List(items) = current else {
-                        return Err(ComponentFieldPathError::ExpectedList {
-                            path: parent_path(),
-                        });
-                    };
-                    let found = find_keyed_item_index(items, &member.name, target_key).ok_or_else(
-                        || ComponentFieldPathError::KeyNotFound {
-                            path: child_path(),
-                            key: target_key.clone(),
-                        },
-                    )?;
-                    out.push(segment.clone());
-                    current = &items[found];
-                    current_shape = Some(item.as_ref());
-                }
-            }
-        }
-        Ok(ComponentFieldPath::new(out))
+        self.resolve_path_with_schema_inner(path, schema, Resolution::Canonical)
     }
 
     pub fn get_path_with_schema(
@@ -663,7 +568,7 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         schema: &ComponentSchema,
     ) -> Result<&mut ComponentValue, ComponentFieldPathError> {
-        let resolved = self.resolve_path_with_schema(path, schema)?;
+        let resolved = self.resolve_replace_path(path, schema)?;
         self.get_path_mut(&resolved)
     }
 
@@ -682,7 +587,7 @@ impl ComponentValue {
         value: ComponentValue,
         schema: &ComponentSchema,
     ) -> Result<Option<ComponentValue>, ComponentFieldPathError> {
-        let resolved = self.resolve_path_with_schema_inner(path, schema, true, true)?;
+        let resolved = self.resolve_path_with_schema_inner(path, schema, Resolution::Set)?;
         self.set_path(&resolved, value)
     }
 
@@ -692,7 +597,7 @@ impl ComponentValue {
         value: ComponentValue,
         schema: &ComponentSchema,
     ) -> Result<ComponentValue, ComponentFieldPathError> {
-        let resolved = self.resolve_path_with_schema_inner(path, schema, false, true)?;
+        let resolved = self.resolve_replace_path(path, schema)?;
         self.replace_path(&resolved, value)
     }
 
@@ -701,16 +606,32 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         schema: &ComponentSchema,
     ) -> Result<ComponentValue, ComponentFieldPathError> {
-        let resolved = self.resolve_path_with_schema_inner(path, schema, false, true)?;
+        let resolved = self.resolve_replace_path(path, schema)?;
         self.remove_path(&resolved)
+    }
+
+    pub(crate) fn resolve_replace_path(
+        &self,
+        path: &ComponentFieldPath,
+        schema: &ComponentSchema,
+    ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
+        self.resolve_path_with_schema_inner(path, schema, Resolution::Replace)
+    }
+
+    pub(crate) fn resolve_field_write(
+        &self,
+        path: &ComponentFieldPath,
+        shape: &ComponentValueShape,
+    ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
+        self.resolve_segments_with_shape(path.segments(), 0, Some(shape), Resolution::Replace, None)
+            .map(|(path, _)| path)
     }
 
     fn resolve_path_with_schema_inner(
         &self,
         path: &ComponentFieldPath,
         schema: &ComponentSchema,
-        allow_missing_leaf_field: bool,
-        forbid_key_member_mutation: bool,
+        mode: Resolution,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
         let segments = path.segments();
         if segments.is_empty() {
@@ -718,7 +639,7 @@ impl ComponentValue {
         }
         let (prefix_len, shape) = match_schema_field_prefix(segments, schema);
         let prefix = &segments[..prefix_len];
-        if allow_missing_leaf_field
+        if mode == Resolution::Set
             && prefix_len == segments.len()
             && matches!(segments.last(), Some(ComponentFieldPathSegment::Field(_)))
         {
@@ -732,57 +653,61 @@ impl ComponentValue {
             return Ok(path.clone());
         }
         let current = self.get_path_segments(prefix)?;
-        let (tail, _) = current.resolve_segments_with_shape(
-            &segments[prefix_len..],
-            shape,
-            allow_missing_leaf_field,
-            forbid_key_member_mutation,
-            None,
-        )?;
-        let mut out = prefix.to_vec();
-        out.extend(tail.into_segments());
-        Ok(ComponentFieldPath::new(out))
+        current
+            .resolve_segments_with_shape(segments, prefix_len, shape, mode, None)
+            .map(|(path, _)| path)
     }
 
     fn resolve_segments_with_shape<'a>(
         &self,
         segments: &[ComponentFieldPathSegment],
+        prefix_len: usize,
         root_shape: Option<&'a ComponentValueShape>,
-        allow_missing_leaf_field: bool,
-        forbid_key_member_mutation: bool,
+        mode: Resolution,
         mut indexes: Option<&mut NestedIndexes>,
     ) -> Result<(ComponentFieldPath, Option<&'a ComponentValueShape>), ComponentFieldPathError>
     {
         let mut current = self;
         let mut current_shape = root_shape;
-        let mut out = Vec::with_capacity(segments.len());
+        let mut out = segments[..prefix_len].to_vec();
+        let forbid_key_member_mutation = matches!(mode, Resolution::Replace | Resolution::Set);
         let mut forbidden_key_member: Option<&str> = None;
-        for (depth, segment) in segments.iter().enumerate() {
+        for (depth, segment) in segments.iter().enumerate().skip(prefix_len) {
             let is_last = depth + 1 == segments.len();
             let parent_path = || ComponentFieldPath::new(segments[..depth].iter().cloned());
             let child_path = || ComponentFieldPath::new(segments[..=depth].iter().cloned());
             current_shape = unwrap_optional_shape(current_shape);
-            let active_key_member = forbidden_key_member.take();
+            if let Some(member) = forbidden_key_member.take()
+                && matches!(
+                    segment,
+                    ComponentFieldPathSegment::Field(name) | ComponentFieldPathSegment::Variant(name)
+                        if name == member
+                )
+            {
+                return Err(ComponentFieldPathError::CannotMutateKeyMember {
+                    path: child_path(),
+                    member: member.into(),
+                });
+            }
             match segment {
                 ComponentFieldPathSegment::Field(field) => {
-                    if forbid_key_member_mutation
-                        && active_key_member.is_some_and(|key_name| key_name == field)
-                    {
-                        return Err(ComponentFieldPathError::CannotMutateKeyMember {
-                            path: child_path(),
-                            member: field.clone(),
-                        });
-                    }
                     let ComponentValue::Map(fields) = current else {
                         return Err(ComponentFieldPathError::ExpectedMap {
                             path: parent_path(),
                         });
                     };
+                    // An enum's external tag is not a record field. A field alias would
+                    // lose the payload shape and any nested key restrictions.
+                    if matches!(current_shape, Some(ComponentValueShape::Enum { .. })) {
+                        return Err(ComponentFieldPathError::ExpectedMap {
+                            path: parent_path(),
+                        });
+                    }
                     if let Some(next) = fields.get(field) {
                         current = next;
                         current_shape = step_field_shape(current_shape, field);
                         out.push(segment.clone());
-                    } else if is_last && allow_missing_leaf_field {
+                    } else if is_last && mode == Resolution::Set {
                         current_shape = step_field_shape(current_shape, field);
                         out.push(segment.clone());
                         break;
@@ -794,13 +719,23 @@ impl ComponentValue {
                     }
                 }
                 ComponentFieldPathSegment::Variant(expected) => {
+                    if current_shape.is_some_and(|s| !matches!(s, ComponentValueShape::Enum { .. }))
+                    {
+                        return Err(ComponentFieldPathError::VariantMismatch(Box::new(
+                            ComponentVariantMismatch {
+                                path: child_path(),
+                                expected: expected.clone(),
+                                actual: None,
+                            },
+                        )));
+                    }
                     current = current.variant_payload(expected, child_path)?;
                     current_shape = step_variant_shape(current_shape, expected);
                     out.push(segment.clone());
                 }
                 ComponentFieldPathSegment::Index(index) => {
-                    if is_last && current.packed_len().is_some() {
-                        packed_index(&child_path(), *index, current.packed_len().unwrap())?;
+                    if is_last && let Some(len) = current.packed_len() {
+                        packed_index(&child_path(), *index, len)?;
                         current_shape = None;
                         out.push(segment.clone());
                         break;
@@ -818,14 +753,23 @@ impl ComponentValue {
                             len: items.len(),
                         }
                     })?;
-                    if forbid_key_member_mutation
-                        && let Some(ComponentValueShape::KeyedList { item, key }) = current_shape
+                    let mut resolved = segment.clone();
+                    if let Some(ComponentValueShape::KeyedList { item, key }) = current_shape
                         && let Ok(member) = keyed_list_member(item, key)
                     {
-                        forbidden_key_member = Some(member.name.as_str());
+                        if forbid_key_member_mutation {
+                            forbidden_key_member = Some(&member.name);
+                        }
+                        if mode == Resolution::Canonical
+                            && let Some(key) = current
+                                .get(&member.name)
+                                .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+                        {
+                            resolved = ComponentFieldPathSegment::Key(key);
+                        }
                     }
                     current_shape = step_list_shape(current_shape);
-                    out.push(segment.clone());
+                    out.push(resolved);
                 }
                 ComponentFieldPathSegment::Key(target_key) => {
                     let Some(ComponentValueShape::KeyedList { item, key }) = current_shape else {
@@ -861,7 +805,11 @@ impl ComponentValue {
                     }
                     current = &items[idx];
                     current_shape = Some(item.as_ref());
-                    out.push(ComponentFieldPathSegment::Index(index));
+                    out.push(if mode == Resolution::Canonical {
+                        segment.clone()
+                    } else {
+                        ComponentFieldPathSegment::Index(index)
+                    });
                 }
             }
         }
@@ -1078,6 +1026,14 @@ fn packed_index(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    Read,
+    Canonical,
+    Replace,
+    Set,
+}
+
 fn match_schema_field_prefix<'a>(
     segments: &[ComponentFieldPathSegment],
     schema: &'a ComponentSchema,
@@ -1196,9 +1152,9 @@ impl NestedIndexes {
     {
         let (resolved, leaf) = target.resolve_segments_with_shape(
             path.segments(),
+            0,
             Some(shape),
-            true,
-            true,
+            Resolution::Set,
             Some(self),
         )?;
         self.invalidate(resolved.segments());
@@ -1218,7 +1174,10 @@ impl NestedIndexes {
             node = next;
         }
         node.children.remove(leaf);
-        if matches!(leaf, ComponentFieldPathSegment::Index(_)) {
+        if matches!(
+            leaf,
+            ComponentFieldPathSegment::Index(_) | ComponentFieldPathSegment::Key(_)
+        ) {
             // Replacing a whole item can also change its identity in the parent list.
             node.keys = None;
         }

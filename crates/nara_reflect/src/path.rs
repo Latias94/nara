@@ -125,7 +125,7 @@ impl ComponentFieldPath {
             .and_then(|suffix| {
                 suffix
                     .strip_prefix('.')
-                    .or_else(|| suffix.starts_with('#').then_some(suffix))
+                    .or_else(|| suffix.starts_with(['#', '[']).then_some(suffix))
             })
             .ok_or_else(|| ComponentFieldPathParseError::ComponentPrefix(component.clone()))?;
         relative.parse().map_err(|error| match error {

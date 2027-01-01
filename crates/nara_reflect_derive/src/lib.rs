@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro::TokenStream;
@@ -220,6 +222,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     for field in fields {
         let persistent = parse_field(
             field,
+            false,
             Some((&default_field_capabilities, &component_capabilities)),
         )?;
         if persistent.metadata.skip.is_some() {
@@ -317,7 +320,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             };
             let value = match initial {
                 Expr::Lit(literal) if matches!(literal.lit, Lit::Str(_)) => {
-                    quote!(::std::string::String::from(#initial))
+                    quote!(<::std::string::String as ::core::convert::From<_>>::from(#initial))
                 }
                 _ => quote!(#initial),
             };
@@ -328,7 +331,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         });
         let value = if persistent_fields.is_empty() {
             quote!(#support::ComponentValue::map(::core::iter::empty::<(
-                &'static str, #support::ComponentValue,
+                &'static ::core::primitive::str, #support::ComponentValue,
             )>()))
         } else {
             quote!(#support::ComponentValue::map([#(#values),*]))
@@ -369,6 +372,14 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             "validate requires a named component struct",
         ));
     }
+    let validate_encode = args
+        .validator
+        .as_ref()
+        .map(|validate| quote!(#validate(self)?;));
+    let validate_decode = args
+        .validator
+        .as_ref()
+        .map(|validate| quote!(#validate(&component)?;));
     let validator = args.validator.as_ref().map(|validator| {
         quote! {
             .with_value_validator(|schema, value| {
@@ -408,7 +419,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         #asset_demand_checks
 
         impl #support::Schema for #name {
-            const COMPONENT_ID: &'static str = #component_id;
+            const COMPONENT_ID: &'static ::core::primitive::str = #component_id;
 
             fn type_schema() -> ::core::result::Result<#support::TypeSchema, #support::ComponentCodecError> {
                 #component_defaults
@@ -426,17 +437,20 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
                 value: #support::ComponentValueRef<'_>,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                 let schema = <Self as #support::Schema>::cached_type_schema()?;
-                #support::validate_component_value(&schema, value)?;
-                ::core::result::Result::Ok(#component_decoder)
+                #support::validate_component_structure(&schema, value)?;
+                let component = #component_decoder;
+                #validate_decode
+                ::core::result::Result::Ok(component)
             }
 
             fn encode_component(
                 &self,
             ) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
                 let value = #support::encode_fields(&[#(#field_encoders),*])?;
-                #support::validate_component_value(
-                    <Self as #support::Schema>::cached_type_schema()?.as_ref(), &value,
+                #support::validate_component_structure(
+                    &*<Self as #support::Schema>::cached_type_schema()?, &value,
                 )?;
+                #validate_encode
                 ::core::result::Result::Ok(value)
             }
 
@@ -589,7 +603,7 @@ fn field_accessors(
         }
     };
     quote! {
-        const NATIVE_TRANSACTION_FIELDS: bool = true;
+        const NATIVE_TRANSACTION_FIELDS: ::core::primitive::bool = true;
 
         fn get_field(&self, path: &#support::ComponentFieldPath)
             -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError>
@@ -610,11 +624,11 @@ fn field_accessors(
 
 fn postcard_defaults(support: &TokenStream2) -> TokenStream2 {
     quote! {
-        fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
-            <Self as #support::Schema>::encode_postcard_with_limits(self, #support::PostcardLimits::default())
+        fn encode_postcard(&self) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u8>, #support::ComponentCodecError> {
+            <Self as #support::Schema>::encode_postcard_with_limits(self, <#support::PostcardLimits as ::core::default::Default>::default())
         }
-        fn decode_postcard(bytes: &[u8]) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-            <Self as #support::Schema>::decode_postcard_with_limits(bytes, #support::PostcardLimits::default())
+        fn decode_postcard(bytes: &[::core::primitive::u8]) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+            <Self as #support::Schema>::decode_postcard_with_limits(bytes, <#support::PostcardLimits as ::core::default::Default>::default())
         }
     }
 }
@@ -667,13 +681,13 @@ fn postcard_methods(
     quote! {
         #support::__schema_postcard_methods! {
             #defaults
-            fn encode_postcard_with_limits(&self, _limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<u8>, #support::ComponentCodecError> {
+            fn encode_postcard_with_limits(&self, _limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u8>, #support::ComponentCodecError> {
                 #write_checks
                 #validate_write
                 #support::encode_postcard_fields(&[#(#writes),*], _limits)
             }
 
-            fn decode_postcard_with_limits(#mutable bytes: &[u8], _limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+            fn decode_postcard_with_limits(#mutable bytes: &[::core::primitive::u8], _limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                 #budget
                 let component = #constructed;
                 #support::finish_postcard(bytes)?;
@@ -707,19 +721,19 @@ fn postcard_checks(
         });
         let range = field.range.as_ref().map(|range| {
             let min = range.min.as_ref().map(|(inclusive, bound)| {
-                let compare = if *inclusive { quote!(<) } else { quote!(<=) };
+                let compare = if *inclusive { quote!(>=) } else { quote!(>) };
                 quote! {
                     let minimum: #ty = #bound;
-                    if #value #compare minimum {
+                    if !(#value #compare minimum) {
                         return ::core::result::Result::Err(#support::ComponentCodecError::invalid_field(#id, "value in schema range"));
                     }
                 }
             });
             let max = range.max.as_ref().map(|(inclusive, bound)| {
-                let compare = if *inclusive { quote!(>) } else { quote!(>=) };
+                let compare = if *inclusive { quote!(<=) } else { quote!(<) };
                 quote! {
                     let maximum: #ty = #bound;
-                    if #value #compare maximum {
+                    if !(#value #compare maximum) {
                         return ::core::result::Result::Err(#support::ComponentCodecError::invalid_field(#id, "value in schema range"));
                     }
                 }
@@ -781,19 +795,21 @@ fn parse_component_args(attributes: &[Attribute]) -> Result<ComponentArgs> {
                 let span = meta.path.span();
                 set_once(&mut args.use_default, span, span, "default")
             } else if meta.path.is_ident("component_capabilities") {
+                let span = meta.path.span();
                 let capabilities = parse_capabilities(meta)?;
                 set_once(
                     &mut args.component_capabilities,
                     capabilities,
-                    attribute.span(),
+                    span,
                     "component_capabilities",
                 )
             } else if meta.path.is_ident("field_capabilities") {
+                let span = meta.path.span();
                 let capabilities = parse_capabilities(meta)?;
                 set_once(
                     &mut args.field_capabilities,
                     capabilities,
-                    attribute.span(),
+                    span,
                     "field_capabilities",
                 )
             } else if meta.path.is_ident("tombstone") {
@@ -802,7 +818,7 @@ fn parse_component_args(attributes: &[Attribute]) -> Result<ComponentArgs> {
             } else if meta.path.is_ident("crate") {
                 let literal: LitStr = meta.value()?.parse()?;
                 let path = literal.parse()?;
-                set_once(&mut args.crate_path, path, literal.span(), "crate")
+                set_once(&mut args.crate_path, path, meta.path.span(), "crate")
             } else if meta.path.is_ident("authoring_initial") {
                 set_once(
                     &mut args.authoring_initial,
@@ -818,12 +834,8 @@ fn parse_component_args(attributes: &[Attribute]) -> Result<ComponentArgs> {
     Ok(args)
 }
 
-fn parse_field(
-    field: Field,
-    component_capabilities: Option<(&[Capability], &[Capability])>,
-) -> Result<PersistentField> {
-    if let Some(attribute) = field
-        .attrs
+fn reject_cfg_attrs(attrs: &[Attribute]) -> Result<()> {
+    if let Some(attribute) = attrs
         .iter()
         .find(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
     {
@@ -832,6 +844,15 @@ fn parse_field(
             "configuration-dependent persistent fields are not supported",
         ));
     }
+    Ok(())
+}
+
+fn parse_field(
+    field: Field,
+    tuple_payload: bool,
+    component_capabilities: Option<(&[Capability], &[Capability])>,
+) -> Result<PersistentField> {
+    reject_cfg_attrs(&field.attrs)?;
     let ident = field
         .ident
         .ok_or_else(|| Error::new_spanned(&field.ty, "persistent field must be named"))?;
@@ -842,6 +863,12 @@ fn parse_field(
         .filter(|attribute| attribute.path().is_ident("schema"))
     {
         attribute.parse_nested_meta(|meta| {
+            if tuple_payload && (meta.path.is_ident("default") || meta.path.is_ident("id")) {
+                return Err(Error::new_spanned(
+                    &meta.path,
+                    "a tuple payload cannot declare default or id",
+                ));
+            }
             if component_capabilities.is_none()
                 && [
                     "alias",
@@ -865,13 +892,9 @@ fn parse_field(
                 args.aliases.push(meta.value()?.parse()?);
                 Ok(())
             } else if meta.path.is_ident("capabilities") {
+                let span = meta.path.span();
                 let capabilities = parse_capabilities(meta)?;
-                set_once(
-                    &mut args.capabilities,
-                    capabilities,
-                    attribute.span(),
-                    "capabilities",
-                )
+                set_once(&mut args.capabilities, capabilities, span, "capabilities")
             } else if meta.path.is_ident("initial") {
                 set_once(
                     &mut args.initial,
@@ -880,8 +903,9 @@ fn parse_field(
                     "initial",
                 )
             } else if meta.path.is_ident("range") {
+                let span = meta.path.span();
                 let range = parse_numeric_range(meta)?;
-                set_once(&mut args.range, range, attribute.span(), "range")
+                set_once(&mut args.range, range, span, "range")
             } else if meta.path.is_ident("asset_demand") {
                 let ident: Ident = meta.value()?.parse()?;
                 let demand = AssetDemand::parse(&ident)?;
@@ -1202,7 +1226,7 @@ fn field_shape_fn(field: &PersistentField, support: &TokenStream2) -> TokenStrea
         return quote_spanned! {span=>
             || <#ty as #support::SchemaValue>::value_shape()?
                 .with_asset_reference_demand(#demand)
-                .map_err(|error| #support::ComponentCodecError::Message(error.to_string()))
+                .map_err(|error| #support::ComponentCodecError::Message(::std::string::ToString::to_string(&error)))
         };
     }
     let shape = field_shape(field, support);
@@ -1217,7 +1241,7 @@ fn field_shape(field: &PersistentField, support: &TokenStream2) -> TokenStream2 
             let demand = demand.tokens(support);
             quote_spanned! {span=>
                 #shape.with_asset_reference_demand(#demand)
-                    .map_err(|error| #support::ComponentCodecError::Message(error.to_string()))?
+                    .map_err(|error| #support::ComponentCodecError::Message(::std::string::ToString::to_string(&error)))?
             }
         }
         None => shape,
@@ -1275,7 +1299,8 @@ fn support_path(explicit: Option<Path>) -> Result<TokenStream2> {
         // own crate name so this path also works when expanding inside the library itself.
         let name = match crate_name(package) {
             Ok(FoundCrate::Itself) => Ident::new(package, Span::call_site()),
-            Ok(FoundCrate::Name(name)) => Ident::new(&name, Span::call_site()),
+            Ok(FoundCrate::Name(name)) => syn::parse_str::<Ident>(&name)
+                .or_else(|_| syn::parse_str::<Ident>(&format!("r#{name}")))?,
             Err(_) => continue,
         };
         return Ok(quote!(::#name::__macro_support));
@@ -1296,4 +1321,49 @@ fn set_once<T>(slot: &mut Option<T>, value: T, span: Span, name: &str) -> Result
 
 fn require<T>(value: Option<T>, span: Span, message: &str) -> Result<T> {
     value.ok_or_else(|| Error::new(span, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+    #[test]
+    fn tuple_payload_rejects_record_only_attributes() {
+        for attr in [quote!(default), quote!(id = "other")] {
+            let input = parse_quote!(
+                #[schema(crate = "reflect")]
+                enum State {
+                    #[schema(discriminant = 0)]
+                    Active(#[schema(#attr)] u32),
+                }
+            );
+            assert!(values::expand_value(input).is_err());
+        }
+    }
+    #[test]
+    fn conditional_variants_and_newtypes_are_rejected_before_expansion() {
+        for input in [
+            parse_quote!(
+                #[schema(crate = "reflect")]
+                enum State {
+                    #[cfg(any())]
+                    #[schema(discriminant = 1)]
+                    Active,
+                }
+            ),
+            parse_quote!(
+                #[schema(crate = "reflect", bitmask(bits = 8))]
+                struct Flags(#[cfg_attr(any(), doc = "x")] u8);
+            ),
+        ] {
+            assert!(values::expand_value(input).is_err());
+        }
+    }
+    #[test]
+    fn invalid_steps_are_macro_errors() {
+        for step in [quote!(0), quote!(-0.1), quote!(1e400), quote!(1e40f32)] {
+            let field = parse_quote!(#[schema(step=#step)] size:f32);
+            assert!(parse_field(field, false, Some((&[], &[]))).is_err());
+        }
+    }
 }

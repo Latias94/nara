@@ -145,6 +145,9 @@ impl fmt::Display for PendingInputLimitExceeded {
 
 impl Error for PendingInputLimitExceeded {}
 
+/// Failure to capture a fixed tick when pending input exceeds its limits.
+pub type FixedInputError = PendingInputLimitExceeded;
+
 /// A held action and its seat and context.
 pub type RecordedHeldAction = (InputSeatId, ActionId, ActionContext, ActionValue);
 /// A hold's completion fraction and its seat and context.
@@ -632,13 +635,16 @@ impl FixedInputOverride {
 impl ActionState {
     /// Consumes live accumulated input once to submit a local rollback input. Call this on
     /// the capture path only and feed the returned snapshot back on its assigned tick.
+    /// Pass the live buffer to include pending presses on unmapped seats in modal
+    /// cancellation. Use `None` when capturing without a buffer.
     pub fn capture_fixed_input(
         &mut self,
         maps: &ActionMaps,
+        buffer: Option<&ActionBuffer>,
         elapsed: Duration,
         tick: u64,
-    ) -> Result<RecordedActions, PendingInputLimitExceeded> {
-        self.advance_fixed(maps, elapsed);
+    ) -> Result<RecordedActions, FixedInputError> {
+        self.advance_fixed(maps, buffer, elapsed);
         self.take_fixed_input()
             .filter(|actions| self.remember_submitted_presses(maps, actions))
             .map(Arc::unwrap_or_clone)
@@ -682,7 +688,7 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
     } else {
         let live = live.bypass_change_detection();
         if live_tick {
-            live.advance_fixed(&maps, time.elapsed());
+            live.advance_fixed(&maps, Some(&buffer), time.elapsed());
         }
         #[cfg(feature = "replay")]
         let captured = match replay.as_deref_mut() {

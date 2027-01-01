@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::{
-    PostcardElementBudget, PostcardReference, referenced_product,
+    PostcardElementBudget, PostcardLimits, PostcardReference, referenced_product,
     visit_postcard_field_references_with_demand, write_postcard_field,
     write_postcard_field_at_depth,
 };
@@ -30,11 +30,34 @@ impl TypeSchema {
     pub fn encode_postcard_value_with_references(
         &self,
         value: &ComponentValue,
+        visit: impl FnMut(PostcardReference),
+    ) -> Result<Vec<u8>, ComponentCodecError> {
+        self.encode_postcard_value_with_references_and_limits(
+            value,
+            PostcardLimits::default(),
+            visit,
+        )
+    }
+
+    /// Encodes all fields with one caller-supplied collection budget.
+    pub fn encode_postcard_value_with_limits(
+        &self,
+        value: &ComponentValue,
+        limits: PostcardLimits,
+    ) -> Result<Vec<u8>, ComponentCodecError> {
+        self.encode_postcard_value_with_references_and_limits(value, limits, |_| {})
+    }
+
+    /// Visits references in wire order while enforcing a shared collection budget.
+    pub fn encode_postcard_value_with_references_and_limits(
+        &self,
+        value: &ComponentValue,
+        limits: PostcardLimits,
         mut visit: impl FnMut(PostcardReference),
     ) -> Result<Vec<u8>, ComponentCodecError> {
         validate_component_value(self, value)?;
         let mut bytes = Vec::new();
-        let mut budget = PostcardElementBudget::default();
+        let mut budget = PostcardElementBudget::with_limit(limits.max_elements);
         let absent = ComponentValue::Null;
         for field in self.fields() {
             let name = field.id().as_str();
@@ -103,7 +126,9 @@ fn write_value(
             visit(PostcardReference::asset(product, *demand));
         }
         (Shape::AssetRef { demand }, value) => {
-            let reference = decode_asset_reference_value(value)?;
+            let reference = decode_asset_reference_value(value).map_err(|_| {
+                ComponentCodecError::invalid_field(field, "a canonical asset reference")
+            })?;
             let product = referenced_product(&reference, field)?;
             write_postcard_field(bytes, &reference, field)?;
             visit(PostcardReference::asset(product, *demand));
