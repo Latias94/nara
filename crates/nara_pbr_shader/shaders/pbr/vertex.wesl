@@ -15,6 +15,13 @@ fn toward_camera(relative: vec3f) -> vec3f {
     return select(-view.forward.xyz, camera_eye_relative().xyz - relative, view.eye.w != 0.0);
 }
 
+// Inverse rows carry translation residuals in w. Only xyz transforms directions.
+fn local_direction(draw_index: u32, direction: vec3f) -> vec3f {
+    let rows = draws[draw_index].local_from_world_rows;
+    let inverse = transpose(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz));
+    return unit(inverse * direction, vec3f(0.0, 0.0, 1.0));
+}
+
 struct AuxVertex {
     @location(9) normal_thickness: vec4f,
     @location(10) motion_accumulation: vec4f,
@@ -36,7 +43,7 @@ struct Varyings {
     @location(11) @interpolate(flat) indirect_lod_fade: f32,
 };
 
-fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool) -> Varyings {
+fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool, is_shadow_pass: bool) -> Varyings {
     let draw = draws[draw_index];
     let appearance = appearances[draw_index];
     let vertex = morph_vertex(base, vertex_index, draw.morph);
@@ -51,9 +58,10 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let relative = world_offset + translation;
     // Use the camera basis for the hook inputs in every pass, even if the shadow
     // projection uses a different origin.
-    @if(MATERIAL_HOOKS) let camera_relative = world_offset + relative_translation(
+    @if(MATERIAL_HOOKS) let center = relative_translation(
         world_from_local[3].xyz, view.camera_world_origin.xyz, translation_low);
-    @if(!MATERIAL_HOOKS) let camera_relative = relative;
+    @if(!MATERIAL_HOOKS) let center = translation;
+    let camera_relative = world_offset + center;
     // Only the absolute material input rounds to world precision.
     let world = world_from_local[3].xyz + (translation_low + world_offset);
     let tangent = (world_from_local * pose * vec4(vertex.tangent.xyz, 0.0)).xyz;
@@ -78,6 +86,7 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
         view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001),
         select(vec4f(local_unit_normal, 1.0), aux.normal_thickness, has_aux),
         aux.motion_accumulation, aux.cluster_flags,
+        center, world_from_local[0].xyz, world_from_local[1].xyz, world_from_local[2].xyz, is_shadow_pass, false,
     ));
     let displaced_relative = relative + displaced.world_offset;
     @if(MATERIAL_HOOKS) let varying_relative = camera_relative + displaced.world_offset;

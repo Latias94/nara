@@ -71,6 +71,7 @@ fn device_limits(limits: &wgpu::Limits) -> FoliageLimits {
 }
 
 mod pipeline;
+pub(super) use pipeline::BladePass;
 mod slot;
 mod uniform;
 use slot::*;

@@ -34,6 +34,10 @@ pub(in crate::foliage::feature) struct FoliageUniform {
     controls: BladeControls,
     phases: [f32; 4],
     colors: [[f32; 4]; 4],
+    previous_clip: [[f32; 4]; 4],
+    previous_globals: nara_render_data::GlobalShaderParams,
+    previous_wind: [f32; 4],
+    jitter: [f32; 4],
 }
 
 // Fill the three previously unused lanes next to the interactor count.
@@ -205,6 +209,22 @@ impl FoliageUniform {
         } else {
             Default::default()
         };
+        // Blades stay in the current camera basis. Committed wind tiles instead use
+        // the previous eye, while a rewound fallback uses the supplied current eye.
+        let delta = view.temporal.delta_seconds;
+        let previous_globals = if field.settings.use_world_wind {
+            wind_field.previous_view_globals(delta, view.wind_origin(camera))
+        } else {
+            Default::default()
+        };
+        let origin_delta = camera - view.temporal.prev_origin;
+        let shift = if wind_field.previous_environment().is_some() {
+            origin_delta
+        } else {
+            Vec3::ZERO
+        };
+        let previous_phase =
+            f64::from(finite(field.settings.wind_speed, 1.8)) * (elapsed - f64::from(delta));
         let minimum_height = finite(field.settings.blade_height_min, 0.38).clamp(0.01, 64.0);
 
         let [row_x, row_y, row_z, row_w] = view
@@ -317,7 +337,7 @@ impl FoliageUniform {
             ),
             frustum,
             local_from_grid: from_grid,
-            camera_spacing: [0., 0., 0., spacing],
+            camera_spacing: origin_delta.extend(spacing).to_array(),
             grid_offsets: [x.from_eye, z.from_eye, x.from_field, z.from_field],
             // The low bits identify the absolute world cell for the shader's wrapping hash.
             cell_origin: [x.first as u32, z.first as u32, 0, 0],
@@ -388,6 +408,27 @@ impl FoliageUniform {
             species_colors,
             controls: BladeControls::from(&field.settings),
             phases: [rolling, gust, pixel_x, pixel_y],
+            previous_clip: crate::gpu::rebase_previous_raster_clip(
+                view.prev_raster_relative_world_to_clip,
+                camera,
+                view.temporal.prev_origin,
+            )
+            .to_cols_array_2d(),
+            previous_globals,
+            previous_wind: [
+                (previous_phase - spatial_phase(direction)).rem_euclid(std::f64::consts::TAU)
+                    as f32,
+                (previous_phase * 0.61 - spatial_phase(gust_direction))
+                    .rem_euclid(std::f64::consts::TAU) as f32,
+                shift.x,
+                shift.z,
+            ],
+            jitter: [
+                view.jitter_pixels.x * pixel_x,
+                -view.jitter_pixels.y * pixel_y,
+                view.previous_jitter_pixels.x * pixel_x,
+                -view.previous_jitter_pixels.y * pixel_y,
+            ],
             colors: [
                 field.settings.root_color,
                 field.settings.tip_color,

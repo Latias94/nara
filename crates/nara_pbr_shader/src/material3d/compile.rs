@@ -26,7 +26,7 @@ impl Material3dHooks {
     }
 }
 
-/// Compiles an authored WGSL material against hook ABI v1 and the stock mesh and coverage passes.
+/// Compiles an authored WGSL material against hook ABI v2 and the stock mesh and coverage passes.
 ///
 /// `vertex_displace` runs on morphed, skinned, world-transformed vertices in the camera and
 /// shadow passes. All hooks receive the unmodified per-instance tint and custom values

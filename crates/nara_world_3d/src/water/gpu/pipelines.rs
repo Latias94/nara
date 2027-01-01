@@ -4,6 +4,7 @@ use super::*;
 struct WaterPipelineKey {
     target: PipelineKey,
     river: bool,
+    reactive: bool,
 }
 
 const CUSTOM_PIPELINE_LIMIT: usize = 16;
@@ -96,9 +97,14 @@ impl WaterPipelineCache {
         &self,
         target: PipelineKey,
         river: bool,
+        reactive: bool,
         hook: Option<&crate::water::surface::Shader>,
     ) -> bool {
-        let key = WaterPipelineKey { target, river };
+        let key = WaterPipelineKey {
+            target,
+            river,
+            reactive,
+        };
         match hook {
             None => self.pipelines.stock.contains_key(&key),
             Some(shader) => self
@@ -113,11 +119,13 @@ impl WaterPipelineCache {
         device: &wgpu::Device,
         view: EffectPsoView3d,
         river: bool,
+        reactive: bool,
         hook: Option<&crate::water::surface::Shader>,
     ) -> wgpu::RenderPipeline {
         let key = WaterPipelineKey {
             target: PipelineKey::effect(view).unwrap(),
             river,
+            reactive,
         };
         self.pipelines
             .get_or_create(key, hook.map(|shader| shader.digest), || {
@@ -141,7 +149,7 @@ impl WaterPipelineCache {
                         primitive: Default::default(),
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: view.depth_format.unwrap(),
-                            depth_write_enabled: Some(true),
+                            depth_write_enabled: Some(!reactive),
                             depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                             stencil: Default::default(),
                             bias: Default::default(),
@@ -152,9 +160,9 @@ impl WaterPipelineCache {
                         },
                         fragment: Some(wgpu::FragmentState {
                             module: shader,
-                            entry_point: Some("fs_main"),
+                            entry_point: Some(if reactive { "fs_reactive" } else { "fs_main" }),
                             compilation_options: Default::default(),
-                            targets: &[Some(view.color_format.into())],
+                            targets: &[Some(water_target(view.color_format, reactive))],
                         }),
                         multiview_mask: None,
                         cache: self.pipeline_cache.as_ref(),
@@ -162,6 +170,25 @@ impl WaterPipelineCache {
                 )
             })
             .clone()
+    }
+}
+
+fn water_target(format: wgpu::TextureFormat, reactive: bool) -> wgpu::ColorTargetState {
+    if !reactive {
+        return format.into();
+    }
+    let max = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Max,
+    };
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState {
+            color: max,
+            alpha: max,
+        }),
+        write_mask: wgpu::ColorWrites::RED,
     }
 }
 
@@ -243,12 +270,14 @@ fn webgpu_core_water_layout() {
         (6, 3),
         "Portable-Core",
     );
-    nara_render_3d::assert_webgpu_core_layout(
+    crate::shader::audit_surface_layout(
         WATER_LABEL,
         &[
             &surface_entries(),
             &WorldLighting::layout_entries(false),
+            &[],
             &nara_render_3d::scene_lighting_layout_entries(),
         ],
+        [[2, 1, 1, 0, 2], [14, 6, 6, 3, 4]],
     );
 }

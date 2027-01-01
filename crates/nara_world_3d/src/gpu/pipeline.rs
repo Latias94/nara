@@ -30,19 +30,10 @@ impl PipelineKey {
         self.has_scene_lighting = self.color.is_some() && enabled;
         self
     }
-    pub(crate) fn foliage(
-        view: &RenderFeature3dView<'_>,
-        color: bool,
-        shadow: bool,
-        coverage: bool,
-    ) -> Self {
-        if color {
-            Self::from(view).with_lighting(true)
-        } else {
-            Self {
-                depth_coverage: coverage,
-                ..Self::depth(view, shadow)
-            }
+    pub(crate) fn foliage_shadow(view: &RenderFeature3dView<'_>, coverage: bool) -> Self {
+        Self {
+            depth_coverage: coverage,
+            ..Self::depth(view, true)
         }
     }
     pub(crate) fn target(&self, vertex_buffers: u32) -> nara_render_core::gpu::PipelineTarget<'_> {

@@ -115,6 +115,7 @@ fn nara_motion_previous(base: Vertex, baked: bool, vertex_index: u32, current: V
         nara_motion_view.previous_globals.wind_tile.xy + relative.xz / max(wind_motion.y, 0.001),
         select(vec4f(local_normal, 1.0), aux.normal_thickness, has_aux),
         aux.motion_accumulation, aux.cluster_flags,
+        translation, model[0].xyz, model[1].xyz, model[2].xyz, false, true,
     ));
     return nara_motion_view.previous_clip * vec4f(relative + displaced.world_offset, 1.0);
 }
@@ -168,7 +169,7 @@ fn nara_motion_vs_aux_history(base: Vertex, aux: AuxVertex, prior: nara_motion_l
 }
 
 fn nara_motion_vertex(base: Vertex, prior: Vertex, baked: bool, vertex_index: u32, draw_slot: u32, instance: u32, indirect_lod_fade: f32, aux: AuxVertex, has_aux: bool) -> nara_motion_varyings {
-    let current = mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux);
+    let current = mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux, false);
     var previous_clip = vec4f(0.0);
     if nara_motion_view.first_instance_and_reset.y == 0u {
         let previous = nara_motion_draws[instance - nara_motion_view.first_instance_and_reset.x];

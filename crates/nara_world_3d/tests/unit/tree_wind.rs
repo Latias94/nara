@@ -100,7 +100,9 @@ fn builtin_tree_wind_shader_matches_dynamic_compilation() {
         dynamic.previous_parameters_binding()
     );
     for cloud in [false, true] {
-        assert_eq!(shader.gpu_source(cloud), dynamic.gpu_source(cloud));
+        let source = shader.gpu_source(cloud);
+        assert_eq!(source, dynamic.gpu_source(cloud));
+        nara_pbr_shader::binding_budget::assert_webgpu_core("seasonal", &source, true);
     }
     let dynamic = Shader3dAsset::from_compiled(dynamic);
     assert_eq!(
@@ -128,4 +130,17 @@ fn seasonal_shadow_coverage_validates_in_nonuniform_fragment_flow() {
         "#,
     );
     validate_wgsl(&parse_wgsl(&source).unwrap(), &source).unwrap();
+}
+
+#[test]
+fn tree_products_canonicalize_signed_zero() {
+    let mut params = TreeParams::from_species(TreeSpecies3d::Oak, 42);
+    params.gnarliness = 0.0;
+    params.leaf_color.r = 0.0;
+    params.bark_color.b = 0.0;
+    let expected = (params.mesh_products(), params.image_products());
+    params.gnarliness = -0.0;
+    params.leaf_color.r = -0.0;
+    params.bark_color.b = -0.0;
+    assert_eq!((params.mesh_products(), params.image_products()), expected);
 }

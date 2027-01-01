@@ -1,4 +1,4 @@
-//! Typed, single-output material DAGs for the Full PBR ABI v1. Outputs are sinks.
+//! Typed, single-output material DAGs for the Full PBR ABI v2. Outputs are sinks.
 //! Texture slots 0/1 use group 3 bindings 4/5 and share sampler 6. Uniform parameters
 //! use typed fields in documents and vec4 fields in raw IR, named `p{slot}` in binding 0. Callers supply a conservative
 //! `Material3dOptions::vertex_bounds_padding` for animated displacement.
@@ -11,7 +11,7 @@ mod emit;
 pub use document::*;
 
 pub const MAX_SHADER_NODES: usize = 256;
-const _: () = assert!(crate::MATERIAL_3D_HOOK_ABI_VERSION == 1);
+const _: () = assert!(crate::MATERIAL_3D_HOOK_ABI_VERSION == 2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaderValueType {
     Float,

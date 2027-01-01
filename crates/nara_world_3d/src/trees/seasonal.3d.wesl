@@ -6,8 +6,13 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let bark = (input.aux_cluster_flags.y & 1u) != 0u;
     var world_normal = input.world_normal;
     if (input.aux_cluster_flags.y & 6u) != 0u {
-        let normal_from_local = draws[input.instance_index].local_from_world_rows;
-        world_normal = tree_direction((normal_from_local * input.aux_normal_thickness.xyz).xyz);
+        // Inverse transpose up to a positive scale, including mirrored instances.
+        let x = input.world_from_local_x;
+        let y = input.world_from_local_y;
+        let z = input.world_from_local_z;
+        let cofactors = mat3x3f(cross(y, z), cross(z, x), cross(x, y));
+        let orientation = select(1.0, -1.0, dot(x, cofactors[0]) < 0.0);
+        world_normal = tree_direction(cofactors * input.aux_normal_thickness.xyz * orientation);
     }
     let wind = input.wind_direction_speed;
     let custom = input.instance_custom;

@@ -79,6 +79,7 @@ use uniform::{PixelWater, WaterUniform};
 mod culling_tests;
 struct WaterDraw {
     pipeline: wgpu::RenderPipeline,
+    reactive: Option<wgpu::RenderPipeline>,
     entity: Entity,
     foam: wgpu::TextureView,
     foam_layer: Option<u32>,
@@ -89,6 +90,24 @@ struct WaterDraw {
     ring_start: u32,
     ring_count: u32,
     offsets: [u32; 2],
+}
+
+impl WaterDraw {
+    fn record(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        grid_defaults: &wgpu::Buffer,
+        pipeline: &wgpu::RenderPipeline,
+    ) {
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, self.vertices.as_ref().unwrap_or(grid_defaults).slice(..));
+        pass.set_bind_group(0, &self.bindings, &self.offsets);
+        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.count, 0, 0..1);
+        if self.ring_count > 1 {
+            pass.draw_indexed(self.ring_start..self.count, 0, 1..self.ring_count);
+        }
+    }
 }
 
 struct PendingWater {
@@ -152,6 +171,7 @@ struct WaterDeviceState {
     lighting: Option<wgpu::BindGroup>,
     pending: Vec<PendingWater>,
     draws: Vec<WaterDraw>,
+    replay: Option<(nara_render_core::RenderViewId, wgpu::BindGroup)>,
 }
 
 struct ExtractedWater {
@@ -240,7 +260,8 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::SCENE_COLOR
+            flags: nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK
+                | nara_render_3d::FeatureFlags::SCENE_COLOR
                 | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
@@ -304,6 +325,7 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
         self.device.draws.clear();
+        self.device.replay = None;
         self.device.lighting = None;
         if !submitted {
             self.device.staged_reflections.clear();
@@ -349,21 +371,76 @@ impl RenderFeature3d for WaterFeature3d {
                     .ok_or(WgpuRenderError::InvalidTarget(
                         "Water3d requires scene lighting bindings",
                     ))?;
+            self.device.replay = Some((view.view.id, scene_lighting.clone()));
             pass.set_bind_group(3, scene_lighting, &[]);
             if let Some(lighting) = &self.device.lighting {
                 pass.set_bind_group(1, lighting, &[]);
             }
             for draw in &self.device.draws {
-                pass.set_pipeline(&draw.pipeline);
-                pass.set_vertex_buffer(
-                    0,
-                    draw.vertices.as_ref().unwrap_or(grid_defaults).slice(..),
-                );
-                pass.set_bind_group(0, &draw.bindings, &draw.offsets);
-                pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.count, 0, 0..1);
-                if draw.ring_count > 1 {
-                    pass.draw_indexed(draw.ring_start..draw.count, 0, 1..draw.ring_count);
+                draw.record(pass, grid_defaults, &draw.pipeline);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output != nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+            || self
+                .device
+                .replay
+                .as_ref()
+                .is_none_or(|(id, _)| *id != view.view.id)
+        {
+            return Ok(());
+        }
+        let Some(state) = &mut self.device.gpu else {
+            return Ok(());
+        };
+        let target = crate::gpu::PipelineKey::from(view);
+        let formats = EffectPsoView3d {
+            color_format: view.color_format,
+            depth_format: Some(view.depth_format),
+            sample_count: view.sample_count,
+        };
+        let mut count = 0;
+        for draw in &mut self.device.draws {
+            let river = draw.vertices.is_some();
+            if !state.cache.resident(target, river, true, None) {
+                gpu::admit_surface(gpu.gpu_context().into(), Some(target), river)?;
+            }
+            draw.reactive = Some(
+                state
+                    .cache
+                    .pipeline(gpu.device(), formats, river, true, None),
+            );
+            count += 1 + usize::from(draw.ring_count > 1);
+        }
+        gpu.record_draw_calls(count);
+        Ok(())
+    }
+
+    fn draw_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+            && let Some((id, scene)) = &self.device.replay
+            && *id == view.view.id
+            && let Some(state) = &self.device.gpu
+            && let Some(lighting) = &self.device.lighting
+        {
+            pass.set_bind_group(3, scene, &[]);
+            pass.set_bind_group(1, lighting, &[]);
+            for draw in &self.device.draws {
+                if let Some(pipeline) = &draw.reactive {
+                    draw.record(pass, &state.grid_vertex_defaults, pipeline);
                 }
             }
         }
