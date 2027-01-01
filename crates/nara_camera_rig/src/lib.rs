@@ -1,4 +1,5 @@
 //! Unified camera direction, presentation effects and spatial constraints.
+#![forbid(unsafe_code)]
 #![cfg(any(feature = "runtime", feature = "schema-2d", feature = "schema-3d"))]
 
 macro_rules! collect_schemas {
@@ -125,3 +126,27 @@ mod pixel_art_tests;
 #[cfg(all(test, feature = "runtime"))]
 #[path = "../tests/unit/unified.rs"]
 mod unified;
+
+fn exp_decay_weight(rate: f32, dt: f32) -> f32 {
+    if !dt.is_finite() || dt <= 0.0 || rate.is_nan() || rate <= 0.0 {
+        return 0.0;
+    }
+    if rate.is_infinite() {
+        return 1.0;
+    }
+    (-(-rate * dt).exp_m1()).clamp(0.0, 1.0)
+}
+
+#[test]
+fn exponential_response_handles_degenerate_time_and_rate() {
+    for dt in [0., -1., f32::NAN, f32::INFINITY] {
+        for rate in [1., f32::INFINITY] {
+            assert_eq!(exp_decay_weight(rate, dt), 0.);
+        }
+    }
+    for rate in [0., -1., f32::NAN, f32::NEG_INFINITY] {
+        assert_eq!(exp_decay_weight(rate, 0.016), 0.);
+    }
+    assert_eq!(exp_decay_weight(f32::INFINITY, 0.016), 1.);
+    assert!(exp_decay_weight(1., 1e-9) > 0.);
+}

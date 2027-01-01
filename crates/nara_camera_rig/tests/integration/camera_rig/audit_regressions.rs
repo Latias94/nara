@@ -299,3 +299,28 @@ fn paused_lookahead_samples_exact_step_motion_without_advancing_display_time() {
         assert_eq!(center(&app, camera), Vec2::X * 4122.0);
     }
 }
+
+#[test]
+fn exempt_camera_preserves_damped_tracking_across_origin_shift() {
+    let mut app = app(false);
+    let w = app.world_mut().unwrap();
+    let target = w.spawn((OriginExempt, Transform::from_xy(20., 0.))).id();
+    let eye = w
+        .spawn((
+            OriginExempt,
+            image_camera(100.),
+            Transform::from_xy(10., 0.),
+            super::CameraFollowTarget(target),
+            super::CameraFollow::default().with_smooth_time(0.2),
+        ))
+        .id();
+    advance(&mut app, 100);
+    let before = center(&app, eye);
+    assert!(before.x > 10. && before.x < 20.);
+    app.world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform::from_xy(4096., 0.)));
+    app.step_fixed(Duration::from_millis(20)).unwrap();
+    app.update_display_boundary(true).unwrap();
+    assert_eq!(center(&app, eye), before);
+}

@@ -7,5 +7,7 @@
 @fragment fn fs_main(@builtin(position) pos:vec4f) -> @location(0) vec4f {
     let uv=(pos.xy-rect.xy)/rect.zw;
     if any(uv<vec2f(0)) || any(uv>=vec2f(1)) { discard; }
-    return textureLoad(frame,vec2u(uv*vec2f(textureDimensions(frame))),0);
+    let dims = textureDimensions(frame);
+    let coord = min(vec2u(uv * vec2f(dims)), dims - vec2u(1u));
+    return textureLoad(frame, coord, 0);
 }

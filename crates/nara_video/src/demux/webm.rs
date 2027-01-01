@@ -85,6 +85,8 @@ pub struct WebmDemuxer<R> {
     end: u64,
     at: u64,
     base: u64,
+    segment_end: u64,
+    duration_ticks: Option<f64>,
     doctype: bool,
     track: Track,
     scale: u64,
@@ -116,6 +118,8 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             stack: vec![],
             at: 0,
             base: 0,
+            segment_end: 0,
+            duration_ticks: None,
             doctype: false,
             track: Track::default(),
             scale: 1_000_000,
@@ -162,10 +166,10 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             .iter()
             .any(|t| t.number == c.track && t.kind == 1)
             || c.cluster_offset < self.base
-            || c.cluster_offset >= self.end
+            || c.cluster_offset >= self.segment_end
             || self
                 .header
-                .header(&mut self.reader, c.cluster_offset, self.end)?
+                .header(&mut self.reader, c.cluster_offset, self.segment_end)?
                 .0
                 != CLUSTER
         {
@@ -179,7 +183,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
         };
         self.at = c.cluster_offset;
         self.stack = vec![Element {
-            end: self.end,
+            end: self.segment_end,
             id: SEG,
             unknown: false,
         }];
@@ -257,6 +261,15 @@ impl<R: Read + Seek> WebmDemuxer<R> {
         let bad = || DemuxError::Malformed(self.at);
         match id {
             EBML if !self.doctype => return Err(bad()),
+            INFO => {
+                if let Some(ticks) = self.duration_ticks.take() {
+                    let us = ticks * self.scale as f64 / 1000.;
+                    if !(0.0..i64::MAX as f64).contains(&us) {
+                        return Err(bad());
+                    }
+                    self.duration_us = us.round() as u64;
+                }
+            }
             0xae => {
                 let mut t = std::mem::take(&mut self.track);
                 if t.number == 0 || self.tracks.iter().any(|x| x.number == t.number) {
@@ -308,7 +321,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             }
             CLUSTER if self.expected.is_some() => return Err(DemuxError::InvalidCue),
             0xb7 => {
-                let c = self.cue.resolve(self.base, self.end, self.scale)?;
+                let c = self.cue.resolve(self.base, self.segment_end, self.scale)?;
                 let t = self
                     .tracks
                     .iter()
@@ -422,10 +435,11 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     0xbb if parent != CUES => return Err(bad()),
                     0xb7 if parent != 0xbb => return Err(bad()),
                     SEG => {
-                        if !self.doctype || self.base != 0 || end != self.end {
+                        if !self.doctype || self.base != 0 || parent != 0 {
                             return Err(bad());
                         }
-                        self.base = start
+                        self.base = start;
+                        self.segment_end = end
                     }
                     TRACKS | CUES | INFO | CLUSTER if parent != SEG => return Err(bad()),
                     0xae => {
@@ -484,7 +498,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     continue;
                 }
             };
-            if size > max as u64 || size == 0 {
+            if size > max as u64 {
                 return Err(limit());
             }
             // Keep the filled prefix across a residency miss. Retrying from the
@@ -540,16 +554,12 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 }
                 0x4489 if parent != INFO => return Err(bad()),
                 0x4489 => {
-                    let v = match size {
+                    self.duration_ticks = Some(match size {
+                        0 => 0.,
                         4 => f32::from_bits(n as u32) as f64,
                         8 => f64::from_bits(n),
                         _ => return Err(bad()),
-                    } * self.scale as f64
-                        / 1000.;
-                    if !(0.0..i64::MAX as f64).contains(&v) {
-                        return Err(bad());
-                    }
-                    self.duration_us = v.round() as u64
+                    });
                 }
                 0x9b | 0xfb | 0x75a2 if parent != 0xa0 => return Err(bad()),
                 0xe7 if parent != CLUSTER || self.local.time.is_some() => return Err(bad()),
@@ -581,6 +591,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 0xe7 => self.local.time = Some(n),
                 0x9b => self.local.duration = Some(n),
                 0xfb => self.local.reference = true,
+                0x75a2 if size == 0 => self.local.padding = 0,
                 0x75a2 => {
                     let shift = 64 - size * 8;
                     self.local.padding = ((n << shift) as i64) >> shift;

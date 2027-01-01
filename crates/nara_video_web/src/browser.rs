@@ -7,6 +7,7 @@ use web_sys::VideoFrame;
 // into Rust, even if a browser delivers output after close or a rejected flush.
 #[wasm_bindgen(inline_js = r#"
 const progressTimeoutMs=5000;
+const invisibleTimestamp=Number.MIN_SAFE_INTEGER;
 export async function probe(codec,w,h) {
   if (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk) return false;
   const r=await VideoDecoder.isConfigSupported({codec,codedWidth:w,codedHeight:h});
@@ -28,9 +29,10 @@ export function create(codec,w,h) {
   s.decoder=new VideoDecoder({output(f){
     // A hidden Matroska block can still produce a decoded picture. Its private
     // timestamp is outside the accepted media domain, so it needs no side table.
-    if(f.timestamp===-9007199254740992){f.close();return;}
+    if(f.timestamp===invisibleTimestamp){f.close();return;}
     if(!s.active) { f.close();return; }
-    if(!s.reorder || s.frames.length+s.issued.size>=s.outputLimit){
+    // A grant can shrink after decode. Existing reservations remain valid.
+    if(!s.reorder){
       s.overflow=true;
       f.close();fail();return;
     }
@@ -50,7 +52,7 @@ export function create(codec,w,h) {
 // Credits limit decoded frames only. Shrinking a live window cannot revoke leases.
 export function credit(s,n){
   s.credit=n;
-  if(!s.started)s.outputLimit=n;
+  s.outputLimit=n;
 }
 export function waiting(s){
   // Reorder reservations can still be settled by output or keyframe flush.
@@ -85,17 +87,24 @@ export function send(s,key,pts,duration,bytes,invisible=false){
     }
     return false;
   }
-  const init={type:key?'key':'delta',timestamp:invisible?-9007199254740992:pts,data:bytes};
+  const init={type:key?'key':'delta',timestamp:invisible?invisibleTimestamp:pts,data:bytes};
   if(duration>0)init.duration=duration;
+  const chunk=new EncodedVideoChunk(init);
+  if(!invisible)s.reorder++;
+  s.inFlight.push({bytes:bytes.length});
+  try{s.decoder.decode(chunk)}catch(e){s.inFlight.pop();if(!invisible)s.reorder--;throw e}
   s.awaitKey=false;
   s.started=true;
-  if(!invisible)s.reorder++;
   s.lastProgress=performance.now();
-  s.inFlight.push({bytes:bytes.length});
-  try{s.decoder.decode(new EncodedVideoChunk(init))}catch(e){s.inFlight.pop();if(!invisible)s.reorder--;throw e}
   return true;
 }
-export function receive(s){if(s.failed)throw Error('decode failed');const f=s.frames.shift();if(f)s.issued.add(f);return f}
+export function receive(s){
+  if(s.failed)throw Error('decode failed');
+  if(!s.credit)return;
+  const f=s.frames.shift();
+  if(f){s.credit--;s.issued.add(f)}
+  return f;
+}
 export function drain(s){
   if(s.failed)throw Error('flush failed');
   if(!s.draining){
@@ -288,7 +297,7 @@ impl VideoDecoder for WebVideoDecoder {
         if p.generation != self.generation {
             return Err(VideoError::StaleGeneration);
         }
-        if p.pts.0.unsigned_abs() >= 1 << 53
+        if !super::valid_timestamp(p.pts.0)
             || p.duration.as_micros() >= 1 << 53
             || p.data.len() > 8 << 20
         {

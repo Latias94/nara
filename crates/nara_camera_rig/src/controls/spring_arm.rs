@@ -126,8 +126,10 @@ impl SpringArmState3d {
         let rest_distance = offset.length();
         if !target_pivot.is_finite()
             || !rest_distance.is_finite()
-            || !settings.follow_damping.is_finite()
-            || !settings.extension_damping.is_finite()
+            || !seconds.is_finite()
+            || seconds < 0.
+            || settings.follow_damping.is_nan()
+            || settings.extension_damping.is_nan()
         {
             return;
         }
@@ -323,6 +325,11 @@ impl EyeSolver<'_, '_> {
         previous: Option<DirectedArm>,
         seconds: f32,
     ) -> EyeSolution {
+        let seconds = if seconds.is_finite() && seconds >= 0. {
+            seconds
+        } else {
+            0.
+        };
         let bounds = self.local_bounds(entity);
         let Some((arm, state)) = self
             .arms

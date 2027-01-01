@@ -41,17 +41,48 @@ impl VolumeCandidate {
         }
         let zero = Vec3::ZERO.as_dvec3();
         let distance = match v.shape {
-            VolumeShape::Box { half_extents } => (delta.abs() - half_extents.as_dvec3() * scale)
+            VolumeShape::Box { half_extents } => ((basis.inverse() * delta).abs()
+                - half_extents.as_dvec3() * scale)
                 .max(zero)
                 .length(),
             VolumeShape::Obb {
                 half_extents,
                 rotation,
             } => {
-                let local = rotation.as_dquat().normalize().conjugate() * (basis.inverse() * delta);
-                (local.abs() - half_extents.as_dvec3() * scale)
-                    .max(zero)
-                    .length()
+                // Entity scale acts after the local rotation. The resulting world-space
+                // edges can be oblique, so clamping the local coordinates is not a
+                // Euclidean closest-point query. Test face projections and their edges.
+                let rotation = rotation.as_dquat().normalize();
+                let half = half_extents.as_dvec3();
+                let inverse = pose.matrix3.inverse();
+                let local = rotation.conjugate() * (inverse * delta);
+                if local.abs().cmple(half).all() {
+                    return Some(1.);
+                }
+                let axes = [Vec3::X, Vec3::Y, Vec3::Z]
+                    .map(|axis| pose.matrix3 * (rotation * axis.as_dvec3()));
+                let mut best = f64::INFINITY;
+                for i in 0..3 {
+                    let j = (i + 1) % 3;
+                    let k = (i + 2) % 3;
+                    let normal = axes[j].cross(axes[k]).try_normalize()?;
+                    for sign in [-1., 1.] {
+                        let face = axes[i] * (sign * half[i]);
+                        let distance = (delta - face).dot(normal);
+                        let projection =
+                            rotation.conjugate() * (inverse * (delta - normal * distance));
+                        if projection[j].abs() <= half[j] && projection[k].abs() <= half[k] {
+                            best = best.min(distance.abs());
+                        }
+                        for side in [-1., 1.] {
+                            let edge = delta - face - axes[j] * (side * half[j]);
+                            let along = (edge.dot(axes[k]) / axes[k].length_squared())
+                                .clamp(-half[k], half[k]);
+                            best = best.min((edge - axes[k] * along).length());
+                        }
+                    }
+                }
+                best
             }
             VolumeShape::Sphere { radius } => {
                 if scale.max_element() - scale.min_element() > 1e-5 * scale.max_element() {

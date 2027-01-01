@@ -147,3 +147,17 @@ fn decoder_errors_still_retire_the_previous_texture_generation() {
         t.submit_external(player.generation(), frame()).unwrap();
     }
 }
+
+#[test]
+fn empty_video_dimensions_are_not_drawable() {
+    for fit in [
+        VideoFit::Stretch,
+        VideoFit::Fit,
+        VideoFit::Letterbox,
+        VideoFit::Fill,
+    ] {
+        for size in [[0., 0.], [0., 32.], [1., f32::NAN]] {
+            assert_eq!(fit.rect(size, [640., 480.]), [0.; 4]);
+        }
+    }
+}

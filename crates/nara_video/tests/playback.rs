@@ -1040,3 +1040,68 @@ fn delayed_output_obeys_current_credit_and_live_lease_limit() {
     assert_eq!(decoder.poll_frame().unwrap().unwrap().pts, MediaTime(1));
     assert_eq!(decoder.live.get(), 0);
 }
+
+#[test]
+fn empty_scalars_unordered_info_and_trailing_void_are_valid() {
+    let duration = el(0x4489, &12.5f64.to_be_bytes());
+    let scale = el(0x2ad7b1, &2_000_000u32.to_be_bytes());
+    let group = el(
+        0xa0,
+        &[
+            el(0xa1, &[129, 0, 0, 0, 42]),
+            el(0x75a2, &[]),
+            el(0x9b, &[]),
+        ]
+        .concat(),
+    );
+    let cluster = el(0x1f43b675, &[el(0xe7, &[]), group].concat());
+    for (fields, expected) in [
+        ([duration.clone(), scale.clone()], 25_000),
+        ([scale.clone(), duration], 25_000),
+        ([el(0x4489, &[]), scale], 0),
+    ] {
+        let mut bytes = webm(&[el(0x1549a966, &fields.concat()), cluster.clone()].concat());
+        bytes.extend(el(0xec, &[1, 2, 3]));
+        let mut d = WebmDemuxer::new(Cursor::new(&bytes), Default::default()).unwrap();
+        let mut last = None;
+        loop {
+            match d.poll().unwrap() {
+                DemuxStep::End => break,
+                DemuxStep::Packet(p) => last = Some(p),
+                DemuxStep::Yield => {}
+            }
+        }
+        let p = last.unwrap();
+        assert_eq!(p.data, [42]);
+        assert_eq!(p.pts_us, 0);
+        assert_eq!(p.duration_us, Some(0));
+        assert_eq!(p.discard_padding_ns, 0);
+        assert_eq!(d.duration_us, expected);
+        bytes.extend(el(0xe7, &[]));
+        assert!(parse(&bytes).is_err());
+    }
+}
+
+#[test]
+fn pressure_keeps_ended_terminal_and_explicit_pause_idle() {
+    let mut p = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
+    let g = p.open(config()).unwrap();
+    p.play().unwrap();
+    p.end_of_stream(g).unwrap();
+    p.pump().unwrap();
+    for suspended in [true, false] {
+        p.background(suspended).unwrap();
+        assert_eq!(p.state(), VideoState::Ended);
+        assert_eq!(p.generation(), g);
+    }
+    p.seek(MediaTime(10)).unwrap();
+    p.pause().unwrap();
+    p.memory_pressure(false).unwrap();
+    assert_eq!(p.state(), VideoState::Paused);
+    p.pump().unwrap();
+    assert_eq!(p.state(), VideoState::Paused);
+    p.relieve_memory_pressure().unwrap();
+    assert_eq!(p.state(), VideoState::Paused);
+    p.play().unwrap();
+    assert_eq!(p.state(), VideoState::Buffering);
+}
