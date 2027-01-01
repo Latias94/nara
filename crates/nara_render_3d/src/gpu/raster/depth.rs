@@ -113,9 +113,9 @@ impl DeviceData {
                     start = end;
                 }
             } else {
-                draws += command.draw_batch(state, pass, record, batch, recovery);
+                draws += command.draw_batch(state, pass, record, batch, recovery, &views)?;
             }
-            draws
+            Ok(draws)
         })?;
         if let Some(mut op) = operation {
             op.visit(FeatureHook::DepthDraw, active, |f, board| {
@@ -169,7 +169,7 @@ impl DeviceData {
         let mut pass = attachments.begin(context, "nara_3d_outline_mask");
         let executor = MeshReplayExecutor::begin(&mut pass, record, &self.commands, &views);
         let draws = executor.draw_with(&mut pass, batches, |command, state, pass, batch| {
-            command.draw(state, pass, record.scene, batch.instances.clone())
+            Ok(command.draw(state, pass, record.scene, batch.instances.clone()))
         })?;
         drop(pass);
         self.finish_replay(context, draws);

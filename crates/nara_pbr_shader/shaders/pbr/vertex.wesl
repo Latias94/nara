@@ -22,6 +22,22 @@ fn local_direction(draw_index: u32, direction: vec3f) -> vec3f {
     return unit(inverse * unit(direction, vec3f(0.0, 0.0, 1.0)), vec3f(0.0, 0.0, 1.0));
 }
 
+// Solve clip.x = clip.y = clip.w = 0 for a perspective eye. The
+// translation is already relative to the projection origin in both frames.
+fn projection_eye(projection: mat4x4f, translation: vec3f) -> vec4f {
+    let rows = transpose(projection);
+    let a = rows[0];
+    let b = rows[1];
+    let c = rows[3];
+    let axis = cross(a.xyz, b.xyz);
+    let det = dot(axis, c.xyz);
+    if det == 0.0 {
+        return vec4f(unit(select(-axis, axis, dot(axis, rows[2].xyz) > 0.0), vec3f(0.0,0.0,1.0)), 0.0);
+    }
+    let eye = -(cross(b.xyz, c.xyz)*a.w + cross(c.xyz, a.xyz)*b.w + axis*c.w) / det;
+    return vec4f(eye - translation, 1.0);
+}
+
 struct AuxVertex {
     @location(9) normal_thickness: vec4f,
     @location(10) motion_accumulation: vec4f,
@@ -35,7 +51,7 @@ struct Varyings {
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec4<f32>,
     @location(4) color: vec4<f32>,
-    @location(5) @interpolate(flat) draw_index: u32,
+    @location(5) @interpolate(flat) draw_surface: vec2u,
     @location(6) relative: vec3f, // Camera-relative for hooks, projection-relative otherwise.
     // A custom storage binding can fill the eighth fragment slot. Fetch both values in the vertex stage.
     @location(9) @interpolate(flat) instance_custom: vec4f,
@@ -86,13 +102,13 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
         view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001),
         select(vec4f(local_unit_normal, 1.0), aux.normal_thickness, has_aux),
         aux.motion_accumulation, aux.cluster_flags,
-        center, world_from_local[0].xyz, world_from_local[1].xyz, world_from_local[2].xyz, is_shadow_pass, false,
+        center, world_from_local[0].xyz, world_from_local[1].xyz, world_from_local[2].xyz, is_shadow_pass, false, projection_eye(projection, translation),
     ));
     let displaced_relative = relative + displaced.world_offset;
     @if(MATERIAL_HOOKS) let varying_relative = camera_relative + displaced.world_offset;
     @if(!MATERIAL_HOOKS) let varying_relative = displaced_relative;
     return Varyings(
         projection * vec4f(displaced_relative, 1.0), world + displaced.world_offset, displaced.world_normal,
-        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, varying_relative, appearance.custom, appearance.instance_color, 0.0,
+        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, vec2u(draw_index, draw.surface_index), varying_relative, appearance.custom, appearance.instance_color, 0.0,
     );
 }

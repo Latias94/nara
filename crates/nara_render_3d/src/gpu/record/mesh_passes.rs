@@ -48,6 +48,9 @@ impl Gpu3dPass {
             .select_materials(&scene, Some(&self.driven.pool), |entity, material| {
                 gpu.pipelines.frame_material(entity, material)
             });
+        capture
+            .draws
+            .admit_lods(&scene, &gpu.pipelines, self.mesh_presentation.enabled);
         crate::gpu::gpu_driven::record_counts(
             &mut self.driven,
             context.frame,
@@ -189,11 +192,15 @@ pub(super) fn record_camera_depth(
             let mut state = crate::gpu::draw::DrawState::default();
             let mut bound = None;
             for command in &commands {
-                if bound != Some(command.view) {
-                    pass.set_bind_group(0, groups.get(command.view)?, &[]);
-                    bound = Some(command.view);
+                if bound != Some(command.view(0)) {
+                    pass.set_bind_group(0, groups.get(command.view(0))?, &[]);
+                    bound = Some(command.view(0));
                 }
                 let (mesh, instances) = &meshes[command.batch];
+                if let Some(cpu) = &command.cpu {
+                    draws += cpu.draw(command, &mut state, &mut pass, mesh, &groups)?;
+                    continue;
+                }
                 for (command, instances) in command.direct_commands(instances.clone()) {
                     if !command.bind_mesh_level(&mut state, &mut pass, 0, None) {
                         continue;

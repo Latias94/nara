@@ -120,11 +120,13 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
     multi.displacement_margin = 1.25;
     multi.lods = vec![
         MultiMeshLod3d {
+            material: None,
             mesh: AssetSlot::inline(middle),
             min_distance: 14.0,
             max_screen_fraction: Some(0.75),
         },
         MultiMeshLod3d {
+            material: None,
             mesh: AssetSlot::inline(far),
             min_distance: 34.0,
             max_screen_fraction: Some(0.75),
@@ -264,4 +266,119 @@ fn custom_aux_multimesh_draws_three_gpu_lods_and_conservative_bounds() {
         5,
     );
     renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn four_lod_material_and_terminal_fade_match_direct_and_indirect() {
+    let gpu = crate::request_gpu();
+    let image = image_target(96, 96).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
+    let view = full_view(image, camera, Mat4::IDENTITY);
+    let plain = quad(Vec2::splat(0.75)).0;
+    let mesh = plain
+        .inline_asset()
+        .unwrap()
+        .as_ref()
+        .clone()
+        .with_aux(Some(vec![MeshAuxVertex::default(); 4]))
+        .unwrap();
+    let base = Arc::new(mesh);
+    let green = unlit(Color::rgb(0., 1., 0.), AlphaMode::Opaque);
+    let levels = [1., 2., 3.].map(|min_distance| MultiMeshLod3d {
+        mesh: if min_distance == 3. {
+            plain.clone()
+        } else {
+            base.clone().into()
+        },
+        material: (min_distance == 3.).then(|| green.0.clone()),
+        min_distance,
+        max_screen_fraction: None,
+    });
+    let shader = ShaderMaterial3d::from_wgsl(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(1.,0.,0.); }",
+    )
+    .unwrap();
+    let records = |d| {
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::NEG_Z * d),
+            ..Default::default()
+        }])
+        .unwrap()
+    };
+    let multi = MultiMesh3d::from_mesh(base, records(4.))
+        .with_lods(levels)
+        .with_max_distance(5.)
+        .with_lod_transition_width(1.);
+    let host = world
+        .spawn((
+            multi,
+            shader,
+            unlit(Color::rgb(1., 0., 0.), AlphaMode::Opaque),
+        ))
+        .id();
+    propagate_scene(&mut world);
+    for mode in [GpuDrivenMode::CpuDirect, GpuDrivenMode::Indirect] {
+        let mut renderer = renderer(&gpu, Gpu3dPass::default());
+        world.insert_resource(GpuDrivenConfig::new(mode));
+        for (d, min, max) in [
+            (4., 5000, 5500),
+            (4.5, 5000, 5500),
+            (5., 2400, 2800),
+            (5.5, 0, 0),
+        ] {
+            world.get_mut::<MultiMesh3d>(host).unwrap().instances = records(d);
+            let mut green = 0;
+            for _ in 0..3 {
+                let packet = single_target(image, [view]);
+                let (output, _) = renderer
+                    .render_to_image(&world, &RenderInput::capture(&world, packet))
+                    .unwrap();
+                green = readback
+                    .read(&gpu, &output)
+                    .iter()
+                    .filter(|p| p[1] > 200 && p[0] < 20)
+                    .count();
+                renderer.check_errors().unwrap();
+            }
+            assert!(
+                (min..=max).contains(&green),
+                "{mode:?} distance {d} green pixels {green}"
+            );
+        }
+        // A terminal cutoff also drives compaction without any additional geometry.
+        let levels = std::mem::take(&mut world.get_mut::<MultiMesh3d>(host).unwrap().lods);
+        for (distance, width, min, max) in [
+            (4.5, 1., 5184, 5184),
+            (5., 1., 2400, 2800),
+            (5.5, 1., 0, 0),
+            (5., 0., 0, 0),
+        ] {
+            world.increment_change_tick();
+            {
+                let mut multi = world.get_mut::<MultiMesh3d>(host).unwrap();
+                multi.instances = records(distance);
+                multi.lod_transition_width = width;
+            }
+            let packet = single_target(image, [view]);
+            let (output, _) = renderer
+                .render_to_image(&world, &RenderInput::capture(&world, packet))
+                .unwrap();
+            let red = readback
+                .read(&gpu, &output)
+                .iter()
+                .filter(|p| p[0] > 200 && p[1] < 20)
+                .count();
+            renderer.check_errors().unwrap();
+            assert!(
+                (min..=max).contains(&red),
+                "{mode:?} standalone {distance} width {width} red pixels {red}"
+            );
+        }
+        let mut multi = world.get_mut::<MultiMesh3d>(host).unwrap();
+        multi.lods = levels;
+        multi.lod_transition_width = 1.;
+    }
 }

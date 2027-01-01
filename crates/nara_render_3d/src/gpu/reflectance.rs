@@ -255,7 +255,7 @@ impl DeviceData {
             context,
             &self.pipelines,
             record,
-            self.commands.iter().map(|command| command.view),
+            self.commands.iter().flat_map(|command| command.views()),
         )?;
         let attachments = attachments(
             graph,

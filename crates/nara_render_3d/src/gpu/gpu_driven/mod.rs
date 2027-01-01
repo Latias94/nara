@@ -157,7 +157,7 @@ mod tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(super) use tests::noop_gpu;
 
-/// Byte stride of one packed indirect instance entry (`[draw_slot, view_instance, lod_fade_bits, _pad]`).
+/// Byte stride of one packed indirect instance entry (`[draw_slot, view_instance, lod_fade_bits, surface_index_override]`).
 pub(super) const INDIRECT_INSTANCE_STRIDE: u64 = size_of::<[u32; 4]>() as u64;
 
 const READ: BufferBindingType = BufferBindingType::Storage { read_only: true };
@@ -921,7 +921,9 @@ fn fill_views(
             .filter(|_| {
                 shared
                     && !draw.multi.is_some_and(|m| {
-                        m.lod_count > 0 || scene.instances.shadow_proxy(draw.entity).is_some()
+                        m.lod_count > 0
+                            || m.max_distance > 0.
+                            || scene.instances.shadow_proxy(draw.entity).is_some()
                     })
             })
             .map(|mesh| {
@@ -938,18 +940,19 @@ fn fill_views(
         let merge = key.is_some() && key == previous;
         previous = key;
         let instances = batch.slots(slots);
-        let mut lod_meshes = [None, None];
-        let mut transitions = [[f32::INFINITY, 0.0]; 2];
+        let mut lod_meshes = [None, None, None];
+        let mut surfaces = [0u32; 4];
+        let mut transitions = [[f32::INFINITY, 0.0]; 3];
         let mut lod_count = 1u32;
         for (i, level) in draw
             .multi
             .into_iter()
             .flat_map(|_| scene.instances.multi_lods(draw.entity))
-            .take(2)
             .enumerate()
         {
             lod_meshes[i] = Some(&level.mesh);
             transitions[i] = level.transition;
+            surfaces[i + 1] = level.surface_override();
             lod_count = (i + 2) as u32;
         }
         let (lod_hysteresis, lod_transition_width, lod_layout_generation) =
@@ -957,10 +960,13 @@ fn fill_views(
                 scene.instances.multi_lod_params(draw.entity)
             });
         let bounds_base = id.instance_base;
-        let lod_group_plus_one = if lod_count > 1 { id.argument + 1 } else { 0 };
+        let max_distance = batches.max_distance(draw);
+        lod_count = lod_count.min(1 + batches.lod_limit(draw) as u32);
+        let uses_distance = lod_count > 1 || max_distance > 0.;
+        let lod_group_plus_one = if uses_distance { id.argument + 1 } else { 0 };
         // Hash only batches that actually consume `lod_history` so unrelated non-LOD
         // hosts moving or updating skinned palettes never reset stationary LOD hysteresis.
-        if lod_count > 1 && (lod_hysteresis > 0.0 || lod_transition_width > 0.0) {
+        if uses_distance && (lod_hysteresis > 0.0 || lod_transition_width > 0.0) {
             (
                 draw.entity,
                 bounds_base,
@@ -968,6 +974,7 @@ fn fill_views(
                 lod_count,
                 draw.multi.map(|m| m.history),
                 lod_layout_generation,
+                max_distance.to_bits(),
                 lod_hysteresis.to_bits(),
                 lod_transition_width.to_bits(),
                 transitions.map(|t| t.map(f32::to_bits)),
@@ -1044,6 +1051,8 @@ fn fill_views(
                 offsets,
                 LodTemplateConfig {
                     level: lod,
+                    max_distance,
+                    surface_index_override: surfaces[lod as usize],
                     count: lod_count,
                     transitions,
                     hysteresis: lod_hysteresis,

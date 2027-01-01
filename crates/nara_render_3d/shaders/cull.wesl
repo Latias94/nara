@@ -44,11 +44,15 @@ struct DrawTemplate {
     lod_transition_width: f32,
     lod1_transition: vec2f,
     lod2_transition: vec2f,
+    lod3_transition: vec2f,
+    max_distance: f32,
+    surface_index_override: u32,
 }
 
 const OCCLUDED: u32 = 1u;
 const MAIN: u32 = 2u;
 const RECOVERED: u32 = 4u;
+const FADING_OUT: u32 = 1u << 13u;
 const IN_TRANSITION: u32 = 1u << 12u;
 const PREV_HIZ_VALID: u32 = 1u;
 const PREV_LOD_HISTORY_VALID: u32 = 2u;
@@ -206,81 +210,52 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
         let has_prev = prev_raw != LOD_HISTORY_NONE;
         let row3 = row(params.current_clip, 3u);
         let is_ortho = dot(row3.xyz, row3.xyz) <= 1e-12;
-        if width > 0.0 && head.lod_count > 1u {
+        if width > 0.0 {
             var d_eff = distance_to_camera;
             if has_prev {
                 let prev_d = bitcast<f32>(prev_raw);
                 d_eff = clamp(prev_d, max(distance_to_camera - margin, 0.0), distance_to_camera + margin);
             }
             lod_history[slot] = bitcast<u32>(d_eff);
-            let c1 = effective_cutoff(distance_to_camera, footprint, proj_scale, head.lod1_transition, is_ortho);
-            let has_lod2 = head.lod_count > 2u;
-            let c2_raw = select(
-                UNBOUNDED_CUTOFF,
-                effective_cutoff(distance_to_camera, footprint, proj_scale, head.lod2_transition, is_ortho),
-                has_lod2,
-            );
-            let c2 = max(c2_raw, c1);
-            let half_w = width * 0.5;
-            if c1 >= UNBOUNDED_CUTOFF * 0.5 {
-                lod_bits = 0u;
-            } else {
-                let left1 = min(half_w, c1 * 0.5);
-                let start1 = c1 - left1;
-                let end1 = c1 + half_w;
-                let t1 = clamp((d_eff - start1) / max(end1 - start1, 1.0e-6), 0.0, 1.0);
-                let has_finite_c2 = has_lod2 && c2 < UNBOUNDED_CUTOFF * 0.5;
-                var t2 = 0.0;
-                if has_finite_c2 {
-                    let left2 = min(half_w, c2 * 0.5);
-                    let start2 = c2 - left2;
-                    let end2 = c2 + half_w;
-                    t2 = min(t1, clamp((d_eff - start2) / max(end2 - start2, 1.0e-6), 0.0, 1.0));
+            let transitions = array(head.lod1_transition, head.lod2_transition, head.lod3_transition);
+            var weights = array<f32, 4>();
+            var remaining = 1.0;
+            for (var i = 0u; i + 1u < head.lod_count; i++) {
+                let c = effective_cutoff(distance_to_camera, footprint, proj_scale, transitions[i], is_ortho);
+                let start = c - min(width, c) * 0.5;
+                let t = clamp((d_eff - start) / max(c + width * 0.5 - start, 1e-6), 0.0, remaining);
+                weights[i] = remaining - t;
+                remaining = t;
+            }
+            weights[head.lod_count - 1u] = remaining;
+            // Keep the two dominant weights even for coincident screen-space cutoffs.
+            var a = 0u;
+            var b = 1u;
+            for (var i = 2u; i < head.lod_count; i++) {
+                if weights[i] >= min(weights[a], weights[b]) {
+                    a = select(a, b, weights[b] > weights[a]);
+                    b = i;
                 }
-                // Project the continuous 3-LOD partition (1 - t1, t1 - t2, t2) onto its
-                // dominant pair so c2 - c1 -> 0+ converges smoothly to the direct 0 -> 2 fade
-                // without a midpoint LOD1 spike while emitting at most two LODs.
-                let w0 = 1.0 - t1;
-                let w1 = t1 - t2;
-                let w2 = t2;
-                if w1 <= w0 && w1 <= w2 {
-                    lod_bits = encode_transition(0u, 2u, w2 / (w0 + w2));
-                } else if w2 <= w0 {
-                    lod_bits = encode_transition(0u, 1u, w1 / (w0 + w1));
-                } else {
-                    lod_bits = encode_transition(1u, 2u, w2 / (w1 + w2));
+            }
+            lod_bits = encode_transition(a, b, weights[b] / (weights[a] + weights[b]));
+            if head.max_distance > 0.0 {
+                let q = u32(round(clamp((d_eff - head.max_distance) / width + 0.5, 0.0, 1.0) * 65535.0));
+                if q == 65535u { flags[slot] = 0u; return; }
+                if q > 0u {
+                    // A projected threshold can move into the fade band. Fade one mesh to empty.
+                    lod_bits = (select(a, b, weights[b] > weights[a]) << 8u) | FADING_OUT | (q << 16u);
                 }
             }
         } else {
             let prev_lod = select(0u, prev_raw & 3u, has_prev);
+            let transitions = array(head.lod1_transition, head.lod2_transition, head.lod3_transition);
             var selected_lod = 0u;
-            if head.lod_count > 1u
-                && meets_transition_hysteresis(
-                    distance_to_camera,
-                    footprint,
-                    head.lod1_transition,
-                    prev_lod >= 1u,
-                    has_prev,
-                    margin,
-                    is_ortho,
-                )
-            {
-                selected_lod = 1u;
-                if head.lod_count > 2u
-                    && meets_transition_hysteresis(
-                        distance_to_camera,
-                        footprint,
-                        head.lod2_transition,
-                        prev_lod >= 2u,
-                        has_prev,
-                        margin,
-                        is_ortho,
-                    )
-                {
-                    selected_lod = 2u;
-                }
+            for (var i = 0u; i + 1u < head.lod_count; i++) {
+                if !meets_transition_hysteresis(distance_to_camera, footprint, transitions[i], prev_lod > i, has_prev, margin, is_ortho) { break; }
+                selected_lod++;
             }
             lod_history[slot] = selected_lod;
+            if head.max_distance > 0.0 && distance_to_camera >= head.max_distance { flags[slot] = 0u; return; }
             lod_bits = selected_lod << 8u;
         }
     }
@@ -326,7 +301,7 @@ fn compact(argument: u32, lane: u32, recover: bool) {
             let is_secondary = in_transition && (((flag >> 10u) & 3u) == lod_info.y);
             if is_primary || is_secondary {
                 visible = vec2u(u32((flag & (MAIN | RECOVERED)) != 0u), u32((flag & RECOVERED) != 0u));
-                if in_transition {
+                if in_transition || (flag & FADING_OUT) != 0u {
                     let frac = f32(flag >> 16u) / 65535.0;
                     let fade = select(-frac, frac, is_primary);
                     fade_bits = bitcast<u32>(fade);
@@ -336,7 +311,7 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         let prefix = counts + inclusive_scan(lane, visible);
         if visible.x != 0u {
             // Keep the original view instance index for the motion history lookup and pack signed LOD cross-fade in .z.
-            let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, fade_bits, 0u);
+            let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, fade_bits, templates[argument].surface_index_override);
             draw_slots[lod_info.x + prefix.x - 1u] = draw_instance;
             if visible.y != 0u {
                 draw_slots[params.slot_stride + lod_info.x + prefix.y - 1u] = draw_instance;

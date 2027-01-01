@@ -35,6 +35,7 @@ fn multimesh_requests_products_used_only_by_its_lods() {
         .into_iter()
         .zip([10.0, 25.0])
         .map(|(product, min_distance)| MultiMeshLod3d {
+            material: None,
             mesh: product.into(),
             min_distance,
             max_screen_fraction: None,

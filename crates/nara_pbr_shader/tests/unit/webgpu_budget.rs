@@ -448,8 +448,8 @@ fn webgpu_core_mtoon_replay_extensions_compose_within_budget() {
         @fragment
         fn nara_surface_fs_mrt_probe(input: Varyings, @builtin(front_facing) front: bool) -> nara_surface_MrtProbe {
             let g = material_gradients(input);
-            let draw = draws[input.draw_index];
-            let surface_index = draw.surface_index;
+            let draw = draws[input.draw_surface.x];
+            let surface_index = input.draw_surface.y;
             let mapped = material_varyings(input, surface_index, g, front);
             let surface = material_surface(mapped, input.uv, surface_index, g, front);
             clip_alpha(surface);

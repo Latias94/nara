@@ -104,21 +104,21 @@ pub(super) fn shadow_mask(
     })
 }
 
-/// Partitions set cascade bits in `visible_in` by each layer's computed `base_lod` (`0..=2`),
+/// Partitions set cascade bits in `visible_in` by each layer's computed `base_lod` (`0..=3`),
 /// coalescing only layers whose base LOD matches.
 pub(super) fn split_static_lod_masks(
     visible_in: u64,
     mut lod_for_layer: impl FnMut(usize) -> u8,
-) -> ([(u64, u8); 3], usize) {
-    let mut masks = [0u64; 3];
+) -> ([(u64, u8); 4], usize) {
+    let mut masks = [0u64; 4];
     let mut bits = visible_in;
     while bits != 0 {
         let layer = bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        let lod = lod_for_layer(layer).min(2);
+        let lod = lod_for_layer(layer).min(3);
         masks[lod as usize] |= 1u64 << layer;
     }
-    let mut out = [(0u64, 0u8); 3];
+    let mut out = [(0u64, 0u8); 4];
     let mut len = 0;
     for (lod, &mask) in masks.iter().enumerate() {
         if mask != 0 {
@@ -141,7 +141,7 @@ pub(in crate::gpu) fn distance_lod(
     let distance =
         (eye.distance(bounds.center()) - bounds.half_extents().length()).max(0.0) * scale;
     thresholds
-        .take(2)
+        .take(3)
         .take_while(|min| distance >= *min)
         .count() as u8
 }

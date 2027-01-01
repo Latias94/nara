@@ -15,7 +15,7 @@ fn coverage_threshold(pixel: vec2f) -> f32 {
 
 // Both levels use the same pixel mask. Depth, color and outline keep identical coverage.
 fn clip_lod(input: Varyings) {
-    let draw = draws[input.draw_index];
+    let draw = draws[input.draw_surface.x];
     let t = select(bitcast<f32>(draw.morph.w), input.indirect_lod_fade, input.indirect_lod_fade != 0.0);
     if t != 0.0 && ((coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0)) {
         discard;
@@ -38,7 +38,7 @@ fn clip_lod(input: Varyings) {
 }
 
 fn outline_color(input: Varyings, coverage: f32) -> vec4f {
-    let packed = draws[input.draw_index].outline_color;
+    let packed = draws[input.draw_surface.x].outline_color;
     let color = unpack4x8unorm(select(packed, view.reflection_view.w, packed == 1u));
     let opacity = color.a * coverage;
     return vec4f(color.rgb * opacity, opacity);

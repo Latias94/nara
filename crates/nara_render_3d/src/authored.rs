@@ -143,7 +143,12 @@ pub(super) fn request_mesh_products(
                     .chain(batch.lods.iter().map(|lod| lod.mesh.clone()))
                     .chain(batch.shadow_proxy.clone())
                     .collect::<Vec<_>>(),
-                batch.material.clone(),
+                batch
+                    .material
+                    .iter()
+                    .chain(batch.lods.iter().filter_map(|lod| lod.material.as_ref()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
             )
         });
         let images = row
@@ -168,7 +173,7 @@ pub(super) fn request_mesh_products(
             for slot in slots {
                 prep.mesh(world, entity, &slot);
             }
-            if let Some(slot) = material {
+            for slot in material {
                 request_material(&mut prep, world, entity, &slot);
             }
         }

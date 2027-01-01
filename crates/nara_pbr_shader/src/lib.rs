@@ -77,3 +77,6 @@ pub use pso_manifest::{
 #[cfg(all(test, feature = "shader-reflect"))]
 #[path = "../tests/unit/webgpu_budget.rs"]
 mod webgpu_budget;
+
+mod impostor;
+pub use impostor::*;

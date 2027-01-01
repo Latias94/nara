@@ -418,6 +418,7 @@ fn local_atlas_sharing_compares_effective_caster_lods() {
             MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
         );
         multi.lods.push(MultiMeshLod3d {
+            material: None,
             mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(0.2)).unwrap()),
             min_distance: 8.,
             max_screen_fraction: None,
@@ -1163,6 +1164,7 @@ fn dense_multi_lod_bounds_are_view_local_after_sparse_transform_updates() {
     let mut multi = multi_quads(&[Affine3A::IDENTITY; 64]);
     for distance in [8., 16.] {
         multi.lods.push(crate::MultiMeshLod3d {
+            material: None,
             mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(distance)).unwrap()),
             min_distance: distance,
             max_screen_fraction: None,
@@ -1460,6 +1462,7 @@ fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_cover
     ]);
     for (distance, fraction, width) in [(6., None, 0.5), (10., Some(0.3), 0.125)] {
         multi.lods.push(crate::MultiMeshLod3d {
+            material: None,
             mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::new(width, 1.)).unwrap()),
             min_distance: distance,
             max_screen_fraction: fraction,
@@ -1498,7 +1501,7 @@ fn indirect_presentation_selects_each_instances_silhouette_by_distance_and_cover
             let bounds = draw.mesh().bounds();
             widths[draw.instance_index().unwrap() as usize] = bounds.max().x - bounds.min().x;
         }
-        assert_eq!(widths, if indirect { [1., 0.5, 0.125] } else { [1.; 3] });
+        assert_eq!(widths, [1., 0.5, 0.125]);
     }
 }
 
@@ -2233,6 +2236,7 @@ fn translated_scene(origin: Vec3, indirect: bool) -> (Vec<u32>, PresentedWidths,
     .unwrap();
     let mut multi = MultiMesh3d::from_mesh(mesh, instances);
     multi.lods.push(crate::MultiMeshLod3d {
+        material: None,
         mesh: geometry::quad(Vec2::new(0.5, 1.)).unwrap().into(),
         min_distance: 10.,
         max_screen_fraction: Some(0.1),
@@ -2353,7 +2357,7 @@ fn translated_scene(origin: Vec3, indirect: bool) -> (Vec<u32>, PresentedWidths,
     assert_eq!(probes, [1; 4]);
     assert!(!batches.mtoon_outlines.is_empty());
     assert!(widths.contains(&(Some(1), 1.)));
-    assert!(widths.contains(&(Some(0), if indirect { 0.5 } else { 1. })));
+    assert!(widths.contains(&(Some(0), 0.5)));
     assert!(!widths.iter().any(|(index, _)| *index == Some(2)));
     (draws.instances, widths, probes, demand.desired_mip())
 }

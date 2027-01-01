@@ -34,7 +34,7 @@ fn transmit_scene(input: Varyings, surface_index: u32, g: MaterialGradients, geo
     let thickness = surfaces[surface_index].transmission.z * max(0.0, sample_scalar_map(
         surfaces[surface_index].layer_sources[4], material_coordinates(input, surface_index, g, 11u),
     ));
-    let rows = draws[input.draw_index].world_from_local_rows;
+    let rows = draws[input.draw_surface.x].world_from_local_rows;
     // Transform the slab's plane equation by the model transpose to measure world thickness.
     let world_thickness = thickness * length(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz) * boundary);
     let path = world_thickness / max(-dot(boundary, ray), 0.125);

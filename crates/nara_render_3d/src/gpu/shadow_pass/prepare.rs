@@ -56,7 +56,7 @@ impl DeviceData {
         let command_bytes = driven.shadow_command_bytes() * layers;
         let mut remaining_slots = capacity(INDIRECT_INSTANCE_STRIDE * layers, u32::MAX / 2);
         let mut remaining_templates = capacity(
-            command_bytes,
+            command_bytes.max(size_of::<ShadowDrawTemplate>() as u64),
             (u64::from(u32::MAX) * 4 / command_bytes) as u32,
         );
         // In the worst case every command starts a separate compaction workgroup.
@@ -237,6 +237,9 @@ impl DeviceData {
                     &resolution_for,
                     min_texels,
                 );
+                let Some(base_lod) = record.batches.shadow_lod(record.scene, draw) else {
+                    continue;
+                };
                 if visible_in != 0 {
                     let slot = u32::try_from(index)
                         .ok()
@@ -262,6 +265,7 @@ impl DeviceData {
                         if far {
                             prepared.prepare_proxy(context, record.scene)?;
                         }
+                        prepared.truncate_shadow_lods(record.batches.lod_limit(draw));
                         self.commands.push(prepared);
                         if let Some(cached) = cached {
                             *cached = Some(command);
@@ -273,12 +277,12 @@ impl DeviceData {
                             // Match `shadow_cull.wesl`: compute static MultiMesh LOD per cascade
                             // using each layer's own frozen camera anchor, and coalesce only
                             // layers whose computed base LOD agrees.
-                            let mut thresholds = [f32::INFINITY; 2];
+                            let mut thresholds = [f32::INFINITY; 3];
                             let mut threshold_count = 0usize;
                             if draw.multi.is_some() {
                                 for (dst, lod) in thresholds
                                     .iter_mut()
-                                    .zip(record.scene.instances.multi_lods(draw.entity).take(2))
+                                    .zip(record.scene.instances.multi_lods(draw.entity))
                                 {
                                     *dst = lod.transition[0];
                                     threshold_count += 1;
@@ -294,8 +298,7 @@ impl DeviceData {
                                 )
                             })
                         } else {
-                            let base_lod = record.batches.shadows.lod(record.scene, draw);
-                            ([(visible_in, base_lod), (0, 0), (0, 0)], 1)
+                            ([(visible_in, base_lod), (0, 0), (0, 0), (0, 0)], 1)
                         };
                     for &(layer_mask, base_lod) in &lod_masks[..bucket_count] {
                         let packed_lod = pack_span_lod(base_lod, is_static);
@@ -401,19 +404,20 @@ impl DeviceData {
                 } else {
                     0.0
                 };
-                let lod_count = prepared.lod_count();
-                let mut thresholds = [f32::INFINITY; 2];
+                let lod_count = prepared.lod_count().min(1 + record.batches.lod_limit(draw));
+                let mut thresholds = [f32::INFINITY; 3];
                 if draw.multi.is_some() {
                     for (slot, level) in thresholds
                         .iter_mut()
-                        .zip(record.scene.instances.multi_lods(draw.entity).take(2))
+                        .zip(record.scene.instances.multi_lods(draw.entity))
                     {
                         *slot = level.transition[0];
                     }
                 }
-                let levels = (0..lod_count).chain(prepared.has_proxy().then_some(3));
+                let levels = (0..lod_count).chain(prepared.has_proxy().then_some(4));
                 let (_, first, base) = prepared.lod_mesh_offsets(record.scene, 0);
                 let packed_lod_meta = ((lod_count - 1) as u32)
+                    | (u32::from(record.batches.replacements.contains(&draw.entity)) << 9)
                     | if is_static {
                         SHADOW_GROUP_STATIC_BIT
                     } else {
@@ -425,7 +429,7 @@ impl DeviceData {
                     if old.instance_count == instance_count
                         && old.lod_count == lod_count
                         && old.is_static == is_static
-                        && old.meshes[3].is_some() == prepared.has_proxy()
+                        && old.meshes[4].is_some() == prepared.has_proxy()
                         && old.offsets == (first, base)
                         && levels.clone().all(|level| {
                             let (mesh, _, _) = prepared.lod_mesh_offsets(record.scene, level);
@@ -436,7 +440,16 @@ impl DeviceData {
                     {
                         old.command = command_index;
                         let group = &mut scratch.groups[pending_index];
-                        group.lod_commands[3] = packed_lod_meta;
+                        group.max_lod_flags = packed_lod_meta;
+                        group.max_distance = record.batches.max_distance(draw);
+                        for level in levels.clone() {
+                            let start = old.lod_commands[level] as usize;
+                            for template in &mut scratch.templates
+                                [start..start + old.lod_submeshes[level] as usize]
+                            {
+                                template.surface_index_override = prepared.surface_override(level);
+                            }
+                        }
                         group.lod_thresholds = thresholds;
                         group.proxy_padding = proxy_padding;
                         slot_cursor += instance_count * levels.count() as u32;
@@ -447,10 +460,10 @@ impl DeviceData {
                     scratch.groups.truncate(pending_index);
                     self.indirect_shadow_groups.truncate(pending_index);
                 }
-                let mut meshes = [const { None }; 4];
-                let mut lod_commands = [0u32; 4];
-                let mut lod_submeshes = [0u32; 4];
-                let mut lod_slot_bases = [0u32; 4];
+                let mut meshes = [const { None }; 5];
+                let mut lod_commands = [0u32; 5];
+                let mut lod_submeshes = [0u32; 5];
+                let mut lod_slot_bases = [0u32; 5];
                 for level in levels {
                     let (mesh, first_index_base, base_vertex) =
                         prepared.lod_mesh_offsets(record.scene, level);
@@ -466,20 +479,19 @@ impl DeviceData {
                             first_index: first_index_base + range.start,
                             base_vertex,
                             slot_base: lod_slot_bases[level],
+                            surface_index_override: prepared.surface_override(level),
                             submesh_count: if submesh_idx == 0 { submeshes } else { 0 },
                         });
                     }
                 }
                 scratch.groups.push(ShadowHostGroup {
-                    lod_commands: [
-                        lod_commands[0],
-                        lod_commands[1],
-                        lod_commands[2],
-                        packed_lod_meta,
-                    ],
-                    lod_slot_bases,
+                    lod_commands: std::array::from_fn(|i| lod_commands[i]),
+                    lod_slot_bases: std::array::from_fn(|i| lod_slot_bases[i]),
                     lod_thresholds: thresholds,
-                    proxy_command: lod_commands[3],
+                    max_lod_flags: packed_lod_meta,
+                    proxy_command: lod_commands[4],
+                    proxy_slot_base: lod_slot_bases[4],
+                    max_distance: record.batches.max_distance(draw),
                     proxy_padding,
                 });
                 self.commands.push(prepared);

@@ -26,12 +26,11 @@ pub(in crate::gpu) struct PassVariants {
 impl MeshPsoDemand {
     pub(in crate::gpu) fn for_draw(
         scene: &Scene,
-        index: usize,
+        (index, draw): (usize, &crate::gpu::instances::Draw),
         pass: DrawPass,
         (wireframe, cloud, view_reflected): (bool, bool, bool),
         indirect: bool,
     ) -> Self {
-        let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         Self {
             mesh: MeshPipeline {
@@ -46,7 +45,9 @@ impl MeshPsoDemand {
             transparent_with_z_write: material.transparent_with_z_write(),
             occluded: matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true),
             indirect_lod_dither: indirect
-                && draw.multi.is_some_and(|m| m.lod_count > 0)
+                && draw
+                    .multi
+                    .is_some_and(|m| m.lod_count > 0 || m.max_distance > 0.)
                 && scene.instances.multi_lod_params(draw.entity).1 > 0.0,
         }
     }

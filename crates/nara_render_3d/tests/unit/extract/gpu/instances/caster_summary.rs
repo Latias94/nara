@@ -623,6 +623,7 @@ fn static_multimesh_ignores_rgb_but_tracks_geometry_lod_proxy_and_mobility() {
         .unwrap()
         .lods
         .push(MultiMeshLod3d {
+            material: None,
             mesh: triangle(MeshAttributes::default()).into(),
             min_distance: 10.0,
             max_screen_fraction: None,

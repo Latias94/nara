@@ -35,6 +35,9 @@ struct VertexDisplaceInput {
     world_from_local_z: vec3f,
     is_shadow_pass: bool,
     is_previous_frame: bool,
+    // Eye relative to the instance origin (w=1), or direction to a distant eye (w=0).
+    // Uses the current projection, including local and directional shadow passes.
+    projection_eye: vec4f,
 };
 
 struct VertexDisplacement {

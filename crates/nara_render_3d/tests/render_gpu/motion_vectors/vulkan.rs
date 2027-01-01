@@ -94,6 +94,7 @@ struct Observations {
     history_valid: Option<bool>,
     capture_color: bool,
     capture_normals: bool,
+    capture_reflectance: bool,
 }
 
 struct Probe {
@@ -105,6 +106,14 @@ struct Probe {
 
 impl PostProcessPass for Probe {
     fn required_view_transients(&self) -> &[&'static str] {
+        if self.observations.borrow().capture_reflectance {
+            return &[
+                Render3dShared::VELOCITY_LABEL,
+                Render3dShared::DEPTH_LABEL,
+                Render3dShared::NORMAL_LABEL,
+                Render3dShared::SSR_SURFACE_LABEL,
+            ];
+        }
         &[
             Render3dShared::VELOCITY_LABEL,
             Render3dShared::DEPTH_LABEL,
@@ -216,6 +225,22 @@ impl PostProcessPass for Probe {
                 normal.size(),
             );
         }
+        if observed.capture_reflectance {
+            let normal = graph.read(4)?.texture.unwrap();
+            assert_eq!(normal.format(), wgpu::TextureFormat::Rgba16Float);
+            context.encoder.copy_texture_to_buffer(
+                normal.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 6 * u64::from(self.row) * u64::from(EXTENT.height),
+                        bytes_per_row: Some(2 * self.row),
+                        rows_per_image: None,
+                    },
+                },
+                normal.size(),
+            );
+        }
         drop(begin_color_pass(
             context.encoder,
             context.target.view,
@@ -261,7 +286,7 @@ impl Fixture {
         let row = (EXTENT.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("test motion readback"),
-            size: 6 * u64::from(row) * u64::from(EXTENT.height),
+            size: 8 * u64::from(row) * u64::from(EXTENT.height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -404,7 +429,8 @@ impl Harness {
         let data = slice.get_mapped_range().unwrap();
         let (velocity, tail) = data.split_at((self.row * EXTENT.height) as usize);
         let (depth, tail) = tail.split_at(velocity.len());
-        let (color, normal) = tail.split_at(2 * velocity.len());
+        let (color, tail) = tail.split_at(2 * velocity.len());
+        let (normal, reflectance) = tail.split_at(2 * velocity.len());
         let texels = |plane: &[u8]| -> Vec<[u8; 4]> {
             plane
                 .chunks_exact(self.row as usize)
@@ -438,10 +464,12 @@ impl Harness {
         };
         let observed = self.observations.borrow();
         let color = observed.capture_color.then(|| rgba(color));
+        let reflectance = observed.capture_reflectance.then(|| rgba(reflectance));
         let normal = observed.capture_normals.then(|| rgba(normal));
         drop(data);
         self.buffer.unmap();
         Pixels {
+            reflectance,
             velocity,
             depth,
             color,
@@ -464,6 +492,7 @@ fn half(bytes: [u8; 2]) -> f32 {
 }
 
 struct Pixels {
+    reflectance: Option<Vec<[f32; 4]>>,
     velocity: Vec<Vec2>,
     depth: Vec<f32>,
     color: Option<Vec<[f32; 4]>>,
