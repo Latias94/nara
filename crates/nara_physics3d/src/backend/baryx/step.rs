@@ -7,6 +7,11 @@ impl BaryxWorld3d {
         bodies: &Query<BodyInput, BodyFilter>,
         ancestors: &SpatialAncestors,
     ) -> Result<(), PhysicsError3d> {
+        // Never mutate a host outside the begin_step/finish_step transaction.
+        #[cfg(feature = "reelback")]
+        if self.storage.host().is_some() {
+            return self.failure.map_or(Ok(()), Err);
+        }
         let mut visited = EntityHashSet::default();
         for &entity in entities {
             if self
@@ -21,6 +26,7 @@ impl BaryxWorld3d {
                 if self.state.bodies.contains_key(&entity) {
                     self.retire_body(entity);
                 }
+                self.state.errors.remove(&entity);
                 continue;
             };
             match self.synchronize_body(input, ancestors, &mut visited, PhysicsInterpolation::None)
@@ -28,7 +34,11 @@ impl BaryxWorld3d {
                 Ok(_) => {
                     self.state.errors.remove(&entity);
                 }
-                Err(BodySyncError::Invalid(error) | BodySyncError::RolledBack(error)) => {
+                Err(BodySyncError::Invalid(error)) => {
+                    self.retire_body(entity);
+                    self.state.errors.insert(entity, error);
+                }
+                Err(BodySyncError::RolledBack(error)) => {
                     self.state.errors.insert(entity, error);
                 }
             }

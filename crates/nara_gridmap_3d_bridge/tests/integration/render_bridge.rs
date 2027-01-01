@@ -827,3 +827,35 @@ fn invalid_instance_batches_keep_previous_proxy_and_first_error_until_repair() {
     );
     assert_eq!(proxies(world), [proxy]);
 }
+
+#[test]
+fn active_kits_inherit_reflection_through_custom_disabled_ancestors() {
+    #[derive(nara_ecs::Component)]
+    struct Hidden;
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<Hidden>();
+    let mut reflection = Transform::IDENTITY;
+    reflection.scale.x = -1.;
+    let ancestor = world.spawn((Hidden, reflection)).id();
+    let mut grid = map();
+    put(&mut grid, 0, 3, false);
+    let owner = world.spawn((grid, ChildOf(ancestor))).id();
+    let world = frame(&mut app);
+    let [proxy] = proxies(world)[..] else {
+        panic!("one reflected kit")
+    };
+    assert_eq!(world.get::<ChildOf>(proxy).unwrap().parent(), owner);
+    assert!(
+        world
+            .get::<GridKitPickMap>(proxy)
+            .unwrap()
+            .effective_reflected
+    );
+    assert_eq!(
+        world
+            .resource::<GridMapRenderHydrator>()
+            .kit_error(owner, C::default()),
+        None
+    );
+}

@@ -37,6 +37,7 @@ impl RapierWorld3d {
                     }
                 }
                 Err(error) => {
+                    self.retire(entity);
                     self.errors.insert(entity, error);
                 }
             }

@@ -3,8 +3,8 @@ use crate::GridMapSimCommitGate3d;
 use nara_app::{App, CoreStage, FixedSimSet, PluginError};
 use nara_core::Vec3;
 use nara_ecs::{
-    ChildOf, Component, DetectChanges, Disabled, Entity, Has, IntoScheduleConfigs, Or, Ref,
-    Resource, With, World,
+    ChildOf, Component, DetectChanges, Disabled, Entity, IntoScheduleConfigs, Or, Ref, Resource,
+    With, World,
 };
 use nara_gridmap_3d::{GridChunkCoord as Chunk, GridColliderPartitionKey as Key, *};
 use nara_physics3d::{
@@ -29,7 +29,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
                     .in_set(Physics3dSet::Step)
                     .after(FixedSimSet::GameplayIntent)
                     .before(Physics3dSet::DriveCharacters),
-                sync_gridmap_colliders
+                queries::collect_late
                     .in_set(Physics3dSet::Step)
                     .after(FixedSimSet::CharacterMotor)
                     .before(Physics3dSet::SimulateBodies),
@@ -282,16 +282,14 @@ impl Batch {
         world: &World,
         owner: Entity,
         backend: PhysicsBackend,
+        map: Option<&GridMap3d>,
     ) -> Result<(), GridColliderError3d> {
         if let Some(slots) = live_slots(world, owner) {
             for (&key, slot) in slots {
                 validate_slot(world, owner, key, slot)?;
             }
         }
-        let Some(map) = world
-            .get::<GridMap3d>(owner)
-            .filter(|_| world.get::<Disabled>(owner).is_none())
-        else {
+        let Some(map) = map else {
             return Ok(());
         };
         let empty = GridKitCollisionProxies::default();
@@ -419,18 +417,21 @@ pub fn sync_gridmap_colliders(world: &mut World) {
     let mut batches = BTreeMap::new();
     let mut gate = GridMapSimCommitGate3d::default();
     let mut rejected = None;
-    let mut maps = world.query_filtered::<(
-        Entity,
-        Option<Ref<GridMap3d>>,
-        Option<&GridMapColliders3d>,
-        Option<Ref<GridKitCollisionProxies>>,
-        Has<Disabled>,
-    ), Or<(With<GridMap3d>, With<GridMapColliders3d>)>>();
-    for (owner, map, state, proxies, disabled) in maps.iter(world) {
+    // Disabled owners still need to withdraw their published children.
+    let mut active_maps = world.query::<Ref<GridMap3d>>();
+    let mut maps = nara_ecs::query_including_disabled::<
+        (
+            Entity,
+            Option<&GridMapColliders3d>,
+            Option<Ref<GridKitCollisionProxies>>,
+        ),
+        Or<(With<GridMap3d>, With<GridMapColliders3d>)>,
+    >(world);
+    for (owner, state, proxies) in maps.iter(world) {
         let empty = GridMapColliders3d::default();
         let state = state.unwrap_or(&empty);
         let proxies_changed = state.proxy_tick != proxies.map(|p| p.last_changed());
-        let active = map.filter(|_| !disabled);
+        let active = active_maps.get(world, owner).ok();
         if active.is_some() && rigid_frame(world, owner).is_none() {
             gate.rejected.insert(owner);
             rejected.get_or_insert((owner, GridColliderError3d::UnsupportedMapTransform));
@@ -451,7 +452,7 @@ pub fn sync_gridmap_colliders(world: &mut World) {
                 tokens: BTreeMap::new(),
                 recipes: BTreeMap::new(),
             };
-            if let Err(error) = batch.prepare(world, owner, backend) {
+            if let Err(error) = batch.prepare(world, owner, backend, active.as_deref()) {
                 gate.rejected.insert(owner);
                 rejected.get_or_insert((owner, error));
             }
@@ -472,7 +473,12 @@ pub fn sync_gridmap_colliders(world: &mut World) {
         }
     }
     *world.resource_mut::<GridMapSimCommitGate3d>() = gate;
-    world.resource_mut::<GridColliderDiagnostics3d>().rejected = rejected;
+    if let Some(error) = rejected {
+        world
+            .resource_mut::<GridColliderDiagnostics3d>()
+            .rejected
+            .get_or_insert(error);
+    }
 }
 
 // The host selects solver features directly on the physics dependency. Its

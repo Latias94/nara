@@ -174,8 +174,8 @@ impl GridMap3d {
                             external_anchors.insert(a.coord, a);
                         }
                         let id = a.value.palette_id;
+                        let entry = self.entry(a.value)?;
                         if palette.get(id).is_none() {
-                            let entry = self.entry(a.value)?;
                             if let Some((_, faces, _)) = entry.visual.block() {
                                 for f in CubeFace::ALL {
                                     palette.bind(self.palette.binding(faces.for_face(f)));

@@ -16,10 +16,20 @@ impl PhysicsWorld3d {
     /// too. Disabled or removed entries in the batch withdraw their static bodies.
     /// Moving bodies, forces, event publication and the clock stay with the body step.
     /// Invalid body inputs are reported through [Self::body_error].
+    ///
+    /// Networked Baryx keeps character sweeps on the last committed world. Only the
+    /// clock-validated body step admits ECS edits in network key order, including
+    /// reentry from ECS retirement. This call returns any pending step failure.
     pub fn sync_static_queries(
         world: &mut World,
         entities: &[Entity],
     ) -> Result<(), PhysicsError3d> {
+        #[cfg(feature = "reelback")]
+        if let Some(physics) = world.get_resource::<Self>()
+            && physics.is_networked_baryx()
+        {
+            return physics.networked_step_result();
+        }
         if entities.is_empty() {
             return Ok(());
         }

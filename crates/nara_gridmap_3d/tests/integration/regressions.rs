@@ -519,3 +519,35 @@ fn unloaded_face_does_not_match_an_exposed_tile() {
     m.unload_chunks(&[C::new(1, 0, 0)]).unwrap();
     assert_eq!(resolved(&m), pid(2));
 }
+
+#[test]
+fn hex_snapshot_validates_orientation_even_for_a_cached_palette_entry() {
+    struct CubeOnlySecondCell;
+    impl GridResolver for CubeOnlySecondCell {
+        fn resolve_cell(&self, _: &ResolverContext<'_>, coord: P) -> ResolvedCell {
+            let mut value = value(1);
+            if coord.x == 1 {
+                value.orientation = GridOrientation::from_raw_cube(12).unwrap();
+            }
+            ResolvedCell::Occupied {
+                anchor: ResolvedAnchor { coord, value },
+                local: [0; 3],
+            }
+        }
+    }
+    let topology = GridTopology::HexPointyPrism;
+    let mut map = GridMap3d::new(Vec3::ONE, topology, hex_palette(topology)).unwrap();
+    let mut logical = GridPaletteEntry::new(pid(10), "logical", Solid);
+    logical.visual = VisualRepr::AutoTileLogical {
+        ruleset_id: 7,
+        fallback_shape: Solid,
+        faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+        uv_scale: 1.,
+    };
+    map.insert_palette_entry(logical).unwrap();
+    put(&mut map, &[P::default(), P::new(1, 0, 0)], 10);
+    assert!(matches!(
+        ResolvedChunkSnapshot::capture_with_resolver(&map, C::default(), &CubeOnlySecondCell),
+        Err(E::InvalidOrientation)
+    ));
+}

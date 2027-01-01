@@ -261,7 +261,7 @@ impl MapState {
     }
 }
 
-type Transforms<'w, 's> = Query<
+type Transforms<'w, 's> = nara_ecs::InclusiveQuery<
     'w,
     's,
     (
@@ -269,7 +269,6 @@ type Transforms<'w, 's> = Query<
         Option<&'static ChildOf>,
         Option<&'static nara_scene::spatial::SpatialAffineOverride>,
     ),
-    nara_ecs::Allow<nara_ecs::Disabled>,
 >;
 type Maps<'w, 's> = Query<
     'w,
