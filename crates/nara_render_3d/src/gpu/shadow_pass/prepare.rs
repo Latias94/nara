@@ -463,7 +463,8 @@ impl DeviceData {
                             for template in &mut scratch.templates
                                 [start..start + old.lod_submeshes[level] as usize]
                             {
-                                template.surface_index_override = prepared.surface_override(level);
+                                template.surface_index_override =
+                                    prepared.shadow_surface_override(level);
                             }
                         }
                         group.lod_thresholds = thresholds;
@@ -495,7 +496,7 @@ impl DeviceData {
                             first_index: first_index_base + range.start,
                             base_vertex,
                             slot_base: lod_slot_bases[level],
-                            surface_index_override: prepared.surface_override(level),
+                            surface_index_override: prepared.shadow_surface_override(level),
                             submesh_count: if submesh_idx == 0 { submeshes } else { 0 },
                         });
                     }

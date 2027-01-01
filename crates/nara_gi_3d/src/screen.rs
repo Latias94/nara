@@ -1,6 +1,18 @@
 use bytemuck::{Pod, Zeroable};
-use nara_render_3d::RenderFeature3dView;
+use nara_ecs::World;
+use nara_render_3d::{Camera, CameraShading3d, RenderDebugView3d, RenderFeature3dView};
 use nara_render_core::{Extent2d, ExtractedView};
+
+pub(super) fn is_lit_view(world: &World, view: &ExtractedView) -> bool {
+    view.mapping_3d().is_some()
+        && world
+            .get::<RenderDebugView3d>(view.camera_entity)
+            .is_none_or(|&mode| mode == RenderDebugView3d::None)
+        && world
+            .get::<Camera>(view.camera_entity)
+            .and_then(Camera::pbr)
+            .is_none_or(|camera| camera.shading == CameraShading3d::Lit)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

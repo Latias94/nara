@@ -419,14 +419,16 @@ impl ShadowCullPipeline {
                 dispatch::dispatch_workgroups_1d(count, stage.reflection().workgroup_size)[0];
             (self.pipeline(context.device, stage).0, workgroups)
         });
-        self.dispatch_stages(
-            context,
-            "nara_3d_shadow_cull",
-            group,
-            &stages,
-            buffers.runs.as_ref(),
-            (false, params.layer_count),
-        );
+        context.record_scope("3d.cull.shadow", |context| {
+            self.dispatch_stages(
+                context,
+                "nara_3d_shadow_cull",
+                group,
+                &stages,
+                buffers.runs.as_ref(),
+                (false, params.layer_count),
+            );
+        });
         Ok(())
     }
 }

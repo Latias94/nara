@@ -14,7 +14,7 @@ fn nara_motion_shade(data: nara_motion_input, front: bool, masked: bool, dithere
     @else let input = data;
     let g = material_gradients(input);
     let draw = draws[input.draw_surface.x];
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let mapped = material_varyings(input, surface_index, g, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, g, front);
     if masked { clip_alpha(surface); }

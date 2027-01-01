@@ -426,16 +426,17 @@ impl IblCache {
             )
         });
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
-        context.insert_debug_marker("3d.ibl.probe_capture");
-        project.record(
-            context,
-            square(CUBE_SIZE, CUBE_LAYERS),
-            &[
-                texture_entry(0, &base),
-                sampler_entry(4, &sampler),
-                texture_entry(8, &work.targets.source),
-            ],
-        );
+        context.record_scope("3d.ibl.probe_capture", |context| {
+            project.record(
+                context,
+                square(CUBE_SIZE, CUBE_LAYERS),
+                &[
+                    texture_entry(0, &base),
+                    sampler_entry(4, &sampler),
+                    texture_entry(8, &work.targets.source),
+                ],
+            );
+        });
         baker.downsample(context, radiance, &sampler);
         baker.prefilter(context, radiance, &cube.texture, 0, &sampler);
         if let Some((slot, _)) = self.capture_slot(key) {

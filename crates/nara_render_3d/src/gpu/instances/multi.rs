@@ -45,7 +45,6 @@ type Query = (
 #[derive(Default)]
 pub(super) struct MultiExtractor {
     query: CachedQuery<Query>,
-    debug_views: CachedQuery<&'static crate::RenderDebugView3d>,
     pub(super) hosts: HashMap<Entity, CachedHost>,
     pub(super) work: SpatialWork,
 }
@@ -90,20 +89,12 @@ struct Fingerprint {
     origin: Option<nara_scene::spatial::WorldOriginOffset3d>,
 }
 
+#[derive(PartialEq)]
 pub(in crate::gpu) struct ResolvedMultiLod {
     pub(in crate::gpu) mesh: MeshKey,
     pub(in crate::gpu) transition: [f32; 2],
     material: Option<LodMaterial>,
     debug_bits: u32,
-}
-
-// A camera diagnostic must not invalidate spatial caches or reset LOD hysteresis.
-impl PartialEq for ResolvedMultiLod {
-    fn eq(&self, other: &Self) -> bool {
-        self.mesh == other.mesh
-            && self.transition == other.transition
-            && self.material == other.material
-    }
 }
 
 // The material table owns the corresponding surface, coverage and texture snapshot.
@@ -417,12 +408,6 @@ impl MultiExtractor {
         table: &mut InstanceTable,
     ) -> Result<(), &'static str> {
         self.work = SpatialWork::default();
-        // A bare zero keeps material-less levels on the direct shadow path.
-        // CPU camera slots need a level tag only when a LOD overlay is requested.
-        let show_lods = self
-            .debug_views
-            .iter(world)
-            .any(|mode| *mode == crate::RenderDebugView3d::LodLevel);
         for host in self.hosts.values_mut() {
             host.seen = false;
         }
@@ -440,6 +425,18 @@ impl MultiExtractor {
             let skinned_companion = entity.get::<SkinnedMultiMesh3d>().filter(|_| {
                 mesh.attributes().skin.is_some() && mesh.default_morph_weights().is_empty()
             });
+            let material = multi
+                .material
+                .as_ref()
+                .and_then(|slot| table.material_snapshots.resolve(world, slot));
+            let (resolved, material) = table.resolve_host(
+                world,
+                entity,
+                material.as_ref(),
+                (super::Variant::Authored, true),
+                multi.cast_shadows,
+                multi.receive_shadows,
+            );
             let mut levels = [None, None, None];
             let allow_lods = (!has_deformation(&mesh) || skinned_companion.is_some())
                 && MultiMeshLod3d::valid_levels(&multi.lods);
@@ -487,22 +484,11 @@ impl MultiExtractor {
                         None
                     };
                     bounds = union_bounds(bounds, lod.bounds());
-                    let impostor = revision.is_some()
-                        || material.as_ref().is_some_and(|m| {
-                            table
-                                .materials
-                                .get(m.slot)
-                                .custom
-                                .as_ref()
-                                .is_some_and(super::pod::is_impostor)
-                        });
+                    let key = material.as_ref().map_or(&resolved.material, |m| &m.key);
+                    let impostor = revision.is_some() || key.is_impostor();
                     *slot = Some(ResolvedMultiLod {
                         mesh: MeshKey(lod),
-                        debug_bits: if show_lods || material.is_some() {
-                            (index as u32 + 1) | (u32::from(impostor) << 2)
-                        } else {
-                            0
-                        },
+                        debug_bits: (index as u32 + 1) | (u32::from(impostor) << 2),
                         material,
                         transition: [
                             level.min_distance,
@@ -531,10 +517,6 @@ impl MultiExtractor {
             let padding = nonnegative(multi.displacement_margin);
             let lod_hysteresis = nonnegative(multi.lod_hysteresis);
             let lod_transition_width = nonnegative(multi.lod_transition_width);
-            let material = multi
-                .material
-                .as_ref()
-                .and_then(|slot| table.material_snapshots.resolve(world, slot));
             let layers = entity
                 .get::<RenderLayers>()
                 .copied()
@@ -577,14 +559,6 @@ impl MultiExtractor {
                 multi.instances.as_slice().len(),
                 records.len(),
                 multi.motion_revision(),
-            );
-            let (resolved, material) = table.resolve_host(
-                world,
-                entity,
-                material.as_ref(),
-                (super::Variant::Authored, true),
-                multi.cast_shadows,
-                multi.receive_shadows,
             );
             let max_distance = multi
                 .max_distance

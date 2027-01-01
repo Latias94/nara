@@ -1,5 +1,5 @@
 fn nara_surface_replay_normal(input: Varyings, front: bool, masked: bool, dithered: bool) -> vec4f {
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let gradients = material_gradients(input);
     let mapped = material_varyings(input, surface_index, gradients, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, gradients, front);

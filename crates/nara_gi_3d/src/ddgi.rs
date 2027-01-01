@@ -6,9 +6,9 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera, CameraShading3d, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite,
-    Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
-    RenderFeature3dView, ViewBlackboard,
+    FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite, Render3dShared,
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
+    ViewBlackboard,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
@@ -217,15 +217,8 @@ impl RenderFeature3d for DiffuseProbes {
             frames
                 .iter()
                 .flat_map(|frame| frame.views())
+                .filter(|view| crate::screen::is_lit_view(world, view))
                 .filter_map(|view| {
-                    if view.mapping_3d().is_none()
-                        || world
-                            .get::<Camera>(view.camera_entity)
-                            .and_then(Camera::pbr)
-                            .is_some_and(|camera| camera.shading != CameraShading3d::Lit)
-                    {
-                        return None;
-                    }
                     let mode = world
                         .get::<GiDebugViewMode>(view.camera_entity)
                         .copied()
@@ -733,7 +726,7 @@ fn scene_history(
 #[test]
 fn committed_probes_prune_destroyed_cameras_across_image_targets() {
     use nara_core::Color;
-    use nara_render_3d::CameraProjection;
+    use nara_render_3d::{Camera, CameraProjection};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         ViewportRect, build_image_render_frame_packet,

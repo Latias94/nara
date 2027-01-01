@@ -97,7 +97,8 @@ impl InstanceTable {
     pub(super) fn finish_materials(&mut self, world: &World) -> Result<(), &'static str> {
         let mut last_multi = None;
         for (order, material) in &self.material_edits {
-            let draw = &mut self.draws[self.order[*order]];
+            let slot = self.order[*order];
+            let draw = &mut self.draws[slot];
             if let Some((entity, slot)) = last_multi
                 && draw.multi.is_some()
                 && draw.entity == entity
@@ -118,8 +119,14 @@ impl InstanceTable {
                 draw.material = self.materials.acquire(world, inputs)?;
                 last_multi = draw.multi.map(|_| (draw.entity, draw.material));
             }
-            draw.double_sided =
-                self.materials.get(draw.material).double_sided || draw.uncertain_winding;
+            let resolved = self.materials.get(draw.material);
+            draw.double_sided = resolved.double_sided || draw.uncertain_winding;
+            let flags = &mut self.data[slot].flags;
+            let impostor = u32::from(resolved.key.is_impostor()) * pod::DRAW_IS_IMPOSTOR;
+            if *flags & pod::DRAW_IS_IMPOSTOR != impostor {
+                *flags = (*flags & !pod::DRAW_IS_IMPOSTOR) | impostor;
+                self.dirty.insert(slot);
+            }
         }
         let remapped = self.materials.compact();
         if remapped.is_empty() {

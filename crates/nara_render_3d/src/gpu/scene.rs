@@ -718,7 +718,6 @@ impl SceneWorld {
                     .map(|source| (source.consumer, source.camera))
             })
         {
-            self.instances.pack_lod_debug_bits();
             self.outlined = None;
         }
         if outlines {

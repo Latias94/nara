@@ -61,15 +61,11 @@ impl Baker {
         (specular, maps): (&wgpu::Texture, &EnvironmentViews),
     ) -> GpuResult {
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
-        context.insert_debug_marker("3d.ibl.project");
         match source {
             IblSource::Hdr(map) => {
                 let hdr = upload_hdr(context, map)?;
-                self.project_hdr.record(
-                    context,
-                    square(CUBE_SIZE, CUBE_LAYERS),
-                    &[texture_entry(0, &base), texture_entry(1, &hdr)],
-                );
+                self.project_hdr
+                    .record_project(context, &[texture_entry(0, &base), texture_entry(1, &hdr)]);
             }
             IblSource::Ldr(image) => {
                 let ldr = context.sampled_image_full_res(image)?;
@@ -77,9 +73,8 @@ impl Baker {
                     address_mode_u: AddressMode::Repeat,
                     ..SamplerDescriptor::LINEAR_CLAMP
                 });
-                self.project_ldr.record(
+                self.project_ldr.record_project(
                     context,
-                    square(CUBE_SIZE, CUBE_LAYERS),
                     &[
                         texture_entry(0, &base),
                         texture_entry(2, &ldr),
@@ -117,9 +112,8 @@ impl Baker {
                         IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
                     )
                 });
-                project.record(
+                project.record_project(
                     context,
-                    square(CUBE_SIZE, CUBE_LAYERS),
                     &[texture_entry(0, &base), buffer_entry(7, &uniform)],
                 );
             }
@@ -169,17 +163,18 @@ impl Baker {
         slot: u32,
         sampler: &wgpu::Sampler,
     ) {
-        context.insert_debug_marker("3d.ibl.prefilter");
-        context.encoder.copy_texture_to_texture(
-            radiance.as_image_copy(),
-            copy_slot(specular, slot, 0),
-            square(CUBE_SIZE, CUBE_LAYERS),
-        );
-        let source = cube_view(radiance, 0, None);
-        for mip in 1..CUBE_MIPS {
-            self.prefilter
-                .record_cube(context, specular, slot, mip, &source, sampler);
-        }
+        context.record_scope("3d.ibl.prefilter", |context| {
+            context.encoder.copy_texture_to_texture(
+                radiance.as_image_copy(),
+                copy_slot(specular, slot, 0),
+                square(CUBE_SIZE, CUBE_LAYERS),
+            );
+            let source = cube_view(radiance, 0, None);
+            for mip in 1..CUBE_MIPS {
+                self.prefilter
+                    .record_cube(context, specular, slot, mip, &source, sampler);
+            }
+        });
     }
 }
 
@@ -268,14 +263,16 @@ pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>, bake: bool) -> wgpu:
         return buffer;
     }
     let shader = bake_shader(context.device);
-    BakePass::new(
+    let pass = BakePass::new(
         context.device,
         context.pipeline_cache(),
         &shader,
         "integrate_brdf",
         IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
-    )
-    .record(context, square(LUT_SIZE, 1), &[buffer_entry(5, &buffer)]);
+    );
+    context.record_scope("3d.ibl.brdf_lut", |context| {
+        pass.record(context, square(LUT_SIZE, 1), &[buffer_entry(5, &buffer)]);
+    });
     buffer
 }
 
@@ -312,6 +309,16 @@ impl BakePass {
             label,
             workgroup,
         }
+    }
+
+    fn record_project(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) {
+        context.record_scope("3d.ibl.project", |context| {
+            self.record(context, square(CUBE_SIZE, CUBE_LAYERS), entries);
+        });
     }
 
     fn record_cube(

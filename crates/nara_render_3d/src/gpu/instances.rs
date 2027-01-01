@@ -698,7 +698,12 @@ impl InstanceTable {
         data.morph[3] = fade;
         let reflected =
             (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
-        data.flags |= receiver_flags | (u32::from(route.scene_color) * USES_SCENE_COLOR);
+        // Variant is part of the slot key. Keep the last resolved material bit until
+        // finish_materials replaces it, even if compaction reuses the surface index.
+        data.flags |= receiver_flags
+            | (u32::from(route.scene_color) * USES_SCENE_COLOR)
+            | DrawData::lod_flags(request.variant)
+            | previous_data.map_or(0, |old| old.flags & pod::DRAW_IS_IMPOSTOR);
         let draw = Draw {
             material_id: host.material_id.clone(),
             entity: entity.id(),

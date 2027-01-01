@@ -2790,6 +2790,9 @@ fn debug_views_override_camera_raster_and_select_only_required_lighting() {
         let batch = draws.view(view.id).unwrap();
         let mode = batch.effective_shading();
         assert_eq!(scene.view_data(view, batch.camera).reflection_view[2], code);
+        assert_eq!(batch.shading, mode.raster());
+        assert_eq!(mode.is_lit(), code == 0);
+        assert_eq!(mode.uses_clusters(), matches!(code, 0 | 6));
         assert_ne!(mode.raster(), CameraShading3d::Wireframe);
         assert_eq!(mode.uses_pbr_lit_layout(), matches!(code, 0 | 5 | 6));
         assert_eq!(batch.shadows.cascades.is_some(), matches!(code, 0 | 5));
@@ -2797,6 +2800,40 @@ fn debug_views_override_camera_raster_and_select_only_required_lighting() {
         assert_eq!(batch.needs_lighting(), matches!(code, 0 | 6));
         assert_eq!(scene.views[&view.id].gtao.is_some(), matches!(code, 0 | 3));
         assert_eq!(batch.has_decal_receivers(true), code == 0);
+    }
+}
+
+#[test]
+fn diagnostic_views_clear_missing_gi_feature_warnings_until_lit_again() {
+    use crate::{Gi3dIssue, Gpu3dPass, RenderDebugView3d as Debug};
+    use nara_render_core::gpu::RenderViewPass;
+    use nara_render_data_3d::{DdgiVolume3d, SscsSettings};
+
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    let view = &frame.views()[0];
+    world
+        .entity_mut(view.camera_entity)
+        .insert((DdgiVolume3d::default(), SscsSettings::default()));
+    let mut pass = Gpu3dPass::default();
+    for mode in [
+        Debug::None,
+        Debug::ShadowCascades,
+        Debug::ClusterDensity,
+        Debug::LodLevel,
+        Debug::None,
+    ] {
+        world.entity_mut(view.camera_entity).insert(mode);
+        pass.begin_frame_extraction(&world, &[&frame], true);
+        pass.extract(&world, &frame, &|_, _| false);
+        let issues = &pass.gi.pending[&view.id].issues;
+        if mode == Debug::None {
+            assert!(issues.contains(&Gi3dIssue::MissingContactShadowsFeature));
+            assert!(issues.contains(&Gi3dIssue::MissingDiffuseProbesFeature));
+        } else {
+            assert!(issues.is_empty(), "{mode:?}");
+        }
+        pass.finish_frame_extraction(false);
     }
 }
 
@@ -2876,7 +2913,57 @@ fn toggling_lod_debug_preserves_multimesh_history_and_inherited_surface_slots() 
             .multi_lods(owner)
             .map(|level| level.surface_override())
             .collect();
-        let expected = if enabled { [1, 2, 3] } else { [0; 3] };
-        assert_eq!(slots, expected.map(|level| level << 24));
+        assert_eq!(slots, [1, 2, 3].map(|level| level << 24));
     }
+}
+
+#[test]
+fn inherited_impostor_lod_keeps_direct_shadows_during_lod_debug() {
+    use crate::gpu::{
+        MaterialRequests,
+        draw::DrawPass,
+        pipeline::{PassPipeline, WarmCapacity},
+    };
+    let mut world = World::new();
+    let frame = batch_frame(&mut world);
+    world
+        .entity_mut(frame.views()[0].camera_entity)
+        .insert(crate::RenderDebugView3d::LodLevel);
+    let mut multi = multi_quads(&[nara_core::Affine3A::IDENTITY]);
+    multi.lods.push(crate::MultiMeshLod3d {
+        mesh: geometry::quad(Vec2::ONE).unwrap().into(),
+        material: None,
+        min_distance: 4.,
+        max_screen_fraction: None,
+    });
+    let shader = nara_pbr_shader::builtin_octahedral_impostor_material().unwrap();
+    let owner = world
+        .spawn((multi, crate::ShaderMaterial3d::from_cooked(&shader)))
+        .id();
+    let mut fixture = BatchFixture::default();
+    let scene = fixture.capture(&world, &frame, false);
+    let level = scene.instances.multi_lods(owner).next().unwrap();
+    assert!(level.material_id().is_none());
+    assert_eq!(scene.instances.data[0].lod_debug_bits(), 4);
+    assert_eq!(level.surface_override(), 5 << 24);
+
+    let mut requests = MaterialRequests::default();
+    requests.concrete = Some(Default::default());
+    requests.add(&scene, 0, DrawPass::Shadow, (false, false, false), false);
+    let mut queue = nara_render_core::gpu::PsoPrewarmQueue::default();
+    requests
+        .concrete
+        .unwrap()
+        .enqueue(&mut WarmCapacity::default(), &mut queue);
+    let passes = queue.begin();
+    assert!(
+        passes
+            .iter()
+            .any(|(_, pass)| matches!(pass, PassPipeline::Shadow(key) if !key.indirect))
+    );
+    assert!(
+        !passes
+            .iter()
+            .any(|(_, pass)| matches!(pass, PassPipeline::Shadow(key) if key.indirect))
+    );
 }

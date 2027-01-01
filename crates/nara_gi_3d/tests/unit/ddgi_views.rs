@@ -1,5 +1,5 @@
 use nara_core::Color;
-use nara_render_3d::CameraProjection;
+use nara_render_3d::{Camera, CameraProjection, RenderDebugView3d};
 use nara_render_core::{
     Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, ViewportRect,
@@ -61,6 +61,67 @@ fn camera_debug_flags_use_aligned_existing_uniform_lanes() {
         assert_eq!(active[3], index as f32);
         assert_eq!(active[2], settings.volume.intensity);
         assert_eq!(settings.resolve_settings(false)[2..], [0., index as f32]);
+    }
+}
+
+#[test]
+fn render_diagnostics_disable_probes_and_contact_shadows_per_view() {
+    let mut world = World::new();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+    let mapping = CameraProjection::default()
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap();
+    let mut views = ExtractedViews::default();
+    for order in 0..2 {
+        let camera = world
+            .spawn((
+                Camera::pbr_3d(),
+                DdgiVolume3d::default(),
+                crate::SscsSettings::default(),
+            ))
+            .id();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            nara_render_core::RenderLayerMask::DEFAULT,
+            RenderTarget::Image(image.image()),
+            viewport,
+            mapping,
+            order,
+            Some(Color::BLACK),
+        ));
+    }
+    let frame = nara_render_core::build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let camera = frame.views()[0].camera_entity;
+    let mut probes = DiffuseProbes::default();
+    let mut shadows = crate::sscs::ContactShadows::default();
+    for mode in [
+        RenderDebugView3d::None,
+        RenderDebugView3d::ShadowCascades,
+        RenderDebugView3d::ClusterDensity,
+        RenderDebugView3d::LodLevel,
+        RenderDebugView3d::None,
+    ] {
+        world.entity_mut(camera).insert(mode);
+        probes.extract(&world, &[&frame]);
+        shadows.inspect_demand(&world, &[&frame]);
+        for view in frame.views() {
+            let active = view.camera_entity != camera || mode == RenderDebugView3d::None;
+            assert_eq!(probes.is_active_for_view(view), active, "{mode:?}");
+            assert_eq!(shadows.is_active_for_view(view), active, "{mode:?}");
+        }
     }
 }
 

@@ -134,6 +134,7 @@ impl RenderFeature3d for ContactShadows {
             frames
                 .iter()
                 .flat_map(|frame| frame.views())
+                .filter(|view| crate::screen::is_lit_view(world, view))
                 .filter_map(|view| {
                     let settings = world.get::<SscsSettings>(view.camera_entity)?.sanitized();
                     settings.is_active().then_some((view.id, settings))

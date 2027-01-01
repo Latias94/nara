@@ -92,7 +92,7 @@ fn nara_surface_reflectance(input: Varyings, surface_index: u32, surface: Surfac
 }
 
 fn nara_surface_replay(input: Varyings, front: bool, masked: bool, dithered: bool) -> nara_surface_Reflectance {
-    let surface_index = input.draw_surface.y;
+    let surface_index = input.draw_surface.y & SURFACE_MASK;
     let gradients = material_gradients(input);
     let mapped = material_varyings(input, surface_index, gradients, front);
     let surface = lit_material_surface(mapped, input.uv, surface_index, gradients, front);

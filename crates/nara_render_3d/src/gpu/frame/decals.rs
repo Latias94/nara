@@ -64,7 +64,7 @@ impl DecalScratch {
     ) {
         self.reset();
         if items.is_empty()
-            || batches.shading != crate::CameraShading3d::Lit
+            || !batches.effective_shading().uses_clusters()
             || !batches.lit_decal_receiver
         {
             return;

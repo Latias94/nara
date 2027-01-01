@@ -179,7 +179,7 @@ pub(super) fn plan(
     let feature_depth = shared_plan.stages.iter().any(|stage| stage.depth_prepass);
     let needs_gtao = needs_gtao(batches, settings, feature_depth);
     let opaque_history = renderer.view_support.history_error.is_none()
-        && batches.shading == crate::CameraShading3d::Lit
+        && batches.effective_shading().is_lit()
         && (shared_plan.opaque_history
             || needs_gtao && settings.is_some_and(|settings| settings.ssil.is_some()));
     let needs_screen_depth = needs_gtao || shared_plan.screen_depth;

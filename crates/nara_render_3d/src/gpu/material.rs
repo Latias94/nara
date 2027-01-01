@@ -866,7 +866,7 @@ impl ScalarPacker {
             ..Default::default()
         });
         if let Some(parameters) = &parameters {
-            context.record_scope("3d.material_eval", |context| {
+            context.record_scope("3d.material.scalar_pack", |context| {
                 let device = context.device;
                 let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("nara_pbr_pack_layer"),
