@@ -118,6 +118,7 @@ pub(super) fn uses_indirect(step: ViewStepId) -> bool {
             | schedule::MOTION
             | schedule::REFLECTANCE
             | schedule::SHADING_NORMALS
+            | schedule::FINAL_SHADING_NORMALS
     )
 }
 #[cfg(not(target_family = "wasm"))]

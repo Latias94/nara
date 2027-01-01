@@ -144,6 +144,17 @@ impl ViewGraph<'_> {
         self.shared_consumers.contains(&label)
     }
 
+    /// Whether an effect needs this view's opaque version before transparency.
+    pub fn has_opaque_consumer(&self, label: &'static str) -> bool {
+        self.effects.iter().any(|effect| {
+            effect.view == Some(self.view)
+                && effect.stage == PostProcessStage::BeforeTransparent
+                && (effect.labels.contains(&label)
+                    || effect.optional_label == Some(label)
+                    || effect.view_demands.contains(&label))
+        })
+    }
+
     fn shared_scope(&self, label: &'static str) -> Option<usize> {
         (self.isolated
             && self.shared_consumers.contains(&label)

@@ -98,6 +98,8 @@ pub(in crate::gpu) const SSR_RESOLVE: ViewStepId = ViewStepId::new("ssr_resolve"
 pub(in crate::gpu) const OPAQUE_COMPOSITE: ViewStepId = ViewStepId::new("opaque_composite");
 pub(in crate::gpu) const PROBE_CAPTURE: ViewStepId = ViewStepId::new("probe_capture");
 pub(in crate::gpu) const SHADING_NORMALS: ViewStepId = ViewStepId::new("shading_normals");
+pub(in crate::gpu) const FINAL_SHADING_NORMALS: ViewStepId =
+    ViewStepId::new("final_shading_normals");
 pub(in crate::gpu) const SHADING_NORMALS_RESOLVE: ViewStepId =
     ViewStepId::new("shading_normals_resolve");
 pub(in crate::gpu) const VIEW_METADATA: ViewStepId = ViewStepId::new("view_metadata");

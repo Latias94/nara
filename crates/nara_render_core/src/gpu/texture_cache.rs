@@ -19,7 +19,7 @@ const SAFETY_MAX_ACTIVE_TEXTURES: usize = 4096;
 // Evict idle transient textures unused for this many committed frames (~1s at 60 FPS),
 // preventing thrashing on throttled multi-frame passes (e.g. CSM cascade 2 / planar reflections)
 // while reclaiming old resized/closed viewport targets automatically.
-const IDLE_EVICTION_FRAMES: u64 = 64;
+pub(super) const IDLE_EVICTION_FRAMES: u64 = 64;
 
 /// Cumulative checkout statistics for pooled render targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,10 +142,11 @@ impl PooledTextureDescriptor {
         self
     }
 
-    /// `COPY_DST` allows queue writes, which run before the whole submission.
-    /// These textures may be reused after completion, not within the same submission.
+    /// Queue writes run before the entire submission. WebGPU forbids queue writes to
+    /// Depth32Float, so its COPY_DST copies are encoder-ordered and can share slots.
     pub(super) fn can_alias(&self) -> bool {
         !self.usage.contains(wgpu::TextureUsages::COPY_DST)
+            || self.format == wgpu::TextureFormat::Depth32Float
     }
 
     fn resolved_view_dimension(self) -> wgpu::TextureViewDimension {
@@ -342,7 +343,6 @@ struct CachedTexture<H = GpuTextureHandle> {
 struct TexturePool<H = GpuTextureHandle> {
     epoch: Option<GpuEpoch>,
     textures: VecDeque<CachedTexture<H>>,
-    idle_budget_bytes: u64,
     max_active: usize,
     active: usize,
     #[cfg(feature = "gpu-resource-stats")]
@@ -357,7 +357,6 @@ impl<H> Default for TexturePool<H> {
         Self {
             epoch: None,
             textures: VecDeque::new(),
-            idle_budget_bytes: 0,
             max_active: 0,
             active: 0,
             #[cfg(feature = "gpu-resource-stats")]
@@ -369,32 +368,73 @@ impl<H> Default for TexturePool<H> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PoolKind {
+    Transient,
+    History,
+}
+
+// Lease returns and budget changes share one critical section. History can claim up to
+// one quarter of the ceiling, and transients can borrow all unused history capacity.
+struct TexturePools<H = GpuTextureHandle> {
+    transient: TexturePool<H>,
+    history: TexturePool<H>,
+    idle_budget_bytes: u64,
+}
+
+impl<H> TexturePools<H> {
+    fn new(idle_budget_bytes: u64, max_active: usize, max_history: usize) -> Self {
+        Self {
+            transient: TexturePool {
+                max_active,
+                ..Default::default()
+            },
+            history: TexturePool {
+                max_active: max_history,
+                ..Default::default()
+            },
+            idle_budget_bytes,
+        }
+    }
+
+    fn pool(&mut self, kind: PoolKind) -> &mut TexturePool<H> {
+        match kind {
+            PoolKind::Transient => &mut self.transient,
+            PoolKind::History => &mut self.history,
+        }
+    }
+
+    fn transient_budget(&self) -> u64 {
+        self.idle_budget_bytes
+            .saturating_sub(self.history.estimated_idle_bytes())
+    }
+
+    fn trim(&mut self, retired: &mut Vec<CachedTexture<H>>) {
+        self.history.trim_idle(self.idle_budget_bytes / 4, retired);
+        self.transient.trim_idle(self.transient_budget(), retired);
+    }
+}
+
 fn lock_pool<H: Send + 'static>(
-    cache: &Mutex<TexturePool<H>>,
-) -> std::sync::MutexGuard<'_, TexturePool<H>> {
+    cache: &Mutex<TexturePools<H>>,
+) -> std::sync::MutexGuard<'_, TexturePools<H>> {
     loop {
         let poison = match cache.lock() {
             Ok(pool) => return pool,
             Err(e) => e,
         };
         static WARNED: OnceLock<()> = OnceLock::new();
-        let mut pool = poison.into_inner();
+        let mut pools = poison.into_inner();
         // Active reservations are RAII-owned. Idle handles can always be retired and recreated.
-        pool.active = pool.active.min(pool.max_active);
-        let count = pool.textures.len();
-        let bytes = pool
-            .textures
-            .iter()
-            .try_fold(0u64, |n, t| n.checked_add(t.estimated_bytes));
-        let obsolete: Vec<_> =
-            if count > pool.max_active || bytes.is_none_or(|b| b > pool.idle_budget_bytes) {
-                pool.textures.drain(..).collect()
-            } else {
-                Vec::new()
-            };
-        pool.created = pool.created.max((pool.active + pool.textures.len()) as u64);
+        let mut obsolete = Vec::new();
+        for kind in [PoolKind::Transient, PoolKind::History] {
+            let pool = pools.pool(kind);
+            pool.active = pool.active.min(pool.max_active);
+            obsolete.extend(pool.textures.drain(..));
+            pool.created = pool.created.max(pool.active as u64);
+        }
         cache.clear_poison();
-        drop(pool);
+        drop(pools);
         retire_cached_textures(obsolete);
         if WARNED.set(()).is_ok() {
             nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
@@ -426,7 +466,7 @@ impl<H> TexturePool<H> {
     }
 }
 
-pub struct TextureCache(Arc<Mutex<TexturePool>>);
+pub struct TextureCache(Arc<Mutex<TexturePools>>, PoolKind);
 
 impl Default for TextureCache {
     fn default() -> Self {
@@ -453,16 +493,35 @@ impl TextureCache {
     }
 
     fn with_limits(budget_bytes: u64, max_active: usize) -> Self {
-        Self(Arc::new(Mutex::new(TexturePool {
-            idle_budget_bytes: budget_bytes,
-            max_active,
-            ..TexturePool::default()
-        })))
+        Self(
+            Arc::new(Mutex::new(TexturePools::new(budget_bytes, max_active, 0))),
+            PoolKind::Transient,
+        )
+    }
+
+    pub(super) fn frame_pools() -> (Self, Self) {
+        let transient = Self::default();
+        let history = Self(Arc::clone(&transient.0), PoolKind::History);
+        (transient, history)
+    }
+
+    pub(super) fn reset_frame_pools(&mut self, history: &mut Self) {
+        self.reset();
+        history.0 = Arc::clone(&self.0);
+    }
+
+    pub(super) fn combined_residency(&self) -> (u64, usize) {
+        let pools = lock_pool(&self.0);
+        (
+            pools.transient.estimated_idle_bytes() + pools.history.estimated_idle_bytes(),
+            pools.transient.active + pools.history.active,
+        )
     }
 
     /// Updates the optional active texture lease ceiling (`None` uses [`Self::SAFETY_MAX_ACTIVE`]).
     pub fn set_max_active(&self, limit: Option<usize>) {
-        let mut pool = lock_pool(&self.0);
+        let mut pools = lock_pool(&self.0);
+        let pool = pools.pool(self.1);
         pool.max_active = limit.map_or(SAFETY_MAX_ACTIVE_TEXTURES, |n| {
             n.clamp(1, SAFETY_MAX_ACTIVE_TEXTURES)
         });
@@ -472,7 +531,8 @@ impl TextureCache {
     pub fn advance_frame(&self) {
         let mut retired = Vec::new();
         {
-            let mut pool = lock_pool(&self.0);
+            let mut pools = lock_pool(&self.0);
+            let pool = pools.pool(self.1);
             pool.frame = pool.frame.saturating_add(1);
             let frame = pool.frame;
             // Returns append in frame order. Hits remove entries without reordering the rest.
@@ -496,7 +556,8 @@ impl TextureCache {
     }
 
     pub fn stats(&self) -> TextureCacheStats {
-        let idle = lock_pool(&self.0);
+        let mut pools = lock_pool(&self.0);
+        let idle = pools.pool(self.1);
         TextureCacheStats {
             created: idle.created,
             reused: idle.reused,
@@ -507,7 +568,8 @@ impl TextureCache {
     /// Estimated backing memory available for reuse in this texture pool.
     #[cfg(feature = "gpu-resource-stats")]
     pub(super) fn tracked_bytes(&self) -> (u64, u64) {
-        let pool = lock_pool(&self.0);
+        let mut pools = lock_pool(&self.0);
+        let pool = pools.pool(self.1);
         (pool.active_bytes, pool.estimated_idle_bytes())
     }
     pub fn estimated_idle_bytes(&self) -> u64 {
@@ -515,12 +577,14 @@ impl TextureCache {
     }
 
     pub(super) fn residency(&self) -> (u64, usize) {
-        let pool = lock_pool(&self.0);
+        let mut pools = lock_pool(&self.0);
+        let pool = pools.pool(self.1);
         (pool.estimated_idle_bytes(), pool.active)
     }
 
     pub(super) fn active_limits(&self) -> (usize, usize) {
-        let pool = lock_pool(&self.0);
+        let mut pools = lock_pool(&self.0);
+        let pool = pools.pool(self.1);
         (pool.active, pool.max_active)
     }
 
@@ -549,8 +613,9 @@ impl TextureCache {
         let epoch = context.epoch();
         let descriptor = descriptor.normalized();
         let cached = {
-            let mut idle = lock_pool(&self.0);
-            check_pool(&idle, epoch)?;
+            let mut pools = lock_pool(&self.0);
+            let idle = pools.pool(self.1);
+            check_pool(idle, epoch)?;
             let cached = idle
                 .textures
                 .iter()
@@ -558,7 +623,7 @@ impl TextureCache {
                 .and_then(|index| idle.textures.remove(index));
             cached.map(|cached| {
                 idle.reused += 1;
-                (cached, ActiveReservation::new(&self.0, &mut idle))
+                (cached, ActiveReservation::new(self, idle))
             })
         };
         let (cached, reservation) = if let Some(cached) = cached {
@@ -566,12 +631,13 @@ impl TextureCache {
         } else {
             descriptor.validate_on(context)?;
             let (reservation, frame) = {
-                let mut idle = lock_pool(&self.0);
-                check_pool(&idle, epoch)?;
+                let mut pools = lock_pool(&self.0);
+                let idle = pools.pool(self.1);
+                check_pool(idle, epoch)?;
                 idle.epoch = Some(epoch);
                 idle.created += 1;
                 let frame = idle.frame;
-                (ActiveReservation::new(&self.0, &mut idle), frame)
+                (ActiveReservation::new(self, idle), frame)
             };
             let allocation = descriptor.allocation_descriptor("nara_render_target");
             let texture = device.create_texture(&allocation);
@@ -613,11 +679,13 @@ impl TextureCache {
         };
         #[cfg(feature = "gpu-resource-stats")]
         {
-            let mut pool = lock_pool(&self.0);
+            let mut pools = lock_pool(&self.0);
+            let pool = pools.pool(self.1);
             pool.active_bytes = pool.active_bytes.saturating_add(cached.estimated_bytes);
         }
         let lease = Arc::new(TextureLease {
             cache: Arc::downgrade(&self.0),
+            kind: self.1,
             unavailable: Arc::clone(context.unavailable_signal()),
             retirement: Arc::downgrade(&context.callbacks().ingress),
             discarded: AtomicBool::new(false),
@@ -629,10 +697,10 @@ impl TextureCache {
 }
 
 /// Rolls back the active count if GPU allocation unwinds before a lease takes ownership.
-struct ActiveReservation<'a>(Option<&'a Mutex<TexturePool>>);
+struct ActiveReservation<'a>(Option<&'a TextureCache>);
 
 impl<'a> ActiveReservation<'a> {
-    fn new(cache: &'a Mutex<TexturePool>, pool: &mut TexturePool) -> Self {
+    fn new(cache: &'a TextureCache, pool: &mut TexturePool) -> Self {
         pool.active += 1;
         Self(Some(cache))
     }
@@ -645,7 +713,8 @@ impl<'a> ActiveReservation<'a> {
 impl Drop for ActiveReservation<'_> {
     fn drop(&mut self) {
         if let Some(cache) = self.0 {
-            let mut pool = lock_pool(cache);
+            let mut pools = lock_pool(&cache.0);
+            let pool = pools.pool(cache.1);
             pool.active = pool.active.saturating_sub(1);
         }
     }
@@ -665,7 +734,8 @@ fn check_pool(pool: &TexturePool, epoch: GpuEpoch) -> Result<(), WgpuRenderError
 
 /// The producer and any sampling consumers hold the same lease through their submissions.
 pub struct TextureLease {
-    cache: Weak<Mutex<TexturePool>>,
+    cache: Weak<Mutex<TexturePools>>,
+    kind: PoolKind,
     unavailable: Arc<AtomicBool>,
     retirement: Weak<super::work::CallbackIngress>,
     discarded: AtomicBool,
@@ -742,7 +812,12 @@ impl Drop for TextureLease {
         let mut retired = Vec::new();
         let mut texture = Some(texture);
         if let Some(cache) = self.cache.upgrade() {
-            let mut idle = lock_pool(&cache);
+            let mut pools = lock_pool(&cache);
+            let budget = match self.kind {
+                PoolKind::Transient => pools.transient_budget(),
+                PoolKind::History => pools.idle_budget_bytes / 4,
+            };
+            let idle = pools.pool(self.kind);
             idle.active = idle.active.saturating_sub(1);
             #[cfg(feature = "gpu-resource-stats")]
             {
@@ -751,11 +826,10 @@ impl Drop for TextureLease {
                     .saturating_sub(texture.as_ref().unwrap().estimated_bytes);
             }
             if self.is_live()
-                && idle.idle_budget_bytes > 0
+                && budget > 0
                 && idle.max_active > 0
-                && let Some(remaining) = idle
-                    .idle_budget_bytes
-                    .checked_sub(texture.as_ref().unwrap().estimated_bytes)
+                && let Some(remaining) =
+                    budget.checked_sub(texture.as_ref().unwrap().estimated_bytes)
             {
                 if idle.textures.len() >= idle.max_active {
                     retired.extend(idle.textures.pop_front());
@@ -764,6 +838,10 @@ impl Drop for TextureLease {
                 if let Some(mut returned) = texture.take() {
                     returned.last_used_frame = idle.frame;
                     idle.textures.push_back(returned);
+                    if matches!(self.kind, PoolKind::History) {
+                        let remaining = pools.transient_budget();
+                        pools.transient.trim_idle(remaining, &mut retired);
+                    }
                 }
             }
         }
@@ -782,35 +860,33 @@ impl Drop for TextureLease {
     }
 }
 
-fn set_idle_budget_bytes_in<H: Send + 'static>(cache: &Mutex<TexturePool<H>>, budget_bytes: u64) {
+fn set_idle_budget_bytes_in<H: Send + 'static>(cache: &Mutex<TexturePools<H>>, budget_bytes: u64) {
     let mut retired = Vec::new();
     {
         let mut pool = lock_pool(cache);
         if pool.idle_budget_bytes != budget_bytes {
             pool.idle_budget_bytes = budget_bytes;
-            pool.trim_idle(budget_bytes, &mut retired);
+            pool.trim(&mut retired);
         }
     }
     retire_cached_textures(retired);
 }
 
-fn reset_in<H: Send + 'static>(cache: &mut Arc<Mutex<TexturePool<H>>>) {
+fn reset_in<H: Send + 'static>(cache: &mut Arc<Mutex<TexturePools<H>>>) {
     let mut retired = Vec::new();
-    let (budget, max_active) = {
-        let mut pool = lock_pool(cache);
-        let limits = (pool.idle_budget_bytes, pool.max_active);
-        retired.extend(pool.textures.drain(..));
-        // Close the old pool before releasing the lock so concurrent `TextureLease::drop`
-        // calls upgrading an old Weak cannot push textures back into the abandoned pool.
-        pool.idle_budget_bytes = 0;
-        pool.max_active = 0;
-        limits
+    let replacement = {
+        let mut pools = lock_pool(cache);
+        // Close both queues before delayed returns can upgrade an old Weak.
+        let replacement = TexturePools::new(
+            pools.idle_budget_bytes,
+            pools.transient.max_active,
+            pools.history.max_active,
+        );
+        pools.idle_budget_bytes = 0;
+        pools.trim(&mut retired);
+        replacement
     };
-    *cache = Arc::new(Mutex::new(TexturePool {
-        idle_budget_bytes: budget,
-        max_active,
-        ..TexturePool::default()
-    }));
+    *cache = Arc::new(Mutex::new(replacement));
     retire_cached_textures(retired);
 }
 

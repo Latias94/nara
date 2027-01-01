@@ -19,7 +19,7 @@ fn interrupted_texture_creation_releases_its_active_slot() {
     let failure = std::panic::catch_unwind(|| {
         let _reservation = {
             let mut pool = cache.0.lock().unwrap();
-            ActiveReservation::new(&cache.0, &mut pool)
+            ActiveReservation::new(&cache, &mut pool.transient)
         };
         assert_eq!(cache.residency().1, 1);
         panic!("texture view creation failed");
@@ -444,14 +444,14 @@ fn poisoned_pool_reconciles_counters_before_reuse() {
     assert!(
         std::panic::catch_unwind(|| {
             let mut pool = cache.0.lock().unwrap();
-            pool.active = usize::MAX;
+            pool.transient.active = usize::MAX;
             panic!("interrupted accounting");
         })
         .is_err()
     );
     assert!(cache.0.is_poisoned());
     assert_eq!(cache.residency(), (0, 2));
-    assert_eq!(cache.0.lock().unwrap().created, 2);
+    assert_eq!(cache.0.lock().unwrap().transient.created, 2);
 }
 
 #[test]
@@ -472,17 +472,13 @@ fn budget_and_reset_retire_evicted_textures_and_update_residency() {
     let (tx, rx) = mpsc::channel();
     let caller = std::thread::current().id();
     let descriptor = target();
-    let mut pool_arc = Arc::new(Mutex::new(TexturePool {
-        idle_budget_bytes: 300,
-        max_active: 8,
-        ..TexturePool::default()
-    }));
+    let mut pool_arc = Arc::new(Mutex::new(TexturePools::new(300, 8, 0)));
     {
         let mut pool = pool_arc.lock().unwrap();
         for id in 0..3 {
             let allocation = OnceLock::new();
             let _ = allocation.set(GpuAllocation::default());
-            pool.textures.push_back(CachedTexture {
+            pool.transient.textures.push_back(CachedTexture {
                 handle: DropProbe { id, tx: tx.clone() },
                 allocation,
                 descriptor,
@@ -490,14 +486,14 @@ fn budget_and_reset_retire_evicted_textures_and_update_residency() {
                 last_used_frame: u64::from(id),
             });
         }
-        assert_eq!(pool.estimated_idle_bytes(), 300);
+        assert_eq!(pool.transient.estimated_idle_bytes(), 300);
     }
 
     set_idle_budget_bytes_in(&pool_arc, 100);
     {
         let pool = pool_arc.lock().unwrap();
-        assert_eq!(pool.textures.len(), 1);
-        assert_eq!(pool.estimated_idle_bytes(), 100);
+        assert_eq!(pool.transient.textures.len(), 1);
+        assert_eq!(pool.transient.estimated_idle_bytes(), 100);
     }
     let mut evicted = Vec::new();
     for _ in 0..2 {
@@ -515,10 +511,10 @@ fn budget_and_reset_retire_evicted_textures_and_update_residency() {
     reset_in(&mut pool_arc);
     {
         let pool = pool_arc.lock().unwrap();
-        assert_eq!(pool.textures.len(), 0);
-        assert_eq!(pool.estimated_idle_bytes(), 0);
+        assert_eq!(pool.transient.textures.len(), 0);
+        assert_eq!(pool.transient.estimated_idle_bytes(), 0);
         assert_eq!(pool.idle_budget_bytes, 100);
-        assert_eq!(pool.max_active, 8);
+        assert_eq!(pool.transient.max_active, 8);
     }
     let (id, thread_id) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     #[cfg(not(target_arch = "wasm32"))]

@@ -400,6 +400,402 @@ fn transparent_hook_reads_and_stock_transparent_steps_resolve_consistently() {
     assert!(shared_plan.stock_reads(TRANSPARENT, crate::AtmosphereLut::TEXTURE));
 }
 
+#[cfg(not(target_family = "wasm"))]
+mod compiled {
+    use super::*;
+    use crate::{AtmosphereLut, Camera, CameraProjection, Mesh3d, ViewMetadata, geometry};
+    use nara_core::{Color, Vec3};
+    use nara_ecs::{Schedule, World};
+    use nara_render_core::{
+        ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderLayerMask, ViewPipelineId, build_image_render_frame_packet,
+        gpu::{
+            GraphPass, PostProcessPass, PostProcessStage, PostProcessViewScope,
+            RenderGraphInspection, RenderInput, RenderMemoryBudget, RenderPassContext, Renderer,
+        },
+    };
+    use nara_render_data::{CameraPipeline, Pbr3dCameraConfig};
+    use nara_scene::spatial::{Transform, propagate_spatial, register_spatial};
+
+    struct Fog;
+    impl RenderFeature3d for Fog {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                shared_writes: &[FeatureTextureWrite {
+                    key: AtmosphereLut::TEXTURE,
+                    hook: FeatureHook::Prepare,
+                }],
+                ..FeatureDescriptor::new(RenderFeature3dStage::OpaqueComposite)
+            }
+        }
+        fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
+            metadata.insert(AtmosphereLut {
+                range: [1., 16., 1., 16f32.ln()],
+            });
+        }
+        fn texture_descriptor(
+            &self,
+            _: &ExtractedView,
+            _: GraphResourceKey,
+        ) -> Option<PooledTextureDescriptor> {
+            Some(PooledTextureDescriptor {
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 4,
+                },
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                dimension: wgpu::TextureDimension::D3,
+                view_dimension: Some(wgpu::TextureViewDimension::D3),
+                ..PooledTextureDescriptor::target(
+                    Extent2d::new(4, 4).unwrap(),
+                    wgpu::TextureFormat::Rgba16Float,
+                )
+            })
+        }
+    }
+
+    struct Normals;
+    impl PostProcessPass for Normals {
+        fn view_scope(&self, _: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+            PostProcessViewScope::Views(vec![frame.views()[0].id])
+        }
+        fn required_view_transients(&self) -> &[&'static str] {
+            &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
+        }
+        fn record(&mut self, _: &mut RenderPassContext<'_>, pass: GraphPass<'_>) -> GpuResult {
+            pass.read(1)?;
+            pass.read(2)?;
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scene {
+        Foundry,
+        OpaqueOnly,
+        Both,
+        Snapshots,
+    }
+
+    // Run extraction, ViewGraph planning, physical slot compilation and recording together.
+    fn inspect(scene: Scene, msaa: MsaaSamples, check: impl FnOnce(&RenderGraphInspection)) {
+        let gpu = crate::gpu::gpu_driven::noop_gpu(Some(wgpu::Features::empty()));
+        let mut world = World::new();
+        world.insert_resource(RenderMemoryBudget::desktop());
+        let extent = Extent2d::new(32, 32).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let target = RenderTarget::Image(image.image());
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let projection = CameraProjection::Perspective {
+            fov_y: 1.,
+            near: 0.1,
+            far: None,
+        };
+        let camera = world
+            .spawn((
+                Camera {
+                    target,
+                    projection,
+                    pipeline: CameraPipeline::Pbr3d(Pbr3dCameraConfig {
+                        msaa,
+                        ..Default::default()
+                    }),
+                    ..Camera::pbr_3d()
+                },
+                Transform::default(),
+            ))
+            .id();
+        world.spawn((
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap()),
+            Transform::from_translation(Vec3::new(0., 0., -3.)),
+        ));
+        if scene == Scene::Both {
+            use nara_asset::{
+                BlendMode,
+                model::{AlphaMode, MToonDescriptor, ShadingModel3d},
+            };
+            let material = crate::Material3dAsset::new(crate::Material3dDescriptor {
+                shading_model: ShadingModel3d::MToon,
+                alpha_mode: AlphaMode::Blend(BlendMode::Straight),
+                mtoon: Some(Box::new(MToonDescriptor {
+                    transparent_with_z_write: true,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+            world.spawn((
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.5)).unwrap()),
+                Transform::from_translation(Vec3::new(0., 0., -2.)),
+                crate::StandardMaterial::from_asset(std::sync::Arc::new(material)),
+            ));
+        }
+        register_spatial(&mut world);
+        let mut spatial = Schedule::default();
+        spatial.add_systems(propagate_spatial);
+        spatial.run(&mut world);
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            RenderLayerMask::DEFAULT,
+            target,
+            viewport,
+            projection.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+            0,
+            Some(Color::BLACK),
+        ));
+        let packet = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+            image,
+        )
+        .unwrap()
+        .unwrap();
+        let mut renderer = Renderer::new(gpu);
+        let mut pass = Gpu3dPass::default();
+        pass.register_feature(Fog);
+        if scene == Scene::Snapshots {
+            for stage in [
+                RenderFeature3dStage::BeforeTransparent,
+                RenderFeature3dStage::AfterTransparent,
+            ] {
+                pass.register_feature(Feature(
+                    FeatureDescriptor {
+                        flags: FeatureFlags::OPAQUE_DEPTH,
+                        ..FeatureDescriptor::new(stage)
+                    },
+                    None,
+                ));
+            }
+        }
+        let registry = renderer.passes_mut();
+        let pipeline = ViewPipelineId::RENDER_3D;
+        registry.register_view_pass(pipeline, pass).unwrap();
+        if scene == Scene::Foundry {
+            world
+                .entity_mut(camera)
+                .insert(crate::SsrSettings::default());
+            registry
+                .register_pipeline_post_process(
+                    pipeline,
+                    PassId("nara.3d.ssr"),
+                    PostProcessStage::BeforeTransparent,
+                    nara_post_process_3d::SsrPass::new([
+                        Render3dShared::SSR_DEPTH_LABEL,
+                        Render3dShared::SSR_SURFACE_LABEL,
+                        Render3dShared::SSR_F0_LABEL,
+                        Render3dShared::SSR_ENVIRONMENT_LABEL,
+                    ]),
+                )
+                .unwrap();
+        }
+        if matches!(scene, Scene::OpaqueOnly | Scene::Both) {
+            registry
+                .register_pipeline_post_process(
+                    pipeline,
+                    PassId("test.opaque"),
+                    PostProcessStage::BeforeTransparent,
+                    Normals,
+                )
+                .unwrap();
+        }
+        if scene != Scene::OpaqueOnly {
+            registry
+                .register_pipeline_post_process(
+                    pipeline,
+                    PassId("test.final"),
+                    PostProcessStage::AfterView,
+                    Normals,
+                )
+                .unwrap();
+        }
+        let input = RenderInput::capture(&world, packet.clone());
+        let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+        renderer.poll_gpu().unwrap();
+        renderer.check_errors().unwrap();
+        let graph = report.graph_inspection(packet.target()).unwrap();
+        check(graph);
+    }
+
+    fn index(graph: &RenderGraphInspection, name: &str) -> usize {
+        graph
+            .passes
+            .iter()
+            .position(|pass| pass.name == name)
+            .unwrap_or_else(|| panic!("missing {name}\n{}", graph.to_summary_text()))
+    }
+
+    #[track_caller]
+    fn edge(graph: &RenderGraphInspection, from: usize, to: usize, name: &str) {
+        assert!(
+            from < to
+                && graph.edges.iter().any(|e| e.from == from
+                    && e.to == to
+                    && graph.resources[e.resource].name == name),
+            "missing {from} -> {to} via {name}\n{}",
+            graph.to_summary_text()
+        );
+    }
+
+    #[test]
+    fn final_normals_follow_ssr_and_fog_at_four_samples() {
+        inspect(Scene::Foundry, MsaaSamples::X4, |graph| {
+            let reflectance = index(graph, "3d.reflectance");
+            let ssr = index(graph, "nara.3d.ssr");
+            for label in Render3dShared::SSR_COLORS
+                .into_iter()
+                .chain([Render3dShared::DEPTH_LABEL])
+            {
+                edge(graph, reflectance, ssr, label);
+            }
+            let delta = index(graph, "3d.ssr_msaa_delta");
+            edge(graph, ssr, delta, "post.color");
+            let fog = index(graph, "3d.opaque_composite");
+            edge(graph, delta, fog, texture::COLOR.name);
+            check_normals(graph, false, true, MsaaSamples::X4);
+        });
+    }
+
+    #[test]
+    fn opaque_normals_precede_fog_at_one_and_four_samples() {
+        for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
+            inspect(Scene::OpaqueOnly, msaa, |graph| {
+                check_normals(graph, true, false, msaa)
+            });
+        }
+    }
+
+    #[test]
+    fn transparent_depth_writes_split_opaque_and_final_normals() {
+        inspect(Scene::Both, MsaaSamples::X4, |graph| {
+            check_normals(graph, true, true, MsaaSamples::X4);
+            let transparent = index(graph, "3d.transparent_z_write");
+            edge(
+                graph,
+                index(graph, "3d.opaque_composite"),
+                transparent,
+                AtmosphereLut::TEXTURE.name,
+            );
+            let last = graph
+                .passes
+                .iter()
+                .rposition(|p| p.name == "3d.shading_normals")
+                .unwrap();
+            edge(graph, transparent, last, texture::DEPTH.name);
+        });
+    }
+
+    fn check_normals(
+        graph: &RenderGraphInspection,
+        opaque: bool,
+        final_consumer: bool,
+        msaa: MsaaSamples,
+    ) {
+        let fog = index(graph, "3d.opaque_composite");
+        let lut = AtmosphereLut::TEXTURE.name;
+        assert!(graph.passes[fog].writes.contains(&lut));
+        let passes = |name: &str| {
+            graph
+                .passes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p.name == name).then_some(i))
+                .collect::<Vec<_>>()
+        };
+        let replay = passes("3d.shading_normals");
+        let resolve = passes("3d.shading_normals_resolve");
+        let expected = if msaa == MsaaSamples::Off {
+            0
+        } else {
+            usize::from(opaque) + usize::from(final_consumer)
+        };
+        assert_eq!(replay.len(), expected);
+        assert_eq!(resolve.len(), expected);
+        for (&start, &end) in replay.iter().zip(&resolve) {
+            edge(graph, start, end, texture::NORMAL.name);
+        }
+        if opaque {
+            let consumer = index(graph, "test.opaque");
+            assert!(consumer < fog);
+            let producer = if msaa == MsaaSamples::Off {
+                index(graph, "3d.opaque_sky")
+            } else {
+                assert!(!graph.passes[replay[0]].reads.contains(&lut));
+                resolve[0]
+            };
+            edge(graph, producer, consumer, Render3dShared::NORMAL_LABEL);
+        }
+        if final_consumer {
+            edge(graph, fog, *replay.last().unwrap(), lut);
+            edge(
+                graph,
+                *resolve.last().unwrap(),
+                index(graph, "test.final"),
+                Render3dShared::NORMAL_LABEL,
+            );
+        }
+    }
+
+    #[test]
+    fn depth_snapshots_share_one_slot_after_each_surface_update() {
+        inspect(Scene::Snapshots, MsaaSamples::Off, |graph| {
+            let snapshots = graph
+                .resources
+                .iter()
+                .filter(|r| r.name == texture::DEPTH_SNAPSHOT.name)
+                .collect::<Vec<_>>();
+            let [before, after] = snapshots.as_slice() else {
+                panic!("{}", graph.to_summary_text())
+            };
+            assert!(before.alias_group.is_some());
+            assert_eq!(before.alias_group, after.alias_group);
+            assert!(before.last_pass < after.first_pass);
+            for (snapshot, copy, draw) in [
+                (
+                    before,
+                    "3d.before_transparent_depth_copy",
+                    "3d.before_transparent",
+                ),
+                (after, "3d.feature_depth_copy", "3d.after_transparent"),
+            ] {
+                assert_eq!(snapshot.first_pass, index(graph, copy));
+                assert_eq!(
+                    graph.passes[snapshot.last_pass].name,
+                    "3d.feature_depth_surfaces"
+                );
+                edge(
+                    graph,
+                    snapshot.first_pass,
+                    index(graph, draw),
+                    snapshot.name,
+                );
+                edge(
+                    graph,
+                    snapshot.first_pass,
+                    snapshot.last_pass,
+                    snapshot.name,
+                );
+                edge(
+                    graph,
+                    index(graph, draw),
+                    snapshot.last_pass,
+                    texture::DEPTH.name,
+                );
+            }
+            edge(
+                graph,
+                after.last_pass,
+                index(graph, "test.final"),
+                Render3dShared::NORMAL_LABEL,
+            );
+        });
+    }
+}
+
 #[test]
 fn reactive_only_skips_feature_normals_and_velocity() {
     let plan = plan(&[FeatureDescriptor {

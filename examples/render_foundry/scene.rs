@@ -205,6 +205,19 @@ pub fn setup_foundry(
     )?;
 
     let config = FoundryConfig::new(custom_pipeline);
+    if !custom_pipeline {
+        use nara::render_wgpu::{RenderBudgetPreset, RenderConfigCustomizer};
+        // The depth-writing rings require three 4x HDR reflection MRTs alongside
+        // MSAA color. UHD plus the security feed leases 1.93 GiB of physical slots.
+        // Reserve another 256 MiB for newly allocated SSR and bloom history pairs.
+        app.insert_resource(RenderConfigCustomizer(Arc::new(|_, config| {
+            if config.memory.preset == RenderBudgetPreset::Desktop {
+                config.total_target_bytes = 4 << 30;
+                config.memory.idle_texture_budget_bytes = 2 << 30;
+                config.memory.max_active_texture_bytes = Some((2 << 30) + (256 << 20));
+            }
+        })))?;
+    }
     let time = config.time_seconds;
     let (materials, mut prewarm) = (!custom_pipeline)
         .then(FoundryMaterials::new)

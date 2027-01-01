@@ -7,6 +7,11 @@ use crate::gpu::cache::AttachmentBudget;
 
 type OwnedAttachment = (wgpu::TextureView, wgpu::TextureFormat, Extent2d);
 
+struct PlannedTarget {
+    plan: TargetPlan,
+    working_set_bytes: u64,
+}
+
 /// All data and attachment views needed to encode one validated submission.
 pub struct ExtractedPipelinedFrame {
     renderer: Arc<()>,
@@ -14,7 +19,7 @@ pub struct ExtractedPipelinedFrame {
     pass_revision: u64,
     extraction: NonZeroU64,
     jobs: Vec<(RenderInput, Option<OwnedAttachment>)>,
-    active_plans: Vec<TargetPlan>,
+    active_plans: Vec<PlannedTarget>,
     attachment_budget: Option<AttachmentBudget>,
     submission_plan: SubmissionPlan,
     prepare_overlays: bool,
@@ -130,7 +135,7 @@ impl Renderer {
         // View extraction (including begin_frame and extract) ran during planning,
         // before surface acquisition. Freeze only the admitted recording inputs here.
         self.passes.begin_overlays();
-        for ((input, _), plan) in job.jobs.iter().zip(&job.active_plans) {
+        for ((input, _), PlannedTarget { plan, .. }) in job.jobs.iter().zip(&job.active_plans) {
             if let TargetPlan::Producer(_) = plan {
                 if let RenderFrameTarget::Image(image) = input.packet.target()
                     && let Some(entry) = self.passes.producers.get_mut(&image.image())
@@ -345,13 +350,6 @@ impl Renderer {
         self.cancel_extraction();
         if let Err(error) = self.check_errors() {
             return Ok((Some(Err(error)), A::default()));
-        }
-        for (input, _) in jobs {
-            if let RenderFrameTarget::Window(window) = input.packet.target() {
-                let pixels = u64::from(window.resolution.physical_width)
-                    * u64::from(window.resolution.physical_height);
-                self.surface_pixels.insert(window.id, pixels);
-            }
         }
         self.update_memory_pressure(world);
         let _pressure = PressureScope::enter(world, self.effective_memory_pressure());

@@ -637,7 +637,7 @@ impl Gpu3dPass {
                     SurfaceReplay::Reflectance
                 },
             ),
-            schedule::SHADING_NORMALS => {
+            schedule::SHADING_NORMALS | schedule::FINAL_SHADING_NORMALS => {
                 gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
             }
             schedule::MOTION_SEED | schedule::MOTION_OPAQUE | schedule::MOTION => context

@@ -714,3 +714,161 @@ fn explicit_zero_idle_survives_world_budget_refreshes() {
         assert_eq!(renderer.estimated_idle_texture_bytes(), 0);
     }
 }
+
+#[test]
+fn invalidating_an_image_returns_history_within_the_shared_idle_limit() {
+    let mut renderer = renderer();
+    let mut world = World::new();
+    let gpu = renderer.context().clone();
+    let image = image().image();
+    let desc = PooledTextureDescriptor::target(
+        Extent2d::new(8, 8).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let tile = desc.backing_bytes(false);
+    world.insert_resource(RenderMemoryBudget {
+        idle_texture_budget_bytes: 8 * tile,
+        ..RenderMemoryBudget::desktop()
+    });
+    renderer.refresh_memory_budget(world.get_resource());
+    let resources = &mut renderer.resources;
+    resources.begin_frame(gpu.epoch());
+    resources
+        .acquire_persistent_texture(
+            &gpu,
+            &mut Default::default(),
+            crate::gpu::PersistentTextureKey {
+                view: crate::RenderViewId::try_acquire().unwrap(),
+                slot: "test.image",
+                target: RenderTarget::Image(image),
+            },
+            desc,
+            false,
+        )
+        .unwrap();
+    let owner = gpu.owner().unwrap();
+    let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    resources.end_frame(&gpu, &owner, Some(&ticket), None);
+    drop(owner);
+    drop(
+        (0..8)
+            .map(|_| {
+                resources
+                    .textures
+                    .acquire(&gpu, desc, &mut Default::default())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(renderer.estimated_idle_texture_bytes(), 8 * tile);
+    renderer.on_image_invalidated(&world, image);
+    assert_eq!(renderer.resources.textures.estimated_idle_bytes(), 6 * tile);
+    assert_eq!(renderer.estimated_idle_texture_bytes(), 8 * tile);
+}
+
+#[test]
+fn retiring_targets_trims_idle_slots_without_another_submission() {
+    for action in 0..3 {
+        let mut renderer = renderer();
+        let mut world = World::new();
+        world.insert_resource(RenderMemoryBudget {
+            idle_texture_budget_bytes: 1 << 30,
+            ..RenderMemoryBudget::desktop()
+        });
+        renderer.refresh_memory_budget(world.get_resource());
+        let gpu = renderer.context().clone();
+        let image = image().image();
+        let target = if action == 2 {
+            RenderTarget::Image(image)
+        } else {
+            RenderTarget::Window(WindowId::PRIMARY)
+        };
+        let resources = &mut renderer.resources;
+        resources.begin_frame(gpu.epoch());
+        resources.stage_target(target, 640 << 20, if action == 2 { 0 } else { 3840 * 2160 });
+        let desc = PooledTextureDescriptor::target(
+            Extent2d::new(4096, 4096).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        drop(
+            resources
+                .graph_textures(&gpu, &[desc; 10], &mut Default::default())
+                .unwrap(),
+        );
+        let owner = gpu.owner().unwrap();
+        let (ticket, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+        resources.end_frame(&gpu, &owner, Some(&ticket), None);
+        drop(owner);
+        assert_eq!(renderer.estimated_idle_texture_bytes(), 640 << 20);
+        match action {
+            0 => renderer.on_surface_invalidated(&mut world, WindowId::PRIMARY),
+            1 => renderer.on_surface_detached(&mut world),
+            _ => renderer.on_image_invalidated(&world, image),
+        }
+        assert!(!renderer.resources.has_target_commit(target));
+        assert_eq!(renderer.estimated_idle_texture_bytes(), 512 << 20);
+    }
+}
+
+#[test]
+fn failed_or_missing_surface_acquisition_cannot_raise_idle_retention() {
+    use nara_window::{Window, WindowResolution};
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        idle_texture_budget_bytes: 1 << 30,
+        ..RenderMemoryBudget::desktop()
+    });
+    let window = Window::new("acquisition", WindowResolution::new(3840, 2160));
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_window(&window, true);
+    let frame = builder.build().unwrap();
+    let input = RenderInput::capture(&world, frame.packets()[0].clone());
+    let deferred = JobTarget::Deferred {
+        window: window.id,
+        format: WgpuImageOutput::FORMAT,
+    };
+    for acquire in [Err(()), Ok(())] {
+        let mut renderer = renderer();
+        let result = renderer.prepare_with_acquire(
+            &world,
+            &[(&input, Some(deferred))],
+            Some(&frame),
+            None,
+            (None, &mut None),
+            |_, needed| {
+                assert_eq!(needed, [window.id]);
+                acquire
+            },
+        );
+        match acquire {
+            Err(()) => assert!(result.is_err()),
+            Ok(()) => assert!(matches!(result, Ok((None, ())))),
+        }
+        assert!(
+            !renderer
+                .resources
+                .has_target_commit(input.packet().temporal_target())
+        );
+        let desc = PooledTextureDescriptor::target(
+            Extent2d::new(4096, 4096).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        drop(
+            (0..10)
+                .map(|_| {
+                    renderer
+                        .resources
+                        .textures
+                        .acquire(renderer.context(), desc, &mut Default::default())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(renderer.estimated_idle_texture_bytes(), 512 << 20);
+    }
+}

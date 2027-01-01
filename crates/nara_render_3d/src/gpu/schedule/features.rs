@@ -343,8 +343,10 @@ impl SharedPlan {
                         | TRANSPARENT_PRE_OIT
                         | TRANSPARENT
                         | SHADING_NORMALS
+                        | FINAL_SHADING_NORMALS
                         | REFLECTANCE
                 ))
+            // The composite installs the fog binding only for subsequent draws.
             || key == crate::AtmosphereLut::TEXTURE
                 && matches!(
                     step,
@@ -352,7 +354,7 @@ impl SharedPlan {
                         | TRANSPARENT_PRE_OIT
                         | TRANSPARENT
                         | AFTER_TRANSPARENT
-                        | SHADING_NORMALS
+                        | FINAL_SHADING_NORMALS
                 )
     }
 }

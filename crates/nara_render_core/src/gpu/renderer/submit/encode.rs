@@ -178,7 +178,8 @@ impl Renderer {
                 commands.push(std::mem::replace(recording.encoder, next).finish());
             }
             let mut producer_busy = false;
-            for ((frame, target), plan) in active_jobs.iter().zip(&active_plans) {
+            for ((frame, target), planned) in active_jobs.iter().zip(&active_plans) {
+                let plan = &planned.plan;
                 let target = *target;
                 if isolate_targets
                     && frame
@@ -295,7 +296,18 @@ impl Renderer {
                         .insert(image.image(), output.clone());
                     recorded_outputs.allocations.insert(output.allocation_id());
                 }
-                self.resources.stage_target(frame.packet.temporal_target());
+                let pixels = match frame.packet.target() {
+                    RenderFrameTarget::Window(window) => {
+                        u64::from(window.resolution.physical_width)
+                            * u64::from(window.resolution.physical_height)
+                    }
+                    RenderFrameTarget::Image(_) => 0,
+                };
+                self.resources.stage_target(
+                    frame.packet.temporal_target(),
+                    planned.working_set_bytes,
+                    pixels,
+                );
                 targets.push(TargetReport {
                     #[cfg(feature = "gpu-resource-stats")]
                     frame_key: frame.frame_key,
