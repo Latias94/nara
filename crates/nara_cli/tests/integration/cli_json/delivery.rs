@@ -404,7 +404,12 @@ pub(super) fn exercise_trusted_delivery() {
         "compile_error!(\"delivery compiler marker\"); fn main() {}",
     )
     .unwrap();
-    let failed = run(&["export", "--trusted", "--out", "failed-dist", "--json"]);
+    // Force Cargo to compile the edited source even on filesystems with coarse timestamps.
+    let failed_target = FixtureTarget::new("cli-failed-delivery");
+    let failed = cli(root)
+        .env("CARGO_TARGET_DIR", failed_target.as_ref())
+        .args(["export", "--trusted", "--out", "failed-dist", "--json"])
+        .bounded_output();
     let report = payload(&failed, false);
     assert_eq!(report["ok"], false);
     assert!(String::from_utf8_lossy(&failed.stderr).contains("delivery compiler marker"));

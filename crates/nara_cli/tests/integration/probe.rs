@@ -1,21 +1,15 @@
 use super::process::BoundedCommand;
 use std::{
-    env, fs,
-    path::{Path, PathBuf},
+    env, fs, io,
+    path::Path,
     process::Command,
     sync::OnceLock,
+    thread,
+    time::{Duration, Instant},
 };
 
 // Each CLI test runs its own copy, with the filename selecting the protocol.
 pub(super) fn install_probe(destination: impl AsRef<Path>) {
-    static PROBE: OnceLock<PathBuf> = OnceLock::new();
-    let binary = PROBE.get_or_init(build_probe);
-    let size = fs::metadata(binary).unwrap().len();
-    assert!(size > 0, "empty probe: {binary:?}");
-    assert_eq!(fs::copy(binary, destination).unwrap(), size);
-}
-
-fn build_probe() -> PathBuf {
     const SOURCES: &[(&str, &str)] = &[
         ("main.rs", include_str!("../fixtures/probe.rs")),
         (
@@ -29,65 +23,179 @@ fn build_probe() -> PathBuf {
             include_str!("../fixtures/verify_probe.rs"),
         ),
     ];
+    static COMPILER_ID: OnceLock<String> = OnceLock::new();
     let compiler = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let identity = COMPILER_ID.get_or_init(|| {
+        let version = Command::new(&compiler).arg("-vV").bounded_output();
+        assert!(
+            version.status.success(),
+            "{compiler:?} -vV failed: {}",
+            String::from_utf8_lossy(&version.stderr)
+        );
+        String::from_utf8(version.stdout).unwrap()
+    });
     let version = env!("CARGO_PKG_VERSION");
     let inputs = serde_json::to_vec(&(
         SOURCES,
         version,
+        BASE_ARGS,
         compiler.as_encoded_bytes(),
-        env::consts::ARCH,
-        env::consts::OS,
-        option_env!("RUSTUP_TOOLCHAIN"),
+        identity,
     ))
     .unwrap();
     let key = blake3::hash(&inputs).to_hex();
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nara-stubs");
-    fs::create_dir_all(&cache).unwrap();
-    let directory = cache.join(format!("cli-{key}"));
-    let binary = directory.join(format!("probe{}", env::consts::EXE_SUFFIX));
-    if binary.is_file() {
-        return binary;
+    install_cached(
+        &format!("cli-{key}"),
+        "probe",
+        destination.as_ref(),
+        |stage, output| {
+            for (name, source) in SOURCES {
+                fs::write(stage.join(name), source).unwrap();
+            }
+            let built = Command::new(&compiler)
+                .env("SHOT_TEST_VERSION", version)
+                .args(BASE_ARGS)
+                .arg(stage.join("main.rs"))
+                .arg("-o")
+                .arg(output)
+                .bounded_output();
+            assert!(
+                built.status.success(),
+                "{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+        },
+    );
+}
+
+const BASE_ARGS: &[&str] = &["--edition=2024"];
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+fn binary_digest(binary: &Path) -> io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(fs::File::open(binary)?)?;
+    Ok(hasher.finalize())
+}
+
+fn is_valid_cached_binary(binary: &Path, digest_path: &Path) -> bool {
+    let Ok(metadata) = binary.symlink_metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() == 0 {
+        return false;
     }
-    // nextest runs tests in separate processes. Only the lock holder can publish a new
-    // binary, and a killed compiler cannot leave a partial executable at its final path.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    if !digest_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == 64)
+    {
+        return false;
+    }
+    let Ok(expected) = fs::read(digest_path) else {
+        return false;
+    };
+    binary_digest(binary).is_ok_and(|hash| hash.to_hex().as_bytes() == expected)
+}
+
+fn lock_key(directory: &Path) -> fs::File {
+    let path = directory.with_extension("lock");
     let lock = fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(directory.with_extension("lock"))
-        .unwrap();
-    lock.lock().unwrap();
-    if !binary.is_file() {
-        let stage = tempfile::tempdir_in(&cache).unwrap();
-        for (name, source) in SOURCES {
-            fs::write(stage.path().join(name), source).unwrap();
+        .open(&path)
+        .unwrap_or_else(|error| panic!("open {path:?}: {error}"));
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return lock,
+            Err(fs::TryLockError::WouldBlock) => {
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed < TIMEOUT,
+                    "cache key {:?} timed out locking {path:?} after {elapsed:?}",
+                    directory.file_name().unwrap()
+                );
+                thread::sleep((TIMEOUT - elapsed).min(Duration::from_millis(25)));
+            }
+            Err(error) => panic!("lock {path:?}: {error}"),
         }
-        let output = stage
-            .path()
-            .join(format!("probe{}", env::consts::EXE_SUFFIX));
-        let built = Command::new(compiler)
-            .env("SHOT_TEST_VERSION", version)
-            .arg("--edition=2024")
-            .arg(stage.path().join("main.rs"))
-            .arg("-o")
-            .arg(&output)
-            .bounded_output();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-        if !directory.exists() {
-            static OWNER: OnceLock<tempfile::TempDir> = OnceLock::new();
-            OWNER.get_or_init(|| {
-                tempfile::Builder::new()
-                    .prefix(directory.file_name().unwrap())
-                    .rand_bytes(0)
-                    .tempdir_in(&cache)
-                    .unwrap()
-            });
-        }
-        fs::rename(output, &binary).unwrap();
     }
-    binary
+}
+
+fn retry_io<T>(from: &Path, to: &Path, mut op: impl FnMut() -> io::Result<T>) -> T {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match op() {
+            Ok(value) => return value,
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(5 | 32))
+                    && attempts < 10 =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("{from:?} -> {to:?} after {attempts} attempts: {error}"),
+        }
+    }
+}
+
+// nextest uses a process per test. Only a complete binary and digest pair is a cache hit.
+fn install_cached(key: &str, name: &str, destination: &Path, build: impl FnOnce(&Path, &Path)) {
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("nara-stubs");
+    let directory = cache.join(key);
+    let binary = directory.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+    let digest = binary.with_extension("blake3");
+    let valid = || is_valid_cached_binary(&binary, &digest);
+    if !valid() {
+        fs::create_dir_all(&directory).unwrap();
+        let _lock = lock_key(&directory);
+        if !valid() {
+            for path in [&digest, &binary] {
+                retry_io(path, path, || {
+                    let result = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                        fs::remove_dir(path)
+                    } else {
+                        fs::remove_file(path)
+                    };
+                    match result {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                        other => other,
+                    }
+                });
+            }
+            let stage = tempfile::tempdir_in(&cache).unwrap();
+            let output = stage.path().join(binary.file_name().unwrap());
+            build(stage.path(), &output);
+            let staged_digest = output.with_extension("blake3");
+            fs::write(
+                &staged_digest,
+                binary_digest(&output).unwrap().to_hex().as_bytes(),
+            )
+            .unwrap();
+            for (from, to) in [(&output, &binary), (&staged_digest, &digest)] {
+                retry_io(from, to, || {
+                    if valid() {
+                        Ok(())
+                    } else {
+                        fs::rename(from, to)
+                    }
+                });
+            }
+            assert!(valid(), "invalid published helper {binary:?}");
+        }
+    }
+    let size = fs::metadata(&binary).unwrap().len();
+    assert!(size > 0, "empty helper: {binary:?}");
+    assert_eq!(
+        retry_io(&binary, destination, || fs::copy(&binary, destination)),
+        size
+    );
 }
