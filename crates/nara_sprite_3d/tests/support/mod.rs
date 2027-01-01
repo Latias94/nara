@@ -149,6 +149,14 @@ fn character() -> Sprite3d {
 }
 impl Scene {
     pub fn new(samples: MsaaSamples, probe: bool, ground: bool) -> Self {
+        Self::with_projection(samples, probe, ground, None)
+    }
+    pub fn with_projection(
+        samples: MsaaSamples,
+        probe: bool,
+        ground: bool,
+        projection: Option<nara_core::Mat4>,
+    ) -> Self {
         let mut app = App::new();
         app.add_plugins((
             AssetPlugin,
@@ -160,6 +168,37 @@ impl Scene {
             nara_post_process_3d::PostProcess3dPlugin,
         ))
         .unwrap();
+        if let Some(projection) = projection {
+            use nara_ecs::{IntoScheduleConfigs, ResMut};
+            use nara_render_core::{
+                ViewDimension, ViewMapping3d,
+                view::{AdditionalViews, RenderExtractSet},
+            };
+            // CameraProjection rejects negative near distances. Supply a custom
+            // reverse-Z mapping at the same point as other view producers.
+            let override_view = move |mut views: ResMut<AdditionalViews>| {
+                let kind = ViewDimension::ThreeD;
+                let mut view = views.views(kind).unwrap()[0];
+                let eye = view.mapping_3d().unwrap().camera_world_position().unwrap();
+                view.mapping =
+                    ViewMapping3d::from_camera(nara_core::Mat4::from_translation(eye), projection)
+                        .unwrap()
+                        .into();
+                views
+                    .capture(kind, |out| {
+                        out.push(view);
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+            };
+            app.add_systems(
+                nara_app::CoreStage::Extract,
+                override_view
+                    .after(nara_render_3d::PbrViewSet::ExtractViews)
+                    .in_set(RenderExtractSet::AdditionalViews),
+            )
+            .unwrap();
+        }
         let gpu = OffscreenRunner::request_gpu(
             Some(if cfg!(target_os = "macos") {
                 wgpu::Backends::METAL
@@ -169,7 +208,8 @@ impl Scene {
             None,
         )
         .unwrap();
-        eprintln!("Vulkan adapter {}", gpu.adapter().get_info().name);
+        let info = gpu.adapter().get_info();
+        eprintln!("{:?} adapter {}", info.backend, info.name);
         let probe = probe.then(|| {
             gpu.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some("surface readback"),

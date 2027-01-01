@@ -3,10 +3,9 @@ use crate::{
     Invalid, MeshBuilder3d, Profile2d, Result,
     builder::{budget, grid_budget, unit},
     positive,
-    procedural::arc_length_uv,
+    tessellation::{arc_length_uv, pole_axis, section_axis},
 };
 use nara_core::{Quat, Vec2, Vec3, spline::Spline3d};
-use std::f32::consts::TAU;
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -93,20 +92,27 @@ pub fn ribbon_along_points(
         .windows(2)
         .map(|p| p[0].as_dvec3().distance(p[1].as_dvec3()))
         .sum::<f64>();
-    positive(total as f32)?;
+    let direction = |a: Vec3, b: Vec3| {
+        (b.as_dvec3() - a.as_dvec3())
+            .try_normalize()
+            .ok_or(Invalid("invalid ribbon segment"))
+    };
     let mut v = 0.;
-    let mut z = unit(points[1] - points[0])?;
+    let mut z = direction(points[0], points[1])?.as_vec3();
     let mut x = z.any_orthonormal_vector();
     let mut length = 0.;
     let mut path = Vec::with_capacity(points.len());
     for (i, &p) in points.iter().enumerate() {
         if i > 0 {
-            let incoming = unit(p - points[i - 1])?;
+            let incoming = direction(points[i - 1], p)?;
             let next = if i + 1 < points.len() {
-                unit(incoming + unit(points[i + 1] - p)?)?
+                (incoming + direction(p, points[i + 1])?)
+                    .try_normalize()
+                    .ok_or(Invalid("ambiguous ribbon reversal"))?
             } else {
                 incoming
-            };
+            }
+            .as_vec3();
             if next.dot(z) < -0.999999 {
                 return Err(Invalid("ambiguous ribbon reversal"));
             }
@@ -166,12 +172,12 @@ fn ribbon(
         } else {
             (i + 1).min(count - 1)
         };
-        let across = edges[i][1] - edges[i][0];
+        let across = edges[i][1].as_dvec3() - edges[i][0].as_dvec3();
         for j in 0..2 {
-            let along = edges[next][j] - edges[prev][j];
+            let along = edges[next][j].as_dvec3() - edges[prev][j].as_dvec3();
             mesh.push_vertex(
                 edges[i][j],
-                across.cross(along),
+                across.cross(along).normalize_or_zero().as_vec3(),
                 Vec2::new(j as f32, path[i].v),
                 None,
             )?;
@@ -241,6 +247,10 @@ pub fn sweep_profile(
     Ok(mesh)
 }
 
+fn edge_normal(a: Vec2, b: Vec2) -> glam::DVec2 {
+    -(b.as_dvec2() - a.as_dvec2()).normalize().perp()
+}
+
 fn sections(
     profile: &Profile2d,
     path: &[Frame],
@@ -270,7 +280,7 @@ fn sections(
     let perimeter = contour.perimeter_f64();
     let mut u = 0.;
     let mut section = Vec::with_capacity(stride);
-    let normal = |i| -(contour.point(i + 1) - contour.point(i)).normalize().perp();
+    let normal = |i| edge_normal(contour.point(i), contour.point(i + 1));
     let mut distance = 0.;
     for i in 0..=edges {
         let p = contour.point(i);
@@ -285,7 +295,13 @@ fn sections(
             }
         } else {
             let n = if contour.is_closed() || (i > 0 && i < edges) {
-                incoming + outgoing
+                let sum = incoming + outgoing;
+                // Unit edge normals can cancel to roundoff at a hairpin.
+                if sum.length_squared() <= f64::EPSILON {
+                    incoming
+                } else {
+                    sum.normalize()
+                }
             } else if i == 0 {
                 outgoing
             } else {
@@ -302,7 +318,12 @@ fn sections(
     for &f in path {
         let base = mesh.vertices.len() as u32;
         for &(p, n, u) in &section {
-            mesh.push_vertex(f.position(p), f.direction(n), Vec2::new(u, f.v), None)?;
+            mesh.push_vertex(
+                f.position(p),
+                f.direction(n.as_vec2()),
+                Vec2::new(u, f.v),
+                None,
+            )?;
         }
         if base > 0 {
             for i in 0..edges {
@@ -319,7 +340,12 @@ fn sections(
         }
         let base = mesh.vertices.len() as u32;
         for &p in contour.points() {
-            mesh.push_vertex(f.position(p), f.z * sign, (p - lo) / (hi - lo), None)?;
+            mesh.push_vertex(
+                f.position(p),
+                f.z * sign,
+                ((p.as_dvec2() - lo.as_dvec2()) / (hi.as_dvec2() - lo.as_dvec2())).as_vec2(),
+                None,
+            )?;
         }
         for &[a, b, c] in &triangles {
             if sign > 0. {
@@ -361,16 +387,19 @@ pub fn lathe_profile(profile: &Profile2d, segments: u32) -> Result<MeshBuilder3d
         if a.x == 0. && b.x == 0. {
             continue;
         }
-        let n = -(b - a).normalize().perp();
+        let n = edge_normal(a, b).as_vec2();
         let base = mesh.vertices.len() as u32;
         for j in 0..=segments {
             for (p, v) in [(a, v0), (b, v1)] {
                 if j == segments && p.x == 0. {
                     continue;
                 }
-                let u = (j as f32 + if p.x == 0. { 0.5 } else { 0. }) / segments as f32;
-                let (s, c) = (TAU * if j == segments { 0. } else { u }).sin_cos();
-                let r = Vec3::new(c, 0., -s);
+                let (axis, u) = if p.x == 0. {
+                    pole_axis(j, segments)
+                } else {
+                    section_axis(j, segments)
+                };
+                let r = Vec3::new(axis.x, 0., -axis.y);
                 mesh.push_vertex(
                     r * p.x + Vec3::Y * p.y,
                     r * n.x + Vec3::Y * n.y,

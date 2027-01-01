@@ -1,15 +1,16 @@
 //! Procedural triangle meshes with outward normals, tangents, and UV0.
 
-use std::{
-    collections::TryReserveError,
-    f32::consts::{PI, TAU},
-    sync::Arc,
-};
+use std::{collections::TryReserveError, f32::consts::PI, sync::Arc};
 
 use nara_asset_formats::model::{MeshAsset, MeshAttributes};
 use nara_core::{Vec2, Vec3, Vec4};
 
-use crate::{GeometryGenError, MAX_PRIMITIVE_VERTICES};
+use crate::{
+    GeometryGenError,
+    tessellation::{
+        append_strip, arc_length_uv, bounded_vertices, section_axis, validate_segments,
+    },
+};
 
 /// A box centered on the origin, with full dimensions along X, Y, and Z.
 pub fn cuboid(size: Vec3) -> Result<Arc<MeshAsset>, GeometryGenError> {
@@ -45,9 +46,7 @@ pub fn plane(size: Vec2) -> Result<Arc<MeshAsset>, GeometryGenError> {
 /// A Y-up UV sphere centered on the origin. Requires at least 3 sectors and 2 stacks.
 pub fn sphere(radius: f32, sectors: u32, stacks: u32) -> Result<Arc<MeshAsset>, GeometryGenError> {
     validate_radius(radius)?;
-    if stacks < 2 {
-        return Err(GeometryGenError::TooFewSegments("sphere stacks", 2));
-    }
+    validate_segments(stacks, "sphere stacks", 2)?;
     rounded_surface(radius, sectors, stacks, |row| {
         let t = row as f32 / stacks as f32;
         Ring {
@@ -71,12 +70,7 @@ pub fn capsule(
     if cylinder_height < 0.0 || !(radius + half_height).is_finite() {
         return Err(GeometryGenError::InvalidDimension("capsule height"));
     }
-    if hemisphere_stacks == 0 {
-        return Err(GeometryGenError::TooFewSegments(
-            "capsule stacks per cap",
-            1,
-        ));
-    }
+    validate_segments(hemisphere_stacks, "capsule stacks per cap", 1)?;
     let stacks = hemisphere_stacks
         .checked_mul(2)
         .ok_or(GeometryGenError::TessellationLimit)?;
@@ -96,7 +90,7 @@ pub fn capsule(
         };
         let t = stack as f32 / stacks as f32;
         if row > 0 {
-            v = crate::procedural::arc_length_uv(
+            v = arc_length_uv(
                 cap_length * f64::from(t) + distance,
                 total_length,
                 v,
@@ -127,15 +121,11 @@ fn rounded_surface(
     strips: u32,
     mut ring: impl FnMut(u32) -> Ring,
 ) -> Result<Arc<MeshAsset>, GeometryGenError> {
-    if sectors < 3 {
-        return Err(GeometryGenError::TooFewSegments("sectors", 3));
-    }
-    let vertex_count = (u64::from(sectors) + 1)
-        .checked_mul(u64::from(strips) + 1)
-        .filter(|&count| count <= MAX_PRIMITIVE_VERTICES)
-        .ok_or(GeometryGenError::TessellationLimit)?;
+    validate_segments(sectors, "sectors", 3)?;
+    let vertex_count =
+        bounded_vertices((u64::from(sectors) + 1).saturating_mul(u64::from(strips) + 1))?;
     let index_count = sectors as usize * (strips as usize - 1) * 6;
-    let mut mesh = MeshBuilder::with_capacity(vertex_count as usize, index_count)?;
+    let mut mesh = MeshBuilder::with_capacity(vertex_count, index_count)?;
 
     let mut previous = 0;
     for row in 0..=strips {
@@ -143,7 +133,7 @@ fn rounded_surface(
         let (radial, up) = polar_sin_cos(t);
         let start = mesh.positions.len() as u32;
         if row > 0 {
-            crate::procedural::append_strip(
+            append_strip(
                 &mut mesh,
                 [previous, start],
                 sectors,
@@ -153,13 +143,8 @@ fn rounded_surface(
         previous = start;
         // The north fan uses the right sector endpoint, the south fan the left.
         for sector in u32::from(row == 0)..=sectors - u32::from(row == strips) {
-            let u = sector as f32 / sectors as f32;
-            // Keep the duplicated seam positions and normals identical.
-            let (sin, cos) = if sector == sectors {
-                (0.0, 1.0)
-            } else {
-                (TAU * u).sin_cos()
-            };
+            let (axis, u) = section_axis(sector, sectors);
+            let (cos, sin) = (axis.x, axis.y);
             let normal = Vec3::new(radial * cos, up, radial * sin);
             let position = normal * radius + Vec3::Y * offset_y;
             mesh.vertex(position, normal, Vec3::new(-sin, 0.0, cos), Vec2::new(u, v));

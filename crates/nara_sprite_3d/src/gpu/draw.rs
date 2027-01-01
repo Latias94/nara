@@ -1,10 +1,27 @@
 use super::*;
-use nara_core::Mat4;
+use nara_core::{Mat4, Vec4};
 use nara_render_core::gpu::{
     GpuAllocationId, GpuEpoch, ImageMipDemand, PhysicalImageRevision, ResidencyBindGroupCache,
     bind_group, sampler_binding, texture_binding,
 };
 use std::ops::Range;
+
+// Inverse projection column Z is the homogeneous light origin (w=0 for a sun).
+fn shadow_light(matrix: Mat4, caster_direction: Vec3) -> Vec4 {
+    let m = matrix.as_dmat4();
+    let det = m.determinant();
+    if det.is_finite() && det != 0. {
+        let p = m.inverse().z_axis;
+        let light = if p.w == 0. { p } else { p / p.w }.as_vec4();
+        if light.is_finite() {
+            return light;
+        }
+    }
+    (-caster_direction)
+        .try_normalize()
+        .unwrap_or(Vec3::NEG_Z)
+        .extend(0.)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum Slot {
@@ -279,11 +296,7 @@ impl Resources {
         if !reuse {
             batches.clear();
             silhouettes.clear();
-            // Inverse projection column Z is the homogeneous light origin (w=0 for a sun).
-            let light = shadow.map(|m| {
-                let p = m.inverse().z_axis;
-                if p.w == 0. { p } else { p / p.w }
-            });
+            let light = shadow.map(|m| shadow_light(m, view.lighting.sun_direction));
             let origin = view.raster_origin();
             self.upload.pack(items, slot, max, |item| {
                 let previous = history.previous(
@@ -421,6 +434,13 @@ mod tests {
     use super::*;
     use crate::Sprite3dShadowPolicy;
     use nara_render_core::gpu::{DeviceLifecycle, GpuAllocation};
+
+    #[test]
+    fn singular_shadow_projections_fall_back_to_a_finite_direction() {
+        assert_eq!(shadow_light(Mat4::ZERO, Vec3::X), Vec3::NEG_X.extend(0.));
+        assert_eq!(shadow_light(Mat4::NAN, Vec3::NAN), Vec3::NEG_Z.extend(0.));
+        assert_eq!(shadow_light(Mat4::IDENTITY, Vec3::X), Vec4::Z);
+    }
 
     #[test]
     fn epoch_changes_drop_all_slots_and_idle_shadows_expire_independently() {

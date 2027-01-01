@@ -881,3 +881,10 @@ fn retained_image_keeps_pick_snapshot_when_view_redirects_to_new_target() {
             .is_some()
     );
 }
+
+#[test]
+fn sprite_shadow_demand_does_not_request_pbr_view_bindings() {
+    let flags = Sprite3dFeature::default().descriptor().flags;
+    assert!(!flags.contains(FeatureFlags::SCENE_LIGHTING));
+    assert!(flags.contains(FeatureFlags::CAST_LOCAL_SHADOWS | FeatureFlags::SHADOW_CASCADES));
+}
