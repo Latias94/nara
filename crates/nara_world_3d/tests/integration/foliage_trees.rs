@@ -591,9 +591,11 @@ fn decode_stored_rgba8_png(png: &[u8]) -> (u32, u32, Vec<u8>) {
 fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     let oak = TreeParams::from_species(TreeSpecies3d::Oak, 42);
     let tree = ProceduralTree3d::generate(&oak).unwrap();
-    let mut server = AssetServer::default();
-    let mut meshes = Assets::default();
-    tree.register_lod_meshes(&mut server, &mut meshes).unwrap();
+    let mut world = nara_ecs::World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<nara_asset::AssetStates>();
+    world.init_resource::<nara_asset::AssetEvents>();
+    tree.register_lod_meshes(&mut world).unwrap();
     let (bark, canopy) = tree.to_lod_groups([0.4, 0.15, 0.0]).unwrap();
     assert_eq!(bark.levels.len(), 3);
     assert_eq!(canopy.levels.len(), 3);
@@ -601,10 +603,8 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
         assert!(group.levels[0].max_distance.unwrap() < group.levels[1].max_distance.unwrap());
         assert_eq!(group.levels[2].max_distance, None);
         for (level, mesh) in group.levels.iter().zip(source) {
-            let handle = server
-                .resolve_product(level.mesh.product_ref().unwrap())
-                .unwrap();
-            assert_eq!(meshes.get(handle), Some(mesh.as_ref()));
+            let resolved = nara_asset::AssetResolver::resolve(&world, Some(&level.mesh));
+            assert_eq!(resolved.value, Some(mesh.as_ref()));
         }
     }
     let regenerated = ProceduralTree3d::generate(&oak).unwrap();
@@ -612,9 +612,7 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
         regenerated.to_lod_groups([0.4, 0.15, 0.0]).unwrap(),
         (bark.clone(), canopy)
     );
-    let mut images = Assets::default();
-    tree.register_lod_assets(&mut server, &mut meshes, &mut images)
-        .unwrap();
+    tree.register_lod_assets(&mut world).unwrap();
     let bark_descriptor = tree.bark_material_asset().descriptor();
     let canopy_descriptor = tree.canopy_material_asset().descriptor();
     let products = [
@@ -623,23 +621,30 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
         canopy_descriptor.base_color_texture.as_ref(),
     ];
     let handles = products.map(|texture| {
-        server
-            .resolve_product(texture.unwrap().texture.product_ref().unwrap())
-            .unwrap()
+        let product = texture.unwrap().texture.product_ref().unwrap();
+        let slot = nara_asset::AssetSlot::<ImageAsset>::Product(product);
+        let resolved = nara_asset::AssetResolver::resolve(&world, Some(&slot));
+        assert!(
+            resolved.value.is_some(),
+            "tree texture must resolve under AssetStates"
+        );
+        resolved.handle.unwrap()
     });
     for (handle, image) in
         handles
             .into_iter()
             .zip([&tree.bark_albedo, &tree.bark_normal, &tree.canopy_albedo])
     {
-        assert_eq!(images.get(handle), Some(image.as_ref()));
+        assert_eq!(
+            world.resource::<Assets<ImageAsset>>().get(handle),
+            Some(image.as_ref())
+        );
     }
-    let revisions = handles.map(|handle| images.slot_revision(handle));
-    regenerated
-        .register_lod_assets(&mut server, &mut meshes, &mut images)
-        .unwrap();
+    let revisions =
+        handles.map(|handle| world.resource::<Assets<ImageAsset>>().slot_revision(handle));
+    regenerated.register_lod_assets(&mut world).unwrap();
     assert_eq!(
-        handles.map(|handle| images.slot_revision(handle)),
+        handles.map(|handle| world.resource::<Assets<ImageAsset>>().slot_revision(handle)),
         revisions
     );
     let revised = ProceduralTree3d::generate(&TreeParams {
@@ -2584,14 +2589,10 @@ mod gpu {
     }
 
     fn register_tree_assets(world: &mut World, tree: &GeneratedTreeLods) {
-        let mut server = AssetServer::default();
-        let mut meshes = Assets::<MeshAsset>::default();
-        let mut images = Assets::<ImageAsset>::default();
-        tree.register_lod_assets(&mut server, &mut meshes, &mut images)
-            .unwrap();
-        world.insert_resource(server);
-        world.insert_resource(meshes);
-        world.insert_resource(images);
+        world.init_resource::<AssetServer>();
+        world.init_resource::<nara_asset::AssetStates>();
+        world.init_resource::<nara_asset::AssetEvents>();
+        tree.register_lod_assets(world).unwrap();
     }
 
     mod gpu_native {

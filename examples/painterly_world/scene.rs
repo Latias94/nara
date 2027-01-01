@@ -110,8 +110,8 @@ fn valley_uses_impostor_groves_and_distant_terrain_effects() -> DemoResult<()> {
     use nara::{asset::AssetResolver, render3d::MultiMeshDistanceLink};
 
     let mut app = App::new();
+    app.add_plugin(AssetPlugin)?;
     let world = app.world_mut()?;
-    world.init_resource::<AssetServer>();
     world.init_non_send::<RenderPassRegistry>();
     setup_world(
         &mut app,
@@ -146,9 +146,35 @@ fn valley_uses_impostor_groves_and_distant_terrain_effects() -> DemoResult<()> {
             .expect("impostor material");
         assert!(material.descriptor().custom_shader.is_some());
         assert_eq!(material.textures().count(), 2);
+        for texture in material.textures() {
+            assert!(
+                texture.resolve(world).is_some(),
+                "impostor textures must resolve under AssetPlugin"
+            );
+        }
     }
     grove_sizes.sort_unstable();
     assert_eq!(grove_sizes, [10, 18, 27]);
+    let mut tree_textures = 0usize;
+    for (material, _) in world
+        .query::<(&StandardMaterial, &MultiMesh3d)>()
+        .iter(world)
+    {
+        let asset = AssetResolver::resolve(world, Some(&material.0))
+            .value
+            .expect("grove stock material");
+        for texture in asset.textures() {
+            assert!(
+                texture.resolve(world).is_some(),
+                "grove stock textures must resolve under AssetPlugin"
+            );
+            tree_textures += 1;
+        }
+    }
+    assert!(
+        tree_textures >= 9,
+        "expected bark/normal/canopy textures across 3 groves"
+    );
 
     let terrain = &world.query::<&Terrain3d>().single(world)?.settings;
     assert_eq!(terrain.steep_triplanar_start, 0.18);

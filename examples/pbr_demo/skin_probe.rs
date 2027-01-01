@@ -57,18 +57,16 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
     }
 
     let normal_map = AssetProductRef::primary("b820a068-da62-41b0-89bd-7e8916baa857".parse()?);
-    let handle = world
-        .resource_mut::<AssetServer>()
-        .reserve_product::<ImageAsset>(normal_map)?;
-    world.resource_mut::<Assets<ImageAsset>>().insert(
-        handle,
+    nara::asset::add_asset_product(
+        world,
+        normal_map,
         ImageAsset::new(
             ImageExtent::new(1, 1),
             ImageFormat::Rgba8,
             ImageColorSpace::Linear,
             NORMAL_TEXEL.to_vec(),
         )?,
-    );
+    )?;
     let material = StandardMaterial::default().normal_map(TextureBinding3d {
         texture: (normal_map).into(),
         sampler: Default::default(),

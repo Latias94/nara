@@ -1,7 +1,6 @@
 use nara_app::VirtualTime;
 use nara_asset::{
-    AssetServer, Assets,
-    image::ImageAsset,
+    AssetServer,
     model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d},
 };
 use nara_core::{Color, Vec2, Vec3};
@@ -72,14 +71,10 @@ fn procedural_tree_sway_and_cascade_shadow_survive_large_world_coordinates() {
             normal_bias: 0.0,
             ..Default::default()
         });
-        let mut server = AssetServer::default();
-        let mut meshes = Assets::<MeshAsset>::default();
-        let mut images = Assets::<ImageAsset>::default();
-        tree.register_lod_assets(&mut server, &mut meshes, &mut images)
-            .unwrap();
-        world.insert_resource(server);
-        world.insert_resource(meshes);
-        world.insert_resource(images);
+        world.init_resource::<AssetServer>();
+        world.init_resource::<nara_asset::AssetStates>();
+        world.init_resource::<nara_asset::AssetEvents>();
+        tree.register_lod_assets(&mut world).unwrap();
         world.spawn(AmbientLight {
             color: Color::WHITE,
             intensity: 0.4,

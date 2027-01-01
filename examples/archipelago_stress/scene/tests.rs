@@ -3,13 +3,14 @@ use nara::asset::AssetResolver;
 
 #[test]
 fn groves_share_wind_records_and_replace_both_parts_at_96_metres() -> DemoResult {
-    let mut world = World::new();
-    world.init_resource::<AssetServer>();
-    spawn_trees(&mut world, &build_heightfield()?)?;
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin)?;
+    let world = app.world_mut()?;
+    spawn_trees(world, &build_heightfield()?)?;
 
-    assert_eq!(world.query::<&MultiMesh3d>().iter(&world).count(), 10);
+    assert_eq!(world.query::<&MultiMesh3d>().iter(world).count(), 10);
     let mut groves = std::collections::HashMap::new();
-    for (parent, batch) in world.query::<(&ChildOf, &MultiMesh3d)>().iter(&world) {
+    for (parent, batch) in world.query::<(&ChildOf, &MultiMesh3d)>().iter(world) {
         groves
             .entry(parent.parent())
             .or_insert_with(Vec::new)
@@ -41,16 +42,33 @@ fn groves_share_wind_records_and_replace_both_parts_at_96_metres() -> DemoResult
         }
         let terminal = &canopy.lods[2];
         assert_eq!(terminal.min_distance, 96.0);
-        let material = AssetResolver::resolve(&world, terminal.material.as_ref())
+        let material = AssetResolver::resolve(world, terminal.material.as_ref())
             .value
             .expect("published impostor material");
         assert!(material.custom_shader().is_some());
         assert_eq!(material.textures().count(), 2);
         for texture in material.textures() {
-            let image = texture.resolve(&world).expect("published impostor atlas");
+            let image = texture.resolve(world).expect("published impostor atlas");
             assert_eq!(image.extent(), ImageExtent::new(512, 512));
         }
     }
+    let mut checked_textures = 0usize;
+    for material in world.query::<&StandardMaterial>().iter(world) {
+        let Some(asset) = AssetResolver::resolve(world, Some(&material.0)).value else {
+            continue;
+        };
+        for texture in asset.textures() {
+            assert!(
+                texture.resolve(world).is_some(),
+                "tree stock textures must resolve under AssetPlugin"
+            );
+            checked_textures += 1;
+        }
+    }
+    assert!(
+        checked_textures >= 15,
+        "expected bark/normal/canopy textures across 5 groves"
+    );
     Ok(())
 }
 

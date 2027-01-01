@@ -127,7 +127,7 @@ pub use heightfield::{
 #[cfg(feature = "runtime")]
 pub use plugin::{
     ASSET_PLUGIN_DECLARATION, ASSET_PLUGIN_ID, AddAssetError, AssetBatch, AssetPlugin, AssetStore,
-    add_asset,
+    add_asset, add_asset_product, publish_product_if_missing,
 };
 #[cfg(all(feature = "runtime", feature = "cooked-portable"))]
 pub use runtime::AssetPrefetches;
@@ -180,7 +180,8 @@ pub mod prelude {
         AddAssetError, AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin,
         AssetRequest, AssetRequestError, AssetRequestId, AssetRequestProgress, AssetRequestStatus,
         AssetRequests, AssetStore, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource,
-        add_asset, load_asset_product_sync, load_asset_sync,
+        add_asset, add_asset_product, load_asset_product_sync, load_asset_sync,
+        publish_product_if_missing,
     };
     pub use crate::{
         Asset, AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetId, AssetPath,
