@@ -311,6 +311,7 @@ impl BaryxShape3d {
                 (Shape3d::TriMesh(Arc::new(mesh)), Transform3::IDENTITY)
             }
             Collider3d::Heightfield {
+                holes,
                 rows,
                 columns,
                 heights,
@@ -341,7 +342,7 @@ impl BaryxShape3d {
                     *columns as u32,
                     cell_scale,
                     heights.to_vec(),
-                    None,
+                    holes.as_deref().map(<[u8]>::to_vec),
                     None,
                 )
                 .map_err(|_| PhysicsError3d::InvalidCollider)?
@@ -731,6 +732,7 @@ impl Collider3d {
                 }
             }
             Self::Heightfield {
+                holes,
                 rows,
                 columns,
                 heights,
@@ -740,6 +742,7 @@ impl Collider3d {
                 out.u64(*rows as u64);
                 out.u64(*columns as u64);
                 out.floats(scale.to_array());
+                out.option(holes.as_deref(), |o, bytes| o.bytes(bytes));
                 out.len_prefix(heights.len());
                 for &v in heights.iter() {
                     out.f32(v);

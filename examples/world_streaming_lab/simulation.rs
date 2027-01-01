@@ -24,9 +24,13 @@ impl Session {
             SpatialPlugin,
             WorldPartitionPlugin,
         ))?;
+        #[cfg(feature = "world-3d")]
+        app.add_plugins(WorldStreamingRuntimePlugin)?;
         app.set_asset_source(source()?)?;
         let w = app.world_mut()?;
         w.insert_resource(grid());
+        #[cfg(feature = "world-3d")]
+        terrain::populate(w)?;
         w.insert_resource(SceneWorkBudget::deterministic(1, 2, 3));
         w.insert_resource(Ledger::try_from_snapshot(snapshot)?);
         // Until the authored rover is published, hold its starting point in range.
@@ -165,7 +169,10 @@ impl Session {
         let mut ready = 0;
         let mut loading = self.partition().preload_count();
         let (mut done, mut total) = (0, 0);
-        for (_, id) in self.partition().resident_regions() {
+        for (region, id) in self.partition().resident_regions() {
+            if (0..9).any(|i| proxy(i) == region.scene) {
+                continue;
+            }
             match self.manager().state(id) {
                 Some(SceneLoadState::Ready) => ready += 1,
                 Some(SceneLoadState::Preparing {
@@ -180,6 +187,7 @@ impl Session {
                 _ => loading += 1,
             }
         }
+        loading = loading.max(self.partition().pending_chunks(self.manager()));
         (ready, loading, done, total)
     }
     pub fn owner(&self) -> String {

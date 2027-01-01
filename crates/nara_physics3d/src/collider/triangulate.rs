@@ -247,6 +247,7 @@ fn triangulate_baryx(
         }
         Collider3d::TriMesh { vertices, indices } => (vertices.to_vec(), indices.to_vec()),
         Collider3d::Heightfield {
+            holes,
             rows,
             columns,
             heights,
@@ -263,6 +264,13 @@ fn triangulate_baryx(
             }
             for col in 0..(columns - 1) {
                 for row in 0..(rows - 1) {
+                    let i = row * (columns - 1) + col;
+                    if holes
+                        .as_ref()
+                        .is_some_and(|mask| mask[i / 8] & (1 << (i % 8)) != 0)
+                    {
+                        continue;
+                    }
                     let v00 = (col * rows + row) as u32;
                     let v01 = (col * rows + row + 1) as u32;
                     let v10 = ((col + 1) * rows + row) as u32;
@@ -292,9 +300,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn carved_cells_omit_both_triangles_and_reject_truncated_masks() {
+        let shape = |mask: &[u8]| Collider3d::Heightfield {
+            rows: 4,
+            columns: 5,
+            scale: Vec3::new(4., 1., 3.),
+            heights: std::sync::Arc::from([0.; 20]),
+            holes: Some(mask.into()),
+        };
+        let pose = PhysicsPose3d::new(Vec3::ZERO, Quat::IDENTITY);
+        let mesh = shape(&[0, 2]).triangulate(pose).unwrap();
+        assert_eq!(mesh.triangles.len(), 22);
+        for triangle in mesh.triangles {
+            let center = triangle
+                .into_iter()
+                .map(|i| mesh.vertices[i as usize])
+                .sum::<Vec3>()
+                / 3.;
+            assert!(!((-1.0..0.).contains(&center.x) && center.z > 0.5));
+        }
+        assert!(matches!(
+            shape(&[0]).triangulate(pose),
+            Err(PhysicsError3d::InvalidCollider)
+        ));
+    }
+
+    #[test]
     fn heightfield_shares_grid_vertices_and_matches_parry_triangle_winding() {
         let (rows, columns) = (3, 5);
         let collider = Collider3d::Heightfield {
+            holes: None,
             rows,
             columns,
             heights: (0..rows * columns).map(|i| (i * i % 11) as f32).collect(),

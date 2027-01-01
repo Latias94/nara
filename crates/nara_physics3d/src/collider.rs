@@ -70,6 +70,8 @@ pub enum Collider3d {
         columns: usize,
         /// Heights ordered by Z row, then X column, with exactly `rows * columns` samples.
         heights: Arc<[f32]>,
+        /// Packed row-major cell mask. Bit zero removes the first XZ cell.
+        holes: Option<Arc<[u8]>>,
         /// Full width along X, height multiplier along Y, and full depth along Z.
         scale: Vec3,
     },
@@ -157,11 +159,12 @@ impl Collider3d {
             }
             Self::TriMesh { vertices, indices } => trimesh(vertices, indices)?,
             Self::Heightfield {
+                holes,
                 rows,
                 columns,
                 heights,
                 scale,
-            } => heightfield(*rows, *columns, heights, *scale)?,
+            } => heightfield(*rows, *columns, heights, holes.as_deref(), *scale)?,
             _ => return Err(PhysicsError3d::InvalidCollider),
         };
         validate_shape_pose(&shape, &Pose::IDENTITY)?;
@@ -435,6 +438,7 @@ fn heightfield(
     rows: usize,
     columns: usize,
     heights: &[f32],
+    holes: Option<&[u8]>,
     scale: Vec3,
 ) -> Result<SharedShape, PhysicsError3d> {
     if rows < 2
@@ -451,7 +455,24 @@ fn heightfield(
         return Err(PhysicsError3d::InvalidCollider);
     }
     let samples = Array2::from_fn(rows, columns, |z, x| heights[z * columns + x]);
-    Ok(SharedShape::heightfield(samples, native_vector(scale)))
+    use rapier3d::parry::shape::{HeightField, HeightFieldCellStatus};
+    let mut field = HeightField::new(samples, native_vector(scale));
+    if let Some(mask) = holes {
+        let cells = (rows - 1) * (columns - 1);
+        if mask.len() != cells.div_ceil(8) {
+            return Err(PhysicsError3d::InvalidCollider);
+        }
+        for i in 0..cells {
+            if mask[i / 8] & (1 << (i % 8)) != 0 {
+                field.set_cell_status(
+                    i / (columns - 1),
+                    i % (columns - 1),
+                    HeightFieldCellStatus::CELL_REMOVED,
+                );
+            }
+        }
+    }
+    Ok(SharedShape::new(field))
 }
 
 #[cfg(feature = "rapier")]

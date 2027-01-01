@@ -194,6 +194,7 @@ fn checkpoint_restores_multiple_large_native_colliders_and_retired_slots() {
             .create_body(BodyDesc3d::static_at(BxVec3::X * (i as f32 * 300.)))
             .unwrap();
         let field = Collider3d::Heightfield {
+            holes: None,
             rows: 257,
             columns: 257,
             heights: vec![i as f32; 257 * 257].into(),
@@ -592,6 +593,7 @@ fn baryx_checkpoint_limits_accommodate_max_legal_heightfield_and_captured_meshes
     world.spawn((
         RigidBody3d::Static,
         Collider3d::Heightfield {
+            holes: None,
             rows: 4,
             columns: 4,
             heights: Arc::from([0.0_f32; 16]),

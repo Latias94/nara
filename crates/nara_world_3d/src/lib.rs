@@ -23,6 +23,11 @@ mod hydrology;
 pub mod interactors;
 pub mod modular_kit;
 mod sanitize;
+pub mod streaming;
+pub use streaming::{
+    StreamedTerrain3d, WorldStreamingCatalog, WorldStreamingDiagnostics, WorldStreamingRuntime,
+    WorldStreamingRuntimePlugin,
+};
 #[cfg(feature = "render")]
 mod surface_accumulation;
 mod terrain;
@@ -105,6 +110,10 @@ pub use water_presets::{WaterPreset3d, WaterSurfaceSample3d, WaterSurfaceSampler
 pub mod prelude {
     #[cfg(feature = "physics")]
     pub use crate::TerrainCollider3d;
+    pub use crate::streaming::{
+        StreamedTerrain3d, WorldStreamingCatalog, WorldStreamingDiagnostics, WorldStreamingRuntime,
+        WorldStreamingRuntimePlugin,
+    };
     pub use crate::{
         AerialPerspectiveSettings3d, BiomePlacement3d, BiomeScatter3d, BiomeSpeciesRule3d,
         BiomeTerrainSample3d, BranchSkeleton, CanopyCluster, FogGridDimensions, FogNoiseChannel3d,

@@ -218,6 +218,8 @@ impl WorldPartitionBounds3d {
 pub struct WorldPartitionCell {
     pub coord: [i32; 3],
     pub scene: AssetId,
+    /// Optional distant representation in the same absolute cell.
+    pub hlod_scene: Option<AssetId>,
     /// Absolute bounds. Omit to use the cube at `coord * cell_size`.
     pub bounds: Option<WorldPartitionBounds3d>,
     pub priority: i32,
@@ -365,6 +367,8 @@ pub struct WorldPartitionCellSource {
     pub coord: nara_core::IVec3,
     #[cfg_attr(feature = "schema", schema(asset_demand = deferred))]
     pub scene: AssetId,
+    #[cfg_attr(feature = "schema", schema(default, asset_demand = deferred))]
+    pub hlod_scene: Option<AssetId>,
     pub bounds: Option<WorldPartitionBounds3d>,
     pub priority: i32,
 }
@@ -397,6 +401,7 @@ impl From<&WorldPartitionGridSource> for WorldPartitionGrid {
                 .map(|cell| WorldPartitionCell {
                     coord: cell.coord.to_array(),
                     scene: cell.scene,
+                    hlod_scene: cell.hlod_scene,
                     bounds: cell.bounds,
                     priority: cell.priority,
                 })

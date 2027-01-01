@@ -295,6 +295,7 @@ mod streaming_2d {
             cells: specs
                 .iter()
                 .map(|spec| WorldPartitionCell {
+                    hlod_scene: None,
                     coord: spec.coord.to_grid_coord(),
                     scene: spec.scene,
                     bounds: None,

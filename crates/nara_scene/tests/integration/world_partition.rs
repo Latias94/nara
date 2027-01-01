@@ -35,6 +35,7 @@ fn catalog() -> ComponentSchemaCatalog {
 fn partition_schema_cooks_cell_and_volume_scenes_as_deferred_dependencies() {
     let cell = id(1).parse().unwrap();
     let volume = id(2).parse().unwrap();
+    let proxy = id(5).parse().unwrap();
     let mut setup = SceneEntity::new(id(3).parse().unwrap(), "Streaming setup");
     setup.set(&FloatingOrigin3d).unwrap();
     setup.set(&StreamingSource3d::default()).unwrap();
@@ -46,6 +47,7 @@ fn partition_schema_cooks_cell_and_volume_scenes_as_deferred_dependencies() {
         .unwrap();
     let mut grid = WorldPartitionGridSource {
         cells: vec![WorldPartitionCellSource {
+            hlod_scene: Some(proxy),
             coord: IVec3::ZERO,
             scene: cell,
             bounds: None,
@@ -64,7 +66,8 @@ fn partition_schema_cooks_cell_and_volume_scenes_as_deferred_dependencies() {
         output.deferred_asset_dependencies,
         [
             AssetProductRef::primary(cell),
-            AssetProductRef::primary(volume)
+            AssetProductRef::primary(volume),
+            AssetProductRef::primary(proxy)
         ]
     );
     grid.unload_radius = grid.load_radius;
@@ -158,6 +161,7 @@ fn exact_steps_commit_main_and_partition_scenes_without_update_or_extract() {
         let main_instance = world.resource_mut::<SceneManager>().switch_scene(main);
         world.insert_resource(WorldPartitionGrid {
             cells: vec![WorldPartitionCell {
+                hlod_scene: None,
                 scene: chunk,
                 coord: [0; 3],
                 bounds: None,
@@ -204,6 +208,7 @@ fn idle_partition_100k_cells_four_sources() {
         unload_radius: 0.5,
         cells: (0..100_000)
             .map(|index| WorldPartitionCell {
+                hlod_scene: None,
                 coord: [index % 100, index / 100 % 10, index / 1_000],
                 scene: scene_id(index),
                 bounds: None,
@@ -253,6 +258,7 @@ fn sub_cell_motion_enters_load_radius_and_retains_the_chunk_until_unload_radius(
         load_radius: 0.5,
         unload_radius: 1.0,
         cells: vec![WorldPartitionCell {
+            hlod_scene: None,
             coord: [1, 0, 0],
             scene,
             bounds: None,
@@ -322,12 +328,14 @@ fn explicit_bounds_query_uses_absolute_boxes_and_rebuilds_after_grid_edits() {
     let near_box = WorldPartitionBounds3d::new([0.25; 3], [0.75; 3]);
     let mut cells = vec![
         WorldPartitionCell {
+            hlod_scene: None,
             coord: [0; 3],
             scene: regular,
             bounds: None,
             priority: 0,
         },
         WorldPartitionCell {
+            hlod_scene: None,
             coord: [i32::MAX; 3],
             scene: explicit,
             bounds: near_box,
@@ -337,6 +345,7 @@ fn explicit_bounds_query_uses_absolute_boxes_and_rebuilds_after_grid_edits() {
     cells.extend((1..=16).map(|index| {
         let x = f64::from(index) * 100.0;
         WorldPartitionCell {
+            hlod_scene: None,
             coord: [0; 3],
             scene: far,
             bounds: WorldPartitionBounds3d::new([x, 0.0, 0.0], [x + 50.0, 1.0, 1.0]),
@@ -394,6 +403,7 @@ fn origin_offset_invalidates_stationary_sources_and_rebase_preserves_residency()
         unload_radius: 0.25,
         cells: [(0, near), (base, shifted)]
             .map(|(x, scene)| WorldPartitionCell {
+                hlod_scene: None,
                 coord: [x, 0, 0],
                 scene,
                 bounds: None,
@@ -451,6 +461,7 @@ fn streaming_sources_and_volumes_respect_exempt_domains_and_domain_changes() {
             } else {
                 [(0, near), (4096, shifted)]
                     .map(|(x, scene)| WorldPartitionCell {
+                        hlod_scene: None,
                         coord: [x, 0, 0],
                         scene,
                         bounds: None,
@@ -582,6 +593,7 @@ fn reentering_an_absolute_main_preserves_the_anchor_and_resident_chunk() {
             load_radius: 0.0,
             unload_radius: 1.0,
             cells: vec![WorldPartitionCellSource {
+                hlod_scene: None,
                 coord: IVec3::new(50_000, 0, 0),
                 scene: chunk,
                 bounds: None,
@@ -739,6 +751,7 @@ fn cooked_explicit_bounds_preserve_meter_scale_streaming_at_large_offsets() {
     config
         .set(&WorldPartitionGridSource {
             cells: vec![WorldPartitionCellSource {
+                hlod_scene: None,
                 coord: IVec3::ZERO,
                 scene: chunk,
                 bounds: Some(bounds),
@@ -839,6 +852,7 @@ fn chunk_conversion_offsets_the_first_transform_under_grouping_nodes_only() {
     world.insert_resource(WorldPartitionGrid {
         cell_size: 1.0,
         cells: vec![WorldPartitionCell {
+            hlod_scene: None,
             coord: [16_777_217, 0, 0],
             scene: chunk,
             bounds: None,
@@ -879,6 +893,7 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
         max_activations_per_frame: 1,
         cells: [1, 0]
             .map(|i| WorldPartitionCell {
+                hlod_scene: None,
                 coord: [5000, 0, 0],
                 scene: scenes[i],
                 bounds: None,
@@ -1028,6 +1043,7 @@ fn partition_rolls_back_a_chunk_invalidated_during_commit_and_can_retry() {
         });
     world.spawn(WorldPartitionGridSource {
         cells: vec![WorldPartitionCellSource {
+            hlod_scene: None,
             coord: IVec3::new(5000, 0, 0),
             scene,
             bounds: None,
@@ -1093,6 +1109,7 @@ fn failed_chunk_requeues_on_remount_before_its_backoff_expires() {
     let world = app.world_mut().unwrap();
     world.insert_resource(WorldPartitionGrid {
         cells: vec![WorldPartitionCell {
+            hlod_scene: None,
             coord: [0; 3],
             scene: missing,
             bounds: None,
@@ -1148,6 +1165,7 @@ fn overlapping_partition_scenes_keep_separate_live_and_saved_entities() {
         unload_radius: 20.,
         cells: scenes
             .map(|scene| WorldPartitionCell {
+                hlod_scene: None,
                 scene,
                 coord: [0, 0, i32::from(scene == upper)],
                 bounds: None,
@@ -1253,6 +1271,7 @@ fn backoff_releases_budget_for_the_next_eligible_scene() {
         unload_radius: 3.,
         cells: [missing, available]
             .map(|scene| WorldPartitionCell {
+                hlod_scene: None,
                 scene,
                 coord: [1, 0, 0],
                 bounds: None,
@@ -1295,4 +1314,119 @@ fn backoff_releases_budget_for_the_next_eligible_scene() {
             .then_some(())
     });
     until(&mut app, |app| chunk_instance(app, available));
+}
+
+#[test]
+fn hlod_survives_preparation_and_reversal_without_double_publication() {
+    use nara_scene::SceneWorkBudget;
+    let detail = id(1).parse().unwrap();
+    let proxy = id(2).parse().unwrap();
+    let mut app = partition_app([detail, proxy]);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(SceneWorkBudget::deterministic(1, 1, 1));
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 10.,
+        load_radius: 1.,
+        unload_radius: 5.,
+        cells: vec![WorldPartitionCell {
+            coord: [0; 3],
+            scene: detail,
+            hlod_scene: Some(proxy),
+            bounds: None,
+            priority: 0,
+        }],
+        ..Default::default()
+    });
+    let source = world
+        .spawn((
+            StreamingSource3d::default(),
+            Transform::from_xyz(13., 0., 0.),
+        ))
+        .id();
+    let first = until(&mut app, |a| chunk_instance(a, proxy));
+    let move_to = |app: &mut App, x| {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(source)
+            .unwrap()
+            .translation
+            .x = x
+    };
+    let assert_one = |app: &App| {
+        let world = app.world();
+        let snapshot = world
+            .resource::<WorldPartitionState>()
+            .residency_snapshot(world.resource::<SceneManager>())
+            .unwrap();
+        let visit = snapshot
+            .resident_cells()
+            .next()
+            .unwrap()
+            .activation
+            .unwrap();
+        assert_eq!(
+            world
+                .iter_entities()
+                .filter(|e| e.contains::<SceneMember>() && !e.contains::<Disabled>())
+                .count(),
+            2
+        );
+        visit
+    };
+    let mut stale = Vec::new();
+    for _ in 0..3 {
+        move_to(&mut app, 5.);
+        let pending = until(&mut app, |app| {
+            assert_eq!(assert_one(app).instance, first);
+            let id = app
+                .world()
+                .resource::<WorldPartitionState>()
+                .instance(detail)?;
+            matches!(
+                app.world().resource::<SceneManager>().state(id),
+                Some(SceneLoadState::Preparing { .. })
+            )
+            .then_some(id)
+        });
+        stale.push(pending);
+        move_to(&mut app, 13.);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(assert_one(&app).instance, first);
+        assert!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .instance(detail)
+                .is_none()
+        );
+    }
+    for (x, scene) in [(5., detail), (13., proxy), (5., detail)] {
+        move_to(&mut app, x);
+        let new = until(&mut app, |app| {
+            let key = assert_one(app);
+            (key.region.scene == scene).then_some(key.instance)
+        });
+        assert!(!stale.contains(&new));
+        assert_ne!(new, first);
+    }
+}
+
+#[test]
+fn authored_cell_without_hlod_defaults_to_detail_only() {
+    use nara_reflect::{ComponentValue, SchemaValue};
+    let cell = WorldPartitionCellSource {
+        coord: IVec3::ZERO,
+        scene: id(1).parse().unwrap(),
+        hlod_scene: None,
+        bounds: None,
+        priority: 0,
+    };
+    let ComponentValue::Map(mut fields) = cell.encode().unwrap() else {
+        panic!("expected a record")
+    };
+    fields.remove("hlod_scene");
+    let value = ComponentValue::Map(fields);
+    assert_eq!(
+        WorldPartitionCellSource::decode((&value).into(), "cell").unwrap(),
+        cell
+    );
 }

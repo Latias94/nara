@@ -33,7 +33,7 @@ struct Terrain {
     slope: vec4f, // Cliff layer, slope start/end, has splat grid.
     projection: vec4f, // Steep slope interval, macro repeats per metre and strength.
     macro_phase: vec4f, // XYZ phase and maximum shadow distance.
-    cutout: vec4f, // Half-open world XZ bounds relative to the terrain anchor.
+    coverage: vec4u, // Rect offset/count, hole bitset and shadow directory offsets.
     edge_steps: vec4f, // -X, -Z, +X, +Z max outer step. Zero means no neighbor.
     edge_half: vec4f, // -X, -Z, +X, +Z min(self, neighbor) clipmap half-resolution.
     edge_camera: vec4f, // Unclamped local eye in source grid coordinates (xy), reserved (zw).
@@ -46,7 +46,7 @@ struct Terrain {
 }
 
 @group(0) @binding(0) var<uniform> surface: Terrain;
-@group(0) @binding(1) var<storage, read> heights: array<f32>;
+@group(0) @binding(1) var<storage, read> heights: array<u32>;
 @group(0) @binding(2) var<storage, read> splats: array<u32>;
 @group(0) @binding(3) var layer_albedo: texture_2d_array<f32>;
 @group(0) @binding(4) var layer_normal: texture_2d_array<f32>;
@@ -64,7 +64,7 @@ fn grid_index(p: vec2u) -> u32 {
 
 fn grid_height(p: vec2u) -> f32 {
     let stride = surface.grid.x + 2u * u32(surface.blend.y);
-    return heights[p.y * stride + p.x] * surface.terrain.z;
+    return bitcast<f32>(heights[p.y * stride + p.x]) * surface.terrain.z;
 }
 
 fn bilinear_height(p: vec2f) -> f32 {
@@ -472,12 +472,57 @@ fn sample_layer(
     return sampled;
 }
 
-fn terrain_cutout_discard(world_xz: vec2f) -> bool {
-    return surface.blend.z != 0.0 && all(world_xz >= surface.cutout.xy) && all(world_xz < surface.cutout.zw);
+fn terrain_word(i: u32) -> f32 {
+    return bitcast<f32>(heights[i]);
+}
+
+fn terrain_words(i: u32) -> vec4f {
+    return vec4f(terrain_word(i), terrain_word(i+1u), terrain_word(i+2u), terrain_word(i+3u));
+}
+
+fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
+    if header.z != 0u {
+        let cell = min(vec2u(max(p, vec2f(0.0))), cells - 1u);
+        let i = cell.y * cells.x + cell.x;
+        if (heights[header.z + (i >> 5u)] & (1u << (i & 31u))) != 0u { return true; }
+    }
+    for (var i = 0u; i < header.y; i += 1u) {
+        let rect = terrain_words(header.x + i * 4u);
+        if all(xz >= rect.xy) && all(xz < rect.zw) { return true; }
+    }
+    return false;
 }
 
 @fragment fn fs_depth_coverage(input: TerrainVertex) {
-    if terrain_cutout_discard(input.anchor_xz) { discard; }
+    if uncovered(surface.coverage.xyz, input.anchor_xz, input.grid_position, surface.grid.xy - 1u) { discard; }
+}
+
+// The directory uses receiver-local metres and detail-first precedence. A hole
+// in a resident tile must not expose a parent vista as a phantom blocker.
+fn neighbor_blocks(point: vec2f, ray_y: f32) -> bool {
+    let base = surface.coverage.w;
+    if base == 0u { return false; }
+    let count = heights[base];
+    for (var i = 0u; i < count; i += 1u) {
+        let entry = base + 1u + 16u * i;
+        let bounds = terrain_words(entry);
+        if any(point < bounds.xy) || any(point >= bounds.zw) { continue; }
+        let uv = (point - bounds.xy) / (bounds.zw - bounds.xy);
+        let dims = terrain_words(entry + 4u);
+        let header = vec3u(heights[entry+8u], heights[entry+9u], heights[entry+10u]);
+        let extent = vec2f(terrain_word(entry+12u),terrain_word(entry+13u));
+        if uncovered(header, (uv - 0.5) * extent, uv * dims.xy, vec2u(dims.xy)) { return false; }
+        let p = uv * dims.zw;
+        let a = min(vec2u(p), vec2u(dims.zw) - 1u);
+        let f = p - vec2f(a);
+        let pitch = u32(dims.z) + 1u;
+        let north = heights[entry+14u] + a.y * pitch + a.x;
+        let south = north + pitch;
+        let h0 = mix(terrain_word(north), terrain_word(north+1u), f.x);
+        let h1 = mix(terrain_word(south), terrain_word(south+1u), f.x);
+        return mix(h0, h1, f.y) > ray_y;
+    }
+    return false;
 }
 
 fn far_weight(splits: vec4f, depth: f32) -> f32 {
@@ -496,35 +541,26 @@ fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
     let origin = local.xz + 0.5 * size;
     let cell = size / last_sample();
     let stride = reach / f32(steps);
-    let fade_width = min(max(cell * 2.0, abs(direction.xz) * stride), size * 0.25);
-    let exit_dist = vec2f(
-        select(origin.x, size.x - origin.x, direction.x > 0.0),
-        select(origin.y, size.y - origin.y, direction.z > 0.0),
-    );
-    let edge = exit_dist / max(fade_width, vec2f(1e-4));
-    let fade = smoothstep(0.0, 1.0, min(edge.x, edge.y));
-    if fade == 0.0 { return 1.0; }
     // A coarse triangle may lie below the source at the receiver. Starting
     // inside the full-resolution surface produces false shadows at LOD seams.
     let receiver = max(local.y, bilinear_height(clamp(origin / cell, vec2f(0.0), last_sample())));
-    var occlusion = 0.0;
     for (var i = 0u; i < steps; i += 1u) {
         let distance = f32(i + 1u) * stride;
         let point = origin + direction.xz * distance;
-        if any(point < vec2f(0.0)) || any(point > size) { break; }
-        let h = bilinear_height(min(point / cell, last_sample()));
-        if h > receiver + direction.y * distance + 0.02 {
+        let ray_y = receiver + direction.y * distance + 0.02;
+        if any(point < vec2f(0.0)) || any(point > size) {
+            if surface.coverage.w == 0u { break; }
+            if neighbor_blocks(point - size * 0.5, ray_y) { return 0.0; }
+            continue;
+        }
+        let grid = min(point / cell, last_sample());
+        let h = bilinear_height(grid);
+        if h > ray_y {
             let blocker = vec4f(point.x - 0.5 * size.x, h, point.y - 0.5 * size.y, 0.0);
-            if terrain_cutout_discard((surface.world_from_local * blocker).xz) { continue; }
-            let remaining = vec2f(
-                select(point.x, size.x - point.x, direction.x > 0.0),
-                select(point.y, size.y - point.y, direction.z > 0.0),
-            ) / max(fade_width, vec2f(1e-4));
-            occlusion = max(occlusion, smoothstep(0.0, 1.0, min(remaining.x, remaining.y)));
-            if occlusion >= 1.0 { break; }
+            if !uncovered(surface.coverage.xyz, (surface.world_from_local * blocker).xz, grid, surface.grid.xy - 1u) { return 0.0; }
         }
     }
-    return 1.0 - fade * occlusion;
+    return 1.0;
 }
 
 fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
@@ -551,7 +587,7 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     let world_dy = dpdy(input.world);
     let relative = world_axes * lifted + surface.world_from_local[3].xyz;
     let receiver = scene_lighting_surface(input.position.xy, relative, geometric_normal);
-    if terrain_cutout_discard(input.anchor_xz) { discard; }
+    if uncovered(surface.coverage.xyz, input.anchor_xz, p, surface.grid.xy - 1u) { discard; }
     let v = to_eye(surface.view, input.world);
     let up = clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);
     let layers = top_layers(palette_weights(p, 1.0 - up), surface.material_grid.z);
@@ -566,7 +602,6 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     );
     var base = vec3f(0.0);
     var roughness = 0.0;
-    var occlusion = 0.0;
     var metal = 0.0;
     var normal_offset = vec3f(0.0);
     var colors: array<vec3f, 4>;
@@ -605,6 +640,7 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
     if surface.blend.x > 0.0 {
         weights = height_weights(weights, raised, surface.blend.x);
     }
+    var occlusion = 0.0;
     var receptivity = vec3f(0.0);
     for (var i = 0u; i < 4u; i += 1u) {
         let weight = weights[i];

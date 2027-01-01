@@ -55,7 +55,7 @@ impl TerrainUniform {
         let config = &terrain.settings;
         let macro_scale = finite(config.macro_uv_scale, 0.01).max(0.0);
         let start_steep = finite(config.steep_triplanar_start, 1.).clamp(0., 1.);
-        let padded = geometry.steps.iter().any(|&v| v > 0.);
+        let padded = geometry.has_apron;
         let mut relative = world_from_local;
         relative.w_axis -= view.raster_origin().extend(0.0);
         Self {
@@ -94,14 +94,7 @@ impl TerrainUniform {
                 macro_scale,
                 finite(config.far_shadow_max_distance, 0.).max(0.),
             ),
-            cutout: config.vista_cutout_rect.map_or([0.; 4], |r| {
-                [
-                    (r.min_x - absolute[0]) as f32,
-                    (r.min_z - absolute[2]) as f32,
-                    (r.max_x - absolute[0]) as f32,
-                    (r.max_z - absolute[2]) as f32,
-                ]
-            }),
+            cutout: bytemuck::cast(geometry.coverage),
             edge_steps: geometry.steps,
             edge_half: geometry.half_grids,
             edge_camera,
@@ -119,7 +112,7 @@ impl TerrainUniform {
             blend: [
                 terrain.settings.height_blend_sharpness,
                 f32::from(padded),
-                f32::from(config.vista_cutout_rect.is_some()),
+                geometry.coverage[1] as f32,
                 0.0,
             ],
             accumulation,

@@ -1,7 +1,7 @@
 //! Retained mesh groups keyed by live cooked placements in the simulation.
 use super::*;
 use Vec3 as V;
-use nara::{geometry_gen as geo, texture_gen::Field2d};
+use nara::geometry_gen as geo;
 use std::f32::consts::{FRAC_PI_2, TAU};
 type Mat = StandardMaterial;
 // The six stationary placements per sector are followed by two mobile units.
@@ -14,6 +14,7 @@ const WHITE: u32 = 0xe1e9ec;
 const AMBER: u32 = 0xff921c;
 const MINT: u32 = 0x37ffdf;
 const RED: u32 = 0xff4b35;
+#[cfg(feature = "world-3d")]
 const BIOMES: [u32; 9] = [
     0x977d70, 0x507fa2, 0x8c6b92, 0x71906a, 0x448485, 0xaa7050, 0x998a52, 0x7e7399, 0x476e98,
 ];
@@ -31,15 +32,67 @@ fn paint(hex: u32) -> Mat {
 fn neon(hex: u32) -> Mat {
     paint(hex).emissive(rgb(hex) * 3.)
 }
-fn image(field: Field2d) -> DemoResult<TextureRef> {
-    Ok(TextureRef::Image(nara::asset::AssetSlot::inline(
-        field.to_grayscale_image(ImageColorSpace::Srgb)?,
-    )))
+#[cfg(feature = "world-3d")]
+pub fn populate(w: &mut World) -> DemoResult {
+    let mut catalog = WorldStreamingCatalog::default();
+    for (i, hex) in BIOMES.into_iter().enumerate() {
+        let mut tile = Terrain3d::new(Heightfield3dAsset::from_fn(
+            33,
+            33,
+            Vec2::splat(20.),
+            1.,
+            |x, z| {
+                let rim = ((x.abs().max(z.abs()) - 7.) / 3.).clamp(0., 1.);
+                -0.45 * (rim * std::f32::consts::PI).sin().powi(2) * (0.7 + 0.3 * (x + z).cos())
+            },
+        )?);
+        let c = rgb(hex);
+        tile.settings.layers[0].base_color = Color::rgb(c.x, c.y, c.z);
+        tile.settings.skirt_depth = 0.;
+        tile.settings.far_shadow_steps = 24;
+        tile.settings.far_shadow_max_distance = 50.;
+        catalog.0.insert(
+            region(i).scene,
+            StreamedTerrain3d {
+                center: center(i).as_dvec3().to_array(),
+                terrain: tile,
+                scatter: None,
+            },
+        );
+    }
+    w.insert_resource(catalog);
+    let mut vista = Terrain3d::new(Heightfield3dAsset::from_fn(
+        161,
+        161,
+        Vec2::splat(160.),
+        1.,
+        |x, z| {
+            let rim = ((x.abs().max(z.abs()) - 30.) / 22.).clamp(0., 1.);
+            let ridge = 0.48
+                + 0.22 * (0.21 * x + 0.17 * z).cos()
+                + 0.19 * (0.4 * z - 0.13 * x).sin()
+                + 0.11 * (0.69 * x + 0.33 * z).sin();
+            18. * rim * rim * ridge
+        },
+    )?);
+    vista.settings.is_vista = true;
+    vista.settings.layers[0].base_color = Color::rgb(0.085, 0.19, 0.17);
+    vista.settings.layers[1].base_color = Color::rgb(0.31, 0.38, 0.47);
+    vista.settings.slope_layer = Some(1);
+    vista.settings.ring_grid_resolution = 128;
+    let entity = w.spawn(vista).id();
+    w.insert_resource(Vista(entity));
+    Ok(())
 }
+#[cfg(feature = "world-3d")]
+#[derive(Resource)]
+struct Vista(Entity);
+
 #[derive(Resource)]
 struct Kit {
     meshes: [Mesh3d; 5],
-    panel: TextureRef,
+    #[cfg(feature = "world-3d")]
+    vista: Entity,
     groups: Vec<Group>,
     camera: Entity,
 }
@@ -83,15 +136,7 @@ impl Builder<'_> {
             paint(m),
         );
     }
-    fn deck(&mut self, i: usize, tex: TextureRef) {
-        self.block(v(0., -1.06, 0.), v(19.7, 1.55, 19.7), DARK);
-        self.put(
-            0,
-            v(0., -0.21, 0.),
-            v(19.54, 0.42, 19.54),
-            Quat::IDENTITY,
-            paint(BIOMES[i]).base_color_texture(tex),
-        );
+    fn runway(&mut self, i: usize) {
         self.block(v(0., 0.014, 0.), v(19.58, 0.03, 3.6), 0x34495c);
         for j in -6..=6 {
             self.block(v(j as f32 * 1.5, 0.036, 0.), v(0.74, 0.02, 0.082), WHITE);
@@ -369,59 +414,15 @@ pub fn build(w: &mut World, target: RenderTarget) -> DemoResult {
         geo::cone(0.5, 1., 6)?,
     ]
     .map(Mesh3d::from_mesh);
-    let panel = image(Field2d::from_fn(512, 512, |u, v| {
-        let x = u * 10.;
-        let z = v * 10.;
-        let d = (0.5 - (x.fract() - 0.5).abs()).min(0.5 - (z.fract() - 0.5).abs());
-        if d < 0.017 {
-            0.42
-        } else if d < 0.032 {
-            1.
-        } else {
-            0.87 + 0.06 * (x.floor() * 17. + z.floor() * 31.).sin()
-        }
-    })?)?;
-    let sea = image(Field2d::from_fn(1024, 1024, |u, v| {
-        let (x, y) = (u * 21., v * 21.);
-        let height =
-            x.sin() + (y * 1.6).cos() + 0.46 * (2. * x + y).sin() + 0.29 * (3. * y - x).cos();
-        if (height * 4.).rem_euclid(1.) < 0.13 {
-            0.79
-        } else {
-            0.53 + height * 0.035
-        }
-    })?)?;
-    let mut backdrop = Group::default();
-    let mut b = Builder {
-        w,
-        meshes: &meshes,
-        group: &mut backdrop,
-        base: V::ZERO,
+    #[cfg(feature = "world-3d")]
+    let vista = {
+        let sim = w.non_send::<Lab>().sim.world();
+        let terrain = sim
+            .get::<Terrain3d>(sim.resource::<Vista>().0)
+            .unwrap()
+            .clone();
+        w.spawn(terrain).id()
     };
-    b.put(
-        0,
-        v(0., -2.3, 0.),
-        v(160., 0.5, 160.),
-        Quat::IDENTITY,
-        paint(0x284e79).base_color_texture(sea),
-    );
-    for k in -3..=3 {
-        for q in [Quat::IDENTITY, Quat::from_rotation_y(FRAC_PI_2)] {
-            b.put(
-                0,
-                q * v(k as f32 * 10., -1.94, 0.),
-                v(0.075, 0.06, 60.),
-                q,
-                paint(0x527094),
-            );
-        }
-    }
-    for x in [-30., -10., 10., 30.] {
-        for z in [-30., -10., 10., 30.] {
-            b.light(v(x, -1.84, z), v(1.3, 0.08, 0.095), 0x518aff);
-            b.light(v(x, -1.84, z), v(0.095, 0.08, 1.3), 0x518aff);
-        }
-    }
     w.spawn(AmbientLight {
         color: Color::rgb(0.55, 0.73, 1.),
         intensity: 0.92,
@@ -456,7 +457,8 @@ pub fn build(w: &mut World, target: RenderTarget) -> DemoResult {
         .id();
     w.insert_resource(Kit {
         meshes,
-        panel,
+        #[cfg(feature = "world-3d")]
+        vista,
         groups: (0..=ESCORT).map(|_| Group::default()).collect(),
         camera,
     });
@@ -468,6 +470,12 @@ fn placement(sim: &Session, index: usize) -> Option<(Entity, bool, V)> {
     if i == 9 {
         let actor = sim.actor(ROVER + slot)?;
         return Some((actor.entity, false, sim.position(ROVER + slot)?));
+    }
+    if slot == DECK
+        && let Some(id) = sim.partition().instance(proxy(i))
+        && let Some(entities) = sim.manager().entities(id)
+    {
+        return Some((*entities.values().next()?, true, center(i)));
     }
     let entity = sim.prop(i, slot)?;
     Some((
@@ -482,9 +490,27 @@ pub fn draw(w: &mut World) {
         let Kit {
             groups,
             meshes,
-            panel,
+            #[cfg(feature = "world-3d")]
+            vista,
             camera,
         } = &mut *kit;
+        #[cfg(feature = "world-3d")]
+        {
+            let sim = w.non_send::<Lab>().sim.world();
+            let live = sim.get::<Terrain3d>(sim.resource::<Vista>().0).unwrap();
+            if w.get::<Terrain3d>(*vista)
+                .unwrap()
+                .settings
+                .vista_cutout_rects
+                != live.settings.vista_cutout_rects
+            {
+                let rects = live.settings.vista_cutout_rects.clone();
+                w.get_mut::<Terrain3d>(*vista)
+                    .unwrap()
+                    .settings
+                    .vista_cutout_rects = rects;
+            }
+        }
         for (index, group) in groups.iter_mut().enumerate() {
             let live = placement(&w.non_send::<Lab>().sim, index);
             let key = live.map(|(entity, on, _)| (entity, on));
@@ -513,7 +539,44 @@ pub fn draw(w: &mut World) {
                     VEHICLE => b.rover(),
                     ESCORT => b.drone(),
                     _ => match index % PROPS {
-                        DECK => b.deck(index / PROPS, panel.clone()),
+                        DECK if on => {
+                            // One distant beacon and a low-poly tower per proxy scene.
+                            let p = v(
+                                if (index / PROPS).is_multiple_of(3) {
+                                    6.3
+                                } else {
+                                    -6.3
+                                },
+                                0.,
+                                -5.8,
+                            );
+                            b.put(
+                                4,
+                                p + V::Y * 2.5,
+                                v(2.8, 5., 2.8),
+                                Quat::IDENTITY,
+                                paint(TRIM),
+                            );
+                            b.light(p + V::Y * 5., V::splat(0.7), AMBER);
+                        }
+                        DECK => {
+                            #[cfg(feature = "world-3d")]
+                            {
+                                let sim = b.w.non_send::<Lab>().sim.world();
+                                let (_, Some(tile)) = sim
+                                    .resource::<WorldStreamingRuntime>()
+                                    .mounted(region(index / PROPS).coord())
+                                    .unwrap()
+                                else {
+                                    unreachable!()
+                                };
+                                let terrain = sim.get::<Terrain3d>(tile).unwrap().clone();
+                                let e =
+                                    b.w.spawn((terrain, Transform::from_translation(base))).id();
+                                b.group.pieces.push((e, V::ZERO));
+                            }
+                            b.runway(index / PROPS);
+                        }
                         PAD => b.pad(index / PROPS),
                         SOLAR => b.solar(),
                         TOWER => b.tower(index / PROPS),

@@ -452,6 +452,7 @@ fn heightfield_grid_uses_row_major_heights_and_world_space() {
     let heights: Vec<_> = (0..rows * columns).map(|i| i as f32 * 0.25).collect();
     let scale = Vec3::new(6.0, 2.0, 4.0);
     let draw = draw_collider(Collider3d::Heightfield {
+        holes: None,
         rows,
         columns,
         heights: heights.clone().into(),
@@ -494,6 +495,7 @@ fn downsampled_heightfield_edges_stay_on_alternating_ridges_and_valleys() {
         .spawn((
             Transform::IDENTITY,
             Collider3d::Heightfield {
+                holes: None,
                 rows,
                 columns,
                 heights: heights.into(),
@@ -535,6 +537,7 @@ fn huge_heightfield_budget_is_shared_and_keeps_the_outer_boundaries() {
     let (rows, columns) = (257, 198);
     let heights: Vec<_> = (0..rows * columns).map(|i| (i % 13) as f32 * 0.1).collect();
     let shape = Collider3d::Heightfield {
+        holes: None,
         rows,
         columns,
         heights: heights.clone().into(),

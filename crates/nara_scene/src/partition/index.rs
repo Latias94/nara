@@ -18,6 +18,9 @@ pub(super) struct PartitionIndex {
     explicit_root: Option<BoundsNode>,
     owners: BTreeMap<AssetId, [i32; 3]>,
     scene_coords: BTreeMap<AssetId, [i32; 3]>,
+    pub(super) scene_rows: BTreeMap<AssetId, usize>,
+    pub(super) proxies: BTreeMap<AssetId, AssetId>,
+    pub(super) proxy_scenes: std::collections::BTreeSet<AssetId>,
 }
 
 impl PartitionIndex {
@@ -57,11 +60,17 @@ impl PartitionIndex {
             ..Self::default()
         };
         for (row, cell) in grid.cells.iter().enumerate() {
-            index
-                .scene_coords
-                .entry(cell.scene)
-                .and_modify(|coord| *coord = (*coord).min(cell.coord))
-                .or_insert(cell.coord);
+            if let Some(proxy) = cell.hlod_scene.filter(|id| *id != cell.scene) {
+                index.proxies.insert(cell.scene, proxy);
+                index.proxy_scenes.insert(proxy);
+            }
+            for scene in std::iter::once(cell.scene).chain(cell.hlod_scene) {
+                let coord = index.scene_coords.entry(scene).or_insert(cell.coord);
+                if cell.coord <= *coord {
+                    *coord = cell.coord;
+                    index.scene_rows.insert(scene, row);
+                }
+            }
             if let Some(bounds) = cell.bounds {
                 index.explicit.push((bounds, row));
             } else {

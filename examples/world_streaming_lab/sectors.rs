@@ -41,7 +41,11 @@ pub fn unit(slot: usize) -> PersistentPlacementId {
     PersistentPlacementId::new(region(HOME), uuid(HOME, slot))
 }
 
-fn encode(i: usize) -> DemoResult<Vec<u8>> {
+pub fn proxy(i: usize) -> nara_core::AssetId {
+    region(i + 16).scene
+}
+
+fn encode(i: usize, distant: bool) -> DemoResult<Vec<u8>> {
     let mirror = if i.is_multiple_of(3) { -1. } else { 1. };
     let layout = [
         Vec3::ZERO,
@@ -53,7 +57,13 @@ fn encode(i: usize) -> DemoResult<Vec<u8>> {
         Vec3::ZERO,
         WING,
     ];
-    let count = if i == HOME { layout.len() } else { ROVER };
+    let count = if distant {
+        1
+    } else if i == HOME {
+        layout.len()
+    } else {
+        ROVER
+    };
     let mut rows = Vec::new();
     for (index, offset) in layout.iter().take(count).enumerate() {
         let payload = Transform::from_translation(center(i) + *offset).encode_postcard()?;
@@ -79,7 +89,11 @@ fn encode(i: usize) -> DemoResult<Vec<u8>> {
     bytes.extend(&digest.as_bytes()[..16]);
     bytes.extend([0; 8]); // No immediate or deferred products.
     for slot in 0..count {
-        bytes.extend(uuid(i, slot).as_uuid().as_bytes());
+        bytes.extend(
+            uuid(if distant { i + 16 } else { i }, slot)
+                .as_uuid()
+                .as_bytes(),
+        );
         bytes.extend((-1i32).to_le_bytes());
     }
     bytes.extend(ty);
@@ -97,7 +111,9 @@ pub fn source() -> DemoResult<RuntimeAssetSource> {
     let mut kinds = Vec::new();
     for i in 0..9 {
         let id = region(i).scene;
-        files.insert(&asset_id_path(id), encode(i)?)?;
+        files.insert(&asset_id_path(id), encode(i, false)?)?;
+        files.insert(&asset_id_path(proxy(i)), encode(i, true)?)?;
+        kinds.push((proxy(i), NpakEntryKind::Scene));
         kinds.push((id, NpakEntryKind::Scene));
     }
     Ok(RuntimeAssetSource::from_memory_with_kinds(
@@ -120,6 +136,7 @@ pub fn grid() -> WorldPartitionGrid {
                 WorldPartitionCell {
                     coord: [r.x, 0, r.z],
                     scene: r.scene,
+                    hlod_scene: Some(proxy(i)),
                     priority: i32::from(i == HOME),
                     bounds: WorldPartitionBounds3d::new(
                         (p - Vec3::splat(10.)).as_dvec3().to_array(),

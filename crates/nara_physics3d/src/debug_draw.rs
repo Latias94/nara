@@ -252,6 +252,7 @@ impl ShapeLines<'_> {
         rows: usize,
         columns: usize,
         remaining: &mut usize,
+        solid: impl Fn(usize, usize) -> bool,
         point: impl Fn(usize, usize) -> Vec3,
     ) {
         let budget = (*remaining).min(self.draw.remaining_lines());
@@ -269,15 +270,17 @@ impl ShapeLines<'_> {
         let vertical_budget = budget - horizontal_budget;
         // Sample edge indices, keeping both endpoints in the same cell. Start the vertical
         // traversal at the opposite column so the first and last samples cover all four corners.
-        let horizontal = sampled_indices(horizontal_count, horizontal_budget).map(|index| {
+        let horizontal = sampled_indices(horizontal_count, horizontal_budget).filter_map(|index| {
             let row = index / columns;
             let column = index % columns;
-            (point(row, column), point(row, column + 1))
+            ((row < rows && solid(row, column)) || (row > 0 && solid(row - 1, column)))
+                .then(|| (point(row, column), point(row, column + 1)))
         });
-        let vertical = sampled_indices(vertical_count, vertical_budget).map(|index| {
+        let vertical = sampled_indices(vertical_count, vertical_budget).filter_map(|index| {
             let row = index % rows;
             let column = columns - index / rows;
-            (point(row, column), point(row + 1, column))
+            ((column < columns && solid(row, column)) || (column > 0 && solid(row, column - 1)))
+                .then(|| (point(row, column), point(row + 1, column)))
         });
         let before = self.draw.lines().len();
         for (a, b) in horizontal.chain(vertical) {
@@ -321,6 +324,11 @@ impl ShapeLines<'_> {
                 shape.nrows(),
                 shape.ncols(),
                 heightfield_remaining,
+                |row, col| {
+                    !shape
+                        .cell_status(row, col)
+                        .contains(rapier3d::parry::shape::HeightFieldCellStatus::CELL_REMOVED)
+                },
                 |row, col| {
                     Vec3::new(
                         shape.x_at(col),

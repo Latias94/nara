@@ -188,3 +188,86 @@ fn normalized_splats_and_world_queries_follow_the_centered_local_axes() {
     let singular = GlobalTransform::from_transform(Transform::from_scale(Vec3::new(0.0, 1.0, 1.0)));
     assert_eq!(field.sample_height_world(singular, position), None);
 }
+
+#[test]
+fn streamed_l_shape_preserves_the_missing_corner_and_retires_scatter() {
+    use nara_app::App;
+    use nara_render_data_3d::MultiMesh3d;
+    use nara_scene::spatial::SpatialPlugin;
+    use nara_world_3d::{
+        BiomeScatter3d, BiomeSpeciesRule3d, Terrain3d, WorldStreamingDiagnostics,
+        WorldStreamingRuntimePlugin,
+    };
+    use std::time::Duration;
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, WorldStreamingRuntimePlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let flat =
+        |size| Terrain3d::new(Heightfield3dAsset::flat(5, 5, Vec2::splat(size), 0.).unwrap());
+    let mut vista = flat(36.);
+    vista.settings.is_vista = true;
+    let vista = world.spawn(vista).id();
+    let [a, _, _] = [(0., 0.), (8., 0.), (0., 8.)]
+        .map(|(x, z)| world.spawn((flat(8.), Transform::from_xyz(x, 0., z))).id());
+    world.entity_mut(a).insert(BiomeScatter3d {
+        seed: 73,
+        species: vec![BiomeSpeciesRule3d {
+            mesh: Some(nara_asset::AssetProductRef::primary(
+                nara_core::AssetId::try_from_bytes([1; 16]).unwrap(),
+            )),
+            ..Default::default()
+        }],
+    });
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let w = app.world();
+    let d = w.resource::<WorldStreamingDiagnostics>();
+    assert_eq!(
+        (
+            d.active_terrain_tiles,
+            d.active_vista_cutouts,
+            d.stitched_apron_edges
+        ),
+        (3, 3, 2)
+    );
+    let cuts = &w
+        .get::<Terrain3d>(vista)
+        .unwrap()
+        .settings
+        .vista_cutout_rects;
+    for z in -5..=12 {
+        for x in -5..=12 {
+            let expected = (-4..12).contains(&x) && (-4..12).contains(&z) && (x < 4 || z < 4);
+            assert_eq!(
+                cuts.iter().any(|r| r.contains([x as f64, z as f64])),
+                expected
+            );
+        }
+    }
+    let batch = w
+        .iter_entities()
+        .find(|e| e.contains::<MultiMesh3d>())
+        .unwrap()
+        .id();
+    assert!(
+        !w.get::<MultiMesh3d>(batch)
+            .unwrap()
+            .visible_instances()
+            .is_empty()
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<MultiMesh3d>(batch).is_some());
+    app.world_mut().unwrap().despawn(a);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let w = app.world();
+    assert!(w.get::<MultiMesh3d>(batch).is_none());
+    let d = w.resource::<WorldStreamingDiagnostics>();
+    assert_eq!(
+        (
+            d.active_terrain_tiles,
+            d.active_vista_cutouts,
+            d.stitched_apron_edges
+        ),
+        (2, 2, 0)
+    );
+}
