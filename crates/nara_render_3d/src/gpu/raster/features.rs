@@ -145,14 +145,16 @@ pub(super) fn prepare_features(
             .then(|| graph.read(key))
             .transpose()?
             .and_then(|texture| Some((texture.target.view, texture.allocation_id?)));
-        feature.prepare(
-            &mut RenderFeature3dPrepare {
-                context,
-                scratch,
-                scene_lighting_layout,
-            },
-            board,
-        )
+        context.record_scope(feature.name(), |context| {
+            feature.prepare(
+                &mut RenderFeature3dPrepare {
+                    context,
+                    scratch,
+                    scene_lighting_layout,
+                },
+                board,
+            )
+        })
     })
 }
 

@@ -231,18 +231,19 @@ impl WorldVolumeNoise {
             }
         });
         field.initialization.run(gpu, |gpu| {
-            gpu.insert_debug_marker("world.volume_noise");
-            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(LABEL),
-                timestamp_writes: None,
+            gpu.record_scope("world.volume_noise", |gpu| {
+                let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(LABEL),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &field.group, &[]);
+                let [x, y, z] = dispatch::dispatch_workgroups_3d(
+                    [SIZE; 3],
+                    CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE,
+                );
+                pass.dispatch_workgroups(x, y, z);
             });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &field.group, &[]);
-            let [x, y, z] = dispatch::dispatch_workgroups_3d(
-                [SIZE; 3],
-                CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE,
-            );
-            pass.dispatch_workgroups(x, y, z);
         });
         Ok(field.view.clone())
     }

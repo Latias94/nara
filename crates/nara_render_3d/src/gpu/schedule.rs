@@ -106,7 +106,7 @@ pub(super) fn plan_pre_visibility(
                 feature.name()
             )));
         }
-        graph.add_pass(PassId("3d.pre_visibility"), index, |pass| {
+        graph.add_pass(PassId(feature.name()), index, |pass| {
             feature.plan_pre_visibility(pass)
         })?;
     }

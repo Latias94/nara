@@ -262,6 +262,10 @@ impl WaterFeature3d {
 }
 
 impl RenderFeature3d for WaterFeature3d {
+    fn name(&self) -> &'static str {
+        "world.water"
+    }
+
     fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
         self.collect_recipes(view, out)
     }

@@ -535,8 +535,7 @@ impl GpuDecals {
             };
             groups.push(self.groups.optional(key, ids, create));
         }
-        {
-            context.insert_debug_marker("3d.decals");
+        context.record_scope("3d.decals", |context| {
             let mut pass = begin_pass(context, color, resolve, preserve_color);
             set_viewport(&mut pass, view.viewport);
             pass.set_pipeline(&pipeline);
@@ -552,7 +551,7 @@ impl GpuDecals {
                 pass.draw(0..3, 0..1);
             }
             set_viewport(&mut pass, view.viewport);
-        }
+        });
         context.record_world_instances(self.data.len());
         context.record_draw_calls(groups.len());
         Ok(())

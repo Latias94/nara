@@ -188,6 +188,10 @@ impl DiffuseProbes {
     }
 }
 impl RenderFeature3d for DiffuseProbes {
+    fn name(&self) -> &'static str {
+        "3d.ddgi"
+    }
+
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
             flags: FeatureFlags::SCREEN_DEPTH

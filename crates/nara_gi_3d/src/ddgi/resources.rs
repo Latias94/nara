@@ -143,20 +143,21 @@ impl ProbeUpdateGpu {
                 )
             })
         });
-        gpu.insert_debug_marker("3d.ddgi.update");
-        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(UPDATE),
-            timestamp_writes: None,
+        gpu.record_scope("3d.ddgi.update", |gpu| {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(UPDATE),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(tracing.pipeline);
+            if let Some(scene) = &tracing.scene {
+                pass.set_bind_group(1, scene, &[]);
+            }
+            for (group, cascade) in groups.iter().zip(cascades) {
+                pass.set_bind_group(0, group, &[]);
+                let [x, y, z] = cascade.counts;
+                pass.dispatch_workgroups(x, y, z);
+            }
         });
-        pass.set_pipeline(tracing.pipeline);
-        if let Some(scene) = &tracing.scene {
-            pass.set_bind_group(1, scene, &[]);
-        }
-        for (group, cascade) in groups.iter().zip(cascades) {
-            pass.set_bind_group(0, group, &[]);
-            let [x, y, z] = cascade.counts;
-            pass.dispatch_workgroups(x, y, z);
-        }
         Ok(())
     }
 }
@@ -216,8 +217,9 @@ impl ViewGpu {
                 &entries,
             )
         });
-        gpu.insert_debug_marker("3d.ddgi.resolve");
-        dispatch_compute(gpu, Some(RESOLVE), pipeline, &group, workgroups);
+        gpu.record_scope("3d.ddgi.resolve", |gpu| {
+            dispatch_compute(gpu, Some(RESOLVE), pipeline, &group, workgroups);
+        });
         Ok(())
     }
 }

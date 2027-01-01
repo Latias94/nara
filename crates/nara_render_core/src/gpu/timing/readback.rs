@@ -56,9 +56,9 @@ impl GpuTimestampProfiler {
                 continue;
             }
             if count == 0 {
-                let mut empty_scopes = 0u128;
+                let mut empty_scopes = ScopeMask::default();
                 for scope in scopes.iter().skip(1) {
-                    empty_scopes |= 1u128 << scope.index;
+                    empty_scopes.insert(scope.index);
                 }
                 if let Some(root) = scopes.first_mut() {
                     root.gpu_start_offset = Some(Duration::ZERO);
@@ -71,7 +71,13 @@ impl GpuTimestampProfiler {
                 };
                 self.completed.publish(
                     submission.ticket(),
-                    complete_timing(frame, submitted_at, scopes, empty_scopes, 0),
+                    complete_timing(
+                        frame,
+                        submitted_at,
+                        scopes,
+                        empty_scopes,
+                        ScopeMask::default(),
+                    ),
                 );
                 continue;
             }
@@ -177,7 +183,7 @@ impl GpuTimestampProfiler {
                                 set_interval(scope, origin, pair, period);
                             }
                         }
-                        (duration, 0, 0)
+                        (duration, ScopeMask::default(), ScopeMask::default())
                     }
                 };
                 let frame = GpuFrameTiming {
@@ -214,8 +220,8 @@ fn complete_timing(
     frame: GpuFrameTiming,
     submitted_at: TraceInstant,
     scopes: Vec<GpuTimingScope>,
-    empty_scopes: u128,
-    incomplete_scopes: u128,
+    empty_scopes: ScopeMask,
+    incomplete_scopes: ScopeMask,
 ) -> CompletedTiming {
     let passes = (!scopes.is_empty()).then(|| {
         let passes = scopes
@@ -267,8 +273,8 @@ fn include_rel(bounds: &mut Option<(u64, u64)>, (start, end): (u64, u64)) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RollupResult {
     pub(super) duration: Duration,
-    pub(super) empty_scopes: u128,
-    pub(super) incomplete_scopes: u128,
+    pub(super) empty_scopes: ScopeMask,
+    pub(super) incomplete_scopes: ScopeMask,
 }
 
 pub(super) fn roll_up_passes(
@@ -280,23 +286,21 @@ pub(super) fn roll_up_passes(
 ) -> Option<RollupResult> {
     // Track which scopes actually launched GPU passes vs remained empty, so empty
     // scopes under PassBoundary do not falsely invalidate parent exclusive_ns().
-    let mut had_pass_mask = 0u128;
-    let mut failed_pass_mask = 0u128;
+    let mut had_pass_mask = ScopeMask::default();
+    let mut failed_pass_mask = ScopeMask::default();
     let mut raw_valid: Vec<(Option<u16>, u64, u64)> = Vec::with_capacity(samples.len());
     for sample in samples {
-        let bit = sample.scope.map_or(0, |i| 1u128 << i);
-        had_pass_mask |= bit;
-        let i = 2 * sample.pass_index as usize;
-        let Some((start, end)) = timestamp(data, i).zip(timestamp(data, i + 1)) else {
-            failed_pass_mask |= bit;
-            continue;
-        };
-        let span = end.wrapping_sub(start);
-        if span >= WRAP_HALF {
-            failed_pass_mask |= bit;
-            continue;
+        if let Some(index) = sample.scope {
+            had_pass_mask.insert(index);
         }
-        raw_valid.push((sample.scope, start, end));
+        let i = 2 * sample.pass_index as usize;
+        if let Some((start, end)) = timestamp(data, i).zip(timestamp(data, i + 1))
+            && end.wrapping_sub(start) < WRAP_HALF
+        {
+            raw_valid.push((sample.scope, start, end));
+        } else if let Some(index) = sample.scope {
+            failed_pass_mask.insert(index);
+        }
     }
 
     // Metal does not reset counter samples. Compute all bounds in wrap-safe relative
@@ -319,7 +323,7 @@ pub(super) fn roll_up_passes(
                 for (scope, start, end) in raw_valid {
                     if start == 0 && end == 0 {
                         if let Some(i) = scope {
-                            failed_pass_mask |= 1u128 << i;
+                            failed_pass_mask.insert(i);
                         }
                         continue;
                     }
@@ -340,7 +344,7 @@ pub(super) fn roll_up_passes(
                     let end_off = end.wrapping_sub(ref_origin);
                     if start_off >= WRAP_HALF || end_off < start_off || end_off >= WRAP_HALF {
                         if let Some(i) = scope {
-                            failed_pass_mask |= 1u128 << i;
+                            failed_pass_mask.insert(i);
                         }
                         continue;
                     }
@@ -371,7 +375,7 @@ pub(super) fn roll_up_passes(
                     || end_off < start_off
                 {
                     if let Some(i) = scope {
-                        failed_pass_mask |= 1u128 << i;
+                        failed_pass_mask.insert(i);
                     }
                     continue;
                 }
@@ -405,13 +409,13 @@ pub(super) fn roll_up_passes(
     // Propagate pass presence, failure/drop incompleteness, and bounds bottom-up.
     let mut incomplete_scopes = failed_pass_mask;
     for idx in (0..scopes.len()).rev() {
-        let bit = 1u128 << idx;
+        let index = scopes[idx].index;
         if scopes[idx].dropped_children != 0 {
-            incomplete_scopes |= bit;
+            incomplete_scopes.insert(index);
             // In PassBoundary mode, a dropped pass in a child means its rolled-up interval
             // may omit work, so mark its parent incomplete too to protect exclusive_ns().
             if let Some(parent) = scopes[idx].parent {
-                incomplete_scopes |= 1u128 << parent;
+                incomplete_scopes.insert(parent);
             }
         }
         if let Some((start_off, end_off)) = bounds[idx] {
@@ -425,20 +429,18 @@ pub(super) fn roll_up_passes(
             }
         }
         if let Some(parent) = scopes[idx].parent {
-            let pbit = 1u128 << parent;
-            if had_pass_mask & bit != 0 {
-                had_pass_mask |= pbit;
+            if had_pass_mask.contains(index) {
+                had_pass_mask.insert(parent);
             }
-            if failed_pass_mask & bit != 0 {
-                incomplete_scopes |= pbit;
+            if failed_pass_mask.contains(index) {
+                incomplete_scopes.insert(parent);
             }
         }
     }
-    let mut empty_scopes = 0u128;
-    for (idx, scope) in scopes.iter().enumerate() {
-        let bit = 1u128 << idx;
-        if had_pass_mask & bit == 0 && scope.dropped_children == 0 {
-            empty_scopes |= bit;
+    let mut empty_scopes = ScopeMask::default();
+    for scope in scopes {
+        if !had_pass_mask.contains(scope.index) && scope.dropped_children == 0 {
+            empty_scopes.insert(scope.index);
         }
     }
     Some(RollupResult {

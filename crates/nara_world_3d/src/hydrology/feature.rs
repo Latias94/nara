@@ -114,6 +114,10 @@ impl HydrologyScope {
 }
 
 impl RenderFeature3d for HydrologyFeature3d {
+    fn name(&self) -> &'static str {
+        "world.hydrology"
+    }
+
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,

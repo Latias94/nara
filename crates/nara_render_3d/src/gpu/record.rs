@@ -401,7 +401,7 @@ impl Gpu3dPass {
                     index,
                     FeatureHook::Compute,
                 );
-                feature.compute(&mut gpu, &mut board)?;
+                gpu.record_scope(feature.name(), |gpu| feature.compute(gpu, &mut board))?;
             }
             if let Some(status) = self.gi.pending.get_mut(&view.id) {
                 status.contact_shadows_active = pass.has_write(Render3dShared::CONTACT_SHADOWS);

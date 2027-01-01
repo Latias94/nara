@@ -267,18 +267,19 @@ impl CloudGpu {
 
     pub(super) fn generate_weather(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) {
         self.initialization.run(gpu, |gpu| {
-            gpu.insert_debug_marker("world.clouds.weather");
-            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(NOISE_LABEL),
-                timestamp_writes: None,
+            gpu.record_scope("world.clouds.weather", |gpu| {
+                let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(NOISE_LABEL),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.generate);
+                pass.set_bind_group(0, &self.weather_bindings, &[]);
+                let [x, y, z] = dispatch::dispatch_workgroups_2d(
+                    [WEATHER_SIZE; 2],
+                    CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE,
+                );
+                pass.dispatch_workgroups(x, y, z);
             });
-            pass.set_pipeline(&self.generate);
-            pass.set_bind_group(0, &self.weather_bindings, &[]);
-            let [x, y, z] = dispatch::dispatch_workgroups_2d(
-                [WEATHER_SIZE; 2],
-                CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE,
-            );
-            pass.dispatch_workgroups(x, y, z);
         });
     }
 
@@ -337,18 +338,19 @@ impl CloudGpu {
             &self.shadow_uniform,
             uniform,
         )?;
-        gpu.insert_debug_marker("world.clouds.project_shadow");
-        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(crate::CLOUD_LIGHT_MASK.name),
-            timestamp_writes: None,
+        gpu.record_scope("world.clouds.project_shadow", |gpu| {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(crate::CLOUD_LIGHT_MASK.name),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(shadow);
+            pass.set_bind_group(0, &bindings.group, &[]);
+            let [x, y, z] = dispatch::dispatch_workgroups_2d(
+                [SHADOW_SIZE; 2],
+                CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE,
+            );
+            pass.dispatch_workgroups(x, y, z);
         });
-        pass.set_pipeline(shadow);
-        pass.set_bind_group(0, &bindings.group, &[]);
-        let [x, y, z] = dispatch::dispatch_workgroups_2d(
-            [SHADOW_SIZE; 2],
-            CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE,
-        );
-        pass.dispatch_workgroups(x, y, z);
         if self.shadow_bindings.len() == 8 {
             self.shadow_bindings.remove(0);
         }

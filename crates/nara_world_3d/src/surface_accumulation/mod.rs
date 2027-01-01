@@ -160,6 +160,10 @@ impl CoverageHistory {
 }
 
 impl RenderFeature3d for SurfaceAccumulationFeature3d {
+    fn name(&self) -> &'static str {
+        "world.surface_accumulation"
+    }
+
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,

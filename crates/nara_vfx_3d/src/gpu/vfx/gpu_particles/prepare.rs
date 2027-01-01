@@ -342,7 +342,12 @@ impl GpuParticles {
                 },
             )?;
             view_state.used = self.capture;
-            if simulate && collision.is_none() && view_state.collision_uniform.take().is_some() {
+            // A cut invalidates depth, but the live camera will need this uniform again.
+            if simulate
+                && collision.is_none()
+                && !self.collision.has_active_camera(emitter)
+                && view_state.collision_uniform.take().is_some()
+            {
                 view_state.bindings.clear();
             }
             if collision.is_some() && view_state.collision_uniform.is_none() {

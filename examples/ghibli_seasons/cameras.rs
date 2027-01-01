@@ -162,11 +162,12 @@ pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
         }
         if snap && !live_orbit {
             let shot = rig.shots[ctrl.active_shot as usize];
-            world
+            let mut brain = world
                 .get_mut::<CameraBrain>(camera)
-                .expect("showcase brain")
-                .blend_state_mut()
-                .queue_cut(shot, 0.0);
+                .expect("showcase brain");
+            if changed || brain.active() != Some(shot) {
+                brain.blend_state_mut().queue_cut(shot, 0.0);
+            }
             if changed {
                 world
                     .get_mut::<Camera>(camera)

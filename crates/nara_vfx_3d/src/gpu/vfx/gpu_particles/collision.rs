@@ -143,6 +143,14 @@ impl CollisionCameras {
         }
     }
 
+    pub fn has_active_camera(&self, emitter: &Emitter) -> bool {
+        emitter
+            .settings
+            .collision_camera
+            .and_then(|entity| self.0.get(&entity))
+            .is_some_and(|camera| emitter.layers.intersects(camera.identity.layers))
+    }
+
     pub fn previous<'a>(
         &self,
         depths: &'a CollisionDepths,
