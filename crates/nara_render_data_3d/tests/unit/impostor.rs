@@ -134,7 +134,7 @@ fn a5_fold_corners_survive_vector_filtering_with_zero_roughness() {
         })
         .collect();
     let mut data = vec![0; 8 * (64 + 16 + 4)];
-    mip::write_frame(c, 0, 0, cell, &mut vec![0; data.len()], &mut data);
+    mip::write_frame(c, 1, 0, 0, cell, &mut vec![0; data.len()], &mut data);
     for offset in [0, 64 * 8, 80 * 8] {
         assert!(decode_impostor_normal([data[offset], data[offset + 1]]).y < -0.99);
         assert_eq!(&data[offset + 2..offset + 4], &[77, 0]);
@@ -363,10 +363,119 @@ fn overhead_occlusion_and_tagged_transmission_survive_filtering_and_dilation() {
             for x in 0..side / 2 {
                 let i = 4 * ((side + y) * side + x);
                 assert_eq!(&leaf.bytes[i + 1..i + 4], &[255, 153, 204]);
-                assert_eq!(&bark.bytes[i + 1..i + 3], &[0, 0]);
+                assert_eq!(&bark.bytes[i + 1..i + 4], &[0, 0, 0]);
             }
         }
         let center = 4 * ((side + 3 * side / 4) * side + side / 4);
         assert!(leaf.bytes[center] < 255);
+    }
+}
+
+#[test]
+fn petal_cutouts_preserve_the_leaf_behind_them_and_filter_in_isolation() {
+    use nara_asset::model::MeshAuxVertex;
+    let card = |part_flags, thickness, z| {
+        quad(Vec3::Z * z, Vec3::X)
+            .with_aux(Some(vec![
+                MeshAuxVertex {
+                    part_flags,
+                    thickness,
+                    cluster_id: 0x3450_0000,
+                    ..Default::default()
+                };
+                4
+            ]))
+            .unwrap()
+    };
+    let leaf = card(2, 0.2, 0.);
+    let flower = card(4, 0.8, 0.1);
+    let atlas = bake_octahedral_impostor(
+        config(),
+        &[
+            ImpostorSubMesh {
+                base_color: Vec4::new(0., 1., 0., 1.),
+                ..ImpostorSubMesh::new(&leaf)
+            },
+            // A flower ignores both RGB and alpha from the shared leaf texture.
+            ImpostorSubMesh {
+                base_color: Vec4::ZERO,
+                alpha_mode: AlphaMode::Mask { cutoff: 0.42 },
+                ..ImpostorSubMesh::new(&flower)
+            },
+        ],
+    )
+    .unwrap();
+    for (level, (color, data)) in atlas
+        .base_color_alpha
+        .mips()
+        .zip(atlas.normal_depth_roughness.mips())
+        .enumerate()
+    {
+        let size = 32 >> level;
+        let stride = size * 4;
+        assert_eq!(color.extent.width as usize, stride);
+        let mut covered = [0; 2];
+        for y in size..2 * size {
+            for x in 0..size {
+                for (layer, transmission) in [204, 51].into_iter().enumerate() {
+                    let i = (y * stride + x + layer * 2 * size) * 4;
+                    let lighting = i + 2 * size * stride * 4;
+                    assert_eq!(
+                        &data.bytes[lighting + 1..lighting + 4],
+                        &[255, transmission, 0]
+                    );
+                    let rgb = &color.bytes[i..i + 3];
+                    if layer == 0 {
+                        assert_eq!(rgb, &[0, 255, 0]);
+                    } else {
+                        assert!(rgb[0] > 200 && rgb[0] == rgb[1] && rgb[1] == rgb[2]);
+                    }
+                    covered[layer] += usize::from(color.bytes[i + 3] >= 128);
+                }
+            }
+        }
+        if level == 0 {
+            assert!(
+                covered[1] > 20 && covered[1] < covered[0] / 3,
+                "{covered:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn upward_facing_rigid_surfaces_never_acquire_snow_receptivity() {
+    let mesh = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+        vec![0, 1, 2],
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    let atlas = bake_octahedral_impostor(
+        OctahedralImpostorBakeConfig {
+            grid_size: 3,
+            ..config()
+        },
+        &[ImpostorSubMesh::new(&mesh)],
+    )
+    .unwrap();
+    assert!(
+        atlas
+            .base_color_alpha
+            .pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] == 255)
+    );
+    for level in atlas.normal_depth_roughness.mips() {
+        let lighting = &level.bytes[level.bytes.len() / 2..];
+        assert!(
+            lighting
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[1..] == [0, 0, 0])
+        );
     }
 }

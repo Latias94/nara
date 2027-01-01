@@ -694,6 +694,7 @@ impl ProceduralTree3d {
         let parameters = TreePhenologyParameters::from(curve);
         bark.set_parameters(&parameters)?;
         canopy.set_parameters(&parameters)?;
+        impostor::runtime::set_phenology(world, instance.canopy, curve)?;
         world.entity_mut(instance.bark).insert(bark);
         world.entity_mut(instance.canopy).insert(canopy);
         Ok(())

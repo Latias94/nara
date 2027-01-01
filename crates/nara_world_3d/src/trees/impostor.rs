@@ -27,12 +27,96 @@ impl GeneratedTreeLods {
 }
 
 #[cfg(feature = "render")]
-mod runtime {
+pub(super) mod runtime {
     use super::*;
     use nara_asset::model::{CustomShaderBinding3d, CustomShaderTexture3d};
     use nara_pbr_shader::{OctahedralImpostorParameters, builtin_octahedral_impostor_material};
     use nara_render_3d::{MultiMeshDistanceLink, MultiMeshLodBounds};
     use nara_render_data_3d::{OctahedralImpostorFrameMode, build_impostor_billboard_mesh};
+
+    fn seasonal_material(
+        source: AssetId,
+        shader: AssetProductRef,
+        parameters: OctahedralImpostorParameters,
+        curve: PhenologyCurve,
+    ) -> Result<(AssetProductRef, Material3dAsset), TreeSpawnError> {
+        let product =
+            |name: &str| AssetProductRef::named(source, name).expect("named tree product");
+        let seasons = curve.seasons;
+        let leaves = seasons.map(|s| s.leaf_tint.extend(s.leaf_density));
+        let blossoms = seasons.map(|s| s.blossom_tint.extend(s.blossom_density));
+        let snow = Vec4::from_array(seasons.map(|s| s.snow_cap_weight));
+        // A single atlas may be shared by trees with different climate curves.
+        let curve = leaves
+            .into_iter()
+            .chain(blossoms)
+            .chain([snow])
+            .flat_map(|v| v.to_array())
+            .map(tree_product_bits)
+            .collect::<Vec<_>>();
+        let material_key = product(&format!("material/{curve:x?}"));
+        let binding = CustomShaderBinding3d {
+            shader,
+            parameters: parameters.parameters_with_foliage(leaves, blossoms, snow),
+            textures: ["albedo", "normal-depth"]
+                .into_iter()
+                .enumerate()
+                .map(|(slot, name)| CustomShaderTexture3d {
+                    slot: slot as u32,
+                    texture: nara_asset::TextureRef::Image(product(name).into()),
+                    sampler: SamplerDescriptor::LINEAR_CLAMP,
+                })
+                .collect(),
+            interface_digest: None,
+        };
+        let material = Material3dAsset::new(Material3dDescriptor {
+            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+            double_sided: true,
+            custom_shader: Some(Box::new(binding)),
+            ..Default::default()
+        })
+        .map_err(TreeGenerationError::from)?;
+        Ok((material_key, material))
+    }
+
+    pub(in crate::trees) fn set_phenology(
+        world: &mut World,
+        entity: Entity,
+        curve: PhenologyCurve,
+    ) -> Result<(), TreeSpawnError> {
+        use nara_render_3d::MultiMeshImpostorRevision;
+        let Some(revision) = world.get::<MultiMeshImpostorRevision>(entity) else {
+            return Ok(());
+        };
+        let invalid = TreeSpawnError::MissingDrawMaterial;
+        let source = world
+            .get::<MultiMesh3d>(entity)
+            .and_then(|batch| batch.lods.get(2))
+            .and_then(|lod| lod.mesh.product_ref())
+            .ok_or_else(|| invalid(entity))?
+            .source_id();
+        let binding = revision
+            .material
+            .descriptor()
+            .custom_shader
+            .as_deref()
+            .ok_or_else(|| invalid(entity))?;
+        let layout =
+            OctahedralImpostorParameters::from_binding(binding).ok_or_else(|| invalid(entity))?;
+        let (key, material) = seasonal_material(source, binding.shader, layout, curve)?;
+        let updated = MultiMeshImpostorRevision {
+            material: Arc::new(material.clone()),
+            ..revision.clone()
+        };
+        // Publish first. No component is changed if staging or validation fails.
+        let mut products = TreeProductBatch::new(world)?;
+        products.stage_missing(world, key, || material)?;
+        products.commit(world)?;
+        let mut draw = world.entity_mut(entity);
+        draw.get_mut::<MultiMesh3d>().expect("validated grove").lods[2].material = Some(key.into());
+        draw.insert(updated);
+        Ok(())
+    }
 
     impl PreparedTreeAssets<'_> {
         /// Bake once per prepared tree and reuse the same products across groves.
@@ -84,6 +168,10 @@ mod runtime {
                 .ok_or(ImpostorBakeError::InvalidSource)?;
             let config = atlas.manifest.config;
             let side = config.cell_size * config.grid_size;
+            let width = atlas.base_color_alpha.extent().width;
+            if width != side && width != 2 * side {
+                return Err(ImpostorBakeError::InvalidTexture.into());
+            }
             for (image, space, height) in [
                 (
                     &atlas.base_color_alpha,
@@ -96,7 +184,7 @@ mod runtime {
                     2 * side,
                 ),
             ] {
-                if image.extent() != nara_asset::image::ImageExtent::new(side, height)
+                if image.extent() != nara_asset::image::ImageExtent::new(width, height)
                     || image.mip_level_count() != config.mip_count()
                     || image.color_space() != space
                     || image.format() != ImageFormat::Rgba8
@@ -110,48 +198,18 @@ mod runtime {
                 .iter()
                 .chain(&self.lods.canopy)
                 .fold(mesh.bounds(), |all, m| all.union(m.bounds()));
-            let source = tree_product_source(&format!("impostor/v2/{:x?}", atlas.content_digest()));
+            let source = tree_product_source(&format!("impostor/v3/{:x?}", atlas.content_digest()));
             let product =
                 |name: &str| AssetProductRef::named(source, name).expect("named tree product");
-            let shader = AssetProductRef::primary(tree_product_source("shader/octahedral/v2"));
+            let shader = AssetProductRef::primary(tree_product_source("shader/octahedral/v3"));
             let parameters = OctahedralImpostorParameters {
                 grid_size: config.grid_size,
                 cell_size: config.cell_size,
                 gutter_px: config.gutter_px,
                 full_sphere: config.mode == OctahedralImpostorFrameMode::FullOctahedron,
             };
-            let seasons = self.lods.phenology().seasons;
-            let leaves = seasons.map(|s| s.leaf_tint.extend(s.leaf_density));
-            let snow = Vec4::from_array(seasons.map(|s| s.snow_cap_weight));
-            // A single atlas may be shared by trees with different climate curves.
-            let curve = leaves
-                .into_iter()
-                .chain([snow])
-                .flat_map(|v| v.to_array())
-                .map(f32::to_bits)
-                .collect::<Vec<_>>();
-            let material_key = product(&format!("material/{curve:x?}"));
-            let binding = CustomShaderBinding3d {
-                shader,
-                parameters: parameters.parameters_with_foliage(leaves, snow, 1.),
-                textures: ["albedo", "normal-depth"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(slot, name)| CustomShaderTexture3d {
-                        slot: slot as u32,
-                        texture: nara_asset::TextureRef::Image(product(name).into()),
-                        sampler: SamplerDescriptor::LINEAR_CLAMP,
-                    })
-                    .collect(),
-                interface_digest: None,
-            };
-            let material = Material3dAsset::new(Material3dDescriptor {
-                alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
-                double_sided: true,
-                custom_shader: Some(Box::new(binding)),
-                ..Default::default()
-            })
-            .map_err(TreeGenerationError::from)?;
+            let (material_key, material) =
+                seasonal_material(source, shader, parameters, *self.lods.phenology())?;
             let compiled = builtin_octahedral_impostor_material()?;
             let revision = nara_render_3d::MultiMeshImpostorRevision {
                 mesh: Arc::clone(mesh),

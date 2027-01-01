@@ -256,6 +256,7 @@ fn verify(
         assert_eq!(materials, [rule.material, rule.impostor_material]);
         for instance in batch.instances.as_slice() {
             assert_eq!(instance.custom.w, rule.wind.unscaled_height);
+            assert_eq!(instance.custom.y, rule.wind.sway);
             assert!((instance.transform.matrix3.x_axis.length() - 2.).abs() < 1e-5);
             actual.push((anchor + Vec3::from(instance.transform.translation)).to_array());
         }
@@ -274,6 +275,7 @@ fn verify(
             if key == baked.material {
                 let binding = loaded.descriptor().custom_shader.as_ref().unwrap();
                 assert_eq!(binding.shader, baked.shader);
+                assert!(!binding.parameters.contains_key("motion"));
                 let params = nara_pbr_shader::OctahedralImpostorParameters::from_binding(binding)
                     .expect("valid octahedral impostor shader binding");
                 assert_eq!(params.grid_size, baked.manifest.config.grid_size);
@@ -339,6 +341,7 @@ fn biome_cook_round_trip_is_deterministic_exclusive_and_fresh() {
             inside_water: Some(false),
             scale: ScalarRange3d { min: 2., max: 2. },
             wind: SpeciesWind3d {
+                sway: 0.45,
                 unscaled_height: 3.5,
                 ..Default::default()
             },
@@ -702,4 +705,100 @@ fn compressed_source_bakes_exact_cell_mips_and_hashes_nonvisual_inputs() {
             .unwrap()
             .bytes
     );
+}
+
+#[test]
+fn cooked_scatter_respects_cell_bits_and_only_enabled_transition_gaps() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        format!(
+            r#"[project]
+name='Carved'
+version='0.1.0'
+[delivery]
+scenes=['{}']
+"#,
+            id(1)
+        ),
+    )
+    .unwrap();
+    let mut importers = default_importers().unwrap();
+    register(root, &mut importers, products().0, 3);
+    // Five columns by two rows of cells. Bit 8 crosses the byte boundary.
+    write(
+        root,
+        2,
+        "ground.heightfield.ron",
+        "nara.heightfield",
+        "(version:1,size:(50.0,20.0),data:Grid(rows:3,columns:6,heights:[1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.,1.]))",
+    );
+    let run = |holes, first: bool, width, expected| {
+        let mut terrain = Terrain3dSource {
+            heightfield: Some(primary(2)),
+            ..Default::default()
+        };
+        terrain.settings.holes = holes;
+        let mut doc = SceneDocument::new(id(1).to_string().parse().unwrap());
+        let mut row = SceneEntity::new(id(10).to_string().parse().unwrap(), "Carved");
+        row.set(&terrain).unwrap();
+        row.set(&Transform::from_xyz(30., 0., 12.)).unwrap();
+        row.set(&BiomeScatter3d {
+            seed: 7,
+            species: vec![BiomeSpeciesRule3d {
+                mesh: Some(primary(3)),
+                material: AssetProductRef::named(id(3), "bark"),
+                lod1: first.then(|| AssetProductRef::named(id(3), "lod1").unwrap()),
+                lod2: AssetProductRef::named(id(3), "lod2"),
+                lod_distances: Some([10., 12., 13.]),
+                lod_transition_width: width,
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+        doc.entities.push(row);
+        write(
+            root,
+            1,
+            "grove.scene.ron",
+            "nara.scene",
+            &doc.to_ron_with(&builtin_subsystem_schemas().unwrap())
+                .unwrap(),
+        );
+        let report = cook(root, &importers);
+        let archive = NpakArchive::open(&report.archive).unwrap();
+        let data = archive.read_kind(id(1), NpakEntryKind::Scene).unwrap();
+        let scene = CookedScene::parse(&data).unwrap();
+        let mut registry = CookedRegistry::new();
+        registry
+            .register_builtins()
+            .unwrap()
+            .register::<Terrain3dSource>()
+            .unwrap()
+            .register::<MultiMesh3d>()
+            .unwrap();
+        let prepared = scene.prepare(&registry).unwrap();
+        let mut occupied = 0u16;
+        for row in prepared.rows() {
+            let Some(batch) = row.get::<MultiMesh3d>() else {
+                continue;
+            };
+            assert_eq!(batch.lod_transition_width, expected);
+            let anchor = row.get::<Transform>().unwrap().translation;
+            for instance in batch.instances.as_slice() {
+                let p = anchor + Vec3::from(instance.transform.translation);
+                let column = ((p.x - 5.) / 10.) as usize;
+                let row = ((p.z - 2.) / 10.) as usize;
+                occupied |= 1 << (row * 5 + column);
+            }
+        }
+        occupied
+    };
+    assert_eq!(run(vec![], true, None, 1.), 0x3ff);
+    assert_eq!(run(vec![2, 1], true, None, 1.), 0x3ff ^ 0x102);
+    assert_eq!(run(vec![2, 1], false, None, 4.), 0x3ff ^ 0x102);
+    assert_eq!(run(vec![], true, Some(1.75), 1.75), 0x3ff);
+    assert_eq!(run(vec![255, 3], true, None, 1.), 0);
 }

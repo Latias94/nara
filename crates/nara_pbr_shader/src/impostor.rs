@@ -44,15 +44,15 @@ impl OctahedralImpostorParameters {
     }
 
     pub fn parameters(self) -> std::collections::BTreeMap<String, CustomShaderParamValue3d> {
-        self.parameters_with_foliage([Vec4::ONE; 4], Vec4::ZERO, 0.)
+        self.parameters_with_foliage([Vec4::ONE; 4], [Vec4::ONE; 4], Vec4::ZERO)
     }
 
-    /// Seasonal linear leaf tints and densities, snow weights, and gain on per-instance sway.
+    /// Fragment-only seasonal linear tints, densities and snow weights.
     pub fn parameters_with_foliage(
         self,
         leaves: [Vec4; 4],
+        blossoms: [Vec4; 4],
         snow: Vec4,
-        sway_gain: f32,
     ) -> std::collections::BTreeMap<String, CustomShaderParamValue3d> {
         let layout = Vec4::new(
             self.grid_size as f32,
@@ -66,8 +66,11 @@ impl OctahedralImpostorParameters {
             ("leaf_summer", leaves[1]),
             ("leaf_autumn", leaves[2]),
             ("leaf_winter", leaves[3]),
+            ("blossom_spring", blossoms[0]),
+            ("blossom_summer", blossoms[1]),
+            ("blossom_autumn", blossoms[2]),
+            ("blossom_winter", blossoms[3]),
             ("snow", snow),
-            ("motion", Vec4::new(sway_gain, 0., 0., 0.)),
         ]
         .map(|(name, value)| {
             (
@@ -96,7 +99,7 @@ fn builtin_impostor_matches_cook_and_core_budget() {
         },
     )
     .unwrap();
-    assert!(shader.previous_parameters_binding().is_some());
+    assert_eq!(shader.previous_parameters_binding(), None);
     assert!(shader.view_resources().wind_field);
     assert!(shader.hooks().shadow_receiver_offset);
     assert!(shader.hooks().direct_light_custom);
@@ -110,4 +113,18 @@ fn builtin_impostor_matches_cook_and_core_budget() {
         .unwrap();
     assert_eq!(bytes, include_bytes!("impostor.nm3s"));
     builtin_octahedral_impostor_material().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cooked_impostor_motion_needs_no_parameter_replay() {
+    let asset = builtin_octahedral_impostor_material().unwrap();
+    let shader = asset.compiled();
+    assert_eq!(shader.previous_parameters_binding(), None);
+    assert!(shader.hooks().vertex_displace);
+    for cloud in [false, true] {
+        let source = shader.gpu_source(cloud);
+        assert!(source.contains("fn vertex_displace("));
+        assert!(source.contains("fn blended_color("));
+    }
 }
