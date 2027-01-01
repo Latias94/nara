@@ -31,8 +31,14 @@ fn reverb_zone_follows_listener_and_emitter_with_a_smoothed_send() {
 
     scene.move_to(scene.listener, -1.0);
     let entering = scene.probe();
+    let early = scene.probe();
+    scene.settle();
     let inside = scene.probe();
     assert!(inside > 0.001, "room tail peak {inside}");
+    assert!(
+        entering < early && early < inside * 0.25,
+        "{entering} -> {early} -> {inside}"
+    );
     assert!(
         entering > SILENCE && entering < inside * 0.25,
         "entering {entering}, settled {inside}"
@@ -46,6 +52,7 @@ fn reverb_zone_follows_listener_and_emitter_with_a_smoothed_send() {
     scene.move_to(scene.listener, -6.0);
     let exiting = scene.probe();
     assert!(exiting > midpoint * 0.75 && exiting <= midpoint * 1.01);
+    scene.settle();
     assert_silent(scene.probe());
     scene.move_to(scene.listener, -20.0);
     assert_silent(scene.probe());
@@ -392,7 +399,9 @@ impl MockScene {
     }
 
     fn settle(&mut self) {
-        self.app.step_fixed(BLOCK).unwrap();
+        // Zone release follows simulation time (120 ms). Advancing only the
+        // mock renderer settles the tap ramp but leaves the zone unchanged.
+        self.app.step_fixed(Duration::from_millis(125)).unwrap();
         self.mixer().advance_mock(Duration::from_millis(20));
     }
 

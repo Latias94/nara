@@ -116,3 +116,8 @@ pub(crate) fn reverb_builder(
         .stereo_width(f64::from(stereo_width))
         .mix(mix)
 }
+
+fn flush_frame(frame: Frame) -> Frame {
+    let flush = |x: f32| if x.abs() < 1e-24 { 0.0 } else { x };
+    Frame::new(flush(frame.left), flush(frame.right))
+}

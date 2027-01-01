@@ -218,7 +218,7 @@ struct Preparing {
     output: OutputIdentity,
     epoch: crate::AudioEpoch,
     generation: u64,
-    stream: std::sync::Mutex<PreparedStream>,
+    stream: crate::sync_cell::SyncCell<PreparedStream>,
 }
 struct Opening {
     task: super::cooperative::OpenTask<PreparedStream>,

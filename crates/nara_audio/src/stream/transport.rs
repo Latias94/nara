@@ -37,7 +37,7 @@ pub(super) struct StreamSoundHandle {
     pub(super) lease: std::sync::Weak<()>,
     commands: CommandWriters,
     shared: Arc<Shared>,
-    errors: std::sync::Mutex<rtrb::Consumer<AudioStreamError>>,
+    errors: crate::sync_cell::SyncCell<rtrb::Consumer<AudioStreamError>>,
     requested: u64,
     last_error: Option<AudioStreamError>,
 }
@@ -113,7 +113,7 @@ impl StreamSoundHandle {
     // Preserve the newest error across a seek racing a terminal failure. Only a
     // current-generation failure sentinel (or a worker panic) can publish Failed.
     fn collect_errors(&mut self) {
-        let errors = self.errors.get_mut().unwrap();
+        let errors = self.errors.get_mut();
         while let Ok(error) = errors.pop() {
             self.last_error = Some(error);
         }
@@ -141,9 +141,8 @@ pub(super) struct Shared {
 pub(super) struct DecodeErrors(pub(super) rtrb::Producer<AudioStreamError>);
 impl DecodeErrors {
     pub(super) fn stage(&mut self, error: AudioStreamError) {
-        self.0
-            .push(error)
-            .expect("one failure per decoder generation");
+        // Preserve the first reported failures even during panic recovery.
+        let _ = self.0.push(error);
     }
 }
 
@@ -315,7 +314,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
                 lease,
                 commands,
                 shared,
-                errors: std::sync::Mutex::new(errors),
+                errors: crate::sync_cell::SyncCell::new(errors),
                 requested: 0,
                 last_error: None,
             },
@@ -507,4 +506,13 @@ impl<W: SampleWindow> Drop for StreamSound<W> {
             self.set_phase(Phase::Ended(PlaybackState::Stopped));
         }
     }
+}
+
+#[test]
+fn full_error_ring_preserves_the_first_failure_during_panic_recovery() {
+    let (tx, mut rx) = rtrb::RingBuffer::new(1);
+    let mut errors = DecodeErrors(tx);
+    errors.stage(AudioStreamError::SourceChanged);
+    errors.stage(AudioStreamError::DecoderPanicked);
+    assert!(matches!(rx.pop(), Ok(AudioStreamError::SourceChanged)));
 }

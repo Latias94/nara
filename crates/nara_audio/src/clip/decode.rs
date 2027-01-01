@@ -127,7 +127,7 @@ pub(super) fn source(
     };
 
     let mut decoder = audio_decoder(params).map_err(symphonia_error)?;
-    let opus_start = (codec == AudioCodec::Opus).then_some(first_playable_timestamp);
+    let playable_start = (codec != AudioCodec::PcmWav).then_some(first_playable_timestamp);
     let channel_count = usize::from(channels);
     let mut samples = Vec::<f32>::new();
     let mut frame_count = 0_u64;
@@ -136,7 +136,7 @@ pub(super) fn source(
             return Err(decode_error("unexpected audio track"));
         }
         let (audio, playable) =
-            decode_packet(decoder.as_mut(), &packet, opus_start).map_err(symphonia_error)?;
+            decode_packet(decoder.as_mut(), &packet, playable_start).map_err(symphonia_error)?;
         if audio.spec().rate() != sample_rate || audio.num_planes() != channel_count {
             return Err(decode_error("audio format changed during decoding"));
         }

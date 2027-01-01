@@ -161,6 +161,8 @@ impl LookaheadLimiterBuilder {
             release_step: 1.0,
             envelope: 1.0,
             attack_sum: 0.0,
+            fresh_sum: 0.0,
+            fresh_count: 0,
             history: VecDeque::with_capacity(MAX_LOOKAHEAD_FRAMES + 1),
             peaks: VecDeque::with_capacity(MAX_LOOKAHEAD_FRAMES + 1),
             attack: VecDeque::with_capacity(MAX_LOOKAHEAD_FRAMES),
@@ -202,6 +204,8 @@ pub(crate) struct LookaheadLimiter {
     release_step: f64,
     envelope: f64,
     attack_sum: f64,
+    fresh_sum: f64,
+    fresh_count: usize,
     history: VecDeque<Frame>,
     peaks: VecDeque<Peak>,
     attack: VecDeque<f64>,
@@ -234,7 +238,15 @@ impl LookaheadLimiter {
             self.tap = DelayTap::new(delay);
         }
         self.delay_frames = delay;
-        self.attack_frames = attack;
+        if self.attack_frames != attack {
+            while self.attack.len() > attack {
+                self.attack.pop_front();
+            }
+            self.attack_sum = self.attack.iter().sum();
+            self.fresh_sum = 0.;
+            self.fresh_count = 0;
+            self.attack_frames = attack;
+        }
         self.ceiling = 10.0_f64.powf(f64::from(settings.ceiling_db) / 20.0);
         self.release_step = -(-1.0 / (f64::from(settings.release_ms) * samples_per_ms)).exp_m1();
     }
@@ -243,6 +255,8 @@ impl LookaheadLimiter {
         self.peaks.clear();
         self.attack.clear();
         self.attack_sum = 0.0;
+        self.fresh_sum = 0.;
+        self.fresh_count = 0;
         self.envelope = 1.0;
     }
 
@@ -266,11 +280,9 @@ impl LookaheadLimiter {
     fn track_peak(&mut self, magnitude: f32) -> f32 {
         let index = self.index;
         self.index = index.wrapping_add(1);
-        while self
-            .peaks
-            .front()
-            .is_some_and(|peak| index.wrapping_sub(peak.index) > self.delay_frames)
-        {
+        while self.peaks.front().is_some_and(|peak| {
+            index.wrapping_sub(peak.index) > self.tap.longest_active_delay().max(self.delay_frames)
+        }) {
             self.peaks.pop_front();
         }
         while self
@@ -289,6 +301,9 @@ impl LookaheadLimiter {
         let target = self.ceiling / peak.max(self.ceiling);
         self.envelope = target.min(self.envelope + self.release_step * (target - self.envelope));
 
+        if self.envelope.abs() < 1e-24 {
+            self.envelope = 0.;
+        }
         // Every detector window contributing to the attack average includes the delayed sample.
         // Instant reduction in the detector plus this moving average gives a finite attack.
         while self.attack.len() >= self.attack_frames {
@@ -296,6 +311,14 @@ impl LookaheadLimiter {
         }
         self.attack.push_back(self.envelope);
         self.attack_sum += self.envelope;
+        // Rebase once per complete window without an O(window) callback spike.
+        self.fresh_sum += self.envelope;
+        self.fresh_count += 1;
+        if self.fresh_count == self.attack_frames {
+            self.attack_sum = self.fresh_sum;
+            self.fresh_sum = 0.;
+            self.fresh_count = 0;
+        }
         let average = self.attack_sum / self.attack.len() as f64;
 
         // A latency or ceiling edit can leave older samples outside the new detector history.
@@ -339,7 +362,10 @@ impl Effect for LookaheadLimiter {
                 let sample = sanitize_frame(*frame);
                 let delayed = self.delayed_frame(sample);
                 let limited = self.limit_gain(sample, delayed);
-                let mix = self.mix.interpolated_value((index + 1) as f64 / len);
+                let mix = self
+                    .mix
+                    .interpolated_value((index + 1) as f64 / len)
+                    .clamp(0., 1.);
                 let gain = ((1.0 - mix) + mix * limited) as f32;
                 *frame = delayed * gain;
                 if mix == 1.0 {
@@ -369,6 +395,47 @@ mod tests {
     use kira::info::MockInfoBuilder;
 
     use super::*;
+
+    #[test]
+    fn shrink_keeps_old_peak_until_crossfade_and_rebases_attack() {
+        let settings = LookaheadLimiterSettings {
+            lookahead_ms: 10.,
+            attack_ms: 3.,
+            ..Default::default()
+        };
+        let (mut limiter, mut handle) = LookaheadLimiterBuilder::new(Some(settings)).processor();
+        limiter.init(48_000, 128);
+        let info = MockInfoBuilder::new().build();
+        let dt = 1. / 48000.;
+        limiter.process(&mut [Frame::ZERO; 500], dt, &info);
+        limiter.process(&mut [Frame::from_mono(4.)], dt, &info);
+        handle.set_settings(Some(LookaheadLimiterSettings {
+            lookahead_ms: 1.,
+            attack_ms: 0.5,
+            ..settings
+        }));
+        limiter.on_start_processing();
+        limiter.process(&mut [Frame::ZERO; 120], dt, &info);
+        assert_eq!(limiter.peaks.front().unwrap().magnitude, 4.);
+        assert_eq!(limiter.attack_sum, limiter.attack.iter().sum::<f64>());
+        limiter.process(&mut [Frame::ZERO; 9], dt, &info);
+        assert_eq!(limiter.peaks.front().unwrap().magnitude, 0.);
+    }
+
+    #[test]
+    fn each_complete_attack_window_discards_prior_roundoff() {
+        let (mut limiter, _) = LookaheadLimiterBuilder::new(Some(Default::default())).processor();
+        limiter.init(48000, 128);
+        let info = MockInfoBuilder::new().build();
+        let mut samples = vec![Frame::ZERO; limiter.attack_frames];
+        for n in 1..=64 {
+            for (index, sample) in samples.iter_mut().enumerate() {
+                *sample = Frame::from_mono(1. + ((index * n) % 73) as f32 / 7.);
+            }
+            limiter.process(&mut samples, 1. / 48000., &info);
+            assert_eq!(limiter.attack_sum, limiter.attack.iter().sum::<f64>());
+        }
+    }
 
     #[test]
     fn release_reaches_unity_at_192_khz() {

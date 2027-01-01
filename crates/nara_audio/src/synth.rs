@@ -200,7 +200,13 @@ impl PitchGlide {
     /// Holds the endpoints outside the ramp. Non-positive endpoints use linear interpolation.
     #[must_use]
     pub fn evaluate(&self, t: f32) -> f32 {
-        if self.duration_secs <= 0.0 || t >= self.duration_secs {
+        if self.start_hz.is_nan() || self.end_hz.is_nan() {
+            return 0.;
+        }
+        if t.is_nan() {
+            return self.start_hz;
+        }
+        if self.duration_secs.is_nan() || self.duration_secs <= 0.0 || t >= self.duration_secs {
             return self.end_hz;
         }
         if t <= 0.0 {

@@ -184,11 +184,7 @@ impl AudioStreamPlayback {
             let opening = self.opening.take().expect("completed open");
             self.start(player, mixer, opening.task.finish());
         } else if let Some(p) = self.preparing.take() {
-            let prepared = p
-                .stream
-                .into_inner()
-                .map_err(|_| AudioError::Stream(crate::AudioStreamError::DecoderPanicked));
-            self.start(player, mixer, prepared);
+            self.start(player, mixer, Ok(p.stream.into_inner()));
         }
     }
     #[cfg(not(target_family = "wasm"))]
@@ -237,7 +233,7 @@ impl AudioStreamPlayback {
                 generation: self.generation,
                 output: mixer.output_identity(),
                 epoch: mixer.audio_epoch(),
-                stream: std::sync::Mutex::new(p),
+                stream: crate::sync_cell::SyncCell::new(p),
             });
             self.state = PlaybackState::WaitingForClip;
             Ok(None)

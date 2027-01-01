@@ -97,7 +97,7 @@ impl MusicDirector {
             def,
         });
         let (sender, receiver) = handoff();
-        deck.readers.as_mut().unwrap().get_mut().unwrap().streams = Some(receiver);
+        deck.readers.as_mut().unwrap().get_mut().streams = Some(receiver);
         deck.director = Some(live.clone());
         Ok(Self {
             deck,
@@ -408,7 +408,6 @@ fn taken_stream_survives_cancel_or_rearm_until_render_ack() {
                 .as_mut()
                 .unwrap()
                 .get_mut()
-                .unwrap()
                 .streams
                 .take()
                 .unwrap();
@@ -494,7 +493,7 @@ mod regressions {
         let (mut d, clips) = setup();
         let live = d.live.clone();
         let gate = live.after_claim.get_or_init(|| std::sync::Barrier::new(2));
-        let readers = d.deck.readers.take().unwrap().into_inner().unwrap();
+        let readers = d.deck.readers.take().unwrap().into_inner();
         let mut sound = MusicSound::new(&d.deck, readers, &clips, Default::default());
         d.request(1).unwrap();
         std::thread::scope(|scope| {

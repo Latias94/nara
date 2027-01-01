@@ -411,6 +411,7 @@ impl MusicWorker {
         if phase.saturating_sub(self.next)
             > (self.window.batches.buffer().capacity() * BATCH_FRAMES) as u64
         {
+            while self.errors.pop().is_ok() {}
             self.base = phase;
             self.next = phase;
             self.window.reset(ReadRange {

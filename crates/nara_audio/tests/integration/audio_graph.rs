@@ -570,3 +570,30 @@ fn profile_removal_restores_host_ceiling_and_delay() {
     assert_eq!(m.master_meter().limiter_delay_frames, 240);
     assert!(pcm[4798] > 0.7 && pcm.iter().all(|x| x.abs() <= 0.892));
 }
+
+#[cfg(feature = "authoring")]
+#[test]
+fn zero_weight_restores_authored_volume_and_volume_never_sets_mute() {
+    let mix = AudioMixAsset::from_ron(
+        r#"(version:1,snapshots:{"quiet":(buses:{"sfx":(volume:Some(0.0))})})"#,
+    )
+    .unwrap();
+    let mut mixer = AudioMixer::mock().unwrap();
+    mixer.apply_mix(&mix).unwrap();
+    for muted in [false, true] {
+        mixer.set_bus_muted(&AudioBusId::SFX, muted).unwrap();
+        for (weight, volume) in [(1., 0.), (0., 1.)] {
+            let layer = SnapshotLayer {
+                name: "quiet",
+                priority: 1,
+                weight,
+            };
+            mixer
+                .blend_snapshots(&mix, &[layer], Duration::ZERO)
+                .unwrap();
+            let settings = mixer.bus_settings(&AudioBusId::SFX).unwrap();
+            assert_eq!(settings.volume, volume);
+            assert_eq!(settings.muted, muted);
+        }
+    }
+}

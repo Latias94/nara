@@ -20,7 +20,7 @@ pub(super) struct Readers {
     pub(super) controls: Vec<CommandReader<Change>>,
 }
 
-type ReaderReturn = std::sync::Weak<std::sync::OnceLock<std::sync::Mutex<Readers>>>;
+type ReaderReturn = std::sync::Weak<std::sync::OnceLock<crate::sync_cell::SyncCell<Readers>>>;
 
 struct Stem {
     frames: Arc<[Frame]>,
@@ -146,7 +146,7 @@ impl Drop for MusicSound {
         if let Some(returned) = self.returned.upgrade()
             && let Some(readers) = self.readers.take()
         {
-            let _ = returned.set(std::sync::Mutex::new(readers));
+            let _ = returned.set(crate::sync_cell::SyncCell::new(readers));
         }
     }
 }
@@ -288,6 +288,9 @@ impl Sound for MusicSound {
             && self.rate != rate
             && rate > 0
         {
+            if let Some(stream) = &mut self.stream {
+                stream.on_rate_change();
+            }
             self.frame = scale(self.frame, self.rate, rate).unwrap_or(u64::MAX);
             self.entered = scale(self.entered, self.rate, rate).unwrap_or(u64::MAX);
             self.origin = scale(self.origin, self.rate, rate).unwrap_or(self.frame);

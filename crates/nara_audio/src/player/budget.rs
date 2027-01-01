@@ -261,6 +261,10 @@ impl AudioPlayback {
                 voice.stopping = true;
             }
         }
+        if voice.stopping {
+            voice.paused = self.state == PlaybackState::Paused;
+            voice.routed.pause_fade(voice.paused);
+        }
         Ok(())
     }
 }

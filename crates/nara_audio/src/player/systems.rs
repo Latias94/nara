@@ -186,8 +186,7 @@ impl AudioPlayerUpdate<'_, '_> {
             let velocity = velocity.or(estimated.as_ref());
             // Transient voices need the room impulse at onset. Their route changes
             // still pass through the renderer's ten millisecond ramp.
-            let reset =
-                !player.looping || playback.seek.is_some() || !self.blends.contains_key(&entity);
+            let reset = playback.transport.is_none() || !self.blends.contains_key(&entity);
             let delta = match player.clock_mode {
                 Gameplay => gameplay_delta,
                 Realtime => realtime_delta,
