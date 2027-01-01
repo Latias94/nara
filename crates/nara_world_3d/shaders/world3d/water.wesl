@@ -824,17 +824,27 @@ fn water_excluded(relative: vec3f) -> bool {
 }
 
 // A mirror ray clears the plane when 2 (N.V) (N.Up) >= Up.V. For small
-// slopes, ease N.V toward a floor of 0.6 Up.V with headroom for N.Up < 1.
-// The squared blend joins the unmodified normal with zero slope.
+// slopes at grazing angles, ease N.V toward a floor of 0.6 Up.V with headroom
+// for N.Up < 1; independently enforce a strict visible-hemisphere floor so
+// steep FFT/wake facets can never invert N.V <= 0 while overhead front-facing
+// facets keep their authored tilt unmodified.
 fn visible_water_normal(n: vec3f, up: vec3f, v: vec3f) -> vec3f {
     let up_ndv = max(dot(up, v), 0.0);
-    // Even steep FFT facets keep their authored tilt in top-down views.
+    let ndv = dot(n, v);
     let grazing = 1.0 - smoothstep(0.25, 0.75, up_ndv);
-    let deficit = up_ndv - dot(n, v);
+    let deficit = up_ndv - ndv;
     let margin = 0.2 * up_ndv;
-    if grazing == 0.0 || deficit <= margin { return n; }
-    let bend = 1.0 - margin / deficit;
-    return unit(mix(n, up, grazing * bend * bend), up);
+    var blend = 0.0;
+    if grazing > 0.0 && deficit > margin {
+        let ease = 1.0 - margin / deficit;
+        blend = grazing * ease * ease;
+    }
+    let floor_ndv = min(0.05, 0.2 * up_ndv);
+    if ndv < floor_ndv && deficit > 0.0 {
+        blend = max(blend, (floor_ndv - ndv) / deficit);
+    }
+    if blend <= 0.0 { return n; }
+    return unit(mix(n, up, clamp(blend, 0.0, 1.0)), up);
 }
 
 // Persistent surface state shared by lit water shading and the persistent-only reactive mask.
@@ -1145,7 +1155,8 @@ fn sample_water(input: WaterVertex) -> WaterSample {
     var reflected_ray = reflect(-v, n);
     let elevation = dot(reflected_ray, up);
     if elevation < 0.0 {
-        reflected_ray = unit(reflected_ray - elevation * up, up);
+        let horizon_fallback = unit(-v + dot(v, up) * up, up);
+        reflected_ray = unit(reflected_ray - elevation * up, horizon_fallback);
     }
     var planar_sample = vec4f(0.0);
     if surface.optical.w != 0.0 {

@@ -72,6 +72,16 @@ fn water_fragment_variants_take_both_footprints_before_divergence() {
                 }
             }
         }
+        let total_derivatives = caller
+            .expressions
+            .iter()
+            .filter(|(_, expr)| matches!(expr, Expression::Derivative { .. }))
+            .count();
+        assert_eq!(
+            total_derivatives,
+            axes.len(),
+            "{name}: derivatives must not appear after divergence in sample_water_waves"
+        );
         for axis in [DerivativeAxis::X, DerivativeAxis::Y] {
             assert_eq!(axes.iter().filter(|&&a| a == axis).count(), 2, "{name}");
         }
@@ -80,36 +90,64 @@ fn water_fragment_variants_take_both_footprints_before_divergence() {
 
 #[test]
 fn water_visible_slopes_preserve_overhead_views_and_grazing_transmission() {
-    for height in [0.04_f32, 0.05, 0.09, 0.15, 0.8, 1.0] {
+    for height in [0.0_f32, 0.04, 0.05, 0.09, 0.15, 0.4, 0.6, 0.75, 0.8, 1.0] {
         let v = Vec3::new(0.0, height, (1.0 - height * height).sqrt());
         let t = ((height - 0.25) / 0.5).clamp(0.0, 1.0);
         let grazing = 1.0 - t * t * (3.0 - 2.0 * t);
+        let floor_ndv = (0.2 * height).min(0.05);
         for slope in (-150..=150)
             .map(|step| step as f32 * 0.001)
-            .chain([-1.0, 1.0])
+            .chain([-3.0, -1.5, -1.2, -1.0, 1.0, 1.5, 3.0])
         {
             let n = Vec3::new(0.15, 1.0, slope).normalize();
-            let deficit = height - n.dot(v);
+            let ndv = n.dot(v);
+            let deficit = height - ndv;
             let margin = 0.2 * height;
-            let visible = if grazing > 0.0 && deficit > margin {
-                n.lerp(Vec3::Y, grazing * (1.0 - margin / deficit).powi(2))
-                    .normalize()
+            let mut blend = if grazing > 0.0 && deficit > margin {
+                grazing * (1.0 - margin / deficit).powi(2)
+            } else {
+                0.0
+            };
+            if ndv < floor_ndv && deficit > 0.0 {
+                blend = blend.max((floor_ndv - ndv) / deficit);
+            }
+            let visible = if blend > 0.0 {
+                n.lerp(Vec3::Y, blend.clamp(0.0, 1.0)).normalize()
             } else {
                 n
             };
-            if height >= 0.75 || n.dot(v) >= height {
+            if height >= 0.75 && ndv >= floor_ndv {
                 assert_eq!(visible, n);
             }
+            if height > 0.0 {
+                assert!(
+                    visible.dot(v) >= floor_ndv - 1e-6,
+                    "height={height} slope={slope} visible.v={}",
+                    visible.dot(v)
+                );
+            }
             if height <= 0.25 {
-                assert!(visible.dot(v) >= 0.6 * height);
+                assert!(visible.dot(v) >= 0.6 * height - 1e-6);
             }
             let mut ray = (-v).reflect(visible);
-            if ray.y < 0.0 {
-                ray = (ray - ray.y * Vec3::Y).normalize_or(Vec3::Y);
+            let clamped = ray.y < 0.0;
+            if clamped {
+                let horizon_fallback = (-v + height * Vec3::Y).normalize_or(Vec3::Y);
+                ray = (ray - ray.y * Vec3::Y).normalize_or(horizon_fallback);
+                assert!(
+                    ray.y.abs() < 1e-5,
+                    "height={height} slope={slope} ray={ray:?}"
+                );
             }
-            assert!(ray.is_normalized() && ray.y >= 0.0);
+            assert!(ray.is_normalized() && ray.y >= -1e-6);
         }
     }
+    // Antipodal downward reflection (reflect(-v, n) == -up) must clamp to the horizon, not zenith.
+    let v = Vec3::new(0.0, 0.75, (1.0_f32 - 0.75 * 0.75).sqrt());
+    let horizon_fallback = (-v + v.y * Vec3::Y).normalize_or(Vec3::Y);
+    let ray = Vec3::NEG_Y;
+    let clamped = (ray - ray.y * Vec3::Y).normalize_or(horizon_fallback);
+    assert!(clamped.is_normalized() && clamped.y.abs() < 1e-6);
 }
 
 #[test]
