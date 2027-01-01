@@ -4194,12 +4194,8 @@ fn p1_02_unified_full_scene_dfs_model_skin_and_multi_skin_sharing_one_pclip() {
 
     // Check write_palette_from_buffer (afterpose flat FK) matches analytical 2-matrix palette!
     let mut afterpose_palette = Vec::new();
-    let mut buf_copy = app.world().get::<SkinPoseBuffer3d>(host).unwrap().clone();
-    assert!(skin.write_palette_from_buffer(
-        &mut buf_copy,
-        Affine3A::IDENTITY,
-        &mut afterpose_palette
-    ));
+    let buffer = app.world().get::<SkinPoseBuffer3d>(host).unwrap();
+    assert!(skin.write_palette_from_buffer(buffer, Affine3A::IDENTITY, &mut afterpose_palette));
     assert_eq!(afterpose_palette.len(), 2);
     for (idx, (actual, expected)) in afterpose_palette.iter().zip(&expected_palette).enumerate() {
         for col in 0..4 {
@@ -4211,7 +4207,7 @@ fn p1_02_unified_full_scene_dfs_model_skin_and_multi_skin_sharing_one_pclip() {
     }
 
     // Check write_palette_from_prepose (prepose mapped FK) matches analytical 2-matrix palette!
-    let prepose_locals: Vec<prepose::Transform> = buf_copy
+    let prepose_locals: Vec<prepose::Transform> = buffer
         .pose()
         .locals()
         .iter()
@@ -4385,16 +4381,8 @@ fn p1_02_unified_full_scene_dfs_model_skin_and_multi_skin_sharing_one_pclip() {
         .unwrap();
     let mut left_mats = Vec::new();
     let mut right_mats = Vec::new();
-    assert!(skin_left.write_palette_from_buffer(
-        &mut shared_buf,
-        Affine3A::IDENTITY,
-        &mut left_mats
-    ));
-    assert!(skin_right.write_palette_from_buffer(
-        &mut shared_buf,
-        Affine3A::IDENTITY,
-        &mut right_mats
-    ));
+    assert!(skin_left.write_palette_from_buffer(&shared_buf, Affine3A::IDENTITY, &mut left_mats));
+    assert!(skin_right.write_palette_from_buffer(&shared_buf, Affine3A::IDENTITY, &mut right_mats));
     assert_eq!(left_mats.len(), 2);
     assert_eq!(right_mats.len(), 2);
     // Both skins inherit Avatar's +3.0 Y translation from the single shared unified PCLIP!
@@ -5058,4 +5046,61 @@ fn rounded_skeletal_endpoint_reaches_last_pose_scalar_and_root_frame() {
         w.get::<RootMotion3d>(e).unwrap().delta().translation,
         Vec3::X
     );
+}
+
+#[test]
+fn readonly_buffer_palette_matches_afterpose_bits_in_reordered_palette() {
+    let mut world = World::new();
+    let joints = [world.spawn_empty().id(), world.spawn_empty().id()];
+    let skeleton = SkeletonAsset::new(vec![
+        SkeletonJoint {
+            name: "tip".into(),
+            parent: Some(1),
+            local_transform: Affine3A::from_translation(Vec3::Y),
+            inverse_bind: Affine3A::from_translation(-Vec3::Y),
+        },
+        SkeletonJoint {
+            name: "root".into(),
+            parent: None,
+            local_transform: Affine3A::IDENTITY,
+            inverse_bind: Affine3A::IDENTITY,
+        },
+    ])
+    .unwrap();
+    let skin = MeshSkin3d::new(Arc::new(skeleton), joints).unwrap();
+    assert_eq!(skin.pose_owner(), None);
+    let mut buffer = SkinPoseBuffer3d::from_skin(&skin).unwrap();
+    buffer
+        .pose_mut()
+        .set_root(Affine3A::from_rotation_translation(
+            Quat::from_rotation_y(0.4),
+            Vec3::Z,
+        ));
+    buffer.pose_mut().mutate_locals_all(|locals| {
+        locals[0].scale = Vec3::new(1.5, 2.0, 0.5);
+        locals[1].rotation = Quat::from_rotation_x(-0.78);
+    });
+    buffer.clear_ecs_sync_joints();
+    let inverse = Affine3A::from_translation(Vec3::new(-0.2, 0.5, 0.9));
+    let mut reference = Vec::new();
+    let mut cached = buffer.pose().clone();
+    assert!(skin.write_palette_from_afterpose(&mut cached, inverse, &mut reference));
+    let mut compact = Vec::new();
+    let mut scratch = Vec::new();
+    let mut readonly = Vec::new();
+    assert!(skin.write_palette_from_buffer(&buffer, inverse, &mut compact));
+    assert!(skin.write_palette_from_buffer_readonly(&buffer, inverse, &mut scratch, &mut readonly));
+    let bits = |m: &Mat4| m.to_cols_array().map(f32::to_bits);
+    for palette in [&compact, &readonly] {
+        assert!(palette.iter().map(bits).eq(reference.iter().map(bits)));
+    }
+    assert_eq!(scratch, cached.models_if_synced().unwrap());
+    assert!(buffer.pose().models_if_synced().is_none());
+    assert!(skin.compute_world_transforms_into(
+        &buffer,
+        Affine3A::IDENTITY,
+        &mut scratch,
+        |_| panic!("pure buffer mode queried ECS")
+    ));
+    assert_eq!(scratch, cached.models_if_synced().unwrap());
 }

@@ -314,8 +314,17 @@ impl PreparedModel {
                 attachments,
             });
         }
-        let scene_pose_layout = shared_scene_skeleton
-            .map(|shared| Arc::new(CompiledSkinLayout::from_scene_skeleton_only(shared)));
+        let scene_pose_layout = shared_scene_skeleton.map(|shared| {
+            // A single skin gives palette-indexed sync a unique meaning. Multiple skins
+            // share only the scene DFS and retain their own per-mesh palette mappings.
+            let mut layouts = nodes
+                .iter()
+                .filter_map(|node| node.skin.as_ref()?.compiled_layout.as_ref());
+            match (layouts.next(), layouts.next()) {
+                (Some(layout), None) => Arc::clone(layout),
+                _ => Arc::new(CompiledSkinLayout::from_scene_skeleton_only(shared)),
+            }
+        });
         Ok(Self {
             source,
             nodes,
@@ -464,6 +473,17 @@ impl PreparedModel {
                     .id()
             })
             .collect();
+        let by_id: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .zip(&objects)
+            .map(|(node, &entity)| (node.id, entity))
+            .collect();
+        let animation_root = self
+            .animation_root
+            .and_then(|id| by_id.get(&id))
+            .copied()
+            .unwrap_or(root);
         // Bind all palettes before publishing any parent or primitive relationship.
         let skins = self
             .nodes
@@ -481,7 +501,8 @@ impl PreparedModel {
                                 })
                             })
                             .collect::<Result<Vec<_>, _>>()?;
-                        let skin = MeshSkin3d::new(Arc::clone(&prepared.skeleton), joints)?;
+                        let skin = MeshSkin3d::new(Arc::clone(&prepared.skeleton), joints)?
+                            .with_pose_owner(animation_root);
                         Ok::<_, ModelSceneError>(match &prepared.compiled_layout {
                             Some(layout) => skin.with_compiled_layout(Arc::clone(layout))?,
                             None => skin,
@@ -502,13 +523,11 @@ impl PreparedModel {
         let mut roots = Vec::new();
         let mut primitives = Vec::new();
         let mut propagated = Vec::new();
-        let mut by_id = BTreeMap::new();
         for ((node, &entity), skin) in self.nodes.into_iter().zip(&objects).zip(skins) {
             let parent = node.parent.map_or(root, |parent| objects[parent]);
             if parent == root {
                 roots.push(entity);
             }
-            by_id.insert(node.id, entity);
             let mut object = world.entity_mut(entity);
             object.insert(ChildOf(parent));
             if let Some(weights) = node.weights {
@@ -586,11 +605,6 @@ impl PreparedModel {
                 propagated.push(PropagatedEntity::attachment(child, propagated_layers));
             }
         }
-        let animation_root = self
-            .animation_root
-            .and_then(|id| by_id.get(&id))
-            .copied()
-            .unwrap_or(root);
         Ok(SpawnedModel {
             instance: ModelInstance3d::new(roots, objects, primitives, by_id, animation_root),
             animations: self.animations,
