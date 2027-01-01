@@ -11,7 +11,7 @@ use nara_scene::spatial::{
 };
 
 use super::{Camera, PreparedFlatViews};
-use crate::inclusive_query::InclusiveQuery;
+use nara_ecs::InclusiveQuery;
 
 pub(crate) fn is_disabled(world: &World, node: nara_ecs::bevy_ecs::world::EntityRef<'_>) -> bool {
     world

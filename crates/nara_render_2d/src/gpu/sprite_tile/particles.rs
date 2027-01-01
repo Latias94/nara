@@ -300,7 +300,24 @@ fn prepare_emitters(
         }
     }
     startup.retain(|_, slot| slot.generation.strong_count() != 0);
-    if devices.is_empty() {
+    // Keep the startup backlog until at least one live device accepts this frame.
+    // A lost owner can remain registered until the next device handoff.
+    let mut prepared = false;
+    for owner in devices.iter().filter_map(OwnerRef::upgrade) {
+        if let Ok(mut device) = owner.lock() {
+            prepared |= device.prepare(
+                &emitters,
+                &assets,
+                &orders,
+                startup,
+                (step, origin),
+                &bursts,
+            );
+        }
+    }
+    if prepared {
+        startup.clear();
+    } else {
         for (entity, settings, state, global, ..) in emitters.iter() {
             if settings.capacity() == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
                 startup.remove(&entity);
@@ -316,20 +333,6 @@ fn prepare_emitters(
                 );
             }
         }
-    } else {
-        for owner in devices.iter().filter_map(OwnerRef::upgrade) {
-            if let Ok(mut device) = owner.lock() {
-                device.prepare(
-                    &emitters,
-                    &assets,
-                    &orders,
-                    startup,
-                    (step, origin),
-                    &bursts,
-                );
-            }
-        }
-        startup.clear();
     }
 }
 
@@ -344,14 +347,14 @@ impl DeviceParticles {
         startup: &EmitterSlots<Playback>,
         (step, origin): (Option<VirtualTime>, u64),
         bursts: &HashMap<Entity, u32>,
-    ) {
+    ) -> bool {
         self.emitters.clear();
         self.error = None;
         self.skip = None;
         if self.gpu.is_lost() {
             self.residents.clear();
             self.shaders = None;
-            return;
+            return false;
         }
         for (&entity, staged) in startup {
             self.residents.entry(entity).or_insert_with(|| EmitterSlot {
@@ -480,6 +483,7 @@ impl DeviceParticles {
                 gpu: ready,
             });
         }
+        true
     }
 }
 

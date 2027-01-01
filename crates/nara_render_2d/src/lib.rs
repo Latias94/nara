@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Two-dimensional cameras, drawing, and optional runtime integration.
 //!
 //! The `runtime` feature enables camera extraction and plugins.
@@ -176,9 +178,6 @@ fn xy_has_area(affine: nara_core::Affine2) -> bool {
 fn projected_affine(global: &nara_scene::spatial::GlobalTransform) -> Option<nara_core::Affine2> {
     finite_xy_affine(global).filter(|&affine| xy_has_area(affine))
 }
-
-#[cfg(feature = "runtime")]
-mod inclusive_query;
 
 #[cfg(feature = "sprites")]
 fn register_resetting_state<T, R>(

@@ -383,7 +383,8 @@ mod hydration {
         for (entity, source, map, cache) in &mut occluders {
             if let Some(&source) = source.filter(|_| map) {
                 if let Some(mut cache) = cache {
-                    if cache.inset != source.inset || cache.corner_chamfer != source.corner_chamfer
+                    if cache.inset.to_bits() != source.inset.to_bits()
+                        || cache.corner_chamfer.to_bits() != source.corner_chamfer.to_bits()
                     {
                         cache.inset = source.inset;
                         cache.corner_chamfer = source.corner_chamfer;

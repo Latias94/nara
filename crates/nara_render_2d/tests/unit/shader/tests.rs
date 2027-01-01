@@ -299,3 +299,27 @@ fn builtin_entry_points_survive_lowering() {
         }
     }
 }
+
+#[test]
+fn radiance_compiles_with_a_defined_polar_angle_at_the_origin() {
+    use naga::{Expression, MathFunction};
+    let module = nara_shader_build::wgsl::parse_wgsl(super::builtin::GI_2D_RADIANCE()).unwrap();
+    let mut angles = 0;
+    for (_, function) in module.functions.iter() {
+        for (_, expr) in function.expressions.iter() {
+            if let Expression::Math {
+                fun: MathFunction::Atan2,
+                arg1: Some(y),
+                ..
+            } = expr
+            {
+                assert!(matches!(
+                    function.expressions[*y],
+                    Expression::Select { .. }
+                ));
+                angles += 1;
+            }
+        }
+    }
+    assert_eq!(angles, 1);
+}

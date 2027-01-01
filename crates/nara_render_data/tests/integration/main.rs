@@ -1,3 +1,5 @@
+#[cfg(feature = "runtime")]
+mod asset_links;
 mod camera_foundation;
 mod camera_presentation;
 mod ergonomics;

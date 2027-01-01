@@ -552,3 +552,62 @@ fn projected_quad_pixels_agree_with_picking() {
         nara_render_host::write_rgba8_png(path, WIDTH as u32, (SIDE * 2) as u32, &pixels).unwrap();
     }
 }
+
+#[test]
+fn projected_tiles_without_anchors_sort_by_transformed_centers() {
+    use crate::tilemap::{TileGridProjection2d::*, TileStaggerIndex::Odd};
+    for projection in [
+        IsometricDiamond,
+        HexPointy {
+            stagger_index: Odd,
+            hex_side_length: 4.,
+        },
+    ] {
+        let mut app = sprite_app();
+        let world = app.world_mut().unwrap();
+        world.spawn(camera(128.));
+        let mut map = Tilemap::new(Vec2::new(16., 8.)).with_projection(projection);
+        for x in [0, 1] {
+            map.set_cell(TileCoord::new(x, 0), TileCell::new(TileIndex(0)));
+        }
+        world.spawn((
+            map,
+            Transform::from_xy(-7., 11.)
+                .with_rotation_z(std::f32::consts::FRAC_PI_2)
+                .with_scale(Vec2::new(1.5, 0.5).extend(1.)),
+        ));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let sprites = app.world().resource::<ExtractedSprites>().as_slice();
+        assert_eq!(sprites.len(), 2);
+        let mut expected = sprites.iter().map(|s| s.world_center.y).collect::<Vec<_>>();
+        expected.sort_by(|a, b| b.total_cmp(a));
+        let queue = app.world().resource::<QueuedSpriteItems>().as_slice();
+        assert_eq!(
+            queue
+                .iter()
+                .map(|item| item.world_sort_y)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn unchanged_nan_sprite_size_reuses_chunk_geometry() {
+    let mut cache = super::super::tile_chunks::TileChunkCache::default();
+    let mut map = Tilemap::new(Vec2::ONE);
+    map.sprite_size = Some(Vec2::new(1., f32::NAN));
+    let mut capture = |map: &Tilemap| {
+        cache.capture(
+            Entity::PLACEHOLDER,
+            map,
+            nara_core::Affine2::IDENTITY,
+            None,
+            false,
+        )
+    };
+    let first = capture(&map);
+    assert!(Arc::ptr_eq(&first, &capture(&map)));
+    map.sprite_size = Some(Vec2::ONE);
+    assert!(!Arc::ptr_eq(&first, &capture(&map)));
+}

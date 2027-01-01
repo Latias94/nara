@@ -17,10 +17,11 @@ fn outline_at(mask: texture_2d<f32>, taps: array<vec2i, 8>, color: vec4f, colore
     var nearest_color = vec4f(0.0);
     for (var index = 0u; index < 8u; index += 1u) {
         let texel = textureLoad(mask, taps[index], 0);
-        let opacity = select(texel.r, texel.a, colored);
-        coverage[index] = sanitize_post_color(vec4f(vec3f(0.0), opacity), 0.0).a;
+        let safe = sanitize_post_color(texel, 0.0);
+        let opacity = select(saturate(safe.r), safe.a, colored);
+        coverage[index] = opacity;
         if colored && opacity > nearest_color.a {
-            nearest_color = texel;
+            nearest_color = safe;
         }
     }
     let tl = coverage[0];
