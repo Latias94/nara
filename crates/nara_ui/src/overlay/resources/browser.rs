@@ -124,6 +124,7 @@ fn pending_validation_completes_under_continuous_frame_rotation() {
     let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
     let snapshot = Arc::new(UiResources::default());
     let mut staged = Some(StagedResources {
+        reset_materials: true,
         snapshot: snapshot.clone(),
         targets: HashSet::from([target]),
         pipelines: Vec::new(),
@@ -185,6 +186,7 @@ impl SurfaceGpu {
     ) {
         let snapshot = Arc::new(UiResources::default());
         let mut staged = Some(StagedResources {
+            reset_materials: true,
             snapshot: snapshot.clone(),
             targets: HashSet::from([target]),
             pipelines: vec![],

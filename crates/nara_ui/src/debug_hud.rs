@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -27,10 +27,7 @@ use nara_input::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputSeatId, InputSet, InputWindowEvent,
     InputWindowId, KeyCode,
 };
-use nara_render_core::{
-    RenderTarget,
-    gpu::{DebugDrawLayers, RenderDiagnostics},
-};
+use nara_render_core::gpu::{DebugDrawLayers, RenderDiagnostics};
 use nara_window::WindowId;
 
 use crate::{
@@ -160,11 +157,14 @@ impl Plugin for UiDebugHudPlugin {
             .into(),
             ..Default::default()
         };
-        let bundle = FretBundle::from_fretb(FRETB, &Default::default()).map_err(setup_error)?;
-        let metrics = UiDocument::from_bundle_with_bindings(&bundle, "Metrics", bindings.clone())
-            .map_err(setup_error)?;
-        let inspector = UiDocument::from_bundle_with_bindings(&bundle, "Inspector", bindings)
-            .map_err(setup_error)?;
+        let program = crate::document::BundleProgram {
+            image: FretBundle::from_fretb(FRETB, &Default::default()).map_err(setup_error)?,
+            bindings: Arc::new(bindings),
+            internal_row_entries: Arc::default(),
+        };
+        program.validate_host_bindings().map_err(setup_error)?;
+        let metrics = Panel::new(program.clone(), "Metrics")?;
+        let inspector = Panel::new(program, "Inspector")?;
         app.init_resource::<RenderDiagnostics>()?
             .init_resource::<DebugDrawLayers>()?
             .init_resource::<DebugHudConfig>()?
@@ -204,8 +204,8 @@ impl Plugin for UiDebugHudPlugin {
                 }
             });
         app.world_mut()?.insert_non_send(DebugHud {
-            metrics: Panel::new(metrics),
-            inspector: Panel::new(inspector),
+            metrics,
+            inspector,
             modifiers: HashMap::new(),
             pointer: None,
             observed: None,
@@ -227,34 +227,52 @@ fn setup_error(error: impl std::fmt::Display) -> PluginError {
 }
 
 struct Panel {
+    program: crate::document::BundleProgram,
+    template: &'static str,
     mounted: Option<UiId>,
     closed: Option<UiDocument>,
 }
 
 impl Panel {
-    fn new(document: UiDocument) -> Self {
-        Self {
+    fn new(
+        program: crate::document::BundleProgram,
+        template: &'static str,
+    ) -> Result<Self, PluginError> {
+        let document = UiDocument::with_resources(program.clone(), template, Arc::default())
+            .map_err(setup_error)?;
+        Ok(Self {
+            program,
+            template,
             mounted: None,
             closed: Some(document),
-        }
+        })
     }
 
     fn toggle(&mut self, ui: &mut Ui) {
-        if let Some(id) = self.mounted.take() {
-            self.closed = ui.unmount(id).map(|mut document| {
-                document.dispatch(InputEvent::WindowFocus(false));
-                document.drain_actions();
-                document.drain_cues();
-                document
-            });
-        } else if let Some(document) = self.closed.take() {
-            self.mounted = Some(ui.mount(
-                document,
-                UiSurfaceMode::ScreenOverlay {
-                    target: RenderTarget::PrimaryWindow,
-                },
-            ));
+        if let Some(id) = self.mounted.take()
+            && let Some(mut document) = ui.unmount(id)
+        {
+            document.dispatch(InputEvent::WindowFocus(false));
+            document.drain_actions();
+            document.drain_cues();
+            self.closed = Some(document);
+            return;
         }
+        let document = match self.closed.take() {
+            Some(document) => document,
+            None => match UiDocument::with_resources(
+                self.program.clone(),
+                self.template,
+                Arc::default(),
+            ) {
+                Ok(document) => document,
+                Err(error) => {
+                    tracing::error!(template = self.template, %error, "could not reopen debug panel");
+                    return;
+                }
+            },
+        };
+        self.mounted = Some(ui.mount_overlay(document));
     }
 }
 
@@ -661,7 +679,7 @@ impl std::fmt::Debug for InspectionObserver {
 
 impl UiObserver for InspectionObserver {
     fn on_frame(&self, stats: CoreFrameStats) {
-        *self.counters.lock().unwrap_or_else(PoisonError::into_inner) = Some(stats.into());
+        *crate::world_hud::hud_cache(&self.counters) = Some(stats.into());
         if let Some(previous) = &self.previous {
             previous.on_frame(stats);
         }
@@ -711,11 +729,7 @@ impl InspectionObservation {
                 route.event, route.outcome, route.reason
             ));
         }
-        let counters = *self
-            .observer
-            .counters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let counters = *crate::world_hud::hud_cache(&self.observer.counters);
         (
             self.latest_route.as_deref().unwrap_or("Waiting for input"),
             counters,

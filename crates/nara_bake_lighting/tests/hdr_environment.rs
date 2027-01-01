@@ -4,17 +4,17 @@ use std::{fs, path::Path};
 
 use nara_asset::{
     AssetProductRef, ImportedBundle, NpakEntryKind,
-    image::{encode_rgb32f_hdr, encode_rgba32f_exr, f16_to_f32},
+    image::{ImageFormat, encode_rgb32f_hdr, encode_rgba32f_exr, f16_to_f32},
     model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
 };
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
 use nara_cook::{
-    delivery::{cook_project_with_importers, default_importers},
+    delivery::{DeliveryError, cook_project_with_importers, default_importers},
     process::ProjectTrust,
     schema::builtin_subsystem_schemas,
 };
 use nara_core::{AssetId, Color, EntityUuid, UVec3, Vec2, Vec3};
-use nara_reflect::PackedU32;
+use nara_reflect::{ComponentTypeId, PackedU32, Schema};
 use nara_render_data_3d::{
     AmbientCubeGrid3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource, LightmapAtlas3d,
     LightmapUvRect,
@@ -98,7 +98,7 @@ fn write_product(root: &Path, label: &str, id: u8, bytes: &[u8]) {
     .unwrap();
 }
 
-fn cook_with_hdr(root: &Path) {
+fn cook_with_hdr(root: &Path) -> Result<(), DeliveryError> {
     let mut importers = default_importers().unwrap();
     for (label, kind) in [
         ("mesh", NpakEntryKind::Mesh),
@@ -120,7 +120,7 @@ fn cook_with_hdr(root: &Path) {
             .unwrap();
     }
     cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
-        .unwrap();
+        .map(|_| ())
 }
 
 #[test]
@@ -217,8 +217,7 @@ fn asymmetric_hdr_and_exr_environments_bake_linear_radiance_above_one_without_ru
         .unwrap();
         scene.entities.push(grid);
 
-        // Also attach the HDR image as a LightCookie3d on a directional light with intensity 0
-        // to prove LightCookie3d still enforces LDR RGBA8 cleanly without panicking or misreading.
+        // Cook checks exact texture roles even on a zero-intensity light.
         let mut dummy_light = SceneEntity::new(entity(5), "CookieCheckLight");
         dummy_light
             .set(
@@ -252,7 +251,27 @@ fn asymmetric_hdr_and_exr_environments_bake_linear_radiance_above_one_without_ru
         )
         .unwrap();
 
-        cook_with_hdr(root);
+        let error = cook_with_hdr(root).unwrap_err();
+        assert!(
+            matches!(error.root_error(), DeliveryError::RequiresRgba8 {
+            reference, actual: ImageFormat::Rgba16Float,
+        } if *reference == primary(21)),
+            "{ext}: {error:?}"
+        );
+
+        // Keep the panorama on the camera. Only the cookie use is invalid.
+        scene
+            .entities
+            .last_mut()
+            .unwrap()
+            .components
+            .remove(&ComponentTypeId::new(LightCookie3d::COMPONENT_ID));
+        fs::write(
+            assets.join("hdr.scene.ron"),
+            scene.to_ron_with(&schemas).unwrap(),
+        )
+        .unwrap();
+        cook_with_hdr(root).unwrap();
         let report = bake_project_lighting(
             root,
             &BakeLightingOptions {

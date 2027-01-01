@@ -28,6 +28,8 @@ pub enum AiError {
     InvalidConfiguration,
     WorkerPanicked,
     SnapshotPoolExhausted,
+    /// A checkpoint lock was poisoned. Retire this runtime instead of retrying admission.
+    CheckpointPoisoned,
     /// Settle the retained prefix before retrying this tick.
     DeferredCapacity,
     FutureSettlement(Tick),
@@ -684,19 +686,15 @@ impl AiRuntime {
             None
         }
     }
-    pub(crate) fn check_deferred(&self, count: usize) -> Result<(), AiError> {
-        if count.saturating_add(self.reserved_deferred())
-            > self.deferred_limit.min(checkpoint::Deferred::LIMIT)
-        {
+    pub(crate) fn check_deferred_capacity(&self, count: usize) -> Result<(), AiError> {
+        if count > self.deferred_limit {
             return Err(AiError::DeferredCapacity);
         }
         Ok(())
     }
-    pub(crate) fn check_delivery(&self, agents: usize) -> Result<(), AiError> {
-        self.check_deferred(
-            self.pending_deferred_effects()
-                .saturating_add(agents.saturating_mul(self.deferred_channels)),
-        )
+    pub(crate) fn delivery_count(&self, agents: usize) -> usize {
+        self.pending_deferred_effects()
+            .saturating_add(agents.saturating_mul(self.deferred_channels))
     }
     pub(crate) fn admit_step(
         &self,
@@ -707,9 +705,6 @@ impl AiRuntime {
             .config()
             .max_agents
             .saturating_mul(self.deferred_channels);
-        if self.pending_deferred_effects().saturating_add(deferred) > self.deferred_limit {
-            return Err(AiError::DeferredCapacity);
-        }
         self.admit_fixed(reporter, deferred)
     }
     pub(crate) fn reserve_step(&mut self, agents: usize) -> Result<AiSnapshotLease, AiError> {

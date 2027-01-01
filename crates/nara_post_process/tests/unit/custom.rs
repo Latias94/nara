@@ -179,12 +179,41 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
         assert!(plan(&typed, &world, &view).is_some());
     }
     assert_eq!(typed.compiled.borrow().len(), 1);
+    // A binding panic poisons both the active invocation and the shared cache.
+    // Retry with the same view, shader, device and format, then reuse the repair.
+    let key = typed.key(&view, ShaderSource::Asset(shader), 0);
+    let program = |pass: &MaterialPass, key| {
+        pass.programs.borrow()[&key]
+            .active
+            .as_ref()
+            .unwrap()
+            .program
+            .clone()
+    };
+    let poisoned = program(&typed, key);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.gpu.lock().unwrap();
+            panic!("injected binding failure");
+        }))
+        .is_err()
+    );
+    typed.begin_planning();
+    assert!(typed.compiled.borrow().is_empty());
+    assert!(typed.programs.borrow().is_empty());
+    assert!(plan(&typed, &world, &view).is_some());
+    let fresh = program(&typed, key);
+    assert!(!Arc::ptr_eq(&poisoned, &fresh));
+    assert!(fresh.gpu.lock().unwrap().pipeline.is_some());
+    assert_eq!(typed.compiled.borrow().len(), 1);
     world.entity_mut(camera).remove::<AssetTint>();
     typed.begin_planning();
     assert!(plan(&typed, &world, &view).is_none());
     world.entity_mut(camera).insert(AssetTint(shader));
     view.id = RenderViewId::try_acquire().unwrap();
     assert!(plan(&typed, &world, &view).is_some());
+    let next_key = typed.key(&view, ShaderSource::Asset(shader), 0);
+    assert!(Arc::ptr_eq(&fresh, &program(&typed, next_key)));
     let changed = SHADER
         .replace("color: vec4f", "color: vec4u")
         .replace("* tint.color", "* vec4f(tint.color)");
@@ -276,14 +305,6 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
     assert_eq!(pass.compiled.borrow().len(), MAX_MATERIAL_PROGRAMS);
     let (first, edit, key) = cases[0];
     let (last, bad, fallback) = cases[MAX_MATERIAL_PROGRAMS - 1];
-    let program = |pass: &MaterialPass, key| {
-        pass.programs.borrow()[&key]
-            .active
-            .as_ref()
-            .unwrap()
-            .program
-            .clone()
-    };
     let saved_key = pass.programs.borrow()[&fallback]
         .active
         .as_ref()

@@ -61,10 +61,18 @@ impl Plugin for AiPlugin {
                     .before(FixedSimSet::GameplayIntent),
             )?
             .add_systems(CoreStage::FixedUpdate, fixed.in_set(AiSet))?;
-        app.on_fixed_commit(|world| release_pending(world.get_resource::<AiRuntime>()));
-        app.add_systems(nara_app::FrameCleanup, |rt: Option<Res<AiRuntime>>| {
-            release_pending(rt.as_deref())
-        })?;
+        app.on_fixed_commit(|world| {
+            release_pending(
+                world.get_resource::<AiRuntime>(),
+                world.resource::<nara_app::RuntimeFaultReporter>(),
+            )
+        });
+        app.add_systems(
+            nara_app::FrameCleanup,
+            |rt: Option<Res<AiRuntime>>, reporter: Res<nara_app::RuntimeFaultReporter>| {
+                release_pending(rt.as_deref(), &reporter)
+            },
+        )?;
         #[cfg(feature = "cooked")]
         if app.world().contains_resource::<nara_asset::AssetServer>() {
             nara_asset::AssetAppExt::register_asset_loader(app, AiBundleLoader::default())?;
@@ -79,10 +87,20 @@ impl Plugin for AiPlugin {
         // Run after build-time gates. Repeated probes for the same tick share one permit.
         app.add_fixed_tick_gate(|world| {
             world.get_resource::<AiRuntime>().is_none_or(|rt| {
-                rt.fault().is_some()
-                    || rt
-                        .admit_step(world.resource::<nara_app::RuntimeFaultReporter>())
-                        .is_ok()
+                let reporter = world.resource::<nara_app::RuntimeFaultReporter>();
+                let admission = rt.pool.check_health().and_then(|()| {
+                    if rt.fault().is_some() {
+                        return Ok(());
+                    }
+                    rt.admit_step(reporter)
+                });
+                match admission {
+                    Err(AiError::CheckpointPoisoned) => {
+                        report_checkpoint_fault(reporter);
+                        false
+                    }
+                    result => result.is_ok(),
+                }
             })
         });
         #[cfg(feature = "debug-draw")]
@@ -94,9 +112,17 @@ impl Plugin for AiPlugin {
         Ok(())
     }
 }
-fn release_pending(rt: Option<&AiRuntime>) {
-    if let Some(rt) = rt {
-        rt.take_fixed();
+fn report_checkpoint_fault(reporter: &nara_app::RuntimeFaultReporter) {
+    reporter.report(nara_app::RuntimeFault::engine(
+        nara_app::RuntimeFaultKind::System,
+        "nara.ai.checkpoint.poisoned",
+    ));
+}
+fn release_pending(rt: Option<&AiRuntime>, reporter: &nara_app::RuntimeFaultReporter) {
+    if let Some(rt) = rt
+        && rt.take_fixed().is_err()
+    {
+        report_checkpoint_fault(reporter);
     }
 }
 fn fixed(
@@ -122,7 +148,7 @@ fn fixed(
     );
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     let result = (|| {
-        let reserved = if let Some(permit) = rt.take_fixed() {
+        let reserved = if let Some(permit) = rt.take_fixed()? {
             rt.clear_ready_effects();
             rt.redeem_step(permit)?
         } else {

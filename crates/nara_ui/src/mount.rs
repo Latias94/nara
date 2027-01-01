@@ -152,7 +152,7 @@ impl UiMount {
             (binding.install)(app, self.id, &binding.prefix, self.preview)?;
         }
         let mut ui = app.world_mut()?.non_send_mut::<Ui>();
-        ui.mount_at(self.id, self.document, self.mode);
+        ui.mount_at(self.id, self.document, self.mode, None);
         ui.set_overlay_z_order(self.id, self.layer);
         ui.set_data_source(self.id, self.source);
         Ok(self.id)

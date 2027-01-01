@@ -22,10 +22,74 @@ const SHADER: &str = r"
 }
 ";
 
+fn renderer_replacement_releases_frame_registry_and_allows_reentry(
+    context: &nara_render_core::gpu::GpuContext,
+) {
+    let budget = crate::overlay::FretBudget::for_adapter(context.adapter());
+    let new_gpu = || SurfaceGpu::new(context, budget, Default::default()).unwrap();
+    let mut live = new_gpu();
+    let target = PassTargetKey::new(wgpu::TextureFormat::Bgra8UnormSrgb);
+    let id = frame_texture_id(0).unwrap();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/overlay_text.fretb"), "Hud").unwrap();
+    for _ in 0..2 {
+        let texture = context.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        // Only Fret owns the sentinel after registration. This also catches
+        // stale descriptors retained independently of Nara's frame ID cache.
+        let sentinel = Arc::new(());
+        let weak = Arc::downgrade(&sentinel);
+        let desc = ExternalTextureDesc::new(
+            texture.create_view(&Default::default()),
+            ColorTransfer::Linear,
+            AlphaMode::Premultiplied,
+            TextureSamplerDesc::LINEAR,
+        )
+        .with_owner(sentinel);
+        let mut tx = live.renderer.texture_transaction();
+        tx.stage(id, Some(desc)).unwrap();
+        tx.commit().unwrap();
+        live.resources.frames.push(FrameView {
+            key: (
+                context.epoch(),
+                nara_render_core::gpu::GpuAllocationId::UNTRACKED,
+            ),
+            id,
+            selected: true,
+        });
+        assert!(weak.upgrade().is_some());
+        let staged = StagedResources {
+            reset_materials: true,
+            snapshot: Arc::new(UiResources::default()),
+            targets: HashSet::from([target]),
+            pipelines: Vec::new(),
+            textures: Some(StagedTextures::default()),
+            renderer: Some(new_gpu().renderer),
+        };
+        live.publish_resources(&mut doc, Some(staged), None)
+            .unwrap();
+        assert!(live.resources.frames.is_empty());
+        assert!(weak.upgrade().is_none());
+    }
+}
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
     let context = ui_gpu();
+    renderer_replacement_releases_frame_registry_and_allows_reentry(&context);
     let device = context.device();
     let queue = context.queue();
     let mut gpu = SurfaceGpu::new(
@@ -84,6 +148,7 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
             bindings.insert(SECOND_IMAGE.into(), TextureId(2));
         }
         let mut staged = StagedResources {
+            reset_materials: true,
             renderer: None,
             snapshot: Arc::new(UiResources {
                 static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
@@ -421,6 +486,7 @@ impl SurfaceGpu {
             ..Default::default()
         });
         let mut staged = StagedResources {
+            reset_materials: true,
             snapshot: snapshot.clone(),
             targets: material_targets(&self.renderer, target),
             pipelines: Vec::new(),

@@ -476,8 +476,6 @@ impl RenderPass for FretOverlay {
                 .is_some_and(|surface| self.kind.owns(surface.mode))
         });
         for gpu in self.gpu.values_mut() {
-            // Submissions retain their own leases. Hidden surfaces may never bind again.
-            gpu.resources.release_frame_owners();
             gpu.prepared_targets = 0;
             gpu.density.begin_frame();
         }
@@ -486,9 +484,6 @@ impl RenderPass for FretOverlay {
     fn abort_frame(&mut self) {
         self.prepared_views.clear();
         *self.planned_views.get_mut() = Default::default();
-        for gpu in self.gpu.values() {
-            gpu.resources.release_frame_owners();
-        }
         self.recorded.clear();
         self.retire_unused_pass_states(None);
         let mut surfaces = self.surfaces.borrow_mut();

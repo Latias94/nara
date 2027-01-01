@@ -208,13 +208,14 @@ impl Draft<'_> {
         &mut self,
         interactions: Vec<(ActorKey, InteractableTemplateId)>,
     ) -> Result<(), GameplayError> {
-        for index in 0..self.output.hits.hits.len() {
-            let hit = &self.output.hits.hits[index];
+        let hits = std::mem::take(&mut self.output.hits);
+        for hit in &hits.hits {
             let key = hit.key;
-            for id in hit.effects.clone().iter() {
+            for id in hit.effects.iter() {
                 self.apply(key.attack.actor, key.target, id, 1)?;
             }
         }
+        self.output.hits = hits;
         for (actor, id) in interactions {
             let spec = self
                 .catalog

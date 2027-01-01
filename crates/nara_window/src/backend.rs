@@ -18,6 +18,8 @@ use thiserror::Error;
 use crate::{WindowEvent, WindowId, WindowImeClient, WindowImeState, WindowResolution};
 
 fn lock_operations(operations: &Mutex<()>) -> MutexGuard<'_, ()> {
+    // This is an exclusion fence with no payload. Keep teardown serialized
+    // after a panic. Admission checks the poison flag on the entry itself.
     operations
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -348,6 +350,7 @@ pub enum WindowTargetPhase {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowTargetFault {
+    RegistryPoisoned,
     ExternallyDestroyed,
 }
 
@@ -505,7 +508,7 @@ impl BackendWindowEntry {
     }
 
     fn lifecycle(&self, window: WindowId) -> WindowSurfaceLifecycle {
-        let state = if self.phase != WindowTargetPhase::Active {
+        let state = if self.phase != WindowTargetPhase::Active || self.operations.is_poisoned() {
             WindowSurfaceState::Closing
         } else if !self.native_available
             || (!self.binding_reserved
@@ -588,6 +591,27 @@ struct BackendWindowRegistry {
     suspensions: usize,
     entries: BTreeMap<WindowId, BackendWindowEntry>,
     events: Vec<WindowEvent>,
+}
+
+impl BackendWindowRegistry {
+    fn current_presentation(
+        &self,
+        window_id: WindowId,
+    ) -> Option<(&BackendWindowEntry, WindowPresentationStamp)> {
+        if self.suspensions != 0 {
+            return None;
+        }
+        let entry = self.entries.get(&window_id)?;
+        let presented = entry.presented.as_ref()?;
+        let current = entry.lifecycle(window_id);
+        (current.state == WindowSurfaceState::Ready
+            && current.stamp == presented.stamp.surface
+            && presented
+                .unavailable
+                .upgrade()
+                .is_some_and(|signal| !signal.load(Ordering::Acquire)))
+        .then_some((entry, presented.stamp))
+    }
 }
 
 /// Shared authority for provider ownership and renderer-acknowledged retirement.
@@ -682,9 +706,20 @@ impl BackendWindowHandles {
         Some(self.lock().entries.get(&window_id)?.operations.clone())
     }
     fn lock(&self) -> MutexGuard<'_, BackendWindowRegistry> {
-        self.registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.registry.lock().unwrap_or_else(|error| {
+            // Preserve lease and provider ownership for ordered teardown.
+            // No previously registered target may accept another frame.
+            let mut registry = error.into_inner();
+            for entry in registry.entries.values_mut() {
+                entry
+                    .fault
+                    .get_or_insert(WindowTargetFault::RegistryPoisoned);
+                entry.request_retirement();
+            }
+            registry.events.clear();
+            self.registry.clear_poison();
+            registry
+        })
     }
 
     /// Returns whether two handles share the same provider/surface ownership registry.
@@ -733,6 +768,7 @@ impl BackendWindowHandles {
         registry.suspensions == 0
             && registry.entries.get(&window_id).is_some_and(|entry| {
                 entry.phase == WindowTargetPhase::Active
+                    && !entry.operations.is_poisoned()
                     && entry.fault.is_none()
                     && entry.provider.is_some()
                     && entry.native_available
@@ -753,6 +789,7 @@ impl BackendWindowHandles {
         registry.suspensions == 0
             && registry.entries.get(&window_id).is_some_and(|entry| {
                 entry.phase == WindowTargetPhase::Active
+                    && !entry.operations.is_poisoned()
                     && entry.native_available
                     && !entry.surface_owned
                     && !entry.occluded
@@ -908,6 +945,9 @@ impl BackendWindowHandles {
         if entry.phase != WindowTargetPhase::Active {
             return Err(WindowTargetError::SurfaceActivationAfterRetirement { window_id });
         }
+        if entry.operations.is_poisoned() {
+            return Err(WindowTargetError::SurfaceUnavailable { window_id });
+        }
         if entry.provider.is_some() {
             return Err(WindowTargetError::SurfaceAlreadyActive { window_id });
         }
@@ -990,34 +1030,19 @@ impl BackendWindowHandles {
         stamp: WindowPresentationStamp,
     ) -> Result<bool, crate::LifecycleError> {
         let registry = self.lock();
-        let Some(entry) = registry.entries.get(&stamp.surface.window) else {
+        let Some((entry, current)) = registry.current_presentation(stamp.surface.window) else {
             return Ok(false);
         };
-        if !entry.owner.was_consumed(permit)
-            || !entry.presented.as_ref().is_some_and(|p| {
-                p.stamp == stamp
-                    && p.unavailable
-                        .upgrade()
-                        .is_some_and(|flag| !flag.load(Ordering::Acquire))
-            })
-        {
+        if current != stamp || !entry.owner.was_consumed(permit) {
             return Ok(false);
         }
         machine.confirm_native(permit, stamp)
     }
 
     pub fn current_presentation(&self, window_id: WindowId) -> Option<WindowPresentationStamp> {
-        let registry = self.lock();
-        let entry = registry.entries.get(&window_id)?;
-        let presented = entry.presented.as_ref()?;
-        let current = entry.lifecycle(window_id);
-        (current.state == WindowSurfaceState::Ready
-            && current.stamp == presented.stamp.surface
-            && presented
-                .unavailable
-                .upgrade()
-                .is_some_and(|signal| !signal.load(Ordering::Acquire)))
-        .then_some(presented.stamp)
+        self.lock()
+            .current_presentation(window_id)
+            .map(|(_, stamp)| stamp)
     }
 
     fn publish_presented(
@@ -1068,7 +1093,7 @@ impl BackendWindowHandles {
         if entry.phase != WindowTargetPhase::Active || entry.fault.is_some() {
             return Err(WindowTargetError::SurfaceActivationAfterRetirement { window_id });
         }
-        if !entry.native_available {
+        if !entry.native_available || entry.operations.is_poisoned() {
             return Err(WindowTargetError::SurfaceUnavailable { window_id });
         }
         if entry.surface_owned {
@@ -1296,6 +1321,8 @@ impl BackendWindowHandles {
         &self,
         window_ids: impl IntoIterator<Item = WindowId>,
     ) -> Result<bool, WindowTargetError> {
+        // Caller iteration (including Drop) may re-enter this registry.
+        let window_ids: Vec<_> = window_ids.into_iter().collect();
         let registry = self.lock();
         for window_id in window_ids {
             let entry = registry
@@ -1336,4 +1363,155 @@ impl BackendWindowHandles {
         }
         Ok(WindowTargetTransition::Applied)
     }
+}
+
+#[test]
+fn poisoned_native_locks_close_admission_but_preserve_lease_teardown() {
+    for registry in [true, false] {
+        let id = WindowId::PRIMARY;
+        let handles = BackendWindowHandles::default();
+        handles
+            .insert(id, crate::runtime::tests::provider())
+            .unwrap();
+        let (source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+        assert!(lease.can_acquire_frame());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if registry {
+                    let _guard = handles.lock();
+                    panic!("registry failure");
+                }
+                let _guard = lease.lock_operations();
+                panic!("native operation failure");
+            }))
+            .is_err()
+        );
+        assert!(!lease.can_acquire_frame());
+        assert!(!handles.is_surface_target_active(id));
+        if registry {
+            assert_eq!(
+                handles.snapshot(id).unwrap().fault,
+                Some(WindowTargetFault::RegistryPoisoned)
+            );
+        }
+        drop(source);
+        drop(lease);
+        assert!(!handles.snapshot(id).unwrap().surface_active);
+        assert!(handles.acquire_surface(id).is_err());
+    }
+}
+
+#[cfg(test)]
+fn poison_operations(lease: &WindowSurfaceLease) {
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _operation = lease.lock_operations();
+            panic!("native operation failure");
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn operations_poison_after_physical_handoff_blocks_lifecycle_confirmation() {
+    use crate::{LifecycleEvent, LifecycleStateMachine, WindowPlugin, sync_window_lifecycle};
+    let id = WindowId::PRIMARY;
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    let (_source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    let mut app = nara_app::App::new();
+    app.add_plugin(WindowPlugin::default()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(handles.clone());
+    sync_window_lifecycle(world, id).unwrap();
+    let machine = world.resource::<LifecycleStateMachine>();
+    let surface = lease.ready().unwrap().stamp;
+    let epoch = std::num::NonZeroU64::MIN;
+    machine
+        .record(LifecycleEvent::DeviceAvailable { epoch })
+        .unwrap();
+    machine
+        .record(LifecycleEvent::SurfaceBound { stamp: surface })
+        .unwrap();
+    let signal = Arc::new(AtomicBool::new(false));
+    let operation = lease.lock_operations();
+    let permit = lease.acquire_permit(surface, epoch).unwrap();
+    let stamp = WindowPresentationStamp {
+        surface,
+        gpu_epoch: epoch,
+        frame_index: 1,
+        presentation_sequence: permit.acquisition_serial().get(),
+        external_texture_revision: None,
+    };
+    let receipt = lease.consume_permit(permit, epoch, stamp).unwrap();
+    assert!(lease.confirm_presented(receipt, &signal));
+    drop(operation);
+    assert_eq!(handles.current_presentation(id), Some(stamp));
+    poison_operations(&lease);
+    assert_eq!(handles.current_presentation(id), None);
+    assert!(!handles.confirm_lifecycle(machine, permit, stamp).unwrap());
+    assert_eq!(machine.window(id).unwrap().last_presented, None);
+}
+
+#[test]
+fn poisoned_operations_reject_reattachment_without_side_effects() {
+    let id = WindowId::PRIMARY;
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    let (source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    poison_operations(&lease);
+    handles.detach_surface(id).unwrap();
+    drop((source, lease));
+    handles.take_surface_events();
+    let before = handles.surface_lifecycle(id).unwrap();
+    assert_eq!(
+        handles.reattach_surface(
+            id,
+            crate::runtime::tests::provider(),
+            WindowResolution::new(640, 480)
+        ),
+        Err(WindowTargetError::SurfaceUnavailable { window_id: id })
+    );
+    assert_eq!(handles.surface_lifecycle(id).unwrap(), before);
+    assert!(!handles.snapshot(id).unwrap().provider_present);
+    assert!(handles.take_surface_events().is_empty());
+}
+
+#[test]
+fn destruction_snapshot_allows_iterator_to_release_surface() {
+    let id = WindowId::PRIMARY;
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    let (source, _lease) = handles.acquire_surface(id).unwrap().into_parts();
+    let mut source = Some(source);
+    let ids = std::iter::once_with(|| {
+        assert!(handles.registry.try_lock().is_ok());
+        drop(source.take());
+        id
+    });
+    assert!(!handles.all_native_destroyed(ids).unwrap());
+    assert!(!handles.snapshot(id).unwrap().surface_active);
+}
+
+#[test]
+fn destruction_iterator_panic_leaves_registry_available() {
+    let id = WindowId::PRIMARY;
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handles.all_native_destroyed(std::iter::once_with(|| panic!("iterator failure")))
+        }))
+        .is_err()
+    );
+    assert!(handles.can_attach_surface(id));
+    assert_eq!(handles.snapshot(id).unwrap().fault, None);
 }

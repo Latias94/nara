@@ -75,7 +75,7 @@ fn runtime(workers: usize, capacity: usize, delivery: ActionDeliveryPolicy) -> A
     let cfg = KernelConfig::for_brain(&b, 64, 8);
     AiRuntime::new(b, cfg, workers, capacity).unwrap()
 }
-fn simple() -> AiRuntime {
+pub(crate) fn simple() -> AiRuntime {
     runtime(2, 8, ActionDeliveryPolicy::Continuous)
 }
 fn agent(id: u64) -> AiAgent {
@@ -2393,7 +2393,7 @@ fn skipped_or_faulted_fixed_step_returns_capacity_before_next_capture() {
             assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 0);
         }
         let rt = app.world().resource::<AiRuntime>();
-        assert!(rt.take_fixed().is_none());
+        assert!(rt.take_fixed().unwrap().is_none());
         drop(rt.check_step(1).unwrap());
     }
 }

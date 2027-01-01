@@ -61,7 +61,12 @@ pub const MAX_CATALOG_RECORDS: usize = 256;
 
 /// Unified collection element cap across an entire [`crate::NarrativeSnapshot`], strictly
 /// matching `nara_reflect::DEFAULT_MAX_POSTCARD_ELEMENTS` (`65_536`).
-pub const MAX_SNAPSHOT_COLLECTION_ELEMENTS: usize = nara_reflect::DEFAULT_MAX_POSTCARD_ELEMENTS;
+pub const MAX_SNAPSHOT_COLLECTION_ELEMENTS: usize = 65_536;
+
+// Pure data builds validate the same budget without pulling in the cooked codec.
+#[cfg(feature = "cooked")]
+const _: () =
+    assert!(MAX_SNAPSHOT_COLLECTION_ELEMENTS == nara_reflect::DEFAULT_MAX_POSTCARD_ELEMENTS);
 
 /// Default deterministic per-`step()` operation budget for [`crate::DialogueSession`].
 pub const DEFAULT_MAX_STEP_OPS: u32 = 256;

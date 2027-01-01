@@ -1,5 +1,5 @@
 #[cfg(feature = "wgpu")]
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -225,13 +225,96 @@ impl UiFlag {
 
 type SurfaceMap = BTreeMap<UiId, Surface>;
 #[derive(Default)]
-pub(crate) struct SurfaceStore(RwLock<SurfaceMap>);
+pub(crate) struct SurfaceStore {
+    mounts: RwLock<SurfaceMap>,
+    #[cfg(feature = "wgpu")]
+    retired_routes: std::sync::Mutex<BTreeSet<WindowId>>,
+}
 impl SurfaceStore {
+    #[cfg(feature = "wgpu")]
+    fn retired_routes(&self) -> std::sync::MutexGuard<'_, BTreeSet<WindowId>> {
+        self.retired_routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn drain_retired_routes(&self, detached: &mut BTreeSet<WindowId>) {
+        detached.append(&mut self.retired_routes());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _writer = self.borrow_mut();
+                panic!("injected document failure");
+            }))
+            .is_err()
+        );
+    }
+
     pub(crate) fn borrow(&self) -> RwLockReadGuard<'_, SurfaceMap> {
-        self.0.read().expect("UI surface lock poisoned")
+        loop {
+            match self.mounts.read() {
+                Ok(surfaces) => return surfaces,
+                Err(error) => drop(error),
+            }
+            // Release the poisoned read guard before requesting exclusive repair.
+            drop(self.borrow_mut());
+        }
     }
     pub(crate) fn borrow_mut(&self) -> RwLockWriteGuard<'_, SurfaceMap> {
-        self.0.write().expect("UI surface lock poisoned")
+        loop {
+            match self.mounts.write() {
+                Ok(surfaces) => return surfaces,
+                Err(error) => {
+                    // A writer may have unwound in arbitrary document code. No
+                    // partially updated input geometry can be served afterwards.
+                    let mut guard = error.into_inner();
+                    let retired = std::mem::take(&mut *guard);
+                    // Publish detached owners before another thread sees the empty map.
+                    // Routing consumes only window IDs, never retired documents.
+                    #[cfg(feature = "wgpu")]
+                    self.retired_routes().extend(
+                        retired
+                            .values()
+                            .filter_map(|s| s.route_owner.map(|(window, _)| window)),
+                    );
+                    self.mounts.clear_poison();
+                    drop(guard);
+                    tracing::error!(
+                        count = retired.len(),
+                        "UI surface store poisoned, retiring all mounts"
+                    );
+                    drop(retired);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn poisoned_surface_store_retires_partial_mounts_and_accepts_fresh_documents() {
+    let mut ui = Ui::default();
+    let doc = || {
+        UiDocument::from_fretb(
+            include_bytes!("../tests/fixtures/control_reload.fretb"),
+            "Hud",
+        )
+        .unwrap()
+    };
+    for read_first in [true, false] {
+        let id = ui.mount_overlay(doc());
+        ui.surfaces.poison();
+        if read_first {
+            assert!(ui.document(id).is_none());
+        } else {
+            assert!(ui.document_mut(id).is_none());
+        }
+        assert!(!ui.surfaces.mounts.is_poisoned());
+        let fresh = ui.mount_overlay(doc());
+        assert!(ui.unmount(fresh).is_some());
     }
 }
 
@@ -279,7 +362,7 @@ pub struct Ui {
     #[cfg(feature = "wgpu")]
     pub(crate) default_text_settings: crate::UiTextRenderSettings,
     #[cfg(feature = "wgpu")]
-    pub(crate) detached_routes: std::cell::RefCell<std::collections::BTreeSet<WindowId>>,
+    pub(crate) detached_routes: std::cell::RefCell<BTreeSet<WindowId>>,
     mount_order: u64,
     #[cfg(feature = "wgpu")]
     pub(crate) gpu_contract_changed: Arc<UiFlag>,
@@ -316,7 +399,7 @@ impl Ui {
     /// Mounting again preserves the document's font order and adds only missing fallbacks.
     pub fn mount(&mut self, document: UiDocument, mode: UiSurfaceMode) -> UiId {
         let id = UiId::allocate();
-        self.mount_at(id, document, mode);
+        self.mount_at(id, document, mode, None);
         id
     }
 
@@ -330,13 +413,19 @@ impl Ui {
         )
     }
 
-    pub(crate) fn mount_at(&mut self, id: UiId, document: UiDocument, mode: UiSurfaceMode) {
-        self.mount_surface(id, document, mode, SurfaceRole::Game);
+    pub(crate) fn mount_at(
+        &mut self,
+        id: UiId,
+        document: UiDocument,
+        mode: UiSurfaceMode,
+        asset: Option<crate::mounted_asset::MountedAsset>,
+    ) {
+        self.mount_surface(id, document, mode, SurfaceRole::Game, asset);
     }
 
     pub(crate) fn mount_world_hud(&mut self, document: UiDocument, mode: UiSurfaceMode) -> UiId {
         let id = UiId::allocate();
-        self.mount_surface(id, document, mode, SurfaceRole::WorldHud);
+        self.mount_surface(id, document, mode, SurfaceRole::WorldHud, None);
         id
     }
 
@@ -346,6 +435,7 @@ impl Ui {
         mut document: UiDocument,
         mode: UiSurfaceMode,
         role: SurfaceRole,
+        asset: Option<crate::mounted_asset::MountedAsset>,
     ) {
         for font in &self.fallback_fonts {
             document.register_font_face(font);
@@ -357,7 +447,7 @@ impl Ui {
             .scopes
             .clone_from(&self.active_scopes);
         self.mount_order = self.mount_order.wrapping_add(1);
-        self.surfaces.borrow_mut().insert(
+        let replaced = self.surfaces.borrow_mut().insert(
             id,
             Surface {
                 role,
@@ -401,7 +491,7 @@ impl Ui {
                 reclaim_glyph_atlas: false,
                 #[cfg(feature = "wgpu")]
                 prewarm_batch: None,
-                asset: None,
+                asset,
                 reload_error: None,
                 #[cfg(feature = "wgpu")]
                 pending_patch: None,
@@ -415,6 +505,7 @@ impl Ui {
                 ime_client: None,
             },
         );
+        drop(replaced);
     }
 
     pub fn unmount(&mut self, id: UiId) -> Option<UiDocument> {

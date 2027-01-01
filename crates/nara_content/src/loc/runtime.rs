@@ -187,7 +187,7 @@ impl Localization {
             .iter()
             .filter_map(|(&id, mount)| Some((id, mount, mount.catalog.as_ref()?)))
             .collect();
-        ordered.sort_by_key(|&(id, mount, _)| {
+        ordered.sort_unstable_by_key(|&(id, mount, _)| {
             (
                 Reverse(mount.priority),
                 mount.product_ref.is_none(),

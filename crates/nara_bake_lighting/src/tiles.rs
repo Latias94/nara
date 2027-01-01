@@ -2,19 +2,22 @@ use super::BakeError;
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
 };
 
 /// Only the caller polls the potentially non-Sync project cancellation callback.
-pub(super) fn run<I: ExactSizeIterator + Send>(
+pub(super) fn run<I: ExactSizeIterator>(
     tiles: I,
     threads: usize,
     stop: &dyn Fn() -> bool,
     render: impl Fn(usize, I::Item, &dyn Fn() -> bool) -> Result<(), BakeError> + Sync,
-) -> Result<(), BakeError> {
+) -> Result<(), BakeError>
+where
+    I::Item: Send,
+{
     let count = threads.clamp(1, 32).min(tiles.len());
     if count <= 1 {
         for (id, tile) in tiles.enumerate() {
@@ -27,16 +30,21 @@ pub(super) fn run<I: ExactSizeIterator + Send>(
         if stop() {
             return Err(BakeError::Interrupted);
         }
-        let queue = Mutex::new(tiles.enumerate());
+        // Scoped spawn publishes the disjoint output ranges. Only the index needs
+        // atomicity, so each slot has a single uncontended ownership transfer.
+        let next = AtomicUsize::new(0);
+        let slots: Vec<_> = tiles.map(|tile| Mutex::new(Some(tile))).collect();
         let cancelled = AtomicBool::new(false);
         let stopped = || cancelled.load(Ordering::Relaxed);
         thread::scope(|scope| {
             let (done, receiver) = std::sync::mpsc::channel();
             let worker = || -> Result<(), BakeError> {
                 while !stopped() {
-                    let Some((id, tile)) = queue.lock().unwrap().next() else {
+                    let id = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(slot) = slots.get(id) else {
                         break;
                     };
+                    let tile = slot.lock().unwrap().take().expect("unique tile index");
                     if stopped() {
                         break;
                     }
@@ -144,5 +152,21 @@ fn cancellation_is_polled_before_and_after_tiles() {
             },
         );
         assert!(matches!(result, Err(BakeError::Interrupted)));
+    }
+}
+
+#[test]
+fn scoped_claims_fill_disjoint_ranges_once_in_source_order() {
+    for threads in [0, 1, 2, 8, 32] {
+        let mut output = vec![0; 1027];
+        run(output.chunks_mut(5), threads, &|| false, |id, tile, _| {
+            for value in tile {
+                assert_eq!(*value, 0);
+                *value = id + 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(output.iter().enumerate().all(|(i, &v)| v == i / 5 + 1));
     }
 }

@@ -1501,3 +1501,23 @@ fn ron_authoring_rejects_unknown_fields_in_nested_types() {
         );
     }
 }
+
+#[test]
+fn prerequisite_cycle_excludes_blocked_quests() {
+    let catalog = sample_quest_catalog();
+    let quests = [("a", "b"), ("b", "c"), ("c", "b")]
+        .into_iter()
+        .map(|(id, prerequisite)| {
+            let mut quest = catalog.quests()[0].clone();
+            quest.quest_id = id.into();
+            quest.prerequisites = vec![prerequisite.into()];
+            quest
+        })
+        .collect();
+    assert_eq!(
+        QuestCatalogAsset::new("cycle", quests).unwrap_err(),
+        QuestValidationError::PrerequisiteCycle {
+            quest_id: "b".into()
+        }
+    );
+}

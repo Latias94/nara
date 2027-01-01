@@ -71,12 +71,18 @@ pub(super) struct MaintenanceWakeState {
 }
 
 impl MaintenanceWakeState {
+    fn status(&self) -> std::sync::MutexGuard<'_, WakeStatus> {
+        self.status.lock().unwrap_or_else(|error| {
+            // A panicking native send may have already enqueued the hint.
+            let mut status = error.into_inner();
+            *status = WakeStatus::Revoked;
+            status
+        })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn notify(&self, send: impl FnOnce() -> bool) -> bool {
-        let mut status = self
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut status = self.status();
         match *status {
             WakeStatus::Revoked => false,
             WakeStatus::Pending => true,
@@ -97,10 +103,7 @@ impl MaintenanceWakeState {
         // A web event proxy can invoke a consumer in the same JS turn. Publish the pending
         // hint before dispatch and release the lock before that consumer can acknowledge it.
         {
-            let mut status = self
-                .status
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut status = self.status();
             match *status {
                 WakeStatus::Revoked => return false,
                 WakeStatus::Pending => return true,
@@ -115,10 +118,7 @@ impl MaintenanceWakeState {
     }
 
     pub(super) fn acknowledge(&self) -> bool {
-        let mut status = self
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut status = self.status();
         if *status == WakeStatus::Pending {
             *status = WakeStatus::Idle;
             #[cfg(test)]
@@ -130,31 +130,30 @@ impl MaintenanceWakeState {
     }
 
     pub(super) fn revoke(&self) {
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = WakeStatus::Revoked;
+        *self.status() = WakeStatus::Revoked;
     }
 
     pub(super) fn is_live(&self) -> bool {
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            != WakeStatus::Revoked
+        *self.status() != WakeStatus::Revoked
     }
 
     #[cfg(test)]
     pub(super) fn is_pending(&self) -> bool {
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            == WakeStatus::Pending
+        *self.status() == WakeStatus::Pending
     }
 
     #[cfg(test)]
     pub(super) fn acknowledgements(&self) -> usize {
         self.acknowledgements.load(Ordering::SeqCst)
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn panic_during_dispatch_revokes_all_future_wakes() {
+    let state = MaintenanceWakeState::default();
+    assert!(std::panic::catch_unwind(|| state.notify(|| panic!("send failed"))).is_err());
+    assert!(!state.is_live());
+    assert!(!state.notify(|| panic!("must not retry")));
+    assert!(!state.acknowledge());
 }

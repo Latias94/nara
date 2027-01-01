@@ -261,17 +261,16 @@ impl ColorGrading {
         };
         let domain = lut.map_or(0.0, |lut| 1.0 + f32::from(lut.domain == LutDomain::Srgb));
         let frame = self.effect.frame;
-        let has_image = image.is_some();
         if !self.luts.contains_key(&key) {
             self.trim_luts(Self::MAX_CACHED_LUTS - 1);
         }
-        self.lut_use += 1;
+        self.lut_use = self.lut_use.saturating_add(1);
         let (resident, used) = self
             .luts
             .entry(key)
             .or_insert_with(|| (GradingLut::new(context, side), (0, 0)));
         *used = (frame, self.lut_use);
-        if let Some(image) = input.images[index].as_ref().filter(|_| has_image) {
+        if let Some(image) = image {
             resident.upload(context, image);
         }
         (resident.view.clone(), domain)

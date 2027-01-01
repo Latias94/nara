@@ -451,7 +451,7 @@ impl MaterialPass {
         if state.active.as_ref().is_some_and(|a| {
             a.key.1 != format
                 || !compatible(view.dimension(), a.scene_inputs)
-                || &a.program.device != device
+                || !a.program.reusable_on(device)
         }) {
             state.clear_shader();
         }
@@ -526,7 +526,7 @@ impl MaterialPass {
                 .filter(|a| a.key == key)
                 .map(|a| &a.program)
                 .or_else(|| compiled.get(&key).map(|entry| &entry.program))
-                .filter(|program| &program.device == device)
+                .filter(|program| program.reusable_on(device))
                 .cloned();
             // A pending validation belongs to its invocation. A failed or pending
             // edit cannot evict a published program, even at full capacity.
@@ -534,14 +534,10 @@ impl MaterialPass {
                 state.candidate = None;
                 program
             } else {
-                if state
-                    .candidate
-                    .as_ref()
-                    .is_none_or(|(k, gpu)| *k != key || &gpu.device != device)
-                {
-                    state.candidate = Some((key, CustomGpu::new(gpu, &shader, format)?));
-                }
-                let (_, mut candidate) = state.candidate.take().expect("candidate initialized");
+                let mut candidate = match state.candidate.take() {
+                    Some((k, pending)) if k == key && &pending.device == device => pending,
+                    _ => CustomGpu::new(gpu, &shader, format)?,
+                };
                 if !candidate.plan_pipeline(
                     device,
                     gpu.pipeline_cache(),
@@ -747,10 +743,16 @@ impl PostProcessPass for MaterialPass {
         self.errors.get_mut().clear();
         self.frame = self.frame.saturating_add(1);
         let programs = self.programs.get_mut();
-        self.compiled
-            .get_mut()
-            .retain(|_, p| self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES);
-        programs.retain(|_, p| self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES);
+        self.compiled.get_mut().retain(|_, p| {
+            self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES
+                && !p.program.gpu.is_poisoned()
+        });
+        programs.retain(|_, p| {
+            self.frame.saturating_sub(p.last_used) <= PIPELINE_GRACE_FRAMES
+                && p.active
+                    .as_ref()
+                    .is_none_or(|a| !a.program.gpu.is_poisoned())
+        });
         self.last_uniform
             .retain(|key, _| programs.contains_key(key));
     }
@@ -835,18 +837,15 @@ impl PostProcessPass for MaterialPass {
         let Some(active) = &state.active else {
             return Ok(());
         };
-        let mut gpu = active
-            .program
-            .gpu
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scene = scene::bindings(active.scene_inputs, context, pass)?;
         let expected_size = active
             .parameter_layout
             .as_ref()
             .map_or(0, |layout| layout.byte_size() as usize);
         if self.bytes.len() != expected_size {
-            return Ok(());
+            return Err(WgpuRenderError::InvalidTarget(
+                "fullscreen parameter size mismatch",
+            ));
         }
         let uniform = if self.bytes.is_empty() {
             None
@@ -857,16 +856,22 @@ impl PostProcessPass for MaterialPass {
                 &self.bytes,
             )?)
         };
+        let mut gpu = active
+            .program
+            .gpu
+            .lock()
+            .map_err(|_| WgpuRenderError::InvalidTarget("fullscreen program lock poisoned"))?;
         if gpu.bindings_frame != self.frame {
             gpu.bindings.begin_frame();
             gpu.bindings_frame = self.frame;
         }
         let group = gpu.bind_source(context, pass.read(0)?, scene, uniform)?;
-        let mut pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
-        let pipeline = gpu.pipeline.as_ref().ok_or(WgpuRenderError::InvalidTarget(
+        let pipeline = gpu.pipeline.clone().ok_or(WgpuRenderError::InvalidTarget(
             "unavailable fullscreen pipeline",
         ))?;
-        pass.set_pipeline(pipeline);
+        drop(gpu);
+        let mut pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
+        pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
@@ -955,6 +960,12 @@ struct CachedProgram {
 struct CompiledProgram {
     device: wgpu::Device,
     gpu: std::sync::Mutex<CustomGpu>,
+}
+
+impl CompiledProgram {
+    fn reusable_on(&self, device: &wgpu::Device) -> bool {
+        &self.device == device && !self.gpu.is_poisoned()
+    }
 }
 
 fn layouts_match(authored: &MaterialParameterLayout, provided: &MaterialParameterLayout) -> bool {

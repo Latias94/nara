@@ -330,6 +330,7 @@ pub struct LifecycleEnvelope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleError {
+    Poisoned,
     Capacity,
     SerialExhausted,
     InvalidPresentation,
@@ -338,6 +339,7 @@ pub enum LifecycleError {
 impl std::fmt::Display for LifecycleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Poisoned => "lifecycle authority poisoned",
             Self::Capacity => "lifecycle effect capacity exhausted",
             Self::SerialExhausted => "lifecycle serial exhausted",
             Self::InvalidPresentation => "invalid presentation identity",

@@ -199,12 +199,21 @@ pub(crate) fn plan_indexed(
     }
     let now = state.sim_tick;
     let mut plan = InteractionPlan {
-        next: state.interactions.clone(),
+        // Inside and hold rows are rebuilt from projections below. Only
+        // carry durable latches, unexpired cooldowns and one-shots forward.
+        next: InteractionState {
+            release_latches: state.interactions.release_latches.clone(),
+            cooldowns: state
+                .interactions
+                .cooldowns
+                .iter()
+                .filter_map(|(&key, &until)| (until > now).then_some((key, until)))
+                .collect(),
+            consumed_one_shots: state.interactions.consumed_one_shots.clone(),
+            ..Default::default()
+        },
         ..Default::default()
     };
-    plan.next.cooldowns.retain(|_, until| *until > now);
-    plan.next.previous_inside.clear();
-    plan.next.holds.clear();
     for (&actor, (projection, matches)) in &actors {
         let mut best: Option<Focus<'_>> = None;
         for &(target, candidate, spec) in matches {
