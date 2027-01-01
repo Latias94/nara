@@ -229,6 +229,18 @@ fn verify(
         assert_eq!(anchor.x.abs(), 32.);
         assert_eq!(anchor.z.abs(), 32.);
         assert!(world.get::<LodGroup3d>(entity).is_none());
+        assert_eq!(
+            batch
+                .lods
+                .iter()
+                .map(|l| l.min_distance)
+                .collect::<Vec<_>>(),
+            rule.lod_distances.unwrap_or([32., 64., 128.])
+        );
+        assert_eq!(
+            batch.lod_transition_width,
+            rule.lod_transition_width.unwrap_or(4.)
+        );
         let far = &batch.lods[2];
         let meshes = [
             batch.mesh.product_ref(),
@@ -375,6 +387,15 @@ fn biome_cook_round_trip_is_deterministic_exclusive_and_fresh() {
     let b = export("second", false);
     assert_eq!(fs::read(a.archive).unwrap(), fs::read(&b.archive).unwrap());
     assert_eq!(baseline, verify(&b.archive, &scatter, &river, &baked));
+    scatter.species[0].lod_distances = Some([12., 36., 72.]);
+    scatter.species[0].lod_transition_width = Some(0.);
+    scene(root, &scatter, &river);
+    let hard_cut = cook(root, &importers);
+    assert_eq!(
+        baseline,
+        verify(&hard_cut.archive, &scatter, &river, &baked)
+    );
+    scatter.species[0].lod_transition_width = Some(2.5);
     scatter.species[0].density = 0.65;
     scene(root, &scatter, &river);
     let changed = cook(root, &importers);

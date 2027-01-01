@@ -402,12 +402,11 @@ fn emit(
     let mut batch = MultiMesh3d::new(rule.mesh.expect("validated mesh"), instances);
     batch.material = rule.material.map(Into::into);
     batch.displacement_margin = (rule.wind.sway + rule.wind.flutter).max(0.0);
-    // Species v1 supplies products only. Use fixed world-metre cutoffs across all 4 rigid LODs,
-    // binding the impostor billboard and its per-LOD material directly on `MultiMesh3d.lods`.
+    let [middle, far, terminal] = rule.lod_distances.unwrap_or([32., 64., 128.]);
     for (mesh, material, min_distance) in [
-        (rule.lod1, None, 32.),
-        (rule.lod2, None, 64.),
-        (rule.impostor, rule.impostor_material, 128.),
+        (rule.lod1, None, middle),
+        (rule.lod2, None, far),
+        (rule.impostor, rule.impostor_material, terminal),
     ] {
         if let Some(mesh) = mesh {
             batch.lods.push(MultiMeshLod3d {
@@ -417,6 +416,9 @@ fn emit(
                 max_screen_fraction: None,
             });
         }
+    }
+    if !batch.lods.is_empty() {
+        batch.lod_transition_width = rule.lod_transition_width.unwrap_or(4.);
     }
     row.set(&batch).map_err(|e| asset.error(e))
 }

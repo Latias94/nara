@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 pub(super) struct Pixel {
     pub rgb: [u8; 3],
     pub data: [u8; 4],
+    pub lighting: [u8; 4],
     pub coverage: f32,
 }
 
@@ -15,6 +16,7 @@ fn filter(samples: [Pixel; 4]) -> Pixel {
     let mut total = 0.0;
     let mut rgb = Vec3::ZERO;
     let mut normal = Vec3::ZERO;
+    let mut lighting = Vec4::ZERO;
     let mut roughness = 0.0;
     let mut depth = 0.0;
     let mut nearest = 255.0_f32;
@@ -24,6 +26,7 @@ fn filter(samples: [Pixel; 4]) -> Pixel {
         if w == 0.0 {
             continue;
         }
+        lighting += Vec4::from_array(p.lighting.map(f32::from)) * w;
         let [r, g, b] = p.rgb;
         let c = Color::from_srgb_u8(r, g, b, 255);
         rgb += Vec3::new(c.r, c.g, c.b) * w;
@@ -47,6 +50,7 @@ fn filter(samples: [Pixel; 4]) -> Pixel {
     Pixel {
         rgb: [r, g, b],
         data: [u, v, z.floor() as u8, (roughness / total).round() as u8],
+        lighting: (lighting / total).to_array().map(|v| v.round() as u8),
         coverage,
     }
 }
@@ -105,7 +109,7 @@ fn corrected_alpha(cell: &[Pixel], size: usize) -> Vec<u8> {
     alpha
 }
 
-// Multi-source flood fill. Copy RGB and all four data lanes into the gutter,
+// Multi-source flood fill. Copy RGB and both data planes into the gutter,
 // never coverage. No address in this routine can reach an adjacent frame.
 fn dilate(cell: &mut [Pixel], size: usize) {
     let len = cell.len();
@@ -117,6 +121,7 @@ fn dilate(cell: &mut [Pixel], size: usize) {
                 seen[j] = true;
                 cell[j].rgb = cell[i].rgb;
                 cell[j].data = cell[i].data;
+                cell[j].lighting = cell[i].lighting;
                 queue.push_back(j);
             }
         };
@@ -155,7 +160,10 @@ pub(super) fn write_frame(
             let dest = offset + 4 * (y * stride + x);
             color[dest..dest + 3].copy_from_slice(&p.rgb);
             color[dest + 3] = alpha[i];
-            data[dest..dest + 4].copy_from_slice(&p.data);
+            let top = offset + dest;
+            let bottom = top + stride * stride * 4;
+            data[top..top + 4].copy_from_slice(&p.data);
+            data[bottom..bottom + 4].copy_from_slice(&p.lighting);
         }
         if size == 1 {
             break;

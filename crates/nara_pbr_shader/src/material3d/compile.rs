@@ -6,6 +6,7 @@ impl Material3dHooks {
         match name {
             "vertex_displace" => self.vertex_displace = true,
             "surface_override" => self.surface_override = true,
+            "shadow_receiver_offset" => self.shadow_receiver_offset = true,
             "shadow_coverage" => self.shadow_coverage = true,
             "direct_light_custom" => self.direct_light_custom = true,
             "indirect_light_custom" => self.indirect_light_custom = true,
@@ -18,6 +19,7 @@ impl Material3dHooks {
         match hook {
             Hook::Vertex => self.vertex_displace,
             Hook::Surface => self.surface_override,
+            Hook::ShadowReceiver => self.shadow_receiver_offset,
             Hook::ShadowCoverage => self.shadow_coverage,
             Hook::DirectLight => self.direct_light_custom,
             Hook::IndirectLight => self.indirect_light_custom,
@@ -45,6 +47,8 @@ impl Material3dHooks {
 /// pass cutout. Transmission-capable Full PBR shadows still evaluate the surface for metallic.
 /// UVs are raw mesh coordinates. `base_color_alpha` includes stock mapping, material and
 /// instance tint and enabled vertex colors. Resource access matches `surface_override`.
+/// Optional shadow_receiver_offset returns a world-axis offset in metres for CSM and local
+/// shadow lookups. It executes inside the light loop, so use the supplied UV gradients.
 /// `direct_light_custom` evaluates each contributing light in the lit tiers. Light kinds 0–3
 /// denote directional, point, spot, and area lights. Radiance includes attenuation and cookies.
 /// Shadow visibility is separate and stock contributions already include it. For an area light,
@@ -161,7 +165,8 @@ fn compile(
             return Err(ShaderCompileError::Interface);
         }
         // Preserve the stock sampling name across the switch to explicit POM gradients.
-        if name == "textureSample" || reserved.binary_search(&name).is_ok() {
+        let receiver = declaration == "fn" && name == Hook::ShadowReceiver.name();
+        if name == "textureSample" || (!receiver && reserved.binary_search(&name).is_ok()) {
             return Err(ShaderCompileError::ReservedName {
                 name: name.to_owned(),
                 location: authored_location(offset),
@@ -180,7 +185,7 @@ fn compile(
     write_shader(
         &mut count,
         authored,
-        base,
+        &base,
         layout,
         options.uses_scene_color && !options.supports_transmission(),
         hooks,
@@ -190,7 +195,7 @@ fn compile(
     write_shader(
         &mut source,
         authored,
-        base,
+        &base,
         layout,
         options.uses_scene_color && !options.supports_transmission(),
         hooks,
@@ -242,15 +247,17 @@ fn compile(
     if hooks == Material3dHooks::default() {
         return Err(ShaderCompileError::Invalid(
             "material must define at least one of vertex_displace, surface_override, \
-             shadow_coverage, direct_light_custom, indirect_light_custom, or lighting_custom"
+             shadow_coverage, shadow_receiver_offset, direct_light_custom, indirect_light_custom, or lighting_custom"
                 .to_owned(),
         ));
     }
     if options.tier == MaterialLayoutTier::UnlitCustom
-        && (hooks.direct_light_custom || hooks.indirect_light_custom)
+        && (hooks.shadow_receiver_offset
+            || hooks.direct_light_custom
+            || hooks.indirect_light_custom)
     {
         return Err(ShaderCompileError::Invalid(
-            "direct_light_custom and indirect_light_custom require a lit material tier".to_owned(),
+            "shadow_receiver_offset, direct_light_custom and indirect_light_custom require a lit material tier".to_owned(),
         ));
     }
     let (bindings, parameter_layout) = bindings::reflect(&module, base.len(), options, layout)?;
@@ -371,16 +378,18 @@ enum Hook {
     Vertex,
     Surface,
     ShadowCoverage,
+    ShadowReceiver,
     DirectLight,
     IndirectLight,
     Lighting,
 }
 
 impl Hook {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Vertex,
         Self::Surface,
         Self::ShadowCoverage,
+        Self::ShadowReceiver,
         Self::DirectLight,
         Self::IndirectLight,
         Self::Lighting,
@@ -391,6 +400,7 @@ impl Hook {
             Self::Vertex => "vertex_displace",
             Self::Surface => "surface_override",
             Self::ShadowCoverage => "shadow_coverage",
+            Self::ShadowReceiver => "shadow_receiver_offset",
             Self::DirectLight => "direct_light_custom",
             Self::IndirectLight => "indirect_light_custom",
             Self::Lighting => "lighting_custom",
@@ -401,6 +411,7 @@ impl Hook {
         let (input_name, output_name) = match self {
             Self::Vertex => ("VertexDisplaceInput", "VertexDisplacement"),
             Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
+            Self::ShadowReceiver => ("ShadowReceiverInput", "vec3f"),
             Self::ShadowCoverage => ("ShadowCoverageInput", "f32"),
             Self::DirectLight => ("DirectLightingInput", "DirectLightingOutput"),
             Self::IndirectLight => ("IndirectLightingInput", "IndirectLightingOutput"),
@@ -420,7 +431,7 @@ impl Hook {
                             module.types[result.ty].inner,
                             TypeInner::Scalar(Scalar::F32)
                         ),
-                        Self::Lighting => matches!(
+                        Self::ShadowReceiver | Self::Lighting => matches!(
                             module.types[result.ty].inner,
                             TypeInner::Vector {
                                 size: VectorSize::Tri,
@@ -463,7 +474,7 @@ impl Hook {
     const fn allows_binding(self, group: u32, binding: u32) -> bool {
         match self {
             Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4..=6) | (3, 0 | 1 | 4..)),
-            Self::Surface | Self::ShadowCoverage => matches!(
+            Self::Surface | Self::ShadowCoverage | Self::ShadowReceiver => matches!(
                 (group, binding),
                 (0, 0) | (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)
             ),

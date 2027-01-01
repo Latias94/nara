@@ -21,6 +21,8 @@ const VERSION: u32 = 1;
 const CLOUD: u8 = 1;
 const WIND: u8 = 2;
 const HISTORY: u8 = 4;
+// The primary hook byte is full. The second flags byte travels in the same interface digest.
+const SHADOW_RECEIVER: u8 = 8;
 const MAX_BYTES: usize = 1024 * 1024;
 const VERTEX: u8 = 1 << 0;
 const SURFACE: u8 = 1 << 1;
@@ -92,7 +94,7 @@ impl Shader3dAsset {
         }
         let source = shader
             .source
-            .strip_prefix(base)
+            .strip_prefix(base.as_ref())
             .ok_or(Shader3dAssetError::Metadata)?
             .as_bytes();
         writer.put_len_u32(source.len()).map_err(map_wire_err)?;
@@ -113,7 +115,8 @@ impl Shader3dAsset {
         let view = shader.view_resources;
         let flags = (u8::from(view.cloud_shadow) * CLOUD)
             | (u8::from(view.wind_field) * WIND)
-            | (u8::from(shader.previous_parameters_binding.is_some()) * HISTORY);
+            | (u8::from(shader.previous_parameters_binding.is_some()) * HISTORY)
+            | (u8::from(shader.hooks.shadow_receiver_offset) * SHADOW_RECEIVER);
         writer.put_u8(flags).map_err(map_wire_err)?;
         writer
             .put_bytes(blake3::hash(base.as_bytes()).as_bytes())
@@ -162,7 +165,8 @@ impl Shader3dAsset {
             _ => return Err(Error::Format),
         };
         let flags = input.byte()?;
-        let hooks = Material3dHooks {
+        let mut hooks = Material3dHooks {
+            shadow_receiver_offset: false,
             vertex_displace: flags & VERTEX != 0,
             surface_override: flags & SURFACE != 0,
             shadow_coverage: flags & SHADOW_COVERAGE != 0,
@@ -193,11 +197,14 @@ impl Shader3dAsset {
             bindings.push(read_binding(&mut input)?);
         }
         let view = input.byte()?;
+        hooks.shadow_receiver_offset = view & SHADOW_RECEIVER != 0;
         let base = options.shader_base(hooks);
-        if view & !(CLOUD | WIND | HISTORY) != 0
+        if view & !(CLOUD | WIND | HISTORY | SHADOW_RECEIVER) != 0
             || hooks == Material3dHooks::default()
             || (tier == MaterialLayoutTier::UnlitCustom
-                && (hooks.direct_light_custom || hooks.indirect_light_custom))
+                && (hooks.shadow_receiver_offset
+                    || hooks.direct_light_custom
+                    || hooks.indirect_light_custom))
             || input.read::<{ blake3::OUT_LEN }>()? != *blake3::hash(base.as_bytes()).as_bytes()
         {
             return Err(Error::Metadata);
@@ -236,7 +243,7 @@ impl Shader3dAsset {
         };
         let previous_parameters_binding =
             (view & HISTORY != 0).then(|| resource_layout.previous_slot());
-        let source = [base, suffix].concat();
+        let source = [base.as_ref(), suffix].concat();
         #[cfg(feature = "shader-reflect")]
         {
             let checked = compile_material_3d(authored, generated, options)?;

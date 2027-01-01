@@ -117,7 +117,7 @@ fn rejects_resigned_storage_sizes_and_unlit_cloud_without_reflection() {
     let old_base = shader.options.shader_base(shader.hooks);
     shader.options.tier = MaterialLayoutTier::UnlitCustom;
     let base = shader.options.shader_base(shader.hooks);
-    shader.source.replace_range(..old_base.len(), base);
+    shader.source.replace_range(..old_base.len(), &base);
     shader.authored_offset = shader.authored_offset - old_base.len() + base.len();
     shader.digest = material_digest(&shader.source, shader.options, shader.hooks);
     shader.view_resources.cloud_shadow = true;

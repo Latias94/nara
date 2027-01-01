@@ -123,12 +123,32 @@ fn shade(
                 .unwrap_or(n);
         }
     }
+    let mut lighting = [255, 0, 0, unorm(n.y)];
+    if let Some(aux) = m.mesh.aux() {
+        let vertices = [i, j, k].map(|index| aux[index]);
+        let mut mask = 0.;
+        let mut transmission = 0.;
+        let mut snow = 0.;
+        let mut canopy_normal = Vec3::ZERO;
+        for (vertex, weight) in vertices.into_iter().zip(w.to_array()) {
+            snow += vertex.accumulation_weight * weight;
+            if vertex.part_flags & IMPOSTOR_CANOPY_PARTS != 0 {
+                mask += weight;
+                transmission += (1. - vertex.thickness) * weight;
+                canopy_normal += Vec3::from_array(vertex.geo_normal) * weight;
+            }
+        }
+        // Seasonal cards use the same outward crown normal on both faces.
+        n = canopy_normal.try_normalize().unwrap_or(n);
+        lighting = [255, unorm(mask), unorm(transmission), unorm(snow)];
+    }
     let rough = m.roughness * m.roughness_map.map_or(1.0, |tex| sample(tex, uv).y);
     let [r, g, b, _] = Color::rgb(color.x, color.y, color.z).to_srgb_u8();
     let [u, v] = encode_impostor_normal(n);
     Some(Pixel {
         rgb: [r, g, b],
         data: [u, v, unorm(depth), unorm(rough)],
+        lighting,
         coverage: 1.0,
     })
 }
@@ -229,4 +249,78 @@ pub(super) fn draw(
         }
     }
     pixels
+}
+
+// Fixed upper-hemisphere depth maps share the exact mask, top-left and tie rules
+// with atlas rasterization. Independent of the authored grid and frame order.
+const SKY_SIZE: usize = 128;
+pub(super) struct SkyDepth {
+    basis: ImpostorViewBasis,
+    depth: Vec<u8>,
+}
+
+pub(super) fn sky_depths(
+    mut manifest: OctahedralImpostorManifest,
+    meshes: &[ImpostorSubMesh<'_>],
+) -> [SkyDepth; 9] {
+    manifest.config.cell_size = SKY_SIZE as u32;
+    manifest.config.gutter_px = 0;
+    [
+        (0, 2, 0),
+        (1, 1, 0),
+        (-1, 1, 0),
+        (0, 1, 1),
+        (0, 1, -1),
+        (2, 1, 2),
+        (-2, 1, 2),
+        (2, 1, -2),
+        (-2, 1, -2),
+    ]
+    .map(|(x, y, z)| {
+        let view = Vec3::new(x as f32, y as f32, z as f32).normalize();
+        let right = Vec3::Y.cross(view).try_normalize().unwrap_or(Vec3::X);
+        let basis = ImpostorViewBasis {
+            view,
+            right,
+            up: view.cross(right),
+        };
+        let depth = draw(&manifest, basis, meshes)
+            .into_iter()
+            .map(|p| if p.coverage > 0. { p.data[2] } else { 255 })
+            .collect();
+        SkyDepth { basis, depth }
+    })
+}
+
+pub(super) fn ambient_visibility(
+    pixels: &mut [Pixel],
+    c: OctahedralImpostorBakeConfig,
+    basis: ImpostorViewBasis,
+    sky: &[SkyDepth; 9],
+) {
+    let size = c.cell_size as usize;
+    let coord =
+        |i: usize| (2. * i as f64 + 1. - size as f64) / f64::from(c.cell_size - 2 * c.gutter_px);
+    let texel = |v: f64| (((v + 1.) * (SKY_SIZE as f64 * 0.5)) as usize).min(SKY_SIZE - 1);
+    for (i, p) in pixels.iter_mut().enumerate() {
+        if p.coverage == 0. {
+            continue;
+        }
+        let point = basis.right.as_dvec3() * coord(i % size)
+            - basis.up.as_dvec3() * coord(i / size)
+            + basis.view.as_dvec3() * (1. - 2. * f64::from(p.data[2]) / 255.);
+        let mut blocked = 0;
+        for map in sky {
+            let x = texel(point.dot(map.basis.right.as_dvec3()));
+            let y = texel(-point.dot(map.basis.up.as_dvec3()));
+            let z = ((1. - point.dot(map.basis.view.as_dvec3())) * 127.5).round() as u8;
+            // Skip the quantized surface itself and one sky texel of reprojection error.
+            if z.saturating_sub(map.depth[y * SKY_SIZE + x]) > 4 {
+                blocked += 1;
+            }
+        }
+        // Retain indirect bounce in fully enclosed foliage. Integer accumulation
+        // keeps the visibility byte independent of SIMD reduction order.
+        p.lighting[0] = 255 - 18 * blocked;
+    }
 }
