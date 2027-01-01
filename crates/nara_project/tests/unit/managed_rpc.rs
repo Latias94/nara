@@ -1066,6 +1066,7 @@ fn status_poll_exit_is_repeatable_and_retires_the_owner() {
         .active()
         .unwrap()
         .host()
+        .unwrap()
         .poll_exit()
         .unwrap()
         .is_none()
@@ -1079,6 +1080,7 @@ fn status_poll_exit_is_repeatable_and_retires_the_owner() {
             .active()
             .unwrap()
             .host()
+            .unwrap()
             .poll_exit()
             .unwrap()
             .is_some()
@@ -1193,4 +1195,29 @@ fn idle_dispatch_retires_previous_game_after_background_restart() {
     });
     assert!(session.managed.active().is_some());
     assert!(!new.path().join("stopped").exists());
+}
+
+#[test]
+fn poisoned_game_retires_without_replaying_mutations() {
+    let root = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(root.path(), &options);
+    let game = session.managed.active_mut().unwrap();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _host = game.host().unwrap();
+        panic!("interrupted request");
+    }));
+    let (reply, dead) = pause_game(game, true, || false);
+    assert!(dead);
+    assert_eq!(reply.value["outcome_unknown"], true);
+    session.accept_game();
+    assert!(session.managed.active().is_none());
+    assert!(
+        session
+            .shutdown_until(None, Instant::now() + Duration::from_secs(5))
+            .is_err()
+    );
 }

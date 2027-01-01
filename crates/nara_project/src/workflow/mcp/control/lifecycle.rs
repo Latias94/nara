@@ -74,7 +74,13 @@ impl Session<'_> {
         }
         // Poll without waiting for a worker that currently owns the channel.
         let exited = self.managed.active().and_then(|game| {
-            let mut host = game.host.try_lock().ok()?;
+            let mut host = match game.host.try_lock() {
+                Ok(host) => host,
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Some("managed game state poisoned".into());
+                }
+            };
             match host.poll_exit() {
                 Ok(Some(status)) => Some(format!("managed game exited ({status})")),
                 Ok(None) => None,
@@ -289,8 +295,11 @@ impl Session<'_> {
             // The guard outlives the process even if stop fails or unwinds.
             let _retirement = retirement;
             let game = game;
-            let result = game.host().stop();
-            let _ = game.host().drain_events(&game.spool);
+            let result = game.host().and_then(|mut host| {
+                let result = host.stop();
+                let _ = host.drain_events(&game.spool);
+                result
+            });
             if let Some(reason) = reason {
                 control.event(EventChannel::Lifecycle, EventLevel::Warning, &reason);
             }

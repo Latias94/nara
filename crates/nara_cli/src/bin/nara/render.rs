@@ -120,8 +120,11 @@ impl Report {
             }
             writeln!(out, "{data}")?;
         } else {
-            // A detached console writer may still hold the stderr lock indefinitely.
-            if g.console_drain.get() == DrainStatus::Completed {
+            // Avoid retrying a backpressured stream after the drain deadline.
+            if matches!(
+                g.console_drain.get(),
+                DrainStatus::Completed | DrainStatus::Failed
+            ) {
                 let color = g.color.unwrap_or_else(|| {
                     io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none()
                 });

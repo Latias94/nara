@@ -28,7 +28,7 @@ use super::{
 use crate::dev_session::rebuild::CleanupGuard;
 use crate::workflow::{
     CargoPackage, DevLaunchConfig, DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
-    events::DEFAULT_EVENT_SPOOL_CAPACITY, ops::BackgroundOpStatus,
+    events::DEFAULT_EVENT_SPOOL_CAPACITY, join_until, ops::BackgroundOpStatus,
 };
 use nara_cook::{
     cargo::{BuildRequest, build_interruptible},
@@ -185,8 +185,9 @@ pub(super) struct Game {
 }
 
 impl Game {
-    fn host(&self) -> std::sync::MutexGuard<'_, DevSession> {
-        self.host.lock().unwrap_or_else(|e| e.into_inner())
+    fn host(&self) -> Result<std::sync::MutexGuard<'_, DevSession>, DevSessionError> {
+        // The previous request may have mutated the game without publishing a receipt.
+        self.host.lock().map_err(|_| DevSessionError::Closed)
     }
 }
 
@@ -343,6 +344,14 @@ impl<'a> Session<'a> {
                 result.execution.map(|execution| *execution),
             )
         });
+        if status.state == crate::workflow::ops::BackgroundOpState::Failed {
+            return ToolOutput::error(
+                "nara.mcp.report_unavailable",
+                status
+                    .summary
+                    .unwrap_or_else(|| "Background worker unavailable".into()),
+            );
+        }
         ToolOutput::report(
             &json!({ "async": true, "op_id": status.op_id, "state": status.state }),
             &[],
@@ -541,8 +550,10 @@ impl<'a> Session<'a> {
         if tool == Tool::Capture {
             return ToolOutput::unsupported("No live capture provider.");
         }
-        let (output, dead) =
-            execute_rpc(&mut game.host(), &self.spool, tool, args, || control.stop());
+        let (output, dead) = match game.host() {
+            Ok(mut host) => execute_rpc(&mut host, &self.spool, tool, args, || control.stop()),
+            Err(error) => runtime::rpc_error(error, true),
+        };
         if dead {
             self.managed.generation = Generation::Idle;
         }
@@ -606,7 +617,7 @@ impl Session<'_> {
         let mut clean = true;
         if let Some(job) = active {
             job.cancelled.store(true, Ordering::Release);
-            clean &= join_until(job.handle, deadline);
+            clean &= join_until(job.handle, deadline).is_ok();
             // A late send after timeout is dropped on the worker, which still owns the game.
             if let Ok(super::InFlightResult::Game(_, _, Some(game))) = job.done.try_recv() {
                 self.retire(*game);
@@ -614,10 +625,10 @@ impl Session<'_> {
             drop(job.done);
         }
         if let Some(handle) = self.managed.editor_poll.take() {
-            clean &= join_until(handle, deadline);
+            clean &= join_until(handle, deadline).is_ok();
         }
         if let Some(handle) = self.managed.runtime_poll.take() {
-            clean &= join_until(handle, deadline);
+            clean &= join_until(handle, deadline).is_ok();
         }
         clean &= self
             .ops
@@ -638,17 +649,6 @@ impl Session<'_> {
         }
         Ok(())
     }
-}
-
-fn join_until<T>(handle: thread::JoinHandle<T>, deadline: Instant) -> bool {
-    while !handle.is_finished() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(2).min(remaining));
-    }
-    handle.join().is_ok()
 }
 
 impl Drop for Session<'_> {

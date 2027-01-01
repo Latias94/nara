@@ -26,7 +26,6 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Write},
-    panic::resume_unwind,
     path::Path,
     sync::{
         Arc, Mutex, Weak,
@@ -178,31 +177,24 @@ fn serve_io_with_shutdown(
     drop(replies);
     // Dropping the receiver also releases an executor blocked on a full reply queue.
     _shutdown.0.store(true, Ordering::Release);
-    let executor_result = match executor.join() {
-        Ok(result) => result,
-        Err(panic) => resume_unwind(panic),
-    };
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    let executor_result = super::join_until(executor, deadline);
     if let Some(error) = write_error {
         return Err(error);
     }
-    executor_result?;
+    executor_result??;
     if eof_observed.load(Ordering::Acquire) {
-        return reader
-            .join()
-            .map_err(|_| io::Error::other("MCP input reader panicked"))?;
+        return super::join_until(reader, deadline)?;
     }
-    // On non-EOF shutdown, stdin may still be blocked in a synchronous read. Poll briefly so
-    // any reader I/O error still propagates without hanging indefinitely on an open pipe.
-    let deadline = Instant::now() + Duration::from_millis(50);
-    while !reader.is_finished() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(2));
+    // A caller-supplied synchronous reader may still be blocked. Propagate an
+    // actual read timeout, but do not treat an open input pipe as an error.
+    match super::join_until(
+        reader,
+        deadline.min(Instant::now() + Duration::from_millis(50)),
+    ) {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(()),
+        other => other?,
     }
-    if reader.is_finished() {
-        return reader
-            .join()
-            .map_err(|_| io::Error::other("MCP input reader panicked"))?;
-    }
-    Ok(())
 }
 
 // Keep ordinary pipelined bursts in executor order even if the reader runs first.
@@ -289,8 +281,12 @@ struct Permit {
 
 impl Budget {
     fn reserve(&self, bytes: usize) -> Option<Arc<Permit>> {
-        let mut usage = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if usage.count >= REQUEST_QUEUE_CAPACITY || bytes > REQUEST_BUDGET_BYTES - usage.bytes {
+        // A torn count cannot be reconstructed from outstanding Arc clones.
+        // Leave this lane poisoned (closed) for the rest of the connection.
+        let mut usage = self.0.lock().ok()?;
+        if usage.count >= REQUEST_QUEUE_CAPACITY
+            || bytes > REQUEST_BUDGET_BYTES.checked_sub(usage.bytes)?
+        {
             return None;
         }
         usage.count += 1;
@@ -304,9 +300,11 @@ impl Budget {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut usage = self.budget.0.lock().unwrap_or_else(|e| e.into_inner());
-        usage.count -= 1;
-        usage.bytes -= self.bytes;
+        // Never debit interrupted accounting, including during unwinding.
+        if let Ok(mut usage) = self.budget.0.lock() {
+            usage.count -= 1;
+            usage.bytes -= self.bytes;
+        }
     }
 }
 
@@ -674,6 +672,20 @@ fn record_outcome(spool: &EventSpool, channel: EventChannel, operation: &str, re
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn poisoned_permit_lane_stays_closed_even_after_final_release() {
+        let budget = Budget::default();
+        let permit = budget.reserve(42).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            let mut usage = budget.0.lock().unwrap();
+            usage.bytes = 0;
+            panic!("torn debit");
+        });
+        drop(permit);
+        assert!(budget.reserve(1).is_none());
+        assert!(Budget::default().reserve(REQUEST_BUDGET_BYTES).is_some());
+    }
 
     #[test]
     fn ordinary_permits_follow_active_work_and_control_has_reserved_capacity() {

@@ -67,8 +67,7 @@ impl CandidateRebuildCoordinator {
             let deadline = super::deadline_after(spec.startup_timeout)?;
             #[cfg(windows)]
             staging::check_image(&spec.executable)?;
-            let mut pending = DevSession::spawn_process(spec.clone())?;
-            pending.0.generation = Some(slot);
+            let pending = DevSession::spawn_generation(spec.clone(), Some(slot))?;
             pending.acquire_until("nara-cli", deadline, &cancel)
         })();
         let active = match active {
@@ -190,9 +189,7 @@ impl CandidateRebuildCoordinator {
             let pending = attempt.run(Stage::LaunchCandidate, || {
                 #[cfg(windows)]
                 staging::check_image(&spec.executable)?;
-                let mut pending = DevSession::spawn_process(spec)?;
-                pending.0.generation = Some(slot);
-                Ok::<_, DevSessionError>(pending)
+                DevSession::spawn_generation(spec, Some(slot))
             })?;
             check(stop())?;
             let (mut candidate, epoch) =

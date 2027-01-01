@@ -4,7 +4,44 @@ use super::*;
 
 impl EventSpool {
     pub(super) fn state(&self) -> std::sync::MutexGuard<'_, SpoolState> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        loop {
+            let mut state = match self.inner.lock() {
+                Ok(guard) => return guard,
+                Err(poison) => poison.into_inner(),
+            };
+            // Preserve only configuration and local loss counters. A file-backed
+            // spool can rebuild cursors under its next lease. Memory-only cursors
+            // have no independent source of truth, so fence further commits.
+            let mut fresh = SpoolState::new(state.capacity);
+            fresh.file_path = state.file_path.take();
+            fresh.read_only = state.read_only || fresh.file_path.is_none();
+            fresh.lock_timeout = state.lock_timeout;
+            fresh.persistence_drops = state.persistence_drops;
+            fresh.durability_warnings = state.durability_warnings.saturating_add(1);
+            if fresh.file_path.is_none() {
+                fresh.dropped_count = state
+                    .dropped_count
+                    .saturating_add(state.ring.len() as u64)
+                    .saturating_add(state.history.len() as u64);
+            }
+            let retired = std::mem::replace(&mut *state, fresh);
+            self.inner.clear_poison();
+            drop(state);
+            drop(retired);
+        }
+    }
+
+    // A writer may have committed bytes before updating the cache. Invalidate
+    // the metadata fast path even when the replacement has exactly the same size.
+    fn recover_gate<'a>(
+        &self,
+        gate: std::sync::MutexGuard<'a, ()>,
+    ) -> std::sync::MutexGuard<'a, ()> {
+        let mut state = self.state();
+        state.file_bytes = u64::MAX;
+        state.warn();
+        self.write_gate.clear_poison();
+        gate
     }
 
     pub(super) fn refresh_reader(&self) {
@@ -20,7 +57,7 @@ impl EventSpool {
         // use the last committed cache while another thread refreshes or writes.
         let _gate = match self.write_gate.try_lock() {
             Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::Poisoned(e)) => self.recover_gate(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         let result = if let Some(path) = pending {
@@ -135,7 +172,10 @@ impl EventSpool {
         drops: u64,
         started: std::time::Instant,
     ) {
-        let _gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = match self.write_gate.lock() {
+            Ok(guard) => guard,
+            Err(poison) => self.recover_gate(poison.into_inner()),
+        };
         let Ok(_lease) = self.writer(path, started) else {
             self.fallback_batch(records, drops);
             return;

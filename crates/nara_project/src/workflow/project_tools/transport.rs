@@ -24,8 +24,11 @@ pub(super) struct PreparedRequest {
 }
 
 pub(super) struct Worker {
-    process: SupervisedProcess,
+    // Field order is the shutdown protocol. Disconnect idle writers, then let
+    // native RAII kill/reap the group to release blocked writes before joining.
     input: SyncSender<Vec<u8>>,
+    process: SupervisedProcess,
+    _writer: InputWriter,
     _lease: File,
     fence: RequestFence,
     timeout: Duration,
@@ -48,6 +51,7 @@ impl Worker {
         let executable = session.project.join(&session.executable).canonicalize()?;
         // Allow a query and cancellation per tracked fence plus the active query.
         let (input, frames) = mpsc::sync_channel::<Vec<u8>>(2 * MAX_CANCELLED + 1);
+        let mut writer = InputWriter(None);
         let process = SupervisedProcess::spawn_with_stdin(
             &session.project,
             &executable,
@@ -56,21 +60,24 @@ impl Worker {
             |mut pipe| {
                 // Never block the supervisor on a full stdin pipe. Closing the sender
                 // and reaping the group release both possible writer waits.
-                thread::Builder::new()
-                    .name("nara-tools-stdin".into())
-                    .spawn(move || {
-                        for frame in frames {
-                            if pipe.write_all(&frame).is_err() {
-                                break;
+                writer.0 = Some(
+                    thread::Builder::new()
+                        .name("nara-tools-stdin".into())
+                        .spawn(move || {
+                            for frame in frames {
+                                if pipe.write_all(&frame).is_err() {
+                                    break;
+                                }
                             }
-                        }
-                    })?;
+                        })?,
+                );
                 Ok(())
             },
         )?;
         Ok(Self {
             process,
             input,
+            _writer: writer,
             _lease: lease,
             timeout: session.timeout,
             fence: RequestFence {
@@ -234,10 +241,14 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+struct InputWriter(Option<thread::JoinHandle<()>>);
+
+impl Drop for InputWriter {
     fn drop(&mut self) {
-        // Keep the per-project lease until the native supervisor has reaped the group.
-        let _ = self.process.wait(|| true, &mut |_| {});
+        if let Some(handle) = self.0.take() {
+            let _ =
+                crate::workflow::join_until(handle, Instant::now() + Duration::from_millis(250));
+        }
     }
 }
 

@@ -17,10 +17,6 @@ use std::{
     io,
     path::PathBuf,
     process::ExitStatus,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -91,38 +87,14 @@ enum RequestPolicy {
     UncertainMutation,
 }
 
-// The process owner drains both bounded line pipes even when the client is idle.
-// Output has no subscriber in this API, so no backlog needs to be retained.
-struct ProcessPump {
-    stop: Arc<AtomicBool>,
-    worker: thread::JoinHandle<io::Result<ExitStatus>>,
-}
-
-impl ProcessPump {
-    fn start(mut process: SupervisedProcess) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let requested = stop.clone();
-        let worker = thread::Builder::new()
-            .name("nara-session-output".into())
-            .spawn(move || process.wait(|| requested.load(Ordering::Acquire), &mut |_| {}))?;
-        Ok(Self { stop, worker })
-    }
-
-    fn join(self) -> io::Result<ExitStatus> {
-        self.stop.store(true, Ordering::Release);
-        self.worker
-            .join()
-            .map_err(|_| io::Error::other("session process worker failed"))?
-    }
-}
+mod pump;
+use pump::ProcessPump;
 
 /// Owns the child and the authenticated channel throughout its lifecycle.
 pub struct DevSession {
     process: Option<ProcessPump>,
     exit: Option<ExitStatus>,
     outcome_unknown: bool,
-    // DevSession::drop joins the pump before field destruction releases .active.
-    generation: Option<rebuild::Generation>,
     pending_lease: Option<u64>,
     channel: DevChannelHost,
     readiness: SessionReadiness,
@@ -180,6 +152,13 @@ impl DevSession {
         Self::spawn_process(spec)?.wait_ready(timeout)
     }
     pub fn spawn_process(spec: DevSessionSpec) -> Result<PendingSession, DevSessionError> {
+        Self::spawn_generation(spec, None)
+    }
+
+    fn spawn_generation(
+        spec: DevSessionSpec,
+        generation: Option<rebuild::Generation>,
+    ) -> Result<PendingSession, DevSessionError> {
         if spec.startup_timeout.is_zero() {
             return Err(DevSessionError::InvalidSpec(
                 "startup timeout must be positive".into(),
@@ -217,8 +196,7 @@ impl DevSession {
             },
         )?;
         let session = Self {
-            process: Some(ProcessPump::start(process)?),
-            generation: None,
+            process: Some(ProcessPump::start(process, generation)?),
             exit: None,
             outcome_unknown: false,
             pending_lease: None,
@@ -470,7 +448,7 @@ impl DevSession {
             }
         }
         if let Some(process) = self.process.take() {
-            self.exit = Some(process.join()?);
+            self.exit = Some(process.stop()?);
         }
         self.lease_id = None;
         Ok(DevSessionStop::Forced)
@@ -686,21 +664,13 @@ impl DevSession {
         if self
             .process
             .as_ref()
-            .is_some_and(|process| process.worker.is_finished())
+            .is_some_and(|process| process.finished())
         {
             self.lease_id = None;
             self.pending_lease = None;
-            self.exit = self.process.take().map(ProcessPump::join).transpose()?;
+            self.exit = self.process.take().map(ProcessPump::stop).transpose()?;
         }
         Ok(self.exit)
-    }
-}
-
-impl Drop for DevSession {
-    fn drop(&mut self) {
-        if let Some(process) = self.process.take() {
-            let _ = process.join();
-        }
     }
 }
 

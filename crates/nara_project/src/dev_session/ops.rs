@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -90,7 +90,9 @@ pub struct ReportPage {
     pub chunk: String,
 }
 
+#[derive(Default)]
 struct ManagerState {
+    faulted: bool,
     ops: BTreeMap<String, OpEntry>,
     op_order: VecDeque<String>,
     reports: BTreeMap<String, StoredReport>,
@@ -118,17 +120,16 @@ pub struct BackgroundOpManager {
     worker_done: Arc<Condvar>,
 }
 
-struct WorkerDoneGuard {
-    state: Arc<Mutex<ManagerState>>,
-    worker_done: Arc<Condvar>,
-}
+const MANAGER_FAULT: &str = "background operation state poisoned";
 
-impl Drop for WorkerDoneGuard {
+struct WorkerDoneGuard<'a>(&'a BackgroundOpManager);
+
+impl Drop for WorkerDoneGuard<'_> {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active_workers = state.active_workers.saturating_sub(1);
-        drop(state);
-        self.worker_done.notify_all();
+        if let Ok(mut state) = self.0.lock_state() {
+            state.active_workers = state.active_workers.saturating_sub(1);
+        }
+        self.0.worker_done.notify_all();
     }
 }
 
@@ -153,16 +154,42 @@ impl BackgroundOpManager {
         Self {
             session_tag: Arc::from(tag),
             seq: Arc::new(AtomicU64::new(1)),
-            state: Arc::new(Mutex::new(ManagerState {
-                ops: BTreeMap::new(),
-                op_order: VecDeque::new(),
-                reports: BTreeMap::new(),
-                report_order: VecDeque::new(),
-                active_workers: 0,
-                pending_spawns: 0,
-                handles: Vec::new(),
-            })),
+            state: Arc::default(),
             worker_done: Arc::new(Condvar::new()),
+        }
+    }
+
+    fn lock_state(&self) -> Result<MutexGuard<'_, ManagerState>, &'static str> {
+        let state = self.lock_for_cleanup();
+        if state.faulted {
+            Err(MANAGER_FAULT)
+        } else {
+            Ok(state)
+        }
+    }
+
+    // Only teardown may access a faulted manager. A torn publication can split
+    // the receipt and report indexes, but cancellation flags and owned thread
+    // handles are independent of those indexes and still need to be retired.
+    fn lock_for_cleanup(&self) -> MutexGuard<'_, ManagerState> {
+        loop {
+            let mut state = match self.state.lock() {
+                Ok(state) => return state,
+                Err(poison) => poison.into_inner(),
+            };
+            for entry in state.ops.values() {
+                entry.cancel.store(true, Ordering::Release);
+            }
+            let fault = ManagerState {
+                faulted: true,
+                handles: std::mem::take(&mut state.handles),
+                ..Default::default()
+            };
+            let retired = std::mem::replace(&mut *state, fault);
+            self.state.clear_poison();
+            drop(state);
+            self.worker_done.notify_all();
+            drop(retired);
         }
     }
 
@@ -211,8 +238,17 @@ impl BackgroundOpManager {
             summary: None,
             receipt: None,
         };
+        let failed = || BackgroundOpStatus {
+            state: BackgroundOpState::Failed,
+            finished_ms: Some(now_epoch_ms()),
+            summary: Some(MANAGER_FAULT.into()),
+            report_unavailable_reason: Some(MANAGER_FAULT.into()),
+            ..status.clone()
+        };
         let finished_handles = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut state) = self.lock_state() else {
+                return failed();
+            };
             let finished = take_finished_handles(&mut state.handles);
             state.ops.insert(
                 op_id.clone(),
@@ -224,7 +260,9 @@ impl BackgroundOpManager {
             state.op_order.push_back(op_id.clone());
             state.active_workers = state.active_workers.saturating_add(1);
             state.pending_spawns = state.pending_spawns.saturating_add(1);
-            evict_old_ops(&mut state);
+            let retired = evict_old_ops(&mut state);
+            drop(state);
+            drop(retired);
             finished
         };
         for handle in finished_handles {
@@ -235,10 +273,7 @@ impl BackgroundOpManager {
         let spawn_result = thread::Builder::new()
             .name(format!("nara-bg-{id_num}"))
             .spawn(move || {
-                let _done_guard = WorkerDoneGuard {
-                    state: Arc::clone(&manager.state),
-                    worker_done: Arc::clone(&manager.worker_done),
-                };
+                let _done_guard = WorkerDoneGuard(&manager);
                 let (outcome, execution) =
                     match catch_unwind(AssertUnwindSafe(|| work(Arc::clone(&cancel)))) {
                         Ok(result) => result,
@@ -269,7 +304,9 @@ impl BackgroundOpManager {
                     .map(str::to_owned);
 
                 // A confirmed publish remains visible even when the report exceeds storage limits.
-                let mut state = manager.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(mut state) = manager.lock_state() else {
+                    return;
+                };
                 let report_id = report.map(|(id, report)| state.insert_report(id, report));
                 if let Some(entry) = state.ops.get_mut(&worker_op_id) {
                     let already_cancelled = entry.status.state
@@ -295,20 +332,26 @@ impl BackgroundOpManager {
                         entry.status.summary = summary;
                     }
                 }
-                evict_old_ops(&mut state);
-                evict_old_reports(&mut state);
+                let retired = (evict_old_ops(&mut state), evict_old_reports(&mut state));
+                drop(state);
+                drop(retired);
             });
 
         match spawn_result {
             Ok(handle) => {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.lock_for_cleanup();
                 state.handles.push(handle);
+                if state.faulted {
+                    return failed();
+                }
                 state.pending_spawns = state.pending_spawns.saturating_sub(1);
                 drop(state);
                 self.worker_done.notify_all();
             }
             Err(error) => {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(mut state) = self.lock_state() else {
+                    return failed();
+                };
                 state.active_workers = state.active_workers.saturating_sub(1);
                 state.pending_spawns = state.pending_spawns.saturating_sub(1);
                 if let Some(entry) = state.ops.get_mut(&op_id) {
@@ -335,29 +378,36 @@ impl BackgroundOpManager {
     pub fn wait_all(&self, timeout: Duration) -> bool {
         let deadline = Instant::now().checked_add(timeout);
         let (all_exited, handles) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.lock_for_cleanup();
             while state.active_workers > 0 || state.pending_spawns > 0 {
                 let Some(deadline) = deadline else {
-                    state = self
-                        .worker_done
-                        .wait(state)
-                        .unwrap_or_else(|e| e.into_inner());
+                    state = match self.worker_done.wait(state) {
+                        Ok(guard) => guard,
+                        Err(poison) => {
+                            drop(poison);
+                            self.lock_for_cleanup()
+                        }
+                    };
                     continue;
                 };
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
-                let (guard, result) = self
-                    .worker_done
-                    .wait_timeout(state, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
+                let (guard, result) = match self.worker_done.wait_timeout(state, remaining) {
+                    Ok(pair) => pair,
+                    Err(poison) => {
+                        drop(poison);
+                        state = self.lock_for_cleanup();
+                        break;
+                    }
+                };
                 state = guard;
                 if result.timed_out() {
                     break;
                 }
             }
             if state.active_workers == 0 && state.pending_spawns == 0 {
-                (true, std::mem::take(&mut state.handles))
+                (!state.faulted, std::mem::take(&mut state.handles))
             } else {
                 (false, take_finished_handles(&mut state.handles))
             }
@@ -370,7 +420,7 @@ impl BackgroundOpManager {
             {
                 let remaining = end.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = self.lock_for_cleanup();
                     state.handles.push(handle);
                     state.handles.extend(remaining_handles);
                     return false;
@@ -385,14 +435,16 @@ impl BackgroundOpManager {
     /// Returns the status and whether this caller requested the cancellation.
     /// The flag and status are sampled under the same lock as worker completion.
     pub fn cancel(&self, op_id: &str) -> Option<(BackgroundOpStatus, bool)> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock_state().ok()?;
         let entry = state.ops.get_mut(op_id)?;
         let changed = entry.request_cancel();
         Some((entry.status.clone(), changed))
     }
 
     pub fn cancel_all(&self) -> Vec<BackgroundOpStatus> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut state) = self.lock_state() else {
+            return Vec::new();
+        };
         let mut cancelled = Vec::new();
         for entry in state.ops.values_mut() {
             if entry.request_cancel() {
@@ -403,12 +455,12 @@ impl BackgroundOpManager {
     }
 
     pub fn status(&self, op_id: &str) -> Option<BackgroundOpStatus> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.lock_state().ok()?;
         state.ops.get(op_id).map(|entry| entry.status.clone())
     }
 
     pub fn result(&self, op_id: &str) -> Option<Value> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.lock_state().ok()?;
         let entry = state.ops.get(op_id)?;
         let report_id = entry.status.report_id.as_deref()?;
         let payload = state.reports.get(report_id)?.payload.clone();
@@ -417,16 +469,20 @@ impl BackgroundOpManager {
     }
 
     pub fn list_ops(&self) -> Vec<BackgroundOpStatus> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(state) = self.lock_state() else {
+            return Vec::new();
+        };
         state.ops.values().map(|e| e.status.clone()).collect()
     }
 
     /// Persists an immutable JSON report snapshot for revision-pinned paginated reads.
     pub fn store_report(&self, value: &Value, revision: impl Into<String>) -> Option<String> {
         let (id, report) = self.prepare_report(value, revision.into(), false)?;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.lock_state().ok()?;
         let id = state.insert_report(id, report);
-        evict_old_reports(&mut state);
+        let retired = evict_old_reports(&mut state);
+        drop(state);
+        drop(retired);
         Some(id)
     }
 
@@ -465,7 +521,7 @@ impl BackgroundOpManager {
         if max_bytes == 0 {
             return Err("max_bytes must be at least 1".to_owned());
         }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.lock_state()?;
         let report = state
             .reports
             .get(report_id)
@@ -478,8 +534,12 @@ impl BackgroundOpManager {
                 report.revision
             ));
         }
+        let revision = report.revision.clone();
+        let payload = report.payload.clone();
+        let total_bytes = report.total_bytes;
+        drop(state);
         let cap = max_bytes.min(MAX_REPORT_PAGE_BYTES);
-        let text = std::str::from_utf8(&report.payload).unwrap_or("");
+        let text = std::str::from_utf8(&payload).map_err(|error| error.to_string())?;
         if cursor > text.len() {
             return Err(format!(
                 "cursor {cursor} exceeds report length {} bytes",
@@ -501,10 +561,10 @@ impl BackgroundOpManager {
         let has_more = end < text.len();
         Ok(ReportPage {
             report_id: report_id.to_owned(),
-            revision: report.revision.clone(),
+            revision,
             cursor: start,
             next_cursor: has_more.then_some(end),
-            total_bytes: report.total_bytes,
+            total_bytes,
             has_more,
             chunk: text[start..end].to_owned(),
         })
@@ -518,7 +578,8 @@ fn clamp_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn evict_old_ops(state: &mut ManagerState) {
+fn evict_old_ops(state: &mut ManagerState) -> Vec<OpEntry> {
+    let mut retired = Vec::new();
     while state.op_order.len() > MAX_RETAINED_OPS {
         let Some(pos) = state
             .op_order
@@ -528,12 +589,14 @@ fn evict_old_ops(state: &mut ManagerState) {
             break;
         };
         if let Some(oldest) = state.op_order.remove(pos) {
-            state.ops.remove(&oldest);
+            retired.extend(state.ops.remove(&oldest));
         }
     }
+    retired
 }
 
-fn evict_old_reports(state: &mut ManagerState) {
+fn evict_old_reports(state: &mut ManagerState) -> Vec<StoredReport> {
+    let mut retired = Vec::new();
     while state.report_order.len() > MAX_RETAINED_REPORTS {
         let pinned: BTreeSet<&str> = state
             .ops
@@ -553,7 +616,7 @@ fn evict_old_reports(state: &mut ManagerState) {
             })
             .unwrap_or(0);
         if let Some(oldest) = state.report_order.remove(victim_pos) {
-            state.reports.remove(&oldest);
+            retired.extend(state.reports.remove(&oldest));
             for entry in state.ops.values_mut() {
                 if entry.status.report_id.as_deref() == Some(oldest.as_str()) {
                     entry.status.report_unavailable_reason =
@@ -562,6 +625,7 @@ fn evict_old_reports(state: &mut ManagerState) {
             }
         }
     }
+    retired
 }
 
 fn take_finished_handles(handles: &mut Vec<thread::JoinHandle<()>>) -> Vec<thread::JoinHandle<()>> {
@@ -586,6 +650,42 @@ fn now_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poison_cancels_workers_and_fences_all_reports_and_spawns() {
+        let ops = BackgroundOpManager::new();
+        let id = ops.store_report(&json!(true), "rev").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let op = ops.spawn("test", move |cancel| {
+            tx.send(cancel).unwrap();
+            let _ = wait.recv();
+            Ok(json!(true))
+        });
+        let cancel = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = catch_unwind(|| {
+            let _guard = ops.state.lock().unwrap();
+            panic!("torn publish");
+        });
+        assert_eq!(
+            ops.read_report_page(&id, None, 0, 8).unwrap_err(),
+            MANAGER_FAULT
+        );
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!ops.wait_all(Duration::ZERO));
+        assert_eq!(ops.lock_for_cleanup().handles.len(), 1);
+        release.send(()).unwrap();
+        assert!(!ops.wait_all(Duration::from_secs(2)));
+        assert!(ops.lock_for_cleanup().handles.is_empty());
+        assert!(ops.status(&op.op_id).is_none());
+        assert!(ops.result(&op.op_id).is_none());
+        assert!(ops.store_report(&json!(true), "rev").is_none());
+        assert_eq!(
+            ops.spawn("test", |_| unreachable!()).state,
+            BackgroundOpState::Failed
+        );
+        assert!(!ops.wait_all(Duration::ZERO));
+    }
 
     #[test]
     fn maximum_timeout_joins_workers_without_overflow() {

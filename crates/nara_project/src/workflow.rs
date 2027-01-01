@@ -57,6 +57,24 @@ pub use nara_cook::{
 #[cfg(feature = "delivery")]
 pub use nara_manifest::ResolvedExportProfile;
 
+/// Call after signalling cancellation and releasing any resources the worker needs.
+/// A timeout leaves resource ownership on the exiting worker.
+pub(crate) fn join_until<T>(
+    worker: std::thread::JoinHandle<T>,
+    deadline: std::time::Instant,
+) -> std::io::Result<T> {
+    while !worker.is_finished() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(2)));
+    }
+    worker
+        .join()
+        .map_err(|_| std::io::Error::other("workflow worker panicked"))
+}
+
 #[cfg(feature = "replay")]
 fn sticky_cancellation(mut requested: impl FnMut() -> bool) -> impl FnMut() -> bool {
     let mut interrupted = false;

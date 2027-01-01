@@ -4,22 +4,40 @@ pub(super) use nara_project::workflow::session::{AssetMode, RunOptions};
 use nara_project::workflow::{
     DevLaunchMode,
     catalog::{FindQuery, FindTopic},
+    clean::CleanOptions,
     events::EventChannel,
     mcp::McpOptions,
     replay::{ReplayRunOptions, ReplayVerification},
     verify::{VerifyOptions, VerifySuite},
 };
-use nara_project::workflow::{
-    asset::{SpriteOptions, TransactionOptions},
-    clean::CleanOptions,
-    session::SessionOptions,
-};
+#[cfg(test)]
+use std::env;
+#[cfg(any(test, feature = "delivery"))]
+use std::time::Duration;
 use std::{
-    env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     path::{Path, PathBuf},
-    time::Duration,
 };
+
+mod asset;
+#[cfg(feature = "delivery")]
+mod capture;
+mod command;
+mod discovery;
+mod inspect;
+mod resolve;
+mod session;
+mod verification;
+
+use asset::{AssetCommand, asset_command};
+#[cfg(feature = "delivery")]
+use capture::{CaptureCommand, capture_command};
+pub(super) use command::{CheckOptions, Command, InspectTarget, ReplayFlags};
+use inspect::{InspectArgs, inspect_target};
+use resolve::{absolute, infer_package, make_global, parse_duration, project, validate_paths};
+use session::{SessionCommand, session_command};
+use verification::{ReplayCommand, VerifyCommand, VerifySuiteArg, replay_command, verify_command};
+
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Format {
     #[default]
@@ -44,152 +62,7 @@ impl Global {
         matches!(self.format, Format::Json | Format::JsonLines)
     }
 }
-#[derive(Debug, Default)]
-pub(super) struct CheckOptions {
-    pub scope: Option<String>,
-    pub fix: bool,
-    pub dry_run: bool,
-    pub max: Option<usize>,
-    pub scene: Option<String>,
-}
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(super) struct ReplayFlags {
-    pub mode: Option<nara_dev_protocol::rebuild::ReplayExecutionMode>,
-    pub drive: Option<nara_dev_protocol::rebuild::ReplayDriveMode>,
-    pub continue_ticks: Option<u32>,
-}
-#[derive(Debug)]
-pub(super) enum Command {
-    Help(serde_json::Value, String),
-    #[cfg(feature = "delivery")]
-    ShaderCheck(PathBuf),
-    Completions(clap_complete::Shell),
-    Find(FindQuery),
-    Explain(String),
-    Codegen {
-        project: PathBuf,
-        check: bool,
-        editor_ipc: Option<PathBuf>,
-    },
-    Session {
-        project: PathBuf,
-        options: SessionOptions,
-    },
-    Probe {
-        project: PathBuf,
-        path: String,
-        ram: Option<u64>,
-        plan: bool,
-        target_height: Option<f32>,
-    },
-    Sprite {
-        project: PathBuf,
-        action: String,
-        options: SpriteOptions,
-    },
-    Scaffold(String),
-    Transaction {
-        project: PathBuf,
-        action: String,
-        options: TransactionOptions,
-    },
-    UiCompile {
-        input: PathBuf,
-        output: PathBuf,
-        check: bool,
-    },
-    New {
-        destination: PathBuf,
-        package: String,
-        checkout: PathBuf,
-        template: nara_project::workflow::StarterTemplate,
-    },
-    Check {
-        project: PathBuf,
-        options: CheckOptions,
-    },
-    Clean {
-        project: PathBuf,
-        options: CleanOptions,
-    },
-    Inspect {
-        project: PathBuf,
-        target: InspectTarget,
-    },
-    Schema {
-        project: PathBuf,
-        refresh: bool,
-    },
-    Run {
-        project: PathBuf,
-        options: RunOptions,
-        game_args: Vec<OsString>,
-    },
-    ReplayCompare {
-        expected: PathBuf,
-        actual: PathBuf,
-        verification: ReplayVerification,
-    },
-    Replay {
-        project: PathBuf,
-        log: PathBuf,
-        options: ReplayRunOptions,
-        flags: ReplayFlags,
-        trust: ProjectTrust,
-    },
-    Verify {
-        project: PathBuf,
-        options: Box<VerifyOptions>,
-    },
-    Mcp {
-        project: PathBuf,
-        options: McpOptions,
-    },
-    #[cfg(feature = "delivery")]
-    UiPreview {
-        project: Option<PathBuf>,
-        options: nara_project::workflow::shot::UiPreviewShotOptions,
-    },
-    #[cfg(feature = "delivery")]
-    Auxiliary(nara_project::workflow::shot::AuxiliaryShot),
-    #[cfg(feature = "delivery")]
-    Capture {
-        project: PathBuf,
-        options: nara_project::workflow::shot::ShotOptions,
-    },
-    #[cfg(feature = "delivery")]
-    BakeLighting {
-        project: PathBuf,
-        options: nara_bake_lighting::BakeLightingOptions,
-    },
-    #[cfg(feature = "delivery")]
-    Cook {
-        preset: Option<String>,
-        project: PathBuf,
-        trusted: bool,
-    },
-    #[cfg(feature = "delivery")]
-    Export {
-        project: PathBuf,
-        output: Option<PathBuf>,
-        options: nara_project::workflow::ExportOptions,
-    },
-}
-#[derive(Debug)]
-pub(super) enum InspectTarget {
-    Project,
-    Prefab(Option<String>, Option<nara_core::EntityUuid>),
-    Scene(String),
-    Asset(String),
-    SchemaExample(String),
-    SpatialDigest(Option<String>),
-    SpatialQuery {
-        scene: Option<String>,
-        spec: String,
-    },
-    #[cfg(feature = "delivery")]
-    ExportProfile(nara_project::workflow::ExportOptions),
-}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "nara",
@@ -398,21 +271,6 @@ struct CheckArgs {
     max_diagnostics: Option<usize>,
 }
 #[derive(Args, Debug)]
-struct StartArgs {
-    #[arg(long, value_enum)]
-    mode: Option<Launch>,
-    #[arg(long)]
-    source: bool,
-    #[arg(long)]
-    bin: Option<String>,
-    #[arg(short = 'F', long, value_delimiter = ',')]
-    features: Vec<String>,
-    #[arg(long)]
-    release: bool,
-    #[arg(last = true)]
-    game_args: Vec<OsString>,
-}
-#[derive(Args, Debug)]
 struct RunArgs {
     #[arg(long, value_enum)]
     mode: Option<Launch>,
@@ -473,181 +331,12 @@ struct CodegenArgs {
     #[arg(long)]
     editor_ipc_dir: Option<PathBuf>,
 }
-#[derive(Subcommand, Debug)]
-enum InspectArgs {
-    Project,
-    Scene {
-        scene: String,
-    },
-    Asset {
-        asset: String,
-    },
-    Space(SpaceArgs),
-    Schema {
-        #[arg(long)]
-        example: Option<String>,
-    },
-    #[cfg(feature = "delivery")]
-    ExportProfile {
-        #[arg(long)]
-        preset: Option<String>,
-        #[arg(long, value_enum)]
-        target: Option<Target>,
-    },
-    PrefabProvenance {
-        #[arg(long)]
-        scene: Option<String>,
-        #[arg(long)]
-        entity: Option<nara_core::EntityUuid>,
-    },
-}
-#[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("selection").required(true).args(["digest","query"])))]
-struct SpaceArgs {
-    #[arg(long, conflicts_with = "query")]
-    digest: bool,
-    #[arg(long, conflicts_with = "digest")]
-    query: Option<String>,
-    #[arg(long)]
-    scene: Option<String>,
-}
 #[derive(Args, Debug)]
 struct FindArgs {
     topic: Option<String>,
     query: Option<String>,
     #[arg(long)]
     limit: Option<usize>,
-}
-#[derive(Subcommand, Debug)]
-enum AssetCommand {
-    Probe {
-        path: PathBuf,
-        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=512))]
-        max_ram_mb: Option<u64>,
-    },
-    Plan {
-        path: PathBuf,
-        #[arg(long,value_parser=positive)]
-        target_height: Option<f32>,
-        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=512))]
-        max_ram_mb: Option<u64>,
-    },
-    Apply(AssetApply),
-    Mv(AssetMove),
-    Cp(AssetMove),
-    Recover {
-        #[arg(long)]
-        editor_ipc_dir: Option<PathBuf>,
-    },
-    SpriteSlice(SpriteSlice),
-    SpriteAtlas(SpriteAtlas),
-    ShaderScaffold {
-        #[arg(value_parser=["2d","3d","post","ui"])]
-        role: String,
-    },
-    #[cfg(feature = "delivery")]
-    ShaderCheck {
-        path: PathBuf,
-    },
-    #[cfg(feature = "delivery")]
-    BakeLighting(BakeArgs),
-    SchemaRefresh,
-}
-#[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("proposal").required(true).multiple(true).args(["settings","target_height"])))]
-struct AssetApply {
-    asset: PathBuf,
-    #[arg(long)]
-    settings: Option<String>,
-    #[arg(long,value_parser=positive)]
-    target_height: Option<f32>,
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long)]
-    overwrite: bool,
-    #[arg(long)]
-    editor_ipc_dir: Option<PathBuf>,
-}
-#[derive(Args, Debug)]
-struct AssetMove {
-    source: PathBuf,
-    destination: PathBuf,
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long)]
-    overwrite: bool,
-    #[arg(long)]
-    editor_ipc_dir: Option<PathBuf>,
-}
-#[derive(Args, Debug)]
-#[command(group(clap::ArgGroup::new("slice_mode").required(true).args(["cols","cell_width","alpha_islands"])))]
-struct SpriteSlice {
-    source: PathBuf,
-    #[arg(long,requires="rows",value_parser=clap::value_parser!(u32).range(1..))]
-    cols: Option<u32>,
-    #[arg(long,requires="cols",value_parser=clap::value_parser!(u32).range(1..))]
-    rows: Option<u32>,
-    #[arg(long,requires="cell_height",value_parser=clap::value_parser!(u32).range(1..))]
-    cell_width: Option<u32>,
-    #[arg(long,requires="cell_width",value_parser=clap::value_parser!(u32).range(1..))]
-    cell_height: Option<u32>,
-    #[arg(long)]
-    alpha_islands: bool,
-    #[arg(short = 'o', long)]
-    out: Option<PathBuf>,
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long)]
-    overwrite: bool,
-}
-#[derive(Args, Debug)]
-struct SpriteAtlas {
-    source_dir: PathBuf,
-    #[arg(long)]
-    padding: Option<u32>,
-    #[arg(long)]
-    extrude: Option<u32>,
-    #[arg(long)]
-    max_size: Option<u32>,
-    #[arg(long)]
-    allow_rotation: bool,
-    #[arg(short = 'o', long)]
-    out: Option<PathBuf>,
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long)]
-    overwrite: bool,
-}
-#[cfg(feature = "delivery")]
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BakeMode {
-    Indirect,
-    Static,
-    MixedShadowmask,
-}
-#[cfg(feature = "delivery")]
-#[derive(Args, Debug)]
-struct BakeArgs {
-    #[arg(long)]
-    scene: Option<String>,
-    #[arg(long, default_value_t = 32,value_parser=clap::value_parser!(u32).range(1..))]
-    samples: u32,
-    #[arg(long, default_value_t = 2)]
-    bounces: u32,
-    #[arg(long, default_value_t = 256)]
-    atlas_size: u32,
-    #[arg(short = 'o', long)]
-    out: Option<PathBuf>,
-    #[arg(long, value_enum)]
-    mode: Option<BakeMode>,
-    #[arg(long)]
-    directional: bool,
-    #[arg(long)]
-    include_direct: bool,
-    #[arg(long)]
-    pin_baked: bool,
-    #[arg(long)]
-    dry_run: bool,
 }
 #[derive(Subcommand, Debug)]
 enum UiCommand {
@@ -659,92 +348,6 @@ enum UiCommand {
         check: bool,
     },
 }
-mod verification;
-use verification::{ReplayCommand, VerifyCommand, VerifySuiteArg, replay_command, verify_command};
-#[cfg(feature = "delivery")]
-mod capture;
-#[cfg(feature = "delivery")]
-use capture::{CaptureCommand, capture_command};
-#[derive(Subcommand, Debug)]
-enum SessionCommand {
-    Start(StartArgs),
-    Status,
-    Pause,
-    Resume,
-    Rebuild(SessionRebuild),
-    Stop,
-    Step {
-        #[arg(long)]
-        ticks: Option<u32>,
-    },
-    Observe {
-        #[arg(long)]
-        view: String,
-        #[arg(long)]
-        filter: Option<String>,
-    },
-    Run(SessionOp),
-    Patch(SessionPatch),
-    Sync(SessionSync),
-    Checkpoint(SessionCheckpoint),
-    Events(SessionEvents),
-}
-#[derive(Args, Debug)]
-struct SessionRebuild {
-    #[arg(long,value_parser=["regression","reconstruction"])]
-    mode: Option<String>,
-    #[arg(long,value_parser=["batch","per-tick","host-frame"])]
-    drive: Option<String>,
-    #[arg(long)]
-    bin: Option<String>,
-    #[arg(long)]
-    replay: Option<PathBuf>,
-    #[arg(long)]
-    target_tick: Option<u64>,
-    #[arg(long)]
-    release: bool,
-}
-#[derive(Args, Debug)]
-struct SessionOp {
-    #[arg(long)]
-    op: String,
-    #[arg(long)]
-    ticks: Option<u32>,
-    #[arg(long)]
-    payload: Option<String>,
-}
-#[derive(Args, Debug)]
-struct SessionPatch {
-    #[arg(long)]
-    op: String,
-    #[arg(long)]
-    payload: String,
-}
-#[derive(Args, Debug)]
-struct SessionSync {
-    #[arg(long,value_parser=["observed","applied","presented"])]
-    stage: String,
-    #[arg(long)]
-    path: Vec<String>,
-    #[arg(long,value_parser=parse_duration)]
-    timeout: Option<Duration>,
-}
-#[derive(Args, Debug)]
-struct SessionCheckpoint {
-    #[arg(long)]
-    op: String,
-    #[arg(long)]
-    checkpoint_id: Option<u64>,
-}
-#[derive(Args, Debug)]
-struct SessionEvents {
-    #[arg(long)]
-    since: Option<u64>,
-    #[arg(long)]
-    limit: Option<usize>,
-    #[arg(long)]
-    channel: Vec<String>,
-}
 #[derive(Subcommand, Debug)]
 enum McpArgs {
     Serve {
@@ -752,77 +355,6 @@ enum McpArgs {
         editor_ipc: bool,
     },
 }
-fn positive(s: &str) -> Result<f32, String> {
-    s.parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.)
-        .ok_or_else(|| "expected positive finite height".into())
-}
-pub(super) fn parse_duration(value: &str) -> Result<Duration, String> {
-    let mut total = 0.0;
-    let mut rest = value;
-    while !rest.is_empty() {
-        let digits = rest
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(rest.len());
-        if digits == 0 {
-            return Err("duration requires a number and unit".into());
-        }
-        let n: f64 = rest[..digits].parse().map_err(|_| "invalid duration")?;
-        rest = &rest[digits..];
-        let len = if rest.starts_with("ms") {
-            2
-        } else if rest.starts_with(['s', 'm', 'h']) {
-            1
-        } else {
-            return Err("duration units are ms, s, m, or h".into());
-        };
-        total += n * match &rest[..len] {
-            "ms" => 0.001,
-            "s" => 1.0,
-            "m" => 60.0,
-            "h" => 3600.0,
-            _ => unreachable!(),
-        };
-        rest = &rest[len..]
-    }
-    if !(0.001..=3600.).contains(&total) {
-        return Err("duration must be between 1ms and 1h".into());
-    }
-    Duration::try_from_secs_f64(total).map_err(|_| "duration is out of range".into())
-}
-fn absolute(p: PathBuf) -> PathBuf {
-    if p.is_absolute() {
-        p
-    } else {
-        env::current_dir().unwrap_or_default().join(p)
-    }
-}
-fn infer_package(destination: &std::path::Path) -> Result<String, String> {
-    let err =
-        || "could not infer a package name from the destination. Pass --package <name>".to_owned();
-    let path = std::path::absolute(destination).map_err(|_| err())?;
-    let name = path.file_name().and_then(OsStr::to_str).ok_or_else(err)?;
-    let name = name
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-        .to_ascii_lowercase();
-    let name = name.trim_matches(['-', '_']);
-    if name.is_empty() || name.len() > 59 {
-        return Err(err());
-    }
-    if name.starts_with(|ch: char| ch.is_ascii_digit())
-        || name == "nara"
-        || name.starts_with("nara_")
-    {
-        Ok(format!("game-{name}"))
-    } else {
-        Ok(name.to_owned())
-    }
-}
-
 impl CliCommand {
     fn uses_project(&self) -> bool {
         match self {
@@ -855,38 +387,6 @@ impl CliCommand {
     }
 }
 
-fn make_global(a: GlobalArgs, uses_project: bool) -> Result<Global, ParseError> {
-    let project = uses_project.then(|| absolute(a.project));
-    if project.as_ref().is_some_and(|p| p.to_str().is_none()) {
-        return Err(ParseError::Usage("project requires a UTF-8 path".into()));
-    }
-    Ok(Global {
-        console_drain: Default::default(),
-        project,
-        trusted: a.trusted,
-        format: if a.json {
-            Format::Json
-        } else {
-            match a.format.unwrap_or_default() {
-                CliFormat::Human => Format::Human,
-                CliFormat::Short => Format::Short,
-                CliFormat::Json => Format::Json,
-                CliFormat::JsonLines => Format::JsonLines,
-            }
-        },
-        color: match a.color {
-            CliColor::Auto => None,
-            CliColor::Always => Some(true),
-            CliColor::Never => Some(false),
-        },
-        quiet: a.quiet,
-        verbose: a.verbose,
-        deny_warnings: a.deny_warnings,
-    })
-}
-fn project(g: &Global) -> PathBuf {
-    g.project.clone().unwrap_or_else(|| PathBuf::from("."))
-}
 fn run_options(a: RunArgs, supervised: bool) -> (RunOptions, Vec<OsString>) {
     (
         RunOptions {
@@ -906,54 +406,11 @@ fn run_options(a: RunArgs, supervised: bool) -> (RunOptions, Vec<OsString>) {
         a.game_args,
     )
 }
-fn tx(
-    paths: Vec<PathBuf>,
-    dry_run: bool,
-    overwrite: bool,
-    settings: Option<String>,
-    height: Option<f32>,
-    ipc: Option<PathBuf>,
-) -> TransactionOptions {
-    TransactionOptions {
-        paths,
-        dry_run,
-        overwrite,
-        settings,
-        target_height: height,
-        editor_ipc: ipc,
-    }
-}
-
 pub(super) enum ParseError {
     Display(String),
     Usage(String),
     Trust(&'static str),
 }
-// Inspect clap's typed paths, including nested subcommands and environment defaults.
-// Game arguments are opaque OsStrings and need not be Unicode.
-fn validate_paths(matches: &clap::ArgMatches, command: &str) -> Result<(), ParseError> {
-    for id in matches.ids() {
-        if let Ok(Some(paths)) = matches.try_get_many::<PathBuf>(id.as_str()) {
-            for path in paths {
-                // Only caller-relative arguments inherit the working directory. The
-                // project (including its implicit default) is resolved once in make_global.
-                if path.to_str().is_none()
-                    || (id != "project"
-                        && discovery::path_base(command, id.as_str()) == Some("cwd")
-                        && absolute(path.clone()).to_str().is_none())
-                {
-                    return Err(ParseError::Usage(format!("{id} requires a UTF-8 path")));
-                }
-            }
-        }
-    }
-    if let Some((name, subcommand)) = matches.subcommand() {
-        let path = format!("{command} {name}");
-        validate_paths(subcommand, path.trim_start())?;
-    }
-    Ok(())
-}
-
 pub(super) fn parse_with(
     input: impl IntoIterator<Item = OsString>,
     out: &mut Global,
@@ -1157,339 +614,6 @@ pub(super) fn parse_with(
     }
     Ok(c)
 }
-fn inspect_target(a: InspectArgs) -> Result<InspectTarget, ParseError> {
-    match a {
-        InspectArgs::Project => Ok(InspectTarget::Project),
-        InspectArgs::Scene { scene } => Ok(InspectTarget::Scene(scene)),
-        InspectArgs::Asset { asset } => Ok(InspectTarget::Asset(asset)),
-        InspectArgs::Schema { example } => Ok(example
-            .map(InspectTarget::SchemaExample)
-            .unwrap_or(InspectTarget::Project)),
-        InspectArgs::Space(s) => {
-            if s.digest {
-                Ok(InspectTarget::SpatialDigest(s.scene))
-            } else {
-                Ok(InspectTarget::SpatialQuery {
-                    scene: s.scene,
-                    spec: s.query.ok_or_else(|| {
-                        ParseError::Usage("inspect space requires --digest or --query".into())
-                    })?,
-                })
-            }
-        }
-        #[cfg(feature = "delivery")]
-        InspectArgs::ExportProfile { preset, target } => Ok(InspectTarget::ExportProfile(
-            nara_project::workflow::ExportOptions {
-                target: target.map(|t| match t {
-                    Target::Host => nara_project::workflow::ExportTarget::Host,
-                    Target::Web => nara_project::workflow::ExportTarget::Web,
-                }),
-                preset,
-                ..Default::default()
-            },
-        )),
-        InspectArgs::PrefabProvenance { scene, entity } => Ok(InspectTarget::Prefab(scene, entity)),
-    }
-}
-fn asset_command(a: AssetCommand, p: &Path) -> Result<Command, ParseError> {
-    let project = p.to_path_buf();
-    match a {
-        AssetCommand::Probe { path, max_ram_mb } => Ok(Command::Probe {
-            project,
-            path: path.to_string_lossy().into_owned(),
-            ram: max_ram_mb.map(|v| v * 1024 * 1024),
-            plan: false,
-            target_height: None,
-        }),
-        AssetCommand::Plan {
-            path,
-            target_height,
-            max_ram_mb,
-        } => Ok(Command::Probe {
-            project,
-            path: path.to_string_lossy().into_owned(),
-            ram: max_ram_mb.map(|v| v * 1024 * 1024),
-            plan: true,
-            target_height,
-        }),
-        AssetCommand::Apply(x) => {
-            if x.settings.is_none() && x.target_height.is_none() {
-                return Err(ParseError::Usage(
-                    "asset apply requires --settings or --target-height".into(),
-                ));
-            }
-            Ok(Command::Transaction {
-                project,
-                action: "apply".into(),
-                options: tx(
-                    vec![x.asset],
-                    x.dry_run,
-                    x.overwrite,
-                    x.settings,
-                    x.target_height,
-                    x.editor_ipc_dir,
-                ),
-            })
-        }
-        AssetCommand::Mv(x) => Ok(Command::Transaction {
-            project,
-            action: "mv".into(),
-            options: tx(
-                vec![x.source, x.destination],
-                x.dry_run,
-                x.overwrite,
-                None,
-                None,
-                x.editor_ipc_dir,
-            ),
-        }),
-        AssetCommand::Cp(x) => Ok(Command::Transaction {
-            project,
-            action: "cp".into(),
-            options: tx(
-                vec![x.source, x.destination],
-                x.dry_run,
-                x.overwrite,
-                None,
-                None,
-                x.editor_ipc_dir,
-            ),
-        }),
-        AssetCommand::Recover { editor_ipc_dir } => Ok(Command::Transaction {
-            project,
-            action: "recover".into(),
-            options: tx(Vec::new(), false, false, None, None, editor_ipc_dir),
-        }),
-        AssetCommand::ShaderScaffold { role } => Ok(Command::Scaffold(role)),
-        #[cfg(feature = "delivery")]
-        AssetCommand::ShaderCheck { path } => Ok(Command::ShaderCheck(path)),
-        AssetCommand::SchemaRefresh => Ok(Command::Schema {
-            project,
-            refresh: true,
-        }),
-        AssetCommand::SpriteSlice(x) => Ok(Command::Sprite {
-            project,
-            action: "sprite-slice".into(),
-            options: SpriteOptions {
-                paths: vec![x.source],
-                output: x.out.map(absolute),
-                dry_run: x.dry_run,
-                overwrite: x.overwrite,
-                cols: x.cols,
-                rows: x.rows,
-                cell_width: x.cell_width,
-                cell_height: x.cell_height,
-                alpha_islands: x.alpha_islands,
-                ..Default::default()
-            },
-        }),
-        AssetCommand::SpriteAtlas(x) => Ok(Command::Sprite {
-            project,
-            action: "sprite-atlas".into(),
-            options: SpriteOptions {
-                paths: vec![x.source_dir],
-                output: x.out.map(absolute),
-                dry_run: x.dry_run,
-                overwrite: x.overwrite,
-                padding: x.padding,
-                extrude: x.extrude,
-                max_size: x.max_size,
-                allow_rotation: x.allow_rotation,
-                ..Default::default()
-            },
-        }),
-        #[cfg(feature = "delivery")]
-        AssetCommand::BakeLighting(x) => {
-            let explicit = x.mode.map(|mode| match mode {
-                BakeMode::Indirect => nara_bake_lighting::BakeLightingMode::Indirect,
-                BakeMode::Static => nara_bake_lighting::BakeLightingMode::Static,
-                BakeMode::MixedShadowmask => nara_bake_lighting::BakeLightingMode::MixedShadowmask,
-            });
-            let mode =
-                nara_bake_lighting::BakeLightingOptions::resolve_mode(explicit, x.include_direct)
-                    .map_err(|e| ParseError::Usage(e.into()))?;
-            Ok(Command::BakeLighting {
-                project,
-                options: nara_bake_lighting::BakeLightingOptions {
-                    scene: x.scene,
-                    samples: x.samples,
-                    bounces: x.bounces,
-                    atlas_size: x.atlas_size,
-                    output_dir: x.out.map(absolute),
-                    directional_lightmaps: x.directional,
-                    pin_baked: x.pin_baked,
-                    dry_run: x.dry_run,
-                    mode,
-                },
-            })
-        }
-    }
-}
-fn session_command(a: SessionCommand, p: &Path) -> Result<Command, ParseError> {
-    let mut o = SessionOptions::default();
-    let mut args = serde_json::json!({});
-    match a {
-        SessionCommand::Start(x) => {
-            use std::io::IsTerminal;
-            let mode = x.mode.unwrap_or_else(|| {
-                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                    Launch::Windowed
-                } else {
-                    Launch::Headless
-                }
-            });
-            let (r, g) = run_options(
-                RunArgs {
-                    mode: Some(mode),
-                    bin: x.bin,
-                    features: x.features,
-                    source: x.source,
-                    cooked: false,
-                    release: x.release,
-                    game_args: x.game_args,
-                },
-                true,
-            );
-            return Ok(Command::Run {
-                project: p.to_path_buf(),
-                options: r,
-                game_args: g,
-            });
-        }
-        SessionCommand::Status => o.action = "status".into(),
-        SessionCommand::Pause => o.action = "pause".into(),
-        SessionCommand::Resume => o.action = "resume".into(),
-        SessionCommand::Stop => o.action = "stop".into(),
-        SessionCommand::Step { ticks } => {
-            o.action = "step".into();
-            o.ticks = ticks
-        }
-        SessionCommand::Observe { view, filter } => {
-            o.action = "observe".into();
-            args["view"] = view.into();
-            if let Some(v) = filter {
-                args["filter"] = serde_json::from_str(&v)
-                    .map_err(|e| ParseError::Usage(format!("--filter: {e}")))?
-            }
-        }
-        SessionCommand::Run(x) => {
-            o.action = "run".into();
-            args["op"] = x.op.into();
-            if let Some(v) = x.ticks {
-                args["ticks"] = v.into()
-            }
-            if let Some(payload) = x.payload {
-                merge_payload(&mut args, &payload)?;
-            }
-            if args["op"] == "step_fixed" && args.get("ticks").is_none() {
-                args["ticks"] = 1.into();
-            }
-        }
-        SessionCommand::Patch(x) => {
-            o.action = "patch".into();
-            args["op"] = x.op.into();
-            merge_payload(&mut args, &x.payload)?
-        }
-        SessionCommand::Sync(x) => {
-            o.action = "sync".into();
-            args["stage"] = x.stage.into();
-            args["paths"] = serde_json::json!(x.path);
-            if let Some(t) = x.timeout {
-                args["timeout_ms"] = serde_json::json!(t.as_millis());
-            }
-        }
-        SessionCommand::Checkpoint(x) => {
-            o.action = "checkpoint".into();
-            args["op"] = x.op.into();
-            if let Some(v) = x.checkpoint_id {
-                args["checkpoint_id"] = v.into()
-            }
-        }
-        SessionCommand::Events(x) => {
-            o.action = "events".into();
-            o.since = x.since;
-            o.limit = x.limit;
-            o.channels = x
-                .channel
-                .iter()
-                .map(|v| {
-                    EventChannel::parse(v)
-                        .ok_or_else(|| ParseError::Usage("invalid event channel".into()))
-                })
-                .collect::<Result<_, _>>()?
-        }
-        SessionCommand::Rebuild(x) => {
-            o.action = "rebuild".into();
-            if let Some(v) = x.mode {
-                args["mode"] = v.into()
-            }
-            if let Some(v) = x.drive {
-                args["drive"] = v.replace('-', "_").into()
-            }
-            if let Some(v) = x.bin {
-                args["binary"] = v.into()
-            }
-            if let Some(v) = x.replay {
-                args["replay"] = absolute(v).to_string_lossy().into_owned().into()
-            }
-            if let Some(v) = x.target_tick {
-                args["target_tick"] = v.into()
-            }
-            args["release"] = x.release.into()
-        }
-    }
-    if o.ticks
-        .is_some_and(|n| !(1..=nara_project::workflow::MAX_STEP_FIXED_TICKS).contains(&n))
-    {
-        return Err(ParseError::Usage("invalid tick count".into()));
-    }
-    if matches!(
-        o.action.as_str(),
-        "run" | "patch" | "checkpoint" | "observe" | "sync"
-    ) {
-        nara_project::workflow::DevSession::validate_command(&o.action, args.clone())
-            .map_err(|e| ParseError::Usage(e.to_string()))?;
-    }
-    o.arguments = args;
-    Ok(Command::Session {
-        project: p.to_path_buf(),
-        options: o,
-    })
-}
-fn merge_payload(a: &mut serde_json::Value, s: &str) -> Result<(), ParseError> {
-    let v: serde_json::Value =
-        serde_json::from_str(s).map_err(|e| ParseError::Usage(format!("--payload: {e}")))?;
-    let serde_json::Value::Object(m) = v else {
-        return Err(ParseError::Usage("--payload must be an object".into()));
-    };
-    for (k, v) in m {
-        if a.get(&k).is_some() {
-            return Err(ParseError::Usage(format!("conflicting payload field {k}")));
-        }
-        a[&k] = v
-    }
-    Ok(())
-}
-impl Command {
-    pub(super) fn has_receipt(&self) -> bool {
-        match self {
-            Self::Check { options, .. } => options.fix,
-            Self::Run { options, .. } => options.supervised,
-            Self::Clean { .. }
-            | Self::Session { .. }
-            | Self::Codegen { .. }
-            | Self::Sprite { .. }
-            | Self::Transaction { .. }
-            | Self::Schema { refresh: true, .. }
-            | Self::UiCompile { .. }
-            | Self::New { .. } => true,
-            #[cfg(feature = "delivery")]
-            Self::BakeLighting { .. } | Self::Export { .. } | Self::Cook { .. } => true,
-            _ => false,
-        }
-    }
-}
-mod discovery;
 pub(super) fn completion_command() -> clap::Command {
     // Some clap_complete generators include hidden subcommands in their scripts.
     let root = Cli::command();
