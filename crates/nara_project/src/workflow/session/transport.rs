@@ -109,7 +109,12 @@ impl Inbox<'_> {
             .dir
             .open_file(name)
             .and_then(|mut file| nara_core::vfs::read_bounded(&mut file, CONTROL_LIMIT));
-        fs::remove_file(claimed)?;
+        if let Err(error) = fs::remove_file(claimed)
+            && error.kind() != io::ErrorKind::NotFound
+            && bytes.is_ok()
+        {
+            return Err(error);
+        }
         // Only a valid nonce identifies a client. Report malformed requests
         // locally and keep serving without publishing an uncorrelated reply.
         let message = match bytes {
@@ -141,6 +146,28 @@ impl Inbox<'_> {
         );
         Ok(None)
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn claim_preserves_open_error_when_cleanup_also_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root
+        .path()
+        .join(ProjectWorkspaceLayout::SESSION_REQUEST_FILE);
+    fs::create_dir(&path).unwrap();
+    let dir = SafeDir::open_canonical_root(root.path()).unwrap();
+    let spool = EventSpool::in_memory(1);
+    let inbox = Inbox {
+        dir: &dir,
+        path: &path,
+        spool: &spool,
+    };
+    // SafeDir rejects a directory as invalid input. Unlinking it would report IsADirectory.
+    assert_eq!(
+        inbox.claim().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 #[test]

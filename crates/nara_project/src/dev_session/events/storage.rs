@@ -267,7 +267,7 @@ impl EventSpool {
             ring.push_back(record.clone());
         }
         let before = ring.len();
-        if before > capacity {
+        while ring.len() > capacity {
             ring.pop_front();
         }
         trim_ring_to_byte_budget(&mut ring, MAX_SPOOL_FILE_BYTES - HEADER_BYTES)?;
@@ -300,6 +300,30 @@ impl EventSpool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_trims_all_excess_records_after_capacity_shrinks() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        let spool = EventSpool::with_file(&path, 4).unwrap();
+        for message in ["one", "two", "three", "four"] {
+            spool.push(
+                EventChannel::Runtime,
+                EventLevel::Info,
+                &EventStamp::default(),
+                None,
+                message,
+                None,
+            );
+        }
+        spool.state().capacity = 1;
+        spool.rotate(&path, None, 0).unwrap();
+        let records = read_spool_file(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].message, "four");
+        assert_eq!(spool.state().dropped_count, 3);
+    }
+
     #[test]
     fn retired_history_does_not_hide_the_live_tail() {
         let root = tempfile::tempdir().unwrap();

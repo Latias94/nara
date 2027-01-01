@@ -73,7 +73,14 @@ pub fn run_isolated_probe(
         return invalid_root(partial);
     };
     let target_path = resolve_target_path(request);
-    if let Ok(meta) = fs::metadata(&target_path) {
+    let metadata = match &root {
+        None => fs::metadata(&target_path).ok(),
+        Some(root) => CanonicalPath::resolve_existing(&target_path)
+            .ok()
+            .filter(|path| root.contains(path))
+            .and_then(|path| fs::symlink_metadata(path.as_path()).ok()),
+    };
+    if let Some(meta) = metadata.filter(fs::Metadata::is_file) {
         partial.file_bytes = meta.len();
     }
     // Resolve the root in the caller's cwd. Keep the original path on the wire
@@ -348,4 +355,38 @@ pub(super) fn bounded_report_line(
         ));
     }
     Ok(bytes.bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_isolated_probe_only_reports_confined_file_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let outside = dir.path().join("outside.png");
+        fs::write(&outside, b"private").unwrap();
+        fs::write(root.join("asset.png"), b"asset").unwrap();
+        let probe = |path: &str| {
+            let request = ProbeRequest {
+                protocol_version: PROBE_PROTOCOL_VERSION,
+                path: path.into(),
+                project_root: Some(root.to_string_lossy().into_owned()),
+                limits: ProbeLimits::DEFAULT,
+            };
+            let report = run_isolated_probe(Path::new("unused"), &[], &request, || true);
+            assert_eq!(report.diagnostics[0].code, "nara.probe.cancelled");
+            report.file_bytes
+        };
+        assert_eq!(probe("asset.png"), 5);
+        assert_eq!(probe("../outside.png"), 0);
+        assert_eq!(probe(outside.to_str().unwrap()), 0);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link.png")).unwrap();
+            assert_eq!(probe("link.png"), 0);
+        }
+    }
 }

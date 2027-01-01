@@ -1,13 +1,13 @@
 use super::*;
 use nara_asset::NpakEntryKind;
 use nara_asset::{ImportedProduct, ProductCompression, video::*};
-use nara_video::demux::{DemuxStep, WebmDemuxer};
+use nara_video::demux::{DemuxStep, Track, WebmDemuxer};
 use std::io::Cursor;
 const SOURCE_LIMIT: usize = 256 << 20;
 pub(super) fn register(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
     registry.register_limited_path_independent_adapter_with_extensions(
         nara_asset::VIDEO_IMPORTER,
-        "nara.video.nvid.v2",
+        "nara.video.nvid.v3",
         SOURCE_LIMIT,
         nara_asset::VIDEO_EXTENSIONS,
         import,
@@ -18,6 +18,12 @@ pub(super) fn register(registry: &mut ImporterRegistry) -> Result<(), ImportErro
 struct Settings {
     poster: Option<nara_core::AssetId>,
     companion_opus: Option<nara_core::AssetId>,
+}
+fn packet_track(tracks: &[Track], number: u32) -> Result<&Track, ImportError> {
+    tracks
+        .iter()
+        .find(|t| t.number == number)
+        .ok_or_else(|| invalid("packet references unknown track"))
 }
 fn import(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
     let settings: Settings = ctx.settings()?;
@@ -37,16 +43,16 @@ fn import(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, Impor
             DemuxStep::End => break,
             DemuxStep::Packet(p) => p,
         };
-        let t = demux.tracks.iter().find(|t| t.number == p.track).unwrap();
+        let t = packet_track(&demux.tracks, p.track)?;
         if t.codec == "A_OPUS" {
-            if opus.is_none() {
-                opus = Some(Ogg::new(
+            let ogg = match &mut opus {
+                Some(ogg) => ogg,
+                None => opus.insert(Ogg::new(
                     &t.private,
                     t.delay_ns,
                     p.discard_padding_ns.min(0).unsigned_abs(),
-                )?)
-            }
-            let ogg = opus.as_mut().unwrap();
+                )?),
+            };
             if p.lace_index == 0 {
                 ogg.check_timestamp(p.pts_us, demux.timestamp_scale_ns())?;
             }
@@ -55,6 +61,9 @@ fn import(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, Impor
             if p.keyframe {
                 if layout.cues.len() >= 65536 {
                     return Err(invalid("too many video cues"));
+                }
+                if layout.cues.last().is_some_and(|cue| cue.pts_us >= p.pts_us) {
+                    return Err(invalid("keyframe timestamps must be strictly increasing"));
                 }
                 layout.cues.push(VideoCue {
                     pts_us: p.pts_us,
@@ -367,6 +376,33 @@ mod tests {
             ),
         ]
         .concat()
+    }
+    #[test]
+    fn packet_requires_a_declared_track() {
+        let tracks = [Track {
+            number: 1,
+            ..Default::default()
+        }];
+        assert!(
+            matches!(packet_track(&tracks, 2), Err(ImportError::Adapter(e)) if e.to_string() == "packet references unknown track")
+        );
+    }
+    #[test]
+    fn keyframes_reject_duplicate_and_decreasing_timestamps() {
+        let meta = nara_asset::AssetMeta::from_ron(
+            r#"(id: "0193a100-1111-7000-8000-000000000701", importer: "nara.video", settings: ())"#,
+        )
+        .unwrap();
+        let ctx = ImportContext::new(&meta, "desktop");
+        for pts in [60, 59] {
+            let cluster = el(
+                0x1f43b675,
+                &[el(0xe7, &[0]), el(0xa3, &[129, 0, pts, 128, 5])].concat(),
+            );
+            assert!(
+                matches!(import(&webm(&cluster), &ctx), Err(ImportError::Adapter(e)) if e.to_string() == "keyframe timestamps must be strictly increasing")
+            );
+        }
     }
     #[test]
     fn chunk_directory_is_seekable() {
