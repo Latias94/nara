@@ -15,6 +15,19 @@ pub(super) fn should_present(
 }
 
 impl DesktopPresentationDriver {
+    pub(super) fn recover_draw(
+        &mut self,
+        world: &mut World,
+        handles: &BackendWindowHandles,
+        frame: &RenderFrame,
+    ) -> Result<bool, AppRunError> {
+        if let Some(packet) = frame.packets().first() {
+            packet.finish_submission(world, false);
+        }
+        self.recover_device(world, handles)?;
+        Ok(false)
+    }
+
     pub(super) fn finish_draw(
         &mut self,
         world: &mut World,
@@ -52,6 +65,20 @@ impl DesktopPresentationDriver {
             .ok_or_else(|| desktop_error(WgpuRenderError::DeviceUnavailable))?;
         #[cfg(not(feature = "gpu-resource-stats"))]
         let _ = present_wait_ns;
+        // A synchronous failure can precede the backend's device-lost callback.
+        // All acquired images have already been presented or discarded here.
+        let lost =
+            |error: &WgpuRenderError| crate::device::is_device_lost(error, renderer.context());
+        if rendered
+            .as_ref()
+            .is_some_and(|result| result.as_ref().is_err_and(lost))
+            || acquired
+                .iter()
+                .any(|(_, _, (_, _, result))| result.as_ref().is_err_and(lost))
+        {
+            drop(rendered);
+            return self.recover_draw(world, handles, &frame);
+        }
         let mut retry_first_frame = false;
         let mut first_error = None;
         let mut failed_hooks = Vec::new();
@@ -106,6 +133,10 @@ impl DesktopPresentationDriver {
                 }
                 let healthy = match renderer.check_errors() {
                     Ok(()) => true,
+                    Err(error) if crate::device::is_device_lost(&error, renderer.context()) => {
+                        drop(output);
+                        return self.recover_draw(world, handles, &frame);
+                    }
                     Err(error) => {
                         first_error.get_or_insert_with(|| desktop_error(error));
                         false
@@ -162,6 +193,10 @@ impl DesktopPresentationDriver {
                     {
                         world.resource::<Lifecycle>().withdraw_presentation(stamp);
                         self.publication.submitted.remove(&RenderTarget::Window(id));
+                        if crate::device::is_device_lost(&error, renderer.context()) {
+                            drop(output);
+                            return self.recover_draw(world, handles, &frame);
+                        }
                         failed_hooks.push(id);
                         first_error.get_or_insert_with(|| desktop_error(error));
                         continue;
@@ -248,7 +283,7 @@ impl DesktopPresentationDriver {
                     busy.extend(configured.iter().map(|&(id, _, _)| id));
                 }
             }
-            (Some(Err(error @ (WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost))), _) => {
+            (Some(Err(error @ WgpuRenderError::Device(_))), _) => {
                 return Err(desktop_error(error));
             }
             (Some(Err(error)), _) => {

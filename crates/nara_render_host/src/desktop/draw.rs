@@ -83,17 +83,19 @@ impl DesktopPresentationDriver {
         let mut changed = redraw_targets.clone();
         if !new_frame && !images.is_empty() {
             changed.extend(images.iter().copied().map(RenderTarget::Image));
-            let resolved = match self
-                .renderer
-                .as_mut()
-                .map(|renderer| renderer.redraw_packets(world, &frame))
-            {
-                Some(Ok(packets)) => packets,
-                Some(Err(error)) => {
-                    record_wgpu_error(world, &error);
-                    None
+            let resolved = if let Some(renderer) = &mut self.renderer {
+                match renderer.redraw_packets(world, &frame) {
+                    Ok(packets) => packets,
+                    Err(error) if crate::device::is_device_lost(&error, renderer.context()) => {
+                        return self.recover_draw(world, handles, &frame);
+                    }
+                    Err(error) => {
+                        record_wgpu_error(world, &error);
+                        None
+                    }
                 }
-                None => None,
+            } else {
+                None
             };
             propagate_image_redraws(resolved.as_deref().unwrap_or(frame.packets()), &mut changed);
             images.extend(image_packets.keys().copied().filter(|id| {
@@ -195,6 +197,11 @@ impl DesktopPresentationDriver {
                     }
                 }
                 Err(SurfaceError::Gpu(WgpuRenderError::GpuBoundaryBusy)) => busy.push(id),
+                Err(SurfaceError::Gpu(error))
+                    if crate::device::is_device_lost(&error, &context) =>
+                {
+                    return self.recover_draw(world, handles, &frame);
+                }
                 Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
                 Err(error) => {
                     record_surface_error(world, &error);
@@ -305,7 +312,7 @@ impl DesktopPresentationDriver {
                             Ok(SurfaceAcquisition::Lost) => {
                                 detached.push(id);
                             }
-                            Err(SurfaceError::Gpu(error)) => return Err(desktop_error(error)),
+                            Err(SurfaceError::Gpu(error)) => return Err(error),
                             Err(error) => {
                                 acquire_errors
                                     .push((error.to_string(), classify_surface_error(&error)));
@@ -315,7 +322,14 @@ impl DesktopPresentationDriver {
                     }
                     Ok(acquired)
                 },
-            )?;
+            );
+            let submission = match submission {
+                Ok(submission) => submission,
+                Err(error) if crate::device::is_device_lost(&error, &context) => {
+                    return self.recover_draw(world, handles, &frame);
+                }
+                Err(error) => return Err(desktop_error(error)),
+            };
             (submission.output, submission.acquired, submission.prewarm)
         };
         for (error, kind) in acquire_errors {

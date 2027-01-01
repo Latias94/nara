@@ -1,5 +1,7 @@
 //! CPU-only render-frame packets, views, presentation mappings, debug draw queues, and materials.
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "material")]
 pub use bytemuck::{NoUninit, Pod, Zeroable};
 

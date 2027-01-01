@@ -302,6 +302,7 @@ impl DesktopPresentationDriver {
             }
             drop(context);
         }
+        self.prune_closed_surfaces(world, handles);
         self.device.restart(epoch);
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         world

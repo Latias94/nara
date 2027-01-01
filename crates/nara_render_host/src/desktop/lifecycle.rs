@@ -254,6 +254,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                 ..Default::default()
             };
         }
+        self.prune_closed_surfaces(runtime.world(), handles);
         if let Some(machine) = runtime.world().get_resource::<Lifecycle>()
             && self.renderer.is_none()
             && machine.gpu().phase == Phase::WaitingForRetirement

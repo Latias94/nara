@@ -173,10 +173,12 @@ impl OffscreenRunner {
         let mut runner = Self {
             worker: Default::default(),
             returned: Default::default(),
-            pending: None,
             extent: None,
             status: Default::default(),
-            runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
+            runtime: RuntimeOwner {
+                instance: Some(RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?),
+                pending: None,
+            },
             #[cfg(any(
                 feature = "render-diagnostics",
                 all(

@@ -24,16 +24,19 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>,
     if !DIMENSIONS.contains(&width) || !DIMENSIONS.contains(&height) {
         return Err(ReadbackError::InvalidPngDimensions { width, height });
     }
-    // PNG dimensions are 31-bit, so the RGBA byte count fits in u64.
-    let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)
-        .map_err(|_| ReadbackError::ImageTooLarge)?;
+    let stride = (width as usize)
+        .checked_mul(4)
+        .ok_or(ReadbackError::ImageTooLarge)?;
+    let expected = stride
+        .checked_mul(height as usize)
+        .ok_or(ReadbackError::ImageTooLarge)?;
     let actual = rgba.len();
     if actual != expected {
         return Err(ReadbackError::InvalidRgbaLength { expected, actual });
     }
 
-    let mut raw = png_buffer(expected + height as usize)?;
-    for row in rgba.chunks_exact(width as usize * 4) {
+    let mut raw = png_buffer(expected, height as usize, 1, 0)?;
+    for row in rgba.chunks_exact(stride) {
         raw.push(1); // Sub predicts each channel from the pixel to its left.
         raw.extend_from_slice(&row[..4]);
         let pairs = row[4..].iter().zip(row);
@@ -50,7 +53,7 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>,
     let zlib = stored_zlib(&raw)?;
     drop(raw);
 
-    let mut png = png_buffer(45 + zlib.len() + zlib.len().div_ceil(IDAT_CHUNK) * 12)?;
+    let mut png = png_buffer(zlib.len(), zlib.len().div_ceil(IDAT_CHUNK), 12, 45)?;
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = [0; 13];
     ihdr[..4].copy_from_slice(&width.to_be_bytes());
@@ -64,7 +67,17 @@ pub fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>,
     Ok(png)
 }
 
-fn png_buffer(len: usize) -> Result<Vec<u8>, ReadbackError> {
+fn png_buffer(
+    payload: usize,
+    count: usize,
+    per_item: usize,
+    fixed: usize,
+) -> Result<Vec<u8>, ReadbackError> {
+    let len = count
+        .checked_mul(per_item)
+        .and_then(|overhead| payload.checked_add(overhead))
+        .and_then(|len| len.checked_add(fixed))
+        .ok_or(ReadbackError::ImageTooLarge)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
@@ -75,7 +88,7 @@ fn png_buffer(len: usize) -> Result<Vec<u8>, ReadbackError> {
 #[cfg(any(test, target_family = "wasm"))]
 fn stored_zlib(raw: &[u8]) -> Result<Vec<u8>, ReadbackError> {
     const BLOCK: usize = u16::MAX as usize;
-    let mut zlib = png_buffer(raw.len() + raw.len().div_ceil(BLOCK) * 5 + 6)?;
+    let mut zlib = png_buffer(raw.len(), raw.len().div_ceil(BLOCK), 5, 6)?;
     zlib.extend([0x78, 0x01]);
     let mut blocks = raw.chunks(BLOCK).peekable();
     while let Some(block) = blocks.next() {

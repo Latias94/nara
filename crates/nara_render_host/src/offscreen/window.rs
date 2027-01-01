@@ -825,3 +825,116 @@ fn degraded_request_settles_failures_and_starts_health_at_install() {
         }
     }
 }
+
+#[test]
+fn worker_panic_discards_the_permit_and_retires_the_runtime_once() {
+    use nara_app::{
+        App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+        PluginShutdownContext,
+    };
+    use nara_render_core::gpu::{RenderPass, RenderPassContext, post_process::RenderPassTransfer};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Shutdown(Arc<AtomicUsize>);
+    impl Plugin for Shutdown {
+        fn declaration() -> &'static PluginDeclaration {
+            static DECLARATION: PluginDeclaration =
+                PluginDeclaration::new(PluginId::new("test.shutdown"), PluginCategory::Service);
+            &DECLARATION
+        }
+        fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn shutdown(&self, _: &mut PluginShutdownContext<'_>) -> Result<(), PluginError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    struct PanickingPass;
+    impl RenderPass for PanickingPass {
+        fn pipelined_transfer(&self) -> Option<RenderPassTransfer> {
+            Some(|pass| {
+                let pass: Box<dyn std::any::Any> = pass;
+                pass.downcast::<Self>().unwrap()
+            })
+        }
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            panic!("worker failed during recording")
+        }
+    }
+
+    for exit in ["flush", "finish", "drop"] {
+        let shutdown = Arc::new(AtomicUsize::default());
+        let mut app = App::new();
+        app.add_plugins((
+            nara_window::WindowPlugin::default(),
+            nara_render_core::RenderPlugin::default(),
+            Shutdown(shutdown.clone()),
+        ))
+        .unwrap();
+        let mut runner = OffscreenRunner::new_window(noop(), app, Default::default()).unwrap();
+        runner
+            .set_threading_mode(super::RenderThreadingMode::Pipelined)
+            .unwrap();
+        let epoch = runner.renderer().context().epoch();
+        runner
+            .renderer_mut()
+            .passes_mut()
+            .register_overlay(nara_render_core::graph::PassId("panic"), PanickingPass)
+            .unwrap();
+        assert!(
+            runner
+                .step_pipelined(std::time::Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+        let permit = runner.runtime.pending.as_ref().unwrap().0.1.unwrap();
+        match exit {
+            "flush" => {
+                assert!(matches!(
+                    runner.try_renderer(),
+                    Err(WgpuRenderError::DeviceUnavailable)
+                ));
+                assert!(matches!(
+                    runner.try_renderer_mut(),
+                    Err(WgpuRenderError::DeviceUnavailable)
+                ));
+                assert_eq!(runner.renderer().context().epoch(), epoch);
+                assert_eq!(runner.renderer_mut().context().epoch(), epoch);
+                for _ in 0..2 {
+                    assert!(matches!(
+                        runner.flush_and_sync(),
+                        Err(OffscreenRunnerError::Gpu(
+                            WgpuRenderError::DeviceUnavailable
+                        ))
+                    ));
+                    assert!(runner.runtime.pending.is_none());
+                    assert!(
+                        !runner
+                            .runtime
+                            .world()
+                            .resource::<Lifecycle>()
+                            .discard(permit)
+                    );
+                }
+                assert!(matches!(
+                    runner.into_renderer(),
+                    Err(OffscreenRunnerError::Gpu(
+                        WgpuRenderError::DeviceUnavailable
+                    ))
+                ));
+            }
+            "finish" => assert!(matches!(
+                runner.finish(),
+                Err(OffscreenRunnerError::Gpu(
+                    WgpuRenderError::DeviceUnavailable
+                ))
+            )),
+            _ => drop(runner),
+        }
+        assert_eq!(shutdown.load(Ordering::Relaxed), 1);
+    }
+}
