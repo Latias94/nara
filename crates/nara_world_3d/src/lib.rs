@@ -32,7 +32,9 @@ pub use streaming::{
 mod surface_accumulation;
 mod terrain;
 pub mod terrain_brush;
+pub use terrain_brush::{TerrainSplineCorridor, bake_spline_corridor_into_heightfield};
 mod trees;
+
 #[cfg(feature = "render")]
 mod water;
 #[path = "water/presets.rs"]
@@ -243,6 +245,21 @@ impl PluginGroup for World3dPlugin {
             .add_default::<World3dSimulationPlugin>()
             .add_default::<World3dRenderPlugin>()
     }
+}
+
+// Resident height samples and topology shared by terrain and foliage extraction.
+#[cfg(feature = "render")]
+#[derive(Default)]
+struct TerrainTileGeometry {
+    anchor: [f64; 3],
+    revision: u64,
+    steps: [f32; 4],
+    half_grids: [f32; 4],
+    padded: Option<std::sync::Arc<[f32]>>,
+    // Word offsets for rects, rect count, hole bits and the coarse shadow directory.
+    coverage: [u32; 4],
+    has_apron: bool,
+    pose: Option<([f64; 3], [f32; 3])>,
 }
 
 #[cfg(feature = "render")]

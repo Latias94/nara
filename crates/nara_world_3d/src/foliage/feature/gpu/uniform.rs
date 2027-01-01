@@ -16,6 +16,9 @@ pub(in crate::foliage::feature) struct FoliageUniform {
     terrain: [f32; 4],
     splat_grid: [f32; 4],
     clipmap: [u32; 4],
+    edge_steps: [f32; 4],
+    edge_half: [f32; 4],
+    edge_camera: [f32; 4],
     morph_bands: [f32; 4],
     rings: [[f32; 4]; MAX_RINGS],
     limits: [f32; 4],
@@ -72,6 +75,14 @@ const _: () = {
     assert!(std::mem::offset_of!(FoliageUniform, controls).is_multiple_of(16));
     assert!(size_of::<FoliageUniform>().is_multiple_of(16));
 };
+
+fn lod_distance(requested: f32, distance: f32) -> f32 {
+    if requested.is_finite() && requested >= 0. {
+        requested.min(distance * 0.99)
+    } else {
+        distance * 0.35
+    }
+}
 
 fn build_species_tables(settings: &crate::FoliageSettings3d) -> ([[f32; 4]; 5], [[f32; 4]; 5]) {
     let slots = settings.species_mix.as_array();
@@ -265,12 +276,14 @@ impl FoliageUniform {
         let height_from_eye =
             (transform.matrix3.transpose() * up).extend(-up.as_dvec3().dot(eye_from_field) as f32);
         let grid_axes = Mat3::from_cols(axes[0], up, axes[1]);
+        let eye = surface.local_eye(camera);
+        let pad = clipmap.map_or(0, |tile| tile.pad);
         let (resolution, ring_count, rings) =
             clipmap.map_or((0, 0, [[0.0; 4]; MAX_RINGS]), |clipmap| {
                 (
                     clipmap.resolution,
                     clipmap.rings as u32,
-                    ring_transforms(terrain, surface.local_eye(camera), clipmap.rings),
+                    ring_transforms(terrain, eye, clipmap.rings),
                 )
             });
 
@@ -360,7 +373,11 @@ impl FoliageUniform {
             terrain: [
                 size.x,
                 size.y,
-                terrain.height_scale(),
+                if pad == 0 {
+                    terrain.height_scale()
+                } else {
+                    1.0
+                },
                 (f64::from(finite(field.settings.min_elevation, 0.35)) - world_camera.y) as f32,
             ],
             splat_grid: [
@@ -369,7 +386,20 @@ impl FoliageUniform {
                 splats.size().x,
                 splats.size().y,
             ],
-            clipmap: [resolution, ring_count, 0, 0],
+            clipmap: [
+                resolution,
+                ring_count,
+                pad,
+                clipmap.map_or(0, |tile| tile.holes),
+            ],
+            edge_steps: clipmap.map_or([0.; 4], |tile| tile.steps),
+            edge_half: clipmap.map_or([0.; 4], |tile| tile.half_grids),
+            edge_camera: [
+                ((eye[0] / f64::from(size.x) + 0.5) * (terrain.columns() - 1) as f64) as f32,
+                ((eye[2] / f64::from(size.y) + 0.5) * (terrain.rows() - 1) as f64) as f32,
+                0.,
+                0.,
+            ],
             // Matches the snap blend and height morph bands in world3d::terrain.
             morph_bands: [0.50, 0.72, 0.75, 1.0],
             rings,
@@ -377,7 +407,7 @@ impl FoliageUniform {
                 finite(field.settings.max_slope_cos, 0.78).clamp(0.0, 1.0),
                 finite(field.settings.splat_threshold, 0.25).clamp(0.0, 1.0),
                 distance,
-                finite(field.settings.lod_distance, 35.0).clamp(0.0, distance * 0.99),
+                lod_distance(field.settings.lod_distance, distance),
             ],
             blade: [
                 finite(field.settings.blade_width, 0.07).clamp(0.002, 16.0),
@@ -630,3 +660,7 @@ mod grid_tests;
 #[cfg(test)]
 #[path = "../../../../tests/unit/foliage_controls.rs"]
 mod control_tests;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../../tests/integration/foliage_craft_gpu/indirect.rs"]
+mod indirect;

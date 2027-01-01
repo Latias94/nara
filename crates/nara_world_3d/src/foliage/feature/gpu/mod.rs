@@ -36,7 +36,7 @@ use crate::{
 #[cfg(test)]
 use super::trail::trail_compute_layout_entries;
 use super::{
-    FoliageField3d, TerrainClipmap, TerrainMaterialInfo,
+    FoliageField3d, TerrainClipmap,
     trail::{TrailSampleBinding, trail_clamp_sampler, trail_motion_layout_entries},
 };
 
@@ -50,15 +50,16 @@ use crate::gpu::{
 };
 use nara_render_core::gpu::{GpuByteBudget, MeteredAllocation};
 const POLICY: crate::GpuRetentionPolicy = crate::GpuRetentionPolicy::FOLIAGE;
-const INDIRECT_INITIAL: [u32; 4] = [7, 0, 0, 0];
+const INDIRECT_STRIDE: u64 = size_of::<[u32; 4]>() as u64;
+const INDIRECT_INITIAL: [[u32; 4]; 2] = [[0; 4]; 2];
 
 fn device_limits(limits: &wgpu::Limits) -> FoliageLimits {
-    // cs_scan uses one group with a shared u32 per lane. cs_count uses two mask words.
+    // cs_scan uses one group with a shared pair per lane. cs_count uses four mask words.
     let scan = FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0];
     let lanes = scan.max(CULL_LANES);
     if limits.max_compute_workgroup_size_x < lanes
         || limits.max_compute_invocations_per_workgroup < lanes
-        || limits.max_compute_workgroup_storage_size < (4 * scan).max(8)
+        || limits.max_compute_workgroup_storage_size < (8 * scan).max(16)
     {
         return FoliageLimits::new(0, 0);
     }
@@ -86,6 +87,7 @@ enum TerrainSplatKey {
 
 struct HeightfieldBuffers {
     source: Weak<Heightfield3dAsset>,
+    samples: Weak<[f32]>,
     heights: wgpu::Buffer,
     splats: wgpu::Buffer,
 }
@@ -255,7 +257,7 @@ impl FoliageGpu {
             });
         }
         self.fields
-            .retain(|_, field| field.source.strong_count() > 0);
+            .retain(|_, field| field.source.strong_count() > 0 && field.samples.strong_count() > 0);
         for slot in &mut self.slots {
             slot.motion = None;
             if slot.cull.as_ref().is_some_and(|((keys, splat_key), _)| {
@@ -277,10 +279,11 @@ impl FoliageGpu {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         asset: &Arc<Heightfield3dAsset>,
+        samples: &Arc<[f32]>,
     ) -> Result<HeightfieldKey, WgpuRenderError> {
         let key = (
             Arc::as_ptr(asset) as usize,
-            asset.heights().len(),
+            samples.as_ptr() as usize,
             asset.generation(),
         );
         let source = Arc::downgrade(asset);
@@ -289,11 +292,17 @@ impl FoliageGpu {
             .get(&key)
             .is_some_and(|cached| Weak::ptr_eq(&cached.source, &source))
         {
-            let (heights, splats) = self.heightfield_buffers.get(gpu, asset)?;
+            let (heights, splats) = if Arc::ptr_eq(samples, asset.heights()) {
+                self.heightfield_buffers.get(gpu, asset)?
+            } else {
+                self.heightfield_buffers
+                    .terrain_samples(gpu, asset, samples)?
+            };
             self.fields.insert(
                 key,
                 HeightfieldBuffers {
                     source,
+                    samples: Arc::downgrade(samples),
                     heights,
                     splats,
                 },
@@ -367,7 +376,7 @@ impl FoliageGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         index: usize,
         [heights, splats]: [&Arc<Heightfield3dAsset>; 2],
-        terrain_material: Option<&TerrainMaterialInfo>,
+        clipmap: Option<&TerrainClipmap>,
         needs_coverage: bool,
         motion: (MotionGroupKey, usize, wgpu::BindGroup),
         uniform: &FoliageUniform,
@@ -377,14 +386,20 @@ impl FoliageGpu {
         if capacity == 0 {
             return Err(WgpuRenderError::Capacity("nara_foliage3d_blades"));
         }
-        let height_key = self.cache_heightfield(gpu, heights)?;
-        let splat_key = self.cache_heightfield(gpu, splats)?;
+        let samples = clipmap.map_or(heights.heights(), |tile| &tile.samples);
+        let height_key = self.cache_heightfield(gpu, heights, samples)?;
+        let splat_key = if Arc::ptr_eq(heights, splats) {
+            height_key
+        } else {
+            self.cache_heightfield(gpu, splats, splats.heights())?
+        };
         let keys = [height_key, splat_key];
-        let terrain_splat_key = match terrain_material
-            .and_then(|mat| mat.material_splat.as_ref().map(|splat| (mat.entity, splat)))
+        let terrain_splat_key = if let Some(tile) = clipmap
+            && let Some(splat) = &tile.material.material_splat
         {
-            Some((entity, splat)) => self.cache_indexed_terrain_splat(gpu, entity, splat)?,
-            None => TerrainSplatKey::Heightfield(height_key),
+            self.cache_indexed_terrain_splat(gpu, tile.material.entity, splat)?
+        } else {
+            TerrainSplatKey::Heightfield(height_key)
         };
         let cache_key = (keys, terrain_splat_key);
 
@@ -469,30 +484,32 @@ impl FoliageGpu {
         });
         let scratch = self.scratch.as_ref().expect("cull scan buffer is resident");
         gpu.uploads().retain_charge(&scratch.buffer);
-        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("nara_foliage3d_cull"),
-            timestamp_writes: None,
+        gpu.record_scope("world.foliage.cull", |gpu| {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_foliage3d_cull"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &*bindings, &[]);
+            pass.set_bind_group(1, &scratch.bindings, &[]);
+            for ((pipeline, [x, y, z]), label) in self
+                .compute
+                .iter()
+                .zip([
+                    [workgroups, 1, 1],
+                    dispatch::dispatch_workgroups_1d(1, FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE),
+                    [workgroups, 1, 1],
+                ])
+                .zip([
+                    "world.foliage.cull",
+                    "world.foliage.scan",
+                    "world.foliage.emit",
+                ])
+            {
+                pass.insert_debug_marker(label);
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(x, y, z);
+            }
         });
-        pass.set_bind_group(0, &*bindings, &[]);
-        pass.set_bind_group(1, &scratch.bindings, &[]);
-        for ((pipeline, [x, y, z]), label) in self
-            .compute
-            .iter()
-            .zip([
-                [workgroups, 1, 1],
-                dispatch::dispatch_workgroups_1d(1, FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE),
-                [workgroups, 1, 1],
-            ])
-            .zip([
-                "world.foliage.cull",
-                "world.foliage.scan",
-                "world.foliage.emit",
-            ])
-        {
-            pass.insert_debug_marker(label);
-            pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(x, y, z);
-        }
         Ok(())
     }
 
@@ -541,6 +558,7 @@ impl FoliageGpu {
             }
             pass.set_bind_group(0, &slot.render, &[]);
             pass.draw_indirect(&slot.indirect, 0);
+            pass.draw_indirect(&slot.indirect, INDIRECT_STRIDE);
         }
     }
 }

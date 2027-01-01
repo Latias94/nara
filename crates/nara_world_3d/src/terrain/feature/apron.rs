@@ -7,25 +7,14 @@ use crate::gpu::Surface;
 const MAX_SHADOW_CASTERS: usize = 32;
 pub(super) type Tile = Surface<Arc<Terrain3d>>;
 
-#[derive(Default)]
-pub(super) struct TileGeometry {
-    pub anchor: [f64; 3],
-    pub revision: u64,
-    pub steps: [f32; 4],
-    pub half_grids: [f32; 4],
-    padded: Option<Arc<[f32]>>,
-    // Word offsets for rects, rect count, hole bits and the coarse shadow directory.
-    pub coverage: [u32; 4],
-    pub has_apron: bool,
-    pose: Option<([f64; 3], [f32; 3])>,
-}
+pub(super) use crate::TerrainTileGeometry as TileGeometry;
 
 impl TileGeometry {
     pub(super) fn has_coverage(&self) -> bool {
         self.coverage[1] != 0 || self.coverage[2] != 0
     }
 
-    pub fn samples(&self, terrain: &Terrain3d) -> Arc<[f32]> {
+    pub(crate) fn samples(&self, terrain: &Terrain3d) -> Arc<[f32]> {
         self.padded
             .as_ref()
             .unwrap_or_else(|| terrain.heightfield.heights())
@@ -149,6 +138,30 @@ pub(super) fn refresh(
     tiles: &[Tile],
     origin: [f64; 3],
 ) {
+    refresh_tiles(world, cache, tiles, origin, None);
+}
+
+impl TileGeometry {
+    /// Include neighbors without grass in the topology, but build only the requested
+    /// height grids and omit terrain-only distant shadow directories.
+    pub(crate) fn refresh_foliage(
+        world: &World,
+        cache: &mut HashMap<Entity, Self>,
+        tiles: &[Tile],
+        origin: [f64; 3],
+        requested: &HashSet<Entity>,
+    ) {
+        refresh_tiles(world, cache, tiles, origin, Some(requested));
+    }
+}
+
+fn refresh_tiles(
+    world: &World,
+    cache: &mut HashMap<Entity, TileGeometry>,
+    tiles: &[Tile],
+    origin: [f64; 3],
+    foliage: Option<&HashSet<Entity>>,
+) {
     let mut path = Vec::new();
     let mut low_edges = [Vec::<EdgeDesc>::new(), Vec::<EdgeDesc>::new()];
     let mut high_edges = [Vec::<EdgeDesc>::new(), Vec::<EdgeDesc>::new()];
@@ -206,6 +219,12 @@ pub(super) fn refresh(
     }
     cache.retain(|entity, _| resident.contains(entity));
     for ((tile, adjacent), corners) in tiles.iter().zip(&neighbors).zip(corners) {
+        if foliage.is_some_and(|fields| !fields.contains(&tile.entity)) {
+            let geometry = cache.get_mut(&tile.entity).unwrap();
+            geometry.padded = None;
+            geometry.revision = 0;
+            continue;
+        }
         let mut hash = DefaultHasher::new();
         let field = &tile.component.heightfield;
         field.id().hash(&mut hash);
@@ -246,7 +265,7 @@ pub(super) fn refresh(
         let covered = hash_coverage(&mut hash, tile, anchor, None);
         let mut shadows = Vec::new();
         let reach = finite(settings.far_shadow_max_distance, 0.).max(0.);
-        if settings.far_shadow_steps > 0 && reach > 0. && axis_aligned(tile) {
+        if foliage.is_none() && settings.far_shadow_steps > 0 && reach > 0. && axis_aligned(tile) {
             let m = tile.world_from_local.matrix3;
             let half = field.size() * 0.5;
             let scale_xz = Vec2::new(m.x_axis.x, m.z_axis.z);

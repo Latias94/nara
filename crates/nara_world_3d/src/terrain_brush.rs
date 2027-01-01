@@ -2,6 +2,9 @@
 //! Tiles share their border vertices. Foliage has one stable slot per cell.
 use std::collections::BTreeSet;
 
+mod corridor;
+pub use corridor::{TerrainSplineCorridor, bake_spline_corridor_into_heightfield};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TerrainBrushKind {
     Raise,
@@ -69,6 +72,21 @@ pub struct TerrainSample {
     pub height: f32,
     /// Four splat channels with a total weight of 255.
     pub weights: [u8; 4],
+}
+
+impl TerrainSample {
+    fn paint(&mut self, layer: usize, amount: f32) {
+        // Transfer whole bytes to conserve the normalized channel sum.
+        let mut transferred = 0;
+        for (i, w) in self.weights.iter_mut().enumerate() {
+            if i != layer {
+                let delta = (f32::from(*w) * amount).round() as u8;
+                *w -= delta;
+                transferred += delta;
+            }
+        }
+        self.weights[layer] += transferred;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,19 +319,7 @@ impl EditableTerrainGrid {
                         after.height =
                             (f64::from(before.height) * (1.0 - t) + f64::from(target) * t) as f32;
                     }
-                    WeightLayer(layer) => {
-                        // Transfer whole bytes to the painted channel to conserve total weight.
-                        let layer = usize::from(layer);
-                        let mut transferred = 0;
-                        for (i, w) in after.weights.iter_mut().enumerate() {
-                            if i != layer {
-                                let delta = (f32::from(*w) * amount.min(1.0)).round() as u8;
-                                *w -= delta;
-                                transferred += delta;
-                            }
-                        }
-                        after.weights[layer] += transferred;
-                    }
+                    WeightLayer(layer) => after.paint(usize::from(layer), amount.min(1.0)),
                     EraseFoliage | RestoreFoliage => unreachable!(),
                 }
                 if !after.height.is_finite() {
@@ -452,19 +458,27 @@ impl EditableTerrainGrid {
 }
 
 impl TerrainDirtyPropagation {
+    fn include_rects(&mut self, p: [u32; 2], last: [u32; 2], radius: u32, foliage: bool) {
+        let point = TerrainDirtyRect { min: p, max: p };
+        let union = |dst: &mut Option<TerrainDirtyRect>, next: TerrainDirtyRect| {
+            let rect = dst.get_or_insert(next);
+            for i in 0..2 {
+                rect.min[i] = rect.min[i].min(next.min[i]);
+                rect.max[i] = rect.max[i].max(next.max[i]);
+            }
+        };
+        union(&mut self.physics_rect, point);
+        union(&mut self.nav_rect, point.expanded(radius, last));
+        if !foliage {
+            union(&mut self.normal_rect, point.expanded(1, last));
+        }
+    }
+
     fn include(&mut self, spec: GridSpec, p: [u32; 2], foliage: bool) {
         let last = spec.last().map(|v| v - u32::from(foliage));
         let radius = spec.nav_radius.ceil() as u32;
-        let rect = self
-            .physics_rect
-            .get_or_insert(TerrainDirtyRect { min: p, max: p });
-        for (i, v) in p.into_iter().enumerate() {
-            rect.min[i] = rect.min[i].min(v);
-            rect.max[i] = rect.max[i].max(v);
-        }
         let normal = u32::from(!foliage);
-        self.normal_rect = (!foliage).then(|| rect.expanded(normal, last));
-        self.nav_rect = Some(rect.expanded(radius, last));
+        self.include_rects(p, last, radius, foliage);
         // Union actual per-point halos. A bounding box alone would dirty untouched corners.
         // A border vertex belongs to both tiles, whereas a tree belongs to a single cell.
         let halo = TerrainDirtyRect { min: p, max: p }.expanded(normal.max(radius), last);
