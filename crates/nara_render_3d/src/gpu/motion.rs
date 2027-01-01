@@ -349,22 +349,25 @@ impl DeviceData {
             )?;
             let view = record.data.view_uniform_entry(record.view.id)?;
             let wind = &record.data.wind;
-            views.prepare(self.commands.iter().map(|command| command.view), |key| {
-                let [motion, pose, joints] = geometry.entries();
-                let [noise, sampler] = wind.entries();
-                let entries = [view.clone(), motion, pose, joints, noise, sampler];
-                let entries = &entries[..if key.wind_field { 6 } else { 4 }];
-                Ok(self.motion.groups.group(
-                    context.device,
-                    self.pipelines.view_layout(key),
-                    (BindGroupKind::Geometry, "nara_3d_motion_geometry", entries),
-                    geometry_residencies(
-                        geometry.residencies(),
-                        record.data.buffer_residency,
-                        key.wind_field.then_some(wind.residency),
-                    ),
-                ))
-            })?;
+            views.prepare(
+                self.commands.iter().flat_map(|command| command.views()),
+                |key| {
+                    let [motion, pose, joints] = geometry.entries();
+                    let [noise, sampler] = wind.entries();
+                    let entries = [view.clone(), motion, pose, joints, noise, sampler];
+                    let entries = &entries[..if key.wind_field { 6 } else { 4 }];
+                    Ok(self.motion.groups.group(
+                        context.device,
+                        self.pipelines.view_layout(key),
+                        (BindGroupKind::Geometry, "nara_3d_motion_geometry", entries),
+                        geometry_residencies(
+                            geometry.residencies(),
+                            record.data.buffer_residency,
+                            key.wind_field.then_some(wind.residency),
+                        ),
+                    ))
+                },
+            )?;
         }
         let depth = graph.read(texture::DEPTH)?;
         let (mode, binding) = match record.samples {

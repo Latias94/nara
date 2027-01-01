@@ -57,7 +57,7 @@ fn decal_fade(x: f32, range: vec2f) -> f32 {
 }
 
 fn apply_clustered_decals(input: Varyings, g: MaterialGradients, surface: SurfaceOverrideOutput) -> SurfaceOverrideOutput {
-    let draw = draws[input.draw_index];
+    let draw = draws[input.draw_surface.x];
     if !(view.decal_view.x != 0u && (draw.flags & NO_DECAL_RECEIVER) == 0u) { return surface; }
     let start = cluster_table_start(view.decal_view.x);
     let cell = start + cluster_index(input.position.xy, input.relative);

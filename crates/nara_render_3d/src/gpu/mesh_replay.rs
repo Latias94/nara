@@ -23,7 +23,7 @@ impl DeviceData {
     ) -> GpuResult<PbrViewGroups> {
         self.prepare_commands(context, record, batches, pass, scene_color)?;
         let mut views = PbrViewGroups::default();
-        views.prepare(self.commands.iter().map(|c| c.view), |key| {
+        views.prepare(self.commands.iter().flat_map(|c| c.views()), |key| {
             record
                 .data
                 .camera_view(context.device, &self.pipelines, record.view.id, key)
@@ -58,8 +58,9 @@ impl<'a> MeshReplayExecutor<'a> {
         batches: &[DrawBatch],
     ) -> GpuResult<usize> {
         let record = self.record;
+        let views = self.views;
         self.draw_with(pass, batches, |command, state, pass, batch| {
-            command.draw_batch(state, pass, record, batch, false)
+            command.draw_batch(state, pass, record, batch, false, views)
         })
     }
 
@@ -72,7 +73,7 @@ impl<'a> MeshReplayExecutor<'a> {
             &mut DrawState<'a>,
             &mut wgpu::RenderPass<'_>,
             &DrawBatch,
-        ) -> usize,
+        ) -> GpuResult<usize>,
     ) -> GpuResult<usize> {
         pass.set_bind_group(1, self.record.data.geometry.as_ref(), &[]);
         let mut state = DrawState::resume(self.record);
@@ -85,11 +86,11 @@ impl<'a> MeshReplayExecutor<'a> {
                 .nth(command.batch - next)
                 .ok_or_else(super::gpu_driven::missing_cull_data)?;
             next = command.batch + 1;
-            if bound_view != Some(command.view) {
-                pass.set_bind_group(0, self.views.get(command.view)?, &[]);
-                bound_view = Some(command.view);
+            if bound_view != Some(command.view(0)) {
+                pass.set_bind_group(0, self.views.get(command.view(0))?, &[]);
+                bound_view = Some(command.view(0));
             }
-            draws += draw(command, &mut state, pass, batch);
+            draws += draw(command, &mut state, pass, batch)?;
         }
         state.finish(pass, self.record);
         Ok(draws)

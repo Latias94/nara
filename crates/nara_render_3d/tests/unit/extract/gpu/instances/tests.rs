@@ -744,6 +744,7 @@ fn grove_host_changes_and_dense_slot_swaps_invalidate_cached_ranges() {
     let mut multi = world.get_mut::<MultiMesh3d>(owner).unwrap();
     multi.reset_motion_history();
     multi.lods.push(nara_render_data_3d::MultiMeshLod3d {
+        material: None,
         mesh: nara_asset::AssetSlot::inline(triangle(MeshAttributes::default())),
         min_distance: 20.,
         max_screen_fraction: None,

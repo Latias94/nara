@@ -92,8 +92,7 @@ impl Pipelines {
                         }
                         // Promotion retains the validated base. Replay this draw's current
                         // parameters even when a candidate was rejected or is still pending.
-                        let draw = &scene.instances.draws[request.index];
-                        let material = scene.instances.materials.get(draw.material);
+                        let material = scene.instances.materials.get(request.material_slot);
                         if let Some(animated) = material.apply_parameters(&selected.material) {
                             selected.material = animated;
                         }
@@ -263,6 +262,18 @@ impl Pipelines {
                     .previous_parameters_binding()
                     .and_then(|_| selected.material.uniform_data().cloned()),
             })
+    }
+
+    pub(in crate::gpu) fn lod_material_ready(
+        &self,
+        id: &MaterialId,
+        requested: &ShaderMaterial3d,
+    ) -> bool {
+        self.selected_material(id).is_some_and(|active| {
+            active.material.digest() == requested.digest()
+                && active.material.resource_digest() == requested.resource_digest()
+                && active.material.uniform_data() == requested.uniform_data()
+        })
     }
 
     pub(in crate::gpu) fn frame_material(

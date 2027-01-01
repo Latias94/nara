@@ -128,7 +128,7 @@ fn sparse_shadow_uploads_match_full_replacement_through_resize_and_reset() {
 #[test]
 fn shadow_counts_only_consume_storage_for_native_multi_draw() {
     for (layout, regions, max) in [
-        (CommandLayout::Raw, 1, 128),
+        (CommandLayout::Raw, 1, 106),
         (CommandLayout::BatchCounts, 2, 64),
         (CommandLayout::RunCounts, 3, 42),
     ] {
@@ -140,7 +140,8 @@ fn shadow_counts_only_consume_storage_for_native_multi_draw() {
             grow(32).unwrap().flat_commands * stride,
             64.min(u64::from(max)) * regions * ARG_STRIDE
         );
-        assert_eq!(grow(max).unwrap().flat_commands, u64::from(max));
+        let cap = grow(max).unwrap();
+        assert_eq!(cap.flat_commands.min(cap.templates), u64::from(max));
         assert!(grow(max + 1).is_err());
     }
     assert_eq!(std::mem::offset_of!(ShadowCullParams, multi_draw), 32);
@@ -149,7 +150,7 @@ fn shadow_counts_only_consume_storage_for_native_multi_draw() {
         36
     );
     assert_eq!(size_of::<ShadowCullParams>(), 48);
-    assert_eq!(size_of::<ShadowDrawTemplate>(), 20);
+    assert_eq!(size_of::<ShadowDrawTemplate>(), 24);
     for stage in ShadowCullStage::ALL {
         assert_eq!(
             stage.reflection().bindings[0].kind,
@@ -157,5 +158,84 @@ fn shadow_counts_only_consume_storage_for_native_multi_draw() {
                 min_size: size_of::<ShadowCullParams>() as u32
             }
         );
+    }
+}
+
+#[test]
+fn storage_array_layout_matches_every_rust_offset() {
+    use std::mem::offset_of;
+    let expected = [0, 16, 32, 44, 48, 52, 56, 60];
+    assert_eq!(size_of::<ShadowHostGroup>(), 64);
+    assert_eq!(
+        [
+            offset_of!(ShadowHostGroup, lod_commands),
+            offset_of!(ShadowHostGroup, lod_slot_bases),
+            offset_of!(ShadowHostGroup, lod_thresholds),
+            offset_of!(ShadowHostGroup, max_lod_flags),
+            offset_of!(ShadowHostGroup, proxy_command),
+            offset_of!(ShadowHostGroup, proxy_slot_base),
+            offset_of!(ShadowHostGroup, max_distance),
+            offset_of!(ShadowHostGroup, proxy_padding)
+        ],
+        expected
+    );
+    let module = naga::front::wgsl::parse_str(PBR_SHADOW_CULL()).unwrap();
+    let (_, var) = module
+        .global_variables
+        .iter()
+        .find(|(_, v)| {
+            v.binding
+                .as_ref()
+                .is_some_and(|b| b.group == 0 && b.binding == 3)
+        })
+        .unwrap();
+    let naga::TypeInner::Array { base, stride, .. } = module.types[var.ty].inner else {
+        panic!("storage array")
+    };
+    assert_eq!(stride, 64);
+    let naga::TypeInner::Struct { members, span } = &module.types[base].inner else {
+        panic!("storage struct")
+    };
+    assert_eq!(*span, stride);
+    assert_eq!(
+        members
+            .iter()
+            .map(|m| m.offset as usize)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn three_consecutive_hosts_keep_five_independent_shadow_choices() {
+    let hosts: [ShadowHostGroup; 3] = std::array::from_fn(|i| {
+        let base = i as u32 * 5;
+        ShadowHostGroup {
+            lod_commands: std::array::from_fn(|n| base + n as u32),
+            lod_slot_bases: std::array::from_fn(|n| (base + n as u32) * 7),
+            lod_thresholds: [1., 2., 3.],
+            max_lod_flags: 3 | ((i as u32 % 2) << 8),
+            proxy_command: base + 4,
+            proxy_slot_base: (base + 4) * 7,
+            max_distance: 10.,
+            proxy_padding: i as f32,
+        }
+    });
+    let bytes = bytemuck::cast_slice::<_, u8>(&hosts);
+    for (index, chunk) in bytes.as_chunks::<64>().0.iter().enumerate() {
+        let host = bytemuck::from_bytes::<ShadowHostGroup>(chunk);
+        for choice in 0..5 {
+            let (cmd, slot) = if choice == 4 {
+                (host.proxy_command, host.proxy_slot_base)
+            } else {
+                let lod = host
+                    .lod_thresholds
+                    .partition_point(|d| *d <= choice as f32)
+                    .min((host.max_lod_flags & 255) as usize);
+                (host.lod_commands[lod], host.lod_slot_bases[lod])
+            };
+            assert_eq!(cmd, index as u32 * 5 + choice);
+            assert_eq!(slot, cmd * 7);
+        }
     }
 }

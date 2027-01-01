@@ -1,0 +1,89 @@
+use crate::{Shader3dAsset, Shader3dAssetError};
+use nara_asset_formats::model::CustomShaderParamValue3d;
+use nara_core::Vec4;
+
+pub const IMPOSTOR_OCTAHEDRAL_SHADER_SOURCE: &str =
+    include_str!("../shaders/pbr/impostor_octahedral.3d.wesl");
+
+/// Cell dimensions include the inset gutter on both sides.
+#[derive(Clone, Copy, Debug)]
+pub struct OctahedralImpostorParameters {
+    pub grid_size: u32,
+    pub cell_size: u32,
+    pub gutter_px: u32,
+    pub full_sphere: bool,
+}
+impl OctahedralImpostorParameters {
+    /// Recover the authored grid without interpreting uniform-buffer padding.
+    pub fn from_binding(
+        binding: &nara_asset_formats::model::CustomShaderBinding3d,
+    ) -> Option<Self> {
+        let CustomShaderParamValue3d::Vec4([grid, cell, gutter, full]) =
+            *binding.parameters.get("impostor_layout")?
+        else {
+            return None;
+        };
+        if [grid, cell, gutter, full]
+            .into_iter()
+            .any(|v| !v.is_finite() || v < 0. || v.fract() != 0.)
+            || !(2.0..=64.0).contains(&grid)
+            || !(1.0..=1024.0).contains(&cell)
+            || !(cell as u32).is_power_of_two()
+            || grid * cell > 4096.
+            || gutter * 2. >= cell
+            || full > 1.
+        {
+            return None;
+        }
+        Some(Self {
+            grid_size: grid as u32,
+            cell_size: cell as u32,
+            gutter_px: gutter as u32,
+            full_sphere: full == 1.,
+        })
+    }
+
+    pub fn parameters(self) -> std::collections::BTreeMap<String, CustomShaderParamValue3d> {
+        let layout = Vec4::new(
+            self.grid_size as f32,
+            self.cell_size as f32,
+            self.gutter_px as f32,
+            f32::from(self.full_sphere),
+        );
+        [(
+            "impostor_layout".into(),
+            CustomShaderParamValue3d::Vec4(layout.to_array()),
+        )]
+        .into()
+    }
+}
+
+/// Cooked with the stock bases so shipping profiles need no runtime reflection.
+pub fn builtin_octahedral_impostor_material() -> Result<Shader3dAsset, Shader3dAssetError> {
+    Shader3dAsset::from_cooked(include_bytes!("impostor.nm3s"))
+}
+
+#[cfg(all(test, feature = "shader-reflect"))]
+#[test]
+fn builtin_impostor_matches_cook_and_core_budget() {
+    let shader = crate::compile_material_3d(
+        IMPOSTOR_OCTAHEDRAL_SHADER_SOURCE,
+        None,
+        crate::Material3dOptions {
+            tier: crate::MaterialLayoutTier::LeanPbr,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(shader.previous_parameters_binding().is_none());
+    assert!(shader.hooks().shadow_coverage);
+    assert!(!shader.view_resources().cloud_slot_occupied);
+    for cloud in [false, true] {
+        crate::binding_budget::assert_webgpu_core("octahedral", &shader.gpu_source(cloud), true);
+    }
+    let bytes = Shader3dAsset::from_compiled(shader)
+        .encode_cooked()
+        .unwrap();
+    assert_eq!(bytes, include_bytes!("impostor.nm3s"));
+    builtin_octahedral_impostor_material().unwrap();
+}

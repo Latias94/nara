@@ -41,6 +41,7 @@ fn prewarm_dithered_shadow_demand_covers_runtime_direct_and_indirect_requests() 
         .unwrap(),
     );
     multi.lods = vec![MultiMeshLod3d {
+        material: None,
         mesh: std::sync::Arc::clone(&quad).into(),
         min_distance: 8.0,
         max_screen_fraction: None,

@@ -5,7 +5,7 @@ import package::pbr::mesh::{clip_alpha, clip_lod, coverage_surface};
 import package::pbr::morph::morph_vertex;
 import package::pbr::relative_space::relative_translation;
 import package::pbr::motion_view::{nara_motion_surface_delta, nara_motion_view};
-import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
+import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings, projection_eye};
 
 @group(0) @binding(19) var<storage, read> nara_motion_draws: array<DrawData>;
 @group(0) @binding(20) var<storage, read> nara_motion_joints: array<mat4x4f>;
@@ -17,7 +17,7 @@ struct nara_motion_varyings {
     @location(2) tangent: vec4f,
     @location(3) uv: vec4f,
     @location(4) color: vec4f,
-    @location(5) @interpolate(flat) draw_index: u32,
+    @location(5) @interpolate(flat) draw_surface: vec2u,
     @location(6) relative: vec3f,
     @location(9) @interpolate(flat) instance_custom: vec4f,
     @location(10) @interpolate(flat) instance_color: vec4f,
@@ -115,7 +115,7 @@ fn nara_motion_previous(base: Vertex, baked: bool, vertex_index: u32, current: V
         nara_motion_view.previous_globals.wind_tile.xy + relative.xz / max(wind_motion.y, 0.001),
         select(vec4f(local_normal, 1.0), aux.normal_thickness, has_aux),
         aux.motion_accumulation, aux.cluster_flags,
-        translation, model[0].xyz, model[1].xyz, model[2].xyz, false, true,
+        translation, model[0].xyz, model[1].xyz, model[2].xyz, false, true, projection_eye(nara_motion_view.previous_clip, translation),
     ));
     return nara_motion_view.previous_clip * vec4f(relative + displaced.world_offset, 1.0);
 }
@@ -131,13 +131,17 @@ fn nara_motion_vs_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) verte
 }
 
 @vertex
-fn nara_motion_vs_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, base, false, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), AuxVertex(), false);
+fn nara_motion_vs_indirect(base: Vertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
+    var out = nara_motion_vertex(base, base, false, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), AuxVertex(), false);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
+    return out;
 }
 
 @vertex
-fn nara_motion_vs_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, base, false, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), aux, true);
+fn nara_motion_vs_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec4u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
+    var out = nara_motion_vertex(base, base, false, vertex_index, slot_data.x, slot_data.y, bitcast<f32>(slot_data.z), aux, true);
+    if slot_data.w != 0u { out.draw_surface.y = slot_data.w - 1u; }
+    return out;
 }
 
 fn nara_motion_prior(base: Vertex, prior: nara_motion_local) -> Vertex {
@@ -177,7 +181,7 @@ fn nara_motion_vertex(base: Vertex, prior: Vertex, baked: bool, vertex_index: u3
     }
     return nara_motion_varyings(
         current.position, current.world, current.normal, current.tangent, current.uv,
-        current.color, current.draw_index, current.relative, current.instance_custom, current.instance_color,
+        current.color, current.draw_surface, current.relative, current.instance_custom, current.instance_color,
         indirect_lod_fade,
         nara_motion_view.current_clip * vec4f(current.relative, 1.0),
         previous_clip,
@@ -186,7 +190,7 @@ fn nara_motion_vertex(base: Vertex, prior: Vertex, baked: bool, vertex_index: u3
 
 fn nara_motion_coverage(input: nara_motion_varyings) -> Varyings {
     return Varyings(input.position, input.world, input.normal, input.tangent, input.uv,
-        input.color, input.draw_index, input.relative, input.instance_custom, input.instance_color,
+        input.color, input.draw_surface, input.relative, input.instance_custom, input.instance_color,
         input.indirect_lod_fade);
 }
 

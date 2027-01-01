@@ -354,6 +354,30 @@ impl MotionFrame {
                     compatible = compatible_material(old, material.as_ref());
                     displaced = material.is_some();
                     parameters = old.and_then(|m| m.parameters.as_ref());
+                    // All geometry choices share a pose slot. Keep a separate displacement
+                    // snapshot for each override and invalidate a stale pose as a unit.
+                    if draw.multi.is_some() {
+                        for id in table
+                            .multi_lods(draw.entity)
+                            .filter_map(|level| level.material_id())
+                        {
+                            let current = next
+                                .materials
+                                .entry(id.clone())
+                                .or_insert_with(|| pipelines.motion_material(id));
+                            let prior = previous
+                                .and_then(|s| s.materials.get(id))
+                                .and_then(Option::as_ref);
+                            displaced |= current.is_some();
+                            compatible &= compatible_material(prior, current.as_ref());
+                            if compatible
+                                && let Some(bytes) = prior.and_then(|m| m.parameters.as_ref())
+                            {
+                                self.previous_parameters
+                                    .insert(id.clone(), Arc::clone(bytes));
+                            }
+                        }
+                    }
                     last_entity = Some(&draw.material_id);
                 }
                 if displaced {

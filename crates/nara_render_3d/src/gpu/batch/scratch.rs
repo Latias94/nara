@@ -104,7 +104,9 @@ impl IndirectOrder {
                 .unwrap_or(usize::MAX);
             let dithered = draw.dithered
                 || (!shadow
-                    && draw.multi.is_some_and(|m| m.lod_count > 0)
+                    && draw
+                        .multi
+                        .is_some_and(|m| m.lod_count > 0 || m.max_distance > 0.)
                     && scene.instances.multi_lod_params(draw.entity).1 > 0.0);
             self.keys.push((
                 Bucket {
@@ -357,7 +359,9 @@ impl BatchScratch {
                 let variant = 1u8 << draw.winding_variant();
                 if shadow_sampled & variant == 0 {
                     shadow_sampled |= variant;
-                    let sample = stock_shadows || material.custom.is_some();
+                    let sample = stock_shadows
+                        || material.custom.is_some()
+                        || draw.multi.is_some_and(|m| m.lod_count > 0);
                     if (!shadow_casters || sample) && casts_shadow(scene, draw) {
                         shadow_casters = true;
                         if sample {
@@ -471,14 +475,19 @@ impl BatchScratch {
                 }
                 let sample_bit = if indirect { variant << 4 } else { variant };
                 if sampled & sample_bit == 0
-                    && let Some(custom) = &material.custom
+                    && (material.custom.is_some() || draw.multi.is_some_and(|m| m.lod_count > 0))
                 {
                     samples.try_reserve(1).map_err(|_| "3D material samples")?;
                     samples.push(MaterialSample {
                         index,
                         layer,
                         route: draw.route,
-                        selected: FrameMaterial::requested(&draw.material_id, custom),
+                        selected: material
+                            .custom
+                            .as_ref()
+                            .map_or(FrameMaterial::Stock, |custom| {
+                                FrameMaterial::requested(&draw.material_id, custom)
+                            }),
                         mesh: super::super::pipeline::MeshPipeline {
                             indirect,
                             ..super::super::pipeline::MeshPipeline::for_draw(draw, material.alpha)
@@ -590,7 +599,9 @@ impl BatchScratch {
                         // Custom FullPbr layouts can select either pipeline specialization.
                         uses_tier2: material.uses_tier2,
                         host: (draw.multi.is_some_and(|m| {
-                            m.lod_count > 0 || scene.instances.shadow_proxy(draw.entity).is_some()
+                            m.lod_count > 0
+                                || m.max_distance > 0.
+                                || scene.instances.shadow_proxy(draw.entity).is_some()
                         }) || indirect && standalone_indirect(scene, draw))
                         .then_some(draw.entity),
                         material: material

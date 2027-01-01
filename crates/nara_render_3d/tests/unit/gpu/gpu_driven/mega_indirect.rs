@@ -330,7 +330,7 @@ pub(in crate::gpu::gpu_driven) fn validate_mobility(gpu: GpuContext) {
         assert!(
             groups
                 .iter()
-                .all(|g| g.lod_commands[3] == groups[0].lod_commands[3])
+                .all(|g| g.max_lod_flags == groups[0].max_lod_flags)
         );
         assert_eq!(
             groups.len(),

@@ -127,6 +127,7 @@ impl InstanceTable {
                 self.update_surface_index(self.order[self.material_edits[index].0])?;
             }
         } else {
+            self.remap_multi_materials(&remapped);
             for slot in 0..self.draws.len() {
                 let material = &mut self.draws[slot].material;
                 if let Some(&replacement) = remapped.get(material) {

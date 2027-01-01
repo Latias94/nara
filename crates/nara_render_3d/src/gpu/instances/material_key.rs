@@ -61,6 +61,24 @@ impl MaterialVariantKey {
         entity: Entity,
         active: Option<&ShaderMaterial3d>,
     ) -> bool {
+        if world
+            .get::<crate::MultiMesh3d>(entity)
+            .is_some_and(|multi| {
+                multi
+                    .lods
+                    .iter()
+                    .filter_map(|lod| lod.material.as_ref())
+                    .any(|slot| {
+                        Self::for_slot(slot) == *self
+                            && nara_render_data_3d::render_assets3d::material_custom_shader(
+                                world, slot,
+                            )
+                            .is_some()
+                    })
+            })
+        {
+            return true;
+        }
         if let Some(shader) = world.get::<ShaderMaterial3d>(entity) {
             return *self == Self::Ecs
                 && active.is_none_or(|m| m.matches_resident_shader(shader, world));
@@ -128,7 +146,9 @@ impl DescriptorShaders {
         live: &'a mut LiveMaterialSnapshots,
         previous: &'a HashMap<MaterialId, ShaderMaterial3d>,
     ) -> Option<&'a ShaderMaterial3d> {
-        if let Some(explicit) = entity.get::<ShaderMaterial3d>() {
+        if id.1 == MaterialVariantKey::Ecs
+            && let Some(explicit) = entity.get::<ShaderMaterial3d>()
+        {
             return live.resolve(world, Some(explicit));
         }
         let base = base?;

@@ -547,9 +547,12 @@ nara_reflect::__schema_postcard_methods! {
     }
 }
 
-/// Transition to a coarser rigid mesh with the same vertex layout and topology.
+/// Transition to a coarser rigid mesh with independent vertex streams.
 #[derive(Clone, Debug, PartialEq, SchemaValue)]
 pub struct MultiMeshLod3d {
+    /// Overrides both the host material and its ECS shader for this level.
+    #[schema(default)]
+    pub material: Option<AssetSlot<Material3dAsset>>,
     pub mesh: AssetSlot<MeshAsset>,
     /// Minimum world-space distance from the camera to the instance's bounds center.
     #[schema(default)]
@@ -560,11 +563,11 @@ pub struct MultiMeshLod3d {
 }
 
 impl MultiMeshLod3d {
-    /// Up to two nested transitions, from the base mesh towards the coarsest detail.
+    /// Up to three nested transitions, from the base mesh towards the coarsest detail.
     #[must_use]
     pub fn valid_levels(levels: &[Self]) -> bool {
         let mut previous = (0.0, f32::INFINITY);
-        levels.len() <= 2
+        levels.len() <= 3
             && levels.iter().all(|level| {
                 let start = (
                     level.min_distance,
@@ -598,6 +601,9 @@ pub struct MultiMesh3d {
     /// Optional LOD transitions for indirect main draws and shadow passes.
     #[schema(default)]
     pub lods: Vec<MultiMeshLod3d>,
+    /// Optional final distance cutoff centered on the same transition width as LODs.
+    #[schema(default)]
+    pub max_distance: Option<f32>,
     /// Nonnegative world-space hysteresis deadband guarding indirect LOD threshold reversals.
     #[schema(default)]
     pub lod_hysteresis: f32,
@@ -667,6 +673,12 @@ impl MultiMesh3d {
     }
 
     #[must_use]
+    pub fn with_max_distance(mut self, distance: impl Into<Option<f32>>) -> Self {
+        self.max_distance = distance.into();
+        self
+    }
+
+    #[must_use]
     pub fn with_shadow_proxy(mut self, mesh: impl Into<AssetSlot<MeshAsset>>) -> Self {
         self.shadow_proxy = Some(mesh.into());
         self
@@ -696,7 +708,19 @@ impl MultiMesh3d {
         if !MultiMeshLod3d::valid_levels(&self.lods) {
             return Err(ComponentCodecError::invalid_field(
                 "lods",
-                "up to two nested LOD transitions with finite positive thresholds",
+                "up to three nested LOD transitions with finite positive thresholds",
+            ));
+        }
+        if self.max_distance.is_some_and(|d| {
+            !d.is_finite()
+                || d <= 0.0
+                || self.lods.last().is_some_and(|last| {
+                    d <= last.min_distance || d - last.min_distance < self.lod_transition_width
+                })
+        }) {
+            return Err(ComponentCodecError::invalid_field(
+                "max_distance",
+                "a finite positive cutoff beyond the last LOD transition band",
             ));
         }
         if !self.displacement_margin.is_finite() || self.displacement_margin < 0.0 {
@@ -735,6 +759,7 @@ impl MultiMesh3d {
             mesh: mesh.into(),
             instances,
             lods: Vec::new(),
+            max_distance: None,
             lod_hysteresis: 0.0,
             lod_transition_width: 0.0,
             shadow_proxy: None,
@@ -980,6 +1005,7 @@ mod tests {
         );
         let mut batch = MultiMesh3d::new(mesh, Default::default());
         let level = |min_distance, max_screen_fraction| MultiMeshLod3d {
+            material: None,
             mesh: mesh.into(),
             min_distance,
             max_screen_fraction,
@@ -987,7 +1013,12 @@ mod tests {
         let near = level(8.0, Some(0.75));
         let far = level(16.0, Some(0.25));
         for lods in [
-            vec![near.clone(), far.clone(), level(32.0, Some(0.1))],
+            vec![
+                near.clone(),
+                far.clone(),
+                level(32.0, Some(0.1)),
+                level(48., Some(0.05)),
+            ],
             vec![far.clone(), near.clone()],
             vec![near.clone(), level(16.0, Some(0.9))],
             vec![level(0.0, Some(0.5))],
@@ -1000,7 +1031,13 @@ mod tests {
             assert!(batch.validate().is_err());
             assert!(batch.encode_component().is_err());
         }
-        batch.lods = vec![near, far];
+        batch.lods = vec![near, far, level(32., Some(0.1))];
+        batch.lod_transition_width = 4.;
+        for d in [0., -1., f32::NAN, f32::INFINITY, 32., 35.99] {
+            assert!(batch.clone().with_max_distance(d).validate().is_err());
+        }
+        batch.max_distance = Some(36.);
+        batch.validate().unwrap();
         for margin in [-0.1, f32::NAN, f32::INFINITY] {
             batch.displacement_margin = margin;
             assert!(batch.encode_component().is_err());

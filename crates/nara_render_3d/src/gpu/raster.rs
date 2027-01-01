@@ -473,7 +473,7 @@ impl DeviceData {
             context,
             &self.pipelines,
             record,
-            self.commands.iter().map(|command| command.view),
+            self.commands.iter().flat_map(|command| command.views()),
         )?;
         if let Some((features, view, graph, metadata)) = &mut features {
             let layout = view
@@ -589,11 +589,18 @@ impl DeviceData {
                     bound_view = None;
                 }
             }
-            if bound_view != Some(command.view) {
-                pass.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
-                bound_view = Some(command.view);
+            if bound_view != Some(command.view(0)) {
+                pass.set_bind_group(0, bindings.groups.get(command.view(0))?, &[]);
+                bound_view = Some(command.view(0));
             }
-            draws += command.draw_batch(&mut state, &mut pass, record, batch, false);
+            draws += command.draw_batch(
+                &mut state,
+                &mut pass,
+                record,
+                batch,
+                false,
+                &bindings.groups,
+            )?;
         }
         state.finish(&mut pass, record);
         if !vfx_flushed
