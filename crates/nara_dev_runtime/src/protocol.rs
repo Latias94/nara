@@ -101,6 +101,7 @@ pub struct DevRuntimeHost {
     readiness: SessionReadiness,
     last_reported: Option<SessionReadiness>,
     pre_content_frame: Option<u64>,
+    presentation_failed: bool,
     lease: Option<MutationLease>,
     next_lease: u64,
     pending: Option<PendingControl>,
@@ -157,6 +158,7 @@ impl DevRuntimeHost {
             readiness: SessionReadiness::starting(mode),
             last_reported: None,
             pre_content_frame: None,
+            presentation_failed: false,
             lease: None,
             next_lease: 1,
             pending: None,
@@ -348,7 +350,9 @@ impl DevRuntimeHost {
         if !self.readiness.is_ready() {
             return Ok(());
         }
-        let stamp = self.stamp(runtime.world());
+        let Ok(stamp) = self.stamp(runtime.world()) else {
+            return Ok(());
+        };
         let Some(channel) = &self.channel else {
             return Ok(());
         };
@@ -383,14 +387,17 @@ impl DevRuntimeHost {
             .is_some_and(|status| status.frame > 0);
         self.readiness.content_ready = ran_frame
             && providers.is_none_or(|providers| {
-                providers
-                    .observations
-                    .iter()
-                    .all(|provider| provider.content_ready(world))
+                providers.observations.iter().all(|provider| {
+                    observe_safely(|| Ok(provider.content_ready(world))).unwrap_or(false)
+                })
             });
-        let presented = providers
-            .and_then(|providers| providers.output.as_ref())
-            .and_then(|driver| driver.presented_frame(world));
+        let presented = observe_safely(|| {
+            Ok(providers
+                .and_then(|providers| providers.output.as_ref())
+                .and_then(|driver| driver.presented_frame(world)))
+        });
+        self.presentation_failed = presented.is_err();
+        let presented = presented.unwrap_or(None);
         if !self.readiness.content_ready && presented.is_some() {
             self.pre_content_frame = presented;
         }
@@ -537,7 +544,7 @@ impl DevRuntimeHost {
             }
             Some(RuntimeControlStatus::Applied) => match pending.action {
                 RuntimeControl::Pause => DevControlEvent::Paused,
-                RuntimeControl::Resume if self.stamp(runtime.world()).paused => {
+                RuntimeControl::Resume if rpc::paused(runtime.world()) => {
                     DevControlEvent::ResumedPolicyPaused
                 }
                 RuntimeControl::Resume => DevControlEvent::Running,

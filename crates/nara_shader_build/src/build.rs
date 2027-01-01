@@ -37,9 +37,9 @@ struct ShaderRoot {
 // Keep native paths for filesystem access. Cargo and compiler diagnostics use
 // the same human-readable spelling, including on Windows verbatim paths.
 fn display_path(path: &Path) -> String {
-    nara_core::vfs::strip_verbatim_prefix(path)
-        .display()
-        .to_string()
+    #[cfg(windows)]
+    let path = nara_core::vfs::strip_verbatim_prefix(path);
+    path.display().to_string()
 }
 
 impl ShaderRoot {

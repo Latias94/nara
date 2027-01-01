@@ -186,11 +186,11 @@ fn shader_mount_preserves_native_identity_and_uses_portable_diagnostics() {
         resolver.resolve_source(&path).unwrap(),
         include_str!("ray_query.wesl")
     );
+    #[cfg(windows)]
+    let file = nara_core::vfs::strip_verbatim_prefix(&file);
     assert_eq!(
         resolver.display_name(&path).unwrap(),
-        nara_core::vfs::strip_verbatim_prefix(&file)
-            .display()
-            .to_string()
+        file.display().to_string()
     );
 }
 
@@ -198,15 +198,21 @@ fn shader_mount_preserves_native_identity_and_uses_portable_diagnostics() {
 #[test]
 fn a_link_outside_the_first_mount_cannot_fall_through_to_another_mount() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/unit");
-    let mount = std::env::temp_dir().join(format!("nara-shader-mount-{}", std::process::id()));
-    fs::create_dir(&mount).unwrap();
-    let file = mount.join("ray_query.wesl");
+    struct Mount(PathBuf);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let id = nara_core::EntityUuid::try_random().unwrap();
+    let path = std::env::temp_dir().join(format!("nara-shader-mount-{id}"));
+    fs::create_dir(&path).unwrap();
+    let mount = Mount(path);
+    let file = mount.0.join("ray_query.wesl");
     std::os::unix::fs::symlink(root.join("ray_query.wesl"), &file).unwrap();
-    let resolver = MultiRootResolver::new([mount.clone(), root]);
+    let resolver = MultiRootResolver::new([mount.0.clone(), root]);
     let path = "package::ray_query".parse().unwrap();
     let result = resolver.resolve_source(&path);
-    fs::remove_file(file).unwrap();
-    fs::remove_dir(mount).unwrap();
     assert!(
         matches!(result, Err(ResolveError::ModuleNotFound(_, reason)) if reason.contains("escapes mounted root"))
     );

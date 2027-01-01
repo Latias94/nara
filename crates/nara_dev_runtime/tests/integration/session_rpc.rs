@@ -49,6 +49,7 @@ struct Session {
     rt: RuntimeInstance,
     lease: u64,
     events: Vec<DevEventEnvelope>,
+    replies: std::collections::HashSet<u64>,
 }
 impl Session {
     fn start(app: App) -> Self {
@@ -72,6 +73,7 @@ impl Session {
             rt,
             lease: 0,
             events: vec![],
+            replies: Default::default(),
         };
         let Event::LeaseGranted { lease_id } = session.control(Command::AcquireLease {
             client_id: "test".into(),
@@ -107,8 +109,15 @@ impl Session {
         loop {
             self.poll();
             while let Some(frame) = self.peer.try_recv().unwrap() {
-                if frame.kind == DevFrameKind::Ack && frame.sequence == seq {
-                    return frame;
+                if frame.kind == DevFrameKind::Ack {
+                    assert!(
+                        self.replies.insert(frame.sequence),
+                        "duplicate reply for {}",
+                        frame.sequence
+                    );
+                    if frame.sequence == seq {
+                        return frame;
+                    }
                 }
                 if let Ok(e) = wire::decode_event(&frame) {
                     self.events.push(e)
@@ -166,6 +175,85 @@ impl Session {
             .unwrap();
     }
 }
+fn observation_error(s: &mut Session, view: ObserveView) -> String {
+    let reply = s.rpc(Request::Observe(ObserveRequest {
+        view,
+        filter: Default::default(),
+        fence: None,
+        max_bytes: None,
+    }));
+    let Response::Error { code, message } = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(code, "observe_failed");
+    message
+}
+
+#[test]
+fn poisoned_observer_state_rejects_the_next_sample_without_losing_the_channel() {
+    use std::sync::{Arc, Mutex};
+    let mut s = Session::start(App::new());
+    s.rt.drive(Duration::ZERO).unwrap();
+    let revision = Arc::new(Mutex::new(17));
+    s.mutate(|w| {
+        let mut providers = w.resource_mut::<DevRuntimeProviders>();
+        let camera = Arc::clone(&revision);
+        providers.register_observe_view(
+            ObserveView::Camera,
+            Arc::new(move |_, _, _| {
+                let _guard = camera.lock().unwrap();
+                panic!("private camera state");
+            }),
+        );
+        let sample = Arc::clone(&revision);
+        providers.set_scene_revision_handler(Arc::new(move |_| *sample.lock().unwrap()));
+    });
+    assert!(!observation_error(&mut s, ObserveView::Camera).contains("private"));
+    assert!(revision.is_poisoned());
+    assert_eq!(
+        observation_error(&mut s, ObserveView::Status),
+        "scene revision sampling failed"
+    );
+    revision.clear_poison();
+    assert_eq!(
+        s.observe(ObserveView::Status, Default::default())
+            .stamp
+            .scene_revision,
+        17
+    );
+}
+
+#[test]
+fn readiness_and_presentation_panics_fail_closed() {
+    let mut s = Session::start(App::new());
+    s.rt.drive(Duration::ZERO).unwrap();
+    assert!(
+        s.observe(ObserveView::Status, Default::default()).data["readiness"]["content_ready"]
+            .as_bool()
+            .unwrap()
+    );
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .observe(|_: &World| panic!("readiness"))
+    });
+    s.poll();
+    assert!(!s.host.readiness().content_ready);
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_output(|_: &World| panic!("output"))
+    });
+    assert_eq!(
+        observation_error(&mut s, ObserveView::Status),
+        "presentation sampling failed"
+    );
+    assert!(!s.host.readiness().first_output_ready);
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_output(|_: &World| Some(1))
+    });
+    s.observe(ObserveView::Status, Default::default());
+}
+
 fn step(ticks: u32) -> RunOp {
     RunOp::StepFixed {
         ticks,

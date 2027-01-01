@@ -420,6 +420,7 @@ pub(super) struct EffectCandidate {
 }
 
 struct PostChain<'a> {
+    copy_output: bool,
     graph: &'a mut FrameGraph,
     extent: Extent2d,
     format: wgpu::TextureFormat,

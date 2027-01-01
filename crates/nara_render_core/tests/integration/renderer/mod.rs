@@ -919,58 +919,178 @@ fn stock_and_custom_pipelines_extract_their_views_once_per_target() {
     renderer.check_errors().unwrap();
 }
 
+struct UploadScratch {
+    x: u32,
+    pixel: [u8; 4],
+}
+
+impl RenderPass for UploadScratch {
+    fn needs_target_copy_dst(&self) -> bool {
+        true
+    }
+
+    fn scratch_textures(
+        &self,
+        _: &GpuContext,
+        _: &World,
+        _: &RenderFramePacket,
+        _: Extent2d,
+        format: wgpu::TextureFormat,
+    ) -> Vec<PooledTextureDescriptor> {
+        vec![PooledTextureDescriptor {
+            usage: wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            ..PooledTextureDescriptor::target(Extent2d::new(1, 1).unwrap(), format)
+        }]
+    }
+
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        let scratch = context
+            .scratch_texture(0)?
+            .texture
+            .ok_or(WgpuRenderError::DeviceLost)?;
+        context.write_texture(
+            scratch.as_image_copy(),
+            &self.pixel,
+            Default::default(),
+            scratch.size(),
+        );
+        context.encoder.copy_texture_to_texture(
+            scratch.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d {
+                    x: self.x,
+                    y: 0,
+                    z: 0,
+                },
+                ..context.target.view.texture().as_image_copy()
+            },
+            scratch.size(),
+        );
+        Ok(())
+    }
+}
+
+fn unorm_window_texture(gpu: &GpuContext, extent: Extent2d) -> wgpu::Texture {
+    gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("immutable UNORM overlay test"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn vulkan_draw_only_overlay_aliases_sequential_unorm_windows() {
+    use nara_render_core::{
+        RenderFrameBuilder, RenderFrameSourceGeneration, gpu::RenderMemoryBudget,
+    };
+    let gpu = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
+    let mut renderer = Renderer::new(gpu.clone());
+    let extent = Extent2d::new(1920, 1080).unwrap();
+    let windows = [1, 2].map(|id| {
+        Window::new(
+            "overlay",
+            WindowResolution::new(extent.width, extent.height),
+        )
+        .with_id(nara_window::WindowId::new(id))
+    });
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    for window in &windows {
+        builder.add_window(window, true);
+    }
+    let batch = builder.build().unwrap();
+    assert_eq!(batch.packets().len(), 2);
+    let textures = windows
+        .each_ref()
+        .map(|_| unorm_window_texture(&gpu, extent));
+    let outputs = textures
+        .each_ref()
+        .map(|texture| texture.create_view(&Default::default()));
+    let targets = [0, 1].map(|i| {
+        (
+            windows[i].id,
+            RenderTargetView {
+                view: &outputs[i],
+                extent,
+                format: textures[i].format(),
+            },
+        )
+    });
+    renderer
+        .passes_mut()
+        .register_overlay(
+            EDITOR_PASS,
+            editor_overlay(gpu.device(), wgpu::TextureFormat::Rgba8UnormSrgb),
+        )
+        .unwrap();
+    let mut world = World::new();
+    world.insert_resource(RenderMemoryBudget {
+        max_active_texture_bytes: Some(8 * 1024 * 1024),
+        ..Default::default()
+    });
+    let result = renderer.render_frame(&world, &batch, &targets).unwrap();
+    assert_eq!(result.report.work.created_texture_calls, 1);
+    for texture in &textures {
+        let pixels = read(gpu.device(), gpu.queue(), texture, extent);
+        assert_eq!(pixels[4 * extent.width as usize + 4], [0, 255, 0, 255]);
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn vulkan_view_overlay_copies_to_direct_and_canvas_unorm_colors() {
+    let gpu = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
+    let mut renderer = Renderer::new(gpu.clone());
+    let extent = Extent2d::new(2, 1).unwrap();
+    let red = [255, 0, 0, 255];
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.copy"),
+            UploadScratch { x: 0, pixel: red },
+        )
+        .unwrap();
+    let world = World::new();
+    for canvas in [None, Some(WorldCanvas::new(2, 1).unwrap())] {
+        let input = RenderInput::capture(&world, window_packet(extent, canvas, Color::BLACK));
+        let texture = unorm_window_texture(&gpu, extent);
+        let view = texture.create_view(&Default::default());
+        renderer
+            .render_to_view(
+                &world,
+                &input,
+                RenderTargetView {
+                    view: &view,
+                    extent,
+                    format: texture.format(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            read(gpu.device(), gpu.queue(), &texture, extent),
+            [red, [0, 0, 0, 255]]
+        );
+        renderer.check_errors().unwrap();
+    }
+}
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
-    struct UploadScratch {
-        x: u32,
-        pixel: [u8; 4],
-    }
-
-    impl RenderPass for UploadScratch {
-        fn scratch_textures(
-            &self,
-            _: &GpuContext,
-            _: &World,
-            _: &RenderFramePacket,
-            _: Extent2d,
-            format: wgpu::TextureFormat,
-        ) -> Vec<PooledTextureDescriptor> {
-            vec![PooledTextureDescriptor {
-                usage: wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                ..PooledTextureDescriptor::target(Extent2d::new(1, 1).unwrap(), format)
-            }]
-        }
-
-        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            let scratch = context
-                .scratch_texture(0)?
-                .texture
-                .ok_or(WgpuRenderError::DeviceLost)?;
-            context.write_texture(
-                scratch.as_image_copy(),
-                &self.pixel,
-                Default::default(),
-                scratch.size(),
-            );
-            context.encoder.copy_texture_to_texture(
-                scratch.as_image_copy(),
-                wgpu::TexelCopyTextureInfo {
-                    origin: wgpu::Origin3d {
-                        x: self.x,
-                        y: 0,
-                        z: 0,
-                    },
-                    ..context.target.view.texture().as_image_copy()
-                },
-                scratch.size(),
-            );
-            Ok(())
-        }
-    }
-
     // Direct sRGB needs two scratch textures. UNORM also needs the presentation
     // intermediate that receives both copies before the final transfer.
     for (format, allocations) in [

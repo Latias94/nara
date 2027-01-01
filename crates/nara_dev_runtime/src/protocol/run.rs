@@ -623,7 +623,7 @@ impl DevRuntimeHost {
         rt: &mut impl DevRuntimeDriver,
         run: &mut ActiveRun,
     ) -> Result<bool, Box<Response>> {
-        let stamp = self.stamp(rt.world());
+        let stamp = self.stamp(rt.world())?;
         if run.paused_boundary {
             if stamp.frame_index == run.result.stamp.frame_index {
                 return Ok(false);
@@ -747,7 +747,7 @@ impl DevRuntimeHost {
         if run.control.is_some() {
             Ok(false)
         } else {
-            run.result.stamp = self.stamp(rt.world());
+            run.result.stamp = self.stamp(rt.world())?;
             Ok(true)
         }
     }

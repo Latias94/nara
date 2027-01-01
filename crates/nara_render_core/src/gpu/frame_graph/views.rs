@@ -63,30 +63,72 @@ pub(super) fn declare_views(
     let mut view_keys = Vec::new();
     let mut submission_textures = Vec::new();
     let mut history = Vec::new();
-    let output = if encode_srgb {
-        let mut presentation =
-            PooledTextureDescriptor::target(packet.target().extent(), target_format);
-        // Screen overlays run before the transfer and may copy scratch pixels into
-        // their destination. Keep the intermediate aliasable when there are none.
-        if passes.has_overlays() {
-            presentation.usage |= wgpu::TextureUsages::COPY_DST;
+    let full_clear = matches!(packet.views(), [view] if !matches!(view.load, ViewLoadOp::Load)
+        && Some(view.viewport) == crate::ViewportRect::from_extent(extent));
+    let mut plans = Vec::with_capacity(packet.views().len());
+    for (index, view) in packet.views().iter().enumerate() {
+        let mut settings = frame.camera_post_process(index);
+        if scene_format != SceneComposite::FORMAT {
+            settings.bloom = None;
         }
-        graph.transient("presentation.color", presentation)
+        let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
+        let isolated = enabled
+            && linear
+            && (!matches!(view.load, ViewLoadOp::Load)
+                || view.dimension() == crate::ViewDimension::ThreeD
+                || settings.is_active()
+                || effects.iter().any(|effect| effect.view == Some(index)));
+        let overlays: Vec<_> = passes
+            .view_overlays(view.dimension())
+            .filter(|(_, _, pass)| pass.is_active_for_view(world, packet, view))
+            .collect();
+        let copy_raster = overlays
+            .iter()
+            .any(|(_, _, pass)| pass.needs_target_copy_dst());
+        plans.push(ViewPlan {
+            settings,
+            isolated,
+            overlays,
+            replaces_raster: !matches!(view.load, ViewLoadOp::Load)
+                && Some(view.viewport) == crate::ViewportRect::from_extent(extent),
+            copy_raster,
+            copy_output: false,
+        });
+    }
+    // A Load view inherits the last full-raster output. Propagate its usage back
+    // to the declaration of that texture, stopping at each camera replacement.
+    let mut copy_scene = false;
+    for plan in plans.iter_mut().rev() {
+        if plan.isolated && plan.replaces_raster {
+            plan.copy_output = std::mem::take(&mut copy_scene);
+        }
+        if !plan.isolated || full_clear {
+            copy_scene |= plan.copy_raster;
+        }
+    }
+    let separate_scene = linear || canvas.is_some();
+    let output = if encode_srgb {
+        let copy = (!separate_scene && copy_scene)
+            || passes
+                .screen_overlays()
+                .any(|(_, _, pass)| pass.needs_target_copy_dst());
+        graph.transient(
+            "presentation.color",
+            color_target(packet.target().extent(), target_format, copy),
+        )
     } else {
         graph.import("target.color")
     };
-    let scene = if linear || canvas.is_some() {
+    let scene = if separate_scene {
         graph.transient(
             "scene.color",
-            PooledTextureDescriptor::target(extent, scene_format),
+            color_target(extent, scene_format, copy_scene),
         )
     } else {
         output
     };
     let mut color = scene;
     let mut last = None;
-    let full_clear = matches!(packet.views(), [view] if !matches!(view.load, ViewLoadOp::Load)
-        && Some(view.viewport) == crate::ViewportRect::from_extent(extent));
     if packet.views().is_empty() || linear && !full_clear {
         color = graph.next_version(color);
         last = Some(graph.add_pass(
@@ -103,23 +145,18 @@ pub(super) fn declare_views(
     }
     let mut pipeline_view_counts = HashMap::new();
     let mut has_scoped_effect = false;
-    for (index, view) in packet.views().iter().enumerate() {
-        let mut settings = frame.camera_post_process(index);
-        if scene_format != SceneComposite::FORMAT {
-            settings.bloom = None;
-        }
+    for (index, (view, plan)) in packet.views().iter().zip(plans).enumerate() {
+        let ViewPlan {
+            settings,
+            isolated,
+            replaces_raster,
+            overlays,
+            copy_raster,
+            copy_output,
+        } = plan;
         let scoped = effects.iter().filter(|effect| effect.view == Some(index));
-        let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
-        let isolated = enabled
-            && linear
-            && (!matches!(view.load, ViewLoadOp::Load)
-                || view.dimension() == crate::ViewDimension::ThreeD
-                || settings.is_active()
-                || scoped.clone().next().is_some());
         let previous = color;
         let viewport = view.viewport;
-        let replaces_raster = !matches!(view.load, ViewLoadOp::Load)
-            && Some(viewport) == crate::ViewportRect::from_extent(extent);
         if isolated && !replaces_raster && matches!(view.load, ViewLoadOp::Clear(_)) {
             color = graph.next_version(color);
             last = Some(graph.add_pass(
@@ -133,7 +170,7 @@ pub(super) fn declare_views(
         let raster = if isolated && !full_clear {
             graph.transient(
                 "post.camera",
-                PooledTextureDescriptor::target(extent, scene_format),
+                color_target(extent, scene_format, copy_raster),
             )
         } else {
             color
@@ -156,6 +193,7 @@ pub(super) fn declare_views(
                 extent,
                 scene_format,
                 passes,
+                overlays,
                 index,
                 view,
                 shared_consumers: &shared_consumers[index],
@@ -175,6 +213,7 @@ pub(super) fn declare_views(
                 extent,
                 format: scene_format,
                 view: Some(index),
+                copy_output,
                 color: view_graph.0,
                 last: view_graph.1,
             };
@@ -188,7 +227,7 @@ pub(super) fn declare_views(
                     Ok::<_, WgpuRenderError>(planned)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let planned: Vec<_> = planned.into_iter().flatten().collect();
+            let mut planned: Vec<_> = planned.into_iter().flatten().collect();
             has_scoped_effect |= !planned.is_empty();
             if settings.bloom.is_some() && view.dimension() == crate::ViewDimension::ThreeD {
                 history.push(history_group(
@@ -207,7 +246,7 @@ pub(super) fn declare_views(
                 .then_some(output);
             chain.camera(
                 settings,
-                &planned,
+                &mut planned,
                 viewport.extent(),
                 shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
                 direct_output,
@@ -253,7 +292,31 @@ pub(super) fn declare_views(
     })
 }
 
+pub(super) fn color_target(
+    extent: Extent2d,
+    format: wgpu::TextureFormat,
+    copy: bool,
+) -> PooledTextureDescriptor {
+    let mut desc = PooledTextureDescriptor::target(extent, format);
+    if copy {
+        desc.usage |= wgpu::TextureUsages::COPY_DST;
+    }
+    desc
+}
+
+type ViewOverlay<'a> = (usize, PassId, &'a dyn crate::gpu::RenderPass);
+
+struct ViewPlan<'a> {
+    settings: CameraPostProcess,
+    isolated: bool,
+    replaces_raster: bool,
+    overlays: Vec<ViewOverlay<'a>>,
+    copy_raster: bool,
+    copy_output: bool,
+}
+
 struct ViewDescription<'a> {
+    overlays: Vec<ViewOverlay<'a>>,
     world: &'a World,
     packet: &'a RenderFramePacket,
     gpu: &'a GpuContext,
@@ -287,6 +350,7 @@ fn declare_one_view(
         extent,
         scene_format,
         passes,
+        overlays,
         index,
         view,
         shared_consumers,
@@ -301,10 +365,6 @@ fn declare_one_view(
     } = description;
     let pipeline = view.pipeline(world);
     let pipeline_view_index = pipeline_view_counts.entry(pipeline).or_insert(0);
-    let mut overlays = passes
-        .view_overlays(view.dimension())
-        .filter(|(_, _, pass)| pass.is_active_for_view(world, packet, view))
-        .peekable();
     let mut view_graph = ViewGraph {
         graph,
         shared_transients,
@@ -329,7 +389,7 @@ fn declare_one_view(
         replaced_scene: false,
         depth: None,
         last,
-        has_overlays: overlays.peek().is_some(),
+        has_overlays: !overlays.is_empty(),
         final_color_reads: Vec::new(),
     };
     *pipeline_view_index += 1;
