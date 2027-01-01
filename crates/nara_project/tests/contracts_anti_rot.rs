@@ -160,6 +160,15 @@ fn syn_extractor_parses_real_facade_and_matches_catalog() {
     let data_3d =
         extract_public_rust_items(&source("crates/nara_render_data_3d/src/lib.rs")).unwrap();
     assert!(data_3d.contains(&"MultiMesh3d".into()));
+    for name in [
+        "TemporalUpscaler",
+        "RenderScalePolicy",
+        "UpscalerPreference",
+        "AdmissionPolicy",
+    ] {
+        assert!(data_3d.contains(&name.to_owned()), "{name}");
+        assert_eq!(one(FindTopic::Prelude, name)["name"], name);
+    }
     let symbols = items(FindTopic::Prelude);
     let mut owners: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for row in &symbols {

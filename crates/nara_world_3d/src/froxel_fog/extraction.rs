@@ -188,10 +188,7 @@ impl FogExtraction {
                 ..Default::default()
             });
             let bounds = view.mapping_3d().and_then(|mapping| {
-                let jitter = world
-                    .get::<TemporalJitter3d>(view.camera_entity)
-                    .copied()
-                    .filter(|jitter| jitter.enabled);
+                let jitter = TemporalJitter3d::for_camera(world, view.camera_entity);
                 ViewBounds::new(world, view, mapping, jitter)
             });
             let Some(bounds) = bounds else {

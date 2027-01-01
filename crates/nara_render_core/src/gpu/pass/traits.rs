@@ -19,6 +19,14 @@ pub const MIN_GLYPH_ATLAS_BYTES: u64 = 4 * 4 * 4 * 4;
 
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass: Any {
+    /// Opt into the last R-grid mask attachment before reconstruction.
+    fn writes_reactive_mask(&self, _plan: &crate::gpu::ResolvedViewPlan) -> bool {
+        false
+    }
+    fn history_hook(&mut self) -> Option<&mut dyn crate::gpu::HistoryHook> {
+        None
+    }
+
     /// Opt in when this overlay copies into its color target. The graph adds
     /// COPY_DST to that intermediate only. Imported targets must already support
     /// the usage. Declare scratch texture usages separately in scratch_textures.
@@ -124,6 +132,18 @@ pub trait RenderPass: Any {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
+    /// The same admission result used to declare the active view's graph.
+    fn resolved_view_plan(
+        &self,
+        context: &crate::gpu::RenderPassContext<'_>,
+    ) -> Option<crate::gpu::ResolvedViewPlan> {
+        context.resolved_view_plan()
+    }
+
+    fn history_hook(&mut self) -> Option<&mut dyn crate::gpu::HistoryHook> {
+        None
+    }
+
     /// A pass can temporarily require host execution even when it has a transfer function.
     fn supports_pipelined_execution(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]

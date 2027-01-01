@@ -10,9 +10,10 @@ use nara_render_core::{
     Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId, ViewDimension,
     ViewportRect,
     gpu::{
-        BindGroupKind, BindingCache, ColorGradingSettings, FxaaSettings, GpuAllocationId,
-        GraphPass, LutDomain, PooledTextureDescriptor, PostProcessInvocation, PostProcessPass,
-        PostProcessViewScope, RenderPassContext, WgpuRenderError, bind_group_with_kind, binding,
+        BindGroupKind, BindingCache, ColorGradingSettings, CompositeParameters, FxaaSettings,
+        GpuAllocationId, GradingSnapshot, GraphPass, LutDomain, PooledTextureDescriptor,
+        PostProcessInvocation, PostProcessPass, PostProcessViewScope, RenderPassContext,
+        WgpuRenderError, bind_group_with_kind, binding,
         post_process::{FullscreenPipeline, HDR_SCENE_FORMAT, PreparedViews, buffer_layout},
         sampler_layout_entry, texture_layout_entry,
     },
@@ -136,15 +137,10 @@ impl PostProcessPass for Fxaa {
 /// Color grading and 3D LUT pass configured by per-camera [`ColorGradingSettings`].
 #[derive(Default)]
 pub struct ColorGrading {
-    prepared: PreparedViews<GradingInput>,
+    prepared: PreparedViews<GradingSnapshot>,
     luts: HashMap<LutKey, (GradingLut, (u64, u64))>,
     lut_use: u64,
     effect: EffectState,
-}
-
-struct GradingInput {
-    settings: ColorGradingSettings,
-    images: [Option<ImageAsset>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -222,6 +218,20 @@ impl ColorGrading {
             .cloned()
     }
 
+    fn snapshot(
+        world: &World,
+        frame: &RenderFramePacket,
+        invocation: PostProcessInvocation<'_>,
+    ) -> GradingSnapshot {
+        let settings = invocation
+            .view
+            .map(|view| grading_settings(world, frame, view))
+            .unwrap_or_default();
+        let images = [&settings.lut, &settings.secondary_lut]
+            .map(|lut| Self::resolve_lut_image(world, lut.as_ref()));
+        GradingSnapshot { settings, images }
+    }
+
     fn trim_luts(&mut self, max: usize) {
         while self.luts.len() > max {
             let Some((&oldest, _)) = self
@@ -241,7 +251,7 @@ impl ColorGrading {
     fn lut_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        input: &GradingInput,
+        input: &GradingSnapshot,
         index: usize,
     ) -> (wgpu::TextureView, f32) {
         let configured = if index == 0 {
@@ -340,14 +350,19 @@ impl PostProcessPass for ColorGrading {
         frame: &RenderFramePacket,
         invocation: PostProcessInvocation<'_>,
     ) {
-        let settings = invocation
-            .view
-            .map(|view| grading_settings(world, frame, view))
-            .unwrap_or_default();
-        let images = [&settings.lut, &settings.secondary_lut]
-            .map(|lut| Self::resolve_lut_image(world, lut.as_ref()));
         self.prepared
-            .push(frame, invocation, GradingInput { settings, images });
+            .push(frame, invocation, Self::snapshot(world, frame, invocation));
+    }
+
+    fn composite_parameters(
+        &self,
+        world: &World,
+        frame: &RenderFramePacket,
+        invocation: PostProcessInvocation<'_>,
+    ) -> Option<CompositeParameters> {
+        Some(CompositeParameters::ColorGrading(
+            Self::snapshot(world, frame, invocation).into(),
+        ))
     }
 
     fn record(

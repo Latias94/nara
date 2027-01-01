@@ -337,6 +337,9 @@ impl InspectorPanel {
                     if let Some(kind) = stops::kind(shape) {
                         label.push_str(kind.hint());
                     }
+                    if let Some(kind) = upscaler::kind(shape) {
+                        label.push_str(kind.hint());
+                    }
                     let numbers = if row_id == "nara.Transform::rotation"
                         && widget_kind == FieldWidgetKind::Vector(4)
                     {

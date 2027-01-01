@@ -571,9 +571,7 @@ impl ReflectionExtractor {
                 let position = world
                     .get::<GlobalTransform>(view.camera_entity)
                     .map(GlobalTransform::translation);
-                let jitter = world
-                    .get::<crate::TemporalJitter3d>(view.camera_entity)
-                    .copied();
+                let jitter = crate::TemporalJitter3d::for_camera(world, view.camera_entity);
                 let frustum = crate::gpu::batch::RelativeViewCull::new(
                     camera,
                     view.viewport,

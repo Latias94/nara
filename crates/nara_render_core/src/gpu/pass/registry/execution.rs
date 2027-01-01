@@ -355,12 +355,55 @@ impl RenderPassRegistry {
         pass.execute(context)
     }
 
-    pub fn clear_caches(&mut self) {
+    pub fn clear_caches(&mut self, epoch: crate::gpu::GpuEpoch) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(dispatcher) = self.native_reconstruction_mut() {
+            dispatcher.reset_device(epoch);
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = epoch;
         self.windows.clear();
         // Published images remain tracked until the owner can withdraw their snapshots from World.
         for entry in self.producers.values_mut() {
             entry.clear();
         }
+        if let Some(pass) = self.reconstruction_mut() {
+            pass.clear_caches();
+        }
         frame_hook!(self, clear_caches);
+    }
+}
+
+impl RenderPassRegistry {
+    fn visit_histories(&mut self, mut visit: impl FnMut(&mut dyn crate::gpu::HistoryHook)) {
+        for (_, pass) in &mut self.views {
+            if let Some(hook) = pass.history_hook() {
+                visit(hook);
+            }
+        }
+        for pass in self.overlays_mut() {
+            if let Some(hook) = pass.history_hook() {
+                visit(hook);
+            }
+        }
+        for pass in &mut self.post_process {
+            if let Some(hook) = pass.pass.history_hook() {
+                visit(hook);
+            }
+        }
+        if let Some(hook) = self.reconstruction.as_mut().and_then(|p| p.history_hook()) {
+            visit(hook);
+        }
+    }
+}
+impl crate::gpu::HistoryHook for RenderPassRegistry {
+    fn commit(&mut self, id: crate::gpu::HistoryTransactionId) {
+        self.visit_histories(|hook| hook.commit(id));
+    }
+    fn abort(&mut self, id: crate::gpu::HistoryTransactionId) {
+        self.visit_histories(|hook| hook.abort(id));
+    }
+    fn retire(&mut self, id: crate::gpu::HistoryTransactionId) {
+        self.visit_histories(|hook| hook.retire(id));
     }
 }

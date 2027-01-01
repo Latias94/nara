@@ -162,6 +162,7 @@ for source editing. `ui-authoring` adds the Cook importers and asset links.
 | [ADR-020](adr/ADR-020-dynamic-2d-geometry-and-spine2d.md) | Dynamic 2D geometry streams and the opt-in Spine 2D bridge |
 | [ADR-021](adr/ADR-021-unified-font-and-text-architecture.md) | Portable font identity, shared shaping, hybrid glyph residency and segmented delivery |
 | [ADR-022](adr/ADR-022-cross-platform-gpu-contract-and-budget-tiers.md) | Independent GPU shader contracts and render budgets, host overrides and admission |
+| [ADR-024](adr/ADR-024-dual-resolution-and-temporal-upscaling.md) | Per-view resolution, temporal reconstruction, rollback, fusion and native adapters |
 
 The first nine ADRs are a one-time pre-`v0.1.0` clean-slate consolidation (previous `ADR-007` and
 `ADR-008` merged into `ADR-007`; previous `ADR-009` became `ADR-008`; previous `ADR-010` became

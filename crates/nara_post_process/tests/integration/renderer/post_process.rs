@@ -14,6 +14,40 @@ mod scene_inputs;
 mod view_scope;
 
 #[test]
+fn fusion_snapshots_both_luts_and_preserves_fxaa_as_a_barrier() {
+    use nara_post_process::{ColorGrading, Fxaa};
+    use nara_render_core::gpu::{
+        ColorGradingLut, ColorGradingSettings, CompositeParameters, PostProcessInvocation,
+        PostProcessPass,
+    };
+    let lut = |value| ColorGradingLut::try_new(2, [[value, 0, 0, 255]; 8]).unwrap();
+    let mut world = World::new();
+    let camera = world
+        .spawn(ColorGradingSettings::with_lut_blend(lut(32), lut(64), 0.0))
+        .id();
+    let packet = window_camera_packet(Extent2d::new(8, 8).unwrap(), None, Color::BLACK, camera);
+    let invocation = PostProcessInvocation {
+        view: Some(&packet.views()[0]),
+        index: 0,
+    };
+    let parameters = ColorGrading::default().composite_parameters(&world, &packet, invocation);
+    let Some(CompositeParameters::ColorGrading(snapshot)) = parameters else {
+        panic!()
+    };
+    world.entity_mut(camera).remove::<ColorGradingSettings>();
+    assert_eq!(snapshot.settings.lut_blend, 0.0);
+    let [Some(first), Some(second)] = &snapshot.images else {
+        panic!()
+    };
+    assert_ne!(first.content_hash(), second.content_hash());
+    assert!(
+        Fxaa::default()
+            .composite_parameters(&world, &packet, invocation)
+            .is_none()
+    );
+}
+
+#[test]
 fn post_process_presets_select_tone_mapping_and_default_effects() {
     use nara_render_core::prelude::{BloomMode, HdrSettings, ToneMapping};
 

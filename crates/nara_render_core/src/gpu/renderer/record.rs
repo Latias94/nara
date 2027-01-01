@@ -222,6 +222,7 @@ impl Renderer {
             recording.work,
             &mut self.resources,
         );
+        context.plans = Some(&frame.plans);
         #[cfg(feature = "timestamp-support")]
         context.set_recorders(
             recording.timing.as_deref_mut(),
@@ -314,7 +315,35 @@ impl Renderer {
                         context.frame = &packet;
                         result?;
                     }
+                    FrameNode::Reconstruct { view, index } => {
+                        let view_id = views[view].id;
+                        let admitted = frame
+                            .view_plan(view_id)
+                            .ok_or(WgpuRenderError::InvalidTarget("missing view plan"))?;
+                        let identity = crate::gpu::TemporalViewId {
+                            epoch: context.epoch,
+                            source: packet.source_generation(),
+                            target: packet.temporal_target(),
+                            registration_generation: packet.image_registration().map_or_else(
+                                || packet.window_generation().map_or(0, |g| g.0),
+                                |r| r.generation(),
+                            ),
+                            view_id,
+                        };
+                        if admitted.transaction.is_some_and(|t| t.view() != identity) {
+                            return Err(WgpuRenderError::InvalidTarget(
+                                "view transaction registration changed",
+                            ));
+                        }
+                        let binding = bindings.reconstruct(index, identity, admitted)?;
+                        self.passes.record_reconstruction(
+                            context.device,
+                            context.encoder,
+                            binding,
+                        )?;
+                    }
                     FrameNode::ViewOverlay {
+                        mask,
                         view,
                         overlay,
                         depth,
@@ -328,6 +357,12 @@ impl Renderer {
                             depth,
                             Some(pass),
                         );
+                        if let Some(index) = mask {
+                            context.reactive = Some((
+                                bindings.mask(index),
+                                pass.write(compiled.writes.len() - 1)?.target,
+                            ));
+                        }
                         self.passes.record_overlay(overlay, true, context)?;
                     }
                     FrameNode::PostProcess { step, view } => {
@@ -493,7 +528,9 @@ fn record_graph_nodes<'a>(
 fn scope_view(node: FrameNode) -> Option<usize> {
     match node {
         FrameNode::Clear(view) | FrameNode::Effect { view, .. } => view,
-        FrameNode::View { view, .. } | FrameNode::ViewOverlay { view, .. } => Some(view),
+        FrameNode::Reconstruct { view, .. }
+        | FrameNode::View { view, .. }
+        | FrameNode::ViewOverlay { view, .. } => Some(view),
         FrameNode::PostProcess { view, .. } => view,
         FrameNode::ClearTransparent
         | FrameNode::PresentSrgb

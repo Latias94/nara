@@ -31,9 +31,11 @@ mod prepare;
 mod prepare_tests;
 mod presentation;
 mod requirements;
+mod resolution;
 #[cfg(feature = "camera-data")]
 pub use camera_data::*;
 pub use requirements::*;
+pub use resolution::*;
 #[cfg(feature = "camera-data")]
 mod pixel_art;
 #[cfg(feature = "camera-data")]

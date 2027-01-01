@@ -228,6 +228,7 @@ pub(super) fn check_skipped_camera_component(hash: u64) -> Result<(), CaptureErr
         VolumetricGodrays3d::COMPONENT_ID,
         Fog3dSource::COMPONENT_ID,
         TaaSettings::COMPONENT_ID,
+        TemporalUpscaler::COMPONENT_ID,
         MotionBlurSettings::COMPONENT_ID,
         SsrSettings::COMPONENT_ID,
         AutoExposure3d::COMPONENT_ID,

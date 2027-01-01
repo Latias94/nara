@@ -37,11 +37,11 @@ use nara::{
         TilemapOccluderSource2d, VignetteSettings,
     },
     render_data_3d::{
-        AmbientCubeGrid3d, CameraOcclusionFade3d, CloudWeatherMap3d, DdgiVolume3d, DetailLayer3d,
-        FogVolume3d, FoliageField3dSource, GiDirtyRegion3d, GiEmissiveProxy3d, GpuParticleTrail3d,
-        HeroCloudVolume3d, InkCreaseSettings3d, Lightmap3dSource, MotionVectors3d,
-        OutlineSettings3d, PainterlySettings3d, ParticleInteractions3d, River3d, ShadowMobility3d,
-        SkinnedMultiMesh3d, SscsSettings, SsilSettings, SurfaceAccumulation3d,
+        AmbientCubeGrid3d, BiomeScatter3d, CameraOcclusionFade3d, CloudWeatherMap3d, DdgiVolume3d,
+        DetailLayer3d, FogVolume3d, FoliageField3dSource, GiDirtyRegion3d, GiEmissiveProxy3d,
+        GpuParticleTrail3d, HeroCloudVolume3d, InkCreaseSettings3d, Lightmap3dSource,
+        MotionVectors3d, OutlineSettings3d, PainterlySettings3d, ParticleInteractions3d, River3d,
+        ShadowMobility3d, SkinnedMultiMesh3d, SscsSettings, SsilSettings, SurfaceAccumulation3d,
         SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
         SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource, VolumetricClouds3d,
         VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterExclusion3d, WaterFloater3d,
@@ -258,6 +258,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         MotionBlurSettings,
         SsrSettings,
         TaaSettings,
+        TemporalUpscaler,
         PainterlySettings3d,
         InkCreaseSettings3d,
         VolumetricFog3d,
@@ -288,6 +289,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         WaterFloater3d,
         Terrain3dSource,
         FoliageField3dSource,
+        BiomeScatter3d,
         TelephotoRig,
         CameraLens,
         TwoBoneIk3d,
@@ -339,7 +341,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 158);
+    assert_eq!(ids.len(), 160);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {

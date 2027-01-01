@@ -359,7 +359,7 @@ impl ViewSettings {
     }
 
     pub(super) fn effective_jitter(&self) -> Option<crate::TemporalJitter3d> {
-        self.jitter.filter(|jitter| !jitter.taa_only || self.taa)
+        self.jitter.and_then(|jitter| jitter.effective(self.taa))
     }
 }
 
@@ -1089,6 +1089,7 @@ pub(super) fn prepare_temporal(
                 key.finish()
             }),
             lighting: settings.and_then(|settings| settings.lighting_cut),
+            upscaler: None,
         },
     )
 }

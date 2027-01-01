@@ -66,6 +66,7 @@ mod surface_accumulation;
 pub mod surface_packing;
 mod validation;
 pub mod view_geometry;
+pub use view_geometry::temporal_sampling_point;
 pub mod visibility;
 pub mod visibility_scene;
 mod volumes3d;
@@ -134,14 +135,17 @@ pub use multi_mesh_3d::{
     MultiMesh3d, MultiMesh3dBatch, MultiMesh3dInstance, MultiMesh3dInstances,
     MultiMesh3dInstancesError, MultiMeshLod3d,
 };
-pub use nara_render_settings::{OutlineSettings3d, ShadowBias3d, ShadowConfig3d};
+pub use nara_render_settings::{
+    AdmissionPolicy, OutlineSettings3d, RenderScalePolicy, ShadowBias3d, ShadowConfig3d,
+    UpscalerPreference,
+};
 pub use nara_scene::render_assets::{Mesh3d, StandardMaterial};
 pub use occlusion_fade::{CameraOcclusionFade3d, OcclusionFadeViewPolicy, ViewOcclusionFades3d};
 #[cfg(feature = "runtime")]
 pub use pbr_views::*;
 pub use post_process3d::{
     DepthOfFieldSettings, InkCreaseSettings3d, MotionBlurSettings, MotionVectors3d,
-    PainterlySettings3d, SsrSettings, TaaSettings, TemporalJitter3d,
+    PainterlySettings3d, SsrSettings, TaaSettings, TemporalJitter3d, TemporalUpscaler,
 };
 pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
@@ -185,8 +189,9 @@ pub mod prelude {
     #[cfg(feature = "model-scene")]
     pub use crate::model_scene::{ModelCharacterRig3d, ModelSkeletalClips3d, ModelTypedClipHandle};
     pub use crate::{
-        CameraLightingCut3d, DetailLayer3d, InkCreaseSettings3d, PainterlySettings3d, Pickable3d,
-        SurfaceMapping3d,
+        AdmissionPolicy, CameraLightingCut3d, DetailLayer3d, InkCreaseSettings3d,
+        PainterlySettings3d, Pickable3d, RenderScalePolicy, SurfaceMapping3d, TemporalUpscaler,
+        UpscalerPreference,
     };
     pub use nara_asset::AssetSlot;
     pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
@@ -225,6 +230,7 @@ macro_rules! render_components_3d {
             MotionBlurSettings,
             SsrSettings,
             TaaSettings,
+            TemporalUpscaler,
             PainterlySettings3d,
             InkCreaseSettings3d,
             VolumetricFog3d,
@@ -487,6 +493,7 @@ mod catalog_tests {
             "nara.SurfaceAccumulationWarmSource3d",
             "nara.TaaSettings",
             "nara.TemporalJitter3d",
+            "nara.TemporalUpscaler",
             "nara.Terrain3dSource",
             "nara.VolumetricClouds3d",
             "nara.VolumetricFog3d",
@@ -544,6 +551,7 @@ mod tests {
         for schema in [
             super::AutoExposure3d::type_schema().unwrap(),
             super::TaaSettings::type_schema().unwrap(),
+            super::TemporalUpscaler::type_schema().unwrap(),
             super::SsrSettings::type_schema().unwrap(),
             super::DepthOfFieldSettings::type_schema().unwrap(),
             super::MotionBlurSettings::type_schema().unwrap(),
@@ -567,6 +575,10 @@ mod tests {
             .unwrap();
         let registry = nara_reflect::component_registry(app.world()).unwrap();
         assert_eq!(registry.get(GtaoSettings::COMPONENT_ID), Some(&schema));
+        assert_eq!(
+            registry.get(super::TemporalUpscaler::COMPONENT_ID),
+            Some(&super::TemporalUpscaler::type_schema().unwrap())
+        );
     }
 
     #[test]

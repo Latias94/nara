@@ -15,6 +15,7 @@ mod target;
 #[cfg(test)]
 mod tests;
 mod timeline;
+mod upscaler;
 pub(crate) use controls::{ControlResult, leaves, row_binding};
 pub(crate) use format::format_compact;
 #[cfg(test)]

@@ -109,7 +109,7 @@ jobs:
       - name: Check dependency and source boundaries
         run: python ci/check_boundaries.py
       - name: Test dependency boundary checks
-        run: python -m unittest ci.test_check_boundaries
+        run: python -m unittest discover -s ci
       - name: Test Web Export bootstrap and WebGPU telemetry
         run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs tools/webgpu_e2e/dw5.test.mjs
       - name: Check DW-10 narrow native features

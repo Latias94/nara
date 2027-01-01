@@ -211,6 +211,34 @@ impl<T> PreparedViews<T> {
 /// Use [`RenderPassContext::view_frame_context_3d`] with a view ID from the frame packet to read
 /// camera and scene parameters published by a 3D view pass.
 pub trait PostProcessPass: Any {
+    /// The same admission result used to declare the active view's graph.
+    fn resolved_view_plan(
+        &self,
+        context: &crate::gpu::RenderPassContext<'_>,
+    ) -> Option<crate::gpu::ResolvedViewPlan> {
+        context.resolved_view_plan()
+    }
+
+    fn history_hook(&mut self) -> Option<&mut dyn crate::gpu::HistoryHook> {
+        None
+    }
+
+    /// Unclassified AfterView effects require a common raster until they declare their domain.
+    fn render_domain(&self) -> Option<super::RenderDomain> {
+        None
+    }
+
+    /// Capture immutable bindings for one pixel-local operation during graph planning.
+    /// None is a fusion barrier. The scheduler supplies registration and invocation identity.
+    fn composite_parameters(
+        &self,
+        _world: &World,
+        _frame: &RenderFramePacket,
+        _invocation: PostProcessInvocation<'_>,
+    ) -> Option<super::CompositeParameters> {
+        None
+    }
+
     /// A pass can temporarily require host execution even when it has a transfer function.
     fn supports_pipelined_execution(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
@@ -295,6 +323,17 @@ pub trait PostProcessPass: Any {
     }
 
     /// Plans one scoped invocation. Target effects can use the default target-wide planning hook.
+    fn plan_resolved_view(
+        &self,
+        world: &World,
+        frame: &RenderFramePacket,
+        output: PooledTextureDescriptor,
+        gpu: &GpuContext,
+        invocation: PostProcessInvocation<'_>,
+        _plan: Option<&super::ResolvedViewPlan>,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        self.plan_view_with_gpu(world, frame, output, gpu, invocation)
+    }
     fn plan_view_with_gpu(
         &self,
         world: &World,
@@ -849,7 +888,7 @@ impl Settings {
             fade,
             bloom_threshold: bloom.map_or(0.0, |bloom| nonnegative(bloom.threshold)),
             bloom_intensity: bloom.map_or(0.0, |bloom| {
-                nonnegative(bloom.intensity).min(HALF_FLOAT_MAX)
+                super::CompositeBloom::sanitize(bloom.intensity)
             }),
             bloom_radius: bloom.map_or(0.0, |bloom| clamped_bloom_radius(scene, bloom.radius)),
             vignette_intensity: vignette.map_or(0.0, |vignette| unit(vignette.intensity)),

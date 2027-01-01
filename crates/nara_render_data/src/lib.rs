@@ -346,6 +346,7 @@ mod catalog_tests {
                             | "nara.MotionBlurSettings"
                             | "nara.SsrSettings"
                             | "nara.TaaSettings"
+                            | "nara.TemporalUpscaler"
                     ),
                 "unexpected 3D component schema leaked into nara_render_data: {id}"
             );

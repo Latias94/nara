@@ -159,5 +159,10 @@ pub use nara_render_frame::{
     RenderResourceKind, RenderResourceSnapshot, RenderViewId, TargetInvalidationReason,
     ViewportRect,
 };
+pub use nara_render_frame::{
+    ImageRegion, SamplingPoint, TemporalSampling, ViewResolution, ViewResolutionRequest,
+    ViewTargetRole, quantize_render_axis, quantize_render_extent, temporal_mip_lod_bias,
+    temporal_phase_count,
+};
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};

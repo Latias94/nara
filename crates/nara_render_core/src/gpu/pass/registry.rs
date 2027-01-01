@@ -57,6 +57,9 @@ struct WindowPresentation {
 /// renderer directly. Each overlay loads and updates the final color attachment.
 #[derive(Default)]
 pub struct RenderPassRegistry {
+    #[cfg(not(target_family = "wasm"))]
+    native_reconstruction: Option<Box<dyn crate::gpu::NativeReconstructionDispatcher>>,
+    reconstruction: Option<Box<dyn crate::gpu::ReconstructionPass>>,
     atlas_mounts: Vec<AtlasMount>,
     pub(in crate::gpu) producers:
         HashMap<Handle<RenderImage2d>, crate::gpu::producer::ProducerEntry>,
@@ -80,6 +83,69 @@ struct AtlasMount {
 }
 
 impl RenderPassRegistry {
+    pub fn register_reconstruction(
+        &mut self,
+        pass: impl crate::gpu::ReconstructionPass,
+    ) -> Result<(), WgpuRenderError> {
+        if self.reconstruction.is_some() {
+            return Err(WgpuRenderError::InvalidTarget(
+                "duplicate reconstruction pass",
+            ));
+        }
+        self.reconstruction = Some(Box::new(pass));
+        Ok(())
+    }
+    pub fn reconstruction(&self) -> Option<&dyn crate::gpu::ReconstructionPass> {
+        self.reconstruction.as_deref()
+    }
+    pub fn reconstruction_mut(&mut self) -> Option<&mut dyn crate::gpu::ReconstructionPass> {
+        self.reconstruction.as_deref_mut()
+    }
+
+    pub fn record_reconstruction(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        binding: crate::gpu::ReconstructionBinding<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let pass = self
+            .reconstruction
+            .as_deref_mut()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "missing reconstruction pass",
+            ))?;
+        pass.record(
+            crate::gpu::ReconstructionContext {
+                device,
+                encoder,
+                #[cfg(not(target_family = "wasm"))]
+                native: self.native_reconstruction.as_deref_mut(),
+            },
+            binding,
+        )
+    }
+    /// Install a thread-local adapter dispatcher alongside the reconstruction pass.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn install_native_reconstruction<T: crate::gpu::NativeReconstructionDispatcher>(
+        &mut self,
+        registry: T,
+    ) -> Result<(), WgpuRenderError> {
+        if self.native_reconstruction.is_some() {
+            return Err(WgpuRenderError::InvalidTarget(
+                "duplicate native reconstruction registry",
+            ));
+        }
+        self.native_reconstruction = Some(Box::new(registry));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn native_reconstruction_mut(
+        &mut self,
+    ) -> Option<&mut dyn crate::gpu::NativeReconstructionDispatcher> {
+        self.native_reconstruction.as_deref_mut()
+    }
+
     /// A source image must also be registered with RenderImageTargets. Its producer
     /// replaces the normal scene graph and overlays for that target only.
     pub fn register_image_producer(
@@ -327,13 +393,16 @@ impl RenderPassRegistry {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn supports_pipelined_execution(&self) -> bool {
-        self.producers.values().all(|entry| {
-            entry.producer.supports_pipelined_execution()
-                && entry.producer.pipelined_transfer().is_some()
-        }) && self
-            .overlays
-            .iter()
-            .all(|(_, p)| p.supports_pipelined_execution() && p.pipelined_transfer().is_some())
+        self.reconstruction.is_none()
+            && self.native_reconstruction.is_none()
+            && self.producers.values().all(|entry| {
+                entry.producer.supports_pipelined_execution()
+                    && entry.producer.pipelined_transfer().is_some()
+            })
+            && self
+                .overlays
+                .iter()
+                .all(|(_, p)| p.supports_pipelined_execution() && p.pipelined_transfer().is_some())
             && self.view_overlays.iter().all(|(_, _, p)| {
                 p.supports_pipelined_execution() && p.pipelined_transfer().is_some()
             })
@@ -404,6 +473,8 @@ impl RenderPassRegistry {
             })
             .collect::<Vec<_>>();
         Box::new(move || Self {
+            native_reconstruction: None,
+            reconstruction: None,
             producers: producers
                 .into_iter()
                 .map(|(id, producer, state)| {
@@ -557,6 +628,23 @@ impl RenderPassRegistry {
             return Err(WgpuRenderError::InvalidTarget("duplicate image producer"));
         }
         self.validate_atlas_owners(pending.atlas_owners())?;
+        if self.reconstruction.is_some() && pending.reconstruction.is_some() {
+            return Err(WgpuRenderError::InvalidTarget(
+                "duplicate reconstruction pass",
+            ));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if pending.native_reconstruction.is_some() {
+            if self.native_reconstruction.is_some() {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "duplicate native reconstruction registry",
+                ));
+            }
+            self.native_reconstruction = pending.native_reconstruction.take();
+        }
+        if let Some(pass) = pending.reconstruction.take() {
+            self.reconstruction = Some(pass);
+        }
         self.producers.extend(pending.producers.drain());
         #[cfg(not(target_family = "wasm"))]
         self.view_transfers.extend(pending.view_transfers.drain());

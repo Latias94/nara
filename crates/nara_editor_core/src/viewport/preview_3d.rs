@@ -22,8 +22,9 @@ use nara_render_data_3d::{
     MotionVectors3d, MultiMesh3d, NotShadowCaster, NotShadowReceiver, Outline3d, OutlineSettings3d,
     PainterlySettings3d, Pickable3d, PortalLink3d, PortalRoom3d, ProceduralSky,
     ReflectionCapture3d, River3d, SscsSettings, SsilSettings, SsrSettings, StandardMaterial,
-    SurfaceAccumulation3d, TaaSettings, TemporalJitter3d, Terrain3dSource, VolumetricClouds3d,
-    VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d, WorldUi3d,
+    SurfaceAccumulation3d, TaaSettings, TemporalJitter3d, TemporalUpscaler, Terrain3dSource,
+    VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
+    WorldInteractor3d, WorldUi3d,
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
@@ -266,6 +267,7 @@ const PREVIEW_3D_CAPABILITIES: &[Preview3dCapability] = super::preview_support::
         AmbientCubeGrid3d::COMPONENT_ID => "Ambient cube grid GI runs in the full runtime / Play host",
         HdrSettings::COMPONENT_ID => "Camera HDR tone-mapping post-process runs in the full runtime / Play host",
         BloomSettings::COMPONENT_ID => "Bloom post-process pass runs in the full runtime / Play host",
+        TemporalUpscaler::COMPONENT_ID => "The static viewport uses native resolution and skips temporal upscaling requests",
         TaaSettings::COMPONENT_ID => "Temporal anti-aliasing post-process pass runs in the full runtime / Play host",
         SsrSettings::COMPONENT_ID => "Screen-space reflections post-process pass runs in the full runtime / Play host",
         DepthOfFieldSettings::COMPONENT_ID => "Depth-of-field post-process pass runs in the full runtime / Play host",

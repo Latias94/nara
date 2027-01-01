@@ -29,6 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &[
                 "core::color",
                 "core::math",
+                "core::region",
                 "core::global_shader_params",
                 "post",
                 "post::fullscreen",

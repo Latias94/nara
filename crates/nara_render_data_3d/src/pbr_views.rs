@@ -27,7 +27,35 @@ use nara_render_data::{
     install_camera_preparation,
 };
 
-use crate::DepthOfFieldSettings;
+use crate::{DepthOfFieldSettings, TemporalUpscaler};
+
+use nara_render_frame::view_values::{OverrideSnapshot, ViewOverrides};
+use nara_render_settings::UpscalerRequest;
+
+#[derive(Default, Resource)]
+struct PendingUpscalers(HashMap<RenderViewId, UpscalerRequest>);
+
+fn freeze_requests(mut pending: ResMut<PendingUpscalers>, mut snapshot: ResMut<OverrideSnapshot>) {
+    let mut requests = ViewOverrides::default();
+    requests.begin(snapshot.generation());
+    for (view, request) in pending.0.drain() {
+        requests.insert(view, request);
+    }
+    snapshot.capture(&requests);
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid upscaler request for view {view:?}: {source}")]
+pub struct InvalidUpscalerRequest {
+    pub view: RenderViewId,
+    pub source: nara_reflect::ComponentCodecError,
+}
+impl TemporalUpscaler {
+    pub fn freeze(self, view: RenderViewId) -> Result<UpscalerRequest, InvalidUpscalerRequest> {
+        UpscalerRequest::new(self.scale, self.backend, self.admission)
+            .map_err(|source| InvalidUpscalerRequest { view, source })
+    }
+}
 
 /// Extra exclusions for an individual camera, independent of the layer mask.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Component)]
@@ -173,6 +201,7 @@ pub fn install_pbr_view_extraction(app: &mut App) -> Result<(), PluginError> {
     crate::install_atmosphere_3d(app)?;
     app.init_resource::<CameraPipelines>()?
         .init_resource::<PbrViewPoses>()?
+        .init_resource::<PendingUpscalers>()?
         .init_resource::<FrozenVisibility>()?
         .init_resource::<ActiveCameraLenses>()?
         .init_resource::<CameraExtractionInstalled>()?
@@ -200,6 +229,10 @@ pub fn install_pbr_view_extraction(app: &mut App) -> Result<(), PluginError> {
                 (|mut lenses: ResMut<ActiveCameraLenses>| lenses.0.clear())
                     .in_set(SpatialExtractSet::PrepareCamera),
                 extract_views.in_set(PbrViewSet::ExtractViews),
+                freeze_requests
+                    .in_set(nara_render_frame::view_values::CameraCanvasSet::Freeze)
+                    .after(nara_render_data::AtmosphereFreezeSet::Reset)
+                    .before(nara_render_data::AtmosphereFreezeSet::Capture),
             ),
         )?;
     app.world_mut()?
@@ -220,6 +253,7 @@ type PbrCameras<'w, 's> = Query<
         Has<Disabled>,
         &'static mut CameraIdentity,
         Option<&'static CameraEntityExclusions3d>,
+        Option<&'static TemporalUpscaler>,
     ),
 >;
 
@@ -229,6 +263,8 @@ struct CameraExtraction<'w, 's> {
     extents: Option<Res<'w, ResolvedViewExtents>>,
     world_origin: Option<Res<'w, WorldOriginOffset3d>>,
     overrides: Res<'w, CameraShotOverrides>,
+    upscalers: ResMut<'w, PendingUpscalers>,
+    upscaler_scratch: nara_ecs::Local<'s, PendingUpscalers>,
     poses: ResMut<'w, PbrViewPoses>,
     filters: ResMut<'w, FrozenVisibility>,
     filter_scratch: nara_ecs::Local<'s, FrozenVisibility>,
@@ -239,6 +275,8 @@ struct CameraExtraction<'w, 's> {
 
 #[derive(Debug, thiserror::Error)]
 enum CameraExtractionError {
+    #[error(transparent)]
+    Upscaler(#[from] InvalidUpscalerRequest),
     #[error("camera entity {entity:?} has no GlobalTransform")]
     MissingGlobalTransform { entity: Entity },
     #[error(transparent)]
@@ -256,14 +294,25 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
         .is_some_and(ResolvedViewExtents::canvas_failed)
     {
         scene.poses.0.clear();
+        scene.upscalers.0.clear();
         scene.filters.0.clear();
         return Ok(());
     }
     scene.scratch.clear();
+    scene.upscaler_scratch.0.clear();
     scene.filter_scratch.0.clear();
     let captured = scene.views.capture(ViewDimension::ThreeD, |views| {
-        for (entity, camera, global, visibility, binding, disabled, identity, exclusions) in
-            &mut scene.cameras
+        for (
+            entity,
+            camera,
+            global,
+            visibility,
+            binding,
+            disabled,
+            identity,
+            exclusions,
+            upscaler,
+        ) in &mut scene.cameras
         {
             if !matches!(camera.pipeline, CameraPipeline::Pbr3d(_))
                 || !camera.is_active(binding, visibility, disabled)
@@ -298,6 +347,9 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
             let id = CameraIdentity::acquire(identity)
                 .ok_or(CameraExtractionError::IdentityUnavailable { entity })?;
             scene.scratch.insert(id, resolved);
+            if let Some(request) = upscaler {
+                scene.upscaler_scratch.0.insert(id, request.freeze(id)?);
+            }
             scene
                 .filter_scratch
                 .0
@@ -324,6 +376,7 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
     if captured.is_ok() {
         std::mem::swap(&mut scene.filters.0, &mut scene.filter_scratch.0);
         std::mem::swap(&mut scene.poses.0, &mut scene.scratch);
+        std::mem::swap(&mut scene.upscalers.0, &mut scene.upscaler_scratch.0);
         scene.views.set_world_origin_offset(
             scene
                 .world_origin
@@ -387,6 +440,104 @@ mod tests {
                 mapping,
                 projection.view_mapping(expected, viewport).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn upscaler_request_is_frozen_without_resizing_the_viewport() {
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        install_pbr_view_extraction(&mut app).unwrap();
+        let viewport = ViewportRect::new(16, 0, 64, 32).unwrap();
+        let request = TemporalUpscaler {
+            scale: crate::RenderScalePolicy::Fixed(0.5),
+            ..Default::default()
+        };
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((Camera::pbr_3d().with_viewport(viewport), request))
+            .id();
+        app.update().unwrap();
+        let world = app.world_mut().unwrap();
+        let view = &world
+            .resource::<AdditionalViews>()
+            .views(ViewDimension::ThreeD)
+            .unwrap()[0];
+        assert_eq!(view.viewport, viewport);
+        let id = view.id;
+        let first = world.resource::<OverrideSnapshot>().clone();
+        world.entity_mut(entity).remove::<TemporalUpscaler>();
+        app.update().unwrap();
+        assert_eq!(
+            first.get::<UpscalerRequest>(id).unwrap().scale(),
+            request.scale
+        );
+        assert!(
+            app.world()
+                .resource::<OverrideSnapshot>()
+                .get::<UpscalerRequest>(id)
+                .is_none()
+        );
+    }
+    #[test]
+    fn invalid_requests_fail_before_publication() {
+        use crate::RenderScalePolicy::{Dynamic, Fixed};
+        use nara_reflect::Schema;
+        let mut app = App::new();
+        app.add_plugin(SpatialPlugin).unwrap();
+        install_pbr_view_extraction(&mut app).unwrap();
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn(Camera::pbr_3d().with_viewport(ViewportRect::new(0, 0, 64, 32).unwrap()))
+            .id();
+        app.update().unwrap();
+        let world = app.world_mut().unwrap();
+        let view = world
+            .resource::<AdditionalViews>()
+            .views(ViewDimension::ThreeD)
+            .unwrap()[0]
+            .id;
+        for scale in [
+            Fixed(f32::NAN),
+            Fixed(0.),
+            Fixed(1.5),
+            Dynamic { min: 0.8, max: 0.4 },
+        ] {
+            let request = TemporalUpscaler {
+                scale,
+                ..Default::default()
+            };
+            world.entity_mut(entity).insert(request);
+            let error = world
+                .run_system_once::<_, (), _>(extract_views)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid upscaler request for view {view:?}")),
+                "{error}"
+            );
+            assert!(
+                world
+                    .resource::<AdditionalViews>()
+                    .views(ViewDimension::ThreeD)
+                    .is_none()
+            );
+            assert_eq!(request.freeze(view).unwrap_err().view, view);
+            assert!(
+                request
+                    .encode_component()
+                    .and_then(|v| TemporalUpscaler::decode_component((&v).into()))
+                    .is_err()
+            );
+            #[cfg(all(feature = "serde", feature = "authoring"))]
+            {
+                let decoded: TemporalUpscaler =
+                    ron::from_str(&ron::to_string(&request).unwrap()).unwrap();
+                assert_eq!(decoded.freeze(view).unwrap_err().view, view);
+            }
         }
     }
 
