@@ -340,7 +340,7 @@ fn read_cancelable_retries_timeout_and_stops_when_closed() {
         calls: 0,
     };
     assert_eq!(
-        DevChannelFrame::read_cancelable(&mut source, &closed).unwrap(),
+        DevChannelFrame::read_cancelable(|buf, _| source.read(buf), &closed).unwrap(),
         None
     );
     assert_eq!(source.calls, 3);

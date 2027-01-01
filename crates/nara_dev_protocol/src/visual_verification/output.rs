@@ -7,13 +7,40 @@ use std::{
 use nara_core::fs::{CanonicalPath, is_link};
 pub use nara_core::vfs::open_regular;
 
+use super::CaptureValidationError;
+
+#[derive(Debug)]
+pub enum OutputValidationError {
+    InvalidRequest(CaptureValidationError),
+    Io(io::Error),
+}
+
+impl From<io::Error> for OutputValidationError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl std::fmt::Display for OutputValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest(error) => error.fmt(f),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for OutputValidationError {}
+
 pub(super) fn is_png_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"png"))
 }
 
 /// Resolves the destination parent and permits replacement of existing PNGs only.
-pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBuf> {
+pub fn validate_png_output(
+    out: &Path,
+    protected: &[&Path],
+) -> Result<PathBuf, OutputValidationError> {
     if !is_png_path(out) {
         return Err(invalid("capture output must have a .png extension"));
     }
@@ -41,12 +68,14 @@ pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBu
     let existing = match fs::symlink_metadata(&out) {
         Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Some(metadata),
         Ok(_) => {
-            return Err(invalid(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 "capture output must be a regular file, without a symlink",
-            ));
+            )
+            .into());
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     let resolved = CanonicalPath::resolve(&out)?;
     for input in protected {
@@ -69,7 +98,12 @@ pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBu
         let mut file = open_regular(&out)?;
         if file.metadata()?.len() != 0 {
             let mut signature = [0; 8];
-            if file.read_exact(&mut signature).is_err() || &signature != b"\x89PNG\r\n\x1a\n" {
+            if let Err(error) = file.read_exact(&mut signature)
+                && error.kind() != io::ErrorKind::UnexpectedEof
+            {
+                return Err(error.into());
+            }
+            if &signature != b"\x89PNG\r\n\x1a\n" {
                 return Err(invalid(
                     "capture output already contains data without a PNG signature",
                 ));
@@ -79,8 +113,8 @@ pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBu
     Ok(out)
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+fn invalid(message: &'static str) -> OutputValidationError {
+    OutputValidationError::InvalidRequest(CaptureValidationError::Bounds(message))
 }
 
 #[cfg(test)]

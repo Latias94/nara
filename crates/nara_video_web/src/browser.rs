@@ -78,9 +78,11 @@ export function create(codec,w,h) {
 export function credit(s,n){
   if(!s.active)return;
   s.credit=n;
-  if(!s.started)s.outputLimit=n;
+  if(!s.started && n>0)s.outputLimit=n;
 }
 export function waiting(s){
+  // A queued picture only needs a renewed delivery grant, never another callback.
+  if(s.frames.length && s.credit<=0)return 0;
   // Reorder reservations can still be settled by output or keyframe flush.
   if(!s.boundary && !s.draining && !s.reorder && !s.inFlight.length &&
      s.issued.size && s.issued.size>=s.outputLimit)return 1;
@@ -90,11 +92,13 @@ export function waiting(s){
 export function overflowed(s){return s.overflow===true}
 export function queued(s){return s.inFlight.length}
 export function pending(s){return s.inFlight.reduce((a,p)=>a+p.bytes,0)}
+export function revoked(s,f){return !s.active || !s.issued.has(f) || !f.codedWidth || !f.codedHeight}
 export function release(s,f){if(s.issued.delete(f)){s.lastProgress=performance.now();f.close()}}
 export function send(s,key,pts,duration,bytes,invisible=false){
   if(s.failed || !s.active || s.draining)throw Error('decoder unavailable');
   if(!validTiming(pts,duration))throw RangeError("invalid packet timing");
   if(s.boundary || queued(s)>=3 || s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608)return false;
+  if(!invisible && s.credit<=0)return false;
   // Once a stalled dependency chain is broken, only a key can restart it.
   // Consume the intervening deltas within the player's normal pump budget.
   if(s.awaitKey && !key)return true;
@@ -124,7 +128,13 @@ export function send(s,key,pts,duration,bytes,invisible=false){
   try{s.decoder.decode(new EncodedVideoChunk(init))}catch(e){s.failed=true;revoke(s);throw e}
   return true;
 }
-export function receive(s){if(!s.active)throw Error('decoder unavailable');const f=s.frames.shift();if(f)s.issued.add(f);return f}
+export function receive(s){
+  if(!s.active)throw Error('decoder unavailable');
+  if(s.credit<=0)return undefined;
+  const f=s.frames.shift();
+  if(f){s.credit--;s.issued.add(f)}
+  return f;
+}
 export function drain(s){
   if(!s.active)throw Error('decoder unavailable');
   if(!s.draining){
@@ -146,6 +156,7 @@ extern "C" {
     fn overflowed(state: &JsValue) -> bool;
     fn queued(state: &JsValue) -> u32;
     fn pending(state: &JsValue) -> u32;
+    fn revoked(state: &JsValue, frame: &VideoFrame) -> bool;
     fn release(state: &JsValue, frame: &VideoFrame);
     fn credit(state: &JsValue, n: u32);
     #[wasm_bindgen(catch)]
@@ -175,11 +186,13 @@ impl Drop for WebVideoFrameLease {
     }
 }
 impl ExternalFrameCopy for WebVideoFrameLease {
+    fn is_revoked(&self) -> bool {
+        revoked(&self.1, &self.0)
+    }
     fn copy(&self, queue: &wgpu::Queue, target: &wgpu::Texture) -> Result<(), WgpuRenderError> {
         let frame = &self.0;
         let size = target.size();
-        if frame.coded_width() == 0
-            || frame.coded_height() == 0
+        if self.is_revoked()
             || size.width != frame.display_width()
             || size.height != frame.display_height()
             || size.depth_or_array_layers != 1

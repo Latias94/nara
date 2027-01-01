@@ -6,7 +6,6 @@ mod output;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -18,7 +17,7 @@ pub use camera::{CameraOverride, CameraTarget, viewport_height};
 pub use evidence::*;
 
 pub use diff::{VisualDiffReport, VisualTolerance};
-pub use output::{open_regular, validate_png_output};
+pub use output::{OutputValidationError, open_regular, validate_png_output};
 
 pub const DEFAULT_CHANNEL_TOLERANCE: u8 = 2;
 
@@ -243,9 +242,13 @@ impl CaptureSettings {
     }
 
     /// Validates every generated output against the same protected paths as the primary PNG.
-    pub fn output_plan(&self, out: &Path, protected: &[&Path]) -> io::Result<CaptureOutputPlan> {
+    pub fn output_plan(
+        &self,
+        out: &Path,
+        protected: &[&Path],
+    ) -> Result<CaptureOutputPlan, OutputValidationError> {
         self.validate_request(None, Some(out), false)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            .map_err(OutputValidationError::InvalidRequest)?;
         let primary = validate_png_output(out, protected)?;
         let mut views = Vec::with_capacity(self.view_count());
         for index in 0..self.view_count() {
@@ -264,7 +267,7 @@ impl CaptureSettings {
                     let path = validate_png_output(&suffix_png(&out, aov.suffix()), protected)?;
                     Ok((aov, path))
                 })
-                .collect::<io::Result<_>>()?;
+                .collect::<Result<_, OutputValidationError>>()?;
             views.push(CaptureViewOutput { out, aovs });
         }
         Ok(CaptureOutputPlan { views })

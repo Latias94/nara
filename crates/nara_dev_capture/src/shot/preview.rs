@@ -77,7 +77,7 @@ pub fn capture_ui_preview(
         .project
         .as_deref()
         .map_or_else(|| args.file.clone(), |root| root.join(&args.file));
-    let out = validate_png_output(&args.out, &[&input])?;
+    let out = validate_png_output(&args.out, &[&input]).map_err(io::Error::other)?;
     let frame = render_fret_ui_preview_with_detail(
         &args.file,
         args.project.as_deref(),

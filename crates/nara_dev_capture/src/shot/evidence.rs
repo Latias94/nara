@@ -317,8 +317,7 @@ impl ViewWriter<'_> {
         format: ExtendedColorType,
         strict: bool,
     ) -> Result<(String, String), CaptureError> {
-        let out = validate_png_output(path, self.protected)
-            .map_err(|error| CaptureError::Output(error.into()))?;
+        let out = validate_png_output(path, self.protected)?;
         let hash = pixels::write_png(
             self.batch.as_mut(),
             &out,

@@ -205,6 +205,26 @@ fn invalid_outputs_and_selectors_are_classified_before_gpu_setup() {
         ),
         (&["budget", "--scene", "  "], 2, "usage"),
         (
+            &["budget", "--archive", "scene.npak", "--profile-out", "."],
+            3,
+            "tool",
+        ),
+        (
+            &[
+                "scene",
+                "--archive",
+                "scene.npak",
+                "--out",
+                "same.png",
+                "--compare",
+                "same.png",
+                "--max-channel-diff",
+                "0",
+            ],
+            2,
+            "usage",
+        ),
+        (
             &[
                 "scene",
                 "--archive",
@@ -229,6 +249,23 @@ fn invalid_outputs_and_selectors_are_classified_before_gpu_setup() {
                 serde_json::from_str(lines.lines().last().unwrap()).unwrap();
             assert_eq!(summary["exit_code"], code);
             assert_eq!(summary["failure_kind"], kind);
+            assert_eq!(summary["ok"], false);
+            let diagnostic = if format == "json-lines" {
+                assert_eq!(summary["type"], "summary");
+                let diagnostic: serde_json::Value =
+                    serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+                assert_eq!(diagnostic["type"], "diagnostic");
+                diagnostic
+            } else {
+                assert_eq!(summary["diagnostics"].as_array().unwrap().len(), 1);
+                summary["diagnostics"][0].clone()
+            };
+            if args.contains(&"--compare") {
+                assert_eq!(diagnostic["code"], "nara.shot.invalid_arguments");
+                assert!(diagnostic["message"].as_str().unwrap().contains("distinct"));
+            } else if args.contains(&"--profile-out") && code == 3 {
+                assert_eq!(diagnostic["code"], "nara.shot.profile_output_failed");
+            }
         }
     }
     assert_eq!(std::fs::read(&archive).unwrap(), b"archive");

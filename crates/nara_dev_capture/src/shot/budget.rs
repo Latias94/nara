@@ -91,7 +91,10 @@ fn validate_profile_output(path: &Path, archive: &Path) -> Result<(), CaptureErr
         Err(e) => return Err(CaptureError::ProfileOutput(e)),
     };
     if is_link(&metadata) || !metadata.is_file() {
-        return Err(Bounds("profile output must be a regular file without a symlink").into());
+        return Err(CaptureError::ProfileOutput(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "profile output must be a regular file without a symlink",
+        )));
     }
     let output = open_regular(path).map_err(CaptureError::ProfileOutput)?;
     if same_file(&output, &open_regular(archive)?).map_err(CaptureError::ProfileOutput)? {

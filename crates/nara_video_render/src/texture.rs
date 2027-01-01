@@ -8,6 +8,10 @@ mod tests;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const VIDEO: &str = include_str!(concat!(env!("OUT_DIR"), "/VIDEO.wgsl"));
 pub trait ExternalFrameCopy {
+    /// A revoked lease can never be copied again. Other copy errors remain retryable.
+    fn is_revoked(&self) -> bool {
+        false
+    }
     fn copy(&self, queue: &wgpu::Queue, target: &wgpu::Texture) -> Result<()>;
 }
 enum Input {
@@ -36,6 +40,7 @@ struct Pool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct UploadPlan {
     epoch: GpuEpoch,
+    generation: StreamGeneration,
     can_upload: bool,
     new_slots: usize,
     clear: bool,
@@ -51,6 +56,7 @@ struct State {
     next_generation: Option<StreamGeneration>,
     input: Option<Input>,
     sender: std::rc::Weak<()>,
+    owner: Option<(std::rc::Weak<()>, GpuEpoch)>,
     pool: Option<Pool>,
     recording: bool,
     recorded: Option<usize>,
@@ -72,9 +78,9 @@ pub struct VideoTexture {
     image: Handle<RenderImage2d>,
     state: Rc<RefCell<State>>,
     endpoint: Rc<()>,
-    producer_bound: bool,
+    producer_epoch: Option<GpuEpoch>,
     // Per producer handle, so another clone cannot overwrite an admitted plan.
-    planned: Cell<Option<UploadPlan>>,
+    planned: Cell<Option<(UploadPlan, usize)>>,
 }
 impl Clone for VideoTexture {
     fn clone(&self) -> Self {
@@ -82,7 +88,7 @@ impl Clone for VideoTexture {
             image: self.image,
             state: self.state.clone(),
             endpoint: Rc::default(),
-            producer_bound: false,
+            producer_epoch: None,
             planned: Cell::new(None),
         }
     }
@@ -90,7 +96,7 @@ impl Clone for VideoTexture {
 impl Drop for VideoTexture {
     fn drop(&mut self) {
         // The registry can drop the producer while application handles survive.
-        if self.producer_bound {
+        if self.producer_epoch.is_some() {
             self.clear_caches();
             return;
         }
@@ -183,7 +189,7 @@ impl VideoTexture {
         }
         Ok(Self {
             endpoint: Rc::default(),
-            producer_bound: false,
+            producer_epoch: None,
             planned: Cell::new(None),
             image: RenderImage2d::allocate_handle()
                 .map_err(|_| WgpuRenderError::Capacity("video handle"))?,
@@ -197,6 +203,7 @@ impl VideoTexture {
                 next_generation: None,
                 input: None,
                 sender: Default::default(),
+                owner: None,
                 pool: None,
                 recording: false,
                 recorded: None,
@@ -318,8 +325,16 @@ impl VideoTexture {
         s.input = Some(Input::External(Box::new(frame)));
         Ok(())
     }
+    fn owns(&self, s: &State) -> bool {
+        s.owner.as_ref().is_some_and(|(id, epoch)| {
+            Some(*epoch) == self.producer_epoch && id.ptr_eq(&Rc::downgrade(&self.endpoint))
+        })
+    }
     fn finish(&self, commit: bool) {
         let mut s = self.state.borrow_mut();
+        if !self.owns(&s) {
+            return;
+        }
         if commit && (s.clear_recorded || s.recorded.is_some()) {
             s.clear_pending = false;
         }

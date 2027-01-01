@@ -6,7 +6,7 @@ use reelback_webtransport_web::{
 };
 
 // The upstream controller signals both the threshold and Worker coalescing.
-// BrowserVisibilityHandle groups those signals across ticks for this attempt.
+// BrowserVisibilityHandle groups those signals across ticks and racing attempts.
 impl<const WS: bool> Visible for BrowserDriver<WS> {
     fn visibility(&mut self, hidden: bool, now: Timestamp) {
         self.set_visibility(

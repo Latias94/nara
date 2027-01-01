@@ -5,7 +5,7 @@ const source = readFileSync(new URL('../src/browser.rs',import.meta.url),'utf8')
 const js = source.split('inline_js = r#"')[1].split('"#)]')[0];
 const bridge = await import('data:text/javascript,'+encodeURIComponent(js));
 let closed = 0;
-function frame(timestamp){let disposed=false;return { timestamp, codedWidth:16, codedHeight:16, displayWidth:16, displayHeight:16, close(){assert.equal(disposed,false);disposed=true;closed++} }}
+function frame(timestamp){let disposed=false;return { timestamp, codedWidth:16, codedHeight:16, displayWidth:16, displayHeight:16, close(){assert.equal(disposed,false);disposed=true;this.codedWidth=0;this.codedHeight=0;closed++} }}
 globalThis.VideoDecoder = class {
   constructor(callbacks){this.callbacks=callbacks;this.decodeQueueSize=0}
   configure(){this.state='configured'}
@@ -42,6 +42,17 @@ for(const mode of ['immediate','delayed','flush']) {
       bridge.credit(s,1);
       deliver();
       consume();
+      assert.equal(seen.length,i-2);
+      assert.equal(s.credit,0);
+      assert.equal(bridge.receive(s),undefined);
+      assert.deepEqual(s.frames.map(f=>f.timestamp),expected.slice(i-2,i));
+      assert.equal(bridge.waiting(s),0);
+      assert.equal(send(),false);
+      bridge.credit(s,2);
+      consume();
+      assert.equal(seen.length,i);
+      assert.equal(s.credit,0);
+      assert.equal(send(),false);
       bridge.credit(s,3);
     }
     assert(send());
@@ -115,6 +126,10 @@ const visible=bridge.receive(delayed);
 assert.equal(visible.timestamp,2);
 assert.equal(bridge.waiting(delayed),0); // The queued frame is still receivable.
 const later=bridge.receive(delayed);
+assert.equal(bridge.waiting(delayed),1);
+// A renewed delivery grant cannot increase the live decoded-surface cap.
+bridge.credit(delayed,3);
+assert.equal(bridge.send(delayed,false,3,1,bytes),false);
 assert.equal(bridge.waiting(delayed),1);
 assert.equal(later.timestamp,1);
 bridge.release(delayed,later);
@@ -280,6 +295,17 @@ for (const x of [0,17]) {
   } else assert.throws(()=>bridge.receive(padded));
 }
 assert.equal(closed,51);
+// An issued lease may be submitted to the texture before the asynchronous error.
+const failed=bridge.create('av01',16,16);
+assert(bridge.send(failed,true,0,1,bytes));
+failed.decoder.callbacks.output(frame(0));
+const submitted=bridge.receive(failed);
+assert(!bridge.revoked(failed,submitted));
+failed.decoder.callbacks.error();
+assert(bridge.revoked(failed,submitted));
+assert.equal(submitted.codedWidth,0);
+bridge.release(failed,submitted);
+assert.equal(closed,52);
 // A live flush rejection retires both frames in the queue and leases in Rust.
 const rejected=bridge.create('av01',16,16);
 for (const pts of [0,1]) {
@@ -287,6 +313,7 @@ for (const pts of [0,1]) {
   rejected.decoder.callbacks.output(frame(pts));
 }
 const borrowed=bridge.receive(rejected);
+assert(!bridge.revoked(rejected,borrowed));
 rejected.decoder.flush=()=>Promise.reject(Error('decoder failure'));
 assert.equal(bridge.drain(rejected),false);
 await Promise.resolve();
@@ -294,7 +321,9 @@ assert(rejected.failed);
 assert.equal(rejected.decoder.state,'closed');
 assert.equal(bridge.pending(rejected),0);
 assert.throws(()=>bridge.drain(rejected));
+assert(bridge.revoked(rejected,borrowed));
+assert.equal(borrowed.codedWidth,0);
 bridge.release(rejected,borrowed);
 bridge.revoke(rejected);
-assert.equal(closed,53);
-console.log('53 frames closed exactly once, including malformed, padded and late outputs.');
+assert.equal(closed,54);
+console.log('54 frames closed exactly once, including malformed, padded and late outputs.');

@@ -42,13 +42,14 @@ impl State {
             .filter(|p| p.epoch == epoch)
             .map_or(0, |p| p.slots.len());
         // A retained image still consumes a lease until the first recovery commit.
-        // Start with a double buffer, then add the final slot on the next upload.
+        // Replace it with one slot before growing the ring on the next upload.
         if committed && resident == 0 && budget.max_active_textures.is_some() {
-            target = target.min(2);
+            target = target.min(1);
         }
         let can_upload = target > 0 && self.input.is_some();
         UploadPlan {
             epoch,
+            generation: self.generation,
             can_upload,
             new_slots: if can_upload {
                 target.saturating_sub(resident)
@@ -65,33 +66,46 @@ impl State {
             .map_or(ImageProduction::NotReady, ImageProduction::ReuseCommitted)
     }
 
-    fn fallback(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
+    fn idle_output(
+        &self,
+        epoch: GpuEpoch,
+        committed: Option<&WgpuImageOutput>,
+    ) -> Option<&Arc<TextureLease>> {
+        let pool = self.pool.as_ref().filter(|pool| pool.epoch == epoch)?;
+        let committed = committed.and_then(WgpuImageOutput::native_texture);
+        ready_slots(pool.cursor, pool.slots.len(), |i| {
+            let output = &pool.slots[i].output;
+            Arc::strong_count(output) == 1
+                && !output
+                    .texture()
+                    .zip(committed)
+                    .is_some_and(|(a, b)| std::ptr::eq(a, b))
+        })
+        .next()
+        .map(|i| &pool.slots[i].output)
+    }
+
+    fn fallback(
+        &mut self,
+        c: &mut ImageProducerContext<'_>,
+        remaining: usize,
+    ) -> Result<ImageProduction> {
         if !self.clear_pending {
+            // NotReady also needs a lease when the renderer has no committed image.
+            if c.committed.is_none() && remaining == 0 {
+                return Err(WgpuRenderError::TargetsBusy);
+            }
             return Ok(Self::reuse(c));
         }
-        // Reuse an idle pooled slot when available so stream resets/loops stay allocation-free.
-        let committed = c.committed.and_then(WgpuImageOutput::native_texture);
-        let pooled = self
-            .pool
-            .as_ref()
-            .filter(|pool| pool.epoch == c.epoch())
-            .and_then(|pool| {
-                ready_slots(pool.cursor, pool.slots.len(), |i| {
-                    let output = &pool.slots[i].output;
-                    Arc::strong_count(output) == 1
-                        && output
-                            .texture()
-                            .is_none_or(|t| !committed.is_some_and(|p| std::ptr::eq(t, p)))
-                })
-                .next()
-                .map(|i| &pool.slots[i].output)
-            });
-        let blank = match pooled {
+        // Consumers may have pinned every idle slot since planning. Abort the
+        // submission if no replacement was admitted, never expose stale pixels.
+        let blank = match self.idle_output(c.epoch(), c.committed) {
             Some(slot) => c.writable_output(slot)?,
-            None => {
+            None if remaining > 0 => {
                 let slot = c.acquire_output(self.external)?;
                 c.writable_output(&slot)?
             }
+            None => return Err(WgpuRenderError::TargetsBusy),
         };
         drop(begin_color_pass(
             c,
@@ -118,7 +132,11 @@ impl PersistentImageProducer for VideoTexture {
             c.committed.is_some(),
             RenderMemoryBudget::effective(c.world),
         );
-        let fallback = upload.clear || (!upload.can_upload && c.committed.is_none());
+        let fallback = if upload.clear {
+            s.idle_output(c.epoch, c.committed).is_none()
+        } else {
+            !upload.can_upload && c.committed.is_none()
+        };
         let mut plan =
             ImageProducerPlan::outputs(c.image, upload.new_slots.max(usize::from(fallback)));
         if upload.new_slots > 0 && !s.external {
@@ -127,11 +145,10 @@ impl PersistentImageProducer for VideoTexture {
                 .saturating_mul(upload.new_slots as u64);
             plan.new_lease_bytes = plan.new_lease_bytes.saturating_add(private);
         }
-        self.planned.set(Some(upload));
+        self.planned.set(Some((upload, plan.new_leases)));
         Ok(plan)
     }
     fn record(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
-        self.producer_bound = true;
         let mut state = self.state.borrow_mut();
         let s = &mut *state;
         if s.recording || s.recorded.is_some() || s.clear_recorded {
@@ -146,8 +163,11 @@ impl PersistentImageProducer for VideoTexture {
         );
         // An earlier producer may have changed pressure in an external callback.
         // Never draw on an obsolete lease or scratch allocation plan.
-        if self.planned.take() != Some(upload) {
-            return Ok(State::reuse(c));
+        let (planned, leases) = self.planned.take().ok_or(WgpuRenderError::TargetsBusy)?;
+        self.producer_epoch = Some(c.epoch());
+        s.owner = Some((Rc::downgrade(&self.endpoint), c.epoch()));
+        if planned != upload {
+            return s.fallback(c, leases);
         }
         if s.pool
             .as_ref()
@@ -156,7 +176,7 @@ impl PersistentImageProducer for VideoTexture {
             s.pool = None;
         }
         if !upload.can_upload {
-            return s.fallback(c);
+            return s.fallback(c, leases);
         }
         if upload.new_slots > 0 {
             if s.config
@@ -300,11 +320,13 @@ impl PersistentImageProducer for VideoTexture {
                         frame: Some(frame),
                         slot: i,
                     };
-                    guard
-                        .frame
-                        .as_ref()
-                        .unwrap()
-                        .copy(c.queue(), out.native_texture().unwrap())?;
+                    let frame = guard.frame.as_ref().unwrap();
+                    if let Err(error) = frame.copy(c.queue(), out.native_texture().unwrap()) {
+                        if frame.is_revoked() {
+                            guard.frame = None;
+                        }
+                        return Err(error);
+                    }
                     guard.complete()?;
                     return Ok(ImageProduction::Updated(out));
                 }
@@ -313,7 +335,7 @@ impl PersistentImageProducer for VideoTexture {
             return Ok(ImageProduction::Updated(out));
         }
         s.stats.backpressure += 1;
-        s.fallback(c)
+        s.fallback(c, leases - upload.new_slots)
     }
     fn commit(&mut self, _: &GpuSubmission) {
         self.finish(true)
@@ -322,17 +344,26 @@ impl PersistentImageProducer for VideoTexture {
         self.finish(false)
     }
     fn clear_caches(&mut self) {
+        self.planned.set(None);
         let mut s = self.state.borrow_mut();
+        let owner = self.owns(&s);
+        self.producer_epoch = None;
+        if !owner {
+            if s.owner.is_none() && s.sender.ptr_eq(&Rc::downgrade(&self.endpoint)) {
+                let retired = s.input.take();
+                drop(s);
+                drop(retired);
+            }
+            return;
+        }
+        s.owner = None;
         s.recorded = None;
         s.clear_pending = false;
         s.clear_recorded = false;
         // A bound producer owns the old epoch even after pressure retires its pool.
         // Consume the binding once: re-registration may clear again before recording.
         s.pool = None;
-        self.planned.set(None);
-        let invalidate = std::mem::take(&mut self.producer_bound)
-            || s.sender.ptr_eq(&Rc::downgrade(&self.endpoint));
-        let retired = if invalidate { s.input.take() } else { None };
+        let retired = s.input.take();
         let stale = s.reconcile_pressure();
         drop(s);
         drop((retired, stale));

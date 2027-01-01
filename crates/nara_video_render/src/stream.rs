@@ -78,9 +78,14 @@ impl VideoStream {
         player: &mut VideoPlayer<D>,
     ) -> Result<StreamStep, StreamError> {
         if let Err(error) = player.pump() {
-            // Closed and failed players cannot accept retries from this generation.
-            self.pending = None;
-            self.lookahead = None;
+            // A failed switch leaves the current reader and its buffered bytes intact.
+            if self
+                .generation
+                .is_some_and(|g| g.instance() == player.generation().instance())
+            {
+                self.pending = None;
+                self.lookahead = None;
+            }
             return Err(StreamError::Playback(error));
         }
         let generation = player.generation();

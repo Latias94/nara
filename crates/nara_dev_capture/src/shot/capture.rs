@@ -131,6 +131,16 @@ pub enum CaptureError {
     SceneBudget(String),
 }
 
+impl From<super::wire::OutputValidationError> for CaptureError {
+    fn from(error: super::wire::OutputValidationError) -> Self {
+        use super::wire::OutputValidationError::*;
+        match error {
+            InvalidRequest(error) => Self::InvalidRequest(error),
+            Io(error) => Self::Output(error.into()),
+        }
+    }
+}
+
 impl CaptureError {
     pub const fn exit_code(&self) -> u8 {
         match self {
@@ -198,14 +208,11 @@ pub fn run_with_setup(
     out: &Path,
     configure_app: impl FnOnce(&mut App),
 ) -> Result<CaptureReport, CaptureError> {
-    options.validate_request(None, Some(out), false)?;
     let archive_path = options.archive.as_path();
     let protected: Vec<_> = std::iter::once(archive_path)
         .chain(options.compare.as_deref())
         .collect();
-    let outputs = options
-        .output_plan(out, &protected)
-        .map_err(|error| CaptureError::Output(error.into()))?;
+    let outputs = options.output_plan(out, &protected)?;
     let (archive, archive_blake3) = open_hashed_archive(archive_path)?;
     let scene = select_scene(&archive, options.scene.as_deref())?;
     let reference = options
