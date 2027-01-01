@@ -216,6 +216,23 @@ pub(super) fn spawn_atmosphere(
     };
     world.spawn(clouds);
     world.spawn(godrays);
+    world.spawn(VolumetricFog3d {
+        base_density: 0.0,
+        max_distance: 280.0,
+        grid_dimensions: FogGridDimensions(if cfg!(target_arch = "wasm32") {
+            [48, 28, 24]
+        } else {
+            [64, 36, 32]
+        }),
+        aerial_perspective: AerialPerspectiveSettings3d {
+            enabled: true,
+            horizon_blend_start: 0.0,
+            horizon_blend_end: 0.16,
+            horizon_blend_strength: 0.80,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     let active = if preset == Preset::Night {
         Shot::Stars
     } else {
