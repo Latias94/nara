@@ -148,20 +148,21 @@ impl FoliageTrailShared {
             ring.staged = Some(staged);
         }
         if !gpu.dispatches.is_empty() {
-            let mut pass = target.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_foliage3d_trail"),
-                timestamp_writes: None,
+            target.record_trail(|target| {
+                let mut pass = target.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("nara_foliage3d_trail"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&gpu.pipeline);
+                let [x, y, z] = dispatch::dispatch_workgroups_2d(
+                    [TRAIL_RESOLUTION, TRAIL_RESOLUTION],
+                    FOLIAGE_TRAIL_3D_CS_TRAIL_WORKGROUP_SIZE,
+                );
+                for group in gpu.dispatches.drain(..) {
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.dispatch_workgroups(x, y, z);
+                }
             });
-            pass.insert_debug_marker("world.foliage.trail");
-            pass.set_pipeline(&gpu.pipeline);
-            let [x, y, z] = dispatch::dispatch_workgroups_2d(
-                [TRAIL_RESOLUTION, TRAIL_RESOLUTION],
-                FOLIAGE_TRAIL_3D_CS_TRAIL_WORKGROUP_SIZE,
-            );
-            for group in gpu.dispatches.drain(..) {
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(x, y, z);
-            }
         }
         Ok(())
     }

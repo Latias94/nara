@@ -1,6 +1,7 @@
 use super::*;
 
 impl TerrainUniform {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
         view: &RenderFeature3dView<'_>,
         view_uniform: ViewUniform,
@@ -9,6 +10,7 @@ impl TerrainUniform {
         texture_masks: [u32; MAX_LAYERS],
         geometry: &apron::TileGeometry,
         accumulation: AccumulationUniform,
+        shading: u32,
     ) -> Self {
         let terrain = &surface.component;
         let field = &terrain.heightfield;
@@ -113,9 +115,9 @@ impl TerrainUniform {
                 terrain.settings.height_blend_sharpness,
                 f32::from(padded),
                 geometry.coverage[1] as f32,
-                accumulation.shading as f32,
+                shading as f32,
             ],
-            accumulation: accumulation.packed,
+            accumulation,
         }
     }
 }
@@ -153,28 +155,7 @@ impl LayerUniform {
     }
 }
 
-// CPU inputs travel together until the final uniform is assembled. The camera
-// selector remains valid even when the accumulation texture is unavailable.
-pub(super) struct AccumulationUniform {
-    packed: PackedAccumulation,
-    shading: u32,
-}
-
 impl AccumulationUniform {
-    pub(super) fn new(
-        metadata: Option<&WorldAccumulationFieldMetadata>,
-        settings: SurfaceAccumulation3d,
-        overrides: TerrainOverrides,
-        origin: [f64; 3],
-    ) -> Self {
-        Self {
-            packed: PackedAccumulation::new(metadata, settings, overrides.accumulation, origin),
-            shading: overrides.shading,
-        }
-    }
-}
-
-impl PackedAccumulation {
     pub(super) fn new(
         metadata: Option<&WorldAccumulationFieldMetadata>,
         settings: SurfaceAccumulation3d,

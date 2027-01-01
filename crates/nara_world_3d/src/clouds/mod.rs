@@ -527,6 +527,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 .filter_map(|view| {
                     world
                         .get::<crate::PlanarReflectionGuard>(view.camera_entity)
+                        .filter(|_| !self.shadow_only || !crate::gpu::is_debug_view(world, view))
                         .map(|_| view.id)
                 }),
         );
@@ -621,7 +622,6 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let state = self.gpu.as_mut().unwrap();
         state.select_weather(gpu, self.authored.weather.as_ref())?;
         state.generate_weather(gpu);
-        gpu.insert_debug_marker("world.clouds.raymarch");
         let pass = state
             .pass
             .as_mut()
@@ -630,6 +630,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             view,
             gpu,
             VolumeInputs {
+                raymarch_scope: "world.clouds.raymarch",
+                resolve_scope: "world.clouds.resolve",
                 extent,
                 depth,
                 source: &state.noise,

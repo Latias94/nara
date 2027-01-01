@@ -312,6 +312,31 @@ mod spline_corridors {
     }
 
     #[test]
+    fn negative_corridors_skip_both_border_strips_and_can_reenter_the_grid() {
+        let mut grid = EditableTerrainGrid::new([1, 1], 8, 0., 42).unwrap();
+        let initial = grid.clone();
+        let config = TerrainSplineCorridor {
+            clear_foliage: true,
+            road_layer: Some(1),
+            ..Default::default()
+        };
+        for (along, across) in [(Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X)] {
+            // Even the shoulder ends just below zero.
+            let start = Vec3::Y * 5. - across * 3.01;
+            let road = line(start, start + along * 8.);
+            assert!(
+                grid.apply_spline_corridor(&road, config)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(grid, initial);
+        }
+        let entering = line(Vec3::new(-12., 5., 4.), Vec3::new(4., 5., 4.));
+        grid.apply_spline_corridor(&entering, config).unwrap();
+        assert_eq!(grid.tile_sample([0, 0], [0, 4]).unwrap().height, 5.);
+    }
+
+    #[test]
     fn curved_and_closed_paths_blend_each_sample_once_and_clip_the_halo() {
         let mut grid = EditableTerrainGrid::new([4, 4], 8, 0., 7).unwrap();
         let road = Spline3d::try_catmull_rom(
@@ -405,15 +430,17 @@ mod spline_corridors {
                 Err(TerrainBrushError::InvalidStroke)
             );
         }
-        assert_eq!(
-            bake_spline_corridor_into_heightfield(
-                &mut field,
-                Affine3A::from_scale(Vec3::ZERO),
-                &road,
-                good
-            ),
-            Err(TerrainBrushError::InvalidGrid)
-        );
+        for transform in [
+            Affine3A::from_scale(Vec3::ZERO),
+            Affine3A::from_scale(Vec3::new(1., 0., 1.)),
+            Affine3A::from_scale(Vec3::new(f32::INFINITY, 1., 1.)),
+            Affine3A::from_translation(Vec3::splat(f32::NAN)),
+        ] {
+            assert_eq!(
+                bake_spline_corridor_into_heightfield(&mut field, transform, &road, good),
+                Err(TerrainBrushError::InvalidGrid)
+            );
+        }
         assert_eq!((grid, field), initial);
     }
 

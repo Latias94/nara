@@ -76,12 +76,16 @@ const _: () = {
     assert!(size_of::<FoliageUniform>().is_multiple_of(16));
 };
 
-fn lod_distance(requested: f32, distance: f32) -> f32 {
-    if requested.is_finite() && requested >= 0. {
-        requested.min(distance * 0.99)
+// Geometry must match across passes. Only density needs a nonempty fade interval
+// inside the current pass's culling range, which may end before the first morph.
+fn lod_distances(settings: &crate::FoliageSettings3d, distance: f32) -> (f32, f32) {
+    let requested = settings.lod_distance;
+    let geometry = if requested.is_finite() && requested >= 0. {
+        requested
     } else {
-        distance * 0.35
-    }
+        crate::foliage::view_distance(settings) * 0.35
+    };
+    (geometry, geometry.min(distance * 0.99))
 }
 
 fn build_species_tables(settings: &crate::FoliageSettings3d) -> ([[f32; 4]; 5], [[f32; 4]; 5]) {
@@ -140,6 +144,7 @@ impl FoliageUniform {
         if limits.blades == 0 {
             return None;
         }
+        let (geometry_lod, density_fade) = lod_distances(&field.settings, distance);
         let spacing = effective_spacing(&field.settings, distance, limits);
         let camera = view.raster_origin();
         let coords = crate::coordinates::WorldCoordResolver::new(
@@ -397,7 +402,7 @@ impl FoliageUniform {
             edge_camera: [
                 ((eye[0] / f64::from(size.x) + 0.5) * (terrain.columns() - 1) as f64) as f32,
                 ((eye[2] / f64::from(size.y) + 0.5) * (terrain.rows() - 1) as f64) as f32,
-                0.,
+                geometry_lod,
                 0.,
             ],
             // Matches the snap blend and height morph bands in world3d::terrain.
@@ -407,7 +412,7 @@ impl FoliageUniform {
                 finite(field.settings.max_slope_cos, 0.78).clamp(0.0, 1.0),
                 finite(field.settings.splat_threshold, 0.25).clamp(0.0, 1.0),
                 distance,
-                lod_distance(field.settings.lod_distance, distance),
+                density_fade,
             ],
             blade: [
                 finite(field.settings.blade_width, 0.07).clamp(0.002, 16.0),

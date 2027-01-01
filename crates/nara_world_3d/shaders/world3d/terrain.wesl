@@ -620,7 +620,7 @@ fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
             vec3f(0.98, 0.035, 0.025), vec3f(0.57, 0.12, 0.92), vec3f(0.06, 0.51, 1.0),
             vec3f(0.02, 0.85, 0.74), vec3f(0.5, 0.9, 0.18), vec3f(0.98, 0.51, 0.15),
             vec3f(0.94, 0.13, 0.39), vec3f(0.24, 0.18, 0.66));
-        return vec4f(rings[u32(round(input.height_or_level))] * debug_form(geometric_normal), 1.0);
+        return vec4f(rings[min(u32(round(max(input.height_or_level, 0.0))), 10u)] * debug_form(geometric_normal), 1.0);
     }
     let v = to_eye(surface.view, input.world);
     let up = clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);

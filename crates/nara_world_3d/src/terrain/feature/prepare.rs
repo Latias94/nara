@@ -111,7 +111,8 @@ impl TerrainFeature3d {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         key: PipelineKey,
         board: &nara_render_3d::ViewBlackboard<'_, '_>,
-        shade: bool,
+        color_pass: bool,
+        shading: u32,
     ) -> Result<(), WgpuRenderError> {
         self.clear_draws();
         self.bytes.clear();
@@ -135,13 +136,13 @@ impl TerrainFeature3d {
                     return false;
                 }
                 let variant = key
-                    .with_lighting(shade)
+                    .with_lighting(color_pass)
                     .with_depth_coverage(self.geometry[&surface.entity].has_coverage());
                 !state.pipeline.resident(variant)
             })
         });
         if needs_admit {
-            resources::admit(gpu, key, shade)?;
+            resources::admit(gpu, key, color_pass)?;
         }
         let state = self
             .gpu
@@ -162,7 +163,7 @@ impl TerrainFeature3d {
             view.raster_relative_world_to_clip,
             board.get::<nara_render_3d::ProjectedLightMask>().copied(),
         );
-        let scene_lighting = if shade {
+        let scene_lighting = if color_pass {
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
             Some(
                 gpu.scene_lighting_layout()
@@ -180,7 +181,7 @@ impl TerrainFeature3d {
             if key.is_shadow() && !surface.component.settings.cast_shadows {
                 continue;
             }
-            let texture_request = shade.then(|| {
+            let texture_request = color_pass.then(|| {
                 (
                     &self.textures[index],
                     surface.component.as_ref(),
@@ -202,6 +203,7 @@ impl TerrainFeature3d {
                     self.overrides[index],
                     geometry.anchor,
                 ),
+                shading,
             );
             let offset = self.bytes.len().next_multiple_of(alignment);
             self.bytes.resize(offset, 0);
@@ -325,6 +327,7 @@ impl TerrainFeature3d {
                     self.overrides[index],
                     geometry.anchor,
                 ),
+                0,
             );
             let offset = self.local_shadow_bytes.len().next_multiple_of(alignment);
             self.local_shadow_bytes.resize(offset, 0);

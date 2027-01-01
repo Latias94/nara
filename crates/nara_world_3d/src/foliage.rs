@@ -308,8 +308,13 @@ impl FoliageField3d {
             };
         }
         settings.spacing = desired.max(0.01).max(settings.view_distance / grid_radius);
-        settings.lod_distance =
-            scale(settings.lod_distance, 35.).min(settings.view_distance * 0.99);
+        let lod = settings.lod_distance;
+        let lod = if lod.is_finite() && lod >= 0. {
+            lod
+        } else {
+            35.
+        };
+        settings.lod_distance = scale(lod, 35.).min(settings.view_distance);
         settings.shadow_distance = settings
             .shadow_distance
             .map(|d| scale(d, 24.).clamp(0.1, settings.view_distance));

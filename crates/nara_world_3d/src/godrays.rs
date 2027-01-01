@@ -139,6 +139,10 @@ fn history_key(config: &VolumetricGodrays3d) -> u64 {
 }
 
 impl RenderFeature3d for VolumetricGodraysFeature3d {
+    fn name(&self) -> &'static str {
+        "world.godrays"
+    }
+
     fn begin_frame_extraction(
         &mut self,
         world: &World,
@@ -271,6 +275,9 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 .iter()
                 .filter(|v| v.dimension() == ViewDimension::ThreeD)
             {
+                if crate::gpu::is_debug_view(world, view) {
+                    continue;
+                }
                 let config = frame
                     .view_override::<nara_render_data_3d::ResolvedAtmosphere>(view.id)
                     .map_or_else(
@@ -416,6 +423,8 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             view,
             gpu,
             VolumeInputs {
+                raymarch_scope: "world.godrays.raymarch",
+                resolve_scope: "world.godrays.resolve",
                 extent,
                 depth,
                 source: cascades.shadow_map,

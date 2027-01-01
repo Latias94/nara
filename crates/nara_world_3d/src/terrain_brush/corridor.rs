@@ -50,12 +50,44 @@ struct Footprint {
     trees: BTreeSet<u32>,
 }
 
+// Clip in floating point so an entirely negative interval cannot saturate to a
+// nonempty strip at zero. Round outward to include partially covered tree cells.
+fn clipped_axis(
+    start: f64,
+    end: f64,
+    pad: f64,
+    last: u32,
+) -> Result<Option<[u32; 2]>, TerrainBrushError> {
+    let lo = start.min(end) - pad;
+    let hi = start.max(end) + pad;
+    if !start.is_finite() || !end.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return Err(TerrainBrushError::InvalidStroke);
+    }
+    if hi < 0.0 || lo > f64::from(last) {
+        return Ok(None);
+    }
+    Ok(Some([lo.floor() as u32, last.min(hi.ceil() as u32)]))
+}
+
+#[test]
+fn clipping_rejects_disjoint_strips_before_rounding_or_saturation() {
+    assert_eq!(clipped_axis(-5., -3.01, 3., 8), Ok(None));
+    assert_eq!(clipped_axis(12., 11.01, 3., 8), Ok(None));
+    assert_eq!(clipped_axis(-5., -3., 3., 8), Ok(Some([0, 0])));
+    assert_eq!(clipped_axis(12., 11., 3., 8), Ok(Some([8, 8])));
+    assert_eq!(
+        clipped_axis(0., f64::MAX, f64::MAX, 8),
+        Err(TerrainBrushError::InvalidStroke)
+    );
+}
+
 impl TerrainSplineCorridor {
     fn project(
         self,
         spline: &Spline3d,
         last: [u32; 2],
         world: DAffine3,
+        inverse: DAffine3,
         grid: Option<&EditableTerrainGrid>,
     ) -> Result<Footprint, TerrainBrushError> {
         let length = spline.total_length();
@@ -80,10 +112,11 @@ impl TerrainSplineCorridor {
         }
         let steps = (steps as u32).max(spline.segment_count() as u32);
         let radius = f64::from(self.half_width) + f64::from(self.shoulder_width);
-        let inverse = world.inverse();
+        let padding =
+            [0, 2].map(|k| radius * inverse.matrix3.x_axis[k].hypot(inverse.matrix3.z_axis[k]));
         let mut footprint = Footprint::default();
-        let mut a = spline.sample_position(0.).as_dvec3();
-        for i in 1..=steps {
+        let mut previous = spline.sample_position(0.).as_dvec3();
+        'segment: for i in 1..=steps {
             let b = if i == steps {
                 spline.sample_position(1.)
             } else {
@@ -92,6 +125,7 @@ impl TerrainSplineCorridor {
                 )
             }
             .as_dvec3();
+            let a = std::mem::replace(&mut previous, b);
             if !a.is_finite() || !b.is_finite() {
                 return Err(TerrainBrushError::InvalidStroke);
             }
@@ -102,9 +136,12 @@ impl TerrainSplineCorridor {
                 max: last,
             };
             for (axis, k) in [0, 2].into_iter().enumerate() {
-                let pad = radius * inverse.matrix3.x_axis[k].hypot(inverse.matrix3.z_axis[k]);
-                bounds.min[axis] = (start[k].min(end[k]) - pad).floor() as u32;
-                bounds.max[axis] = last[axis].min((start[k].max(end[k]) + pad).ceil() as u32);
+                let Some([min, max]) = clipped_axis(start[k], end[k], padding[axis], last[axis])?
+                else {
+                    continue 'segment;
+                };
+                bounds.min[axis] = min;
+                bounds.max[axis] = max;
             }
             let d = b - a;
             let len2 = d.x * d.x + d.z * d.z;
@@ -149,7 +186,6 @@ impl TerrainSplineCorridor {
                     }
                 }
             }
-            a = b;
         }
         Ok(footprint)
     }
@@ -199,7 +235,13 @@ impl EditableTerrainGrid {
         corridor: TerrainSplineCorridor,
     ) -> Result<TerrainStrokePatch, TerrainBrushError> {
         let last = self.spec.last();
-        let footprint = corridor.project(spline, last, DAffine3::IDENTITY, Some(self))?;
+        let footprint = corridor.project(
+            spline,
+            last,
+            DAffine3::IDENTITY,
+            DAffine3::IDENTITY,
+            Some(self),
+        )?;
         let mut patch = TerrainStrokePatch {
             spec: self.spec,
             samples: Vec::new(),
@@ -257,7 +299,11 @@ pub fn bake_spline_corridor_into_heightfield(
     if !world.is_finite() || up.x != 0. || up.z != 0. || world.matrix3.determinant() == 0. {
         return Err(TerrainBrushError::InvalidGrid);
     }
-    let footprint = corridor.project(spline, last, world, None)?;
+    let inverse = world.inverse();
+    if !inverse.is_finite() {
+        return Err(TerrainBrushError::InvalidGrid);
+    }
+    let footprint = corridor.project(spline, last, world, inverse, None)?;
     let mut dirty = TerrainDirtyPropagation::default();
     let mut heights = field.heights().clone();
     let mut splats = field.splat_weights().cloned();

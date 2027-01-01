@@ -216,6 +216,10 @@ impl FogExtraction {
             let Some(visibility) = self.surfaces.view_layers.get(&view.id) else {
                 continue;
             };
+            if crate::gpu::is_debug_view(world, view) {
+                self.views.remove(&view.id);
+                continue;
+            }
             let layers = visibility.layers();
             let atmosphere = self
                 .settings
@@ -505,6 +509,46 @@ mod tests {
     use super::*;
     use nara_render_core::{Extent2d, ViewportRect};
     use nara_render_data::CameraProjection;
+
+    #[test]
+    fn diagnostic_cameras_skip_fog_and_godrays_without_affecting_other_views() {
+        use nara_render_3d::{DirectionalLight, RenderFeature3d};
+        use nara_render_data_3d::RenderDebugView3d;
+
+        let mut world = World::new();
+        world.spawn(VolumetricFog3d::default());
+        world.spawn(DirectionalLight {
+            shadows_enabled: true,
+            intensity: 1.,
+            ..Default::default()
+        });
+        let cameras = [(); 2].map(|_| world.spawn(crate::VolumetricGodrays3d::default()).id());
+        let mapping = CameraProjection::default()
+            .view_mapping(Mat4::IDENTITY, ViewportRect::new(0, 0, 32, 32).unwrap())
+            .unwrap();
+        let frame = crate::gpu::test_frame(&world, cameras.map(|camera| (camera, mapping)));
+        let mut fog = crate::VolumetricFogFeature3d::default();
+        let mut rays = crate::VolumetricGodraysFeature3d::default();
+        for mode in [
+            RenderDebugView3d::None,
+            RenderDebugView3d::ShadowCascades,
+            RenderDebugView3d::ClusterDensity,
+            RenderDebugView3d::LodLevel,
+            RenderDebugView3d::None,
+        ] {
+            world.entity_mut(cameras[0]).insert(mode);
+            for feature in [&mut fog as &mut dyn RenderFeature3d, &mut rays] {
+                feature.inspect_demand(&world, &[&frame]);
+                assert_eq!(
+                    feature.is_active_for_view(&frame.views()[0]),
+                    mode == RenderDebugView3d::None,
+                    "{} {mode:?}",
+                    feature.name()
+                );
+                assert!(feature.is_active_for_view(&frame.views()[1]));
+            }
+        }
+    }
 
     #[test]
     fn oblique_reflections_use_the_camera_axis_for_volume_depth() {

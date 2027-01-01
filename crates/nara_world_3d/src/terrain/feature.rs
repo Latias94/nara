@@ -46,7 +46,6 @@ mod clipmap;
 mod prepare;
 mod resources;
 mod uniforms;
-use uniforms::AccumulationUniform;
 
 use clipmap::{TileCache, terrain_bounds, visible_tiles};
 
@@ -78,7 +77,7 @@ struct TerrainUniform {
     texture_masks: [[u32; 4]; MAX_LAYERS / 4],
     material_grid: [u32; 4],
     blend: [f32; 4],
-    accumulation: PackedAccumulation,
+    accumulation: AccumulationUniform,
 }
 
 #[repr(C)]
@@ -92,7 +91,7 @@ struct LayerUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct PackedAccumulation {
+struct AccumulationUniform {
     cascades: [[f32; 4]; 3],
     snow: [f32; 4],
     litter: [f32; 4],
@@ -190,12 +189,6 @@ struct TerrainView {
     tiles: TileCache,
 }
 
-#[derive(Clone, Copy)]
-struct TerrainOverrides {
-    accumulation: SurfaceAccumulationOverrides3d,
-    shading: u32,
-}
-
 /// Draws terrain into the opaque color and reverse-Z depth before translucency.
 #[derive(Default)]
 pub struct TerrainFeature3d {
@@ -207,7 +200,7 @@ pub struct TerrainFeature3d {
     snapshot_world: Option<WorldId>,
     warned_splats: HashSet<Entity>,
     textures: Vec<TerrainTextures>,
-    overrides: Vec<TerrainOverrides>,
+    overrides: Vec<SurfaceAccumulationOverrides3d>,
     heightfield_buffers: SharedHeightfieldBuffers,
     gpu: Option<TerrainGpu>,
     submission: Option<NonZeroU64>,
@@ -465,13 +458,10 @@ impl RenderFeature3d for TerrainFeature3d {
         self.overrides.clear();
         self.overrides
             .extend(self.extraction.surfaces.iter().map(|surface| {
-                TerrainOverrides {
-                    accumulation: world
-                        .get::<SurfaceAccumulationOverrides3d>(surface.entity)
-                        .copied()
-                        .unwrap_or_default(),
-                    shading: CameraShading3d::Lit as u32,
-                }
+                world
+                    .get::<SurfaceAccumulationOverrides3d>(surface.entity)
+                    .copied()
+                    .unwrap_or_default()
             }));
         if let Some(gpu) = &mut self.gpu {
             gpu.begin_submission(self.submission);
@@ -536,7 +526,7 @@ impl RenderFeature3d for TerrainFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        self.prepare_surface(view, gpu, PipelineKey::depth(view, false), board, false)
+        self.prepare_surface(view, gpu, PipelineKey::depth(view, false), board, false, 0)
     }
 
     fn depth_prepass(
@@ -563,7 +553,7 @@ impl RenderFeature3d for TerrainFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = shadow_view(cascade);
-        self.prepare_surface(&view, gpu, PipelineKey::depth(&view, true), board, false)
+        self.prepare_surface(&view, gpu, PipelineKey::depth(&view, true), board, false, 0)
     }
 
     fn shadow_cascade(
@@ -615,17 +605,7 @@ impl RenderFeature3d for TerrainFeature3d {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&view.view.id)
             .map_or(0, |state| state.shading);
-        // All surfaces in a color pass use the same camera. Only switch on a mode change.
-        if self
-            .overrides
-            .first()
-            .is_some_and(|item| item.shading != shading)
-        {
-            for item in &mut self.overrides {
-                item.shading = shading;
-            }
-        }
-        self.prepare_surface(view, gpu, view.into(), board, true)
+        self.prepare_surface(view, gpu, view.into(), board, true, shading)
     }
 
     fn draw(
@@ -742,8 +722,7 @@ impl TerrainFeature3d {
             for ring in &tiles.transforms[..tiles.count] {
                 ring.map(f32::to_bits).hash(&mut hash);
             }
-            let scale =
-                finite(self.overrides[*index].accumulation.snow_scale, 1.0).clamp(0.0, 16.0);
+            let scale = finite(self.overrides[*index].snow_scale, 1.0).clamp(0.0, 16.0);
             if (snow != 0 || view.untracked_snow)
                 && scale > 0.0
                 && let Some(material) = self.snapshots[&surface.entity].snow_material()

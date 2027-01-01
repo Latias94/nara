@@ -336,6 +336,8 @@ pub(crate) fn volume_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
 }
 
 pub(crate) struct VolumeInputs<'a> {
+    pub(crate) raymarch_scope: &'static str,
+    pub(crate) resolve_scope: &'static str,
     pub(crate) extent: Extent2d,
     pub(crate) depth: &'a wgpu::TextureView,
     pub(crate) source: &'a wgpu::TextureView,
@@ -874,15 +876,19 @@ impl VolumePass {
             );
             pass.dispatch_workgroups(x, y, z);
         };
-        dispatch(
-            gpu,
-            &self.raymarch,
-            &bindings.raymarch,
-            self.workgroups[0],
-            march,
-        );
+        gpu.record_scope(input.raymarch_scope, |gpu| {
+            dispatch(
+                gpu,
+                &self.raymarch,
+                &bindings.raymarch,
+                self.workgroups[0],
+                march,
+            );
+        });
         if let Some(resolve_group) = &bindings.resolve {
-            dispatch(gpu, &self.resolve, resolve_group, self.workgroups[1], grid);
+            gpu.record_scope(input.resolve_scope, |gpu| {
+                dispatch(gpu, &self.resolve, resolve_group, self.workgroups[1], grid);
+            });
         }
         if temporal_active {
             gpu.mark_history_written(id, self.history_slot);
