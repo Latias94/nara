@@ -847,15 +847,30 @@ mod gpu {
             for view in views {
                 extracted.push(*view);
             }
-            let mut builder = RenderFrameBuilder::new(self.generation, self.next_frame, &extracted);
-            self.next_frame += 1;
-            for &image in images {
-                builder.add_image(image);
-            }
-            let output = self
-                .renderer
-                .render_frame(world, &builder.build().unwrap(), &[])
-                .unwrap();
+            // A large atlas can consume several staging budgets. Keep simulation time
+            // fixed, but submit a fresh frame for each chunk before reading any image.
+            let mut attempts = 0;
+            let output = loop {
+                attempts += 1;
+                let mut builder =
+                    RenderFrameBuilder::new(self.generation, self.next_frame, &extracted);
+                self.next_frame += 1;
+                for &image in images {
+                    builder.add_image(image);
+                }
+                let output = self
+                    .renderer
+                    .render_frame(world, &builder.build().unwrap(), &[])
+                    .unwrap();
+                self.renderer.check_errors().unwrap();
+                if !self.renderer.has_deferred_image_uploads() {
+                    break output;
+                }
+                assert!(
+                    attempts < 16,
+                    "image uploads still deferred after {attempts} frames"
+                );
+            };
             let pixels = images
                 .iter()
                 .map(|image| {
@@ -864,7 +879,7 @@ mod gpu {
                             .images
                             .iter()
                             .find(|(packet, _)| packet.image() == image.image())
-                            .unwrap()
+                            .expect("missing render target after image uploads completed")
                             .1,
                     )
                 })
@@ -2621,6 +2636,13 @@ mod gpu {
         use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d};
 
         const SIDE: usize = 384;
+        enum Model {
+            Oak,
+            FixedLeafArea,
+            Cherry,
+            Rigid,
+        }
+
         struct TreeProbe {
             world: World,
             capture: Capture,
@@ -2632,16 +2654,11 @@ mod gpu {
         }
 
         impl TreeProbe {
-            fn new(light: Vec3, shadows: bool, seasonal: bool) -> Self {
+            fn new(light: Vec3, shadows: bool, model: Model) -> Self {
                 let mut world = World::new();
                 world.init_resource::<VirtualTime>();
                 world.init_resource::<AssetServer>();
-                world.insert_resource(ShadowConfig3d {
-                    shadow_distance: 48.,
-                    cascade_resolution: 2048,
-                    normal_bias: 0.,
-                    ..Default::default()
-                });
+                world.insert_resource(ShadowConfig3d::default());
                 world.spawn(AmbientLight {
                     color: Color::WHITE,
                     intensity: 0.28,
@@ -2660,8 +2677,15 @@ mod gpu {
                         ),
                     ))
                     .id();
-                let mut params = TreeParams::from_species(TreeSpecies3d::Oak, 42);
-                if seasonal {
+                let species = match model {
+                    Model::Cherry => TreeSpecies3d::Yamazakura,
+                    _ => TreeSpecies3d::Oak,
+                };
+                let mut params = TreeParams::from_species(species, 42);
+                if matches!(model, Model::Cherry) {
+                    params.phenology = Some(species.phenology());
+                }
+                if matches!(model, Model::FixedLeafArea) {
                     let mut curve = TreeSpecies3d::Oak.phenology();
                     // Hold leaf area fixed so each capture isolates tint and accumulation.
                     for key in &mut curve.seasons {
@@ -2673,17 +2697,22 @@ mod gpu {
                     params.leaf_tip_color = Color::WHITE;
                 }
                 let tree = ProceduralTree3d::new(&params).unwrap();
-                let atlas = tree
-                    .lods()
-                    .bake_impostor(OctahedralImpostorBakeConfig {
-                        grid_size: 5,
-                        cell_size: 256,
-                        ..Default::default()
-                    })
-                    .unwrap();
-                let instance = MultiMesh3dInstance {
-                    custom: tree.lods().wind_sway_instance(0., 1.4, 0.).0,
+                let config = OctahedralImpostorBakeConfig {
+                    grid_size: 5,
+                    cell_size: 256,
                     ..Default::default()
+                };
+                let mut instance = MultiMesh3dInstance::default();
+                let atlas = if matches!(model, Model::Rigid) {
+                    use nara_render_data_3d::{ImpostorSubMesh, bake_octahedral_impostor};
+                    let sphere = geometry::sphere(3., 32, 16).unwrap();
+                    let mut source = ImpostorSubMesh::new(&sphere);
+                    source.base_color = Vec3::new(0.12, 0.26, 0.04).extend(1.);
+                    instance.transform.translation.y = 4.;
+                    bake_octahedral_impostor(config, &[source]).unwrap()
+                } else {
+                    instance.custom = tree.lods().wind_sway_instance(0., 1.4, 0.).0;
+                    tree.lods().bake_impostor(config).unwrap()
                 };
                 let grove = tree
                     .prepare(&mut world)
@@ -2729,6 +2758,14 @@ mod gpu {
                     distance;
             }
 
+            fn season(&mut self, phase: f32, snow: f32, name: &str) -> Vec<[u8; 4]> {
+                let mut frame = EnvironmentFrame3d::from_cyclic_phase(phase);
+                frame.wind.speed = 0.;
+                frame.surface_targets.snow = snow;
+                self.world.insert_resource(EnvironmentHistory3d::new(frame));
+                self.render(name)
+            }
+
             fn render(&mut self, name: &str) -> Vec<[u8; 4]> {
                 self.world.increment_change_tick();
                 for _ in 0..3 {
@@ -2747,25 +2784,37 @@ mod gpu {
         #[test]
         #[ignore = "requires a native WGPU adapter"]
         fn impostor_csm_rejects_crossing_plane_but_accepts_external_blocker() {
-            let mut probe = TreeProbe::new(Vec3::new(1., 0., 1.), true, false);
-            let lit = probe.render("csm-impostor");
-            probe.world.entity_mut(probe.crown).insert(NotShadowCaster);
-            let reference = probe.render("csm-no-self");
-            let mut checked = [0; 2];
-            for (i, (a, b)) in lit.iter().zip(&reference).enumerate() {
-                if green(*b) && b[1] > 80 {
-                    checked[usize::from(i % SIDE >= SIDE / 2)] += 1;
-                    assert!(
-                        a[1] >= b[1] / 2,
-                        "black self-shadow at pixel {i}: {a:?} vs {b:?}"
-                    );
+            let mut probe = TreeProbe::new(Vec3::Z, true, Model::Oak);
+            let mut lit = Vec::new();
+            // End at 45 degrees for the off-camera blocker below.
+            for angle in [0_f32, 85., 89., 91., 180., 45.] {
+                let (x, z) = angle.to_radians().sin_cos();
+                let pose = Transform::from_xyz(x, 0., z)
+                    .try_looking_at(Vec3::ZERO, Vec3::Y)
+                    .unwrap();
+                probe
+                    .world
+                    .entity_mut(probe.sun)
+                    .insert(GlobalTransform::from_transform(pose));
+                lit = probe.render(&format!("csm-impostor-{angle}"));
+                probe.world.entity_mut(probe.crown).insert(NotShadowCaster);
+                let reference = probe.render(&format!("csm-no-self-{angle}"));
+                let mut checked = [0; 2];
+                for (i, (a, b)) in lit.iter().zip(&reference).enumerate() {
+                    if green(*b) && b[1] > 80 {
+                        checked[usize::from(i % SIDE >= SIDE / 2)] += 1;
+                        assert!(
+                            a[1].abs_diff(b[1]) <= 10,
+                            "self-shadow at {angle} degrees, pixel {i}: {a:?} vs {b:?}"
+                        );
+                    }
                 }
+                assert!(checked.iter().all(|&n| n > 100), "{angle}: {checked:?}");
+                probe
+                    .world
+                    .entity_mut(probe.crown)
+                    .remove::<NotShadowCaster>();
             }
-            assert!(checked.iter().all(|&n| n > 100), "{checked:?}");
-            probe
-                .world
-                .entity_mut(probe.crown)
-                .remove::<NotShadowCaster>();
             // The box is outside the viewport, with its shadow edge through the tree centre.
             probe.world.spawn((
                 Mesh3d::from_mesh(geometry::cuboid(Vec3::new(8., 18., 0.2)).unwrap()),
@@ -2775,23 +2824,26 @@ mod gpu {
             let blocked = probe.render("csm-external");
             let mut dark = 0;
             let mut penumbra = 0;
-            for (a, b) in lit.iter().zip(&blocked) {
+            let mut bright = 0;
+            for (i, (a, b)) in lit.iter().zip(&blocked).enumerate() {
                 if green(*a) && a[1] > 100 {
                     let loss = a[1].saturating_sub(b[1]);
-                    dark += usize::from(loss > 40);
+                    let x = i % SIDE;
+                    dark += usize::from(x >= SIDE / 2 && loss > 40);
+                    bright += usize::from(x < SIDE / 2 && a[1].abs_diff(b[1]) <= 10 && b[1] > 100);
                     penumbra += usize::from((10..=40).contains(&loss));
                 }
             }
             assert!(
-                dark > 150 && dark > penumbra,
-                "dark {dark}, partial {penumbra}"
+                dark > 150 && dark > penumbra && bright > 150,
+                "dark {dark}, bright {bright}, partial {penumbra}"
             );
         }
 
         #[test]
         #[ignore = "requires a native WGPU adapter"]
         fn impostor_backlight_matches_lod2_canopy_and_excludes_trunk() {
-            let mut probe = TreeProbe::new(-Vec3::Z, false, false);
+            let mut probe = TreeProbe::new(-Vec3::Z, true, Model::Oak);
             let means = [false, true].map(|terminal| {
                 probe.lod(terminal);
                 probe
@@ -2834,21 +2886,24 @@ mod gpu {
         #[test]
         #[ignore = "requires a native WGPU adapter"]
         fn impostor_autumn_and_winter_track_lod2_climate() {
-            let mut probe = TreeProbe::new(SUN_POSITION, false, true);
+            let mut probe = TreeProbe::new(SUN_POSITION, false, Model::FixedLeafArea);
             let fractions = [false, true].map(|terminal| {
                 probe.lod(terminal);
                 let mut season = |phase: f32, snow: f32| {
-                    let mut frame = EnvironmentFrame3d::from_cyclic_phase(phase);
-                    frame.surface_targets.snow = snow;
-                    probe
-                        .world
-                        .insert_resource(EnvironmentHistory3d::new(frame));
-                    probe.render(&format!("season-{terminal}-{phase}-{snow}"))
+                    probe.season(phase, snow, &format!("season-{terminal}-{phase}-{snow}"))
                 };
                 let summer = season(1., 0.);
                 let autumn = season(2., 0.);
                 let bare = season(3., 0.);
                 let snow = season(3., 1.);
+                let mut trunk = 0;
+                for i in 290 * SIDE..320 * SIDE {
+                    if brown(summer[i]) {
+                        trunk += 1;
+                        assert_eq!(summer[i], autumn[i], "autumn tinted trunk at {i}");
+                    }
+                }
+                assert!(trunk > 10, "missing trunk at terminal={terminal}");
                 let mut foliage = 0;
                 let mut amber = 0;
                 let mut white = 0;
@@ -2871,60 +2926,113 @@ mod gpu {
                     "{fractions:?}"
                 );
             }
+            let mut cherry = TreeProbe::new(SUN_POSITION, false, Model::Cherry);
+            let blooms = [false, true].map(|terminal| {
+                cherry.lod(terminal);
+                let pink =
+                    |p: &&[u8; 4]| p[0] > p[1].saturating_add(24) && p[2] > p[1].saturating_add(8);
+                let spring = cherry.season(0., 0., &format!("cherry-spring-{terminal}"));
+                let summer = cherry.season(1., 0., &format!("cherry-summer-{terminal}"));
+                let petals = spring.iter().filter(pink).count();
+                assert!(petals > 300, "spring petals {petals}");
+                assert_eq!(summer.iter().filter(pink).count(), 0);
+                assert!(summer.iter().filter(|&&p| green(p)).count() > 300);
+                petals as f32
+            });
+            assert!(
+                (0.5..2.).contains(&(blooms[1] / blooms[0])),
+                "pink pixels {blooms:?}"
+            );
+
+            let mut rigid = TreeProbe::new(SUN_POSITION, false, Model::Rigid);
+            let dry = rigid.season(3., 0., "rigid-dry");
+            let snowy = rigid.season(3., 1., "rigid-snow");
+            assert!(dry.iter().filter(|&&p| green(p)).count() > 1000);
+            let changed = dry.iter().zip(&snowy).filter(|(a, b)| a != b).count();
+            assert_eq!(changed, 0, "snow changed a rigid impostor");
         }
 
         #[test]
         #[ignore = "requires a native WGPU adapter"]
         fn impostor_wind_moves_crown_and_csm_in_phase() {
-            let mut probe = TreeProbe::new(Vec3::new(0., 1., 1.), true, false);
+            let mut probe = TreeProbe::new(Vec3::new(0., 1., 1.), true, Model::Oak);
             probe.world.spawn(WorldWind3d {
                 direction: Vec2::X,
                 speed: 4.,
                 gust_frequency: 0.5,
-                gust_strength: 0.,
+                gust_strength: 0.45,
                 turbulence: 0.,
                 ..Default::default()
             });
-            // Vertical receiver behind the crown. Its shadow falls into the bottom third.
-            probe.world.spawn((
-                Mesh3d::from_mesh(geometry::cuboid(Vec3::new(20., 20., 0.1)).unwrap()),
-                StandardMaterial::from_color(Color::rgb(0.45, 0.45, 0.45)),
-                NotShadowCaster,
-                GlobalTransform::from_transform(Transform::from_xyz(0., 2., -6.)),
-            ));
-            let positions = [0.5, 1.5, 2.5].map(|time| {
-                probe.world.resource_mut::<VirtualTime>().elapsed = Duration::from_secs_f32(time);
-                let pixels = probe.render(&format!("impostor-wind-{time}"));
-                let mut sums = [0; 2];
-                let mut counts = [0; 2];
-                for (i, p) in pixels.into_iter().enumerate() {
-                    let part = if i / SIDE < 160 && green(p) {
-                        0
-                    } else if i / SIDE > 260
-                        && p[0].abs_diff(p[1]) < 4
-                        && p[1].abs_diff(p[2]) < 4
-                        && p[1] < 135
-                    {
-                        1
-                    } else {
-                        continue;
-                    };
-                    sums[part] += i % SIDE;
-                    counts[part] += 1;
-                }
-                assert!(counts.into_iter().all(|n| n > 200), "{counts:?}");
-                [0, 1].map(|i| sums[i] as f32 / counts[i] as f32)
-            });
-            let delta = [0, 1].map(|i| positions[0][i] - positions[1][i]);
-            assert!(
-                delta[0] > 8. && delta[1] > 8. && (delta[0] - delta[1]).abs() < 15.,
-                "{positions:?}"
-            );
-            for i in 0..2 {
+            let wall = probe
+                .world
+                .spawn((
+                    Mesh3d::from_mesh(geometry::cuboid(Vec3::new(20., 20., 0.1)).unwrap()),
+                    StandardMaterial::from_color(Color::rgb(0.45, 0.45, 0.45)),
+                    NotShadowCaster,
+                ))
+                .id();
+            for elevation in [45_f32, 60.] {
+                // Project the same crown strip six metres (192 pixels) down the wall.
+                let slope = elevation.to_radians().tan();
+                let light = Transform::from_xyz(0., slope, 1.)
+                    .try_looking_at(Vec3::ZERO, Vec3::Y)
+                    .unwrap();
+                probe
+                    .world
+                    .entity_mut(probe.sun)
+                    .insert(GlobalTransform::from_transform(light));
+                probe
+                    .world
+                    .entity_mut(wall)
+                    .insert(GlobalTransform::from_transform(Transform::from_xyz(
+                        0.,
+                        2.,
+                        -6. / slope - 0.05,
+                    )));
+                let positions = [0.5, 1.5, 2.5].map(|time| {
+                    probe.world.resource_mut::<VirtualTime>().elapsed =
+                        Duration::from_secs_f32(time);
+                    let pixels = probe.render(&format!("impostor-wind-{elevation}-{time}"));
+                    let mut sums = [0; 3];
+                    let mut counts = [0; 3];
+                    for (i, p) in pixels.into_iter().enumerate() {
+                        let y = i / SIDE;
+                        let part = if (96..128).contains(&y) && green(p) {
+                            0
+                        } else if (288..320).contains(&y)
+                            && p[0].abs_diff(p[1]) < 4
+                            && p[1].abs_diff(p[2]) < 4
+                            && p[1] < 135
+                        {
+                            1
+                        } else if (318..320).contains(&y) && brown(p) {
+                            2
+                        } else {
+                            continue;
+                        };
+                        sums[part] += i % SIDE;
+                        counts[part] += 1;
+                    }
+                    assert!(
+                        counts[0] > 200 && counts[1] > 200 && counts[2] > 4,
+                        "{counts:?}"
+                    );
+                    [0, 1, 2].map(|i| sums[i] as f32 / counts[i] as f32)
+                });
+                let delta = [0, 1, 2].map(|i| positions[0][i] - positions[1][i]);
                 assert!(
-                    (positions[0][i] - positions[2][i]).abs() < 2.,
-                    "{positions:?}"
+                    delta[0] > 8. && delta[1] > 8. && (delta[0] - delta[1]).abs() < 5.,
+                    "{elevation} degrees: {positions:?}"
                 );
+                // At the root, opposite phases must agree to within one raster pixel.
+                assert!(delta[2].abs() < 1., "root slide: {positions:?}");
+                for i in 0..3 {
+                    assert!(
+                        (positions[0][i] - positions[2][i]).abs() < 2.,
+                        "{positions:?}"
+                    );
+                }
             }
         }
 
@@ -3117,12 +3225,45 @@ fn impostor_grove_uses_shared_bounds_and_a_resolvable_masked_descriptor() {
     )
     .unwrap()
     .unwrap();
-    assert!(
-        shader
-            .shared_shader()
-            .previous_parameters_binding()
-            .is_some()
-    );
+    assert_eq!(shader.shared_shader().previous_parameters_binding(), None);
     assert_eq!(shader.textures().count(), 2);
     assert!(shader.textures().all(|t| t.resolve(&world).is_some()));
+
+    let original = material_slot.product_ref().unwrap();
+    let mut curve = *tree.lods().phenology();
+    curve.seasons[0].blossom_density = 0.88;
+    curve.seasons[0].blossom_tint = nara_core::Vec3::new(0.9, 0.2, 0.4);
+    ProceduralTree3d::set_phenology(grove, &mut world, curve).unwrap();
+    let key = |world: &World| {
+        world.get::<MultiMesh3d>(grove.canopy).unwrap().lods[2]
+            .material
+            .as_ref()
+            .unwrap()
+            .product_ref()
+            .unwrap()
+    };
+    let changed = key(&world);
+    assert_ne!(changed, original);
+    let revision = world
+        .get::<nara_render_3d::MultiMeshImpostorRevision>(grove.canopy)
+        .unwrap();
+    let handle = world
+        .resource::<AssetServer>()
+        .get_product_handle::<nara_asset::model::Material3dAsset>(changed)
+        .unwrap();
+    let stored = world
+        .resource::<Assets<nara_asset::model::Material3dAsset>>()
+        .get(handle)
+        .unwrap();
+    assert_eq!(stored, revision.material.as_ref());
+    let binding = stored.descriptor().custom_shader.as_ref().unwrap();
+    assert_eq!(
+        binding.parameters["blossom_spring"],
+        nara_asset::model::CustomShaderParamValue3d::Vec4([0.9, 0.2, 0.4, 0.88])
+    );
+    curve.seasons[1].blossom_density = -0.;
+    ProceduralTree3d::set_phenology(grove, &mut world, curve).unwrap();
+    assert_eq!(key(&world), changed);
+    ProceduralTree3d::set_phenology(grove, &mut world, *tree.lods().phenology()).unwrap();
+    assert_eq!(key(&world), original);
 }

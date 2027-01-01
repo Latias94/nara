@@ -5,8 +5,11 @@ struct ImpostorParameters {
     leaf_summer: vec4f,
     leaf_autumn: vec4f,
     leaf_winter: vec4f,
+    blossom_spring: vec4f,
+    blossom_summer: vec4f,
+    blossom_autumn: vec4f,
+    blossom_winter: vec4f,
     snow: vec4f,
-    motion: vec4f,
 }
 @group(3) @binding(0) var<uniform> material_parameters: ImpostorParameters;
 @group(3) @binding(4) var impostor_albedo: texture_2d<f32>;
@@ -34,8 +37,10 @@ fn impostor_normals(x: vec3f, y: vec3f, z: vec3f) -> mat3x3f {
 fn impostor_wind(input: VertexDisplaceInput, y: f32, top: f32) -> vec3f {
     let wind = input.wind_direction_speed;
     let custom = input.instance_custom;
-    let amplitude = clamp(custom.y * material_parameters.motion.x, 0.0, 1.5);
-    if wind.z <= 1e-5 || amplitude == 0.0 { return vec3f(0.0); }
+    // Reject NaNs and infinities before any phase, height or amplitude arithmetic.
+    let valid_custom = all((bitcast<vec4u>(custom) & vec4u(0x7f800000u)) != vec4u(0x7f800000u));
+    if wind.z <= 1e-5 || !valid_custom || custom.y <= 0.0 { return vec3f(0.0); }
+    let amplitude = min(custom.y, 1.5);
     let uv = input.wind_uv - (input.camera_relative - input.instance_center_camera_relative).xz / max(input.wind_motion.y, 0.001);
     let field = textureSampleLevel(world_wind_noise, world_wind_sampler, uv, 0.0) * 2.0 - 1.0;
     let gust = 0.75 * field.x + 0.25 * field.y;
@@ -56,7 +61,10 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let local = impostor_unit(transpose(normals) * ray, vec3f(0.0, 0.0, 1.0));
     let frame = impostor_basis(local);
     let rotated = frame * corner;
-    let offset = model * (rotated - corner) + impostor_wind(input, center.y + rotated.y, center.y + input.uv1.x);
+    // Undo projection of trunk height onto the quad. Limit gain near the pole.
+    let up_y = frame[1].y;
+    let y = center.y + corner.y * up_y / max(up_y * up_y, 0.25);
+    let offset = model * (rotated - corner) + impostor_wind(input, y, center.y + input.uv1.x);
     return VertexDisplacement(offset, normalize(normals * local), vec4f(normalize(model * frame[0]), input.world_tangent.w));
 }
 
@@ -87,6 +95,7 @@ struct ImpostorFootprint {
     dx: vec2f,
     dy: vec2f,
     inset: f32,
+    layers: f32,
 }
 fn impostor_tex_inset(tex: texture_2d<f32>, grid: f32, grad: f32) -> f32 {
     let size = max(f32(textureDimensions(tex).x) / grid, 1.0);
@@ -95,17 +104,22 @@ fn impostor_tex_inset(tex: texture_2d<f32>, grid: f32, grad: f32) -> f32 {
 }
 fn impostor_footprint(dx: vec2f, dy: vec2f) -> ImpostorFootprint {
     let grid = material_parameters.impostor_layout.x;
+    // A second grid alongside the first stores independent blossom depth and coverage.
+    let size = textureDimensions(impostor_albedo);
+    let layers = select(1.0, 2.0, size.x > size.y);
     // Use each map's physical mip-zero size and mip count independently so mismatched
     // streaming levels between albedo and normal_depth never bleed across cell borders.
     let grad = max(length(dx), length(dy));
     let inset = max(
-        impostor_tex_inset(impostor_albedo, grid, grad),
-        impostor_tex_inset(impostor_normal_depth, grid, grad),
+        impostor_tex_inset(impostor_albedo, grid * layers, grad),
+        impostor_tex_inset(impostor_normal_depth, grid * layers, grad),
     );
-    return ImpostorFootprint(dx / grid, dy / grid, min(0.5, inset));
+    let cells = vec2f(grid * layers, grid);
+    return ImpostorFootprint(dx / cells, dy / cells, min(0.5, inset), layers);
 }
-fn impostor_uv(cell: vec2f, uv: vec2f, inset: f32) -> vec2f {
-    return (cell + clamp(uv, vec2f(inset), vec2f(1.0-inset))) / material_parameters.impostor_layout.x;
+fn impostor_uv(cell: vec2f, uv: vec2f, g: ImpostorFootprint, layer: f32) -> vec2f {
+    let coord = (cell + clamp(uv, vec2f(g.inset), vec2f(1.0-g.inset))) / material_parameters.impostor_layout.x;
+    return vec2f((coord.x + layer) / g.layers, coord.y);
 }
 // Data planes are stacked vertically so both have identical residency and LOD.
 fn impostor_data(uv: vec2f, plane: f32, g: ImpostorFootprint) -> vec4f {
@@ -123,7 +137,7 @@ struct ImpostorSample {
 // No resampling or derivatives are needed under divergent light control flow.
 var<private> impostor_ray_depth: f32;
 var<private> impostor_transmission: f32;
-fn impostor_frame(cell: vec2f, uv: vec2f, ray: vec3f, g: ImpostorFootprint) -> ImpostorSample {
+fn impostor_frame(cell: vec2f, uv: vec2f, ray: vec3f, g: ImpostorFootprint, layer: f32) -> ImpostorSample {
     let config = material_parameters.impostor_layout;
     let span = 0.5 - config.z / config.y;
     let point = impostor_basis(ray) * vec3f((uv-0.5) * vec2f(1.0,-1.0) / span, 0.0);
@@ -131,12 +145,12 @@ fn impostor_frame(cell: vec2f, uv: vec2f, ray: vec3f, g: ImpostorFootprint) -> I
     let projected = to_frame * point;
     let direction = to_frame * ray;
     let scale = vec2f(span,-span);
-    let initial = impostor_uv(cell, 0.5 + projected.xy*scale, g.inset);
+    let initial = impostor_uv(cell, 0.5 + projected.xy*scale, g, layer);
     let depth = impostor_data(initial, 0.0, g).b;
     // The baker projects depth = (1-z)/2 in units of the bounding sphere radius.
     let t = (1.0 - 2.0*depth - projected.z) / max(direction.z, 1e-4);
     let corrected = projected.xy + direction.xy * clamp(t,-1.0,1.0);
-    let coord = impostor_uv(cell, 0.5 + corrected*scale, g.inset);
+    let coord = impostor_uv(cell, 0.5 + corrected*scale, g, layer);
     let color = textureSampleGrad(impostor_albedo, impostor_sampler, coord, g.dx, g.dy);
     let data = impostor_data(coord, 0.0, g);
     let lighting = impostor_data(coord, 1.0, g);
@@ -145,15 +159,14 @@ fn impostor_frame(cell: vec2f, uv: vec2f, ray: vec3f, g: ImpostorFootprint) -> I
     return ImpostorSample(color, vec4f(impostor_decode(data.rg*2.0-1.0), data.a),
         lighting, clamp(refined, -limit, limit));
 }
-fn impostor_coverage(uv: vec2f, ray: vec3f, dx: vec2f, dy: vec2f) -> ImpostorSample {
-    let g = impostor_footprint(dx, dy);
+fn impostor_layer(uv: vec2f, ray: vec3f, g: ImpostorFootprint, layer: f32) -> ImpostorSample {
     let grid = impostor_grid(ray);
     let cell = min(floor(grid), vec2f(material_parameters.impostor_layout.x-2.0));
     let f = grid - cell;
     let middle = select(vec2f(0.0,1.0), vec2f(1.0,0.0), f.x >= f.y);
-    let a = impostor_frame(cell, uv, ray, g);
-    let b = impostor_frame(cell+middle, uv, ray, g);
-    let c = impostor_frame(cell+1.0, uv, ray, g);
+    let a = impostor_frame(cell, uv, ray, g, layer);
+    let b = impostor_frame(cell+middle, uv, ray, g, layer);
+    let c = impostor_frame(cell+1.0, uv, ray, g, layer);
     let w = vec3f(1.0-max(f.x,f.y), abs(f.x-f.y), min(f.x,f.y)) * vec3f(a.color.a,b.color.a,c.color.a);
     let alpha = w.x+w.y+w.z;
     let blend = w / max(alpha, 1e-6);
@@ -171,37 +184,63 @@ fn impostor_season() -> vec4f {
 fn impostor_noise(uv: vec2f) -> f32 {
     return fract(52.9829189 * fract(dot(floor(uv), vec2f(0.06711056, 0.00583715))));
 }
-fn impostor_alpha(uv: vec2f, alpha: f32, mask: f32) -> f32 {
-    let density = impostor_season().w;
+fn impostor_blossoms() -> vec4f {
+    let p = material_parameters;
+    let w = view.globals.climate_weights;
+    return w.x*p.blossom_spring + w.y*p.blossom_summer + w.z*p.blossom_autumn + w.w*p.blossom_winter;
+}
+fn impostor_alpha(uv: vec2f, alpha: f32, mask: f32, density: f32) -> f32 {
     let noise = impostor_noise(uv * material_parameters.impostor_layout.y);
-    let leaves = smoothstep(0.86*noise, 0.86*noise + 0.14, density);
-    return alpha * mix(1.0, leaves, mask);
+    let fade = smoothstep(0.86*noise, 0.86*noise + 0.14, density);
+    return alpha * mix(1.0, fade, mask);
+}
+fn impostor_coverage(uv: vec2f, ray: vec3f, g: ImpostorFootprint) -> ImpostorSample {
+    var base = impostor_layer(uv, ray, g, 0.0);
+    let leaves = impostor_season();
+    let tint = mix(vec3f(1.0), leaves.rgb, base.lighting.g);
+    base.color = vec4f(base.color.rgb * tint, impostor_alpha(uv, base.color.a, base.lighting.g, leaves.w));
+    let flowers = impostor_blossoms();
+    if g.layers > 1.0 && flowers.w > 0.0 {
+        var petals = impostor_layer(uv, ray, g, 1.0);
+        let alpha = impostor_alpha(uv, petals.color.a, 1.0, flowers.w);
+        // Resolve depth after erosion so a shed card cannot hide a surviving layer.
+        if alpha >= 0.5 && (base.color.a < 0.5 || petals.ray_depth >= base.ray_depth) {
+            petals.color = vec4f(petals.color.rgb * flowers.rgb, alpha);
+            return petals;
+        }
+    }
+    return base;
+}
+fn impostor_shadow_layer(input: ShadowCoverageInput, g: ImpostorFootprint, layer: f32, density: f32) -> f32 {
+    let cell = round(impostor_grid(input.local_view_direction));
+    let uv = impostor_uv(cell, input.uv0, g, layer);
+    let alpha = textureSampleGrad(impostor_albedo, impostor_sampler, uv, g.dx, g.dy).a;
+    return impostor_alpha(input.uv0, alpha, impostor_data(uv, 1.0, g).g, density);
 }
 fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
-    let dx = dpdx(input.uv0);
-    let dy = dpdy(input.uv0);
+    let g = impostor_footprint(dpdx(input.uv0), dpdy(input.uv0));
     if input.is_shadow_pass {
-        let g = impostor_footprint(dx, dy);
-        let cell = round(impostor_grid(input.local_view_direction));
-        let uv = impostor_uv(cell, input.uv0, g.inset);
-        let alpha = textureSampleGrad(impostor_albedo, impostor_sampler, uv, g.dx, g.dy).a;
-        return impostor_alpha(input.uv0, alpha, impostor_data(uv, 1.0, g).g) * input.base_color_alpha;
+        var alpha = impostor_shadow_layer(input, g, 0.0, impostor_season().w);
+        let density = impostor_blossoms().w;
+        if g.layers > 1.0 && density > 0.0 {
+            alpha = max(alpha, impostor_shadow_layer(input, g, 1.0, density));
+        }
+        return alpha * input.base_color_alpha;
     }
-    let sample_data = impostor_coverage(input.uv0, input.local_view_direction, dx, dy);
-    return impostor_alpha(input.uv0, sample_data.color.a, sample_data.lighting.g) * input.base_color_alpha;
+    return impostor_coverage(input.uv0, input.local_view_direction, g).color.a * input.base_color_alpha;
 }
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
-    let sample_data = impostor_coverage(input.uv0, input.local_view_direction, dpdx(input.uv0), dpdy(input.uv0));
+    let sample_data = impostor_coverage(input.uv0, input.local_view_direction, impostor_footprint(dpdx(input.uv0), dpdy(input.uv0)));
     let normals = impostor_normals(input.world_from_local_x, input.world_from_local_y, input.world_from_local_z);
     let n = impostor_unit(normals * sample_data.normal_roughness.xyz, input.world_normal);
     let lighting = sample_data.lighting;
     impostor_ray_depth = sample_data.ray_depth;
     impostor_transmission = lighting.b;
     let color = input.base_color * sample_data.color;
-    let tinted = color.rgb * mix(vec3f(1.0), impostor_season().rgb, lighting.g);
     let snow = max(dot(material_parameters.snow, view.globals.climate_weights), view.globals.surface_targets.x);
-    let cap = smoothstep(0.13, 0.63, (lighting.a + 0.14 * impostor_noise(input.uv0*61.0)) * snow);
-    let base = vec4f(mix(tinted, vec3f(0.78,0.88,0.98), cap), impostor_alpha(input.uv0, color.a, lighting.g));
+    let cap = select(0.0, smoothstep(0.13, 0.63,
+        (lighting.a + 0.14 * impostor_noise(input.uv0*61.0)) * snow), lighting.a > 0.0);
+    let base = vec4f(mix(color.rgb, vec3f(0.78,0.88,0.98), cap), color.a);
     return SurfaceOverrideOutput(base, n, 0.0, sample_data.normal_roughness.w, input.ao * lighting.r, input.emissive, input.alpha_cutoff);
 }
 

@@ -142,6 +142,7 @@ fn dilate(cell: &mut [Pixel], size: usize) {
 
 pub(super) fn write_frame(
     c: OctahedralImpostorBakeConfig,
+    layers: u32,
     column: u32,
     row: u32,
     mut cell: Vec<Pixel>,
@@ -151,7 +152,8 @@ pub(super) fn write_frame(
     let mut size = c.cell_size as usize;
     let mut offset = 0;
     loop {
-        let stride = size * c.grid_size as usize;
+        let height = size * c.grid_size as usize;
+        let stride = height * layers as usize;
         let alpha = corrected_alpha(&cell, size);
         dilate(&mut cell, size);
         for (i, p) in cell.iter().enumerate() {
@@ -161,7 +163,7 @@ pub(super) fn write_frame(
             color[dest..dest + 3].copy_from_slice(&p.rgb);
             color[dest + 3] = alpha[i];
             let top = offset + dest;
-            let bottom = top + stride * stride * 4;
+            let bottom = top + stride * height * 4;
             data[top..top + 4].copy_from_slice(&p.data);
             data[bottom..bottom + 4].copy_from_slice(&p.lighting);
         }
@@ -169,7 +171,7 @@ pub(super) fn write_frame(
             break;
         }
         cell = downsample(&cell, size);
-        offset += stride * stride * 4;
+        offset += stride * height * 4;
         size /= 2;
     }
 }

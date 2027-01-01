@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use terrain::{Terrain, Tile};
 
 /// Bump for changes to the solver, sampling, chunk layout or lowering policy.
-pub(in crate::delivery) const SOLVER_VERSION: u32 = 1;
+pub(in crate::delivery) const SOLVER_VERSION: u32 = 2;
 const DEFAULT_CHUNK_SIZE: f64 = 64.;
 
 pub(super) struct Biome {
@@ -171,11 +171,21 @@ impl Cooker {
                     );
                 }
                 let world = world_transform(asset, &rows, row)?;
+                let field = &fields[&key];
+                let settings = terrain.settings;
+                if !settings.valid_holes(field.rows(), field.columns()) {
+                    return Err(asset.error("terrain hole mask does not match heightfield cells"));
+                }
+                digest.update(&(settings.holes.len() as u64).to_le_bytes());
+                digest.update(&settings.holes);
                 tiles.push(
-                    Tile::new(fields[&key].clone(), terrain.settings.material_splat, world)
-                        .ok_or_else(|| {
-                            asset.error("scatter requires upright, invertible terrain")
-                        })?,
+                    Tile::new(
+                        field.clone(),
+                        settings.material_splat,
+                        settings.holes,
+                        world,
+                    )
+                    .ok_or_else(|| asset.error("scatter requires upright, invertible terrain"))?,
                 );
             }
         }
@@ -418,7 +428,16 @@ fn emit(
         }
     }
     if !batch.lods.is_empty() {
-        batch.lod_transition_width = rule.lod_transition_width.unwrap_or(4.);
+        batch.lod_transition_width = rule.lod_transition_width.unwrap_or_else(|| {
+            // Include the base band at zero and skip thresholds without a mesh.
+            let mut start = 0.;
+            let mut width = 4.0_f32;
+            for level in &batch.lods {
+                width = width.min((level.min_distance - start) * 0.5);
+                start = level.min_distance;
+            }
+            width
+        });
     }
     row.set(&batch).map_err(|e| asset.error(e))
 }

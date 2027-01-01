@@ -8,6 +8,7 @@ use nara_render_data_3d::{
 pub(super) struct Tile {
     field: Heightfield3dAsset,
     splat: Option<TerrainMaterialSplat3d>,
+    holes: Vec<u8>,
     world: Affine3A,
     inverse: Affine3A,
     pub rect: WorldRectXz3d,
@@ -17,6 +18,7 @@ impl Tile {
     pub fn new(
         field: Heightfield3dAsset,
         splat: Option<TerrainMaterialSplat3d>,
+        holes: Vec<u8>,
         world: Affine3A,
     ) -> Option<Self> {
         // Height sampling at a fixed world XZ is single-valued for upright terrain.
@@ -37,6 +39,7 @@ impl Tile {
         rect.is_valid().then_some(Self {
             field,
             splat,
+            holes,
             world,
             inverse,
             rect,
@@ -52,6 +55,19 @@ impl Tile {
             .inverse
             .transform_vector3(Vec3::new((x - tx) as f32, 0., (z - tz) as f32));
         let height = self.field.sample_height(local.x, local.z)?;
+        if !self.holes.is_empty() {
+            // Match Heightfield3dAsset::cell, including the closed positive endpoint.
+            let cell = |p: f32, extent: f32, count: usize| {
+                (((f64::from(p) / f64::from(extent) + 0.5) * count as f64) as usize).min(count - 1)
+            };
+            let columns = self.field.columns() - 1;
+            let column = cell(local.x, self.field.size().x, columns);
+            let row = cell(local.z, self.field.size().y, self.field.rows() - 1);
+            let bit = row * columns + column;
+            if self.holes[bit / 8] & (1 << (bit % 8)) != 0 {
+                return None;
+            }
+        }
         let normal = self.field.sample_normal(local.x, local.z)?;
         let splat = match &self.splat {
             None => Vec4::from_array(self.field.sample_splat(local.x, local.z)),

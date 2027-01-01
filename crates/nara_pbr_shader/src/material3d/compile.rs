@@ -49,6 +49,8 @@ impl Material3dHooks {
 /// instance tint and enabled vertex colors. Resource access matches `surface_override`.
 /// Optional shadow_receiver_offset returns a world-axis offset in metres for CSM and local
 /// shadow lookups. It executes inside the light loop, so use the supplied UV gradients.
+/// A nonzero offset replaces the triangle's normal bias and receiver-plane slope.
+/// Include any required outward bias in the returned offset.
 /// `direct_light_custom` evaluates each contributing light in the lit tiers. Light kinds 0–3
 /// denote directional, point, spot, and area lights. Radiance includes attenuation and cookies.
 /// Shadow visibility is separate and stock contributions already include it. For an area light,
