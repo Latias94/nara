@@ -98,6 +98,19 @@ fn named_rules_rebase_a_delta_through_different_local_and_parent_bind_axes() {
         Transform::from_rotation(source_bind * local_delta).with_translation(5.0 * Vec3::Y),
         Transform::from_rotation(source_parent),
     ];
+    for channel in 0..3 {
+        let mut invalid = pose;
+        match channel {
+            0 => invalid[1].rotation.x = f32::NAN,
+            1 => invalid[1].translation.y = f32::INFINITY,
+            _ => invalid[1].scale.z = f32::NEG_INFINITY,
+        }
+        assert!(matches!(
+            bound.retarget_pose(&source_pose, &mut invalid),
+            Err(AnimationRetargetError::InvalidPose(1))
+        ));
+        assert_eq!(invalid[0], untouched);
+    }
     bound.retarget_pose(&source_pose, &mut pose).unwrap();
 
     let source_world_delta =

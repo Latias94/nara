@@ -647,7 +647,13 @@ impl BoundAnimationRetargetMap {
         }
         let mut tgt_pose = AfterPose::from_rest(&self.tgt_skeleton);
         for (idx, &local) in target.iter().enumerate() {
-            if self.tgt_required[idx] && local.affine().is_finite() {
+            if self.tgt_required[idx] {
+                if !local.rotation.is_finite()
+                    || !local.translation.is_finite()
+                    || !local.scale.is_finite()
+                {
+                    return Err(AnimationRetargetError::InvalidPose(idx));
+                }
                 let bone = self.tgt_remap.old_to_new[idx];
                 // Keep bind scale/translation in tgt_pose for afterpose's local_rotation math,
                 // while preserving any caller-supplied unmapped parent rotations.
@@ -673,6 +679,9 @@ impl BoundAnimationRetargetMap {
                 rule.tgt_bind_scale,
                 target[rule.target].scale,
             );
+            if !rot.is_finite() {
+                return Err(AnimationRetargetError::InvalidPose(rule.target));
+            }
             staged.push((rule.target, rot, rule.root.map(|_| out_local.translation)));
         }
         for (idx, rot, trans) in staged {

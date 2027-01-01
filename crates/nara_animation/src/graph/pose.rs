@@ -576,8 +576,11 @@ impl Pose {
         let weight_at = |sample: &Sample| {
             weight * mask.map_or(1.0, |mask| f64::from(mask.weight(sample.authored)))
         };
-        self.prepare_vector_overlaps(&overlay.fields, weight_at, fields)?;
-        for (key, mut upper) in overlay.fields.drain() {
+        let mut keys: Vec<_> = overlay.fields.keys().copied().collect();
+        keys.sort_unstable();
+        self.prepare_vector_overlaps(&overlay.fields, &keys, mode, weight_at, fields)?;
+        for key in keys {
+            let mut upper = overlay.fields.remove(&key).expect("collected overlay key");
             let weight = weight_at(&upper);
             if weight == 0.0 {
                 continue;
@@ -630,10 +633,13 @@ impl Pose {
     fn prepare_vector_overlaps(
         &mut self,
         overlay: &Fields,
+        keys: &[usize],
+        mode: LayerMode,
         weight_at: impl Fn(&Sample) -> f64,
         fields: BindingFields<'_>,
     ) -> Result<(), AnimationGraphError> {
-        for (&key, upper) in overlay {
+        for &key in keys {
+            let upper = &overlay[&key];
             let binding = fields.field(key);
             if !matches!(binding.vector_path(), Some(VectorPath::Whole)) || weight_at(upper) == 0.0
             {
@@ -651,6 +657,27 @@ impl Pose {
                     .flatten()
                     .any(|&axis| active_axis(axis).is_some())
             {
+                continue;
+            }
+            // Full overrides never read a lower channel. Remove covered axes,
+            // but preserve their pre-layer values for partially masked axes.
+            if matches!(mode, LayerMode::Override) && weight_at(upper) == 1.0 {
+                for (axis, axis_key) in axes.into_iter().enumerate() {
+                    let Some(axis_key) = axis_key else { continue };
+                    let Some(sample) = active_axis(axis_key) else {
+                        self.fields.remove(&axis_key);
+                        continue;
+                    };
+                    if weight_at(sample) != 1.0 && !self.fields.contains_key(&axis_key) {
+                        let binding = fields.field(axis_key);
+                        let lower = match self.fields.get(&key) {
+                            Some(base) => base.axis(axis, sample.authored, binding)?,
+                            None => Sample::from_rest(sample, binding, fields)
+                                .ok_or_else(|| binding.missing_rest())?,
+                        };
+                        self.fields.insert(axis_key, lower);
+                    }
+                }
                 continue;
             }
             let previous = self.fields.remove(&key);
@@ -678,6 +705,9 @@ impl Pose {
                         self.fields.remove(&axis_key);
                     }
                 } else if let Some(axis_upper) = axis_upper {
+                    if matches!(mode, LayerMode::Override) && weight_at(axis_upper) == 1.0 {
+                        continue;
+                    }
                     let axis_lower = if had_whole {
                         lower.axis(axis, axis_upper.authored, axis_binding)?
                     } else {

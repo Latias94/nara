@@ -29,6 +29,7 @@ pub(super) struct PropertyScratch {
 struct TargetSlots {
     first_binding: usize,
     translation: Option<usize>,
+    translation_axes: [Option<usize>; 3],
     rotation: Option<usize>,
     scale: Option<usize>,
 }
@@ -38,6 +39,9 @@ struct Spring<T> {
     entities: T,
     config: InertializerConfig,
     state: InertializerState,
+    // Store solver history relative to a per-target reference position. Moving
+    // that reference preserves all internal velocities, clocks and residuals.
+    origins: Vec<Vec3>,
     has_skipped: bool,
     unfastforwarded_dt: f32,
     last_input: Vec<afterpose::Transform>,
@@ -53,6 +57,7 @@ impl<T> Spring<T> {
     ) -> Self {
         Self {
             entities,
+            origins: Vec::new(),
             last_input: last_output.clone(),
             last_output,
             state: InertializerState::new(skeleton, TransitionMode::Spring),
@@ -83,22 +88,34 @@ impl<T> Spring<T> {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let elapsed = std::mem::take(&mut self.unfastforwarded_dt);
         let step = if let Some(halflife) = cut {
-            if self.has_skipped {
+            if self.has_skipped || elapsed > 0.0 {
                 // Reuse the output buffer to decay the offset against the raw destination.
                 self.last_output.copy_from_slice(&self.last_input);
+                for (output, origin) in self.last_output.iter_mut().zip(&self.origins) {
+                    output.translation -= *origin;
+                }
                 self.state
                     .update_locals(&self.config, &mut self.last_output, None, elapsed);
             }
             self.config.default_halflife = halflife.max(1e-4);
-            self.state
-                .trigger_transition(&self.config, locals, None, None);
+
             dt
         } else {
             (dt + elapsed).min(f32::MAX)
         };
         self.has_skipped = false;
         self.last_input.copy_from_slice(locals);
+        for (local, origin) in locals.iter_mut().zip(&self.origins) {
+            local.translation -= *origin;
+        }
+        if cut.is_some() {
+            self.state
+                .trigger_transition(&self.config, locals, None, None);
+        }
         self.state.update_locals(&self.config, locals, None, step);
+        for (local, origin) in locals.iter_mut().zip(&self.origins) {
+            local.translation += *origin;
+        }
         self.last_output.copy_from_slice(locals);
         was_active || cut.is_some() || self.state.is_active()
     }
@@ -125,6 +142,19 @@ fn normalized(q: Quat) -> Option<Quat> {
     (norm.is_finite() && norm > 1e-12).then(|| q.normalize())
 }
 impl GraphInertializer {
+    pub(super) fn rebase(&mut self, roots: &mut nara_scene::SpatialRoots, delta: Vec3) {
+        let Some(prop) = &mut self.property else {
+            return;
+        };
+        for (i, &target) in prop.entities.iter().enumerate() {
+            if roots.contains(target) {
+                prop.last_input[i].translation -= delta;
+                prop.last_output[i].translation -= delta;
+                prop.origins[i] -= delta;
+            }
+        }
+    }
+
     #[cfg(feature = "skeletal-3d")]
     pub(super) fn clear_skeletal(&mut self) {
         self.skeletal = None;
@@ -226,30 +256,42 @@ impl GraphInertializer {
                 continue;
             }
             let field = fields.field(binding_idx);
-            if field.component.as_str() != Transform::COMPONENT_ID
-                || field.path.segments().len() != 1
-            {
+            use crate::player::TransformField3d;
+            if field.component.as_str() != Transform::COMPONENT_ID {
                 continue;
             }
-            let Some(name) = field.path.top_level_field() else {
+            let Some(channel) = TransformField3d::parse(&field.path) else {
                 continue;
             };
             let entry = by_entity.entry(field.target).or_insert(TargetSlots {
                 first_binding: binding_idx,
                 translation: None,
+                translation_axes: [None; 3],
                 rotation: None,
                 scale: None,
             });
             entry.first_binding = entry.first_binding.min(binding_idx);
-            match (name, &sample.value) {
-                ("translation", KeyframeValue::Vec3(_)) => entry.translation = Some(binding_idx),
-                ("rotation", KeyframeValue::Quat(_)) => entry.rotation = Some(binding_idx),
-                ("scale", KeyframeValue::Vec3(_)) => entry.scale = Some(binding_idx),
+            match (channel, &sample.value) {
+                (TransformField3d::Translation(Some(axis)), KeyframeValue::F32(_)) => {
+                    entry.translation_axes[axis] = Some(binding_idx)
+                }
+                (TransformField3d::Translation(None), KeyframeValue::Vec3(_)) => {
+                    entry.translation = Some(binding_idx)
+                }
+                (TransformField3d::Rotation(None), KeyframeValue::Quat(_)) => {
+                    entry.rotation = Some(binding_idx)
+                }
+                (TransformField3d::Scale(None), KeyframeValue::Vec3(_)) => {
+                    entry.scale = Some(binding_idx)
+                }
                 _ => {}
             }
         }
         ordered.extend(by_entity.drain().filter(|(_, slots)| {
-            slots.translation.is_some() || slots.rotation.is_some() || slots.scale.is_some()
+            slots.translation.is_some()
+                || slots.translation_axes.iter().any(Option::is_some)
+                || slots.rotation.is_some()
+                || slots.scale.is_some()
         }));
         if ordered.is_empty() {
             self.property = None;
@@ -262,6 +304,11 @@ impl GraphInertializer {
             let value = |slot: Option<usize>| Some(&pose.fields.get(&slot?)?.value);
             if let Some(KeyframeValue::Vec3(v)) = value(slots.translation) {
                 local.translation = *v;
+            }
+            for (axis, slot) in slots.translation_axes.into_iter().enumerate() {
+                if let Some(KeyframeValue::F32(v)) = value(slot) {
+                    local.translation[axis] = *v;
+                }
             }
             if let Some(KeyframeValue::Vec3(v)) = value(slots.scale) {
                 local.scale = *v;
@@ -306,6 +353,15 @@ impl GraphInertializer {
                         vel.linear = Vec3::new(sv[0] as f32, sv[1] as f32, sv[2] as f32);
                         has_seed = true;
                     }
+                    for (axis, slot) in slots.translation_axes.into_iter().enumerate() {
+                        if let Some((KeyframeValue::F32(position), velocity)) =
+                            slot.and_then(|i| snapshot.field(i))
+                        {
+                            tr.translation[axis] = *position;
+                            vel.linear[axis] = velocity[0] as f32;
+                            has_seed = true;
+                        }
+                    }
                     if let Some(idx) = slots.rotation
                         && let Some((KeyframeValue::Quat(q), sv)) = snapshot.field(idx)
                     {
@@ -325,10 +381,15 @@ impl GraphInertializer {
             }
             let entities = ordered.iter().map(|(entity, _)| *entity).collect();
             let mut spring = Spring::new(entities, seed_locals, &skeleton, cut_halflife);
+            spring.origins = spring.last_output.iter().map(|t| t.translation).collect();
             if has_seed {
+                let mut relative = spring.last_output.clone();
+                for seed in &mut relative {
+                    seed.translation = Vec3::ZERO;
+                }
                 let _ = spring
                     .state
-                    .try_seed_current_pose(&spring.last_output, Some(&seed_vels));
+                    .try_seed_current_pose(&relative, Some(&seed_vels));
             }
             drop(previous);
             self.property = Some(spring);
@@ -337,6 +398,11 @@ impl GraphInertializer {
             && prop.advance(dst_locals, dt_secs, cut_halflife)
         {
             for ((_, slots), output) in ordered.iter().zip(dst_locals) {
+                for (axis, slot) in slots.translation_axes.into_iter().enumerate() {
+                    if let Some(sample) = slot.and_then(|idx| pose.fields.get_mut(&idx)) {
+                        sample.value = KeyframeValue::F32(output.translation[axis]);
+                    }
+                }
                 for (slot, value) in [
                     (slots.translation, KeyframeValue::Vec3(output.translation)),
                     (slots.rotation, KeyframeValue::Quat(output.rotation)),
@@ -376,4 +442,23 @@ fn cut_after_skip_uses_the_unfiltered_destination() {
     expected.advance(&mut next, 0.01, Some(0.1));
     spring.advance(&mut actual, 0.01, Some(0.1));
     assert_eq!(actual, next);
+}
+
+#[test]
+fn cut_decays_unfastforwarded_time_without_a_successful_skip() {
+    let skeleton = flat_skeleton(1).unwrap();
+    let mut input = [afterpose::Transform::IDENTITY];
+    let mut spring = Spring::new((), input.to_vec(), &skeleton, None);
+    spring.advance(&mut input, 0.01, None);
+    input[0].translation.x = 10.;
+    spring.advance(&mut input, 0.01, Some(0.1));
+    let mut reference = spring.clone();
+    input[0].translation.x = 10.;
+    reference.advance(&mut input, 0.075, None);
+    spring.unfastforwarded_dt = 0.075;
+    let mut expected = [afterpose::Transform::IDENTITY];
+    let mut actual = expected;
+    reference.advance(&mut expected, 0.01, Some(0.1));
+    spring.advance(&mut actual, 0.01, Some(0.1));
+    assert_eq!(actual, expected);
 }

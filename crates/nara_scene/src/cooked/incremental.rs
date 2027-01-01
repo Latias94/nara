@@ -106,7 +106,7 @@ impl RowSelection {
 enum ActiveColumnState {
     Typed {
         entry: registry::Entry,
-        decoder: Box<dyn registry::IncrementalColumnDecoder>,
+        decoder: Box<dyn registry::ColumnDecoder>,
     },
     Skipped {
         type_hash: u64,

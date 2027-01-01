@@ -153,3 +153,102 @@ fn runtime_field_writes_validate_the_whole_component_before_commit() {
     );
     assert_eq!(world.get::<SpotLight>(entity).unwrap().inner_angle, 0.25);
 }
+
+#[test]
+fn sprite_dimensions_borders_and_hull_rank_are_validated() {
+    use nara_core::{Vec2, Vec3, Vec4};
+    for s in [Vec2::ZERO, -Vec2::ONE, Vec2::splat(f32::INFINITY)] {
+        assert!(
+            SpriteSource {
+                size: s,
+                ..Default::default()
+            }
+            .encode_component()
+            .is_err()
+        );
+    }
+    assert!(
+        SpriteSource {
+            slice: Some(-Vec4::X),
+            ..Default::default()
+        }
+        .encode_component()
+        .is_err()
+    );
+    for vertices in [
+        vec![Vec3::ZERO; 4],
+        vec![Vec3::X, Vec3::ZERO, Vec3::X * 2., Vec3::X * 3.],
+        vec![Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::X + Vec3::Y],
+    ] {
+        assert!(
+            Collider3dSource {
+                shape: "convex_hull".into(),
+                vertices,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    assert!(
+        Collider3dSource {
+            shape: "convex_hull".into(),
+            vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::X + Vec3::Y, Vec3::Z],
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+}
+
+#[test]
+fn tilemap_negative_hex_side_fails_on_decode() {
+    use nara_asset::{AssetProductRef, tilemap::TileGridProjection2d};
+    let mut map = TilemapSource {
+        tileset: AssetProductRef::primary("9f3ee4cf-9ec6-4b17-b32d-daa4b8d42a5b".parse().unwrap()),
+        tile_size: nara_core::Vec2::ONE,
+        width: 1,
+        height: 1,
+        origin_x: 0,
+        origin_y: 0,
+        layer: 0,
+        cells: vec![0].into(),
+        projection: TileGridProjection2d::HexPointy {
+            stagger_index: Default::default(),
+            hex_side_length: 0.375,
+        },
+    };
+    let mut value = map.encode_component().unwrap();
+    assert_eq!(
+        TilemapSource::decode_component((&value).into()).unwrap(),
+        map
+    );
+    fn corrupt(v: &mut ComponentValue) -> bool {
+        if let ComponentValue::Map(fields) = v {
+            if let Some(length) = fields.get_mut("hex_side_length") {
+                *length = ComponentValue::f64(-0.375).unwrap();
+                return true;
+            }
+            return fields.values_mut().any(corrupt);
+        }
+        false
+    }
+    assert!(corrupt(&mut value));
+    assert!(TilemapSource::decode_component((&value).into()).is_err());
+    #[cfg(feature = "cooked")]
+    {
+        let mut bytes = map.encode_postcard().unwrap();
+        assert_eq!(TilemapSource::decode_postcard(&bytes).unwrap(), map);
+        let i = bytes
+            .windows(4)
+            .position(|w| w == 0.375f32.to_le_bytes())
+            .unwrap();
+        bytes[i..i + 4].copy_from_slice(&(-0.375f32).to_le_bytes());
+        assert!(TilemapSource::decode_postcard(&bytes).is_err());
+    }
+    map.projection = TileGridProjection2d::HexFlat {
+        stagger_index: Default::default(),
+        hex_side_length: -0.375,
+    };
+    assert_eq!(map.validate(), Err(TilemapSourceError::HexSideLength));
+}

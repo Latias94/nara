@@ -192,3 +192,42 @@ fn evicting_pooled_ancestors_preserves_active_descendants_and_release_hooks() {
         }
     }
 }
+
+#[test]
+fn elevated_registration_retains_a_reusable_subtree_and_preserves_disabled_children() {
+    use nara_ecs::ChildOf;
+    let mut world = World::new();
+    let mut pool = EntityPool::default();
+    pool.trim_for_pressure(&mut world, nara_core::MemoryPressureLevel::Elevated);
+    let root = pool.acquire(&mut world, "new", spawn, |_, _| {});
+    let child = world.spawn(ChildOf(root)).id();
+    let grandchild = world.spawn(ChildOf(child)).id();
+    let hidden = world.spawn((ChildOf(root), Disabled)).id();
+    assert!(pool.release(&mut world, root, |_, _| {}));
+    for id in [root, child, grandchild, hidden] {
+        assert!(world.get::<Disabled>(id).is_some());
+    }
+    assert_eq!(root, pool.acquire(&mut world, "new", spawn, |_, _| {}));
+    for id in [root, child, grandchild] {
+        assert!(world.get::<Disabled>(id).is_none());
+    }
+    assert!(world.get::<Disabled>(hidden).is_some());
+}
+
+#[test]
+fn release_hook_can_despawn_or_transfer_to_another_pool() {
+    let mut world = World::new();
+    let mut first = pool(2);
+    let mut second = pool(2);
+    let root = first.acquire(&mut world, "bullet", spawn, |_, _| {});
+    first.release(&mut world, root, |w, e| {
+        w.despawn(e);
+    });
+    let next = first.acquire(&mut world, "bullet", spawn, |_, _| {});
+    assert!(!first.release(&mut world, next, |w, e| {
+        second.acquire(w, "bullet", |_| e, |_, _| {});
+    }));
+    assert_eq!(first.stats("bullet").idle, 0);
+    assert_eq!(second.stats("bullet").active, 1);
+    assert!(world.get::<Disabled>(next).is_none());
+}

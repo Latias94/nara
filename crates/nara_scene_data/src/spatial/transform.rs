@@ -52,6 +52,19 @@ pub struct Transform {
     pub scale: Vec3,
 }
 
+fn sanitize_quat(rotation: Quat) -> Quat {
+    if rotation.is_normalized() {
+        return rotation;
+    }
+    let channels = Vec4::from(rotation);
+    let maximum = channels.abs().max_element();
+    if channels.is_finite() && maximum > 0.0 {
+        Quat::from_array((channels / maximum).normalize().to_array())
+    } else {
+        Quat::IDENTITY
+    }
+}
+
 #[cfg(feature = "schema")]
 impl Transform {
     fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
@@ -310,7 +323,7 @@ impl Transform {
 
     /// Applies an extrinsic rotation around world axes.
     pub fn rotate(&mut self, rotation: Quat) {
-        self.rotation = (rotation * self.orientation()).normalize();
+        self.rotation = (sanitize_quat(rotation) * self.orientation()).normalize();
     }
 
     pub fn rotate_x(&mut self, angle: f32) {
@@ -327,7 +340,7 @@ impl Transform {
 
     /// Applies an intrinsic rotation around this transform's local axes.
     pub fn rotate_local(&mut self, rotation: Quat) {
-        self.rotation = (self.orientation() * rotation).normalize();
+        self.rotation = (self.orientation() * sanitize_quat(rotation)).normalize();
     }
 
     pub fn rotate_local_x(&mut self, angle: f32) {
@@ -344,13 +357,13 @@ impl Transform {
 
     /// Rotates both position and orientation around an external pivot `point`.
     pub fn rotate_around(&mut self, point: Vec3, rotation: Quat) {
-        self.translation = point + rotation * (self.translation - point);
+        self.translation = point + sanitize_quat(rotation) * (self.translation - point);
         self.rotate(rotation);
     }
 
     /// Orbits position around `point` without changing orientation.
     pub fn translate_around(&mut self, point: Vec3, rotation: Quat) {
-        self.translation = point + rotation * (self.translation - point);
+        self.translation = point + sanitize_quat(rotation) * (self.translation - point);
     }
 
     #[must_use]
@@ -392,16 +405,7 @@ impl Transform {
     /// The unit rotation used by spatial propagation. An invalid orientation maps to identity.
     #[must_use]
     pub fn orientation(&self) -> Quat {
-        if self.rotation.is_normalized() {
-            return self.rotation;
-        }
-        let channels = Vec4::from(self.rotation);
-        let maximum = channels.abs().max_element();
-        if channels.is_finite() && maximum > 0.0 {
-            Quat::from_array((channels / maximum).normalize().to_array())
-        } else {
-            Quat::IDENTITY
-        }
+        sanitize_quat(self.rotation)
     }
 
     #[must_use]
@@ -673,5 +677,23 @@ mod tests {
             assert_eq!(original.try_looking_to(direction, Vec3::Y), None);
             assert_eq!(original.with_looking_to(direction, Vec3::Y), original);
         }
+    }
+}
+
+#[test]
+fn rotation_inputs_are_normalized_before_use() {
+    for (input, expected) in [
+        (Quat::from_array([0.; 4]), Quat::IDENTITY),
+        (
+            Quat::from_array([0., 0., 8., 8.]),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        ),
+        (Quat::from_array([f32::NAN; 4]), Quat::IDENTITY),
+    ] {
+        let mut t = Transform::from_xyz(1., 0., 0.);
+        t.rotate_around(Vec3::ZERO, input);
+        assert!(t.translation.abs_diff_eq(expected * Vec3::X, 1e-6));
+        t.rotate_local(input);
+        assert!(t.rotation.abs_diff_eq(expected * expected, 1e-6));
     }
 }

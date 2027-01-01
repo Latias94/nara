@@ -6,10 +6,11 @@ use nara_app::{
 use nara_core::Vec3;
 use nara_ecs::{
     Allow, Component, Disabled, Entity, Has, IntoScheduleConfigs, Local, Message, Query,
-    QueryState, Res, ResMut, Resource, ScheduleLabel, SystemParam, SystemSet, With, Without, World,
+    QueryState, Res, ResMut, Resource, ScheduleLabel, SystemParam, SystemSet, With, World,
     bevy_ecs::entity::{EntityHashMap, EntityHashSet},
     query_including_disabled,
 };
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::{EntityIdentity, EntityOrderKey};
 
@@ -100,6 +101,43 @@ pub struct WorldOriginRebaseEvent {
     pub generation: u64,
 }
 
+impl WorldOriginRebaseEvent {
+    /// Shift to subtract from a cached local translation, including roots below relays.
+    pub fn local_delta(&self, world: &World, entity: Entity) -> Option<Vec3> {
+        SpatialRoots::contains_in(world, entity).then_some(self.delta)
+    }
+}
+
+// A checkpoint owns its step log. The world retains only weak subscriptions,
+// so dropping a rollback window releases its history even without a restore.
+type RebaseSteps = Mutex<Vec<Vec3>>;
+#[derive(Resource, Default)]
+struct RebaseHistory(Mutex<Vec<(u64, Weak<RebaseSteps>)>>);
+
+impl RebaseHistory {
+    fn subscribe(&self, generation: u64, steps: &Arc<RebaseSteps>) {
+        let mut logs = self.0.lock().unwrap();
+        logs.retain(|(_, log)| log.strong_count() > 0);
+        logs.push((generation, Arc::downgrade(steps)));
+    }
+
+    fn advance(&mut self, generation: u64, delta: Vec3) {
+        self.0.get_mut().unwrap().retain(|(start, weak)| {
+            let Some(log) = weak.upgrade() else {
+                return false;
+            };
+            let mut log = log.lock().unwrap();
+            let index = generation.wrapping_sub(*start).wrapping_sub(1);
+            if index <= log.len() as u64 {
+                // A replay after rollback replaces the discarded future.
+                log.truncate(index as usize);
+                log.push(delta);
+            }
+            true
+        });
+    }
+}
+
 /// The published poses immediately before and after the origin shift. Available to handlers in
 /// [`WorldOriginRebase`]. Use this for retained positions derived from an entity's hierarchy.
 #[derive(Default, Resource)]
@@ -142,6 +180,7 @@ impl WorldOriginRebasePoses3d {
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     app.include_disabled_entities_in_schedule(WorldOriginRebase)?
         .init_resource::<WorldOriginOffset3d>()?
+        .init_resource::<RebaseHistory>()?
         .init_resource::<FloatingOriginSettings3d>()?
         .init_resource::<WorldOriginRebasePoses3d>()?
         .add_message::<WorldOriginRebaseEvent>()?
@@ -242,6 +281,9 @@ fn rebase_origin(world: &mut World, anchors: &mut Anchors) {
         accumulated_offset: offset.accumulated_offset,
         generation: offset.generation,
     };
+    world
+        .resource_mut::<RebaseHistory>()
+        .advance(event.generation, event.delta);
     world.insert_resource(event);
     run_schedule_respecting_disabled_policy(world, WorldOriginRebase);
     world.remove_resource::<WorldOriginRebaseEvent>();
@@ -402,6 +444,10 @@ impl FixedResourceCheckpoint for WorldOriginOffset3d {
     }
     fn capture(&self, world: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
         let saved = *self;
+        let steps = Arc::new(RebaseSteps::default());
+        if let Some(history) = world.get_resource::<RebaseHistory>() {
+            history.subscribe(saved.generation, &steps);
+        }
         // Subtracting a large delta is lossy. Keep both original translation representations.
         let mut roots = EntityHashMap::default();
         if let Some(mut query) = world.try_query_filtered::<(Entity, &Transform), Allow<Disabled>>()
@@ -433,41 +479,43 @@ impl FixedResourceCheckpoint for WorldOriginOffset3d {
                         .iter(world)
                         .filter(|&id| SpatialRoots::contains_in(world, id))
                         .collect();
+                    let log = steps.lock().unwrap();
+                    let steps = usize::try_from(live.generation.wrapping_sub(saved.generation))
+                        .ok()
+                        .and_then(|count| log.get(..count));
                     for id in current {
                         let prior = roots.get(&id);
                         if let Some(mut local) = world.get_mut::<Transform>(id) {
-                            let expected_rebased =
-                                prior.map(|v| (v.0.as_dvec3() - delta).as_vec3());
-                            local.translation = match (prior, expected_rebased) {
-                                (Some(v), Some(expected)) if local.translation == expected => v.0,
+                            local.translation = match prior {
+                                Some(&(orig, _))
+                                    if local.translation == orig
+                                        || local.translation
+                                            == steps.map_or_else(
+                                                || (orig.as_dvec3() - delta).as_vec3(),
+                                                |steps| steps.iter().fold(orig, |v, d| v - *d),
+                                            ) =>
+                                {
+                                    orig
+                                }
                                 _ => (local.translation.as_dvec3() + delta).as_vec3(),
                             };
                         }
                         if let Some(mut exact) = world.get_mut::<SpatialAffineOverride>(id) {
-                            let expected_rebased = prior.and_then(|v| v.1).map(|orig| orig - delta);
-                            exact.0.translation = match (prior.and_then(|v| v.1), expected_rebased)
-                            {
-                                (Some(orig), Some(expected)) if exact.0.translation == expected => {
+                            exact.0.translation = match prior.and_then(|v| v.1) {
+                                Some(orig)
+                                    if exact.0.translation == orig
+                                        || exact.0.translation
+                                            == steps.map_or_else(
+                                                || orig - delta,
+                                                |steps| {
+                                                    steps.iter().fold(orig, |v, d| v - d.as_dvec3())
+                                                },
+                                            ) =>
+                                {
                                     orig
                                 }
                                 _ => exact.0.translation + delta,
                             };
-                        }
-                    }
-                    let mut global_only_query = query_including_disabled::<
-                        Entity,
-                        (With<GlobalTransform>, Without<Transform>),
-                    >(world);
-                    let global_only: Vec<_> = global_only_query
-                        .iter(world)
-                        .filter(|&id| SpatialRoots::contains_in(world, id))
-                        .collect();
-                    for id in global_only {
-                        if let Some(mut global) = world.get_mut::<GlobalTransform>(id) {
-                            let mut affine = global.affine();
-                            affine.translation =
-                                (global.translation().as_dvec3() + delta).as_vec3().into();
-                            *global = GlobalTransform::from_affine(affine);
                         }
                     }
                     world.insert_resource(saved);
@@ -547,4 +595,41 @@ fn rollback_across_rebase_restores_both_translation_representations() {
         restored.local_to_world_f64(world.get::<GlobalTransform>(root).unwrap().translation()),
         offset.local_to_world_f64(before.translation())
     );
+}
+
+#[test]
+fn rollback_replays_rounding_and_respects_already_restored_roots() {
+    use crate::spatial::SpatialPlugin;
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    app.register_resource_checkpoint::<WorldOriginOffset3d>()
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform::from_xyz(16_777_216., 0., 0.)))
+        .id();
+    let original = Transform::from_xyz(0.125, 0., 0.);
+    let exact = SpatialAffineOverride(crate::spatial::double_trs(original));
+    let roots = [(); 2].map(|_| world.spawn((original, exact)).id());
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(anchor)
+        .unwrap()
+        .translation
+        .x = -16_773_120.;
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.resource::<WorldOriginOffset3d>().generation, 2);
+    assert_eq!(
+        world.get::<Transform>(roots[0]).unwrap().translation.x,
+        -4096.
+    );
+    world.entity_mut(roots[1]).insert((original, exact));
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    for root in roots {
+        assert_eq!(app.world().get::<Transform>(root), Some(&original));
+        assert_eq!(app.world().get::<SpatialAffineOverride>(root), Some(&exact));
+    }
 }

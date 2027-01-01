@@ -1027,3 +1027,21 @@ fn checked_pose_honors_exact_root_affine_and_rejects_unrepresentable_coordinates
         );
     }
 }
+
+#[test]
+fn relay_without_transform_ignores_stale_affine_override() {
+    let mut world = World::new();
+    let relay = world
+        .spawn(SpatialAffineOverride(
+            Affine3A::from_translation(Vec3::X).as_daffine3(),
+        ))
+        .id();
+    world.entity_mut(relay).remove::<Transform>();
+    let child = world
+        .spawn((nara_ecs::ChildOf(relay), Transform::IDENTITY))
+        .id();
+    assert_eq!(
+        extract_local_origin_pose(&world, child).unwrap().0,
+        Transform::IDENTITY
+    );
+}

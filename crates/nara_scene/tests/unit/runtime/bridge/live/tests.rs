@@ -1895,3 +1895,43 @@ fn field_version_exhaustion_never_reopens_a_zero_version_fence() {
     }
     assert!(world.resource::<FieldVersions>().by_target.is_empty());
 }
+
+#[test]
+fn zero_receipt_windows_still_bound_caller_watermarks() {
+    for limits in [
+        LiveReceiptLimits {
+            window_capacity: 0,
+            ..Default::default()
+        },
+        LiveReceiptLimits {
+            byte_budget: 1,
+            ..Default::default()
+        },
+    ] {
+        let mut fixture = Fixture::new(limits);
+        let mut live = fixture
+            .app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<LiveSession>();
+        for op_id in 1..=10 {
+            live.record_receipt(
+                0,
+                ReliableWriteReceipt {
+                    key: OperationKey {
+                        session_epoch: 72,
+                        caller_id: 2,
+                        op_id,
+                        request_digest: [0; 32],
+                    },
+                    stamp: fixture.stamp,
+                    committed_prefix: 0,
+                    failed_op: None,
+                    unattempted_suffix: 0,
+                },
+            );
+        }
+        assert!(live.receipts.is_empty());
+        assert_eq!(live.callers, [(2, 10)]);
+    }
+}

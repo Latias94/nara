@@ -472,6 +472,7 @@ fn lod1_stagger_invalidates_on_agent_swap_clip_change_and_policy_change() {
     // Policy active-bone change invalidates staggered history.
     policy.lod1_active_bones = 12;
     eval.set_policy(policy).unwrap();
+    assert_eq!(eval.prev_agent_count, 0);
     let out4 = eval.evaluate(&stable, &[Vec3::ZERO]).unwrap();
     assert_eq!(out4.staggered_reused_count, 0);
 

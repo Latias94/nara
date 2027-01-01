@@ -60,7 +60,7 @@ pub use source::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
 pub use state_machine::StateMachineBuilder;
 
 #[cfg(feature = "runtime")]
-pub(super) use playback::advance;
+pub(super) use playback::{advance, rebase_graphs};
 #[cfg(feature = "runtime")]
 pub(super) use root_motion::publish_fixed_root_motion;
 

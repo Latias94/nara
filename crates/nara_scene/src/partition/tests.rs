@@ -1612,3 +1612,31 @@ fn stationary_failed_activation_loses_critical_speculative_pin() {
     );
     assert_eq!(state.residency_stats().evicted_partitions, 1);
 }
+
+#[test]
+fn invalid_boxes_never_match_streaming_sources() {
+    use crate::spatial::Aabb3d;
+    let sources = [Source {
+        entity: Entity::PLACEHOLDER,
+        exempt: false,
+        position: [0.; 3],
+        radius: 1.,
+    }];
+    let overlaps = |min, max| {
+        Aabb3d::new(min, max).is_some_and(|bounds| {
+            let volume = StreamingVolume3d {
+                shape: StreamingVolumeShape3d::Box { bounds },
+                ..Default::default()
+            };
+            overlaps_volume(&sources, &volume, &GlobalTransform::default(), [0.; 3], 10.)
+        })
+    };
+    assert!(overlaps(Vec3::ZERO, Vec3::ONE));
+    for (min, max) in [
+        (Vec3::NAN, Vec3::ONE),
+        (Vec3::ZERO, Vec3::splat(f32::INFINITY)),
+        (Vec3::X * 2., Vec3::ONE),
+    ] {
+        assert!(!overlaps(min, max));
+    }
+}

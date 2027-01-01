@@ -625,9 +625,7 @@ fn evaluate_list_patch(
         let key_member = descriptor.key.name.as_str();
         let current = index_keyed_list(&new_list, key_member).unwrap_or_default();
         emit_patch_conflicts_with_reason(
-            entity,
-            &component,
-            path.field(),
+            (entity, &component, path.field()),
             key_member,
             item,
             &current,

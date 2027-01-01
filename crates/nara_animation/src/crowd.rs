@@ -406,9 +406,7 @@ impl SkinnedCrowdEvaluator {
             invalidate_stagger = true;
         }
         if invalidate_stagger {
-            self.prev_agent_meta.clear();
-            self.workers.clear();
-            self.prev_agent_palettes = Vec::new();
+            self.clear_history();
         }
         self.policy = policy;
         self.evict_shared_cache();
@@ -418,10 +416,15 @@ impl SkinnedCrowdEvaluator {
     /// Clears all staggered-update history and cached LOD2 palettes.
     pub fn reset(&mut self) {
         self.shared_cache.clear();
+        self.clear_history();
+        self.tick = 0;
+    }
+
+    fn clear_history(&mut self) {
+        self.workers.clear();
         self.prev_agent_count = 0;
         self.prev_agent_meta.clear();
         self.prev_agent_palettes = Vec::new();
-        self.tick = 0;
     }
 
     /// Returns the number of currently resident LOD2 shared palette cache entries.

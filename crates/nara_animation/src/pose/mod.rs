@@ -187,7 +187,8 @@ fn install(app: &mut App) -> Result<(), PluginError> {
 }
 
 pub(crate) fn rebase_ik(world: &mut World) {
-    let delta = world.resource::<WorldOriginRebaseEvent>().delta;
+    let event = *world.resource::<WorldOriginRebaseEvent>();
+    let delta = event.delta;
     let adjust = |target: &mut Vec3, bound: bool, pole: &mut Option<IkPole3d>| {
         if !bound {
             *target -= delta;
@@ -253,7 +254,7 @@ pub(crate) fn rebase_ik(world: &mut World) {
     }
     world.try_resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         for (&entity, saved) in &mut state.translations {
-            if world.get::<ChildOf>(entity).is_none() && !is_origin_exempt(world, entity) {
+            if let Some(delta) = event.local_delta(world, entity) {
                 saved.base -= delta;
                 saved.output -= delta;
             }

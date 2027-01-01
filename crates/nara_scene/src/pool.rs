@@ -50,6 +50,7 @@ struct Membership {
 struct PooledEntity {
     owner: Arc<Membership>,
     idle: bool,
+    disabled_children: Vec<Entity>,
 }
 
 impl PooledEntity {
@@ -87,6 +88,7 @@ impl Bucket {
         let marker = PooledEntity {
             owner: self.owner.clone(),
             idle,
+            disabled_children: Vec::new(),
         };
         marker.counter().fetch_add(1, Ordering::Relaxed);
         world.entity_mut(entity).insert(marker);
@@ -103,6 +105,38 @@ impl Bucket {
         }
     }
 
+    fn park(&mut self, world: &mut World, entity: Entity) {
+        world.entity_mut(entity).insert(Disabled);
+        let mut pending = world
+            .get::<Children>(entity)
+            .map(|c| c.to_vec())
+            .unwrap_or_default();
+        let mut visited = nara_ecs::bevy_ecs::entity::EntityHashSet::default();
+        let mut disabled = Vec::new();
+        while let Some(node) = pending.pop() {
+            // Independently pooled subtrees have their own enable/disable lifecycle.
+            if !visited.insert(node) || world.get::<PooledEntity>(node).is_some() {
+                continue;
+            }
+            if let Some(children) = world.get::<Children>(node) {
+                pending.extend_from_slice(children);
+            }
+            if let Ok(mut child) = world.get_entity_mut(node)
+                && !child.contains::<Disabled>()
+            {
+                child.insert(Disabled);
+                disabled.push(node);
+            }
+        }
+        if let Some(mut tag) = world.get_mut::<PooledEntity>(entity)
+            && tag.idle
+            && Arc::ptr_eq(&tag.owner, &self.owner)
+        {
+            tag.disabled_children = disabled;
+            self.idle.push(entity);
+        }
+    }
+
     fn pop(&mut self, world: &mut World) -> Option<Entity> {
         while let Some(entity) = self.idle.pop() {
             if let Some(mut tag) = world.get_mut::<PooledEntity>(entity)
@@ -110,6 +144,11 @@ impl Bucket {
                 && Arc::ptr_eq(&tag.owner, &self.owner)
             {
                 tag.set_idle(false);
+                for child in std::mem::take(&mut tag.disabled_children) {
+                    if let Ok(mut entity) = world.get_entity_mut(child) {
+                        entity.remove::<Disabled>();
+                    }
+                }
                 return Some(entity);
             }
         }
@@ -129,7 +168,7 @@ fn idle_limit(level: MemoryPressureLevel, configured: usize, live: usize) -> usi
     match level {
         MemoryPressureLevel::Nominal => configured,
         MemoryPressureLevel::Elevated => match configured {
-            usize::MAX => live / 2,
+            usize::MAX => (live / 2).max(1),
             finite => finite / 2,
         },
         MemoryPressureLevel::Critical => 0,
@@ -157,7 +196,7 @@ fn evict(world: &mut World, entity: Entity) -> bool {
 
 impl EntityPool {
     /// Elevated halves finite limits and snapshots half the live idle inventory
-    /// for unlimited pools on entry. Critical releases all idle storage.
+    /// for unlimited pools on entry, keeping at least one reusable slot. Critical releases all idle storage.
     pub fn trim_for_pressure(&mut self, world: &mut World, level: MemoryPressureLevel) {
         for bucket in self.buckets.values_mut() {
             bucket.compact(world);
@@ -219,8 +258,7 @@ impl EntityPool {
         for _ in 0..count {
             let entity = factory(world);
             bucket.tag(world, entity, true);
-            world.entity_mut(entity).insert(Disabled);
-            bucket.idle.push(entity);
+            bucket.park(world, entity);
         }
         count
     }
@@ -269,10 +307,12 @@ impl EntityPool {
         let Some(mut tag) = world.get_mut::<PooledEntity>(entity) else {
             return true;
         };
+        if tag.idle || !Arc::ptr_eq(&tag.owner, &bucket.owner) {
+            return false;
+        }
         if bucket.idle.len() < bucket.limit {
             tag.set_idle(true);
-            world.entity_mut(entity).insert(Disabled);
-            bucket.idle.push(entity);
+            bucket.park(world, entity);
         } else if evict(world, entity) {
             bucket.totals.total_evictions += 1;
         }
