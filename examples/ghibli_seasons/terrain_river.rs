@@ -95,10 +95,74 @@ fn valley(tier: RenderQualityTier) -> DemoResult<Terrain3d> {
     terrain.settings.slope_layer = Some(4);
     terrain.settings.slope_start = 0.32;
     terrain.settings.slope_end = 0.61;
+    terrain.settings.steep_triplanar_start = 0.26;
+    terrain.settings.steep_triplanar_end = 0.56;
+    terrain.settings.macro_uv_scale = 0.008;
+    terrain.settings.macro_blend_strength = 0.22;
+    terrain.settings.far_shadow_steps = 16;
+    terrain.settings.far_shadow_max_distance = 600.0;
     terrain.settings.lod_rings = 5;
     terrain.settings.ring_grid_resolution = tier.terrain_ring_resolution();
     terrain.settings.skirt_depth = 0.0;
     Ok(terrain)
+}
+
+fn vista_height(x: f32, z: f32) -> f32 {
+    let rim = x.abs().max(z.abs()) - VALLEY_SIZE_M * 0.5;
+    let base = terrain_height(x, z);
+    if rim <= 0.0 {
+        // Tuck the overlap under the valley, meeting it exactly at the perimeter.
+        return base - 12.0 * smoothstep(0.0, 30.0, -rim);
+    }
+
+    // Offset the two crests independently so distant summits show through the nearer passes.
+    let radius = x.hypot(z);
+    let ridge = |center: f32, width: f32| (-((radius - center) / width).powi(2)).exp();
+    let near = ridge(970.0 + 85.0 * (0.008 * x + 0.005 * z).sin(), 175.0);
+    let far = ridge(1_460.0 + 110.0 * (0.006 * x - 0.009 * z).cos(), 235.0);
+    let foothills = 167.0 + 64.0 * (0.014 * x - 0.007 * z).sin();
+    // Frame a high summit in the gap between the cherry and the mill's cedar stand.
+    let peaks = 355.0 - 115.0 * (0.009 * x + 0.012 * z).cos();
+    let folds =
+        1.0 - 0.28 * (0.023 * x - 0.017 * z).sin().abs() + 0.11 * (0.035 * x + 0.026 * z).cos();
+    let fade = smoothstep(0.0, 230.0, rim) * (1.0 - smoothstep(1_600.0, 1_800.0, radius));
+    base + fade * folds * (near * foothills + far * peaks)
+}
+
+fn mountain_vista(valley: &Terrain3d) -> DemoResult<Terrain3d> {
+    // 30 m cells put all four valley edges on grid lines in the finest ring.
+    const N: usize = 121;
+    let size = Vec2::splat(VALLEY_SIZE_M * 3.0);
+    let field = Heightfield3dAsset::from_fn(N, N, size, 1.0, vista_height)?;
+    let weights: Vec<_> = field
+        .heights()
+        .iter()
+        .map(|&h| {
+            let forest = (255.0 * (1.0 - smoothstep(95.0, 215.0, h))) as u8;
+            let snow = (255.0 * smoothstep(265.0, 375.0, h)) as u8;
+            [forest, 255 - forest - snow, snow, 0]
+        })
+        .collect();
+    let mut vista = Terrain3d::new(field.with_splat_weights(weights)?);
+    let settings = &mut vista.settings;
+    // Share the valley's forest, stone and snow textures. Steep faces expose bare rock.
+    settings.layers = [5, 4, 7].map(|i| valley.settings.layers[i].clone()).into();
+    settings.slope_layer = Some(1);
+    settings.is_vista = true;
+    let inset = f64::from(VALLEY_SIZE_M * 0.5 - 12.0);
+    settings.vista_cutout_rect = Some(WorldRectXz3d {
+        min_x: -inset,
+        max_x: inset,
+        min_z: -inset,
+        max_z: inset,
+    });
+    settings.lod_rings = 4;
+    settings.ring_grid_resolution = 64;
+    settings.cast_shadows = false;
+    settings.far_shadow_steps = 12;
+    settings.far_shadow_max_distance = 1_500.0;
+    settings.validate()?;
+    Ok(vista)
 }
 
 fn river() -> River3d {
@@ -151,7 +215,9 @@ pub fn spawn_terrain_and_river(
 ) -> DemoResult<()> {
     let quality = *world.resource::<crate::ShowcaseQuality>();
     let land = valley(quality.tier)?;
+    let vista = mountain_vista(&land)?;
     let terrain = world.spawn(land).id();
+    world.spawn(vista);
     let ribbon = river();
     // Seed queries before the first fixed tick. World3dSimulationPlugin subsequently owns
     // field rebuilds, WaterPhase3d advection and flow attenuation from temperature and frost.

@@ -615,6 +615,13 @@ fn volume_fog(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricFo
         temporal_blend: 0.74,
         grid_dimensions: FogGridDimensions(grid),
         sky_coupling: 0.21,
+        aerial_perspective: AerialPerspectiveSettings3d {
+            enabled: true,
+            horizon_blend_start: 0.0,
+            horizon_blend_end: 0.14,
+            horizon_blend_strength: 0.82,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
