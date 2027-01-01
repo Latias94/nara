@@ -2,7 +2,7 @@
 use crate::{
     ActionContext, ActionId, ActionMaps, ActionState, ActionValue, ActionValueKind,
     InputConsumptionOwner, InputEdge, InputEdgeKind, InputFrame, InputSeatId, InputWindowId,
-    TouchPhase, control::ControlLoss,
+    RadialDeadZone, TouchPhase, axis::Motion, control::ControlLoss,
 };
 use nara_core::Vec2;
 use nara_ecs::{Res, ResMut, Resource};
@@ -69,16 +69,16 @@ impl VirtualStick {
         if !self.radius.is_finite() || self.radius <= 0. || !(0.0..1.0).contains(&self.deadzone) {
             return Err(VirtualControlError::InvalidStick);
         }
-        let v = (position - anchor) / self.radius;
-        let m = v.length();
-        if !m.is_finite() {
+        if !position.is_finite() || !anchor.is_finite() {
             return Err(VirtualControlError::InvalidGeometry);
         }
-        Ok(if m <= self.deadzone {
-            Vec2::ZERO
-        } else {
-            v / m * ((m - self.deadzone) / (1. - self.deadzone)).clamp(0., 1.)
-        })
+        let delta = Motion::between(position, anchor);
+        let radius = f64::from(self.radius);
+        let zone = RadialDeadZone {
+            inner: self.deadzone,
+            ..RadialDeadZone::NONE
+        };
+        Ok(zone.apply_f64(delta.x / radius, delta.y / radius))
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -144,9 +144,13 @@ pub(crate) struct VirtualSample {
     pub touch: TouchKey,
     pub action: ActionId,
     pub context: ActionContext,
-    pub value: ActionValue,
-    pub relative: bool,
+    pub value: VirtualValue,
     pub cancelled: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VirtualValue {
+    Held(ActionValue),
+    Look(Motion),
 }
 #[derive(Clone, Copy, Debug)]
 struct Contact {
@@ -393,31 +397,28 @@ impl VirtualControls {
                 };
                 let cancelled = captured || phase == TouchPhase::Cancelled || !position.is_finite();
                 release |= cancelled;
-                let relative = matches!(c.kind, VirtualControlKind::Look(_));
                 let value = match c.kind {
                     VirtualControlKind::Stick(s) => {
                         let anchor = match s.mode {
                             StickAnchorMode::Fixed => c.region.min * 0.5 + c.region.max * 0.5,
                             StickAnchorMode::Floating => contact.anchor,
                         };
-                        ActionValue::axis2d(if release {
+                        VirtualValue::Held(ActionValue::axis2d(if release {
                             Vec2::ZERO
                         } else {
                             s.sample(position, anchor).unwrap_or_default()
-                        })
+                        }))
                     }
                     VirtualControlKind::Button(b) => {
                         release |= b.cancel_on_exit && !c.region.contains(position);
-                        ActionValue::Button(!release)
+                        VirtualValue::Held(ActionValue::Button(!release))
                     }
-                    VirtualControlKind::Look(l) => {
-                        let delta = (position - contact.last) * l.sensitivity;
-                        ActionValue::Axis2d(if cancelled || !delta.is_finite() {
-                            Vec2::ZERO
-                        } else {
-                            delta
-                        })
-                    }
+                    VirtualControlKind::Look(l) => VirtualValue::Look(if cancelled {
+                        Motion::ZERO
+                    } else {
+                        Motion::between(position, contact.last)
+                            .scaled(l.sensitivity.to_array().map(f64::from))
+                    }),
                 };
                 contact.last = position;
                 frame.virtual_samples.insert(
@@ -429,7 +430,6 @@ impl VirtualControls {
                         action: c.action.clone(),
                         context: c.context.clone(),
                         value,
-                        relative,
                         cancelled,
                     },
                 );

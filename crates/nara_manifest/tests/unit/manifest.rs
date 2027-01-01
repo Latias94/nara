@@ -212,6 +212,19 @@ fn window_title_can_round_trip_through_json_as_null() {
     assert!(serde_json::from_str::<ProjectWindow>(r#"{"title":" "}"#).is_err());
 }
 
+#[test]
+fn web_boot_module_rejects_url_delimiters() {
+    for path in [
+        "./scripts/boot.js?v=1",
+        "./boot.js#main",
+        "./boot%20file.js",
+    ] {
+        let error =
+            toml::from_str::<ProjectDelivery>(&format!("web_boot_module = '{path}'")).unwrap_err();
+        assert!(error.to_string().contains("portable relative module path"));
+    }
+}
+
 fn delivery_profiles() -> [ProjectDelivery; 2] {
     [
         ProjectDelivery::default(),

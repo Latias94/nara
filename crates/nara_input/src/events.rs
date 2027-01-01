@@ -187,7 +187,7 @@ pub enum InputEdgeKind {
 pub struct InputFrame {
     pub(crate) edges: Vec<InputEdge>,
     pub(crate) consumed: Vec<bool>,
-    pub(crate) pointer_deltas: Vec<(usize, Vec2)>,
+    pub(crate) pointer_deltas: Vec<(usize, crate::axis::Motion)>,
     pub(crate) projected: bool,
     pub(crate) captured: bool,
     pub(crate) owners: Vec<crate::InputConsumptionOwner>,
@@ -247,10 +247,12 @@ impl InputFrame {
         self.consumed.get(index).copied().unwrap_or(false)
     }
 
-    pub(crate) fn pointer_delta(&self, index: usize) -> Vec2 {
+    pub(crate) fn pointer_delta(&self, index: usize) -> crate::axis::Motion {
         self.pointer_deltas
             .binary_search_by_key(&index, |&(edge, _)| edge)
-            .map_or(Vec2::ZERO, |slot| self.pointer_deltas[slot].1)
+            .map_or(crate::axis::Motion::ZERO, |slot| {
+                self.pointer_deltas[slot].1
+            })
     }
 
     pub(crate) fn clear(&mut self) {

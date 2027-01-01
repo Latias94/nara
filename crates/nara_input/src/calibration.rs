@@ -236,7 +236,9 @@ impl PointerCalibration {
         if !raw_delta.is_finite() || self.validate().is_err() {
             return Vec2::ZERO;
         }
-        scale_delta(raw_delta, self.gain(raw_delta, dt_secs))
+        crate::axis::Motion::from(raw_delta)
+            .scaled(self.gain(raw_delta, dt_secs))
+            .finite()
     }
 
     fn gain(&self, motion: Vec2, dt_secs: f32) -> [f64; 2] {
@@ -251,14 +253,6 @@ impl PointerCalibration {
             multiplier * f64::from(inverted(self.sensitivity.y, self.invert_y)),
         ]
     }
-}
-
-fn scale_delta(delta: Vec2, gain: [f64; 2]) -> Vec2 {
-    let limit = f64::from(f32::MAX);
-    Vec2::new(
-        (f64::from(delta.x) * gain[0]).clamp(-limit, limit) as f32,
-        (f64::from(delta.y) * gain[1]).clamp(-limit, limit) as f32,
-    )
 }
 
 /// All device calibration settings in the version-1 format.

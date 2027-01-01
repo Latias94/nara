@@ -70,7 +70,7 @@ pub struct RuntimeTelemetry {
     /// Spans dropped during the most recently finished frame.
     pub overflow_count: u64,
     #[cfg(feature = "profiling")]
-    overflow_start: u64,
+    overflow_start: Option<u64>,
     display_ring: VecDeque<((u64, u64), FrameKey)>,
     pub names: BTreeMap<u32, String>,
     pub gpu_details: VecDeque<GpuPassTree>,
@@ -106,7 +106,7 @@ impl Default for RuntimeTelemetry {
             spans: Vec::new(),
             overflow_count: 0,
             #[cfg(feature = "profiling")]
-            overflow_start: 0,
+            overflow_start: None,
             display_ring: VecDeque::with_capacity(TELEMETRY_HISTORY_CAP),
             names: BTreeMap::new(),
             gpu_details: VecDeque::new(),
@@ -326,7 +326,7 @@ impl RuntimeTelemetry {
         t.current_step = 0;
         #[cfg(feature = "profiling")]
         {
-            t.overflow_start = t.pool.overflow_count();
+            t.overflow_start = Some(t.pool.overflow_count());
         }
         if t.history.len() >= TELEMETRY_HISTORY_CAP
             && let Some(old) = t.history.samples.pop_front()
@@ -367,7 +367,10 @@ impl RuntimeTelemetry {
 
         #[cfg(feature = "profiling")]
         {
-            t.overflow_count = t.pool.overflow_count().saturating_sub(t.overflow_start);
+            let Some(start) = t.overflow_start.take() else {
+                return;
+            };
+            t.overflow_count = t.pool.overflow_count().saturating_sub(start);
             t.spans.clear();
             let pool = t.pool.clone();
             pool.drain(|s| {
@@ -472,8 +475,14 @@ impl Invocation {
     }
     pub fn publish(&self, world: &mut World) -> Option<SpanGuard<'_>> {
         let mut binding = self.pool.write().unwrap_or_else(|e| e.into_inner());
-        let Some(mut t) = world.get_resource_mut::<RuntimeTelemetry>() else {
+        let mut telemetry = world.get_resource_mut::<RuntimeTelemetry>();
+        // The public frame key remains available after finish for capture and display.
+        let Some((t, sequence)) = telemetry.as_deref_mut().and_then(|t| {
+            let sequence = t.frame.as_ref()?.sequence;
+            t.overflow_start.map(|_| (t, sequence))
+        }) else {
             *binding = None;
+            self.parent.store(0, Release);
             return None;
         };
         let changed = binding.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &t.pool));
@@ -491,7 +500,7 @@ impl Invocation {
             }
         }
         self.context.store(t.current_step, Relaxed);
-        self.frame.store(t.frame?.sequence, Release);
+        self.frame.store(sequence, Release);
         let guard = self.begin(*self.schedule.get()?, 0);
         self.parent
             .store(guard.as_ref().map_or(0, SpanGuard::span_id), Release);
@@ -761,6 +770,30 @@ mod regression {
             .verdict,
             BudgetVerdict::InsufficientEvidence
         );
+    }
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn off_frame_invocation_detaches_the_previous_schedule() {
+        let mut world = World::new();
+        world.init_resource::<RuntimeTelemetry>();
+        let invocation = Invocation::default();
+        invocation.schedule("schedule".into());
+        let worker = invocation.intern("worker".into());
+        RuntimeTelemetry::open(&mut world);
+        drop(invocation.publish(&mut world).unwrap());
+        RuntimeTelemetry::finish(&mut world, Instant::now());
+        for reset in [false, true] {
+            if reset {
+                world.insert_resource(RuntimeTelemetry::default());
+            }
+            assert!(invocation.publish(&mut world).is_none());
+            assert_eq!(invocation.parent.load(Acquire), 0);
+            assert!(invocation.begin(worker, 1).is_none());
+            world
+                .resource::<RuntimeTelemetry>()
+                .pool
+                .drain(|_| panic!("off-frame span"));
+        }
     }
     #[cfg(feature = "profiling")]
     #[test]

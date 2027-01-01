@@ -149,6 +149,9 @@ impl FrameTime {
         let mut real = *get::<RealTime>(world)?;
         if !sampled {
             real = real.advance(real_delta)?;
+        } else if exact_step.is_some() && real.elapsed < real.delta {
+            // A clock replaced by TaskUpdate must still support unwinding the first step.
+            return Err(FixedTimeError::InvalidExactFrameClocks.into());
         }
         let mut virtual_time = get::<VirtualTime>(world)?.advance(virtual_delta)?;
         // Validate the whole batch above, but only publish the first step for intent.
@@ -255,7 +258,7 @@ impl FrameTime {
         world: &mut World,
     ) -> Result<RuntimeFrameStatus, TimeFrameError> {
         if self.exact_step.is_some() && self.fixed.steps_this_frame() == 0 {
-            self.real.elapsed -= self.real.delta;
+            self.real.elapsed = self.real.elapsed.saturating_sub(self.real.delta);
             self.virtual_time.elapsed -= self.virtual_time.delta;
             self.real.delta = Duration::ZERO;
             self.virtual_time.delta = Duration::ZERO;
@@ -358,5 +361,28 @@ mod tests {
             ),
             (2, step * 2, Duration::from_millis(5))
         );
+    }
+
+    #[test]
+    fn exact_frame_rejects_a_service_clock_that_cannot_unwind() {
+        let mut app = crate::App::new();
+        let world = app.world_mut().unwrap();
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let drive = FrameDrive::Exact {
+            step,
+            count: NonZeroU32::MIN,
+        };
+        let mut time = FrameTime::plan(world, step, drive).unwrap();
+        time.sample_services(world).unwrap();
+        world.resource_mut::<RealTime>().elapsed = Duration::ZERO;
+        assert!(matches!(
+            FrameTime::plan_sample(world, step, drive, true),
+            Err(TimeFrameError::Fixed(
+                FixedTimeError::InvalidExactFrameClocks
+            ))
+        ));
+        time.settle(world).unwrap();
+        let real = world.resource::<RealTime>();
+        assert_eq!((real.elapsed, real.delta), (Duration::ZERO, Duration::ZERO));
     }
 }

@@ -4,6 +4,58 @@ use std::{error::Error, fmt};
 
 use nara_core::Vec2;
 
+/// Unbounded motion stays wide until a public sample or normalized action is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Motion {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Motion {
+    pub const ZERO: Self = Self { x: 0., y: 0. };
+
+    pub fn between(position: Vec2, origin: Vec2) -> Self {
+        let d = position.as_dvec2() - origin.as_dvec2();
+        Self { x: d.x, y: d.y }
+    }
+
+    pub fn scaled(self, [x, y]: [f64; 2]) -> Self {
+        Self {
+            x: self.x * x,
+            y: self.y * y,
+        }
+    }
+
+    pub fn finite(self) -> Vec2 {
+        let limit = f64::from(f32::MAX);
+        Vec2::new(
+            self.x.clamp(-limit, limit) as f32,
+            self.y.clamp(-limit, limit) as f32,
+        )
+    }
+}
+
+impl From<Vec2> for Motion {
+    fn from(value: Vec2) -> Self {
+        Self {
+            x: f64::from(value.x),
+            y: f64::from(value.y),
+        }
+    }
+}
+
+impl std::ops::AddAssign for Motion {
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+pub(crate) fn clamp_unit_f64(x: f64, y: f64) -> Vec2 {
+    let radius = x.hypot(y).max(1.0);
+    Vec2::new((x / radius) as f32, (y / radius) as f32)
+}
+
 pub(crate) const GAMEPAD_NEUTRAL: f32 = 0.15;
 
 /// A continuous circular dead zone and response curve for two-axis controls.
@@ -65,7 +117,22 @@ impl RadialDeadZone {
         sensitivity: f32,
         shape: impl FnOnce([f64; 2]) -> [f64; 2],
     ) -> Vec2 {
-        let [x, y] = value.to_array().map(f64::from);
+        self.shape_f64(value.to_array().map(f64::from), sensitivity, shape)
+    }
+
+    pub(crate) fn apply_f64(self, x: f64, y: f64) -> Vec2 {
+        if self == Self::NONE {
+            return clamp_unit_f64(x, y);
+        }
+        self.shape_f64([x, y], 1.0, std::convert::identity)
+    }
+
+    fn shape_f64(
+        self,
+        [x, y]: [f64; 2],
+        sensitivity: f32,
+        shape: impl FnOnce([f64; 2]) -> [f64; 2],
+    ) -> Vec2 {
         let radius = x.hypot(y);
         if radius <= f64::from(self.inner) {
             return Vec2::ZERO;
@@ -73,7 +140,7 @@ impl RadialDeadZone {
         let [dx, dy] = shape([x, y]);
         let unchanged = [dx, dy] == [x, y];
         if unchanged && self == Self::NONE && sensitivity == 1.0 && radius <= 1.0 {
-            return value;
+            return Vec2::new(x as f32, y as f32);
         }
         let length = if unchanged { radius } else { dx.hypot(dy) };
         if length == 0.0 {

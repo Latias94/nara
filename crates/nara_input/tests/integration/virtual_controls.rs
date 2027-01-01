@@ -12,6 +12,9 @@ fn stick(mode: StickAnchorMode) -> VirtualStick {
     }
 }
 fn fixture(mode: StickAnchorMode) -> App {
+    with_sensitivity(mode, 0.01)
+}
+fn with_sensitivity(mode: StickAnchorMode, sensitivity: f32) -> App {
     let mut app = App::new();
     app.add_plugin(InputPlugin).unwrap();
     let mut b = ActionMapBuilder::gameplay();
@@ -47,7 +50,7 @@ fn fixture(mode: StickAnchorMode) -> App {
         (
             "look",
             VirtualControlKind::Look(TouchLookRegion {
-                sensitivity: Vec2::splat(0.01),
+                sensitivity: Vec2::splat(sensitivity),
             }),
         ),
     ]
@@ -103,6 +106,45 @@ fn step(app: &mut App) -> &FixedActionState {
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     app.world().resource()
 }
+#[test]
+fn extreme_stick_geometry_preserves_direction() {
+    let stick = VirtualStick {
+        radius: 1e-20,
+        ..stick(StickAnchorMode::Fixed)
+    };
+    assert_eq!(
+        stick.sample(Vec2::new(1e20, 0.), Vec2::ZERO).unwrap(),
+        Vec2::X
+    );
+    let diagonal = stick
+        .sample(Vec2::splat(f32::MAX), Vec2::splat(-f32::MAX))
+        .unwrap();
+    assert!(diagonal.abs_diff_eq(Vec2::ONE.normalize(), 1e-6));
+    assert!(stick.sample(Vec2::NAN, Vec2::ZERO).is_err());
+}
+
+#[test]
+fn large_look_motion_matches_live_and_fixed_actions() {
+    for (gain, positions) in [
+        (1., &[1e20][..]),
+        (f32::MAX, &[311., 312.][..]),
+        (f32::MAX, &[312., 311.][..]),
+    ] {
+        let mut app = with_sensitivity(StickAnchorMode::Fixed, gain);
+        touch(&mut app, 1, Started, 310.);
+        for &x in positions {
+            touch(&mut app, 1, Moved, x);
+        }
+        let fixed = step(&mut app);
+        fixed.snapshot().validate().unwrap();
+        assert_eq!(fixed.axis_2d("look"), Vec2::X);
+        assert_eq!(
+            app.world().resource::<ActionState>().axis_2d("look"),
+            Vec2::X
+        );
+    }
+}
+
 #[test]
 fn deadzone_and_floating_clamp() {
     let s = stick(StickAnchorMode::Fixed);

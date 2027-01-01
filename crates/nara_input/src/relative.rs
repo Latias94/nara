@@ -5,6 +5,7 @@ use nara_core::Vec2;
 use crate::{
     InputBinding, InputEdgeKind, InputFrame, InputPointerId, InputSeatId, InputWindowId, MouseAxis,
     PointerState, TouchPhase,
+    axis::Motion,
     control::{Control, ControlLoss, Device},
 };
 
@@ -17,9 +18,9 @@ pub(crate) struct RelativeInput(BTreeMap<Pointer, Deltas>);
 
 #[derive(Debug, Default)]
 struct Deltas {
-    raw: Option<Vec2>,
+    raw: Option<Motion>,
     filtered: bool,
-    cursor: Vec2,
+    cursor: Motion,
 }
 
 impl RelativeInput {
@@ -34,18 +35,18 @@ impl RelativeInput {
         let consumed = frame.is_consumed(index);
         let deltas = |pointer| (edge.window, edge.seat, pointer);
         match edge.kind {
-            InputEdgeKind::MouseMotion { pointer, delta } => {
+            InputEdgeKind::MouseMotion { pointer, .. } => {
                 let entry = self.0.entry(deltas(pointer)).or_default();
-                let raw = entry.raw.get_or_insert(Vec2::ZERO);
+                let raw = entry.raw.get_or_insert(Motion::ZERO);
                 if consumed {
                     entry.filtered = true;
                 } else {
-                    *raw += delta;
+                    *raw += frame.pointer_delta(index);
                 }
             }
             InputEdgeKind::PointerMoved { pointer, .. } if !consumed => {
                 let delta = frame.pointer_delta(index);
-                if delta != Vec2::ZERO {
+                if delta != Motion::ZERO {
                     self.0.entry(deltas(pointer)).or_default().cursor += delta;
                 }
             }
@@ -78,8 +79,8 @@ impl Deltas {
     fn motion(&self, physical: Option<Vec2>) -> Vec2 {
         match (self.raw, physical) {
             (Some(_), Some(raw)) if !self.filtered => raw,
-            (Some(raw), _) => raw,
-            (None, _) => self.cursor,
+            (Some(raw), _) => raw.finite(),
+            (None, _) => self.cursor.finite(),
         }
     }
 }
@@ -99,13 +100,15 @@ pub(crate) fn event_controls(
     frame: &InputFrame,
     index: usize,
     motion: &RelativeInput,
-) -> impl Iterator<Item = (InputSeatId, Control, Vec2)> {
+) -> impl Iterator<Item = (InputSeatId, Control, Motion)> {
     let edge = &frame.edges()[index];
     let sample = if frame.is_consumed(index) {
         None
     } else {
         match edge.kind {
-            InputEdgeKind::MouseMotion { pointer, delta } => Some((pointer, delta, true)),
+            InputEdgeKind::MouseMotion { pointer, .. } => {
+                Some((pointer, frame.pointer_delta(index), true))
+            }
             InputEdgeKind::PointerMoved { pointer, .. }
                 if !motion.has_raw_motion((edge.window, edge.seat, pointer)) =>
             {
@@ -116,7 +119,7 @@ pub(crate) fn event_controls(
                 delta,
                 phase,
                 ..
-            } if phase != TouchPhase::Cancelled => Some((pointer, delta, false)),
+            } if phase != TouchPhase::Cancelled => Some((pointer, delta.into(), false)),
             _ => None,
         }
     };
@@ -126,7 +129,7 @@ pub(crate) fn event_controls(
             [MouseAxis::X, MouseAxis::Y]
                 .into_iter()
                 .filter_map(move |axis| {
-                    (delta != Vec2::ZERO && delta.is_finite()).then_some((
+                    (delta != Motion::ZERO).then_some((
                         edge.seat,
                         Control {
                             window: edge.window,
@@ -155,7 +158,7 @@ pub(crate) fn capture_binding(
         InputEdgeKind::PointerMoved { pointer, .. }
             if !raw.contains(&(edge.window, edge.seat, pointer)) =>
         {
-            (frame.pointer_delta(index), true)
+            (frame.pointer_delta(index).finite(), true)
         }
         InputEdgeKind::Wheel { delta, phase, .. } if phase != TouchPhase::Cancelled => {
             (delta, false)
