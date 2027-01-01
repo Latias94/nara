@@ -48,8 +48,11 @@ impl PresentationOwner {
 
     #[cfg(feature = "runtime")]
     pub(crate) fn next_sequence(&self) -> u64 {
+        // Sequence breaks ties within a frame. After MAX, only a newer frame
+        // or GPU epoch can advance the full key checked by consume.
         self.last
-            .map_or(1, |stamp| stamp.presentation_sequence.saturating_add(1))
+            .and_then(|stamp| stamp.presentation_sequence.checked_add(1))
+            .unwrap_or(1)
     }
 
     pub fn acquire(

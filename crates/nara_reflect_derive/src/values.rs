@@ -311,7 +311,7 @@ fn discriminant(variant: &syn::Variant) -> Result<LitInt> {
         "enum variant requires `#[schema(discriminant = ...)]`",
     )
 }
-/// Resolves field types against the derived type before emitting a local Postcard visitor.
+/// Resolves field types and skipped defaults against the derived type before emitting a local Postcard visitor.
 struct ReplaceSelf<'a>(&'a Ident);
 
 impl VisitMut for ReplaceSelf<'_> {
@@ -320,7 +320,9 @@ impl VisitMut for ReplaceSelf<'_> {
             && let Some(first) = path.segments.first_mut()
             && first.ident == "Self"
         {
+            let span = first.ident.span();
             first.ident = self.0.clone();
+            first.ident.set_span(span);
         }
         visit_mut::visit_path_mut(self, path);
     }

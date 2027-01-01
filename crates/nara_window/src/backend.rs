@@ -48,6 +48,7 @@ pub use types::{
 };
 
 struct PresentedGeometry {
+    permit: crate::PresentationPermit,
     stamp: WindowPresentationStamp,
     unavailable: Weak<AtomicBool>,
 }
@@ -186,13 +187,14 @@ struct BackendWindowRegistry {
     suspensions: usize,
     entries: BTreeMap<WindowId, BackendWindowEntry>,
     events: Vec<WindowEvent>,
+    snapshot_len: usize,
 }
 
 impl BackendWindowRegistry {
     fn current_presentation(
         &self,
         window_id: WindowId,
-    ) -> Option<(&BackendWindowEntry, WindowPresentationStamp)> {
+    ) -> Option<(&BackendWindowEntry, &PresentedGeometry)> {
         if self.suspensions != 0 {
             return None;
         }
@@ -205,7 +207,7 @@ impl BackendWindowRegistry {
                 .unavailable
                 .upgrade()
                 .is_some_and(|signal| !signal.load(Ordering::Acquire)))
-        .then_some((entry, presented.stamp))
+        .then_some((entry, presented))
     }
 }
 
@@ -223,9 +225,10 @@ pub struct BackendWindowHandles {
 
 impl fmt::Debug for BackendWindowHandles {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let targets = self.lock().entries.len();
         formatter
             .debug_struct("BackendWindowHandles")
-            .field("targets", &self.lock().entries.len())
+            .field("targets", &targets)
             .finish()
     }
 }
@@ -246,6 +249,7 @@ impl BackendWindowHandles {
                 entry.request_retirement();
             }
             registry.events.clear();
+            registry.snapshot_len = 0;
             self.registry.clear_poison();
             registry
         })
@@ -328,6 +332,12 @@ impl BackendWindowHandles {
         self.lock().entries.get(&id).map(|entry| entry.incarnation)
     }
 
+    pub(crate) fn native_state(&self, id: WindowId) -> Option<(crate::WindowGeneration, bool)> {
+        let registry = self.lock();
+        let entry = registry.entries.get(&id)?;
+        Some((entry.incarnation, entry.occluded))
+    }
+
     pub fn viewport_metrics(&self, id: WindowId) -> Option<crate::WindowViewportMetrics> {
         let registry = self.lock();
         let entry = registry.entries.get(&id)?;
@@ -355,7 +365,7 @@ impl BackendWindowHandles {
         let Some((entry, current)) = registry.current_presentation(stamp.surface.window) else {
             return Ok(false);
         };
-        if current != stamp || !entry.owner.was_consumed(permit) {
+        if current.stamp != stamp || current.permit != permit || !entry.owner.was_consumed(permit) {
             return Ok(false);
         }
         machine.confirm_native(permit, stamp)
@@ -364,7 +374,7 @@ impl BackendWindowHandles {
     pub fn current_presentation(&self, window_id: WindowId) -> Option<WindowPresentationStamp> {
         self.lock()
             .current_presentation(window_id)
-            .map(|(_, stamp)| stamp)
+            .map(|(_, presented)| presented.stamp)
     }
 
     fn publish_presented(
@@ -388,6 +398,7 @@ impl BackendWindowHandles {
             return false;
         }
         entry.presented = Some(PresentedGeometry {
+            permit: receipt.permit,
             stamp,
             unavailable: Arc::downgrade(unavailable),
         });

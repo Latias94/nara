@@ -14,6 +14,7 @@ pub(super) fn postcard_defaults(support: &TokenStream2) -> TokenStream2 {
 pub(super) fn postcard_methods(
     fields: &[PersistentField],
     skipped_decoders: &[TokenStream2],
+    component: &Ident,
     is_unit: bool,
     validator: Option<&Path>,
     support: &TokenStream2,
@@ -49,9 +50,15 @@ pub(super) fn postcard_methods(
         quote!(Self { #(#reads,)* #(#skipped_decoders,)* })
     };
     let write_checks = postcard_checks(fields, |ident| quote!(self.#ident), support);
-    let read_checks = postcard_checks(fields, |ident| quote!(component.#ident), support);
-    let validate_write = validator.map(|validate| quote!(#validate(self)?;));
-    let validate_read = validator.map(|validate| quote!(#validate(&component)?;));
+    let read_checks = postcard_checks(fields, |ident| quote!(#component.#ident), support);
+    // A validator can inspect skipped fields even inside nested SchemaValues.
+    // Validate the same defaulted view as decoding without requiring Clone.
+    let validate_write = validator.map(|_| {
+        quote! {
+            <Self as #support::Schema>::decode_postcard_with_limits(&bytes, _limits)?;
+        }
+    });
+    let validate_read = validator.map(|validate| quote!(#validate(&#component)?;));
     let mutable = (!fields.is_empty()).then(|| quote!(mut));
     let defaults = postcard_defaults(support);
     let budget = (!fields.is_empty())
@@ -61,17 +68,18 @@ pub(super) fn postcard_methods(
             #defaults
             fn encode_postcard_with_limits(&self, _limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u8>, #support::ComponentCodecError> {
                 #write_checks
+                let bytes = #support::encode_postcard_fields(&[#(#writes),*], _limits)?;
                 #validate_write
-                #support::encode_postcard_fields(&[#(#writes),*], _limits)
+                ::core::result::Result::Ok(bytes)
             }
 
             fn decode_postcard_with_limits(#mutable bytes: &[::core::primitive::u8], _limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                 #budget
-                let component = #constructed;
+                let #component = #constructed;
                 #support::finish_postcard(bytes)?;
                 #read_checks
                 #validate_read
-                ::core::result::Result::Ok(component)
+                ::core::result::Result::Ok(#component)
             }
 
             fn visit_postcard_references(

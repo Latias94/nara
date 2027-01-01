@@ -100,6 +100,15 @@ impl BackendWindowHandles {
             .entries
             .get_mut(&window_id)
             .ok_or(WindowTargetError::UnknownWindow { window_id })?;
+        Self::apply_metrics(entry, window_id, resolution, viewport)
+    }
+
+    fn apply_metrics(
+        entry: &mut BackendWindowEntry,
+        window_id: WindowId,
+        resolution: WindowResolution,
+        viewport: Option<crate::WindowViewportMetrics>,
+    ) -> Result<bool, WindowTargetError> {
         let mut metrics = viewport.unwrap_or_else(|| entry.viewport.with_resolution(resolution));
         metrics.geometry_revision = 0;
         metrics
@@ -117,6 +126,46 @@ impl BackendWindowHandles {
         entry.viewport = metrics;
         entry.presented = None;
         Ok(true)
+    }
+
+    // Publish geometry and enqueue its notification under the same registry
+    // lock as detach/reattach. Direct events bypass the queue.
+    pub(crate) fn apply_event(
+        &self,
+        event: &WindowEvent,
+        snapshot: Option<&mut crate::WindowEvents>,
+    ) -> Result<(), crate::runtime::WindowDriverEventError> {
+        let id = event.window_id();
+        let operations = match event {
+            WindowEvent::Resized { .. }
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Occluded { .. } => self.operations(id),
+            _ => None,
+        };
+        let _guard = operations.as_deref().map(lock_operations);
+        let mut registry = self.lock();
+        if snapshot.is_some() && registry.events.len() >= crate::runtime::MAX_PENDING_WINDOW_EVENTS
+        {
+            return Err(crate::runtime::WindowDriverEventError::CapacityExceeded);
+        }
+        if let Some(entry) = registry.entries.get_mut(&id) {
+            match *event {
+                WindowEvent::Resized { resolution, .. } => {
+                    Self::apply_metrics(entry, id, resolution, None)?;
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    let resolution = entry.viewport.resolution.with_scale_factor(scale_factor);
+                    Self::apply_metrics(entry, id, resolution, None)?;
+                }
+                WindowEvent::Occluded { occluded, .. } => entry.set_occluded(occluded),
+                _ => {}
+            }
+        }
+        if let Some(snapshot) = snapshot {
+            registry.events.push(event.clone());
+            registry.publish_snapshot(snapshot);
+        }
+        Ok(())
     }
 
     pub fn set_occluded(&self, window_id: WindowId, occluded: bool) {
@@ -221,9 +270,23 @@ impl BackendWindowHandles {
         Ok(WindowTargetTransition::Applied)
     }
 
+    pub(crate) fn take_pending_events(
+        &self,
+        snapshot: &mut crate::WindowEvents,
+        pending: &mut Vec<WindowEvent>,
+    ) {
+        let mut registry = self.lock();
+        registry.publish_snapshot(snapshot);
+        // Recycle the previous frame's buffer without holding the lock during ECS writes.
+        std::mem::swap(&mut registry.events, pending);
+        registry.snapshot_len = 0;
+    }
+
     /// Hosts without WindowPlugin can drain these notifications themselves.
     pub fn take_surface_events(&self) -> Vec<WindowEvent> {
-        std::mem::take(&mut self.lock().events)
+        let mut registry = self.lock();
+        registry.snapshot_len = 0;
+        std::mem::take(&mut registry.events)
     }
 
     /// Verify physical release, not just logical detachment. A suspended registry
@@ -257,5 +320,16 @@ impl BackendWindowHandles {
                 entry.detach_binding();
             }
         }
+    }
+}
+
+impl BackendWindowRegistry {
+    // Driver snapshots are visible immediately. First only appends the suffix
+    // of surface notifications produced since the last driver callback.
+    fn publish_snapshot(&mut self, snapshot: &mut crate::WindowEvents) {
+        snapshot
+            .events
+            .extend_from_slice(&self.events[self.snapshot_len..]);
+        self.snapshot_len = self.events.len();
     }
 }

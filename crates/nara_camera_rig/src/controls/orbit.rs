@@ -138,7 +138,15 @@ impl OrbitCameraState3d {
             .current
             .map_or(prior_goal, |pose| pose.distance)
             .clamp(min, max);
-        let distance = current + (goal - current) * damping_weight(settings.zoom_damping, seconds);
+        let w = f64::from(damping_weight(settings.zoom_damping, seconds));
+        let distance = if w <= 0.0 {
+            current
+        } else if w >= 1.0 {
+            goal
+        } else {
+            ((1.0 - w) * f64::from(current) + w * f64::from(goal)) as f32
+        }
+        .clamp(min, max);
 
         let look = controls.look * settings.orbit_sensitivity;
         let target_yaw = if look.x.is_finite() {
@@ -226,4 +234,30 @@ fn rejected_targets_are_atomic_and_large_finite_angles_wrap_before_addition() {
         .advance(&settings, (target, Vec3::ZERO), input, 1.)
         .unwrap();
     assert!(shot.rotation.is_finite() && shot.offset.is_finite());
+}
+
+#[test]
+fn instant_zoom_reaches_the_minimum_across_eight_orders_of_magnitude() {
+    let settings = OrbitCamera3d {
+        distance: 1e8,
+        min_distance: 0.5,
+        max_distance: 1e8,
+        zoom_sensitivity: 1.,
+        zoom_damping: 0.,
+        ..Default::default()
+    };
+    let mut state = OrbitCameraState3d::default();
+    let shot = state
+        .advance(
+            &settings,
+            (Entity::PLACEHOLDER, Vec3::ZERO),
+            RigControls {
+                wheel: 100.,
+                ..Default::default()
+            },
+            1.,
+        )
+        .unwrap();
+    assert_eq!(state.current.unwrap().distance, 0.5);
+    assert_eq!(shot.offset, Vec3::Z * 0.5);
 }

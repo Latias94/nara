@@ -157,6 +157,7 @@ pub(crate) fn publish_weights(
 ) {
     let Some(frame) = frame else {
         out.begin(0);
+        out.finish();
         observers.0.clear();
         return;
     };
@@ -181,14 +182,14 @@ pub(crate) fn publish_weights(
                 exempt: roots.is_exempt(entity),
             }
         });
-        let mut weights = Vec::new();
+        let weights = out.buffer(id, observer);
         if let VolumeObserver::Eye { position, exempt } = observer
             && position.is_finite()
         {
             weights.extend(scratch.iter().filter_map(|c| c.sample(position, exempt)));
         }
-        out.insert(id, observer, weights);
     }
+    out.finish();
     observers.0.clear();
 }
 

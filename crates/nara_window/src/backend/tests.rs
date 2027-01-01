@@ -186,7 +186,8 @@ fn invalid_logical_extent_cannot_commit_a_provider_or_events() {
 #[test]
 fn suspension_fences_handoff_before_waiting_for_operation_lock() {
     let id = WindowId::PRIMARY;
-    let handles = BackendWindowHandles::default();
+    let mut authority = NativeSurfaceAuthority::default();
+    let handles = authority.handles().clone();
     handles
         .insert(id, crate::runtime::tests::provider())
         .unwrap();
@@ -208,11 +209,36 @@ fn suspension_fences_handoff_before_waiting_for_operation_lock() {
         ..stamp
     };
     assert!(lease.admits_presentation(next));
-    // The runner has closed admission and is waiting for this operation to finish.
-    handles.lock().suspensions = 1;
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        authority.suspend_surfaces(None);
+        done.send(()).unwrap();
+    });
+    let timeout = std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
+    // A regression holding the registry while waiting for the operation must
+    // time out here instead of deadlocking the thread that owns the guard.
+    while !handles
+        .registry
+        .try_lock()
+        .is_ok_and(|registry| registry.suspensions != 0)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "admission stayed open"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        finished.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
     assert!(!lease.admits_presentation(next));
     assert!(!lease.confirm_presented(receipt, &Arc::default()));
     assert!(handles.lock().entries[&id].presented.is_none());
+    drop(_operation);
+    finished.recv_timeout(timeout).unwrap();
+    worker.join().unwrap();
 }
 
 #[test]
@@ -256,4 +282,176 @@ fn withdrawn_handoff_still_orders_the_first_redraw_on_a_replacement_surface() {
     let signal = Arc::new(AtomicBool::new(false));
     assert!(fresh.publish_presented(redraw, &signal));
     assert_eq!(handles.current_presentation(id), Some(redraw));
+}
+
+#[test]
+fn debug_writer_can_reenter_the_registry() {
+    use std::fmt::Write;
+    struct Writer(BackendWindowHandles);
+    impl Write for Writer {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            assert!(self.0.registry.try_lock().is_ok());
+            assert!(self.0.is_registered(WindowId::PRIMARY));
+            Ok(())
+        }
+    }
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert(WindowId::PRIMARY, crate::runtime::tests::provider())
+        .unwrap();
+    write!(Writer(handles.clone()), "{handles:?}").unwrap();
+}
+
+#[test]
+fn published_stamp_cannot_be_paired_with_a_later_permit() {
+    use crate::{LifecycleEvent, LifecycleStateMachine, WindowPlugin, sync_window_lifecycle};
+    let id = WindowId::PRIMARY;
+    let mut app = nara_app::App::new();
+    app.add_plugin(WindowPlugin::default()).unwrap();
+    let world = app.world_mut().unwrap();
+    let handles = world.resource::<BackendWindowHandles>().clone();
+    handles
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    let (_source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    sync_window_lifecycle(world, id).unwrap();
+    let machine = world.resource::<LifecycleStateMachine>();
+    let surface = lease.ready().unwrap().stamp;
+    let epoch = std::num::NonZeroU64::MIN;
+    machine
+        .record(LifecycleEvent::DeviceAvailable { epoch })
+        .unwrap();
+    machine
+        .record(LifecycleEvent::SurfaceBound { stamp: surface })
+        .unwrap();
+    let signal = Arc::default();
+    let _operation = lease.lock_operations();
+    let a = WindowPresentationStamp {
+        surface,
+        gpu_epoch: epoch,
+        frame_index: 1,
+        presentation_sequence: 1,
+        external_texture_revision: None,
+    };
+    let permit_a = lease.acquire_permit(surface, epoch).unwrap();
+    let receipt = lease.consume_permit(permit_a, epoch, a).unwrap();
+    assert!(lease.confirm_presented(receipt, &signal));
+    let permit_b = lease.acquire_permit(surface, epoch).unwrap();
+    let b = WindowPresentationStamp {
+        frame_index: 2,
+        ..a
+    };
+    let receipt = lease.consume_permit(permit_b, epoch, b).unwrap();
+    assert!(!handles.confirm_lifecycle(machine, permit_b, a).unwrap());
+    assert_eq!(machine.window(id).unwrap().last_presented, None);
+    assert!(lease.confirm_presented(receipt, &signal));
+    assert!(handles.confirm_lifecycle(machine, permit_b, b).unwrap());
+}
+
+#[test]
+fn suspension_preserves_both_presentation_floors() {
+    use crate::{
+        LifecycleEvent, LifecycleStateMachine, PresentationRejection, WindowPlugin,
+        sync_window_lifecycle,
+    };
+    let id = WindowId::PRIMARY;
+    let mut authority = NativeSurfaceAuthority::default();
+    let handles = authority.handles().clone();
+    handles
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    let mut app = nara_app::App::new();
+    app.add_plugin(WindowPlugin::default()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(handles.clone());
+    sync_window_lifecycle(world, id).unwrap();
+    let mut machine = world.resource_mut::<LifecycleStateMachine>();
+    let epoch = std::num::NonZeroU64::MIN;
+    machine
+        .record(LifecycleEvent::DeviceAvailable { epoch })
+        .unwrap();
+    {
+        let (_source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+        let surface = lease.ready().unwrap().stamp;
+        machine
+            .record(LifecycleEvent::SurfaceBound { stamp: surface })
+            .unwrap();
+        let stamp = WindowPresentationStamp {
+            surface,
+            gpu_epoch: epoch,
+            frame_index: 8,
+            presentation_sequence: 1,
+            external_texture_revision: None,
+        };
+        let signal = Arc::default();
+        {
+            let _guard = lease.lock_operations();
+            let permit = lease.acquire_permit(surface, epoch).unwrap();
+            let receipt = lease.consume_permit(permit, epoch, stamp).unwrap();
+            assert!(lease.confirm_presented(receipt, &signal));
+            assert!(handles.confirm_lifecycle(&machine, permit, stamp).unwrap());
+        }
+        authority.suspend_surfaces(Some(&machine));
+    }
+    authority.resume_surfaces().unwrap();
+    let (_source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    let surface = lease.ready().unwrap().stamp;
+    machine
+        .record(LifecycleEvent::SurfaceBound { stamp: surface })
+        .unwrap();
+    let old = WindowPresentationStamp {
+        surface,
+        gpu_epoch: epoch,
+        frame_index: 7,
+        presentation_sequence: 2,
+        external_texture_revision: None,
+    };
+    assert!(!lease.publish_presented(old, &Arc::default()));
+    let permit = machine.acquire(id).unwrap();
+    assert_eq!(
+        machine.present(permit, old),
+        Err(PresentationRejection::Order)
+    );
+    assert!(machine.discard(permit));
+}
+
+#[test]
+fn withdrawn_penultimate_sequence_allows_max_then_a_new_frame() {
+    let id = WindowId::PRIMARY;
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert(id, crate::runtime::tests::provider())
+        .unwrap();
+    let gpu_epoch = std::num::NonZeroU64::MIN;
+    let (_source, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    let stamp = WindowPresentationStamp {
+        surface: lease.ready().unwrap().stamp,
+        gpu_epoch,
+        frame_index: 8,
+        presentation_sequence: u64::MAX - 1,
+        external_texture_revision: None,
+    };
+    assert!(!lease.publish_presented(stamp, &Arc::new(AtomicBool::new(true))));
+    drop(_source);
+    let (_source, fresh) = handles.acquire_surface(id).unwrap().into_parts();
+    let last = WindowPresentationStamp {
+        surface: fresh.ready().unwrap().stamp,
+        presentation_sequence: fresh.next_presentation_sequence(),
+        ..stamp
+    };
+    assert_eq!(last.presentation_sequence, u64::MAX);
+    assert!(fresh.publish_presented(last, &Arc::default()));
+    let wrapped = WindowPresentationStamp {
+        presentation_sequence: fresh.next_presentation_sequence(),
+        ..last
+    };
+    assert_eq!(wrapped.presentation_sequence, 1);
+    assert!(!fresh.admits_presentation(wrapped));
+    assert!(fresh.publish_presented(
+        WindowPresentationStamp {
+            frame_index: 9,
+            ..wrapped
+        },
+        &Arc::default()
+    ));
 }

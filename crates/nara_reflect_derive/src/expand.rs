@@ -181,7 +181,7 @@ pub(super) fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         .map(|field| {
             let ident = &field.ident;
             let ty = &field.ty;
-            let value = metadata::rust_default(field.metadata.default.as_ref(), ty);
+            let value = metadata::rust_default(field.metadata.default.as_deref(), ty);
             quote!(#ident: #value)
         })
         .collect::<Vec<_>>();
@@ -196,11 +196,12 @@ pub(super) fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             "validate requires a named component struct",
         ));
     }
+    let component = Ident::new("__nara_reflect_component", Span::mixed_site());
     let validator = args.validator.as_ref().map(|validator| {
         quote! {
             .with_value_validator(|schema, value| {
-                let component = #component_decoder;
-                #validator(&component)
+                let #component = #component_decoder;
+                #validator(&#component)
             })
         }
     });
@@ -209,6 +210,7 @@ pub(super) fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     let postcard = postcard_methods(
         &persistent_fields,
         &skipped_decoders,
+        &component,
         is_unit,
         args.validator.as_ref(),
         &support,

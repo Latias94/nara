@@ -149,3 +149,34 @@ fn generated_code_handles_raw_names_qualified_primitives_and_unit_components() {
     );
     assert!(dependency_ident("not a crate", Span::call_site()).is_err());
 }
+
+#[test]
+fn tuple_payload_rejects_bare_and_explicit_defaults() {
+    for default in [quote!(default), quote!(default = 7)] {
+        let err = values::expand_value(parse_quote! {
+            #[schema(crate = "runtime")]
+            enum Value {
+                #[schema(discriminant = 1)]
+                Item(#[schema(#default)] u32),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "a tuple payload cannot declare default");
+    }
+}
+
+#[test]
+fn skipped_default_resolves_self_before_emitting_the_local_visitor() {
+    let tokens = values::expand_value(parse_quote! {
+        #[schema(crate = "runtime")]
+        struct Value {
+            number: u32,
+            #[schema(skip, default = Self::init())]
+            cache: u32,
+        }
+    })
+    .unwrap();
+    let text = tokens.to_string();
+    assert!(text.contains(&quote!(Value::init()).to_string()));
+    assert!(!text.contains(&quote!(Self::init()).to_string()));
+}

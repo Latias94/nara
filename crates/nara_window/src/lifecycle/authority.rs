@@ -329,7 +329,9 @@ impl LifecycleStateMachine {
                 window.refresh();
             }
             window.last_presented = None;
-            state.presentations.remove(&id);
+            if let Some(owner) = state.presentations.get_mut(&id) {
+                owner.invalidate();
+            }
         }
     }
 

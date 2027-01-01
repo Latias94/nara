@@ -445,8 +445,7 @@ impl CameraBounds {
     }
     /// Intersect the sweep-safe prefix of the ray with the permitted eye interval.
     pub(crate) fn arm(&self, pivot: Vec3, offset: Vec3, safe: f32, desired: f32) -> (f32, bool) {
-        let len = offset.length();
-        let dir = offset.normalize_or_zero();
+        let (len, dir) = crate::controls::arm_length_and_direction(offset);
         let safe = safe.clamp(0., len);
         let mut range = (0., f64::from(safe));
         let mut plane = |n: Vec3, point: Vec3, extent: f64| {
@@ -487,7 +486,11 @@ impl CameraBounds {
         if valid {
             return (f64::from(desired).clamp(range.0, range.1) as f32, false);
         }
-        let distance = |p: Vec3| self.project_eye(p).distance_squared(p);
+        let distance = |p: Vec3| {
+            self.project_eye(p)
+                .as_dvec3()
+                .distance_squared(p.as_dvec3())
+        };
         (
             if distance(pivot + dir * safe) < distance(pivot) {
                 safe

@@ -197,7 +197,9 @@ impl FlyCamera3d {
         }
         if command.movement.is_finite() {
             let velocity = self.desired_velocity(rotation, command);
-            let translation = pose.translation + velocity * delta_seconds;
+            let translation = (pose.translation.as_dvec3()
+                + velocity.as_dvec3() * f64::from(delta_seconds))
+            .as_vec3();
             if translation.is_finite() {
                 pose.translation = translation;
             }
@@ -291,31 +293,28 @@ impl FlyCamera3d {
         } else {
             0.0
         };
-        let displacement = if damping > 0.0 {
-            // Exact closed-form integral of v(t) = v_target + (v0 - v_target) * exp(-k * t)
-            // over [0, dt], guaranteeing frame-rate-independent displacement across any partition.
-            // Opposite finite velocities can overflow their f32 difference. Keep
-            // the integral wide until both contributions have been combined.
-            let dt = f64::from(delta_seconds);
+        let dt = f64::from(delta_seconds);
+        let target = target_velocity.as_dvec3();
+        let (displacement, mut velocity) = if damping > 0.0 {
+            // Keep the exact exponential integral wide through the position sum.
+            // A finite final position can require displacement beyond f32::MAX.
             let k = f64::from(damping);
             let weight = -(-k * dt).exp_m1();
-            let target = target_velocity.as_dvec3();
             let initial = self.velocity.as_dvec3();
-            let disp = (target * dt + (initial - target) * (weight / k)).as_vec3();
-            self.velocity = initial.lerp(target, weight).as_vec3();
-            if target_velocity == Vec3::ZERO && self.velocity.length_squared() < 1e-8 {
-                self.velocity = Vec3::ZERO;
-            }
-            disp
+            (
+                target * dt + (initial - target) * (weight / k),
+                initial.lerp(target, weight).as_vec3(),
+            )
         } else {
-            self.velocity = target_velocity;
-            target_velocity * delta_seconds
+            (target * dt, target_velocity)
         };
-        if displacement != Vec3::ZERO {
-            let translation = pose.translation + displacement;
-            if translation.is_finite() {
-                pose.translation = translation;
+        let translation = (pose.translation.as_dvec3() + displacement).as_vec3();
+        if translation.is_finite() && velocity.is_finite() {
+            if target_velocity == Vec3::ZERO && velocity.length_squared() < 1e-8 {
+                velocity = Vec3::ZERO;
             }
+            pose.translation = translation;
+            self.velocity = velocity;
         }
     }
 
@@ -393,4 +392,39 @@ fn extreme_boost_and_velocity_reversal_do_not_poison_motion() {
     fly.speed = 1.;
     fly.advance(&mut pose, Default::default(), 0., f32::MAX);
     assert_eq!(fly.velocity, Vec3::ZERO);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn wide_fly_displacement_commits_position_and_velocity_together() {
+    for (damping, speed) in [(2., 3e38), (0., 2e38)] {
+        let mut fly = FlyCamera3d::default()
+            .with_speed(speed)
+            .with_move_damping(damping);
+        let mut pose = Transform::from_xyz(-2e38, 0., 0.);
+        let command = FlyCameraCommand3d {
+            movement: Vec3::X,
+            ..Default::default()
+        };
+        fly.advance(&mut pose, command, 0., 2.);
+        let integral = if damping == 0. {
+            2.
+        } else {
+            2. + (-4_f64).exp_m1() / 2.
+        };
+        let expected = (f64::from(-2e38_f32) + f64::from(speed) * integral) as f32;
+        assert_eq!(pose.translation.x, expected);
+        assert!(fly.velocity.x.is_finite() && fly.velocity.x > 0.);
+        let before = (pose.translation, fly.velocity);
+        fly.advance(
+            &mut pose,
+            FlyCameraCommand3d {
+                movement: -Vec3::X,
+                ..command
+            },
+            0.,
+            10.,
+        );
+        assert_eq!((pose.translation, fly.velocity), before);
+    }
 }

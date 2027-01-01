@@ -39,7 +39,15 @@ impl Case {
         let mut seen = BTreeMap::new();
         for mut field in fields {
             ReplaceSelf(name).visit_type_mut(&mut field.ty);
-            let field = parse_field(field, None)?;
+            let mut field = parse_field(field, None)?;
+            if matches!(style, Style::Tuple)
+                && let Some(default) = &field.metadata.default
+            {
+                return Err(Error::new(
+                    default.span,
+                    "a tuple payload cannot declare default",
+                ));
+            }
             if matches!(style, Style::Tuple)
                 && (field.metadata.skip.is_some() || field.metadata.choices.is_some())
             {
@@ -49,6 +57,14 @@ impl Case {
                 ));
             }
             if field.metadata.skip.is_some() {
+                if let Some(expr) = field
+                    .metadata
+                    .default
+                    .as_mut()
+                    .and_then(|d| d.expression.as_mut())
+                {
+                    ReplaceSelf(name).visit_expr_mut(expr);
+                }
                 skipped.push(field);
                 continue;
             }
@@ -99,7 +115,7 @@ impl Case {
                     let skipped = self.skipped.iter().map(|field| {
                         let ident = &field.ident;
                         let value =
-                            metadata::rust_default(field.metadata.default.as_ref(), &field.ty);
+                            metadata::rust_default(field.metadata.default.as_deref(), &field.ty);
                         quote!(#ident: #value)
                     });
                     quote!(#prefix { #(#fields,)* #(#skipped,)* })
