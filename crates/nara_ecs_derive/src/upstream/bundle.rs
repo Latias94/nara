@@ -4,6 +4,7 @@
 // Keep runtime, macro helpers and this extraction synchronized; see that directory's README.
 
 use bevy_macro_utils::{
+    ensure_no_collision,
     fq_std::{FQDefault, FQIterator, FQOption},
     get_struct_fields,
 };
@@ -11,93 +12,72 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, format_ident, quote};
 use syn::{DeriveInput, GenericParam};
 
-enum BundleFieldKind {
-    Component,
-    Ignore,
-}
-
 const BUNDLE_ATTRIBUTE_NAME: &str = "bundle";
 const BUNDLE_ATTRIBUTE_IGNORE_NAME: &str = "ignore";
 const BUNDLE_ATTRIBUTE_NO_FROM_COMPONENTS: &str = "ignore_from_components";
 
-#[derive(Debug)]
-struct BundleAttributes {
-    impl_from_components: bool,
-}
-
-impl Default for BundleAttributes {
-    fn default() -> Self {
-        Self {
-            impl_from_components: true,
-        }
-    }
-}
-
 pub(crate) fn derive_bundle(ast: DeriveInput, ecs_path: &syn::Path) -> syn::Result<TokenStream2> {
-    let mut attributes = BundleAttributes::default();
-
-    for attr in &ast.attrs {
-        if attr.path().is_ident(BUNDLE_ATTRIBUTE_NAME) {
-            let parsing = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident(BUNDLE_ATTRIBUTE_NO_FROM_COMPONENTS) {
-                    attributes.impl_from_components = false;
-                    return Ok(());
-                }
-
-                Err(meta.error(format!("Invalid bundle container attribute. Allowed attributes: `{BUNDLE_ATTRIBUTE_NO_FROM_COMPONENTS}`")))
-            });
-
-            parsing?;
-        }
+    let mut ignore_from_components = false;
+    for attr in ast
+        .attrs
+        .iter()
+        .filter(|a| a.path().is_ident(BUNDLE_ATTRIBUTE_NAME))
+    {
+        attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident(BUNDLE_ATTRIBUTE_NO_FROM_COMPONENTS) {
+                return Err(meta.error(format!("Invalid bundle container attribute. Allowed attributes: `{BUNDLE_ATTRIBUTE_NO_FROM_COMPONENTS}`")));
+            }
+            crate::check_flag(&meta, ignore_from_components)?;
+            ignore_from_components = true;
+            Ok(())
+        })?;
     }
 
     let fields = get_struct_fields(&ast.data, "derive(Bundle)")?;
-
-    let mut field_kinds = Vec::with_capacity(fields.len());
-
-    for field in fields {
-        let mut kind = BundleFieldKind::Component;
-
+    let mut active_field_types = Vec::new();
+    let mut active_field_members = Vec::new();
+    let mut active_field_locals = Vec::new();
+    let mut inactive_field_members = Vec::new();
+    for (field, member) in fields.iter().zip(fields.members()) {
+        let mut ignore = false;
         for attr in field
             .attrs
             .iter()
             .filter(|a| a.path().is_ident(BUNDLE_ATTRIBUTE_NAME))
         {
             attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident(BUNDLE_ATTRIBUTE_IGNORE_NAME) {
-                    kind = BundleFieldKind::Ignore;
-                    Ok(())
-                } else {
-                    Err(meta.error(format!(
+                if !meta.path.is_ident(BUNDLE_ATTRIBUTE_IGNORE_NAME) {
+                    return Err(meta.error(format!(
                         "Invalid bundle attribute. Use `{BUNDLE_ATTRIBUTE_IGNORE_NAME}`"
-                    )))
+                    )));
                 }
+                crate::check_flag(&meta, ignore)?;
+                ignore = true;
+                Ok(())
             })?;
         }
-
-        field_kinds.push(kind);
-    }
-
-    let field_types = fields.iter().map(|field| &field.ty).collect::<Vec<_>>();
-
-    let mut active_field_types = Vec::new();
-    let mut active_field_members = Vec::new();
-    let mut active_field_locals = Vec::new();
-    let mut inactive_field_members = Vec::new();
-    for ((field_member, field_type), field_kind) in
-        fields.members().zip(field_types).zip(field_kinds)
-    {
-        let field_local = format_ident!("field_{}", field_member);
-
-        match field_kind {
-            BundleFieldKind::Component => {
-                active_field_types.push(field_type);
-                active_field_locals.push(field_local);
-                active_field_members.push(field_member);
-            }
-            BundleFieldKind::Ignore => inactive_field_members.push(field_member),
+        if ignore {
+            inactive_field_members.push(member);
+        } else {
+            active_field_types.push(&field.ty);
+            active_field_members.push(member);
+            active_field_locals.push(format_ident!(
+                "field_{}",
+                active_field_locals.len(),
+                span = proc_macro2::Span::mixed_site()
+            ));
         }
     }
+    let input: proc_macro::TokenStream = ast.to_token_stream().into();
+    let context = ensure_no_collision(format_ident!("__T"), input.clone());
+    let callback = ensure_no_collision(format_ident!("__F"), input);
+    let chain_ids = |method: syn::Ident| {
+        active_field_types.iter().fold(quote!(::core::iter::empty()), |ids, ty| {
+            quote!(#FQIterator::chain(#ids, <#ty as #ecs_path::bundle::Bundle>::#method(components)))
+        })
+    };
+    let component_ids = chain_ids(format_ident!("component_ids"));
+    let get_component_ids = chain_ids(format_ident!("get_component_ids"));
     let generics = ast.generics;
     // RPIT precise capture must include const and lifetime parameters as well as types.
     let generics_capture = generics.params.iter().map(|param| match param {
@@ -117,13 +97,13 @@ pub(crate) fn derive_bundle(ast: DeriveInput, ecs_path: &syn::Path) -> syn::Resu
             fn component_ids(
                 components: &mut #ecs_path::component::ComponentsRegistrator,
             ) -> impl #FQIterator<Item = #ecs_path::component::ComponentId> + use<#(#generics_capture,)*> {
-                ::core::iter::empty()#(.chain(<#active_field_types as #ecs_path::bundle::Bundle>::component_ids(components)))*
+                #component_ids
             }
 
             fn get_component_ids(
                 components: &#ecs_path::component::Components,
             ) -> impl #FQIterator<Item = #FQOption<#ecs_path::component::ComponentId>> {
-                ::core::iter::empty()#(.chain(<#active_field_types as #ecs_path::bundle::Bundle>::get_component_ids(components)))*
+                #get_component_ids
             }
         }
     };
@@ -162,14 +142,14 @@ pub(crate) fn derive_bundle(ast: DeriveInput, ecs_path: &syn::Path) -> syn::Resu
     };
 
     let fqdefault = FQDefault.into_token_stream();
-    let from_components_impl = attributes.impl_from_components.then(|| quote! {
+    let from_components_impl = (!ignore_from_components).then(|| quote! {
         // SAFETY:
         // - ComponentId is returned in field-definition-order. [from_components] uses field-definition-order
         unsafe impl #impl_generics #ecs_path::bundle::BundleFromComponents for #struct_name #ty_generics #where_clause {
             #[allow(unused_variables, non_snake_case)]
-            unsafe fn from_components<__T, __F>(ctx: &mut __T, func: &mut __F) -> Self
+            unsafe fn from_components<#context, #callback>(ctx: &mut #context, func: &mut #callback) -> Self
             where
-                __F: ::core::ops::FnMut(&mut __T) -> #ecs_path::ptr::OwningPtr<'_>
+                #callback: ::core::ops::FnMut(&mut #context) -> #ecs_path::ptr::OwningPtr<'_>
             {
                 Self {
                     #(#active_field_members: <#active_field_types as #ecs_path::bundle::BundleFromComponents>::from_components(ctx, &mut *func),)*
