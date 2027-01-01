@@ -499,3 +499,126 @@ fn supervised_suspend_reclaims_drawables_blocks_slots_and_retires_loss() {
         Phase::Backoff
     );
 }
+
+#[test]
+fn suspend_with_inflight_worker_synchronous_device_loss_recovers_cleanly() {
+    use nara_render_core::gpu::{RenderPass, RenderPassContext};
+    struct LoseDevice;
+    impl RenderPass for LoseDevice {
+        fn pipelined_transfer(
+            &self,
+        ) -> Option<nara_render_core::gpu::post_process::RenderPassTransfer> {
+            Some(|pass| {
+                let pass: Box<dyn std::any::Any> = pass;
+                pass.downcast::<Self>().expect("registered pass type")
+            })
+        }
+
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Err(WgpuRenderError::DeviceLost)
+        }
+    }
+
+    let mut runtime = desktop_runtime(None, false);
+    let mut authority = nara_window::backend::NativeSurfaceAuthority::default();
+    let handles = authority.handles().clone();
+    let shared = handles.clone();
+    runtime
+        .apply_command(move |world: &mut World| world.insert_resource(shared))
+        .unwrap();
+    let instance = noop_instance();
+    let mut renderer = Renderer::new(GpuContext::request(instance, None).unwrap());
+    renderer
+        .passes_mut()
+        .register_overlay(nara_render_core::graph::PassId("loss"), LoseDevice)
+        .unwrap();
+    let window = Window::new("worker-loss", WindowResolution::new(16, 16));
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        nara_render_core::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_window(&window, true);
+    let frame = builder.build().unwrap();
+    let target = frame
+        .packet(RenderTarget::Window(window.id))
+        .unwrap()
+        .target();
+    let view = test_attachment(&renderer);
+    handles
+        .insert_with_resolution(
+            window.id,
+            WindowHandleProvider::new(Arc::new(FakeNative)),
+            window.resolution,
+        )
+        .unwrap();
+    let surface = DesktopSurface::probe(&handles, window.id);
+    let stamp = handles.surface_lifecycle(window.id).unwrap().stamp;
+    let held = Arc::new(());
+    let probe = Arc::downgrade(&held);
+    let drawable = drawable::Drawable::probe(surface, renderer.context(), view.clone(), held);
+    runtime
+        .apply_command(|world: &mut World| {
+            world.insert_resource(nara_render_settings::RenderThreadingConfig::new(
+                nara_render_settings::RenderThreadingMode::Pipelined,
+            ));
+        })
+        .unwrap();
+    let job = renderer
+        .extract_pipelined_frame(runtime.world(), &frame, &[(window.id, attachment(&view))])
+        .unwrap();
+    let gpu = renderer.context().clone();
+    assert!(!gpu.is_lost());
+    let machine = runtime.world().resource::<Lifecycle>();
+    machine
+        .record(Event::DeviceAvailable {
+            epoch: gpu.epoch().nonzero(),
+        })
+        .unwrap();
+    let (finished, ready) = std::sync::mpsc::channel();
+    let mut worker = crate::pipelined::PipelinedRenderWorker::new().unwrap();
+    assert!(
+        worker
+            .submit_with_present(renderer, job, move |_, _| {
+                finished.send(()).unwrap();
+                vec![(window.id, target.extent(), drawable)]
+            })
+            .unwrap()
+            .is_none()
+    );
+    let mut driver = DesktopPresentationDriver {
+        worker: Some(worker),
+        pending: Some(DrawState {
+            frame,
+            index: 1,
+            eligible: [(window.id, stamp)].into(),
+            images: Default::default(),
+            image_packets: Default::default(),
+            configured: vec![],
+            invalidated: vec![],
+            detached: vec![],
+            busy: vec![],
+            acquire_called: true,
+            present_wait_ns: 0,
+        }),
+        ..Default::default()
+    };
+    driver.transition.track(&gpu);
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    authority.suspend_surfaces(runtime.world().get_resource());
+    runtime.suspend_simulation().unwrap();
+
+    // Suspend must recover from in-flight synchronous DeviceLost instead of failing the app.
+    driver
+        .suspend(&mut runtime, &handles, Instant::now())
+        .unwrap();
+    assert!(probe.upgrade().is_none());
+    handles.verify_suspended().unwrap();
+    assert!(driver.worker.is_none() && driver.pending.is_none());
+    assert!(driver.renderer.is_none());
+    assert_eq!(
+        runtime.world().resource::<Lifecycle>().gpu().phase,
+        Phase::Backoff
+    );
+}

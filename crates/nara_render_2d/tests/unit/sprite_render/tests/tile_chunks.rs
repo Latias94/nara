@@ -611,3 +611,32 @@ fn unchanged_nan_sprite_size_reuses_chunk_geometry() {
     map.sprite_size = Some(Vec2::ONE);
     assert!(!Arc::ptr_eq(&first, &capture(&map)));
 }
+
+#[test]
+fn canonical_projection_and_signed_zero_reuse_chunk_geometry() {
+    use crate::tilemap::{TileGridProjection2d, TileStaggerIndex};
+    let mut cache = super::super::tile_chunks::TileChunkCache::default();
+    let mut map =
+        Tilemap::new(Vec2::new(16.0, 16.0)).with_projection(TileGridProjection2d::HexPointy {
+            stagger_index: TileStaggerIndex::Odd,
+            hex_side_length: f32::NAN,
+        });
+    map.y_sort_anchor = Some(Vec2::new(-0.0, 0.0));
+    let mut capture = |map: &Tilemap| {
+        cache.capture(
+            Entity::PLACEHOLDER,
+            map,
+            nara_core::Affine2::IDENTITY,
+            None,
+            false,
+        )
+    };
+    let first = capture(&map);
+    assert!(Arc::ptr_eq(&first, &capture(&map)));
+    map.y_sort_anchor = Some(Vec2::new(0.0, -0.0));
+    map.projection = TileGridProjection2d::HexPointy {
+        stagger_index: TileStaggerIndex::Odd,
+        hex_side_length: f32::from_bits(0x7fc0_0001),
+    };
+    assert!(Arc::ptr_eq(&first, &capture(&map)));
+}

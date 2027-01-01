@@ -23,7 +23,7 @@ pub struct TilemapOccluder2d {
 
 #[derive(Default)]
 struct Cache {
-    projection: TileGridProjection2d,
+    projection: crate::ProjectionKey,
     shape: TilemapOccluderSource2d,
     epoch: u64,
     revision: u64,
@@ -42,8 +42,9 @@ impl Cache {
         let mut state = log.snapshot();
         // Dirty chunks are relative to the last lighting commit. Another capture
         // may already have consumed them, in which case this cache needs a full scan.
-        let orthogonal = map.projection == TileGridProjection2d::Orthogonal;
-        let reset = self.projection != map.projection
+        let projection_key = crate::ProjectionKey::from(map.projection);
+        let orthogonal = projection_key == crate::ProjectionKey::Orthogonal;
+        let reset = self.projection != projection_key
             || (orthogonal && self.shape != shape)
             || self.log.as_ref() != Some(log)
             || self.epoch != state.epoch()
@@ -62,7 +63,7 @@ impl Cache {
             } else {
                 dirty
             };
-            self.projection = map.projection;
+            self.projection = projection_key;
             self.shape = shape;
             self.log = Some(log.clone());
             self.epoch = state.epoch();
@@ -383,8 +384,10 @@ mod hydration {
         for (entity, source, map, cache) in &mut occluders {
             if let Some(&source) = source.filter(|_| map) {
                 if let Some(mut cache) = cache {
-                    if cache.inset.to_bits() != source.inset.to_bits()
-                        || cache.corner_chamfer.to_bits() != source.corner_chamfer.to_bits()
+                    if crate::canonical_f32_bits(cache.inset)
+                        != crate::canonical_f32_bits(source.inset)
+                        || crate::canonical_f32_bits(cache.corner_chamfer)
+                            != crate::canonical_f32_bits(source.corner_chamfer)
                     {
                         cache.inset = source.inset;
                         cache.corner_chamfer = source.corner_chamfer;

@@ -168,6 +168,16 @@ impl SupervisedOffscreenRunner {
         Ok(exit)
     }
 
+    fn device_lost(&self) -> bool {
+        self.runner.renderer.context().is_lost()
+            || self
+                .runner
+                .runtime()
+                .world()
+                .get_resource::<nara_window::LifecycleStateMachine>()
+                .is_some_and(|m| m.gpu().phase != nara_window::RecoveryPhase::Available)
+    }
+
     /// Services a bounded amount of work and yields while a frame is in flight.
     pub fn poll(&mut self) -> Result<Option<AppExit>, OffscreenRunnerError> {
         if matches!(
@@ -190,7 +200,7 @@ impl SupervisedOffscreenRunner {
         }
         self.output
             .device_lost
-            .store(self.runner.renderer.context().is_lost(), Ordering::Release);
+            .store(self.device_lost(), Ordering::Release);
         self.host.poll_commands(self.runner.runtime_mut())?;
         let state = self.runner.runtime().state();
         if matches!(state, RuntimeState::Stopped | RuntimeState::CloseIncomplete) {
@@ -255,19 +265,28 @@ impl SupervisedOffscreenRunner {
                         .request_paused_present();
                 }
             }
-            Err(OffscreenRunnerError::Gpu(WgpuRenderError::DeviceLost))
-                if self
-                    .runner
-                    .runtime
-                    .world()
-                    .resource::<nara_window::LifecycleStateMachine>()
-                    .gpu()
-                    .phase
-                    != nara_window::RecoveryPhase::Exhausted =>
+            Err(OffscreenRunnerError::Gpu(ref error))
+                if crate::device::is_device_lost(error, self.runner.renderer.context())
+                    && self
+                        .runner
+                        .runtime
+                        .world()
+                        .resource::<nara_window::LifecycleStateMachine>()
+                        .gpu()
+                        .phase
+                        != nara_window::RecoveryPhase::Exhausted =>
             {
+                self.output
+                    .device_lost
+                    .store(self.device_lost(), Ordering::Release);
                 self.latest = None
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.output
+                    .device_lost
+                    .store(self.device_lost(), Ordering::Release);
+                return Err(error);
+            }
         }
         Ok(None)
     }
@@ -316,10 +335,15 @@ impl SupervisedOffscreenRunner {
                     .fetch_max(self.runner.frame_index(), Ordering::Release);
                 self.latest = Some(output)
             }
-            Err(
-                OffscreenRunnerError::WindowSuspended
-                | OffscreenRunnerError::Gpu(WgpuRenderError::DeviceLost),
-            ) => self.latest = None,
+            Err(OffscreenRunnerError::WindowSuspended) => self.latest = None,
+            Err(OffscreenRunnerError::Gpu(ref error))
+                if crate::device::is_device_lost(error, self.runner.renderer.context()) =>
+            {
+                self.output
+                    .device_lost
+                    .store(self.device_lost(), Ordering::Release);
+                self.latest = None;
+            }
             Err(
                 OffscreenRunnerError::MissingImage(_)
                 | OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(_)),
@@ -329,7 +353,7 @@ impl SupervisedOffscreenRunner {
             Err(error) => {
                 self.output
                     .device_lost
-                    .store(self.runner.renderer.context().is_lost(), Ordering::Release);
+                    .store(self.device_lost(), Ordering::Release);
                 return Err(error);
             }
         }

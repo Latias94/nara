@@ -1423,4 +1423,87 @@ fn repeated_nan_occluder_source_does_not_dirty_the_cache() {
             .unwrap()
             .is_changed()
     );
+    world.entity_mut(entity).insert(TilemapOccluderSource2d {
+        inset: -0.0,
+        corner_chamfer: -0.0,
+    });
+    schedule.run(&mut world);
+    world.clear_trackers();
+    world.entity_mut(entity).insert(TilemapOccluderSource2d {
+        inset: 0.0,
+        corner_chamfer: 0.0,
+    });
+    schedule.run(&mut world);
+    assert!(
+        !world
+            .entity(entity)
+            .get_ref::<TilemapOccluder2d>()
+            .unwrap()
+            .is_changed()
+    );
+}
+
+#[test]
+fn extreme_negative_determinant_shear_occluder_keeps_ccw_winding() {
+    let mut world = World::new();
+    // x = (1e20, 1e20), y = (1e20, 0.5e20) -> f32 det overflows to NaN while f64 det = -0.5e40
+    let global = GlobalTransform::from_affine(nara_core::Affine3A::from_mat3_translation(
+        nara_core::Mat3::from_cols(
+            Vec3::new(1e20, 1e20, 0.0),
+            Vec3::new(1e20, 0.5e20, 0.0),
+            Vec3::Z,
+        ),
+        Vec3::ZERO,
+    ));
+    world.spawn((LightOccluder2d::rect(Vec2::splat(2e-18)), global));
+    world.spawn(PointLight2d::default());
+    let snapshot = capture_lighting_2d(&world).unwrap();
+    let [occluder] = snapshot.occluders() else {
+        panic!("expected one sheared occluder");
+    };
+    let polygon = occluder.polygon.as_deref().expect("polygon occluder");
+    let origin = polygon[0].as_dvec2();
+    let signed_area: f64 = polygon
+        .windows(2)
+        .map(|pair| (pair[0].as_dvec2() - origin).perp_dot(pair[1].as_dvec2() - origin))
+        .sum();
+    assert!(
+        signed_area > 0.0,
+        "expected CCW winding, got area {signed_area}"
+    );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn gi_emitter_rejects_sheared_basis_whose_2x2_inverse_overflows() {
+    use crate::sprite::Sprite;
+    use nara_render_data::Emissive2d;
+    let mut world = World::new();
+    // x = (1, 0), y = (1e20, 1e-25) -> det = 1e-25 (finite), det.recip() = 1e25 (finite),
+    // but -y.x / det = -1e45 overflows to -inf in f32.
+    let global = GlobalTransform::from_affine(nara_core::Affine3A::from_mat3_translation(
+        nara_core::Mat3::from_cols(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1e20, 1e-25, 0.0),
+            Vec3::Z,
+        ),
+        Vec3::ZERO,
+    ));
+    let entity = world
+        .spawn((
+            Sprite::default(),
+            Emissive2d {
+                gi_strength: 2.0,
+                ..Default::default()
+            },
+            global,
+        ))
+        .id();
+    let emitters = crate::sprite_render::surface::gi_emitters(
+        &world,
+        entity,
+        world.get::<Emissive2d>(entity).unwrap(),
+        world.get::<GlobalTransform>(entity).unwrap(),
+    );
+    assert!(emitters.is_none());
 }

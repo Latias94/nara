@@ -1,6 +1,38 @@
 use super::*;
 use crate::tilemap::{TileAnimationClock, TileAnimationFrame};
 use nara_render_data::Text2d;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+thread_local! {
+    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct CountingAllocator;
+
+// SAFETY: The test observer only counts allocations on the calling thread. All operations
+// forward directly to the system allocator with the caller's original layout and pointer.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|counter| {
+            if let Some(n) = counter.get() {
+                counter.set(Some(n.saturating_add(1)));
+            }
+        });
+        // SAFETY: The layout is the one passed to GlobalAlloc::alloc.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: All allocations above came from System with the same layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn camera() -> Camera {
     Camera {
@@ -155,7 +187,11 @@ fn animated_cells_keep_chunk_and_queue_storage_while_uvs_advance() {
     };
     // Extraction swaps the published and scratch buffers on every frame.
     let warm = [0, 5].map(&mut step);
-    for (i, (uv, snapshot, maps)) in [15, 20, 30, 35].map(step).into_iter().enumerate() {
+    ALLOCATIONS.set(Some(0));
+    let frames = [15, 20, 30, 35].map(step);
+    let allocations = ALLOCATIONS.replace(None);
+    assert_eq!(allocations, Some(0));
+    for (i, (uv, snapshot, maps)) in frames.into_iter().enumerate() {
         assert_eq!(uv, [0.25, 0.5][i % 2]);
         assert_eq!(snapshot, warm[i % 2].1);
         assert_eq!(maps, warm[i % 2].2);

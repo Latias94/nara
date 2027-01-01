@@ -268,8 +268,8 @@ fn capture_occluder(
             Vec2::new(-local_half.x, local_half.y),
         ]
         .map(|corner| affine.transform_point2(corner));
-        let (min, max) = contour_bounds(&corners)?;
-        if linear.determinant() < 0.0 {
+        let (min, max, signed_area) = contour_bounds_and_area(&corners)?;
+        if signed_area < 0.0 {
             corners.reverse();
         }
         return Some(ExtractedLightOccluder2d {
@@ -289,6 +289,10 @@ fn capture_occluder(
 }
 
 fn contour_bounds(vertices: &[Vec2]) -> Option<(Vec2, Vec2)> {
+    contour_bounds_and_area(vertices).map(|(min, max, _)| (min, max))
+}
+
+fn contour_bounds_and_area(vertices: &[Vec2]) -> Option<(Vec2, Vec2, f64)> {
     let origin = vertices.first()?.as_dvec2();
     let area: f64 = vertices
         .windows(2)
@@ -300,6 +304,7 @@ fn contour_bounds(vertices: &[Vec2]) -> Option<(Vec2, Vec2)> {
     Some((
         vertices.iter().copied().reduce(Vec2::min)?,
         vertices.iter().copied().reduce(Vec2::max)?,
+        area,
     ))
 }
 

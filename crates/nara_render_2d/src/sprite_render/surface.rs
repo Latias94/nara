@@ -466,7 +466,11 @@ pub(crate) fn gi_emitters(
         let opacity = nonnegative(opacity * source.color.a, 0.).min(1.);
         let det = x.perp_dot(y);
         let origin = affine.transform_point2(origin);
-        if opacity > 0. && origin.is_finite() && det.is_finite() && det.recip().is_finite() {
+        let inverse_finite = det.is_finite()
+            && [y.y / det, -y.x / det, -x.y / det, x.x / det]
+                .into_iter()
+                .all(f32::is_finite);
+        if opacity > 0. && origin.is_finite() && inverse_finite {
             emitters.push(GiEmitter {
                 origin,
                 x,

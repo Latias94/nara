@@ -194,7 +194,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         let resume = runtime.resume_simulation_report().resume_serial;
         self.feedback.suspend();
         self.transition.history.tick(now, false);
-        let worker = self.shutdown_worker(runtime, handles);
+        let worker = self.shutdown_worker(runtime, handles, false);
         let cleanup = if runtime.state() == RuntimeState::Stopped {
             Ok(())
         } else {
@@ -276,7 +276,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         _now: Instant,
     ) -> Result<bool, AppRunError> {
         #[cfg(not(target_family = "wasm"))]
-        if let Err(error) = self.shutdown_worker(runtime, handles) {
+        if let Err(error) = self.shutdown_worker(runtime, handles, true) {
             self.retirement_error.get_or_insert(error);
         }
         // World access can fail independently of GPU teardown. Preserve the first
@@ -311,8 +311,9 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             self.device.retire(epoch);
             match renderer.poll_gpu() {
                 Ok(_) if renderer.context().callbacks().has_pending_work() => return Ok(false),
-                Ok(_) | Err(WgpuRenderError::DeviceLost) => {}
+                Ok(_) => {}
                 Err(WgpuRenderError::GpuBoundaryBusy) => return Ok(false),
+                Err(error) if crate::device::is_device_lost(&error, renderer.context()) => {}
                 Err(error) => {
                     self.retirement_error
                         .get_or_insert_with(|| desktop_error(error));

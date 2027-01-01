@@ -495,10 +495,13 @@ impl<'a> RenderFrameBuilder<'a> {
         let mut dependencies = self.dependencies;
         for dependency in &mut dependencies {
             dependency.consumer = dependency.consumer.canonical(self.primary);
-            if !target_indices.contains_key(&dependency.consumer) {
-                return Err(RenderFramePacketError::MissingTarget {
-                    target: dependency.consumer,
-                });
+            for target in [
+                RenderTarget::Image(dependency.producer),
+                dependency.consumer,
+            ] {
+                if !target_indices.contains_key(&target) {
+                    return Err(RenderFramePacketError::MissingTarget { target });
+                }
             }
         }
         let order = order_indexed(

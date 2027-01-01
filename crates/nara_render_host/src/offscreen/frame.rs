@@ -337,6 +337,16 @@ impl OffscreenRunner {
                     if let Some(p) = frame.1 {
                         backing.discard(&self.runtime, p);
                     }
+                    if !lost
+                        && matches!(
+                            &error,
+                            OffscreenRunnerError::Gpu(gpu_error)
+                                if crate::device::is_device_lost(gpu_error, self.renderer.context())
+                        )
+                        && let Err(record_error) = self.record_device_loss(Instant::now())
+                    {
+                        return Err(record_error);
+                    }
                     validated = Err(error);
                 }
                 Ok(false) if validated.is_ok() => {

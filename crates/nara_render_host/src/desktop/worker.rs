@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum ReplyDisposition {
+    Present,
+    Suspend,
+    Retire,
+}
+
 impl DesktopPresentationDriver {
     pub(super) fn dispatch_frame(
         &mut self,
@@ -131,7 +138,13 @@ impl DesktopPresentationDriver {
         // a rejected submission. Restore the renderer and discard its drawables.
         if let Some(reply) = previous {
             self.renderer = Some(reply.renderer);
-            self.finish_reply(world, handles, reply.output, reply.presentation, false)?;
+            self.finish_reply(
+                world,
+                handles,
+                reply.output,
+                reply.presentation,
+                ReplyDisposition::Suspend,
+            )?;
             return Ok(false);
         }
         #[cfg(feature = "gpu-resource-stats")]
@@ -164,7 +177,13 @@ impl DesktopPresentationDriver {
             return Ok(());
         };
         self.renderer = Some(reply.renderer);
-        let result = self.finish_reply(world, handles, reply.output, reply.presentation, true);
+        let result = self.finish_reply(
+            world,
+            handles,
+            reply.output,
+            reply.presentation,
+            ReplyDisposition::Present,
+        );
         self.sync_health(world, result.is_ok());
         result
     }
@@ -175,8 +194,9 @@ impl DesktopPresentationDriver {
         handles: &BackendWindowHandles,
         mut output: Result<nara_render_core::gpu::RenderFrameOutput, WgpuRenderError>,
         presentation: SurfaceReplies,
-        allow_present: bool,
+        disposition: ReplyDisposition,
     ) -> Result<(), AppRunError> {
+        let allow_present = matches!(disposition, ReplyDisposition::Present);
         let state = self
             .pending
             .take()
@@ -211,6 +231,26 @@ impl DesktopPresentationDriver {
             outcomes.push((id, extent, (mode, permit, done.result)));
         }
         if !allow_present && let Err(error) = output {
+            if crate::device::is_device_lost(&error, renderer.context()) {
+                match disposition {
+                    ReplyDisposition::Retire => {
+                        if let Some(packet) = state.frame.packets().first() {
+                            packet.finish_submission(world, false);
+                        }
+                        self.last_frame = None;
+                        return Ok(());
+                    }
+                    ReplyDisposition::Suspend => {
+                        self.recover_draw(world, handles, &state.frame)?;
+                        self.last_frame = None;
+                        return Ok(());
+                    }
+                    ReplyDisposition::Present => unreachable!(),
+                }
+            }
+            if let Some(packet) = state.frame.packets().first() {
+                packet.finish_submission(world, false);
+            }
             return Err(desktop_error(error));
         }
         if !self.finish_draw(world, handles, state, Some(output), outcomes)? {
@@ -225,6 +265,7 @@ impl DesktopPresentationDriver {
         &mut self,
         runtime: &mut RuntimeInstance,
         handles: &BackendWindowHandles,
+        retiring: bool,
     ) -> Result<(), AppRunError> {
         let reply = self
             .worker
@@ -232,13 +273,31 @@ impl DesktopPresentationDriver {
             .map(|worker| worker.shutdown())
             .transpose()
             .map(Option::flatten);
+        let disposition = if retiring {
+            ReplyDisposition::Retire
+        } else {
+            ReplyDisposition::Suspend
+        };
         let result = match reply {
             Err(error) => Err(desktop_error(error)),
             Ok(None) => Ok(()),
             Ok(Some(reply)) => {
                 self.renderer = Some(reply.renderer);
                 if runtime.state() == RuntimeState::Stopped {
-                    reply.output.map(drop).map_err(desktop_error)
+                    let context = self
+                        .renderer
+                        .as_ref()
+                        .expect("renderer restored before inspecting reply")
+                        .context();
+                    match reply.output {
+                        Ok(_) => Ok(()),
+                        Err(error)
+                            if retiring && crate::device::is_device_lost(&error, context) =>
+                        {
+                            Ok(())
+                        }
+                        Err(error) => Err(desktop_error(error)),
+                    }
                 } else {
                     runtime
                         .with_driver_scope(|scope| {
@@ -248,7 +307,7 @@ impl DesktopPresentationDriver {
                                     handles,
                                     reply.output,
                                     reply.presentation,
-                                    false,
+                                    disposition,
                                 )
                             })
                         })

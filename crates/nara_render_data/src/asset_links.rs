@@ -1,11 +1,43 @@
 use crate::{
-    GpuParticleEmitter2d, Mesh2dSource, MeshSkin2d, MultiMesh2d, ParticleEmitter2d, TextureRef,
+    GpuParticleEmitter2d, LightSurface2d, LocalLightOptics2d, Mesh2dSource, MeshSkin2d,
+    MultiMesh2d, ParticleEmitter2d, TextureRef,
 };
 use nara_asset::{
     AssetSlot,
     NpakEntryKind::{Image, Mesh2d},
+    image::ImageAsset,
 };
 use nara_scene::components::{SceneAssetLinkVisitor, SceneAssetLinks};
+
+fn visit_image_slots<'a>(
+    slots: impl IntoIterator<Item = (&'static str, &'a Option<AssetSlot<ImageAsset>>)>,
+    visit: &mut SceneAssetLinkVisitor<'_>,
+) {
+    for (field, slot) in slots {
+        if let Some(product) = slot.as_ref().and_then(AssetSlot::product_ref) {
+            visit(field, product, Image);
+        }
+    }
+}
+
+impl SceneAssetLinks for LocalLightOptics2d {
+    fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
+        visit_image_slots([("cookie", &self.cookie)], visit);
+    }
+}
+
+impl SceneAssetLinks for LightSurface2d {
+    fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
+        visit_image_slots(
+            [
+                ("normal_map", &self.normal_map),
+                ("specular_roughness_map", &self.specular_roughness_map),
+                ("mask_map", &self.mask_map),
+            ],
+            visit,
+        );
+    }
+}
 
 impl SceneAssetLinks for Mesh2dSource {
     fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {

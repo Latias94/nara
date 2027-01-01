@@ -326,3 +326,26 @@ fn dormant_image_is_required_only_by_an_active_window() {
         matches!(build(16), Err(RenderFramePacketError::MissingTarget { target: RenderTarget::Image(id) }) if id == producer)
     );
 }
+
+#[test]
+fn undeclared_producer_is_rejected_even_when_consumer_window_is_suspended() {
+    let undeclared = RenderImage2d::allocate_handle().unwrap();
+    let views = ExtractedViews::default();
+    let window = Window::new("minimized", WindowResolution::new(0, 0));
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_window(&window, true);
+    builder.add_dependency(RenderTargetDependency {
+        producer: undeclared,
+        consumer: RenderTarget::Window(window.id),
+    });
+    assert_eq!(
+        builder.build(),
+        Err(RenderFramePacketError::MissingTarget {
+            target: RenderTarget::Image(undeclared),
+        })
+    );
+}

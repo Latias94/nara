@@ -117,7 +117,10 @@ impl WinitPresentationDriver for SupervisedPresentation {
         let losses = self.driver.transition.history.stats.device_losses;
         let lost = self.device_lost();
         let result = self.driver.suspend(runtime, handles, now);
-        self.observe_loss(lost, losses);
+        self.observe_loss(
+            lost || (result.is_err() && self.driver.renderer.is_none()),
+            losses,
+        );
         result
     }
     fn retire(

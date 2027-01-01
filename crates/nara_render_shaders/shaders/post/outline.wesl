@@ -1,4 +1,4 @@
-import package::post::sanitize::sanitize_post_color;
+import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 
 fn sobel_taps(p: vec2i, bounds: vec4i, width: i32) -> array<vec2i, 8> {
     let offsets = array(
@@ -36,7 +36,10 @@ fn outline_at(mask: texture_2d<f32>, taps: array<vec2i, 8>, color: vec4f, colore
     let gy = bl + 2.0 * b + br - tl - 2.0 * t - tr;
     let edge = clamp(length(vec2f(gx, gy)) * 0.25, 0.0, 1.0);
     if colored && nearest_color.a > 0.0 {
-        return nearest_color * (edge / nearest_color.a);
+        return vec4f(
+            min(nearest_color.rgb * (edge / nearest_color.a), vec3f(POST_HALF_FLOAT_MAX)),
+            edge,
+        );
     }
     return color * edge;
 }

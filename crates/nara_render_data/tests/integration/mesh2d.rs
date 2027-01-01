@@ -1,8 +1,41 @@
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
 use nara_core::Vec2;
 use nara_render_data::SkinWeight2d;
 use nara_render_data::mesh2d::{MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError};
 
 const WHITE: [f32; 4] = [1.0; 4];
+
+thread_local! {
+    static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct CountingAllocator;
+
+// SAFETY: The test observer only counts allocations on the calling thread and forwards all
+// allocation and deallocation requests unchanged to System.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = DECODE_ALLOCATIONS.try_with(|allocations| {
+            if let Some(count) = allocations.get() {
+                allocations.set(Some(count.saturating_add(1)));
+            }
+        });
+        // SAFETY: The caller supplies a valid layout for this allocation.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: The pointer and layout came from System above.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
 fn cooked_geometry_round_trips_and_rejects_invalid_values() {
@@ -53,10 +86,18 @@ fn cooked_geometry_round_trips_and_rejects_invalid_values() {
 }
 
 #[test]
-fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_during_preflight() {
+fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_before_allocating() {
     let mesh = Mesh2dAsset::try_rect(Vec2::ONE, WHITE).unwrap();
     let cooked = mesh.encode_cooked().unwrap();
-    let reject = |bytes: &[u8]| Mesh2dAsset::from_cooked(bytes).unwrap_err();
+    let reject = |bytes: &[u8]| {
+        let (result, count) = DECODE_ALLOCATIONS.with(|allocations| {
+            allocations.set(Some(0));
+            let result = Mesh2dAsset::from_cooked(bytes);
+            (result, allocations.take().unwrap())
+        });
+        assert_eq!(count, 0, "invalid geometry allocated during preflight");
+        result.unwrap_err()
+    };
     for offset in [16, 24, 32, 44] {
         let mut non_finite = cooked.clone();
         non_finite[offset..offset + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
@@ -76,7 +117,7 @@ fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_during_preflight() 
 }
 
 #[test]
-fn weighted_nms2_round_trips_and_validates_during_preflight() {
+fn weighted_nms2_round_trips_and_validates_before_allocating() {
     let quad = Mesh2dAsset::try_rect(Vec2::ONE, WHITE).unwrap();
     let unskinned = quad.encode_cooked().unwrap();
     let weights = vec![
@@ -121,7 +162,12 @@ fn weighted_nms2_round_trips_and_validates_during_preflight() {
     assert!(Mesh2dAsset::from_cooked(&skinned[..skinned.len() - 1]).is_err());
     let mut bad = skinned;
     bad[unskinned.len() + 8..unskinned.len() + 12].copy_from_slice(&f32::INFINITY.to_le_bytes());
-    let error = Mesh2dAsset::from_cooked(&bad).unwrap_err();
+    let (error, allocations) = DECODE_ALLOCATIONS.with(|allocations| {
+        allocations.set(Some(0));
+        let error = Mesh2dAsset::from_cooked(&bad).unwrap_err();
+        (error, allocations.take().unwrap())
+    });
+    assert_eq!(allocations, 0);
     assert!(matches!(
         error,
         Mesh2dError::InvalidSkinWeight { vertex: 0 }
