@@ -34,8 +34,7 @@ impl HitchAttribution {
                 CpuWork,
                 f.cpu_work_ns
                     .value()
-                    .zip(fixed)
-                    .map(|(n, fixed)| n.saturating_sub(fixed)),
+                    .map(|n| n.saturating_sub(fixed.unwrap_or(0))),
             ),
             (FixedSimulation, fixed),
             (GpuBound, f.gpu_ns.value().copied()),
@@ -153,6 +152,10 @@ pub struct PerfBudgetSpec {
     pub hitch_limits_ns: Option<[u64; 4]>,
 }
 impl PerfBudgetSpec {
+    pub fn classify_hitch(&self, frame: &FrameSample) -> Option<HitchAttribution> {
+        HitchAttribution::classify(frame, self.hitch_limits_ns.unwrap_or([16_666_667; 4]))
+    }
+
     pub fn realtime() -> Self {
         Self {
             limits: vec![MetricLimit {
@@ -215,12 +218,9 @@ pub fn evaluate_budget(c: &PerfCapture, s: &PerfBudgetSpec) -> PerfBudgetReport 
     } else {
         &frames[..frames.len().min(count)]
     };
-    let coverage = (frames.iter().filter(|f| f.gpu_ns.value().is_some()).count() * 10000
-        / frames.len().max(1)) as u16;
-    let hitches: Vec<_> = frames
-        .iter()
-        .filter_map(|f| HitchAttribution::classify(f, s.hitch_limits_ns.unwrap_or([16_666_667; 4])))
-        .collect();
+    let measured = frames.iter().filter(|f| f.gpu_ns.value().is_some()).count() as u64;
+    let coverage = (measured * 10_000 / frames.len().max(1) as u64) as u16;
+    let hitches: Vec<_> = frames.iter().filter_map(|f| s.classify_hitch(f)).collect();
     // A hitch limit covers every domain in every sampled frame, including measured zeroes.
     let missing_hitch_evidence = s.max_hitches.is_some()
         && frames.iter().any(|f| {

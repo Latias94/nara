@@ -252,7 +252,11 @@ impl EngineHealthSnapshot {
 
     pub fn set_pacing(&mut self, in_flight: u32, limit: u32) {
         self.frames_in_flight = Measured(in_flight);
-        self.frame_limit = Measured(limit);
+        self.frame_limit = if limit == 0 {
+            Measurement::Unavailable(crate::ReasonCode::InvalidSample)
+        } else {
+            Measured(limit)
+        };
     }
 
     pub fn set_device_counts(&mut self, losses: u64, recoveries: u64, recent: u32) {
@@ -268,6 +272,7 @@ impl EngineHealthSnapshot {
 pub struct PressureCursor<W, L>(std::sync::Mutex<Option<PressureObservation<W, L>>>);
 #[derive(Debug)]
 struct PressureObservation<W, L> {
+    revision: u64,
     world: W,
     serial: u64,
     service: Option<(L, u32)>,
@@ -285,13 +290,29 @@ impl<W: Eq, L: Copy + Eq> PressureCursor<W, L> {
         service: Option<(L, u32)>,
         events: impl FnOnce(u64) -> (u64, Option<L>),
     ) -> Option<L> {
-        let mut state = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let old = state.as_ref().filter(|s| s.world == world);
-        let last = old.map_or(0, |s| s.serial);
+        let lock = || {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let (revision, last) = {
+            let state = lock();
+            let old = state.as_ref().filter(|s| s.world == world);
+            (
+                state.as_ref().map_or(0, |s| s.revision),
+                old.map_or(0, |s| s.serial),
+            )
+        };
         let (serial, event) = events(last);
+        let mut state = lock();
+        let old = state.as_ref().filter(|s| s.world == world);
+        // An overlapping observation may already have committed a newer cursor.
+        if state.as_ref().is_some_and(|s| s.revision != revision)
+            && let Some(newer) = old
+            && newer.serial >= serial
+        {
+            return newer.level;
+        }
         let level = if serial != last && event.is_some() {
             event
         } else if let Some(old) = old
@@ -302,7 +323,9 @@ impl<W: Eq, L: Copy + Eq> PressureCursor<W, L> {
         } else {
             service.map(|s| s.0).or(event)
         };
+        let revision = state.as_ref().map_or(1, |s| s.revision.wrapping_add(1));
         *state = Some(PressureObservation {
+            revision,
             world,
             serial,
             service,
@@ -327,6 +350,7 @@ pub struct HealthBudget {
     pub max_storage_quota_failures: Option<u64>,
     pub max_io_queued: Option<u32>,
     pub max_saturated_frames: Option<u64>,
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_drs_scale"))]
     pub min_drs_scale_bps: Option<u16>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,6 +385,18 @@ impl std::fmt::Display for HealthMetric {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?} ({})", self.code())
     }
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_drs_scale<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let value = <Option<u16> as serde::Deserialize>::deserialize(d)?;
+    HealthBudget {
+        min_drs_scale_bps: value,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(serde::de::Error::custom)?;
+    Ok(value)
 }
 
 impl HealthBudget {

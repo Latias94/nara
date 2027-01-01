@@ -1,7 +1,6 @@
 use super::*;
 use nara_telemetry::*;
 use serde::{Deserialize, Serialize};
-const MAGIC: &[u8] = b"NPF2";
 pub const DETAIL_TOPIC: &str = "nara.perf.detail";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PerfSummaryV2 {
@@ -28,7 +27,8 @@ pub struct PerfSummaryV2 {
 impl PerfSummaryV2 {
     pub fn sample(c: &PerfCapture, paused: bool, dropped: u64) -> Option<Self> {
         let f = c.frames.last()?;
-        let r = evaluate_budget(c, &PerfBudgetSpec::realtime());
+        let spec = PerfBudgetSpec::realtime();
+        let r = evaluate_budget(c, &spec);
         let v = f.vram;
         Some(Self {
             key: f.key,
@@ -48,7 +48,7 @@ impl PerfSummaryV2 {
             p95: r.checks[0].observed,
             coverage: r.gpu_coverage_bps,
             verdict: r.verdict,
-            hitch: r.hitches.last().map(|h| h.primary),
+            hitch: spec.classify_hitch(f).map(|h| h.primary),
             dropped,
         })
     }
@@ -74,24 +74,11 @@ impl PerfSummaryV2 {
         }
     }
     pub fn encode(&self, base: DevTelemetrySample) -> io::Result<DevChannelFrame> {
-        let mut f = base.into_frame();
-        f.payload.extend(MAGIC);
-        serde_json::to_writer(&mut f.payload, self)?;
-        if f.payload.len() > 1024 {
-            return Err(io::Error::other("oversized telemetry"));
-        }
-        Ok(f)
+        base.with_summary(self)
     }
     pub fn decode(f: &DevChannelFrame) -> Option<Self> {
-        if f.topic != TOPIC_TELEMETRY
-            || f.kind != DevFrameKind::Event
-            || f.encoding != DevFrameEncoding::Binary
-            || f.payload.len() > 1024
-            || f.payload.get(21..25)? != MAGIC
-        {
-            return None;
-        }
-        serde_json::from_slice(&f.payload[25..]).ok()
+        let (_, summary) = DevTelemetrySample::split(f).ok()?;
+        serde_json::from_slice(summary?).ok()
     }
 }
 #[derive(Default)]
@@ -206,7 +193,7 @@ impl PerfPublisher {
                 self.detail.push_back(DevChannelFrame::ack(
                     frame.sequence,
                     DETAIL_TOPIC,
-                    DevFrameEncoding::Binary,
+                    DevFrameEncoding::Json,
                     payload,
                 ));
                 return;
@@ -219,7 +206,7 @@ impl PerfPublisher {
         self.detail.push_back(DevChannelFrame::ack(
             frame.sequence,
             DETAIL_TOPIC,
-            DevFrameEncoding::Binary,
+            DevFrameEncoding::Json,
             serde_json::to_vec(&PerfCapture::default()).unwrap_or_default(),
         ));
     }
@@ -258,6 +245,12 @@ fn bounded_summary_detail_and_resume_ack() {
     assert!(wire.payload.len() <= 1024);
     assert_eq!(PerfSummaryV2::decode(&wire), Some(sample));
     assert_eq!(DevTelemetrySample::from_frame(&wire).unwrap(), base);
+    let mut malformed = wire;
+    malformed.payload.pop();
+    assert_eq!(DevTelemetrySample::from_frame(&malformed).unwrap(), base);
+    assert!(PerfSummaryV2::decode(&malformed).is_none());
+    malformed.payload[21] ^= 1;
+    assert!(DevTelemetrySample::from_frame(&malformed).is_err());
     assert_eq!(base.into_frame().payload.len(), 21);
     let mut publisher = PerfPublisher::default();
     let mut req = DevChannelFrame::request(DETAIL_TOPIC, DevFrameEncoding::Binary, vec![]);
@@ -269,6 +262,8 @@ fn bounded_summary_detail_and_resume_ack() {
     assert_eq!(publisher.detail[1].sequence, 2);
     let detail = publisher.detail.pop_front().unwrap();
     assert_eq!(detail.sequence, 1);
+    assert_eq!(detail.encoding, DevFrameEncoding::Json);
+    assert!(serde_json::from_slice::<PerfCapture>(&detail.payload).is_ok());
     assert!(detail.payload.len() <= 16384);
     let ack = DevControlEvent::ResumedPolicyPaused.into_frame(7);
     assert_eq!(
@@ -281,13 +276,14 @@ fn bounded_summary_detail_and_resume_ack() {
 fn paused_and_step_retry_after_the_telemetry_lane_drains() {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY + 1);
     let link = Arc::new(Link {
+        wake_writer: order.clone(),
         stream,
         closed: AtomicBool::new(false),
         before_enqueue: Mutex::default(),
     });
     let (queue, incoming) = lanes::channels();
-    let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
     let sender = DevChannelSender {
         outgoing: Arc::new(Mutex::new(SendQueue {
             credits: Credits::default(),
@@ -298,7 +294,7 @@ fn paused_and_step_retry_after_the_telemetry_lane_drains() {
         link: Arc::downgrade(&link),
     };
     let drain = || {
-        let lane = ordered.try_recv().unwrap();
+        let lane = ordered.try_recv().unwrap().unwrap();
         let Outgoing::Frame(f) = incoming.get(lane).try_recv().unwrap() else {
             panic!()
         };
@@ -335,4 +331,23 @@ fn paused_and_step_retry_after_the_telemetry_lane_drains() {
             .unwrap();
         assert!(ordered.try_recv().is_err());
     }
+}
+
+#[test]
+fn summary_hitch_only_describes_the_latest_frame() {
+    let mut capture = PerfCapture::default();
+    capture.frames.push(FrameSample {
+        cpu_work_ns: Measurement::Measured(50_000_000),
+        gpu_ns: Measurement::Measured(0),
+        ..Default::default()
+    });
+    assert_eq!(
+        PerfSummaryV2::sample(&capture, false, 0).unwrap().hitch,
+        Some(HitchClass::CpuWork)
+    );
+    capture.frames.push(FrameSample::default());
+    assert_eq!(
+        PerfSummaryV2::sample(&capture, false, 0).unwrap().hitch,
+        None
+    );
 }

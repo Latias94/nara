@@ -295,10 +295,7 @@ pub(super) fn transmit(
     deadline: Instant,
 ) -> Result<(), EditorIpcError> {
     let mut stream = DeadlineStream { stream, deadline };
-    while !frame.advance(&mut stream)? {
-        check_deadline(Instant::now(), deadline)?;
-    }
-    check_deadline(Instant::now(), deadline)
+    complete_frame(deadline, || Ok(frame.advance(&mut stream)?.then_some(())))
 }
 
 pub(super) fn receive<T: DeserializeOwned>(
@@ -308,12 +305,20 @@ pub(super) fn receive<T: DeserializeOwned>(
 ) -> Result<T, EditorIpcError> {
     let mut stream = DeadlineStream { stream, deadline };
     let mut reader = FrameReader::default();
+    complete_frame(deadline, || reader.advance(&mut stream, limit))
+}
+
+// DeadlineStream checks before each syscall. Only an incomplete frame needs
+// another time check here, even if decoding the final bytes took time.
+fn complete_frame<T>(
+    deadline: Instant,
+    mut advance: impl FnMut() -> Result<Option<T>, EditorIpcError>,
+) -> Result<T, EditorIpcError> {
     loop {
-        let result = reader.advance(&mut stream, limit)?;
-        check_deadline(Instant::now(), deadline)?;
-        if let Some(value) = result {
+        if let Some(value) = advance()? {
             return Ok(value);
         }
+        check_deadline(Instant::now(), deadline)?;
     }
 }
 
@@ -341,6 +346,25 @@ pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), Edit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_wins_over_a_deadline_crossed_during_io() {
+        let deadline = Instant::now();
+        let mut bytes = Vec::new();
+        let mut writer = FrameWriter::encode(&"ok", 128).unwrap();
+        complete_frame(deadline, || Ok(writer.advance(&mut bytes)?.then_some(()))).unwrap();
+        let mut reader = FrameReader::default();
+        let mut input = bytes.as_slice();
+        assert_eq!(
+            complete_frame(deadline, || reader.advance::<String>(&mut input, 128)).unwrap(),
+            "ok"
+        );
+        assert!(
+            complete_frame::<()>(deadline, || Ok(None))
+                .unwrap_err()
+                .is_timeout()
+        );
+    }
 
     #[test]
     fn fragmented_prefix_and_body_share_one_deadline() {

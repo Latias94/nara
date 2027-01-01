@@ -78,10 +78,12 @@ impl TraceEvent {
         string(out, &self.name)?;
         out.write_all(br#","cat":"#)?;
         string(out, &self.cat)?;
+        out.write_all(br#","ph":"#)?;
+        string(out, self.ph.encode_utf8(&mut [0; 4]))?;
         write!(
             out,
-            r#","ph":"{}","pid":{},"tid":{},"ts":{}"#,
-            self.ph, self.pid, self.tid, self.ts
+            r#","pid":{},"tid":{},"ts":{}"#,
+            self.pid, self.tid, self.ts
         )?;
         if let Some(d) = self.dur {
             write!(out, r#","dur":{d}"#)?;

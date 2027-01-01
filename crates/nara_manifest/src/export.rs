@@ -97,6 +97,10 @@ pub enum ManifestError {
     InvalidGpuCoverage(u16),
     #[error("{0}: expected a finite nonnegative budget limit")]
     InvalidBudgetLimit(&'static str),
+    #[error("min_drs_scale_bps must be in 1..=10000")]
+    InvalidDrsScale,
+    #[error("export features must contain a non-whitespace character")]
+    EmptyFeature,
     #[error("feature_tags must be nonempty and unique")]
     InvalidTags,
 }
@@ -109,6 +113,22 @@ fn canonical_target(id: &TargetProfileId) -> Result<&'static str, ManifestError>
     }
 }
 
+pub(super) fn validate_features(features: &[String]) -> Result<(), ManifestError> {
+    if features.iter().any(|feature| feature.trim().is_empty()) {
+        return Err(ManifestError::EmptyFeature);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_audio(audio: Option<&str>) -> Result<(), ManifestError> {
+    if let Some(audio) = audio
+        && !matches!(audio, "default" | "pcm" | "vorbis" | "opus")
+    {
+        return Err(ManifestError::UnknownAudioProfile(audio.into()));
+    }
+    Ok(())
+}
+
 impl<A> ProjectDelivery<A> {
     /// Named presets replace the base feature list. An explicit target must agree
     /// with the selected preset, including when it came from default_preset.
@@ -117,6 +137,14 @@ impl<A> ProjectDelivery<A> {
         preset: Option<&str>,
         explicit_target: Option<TargetProfileId>,
     ) -> Result<ResolvedExportProfile, ManifestError> {
+        validate_features(&self.features)?;
+        if let Some(web) = &self.web_features {
+            validate_features(web)?;
+        }
+        for entry in self.presets.values() {
+            validate_audio(entry.audio_profile.as_deref())?;
+            validate_features(&entry.features)?;
+        }
         let explicit = explicit_target.as_ref().map(canonical_target).transpose()?;
         let mut profile = if let Some(name) = preset.or(self.default_preset.as_deref()) {
             let selected = self
@@ -132,11 +160,6 @@ impl<A> ProjectDelivery<A> {
                     target: target.into(),
                     explicit: explicit.into(),
                 });
-            }
-            if let Some(audio) = selected.audio_profile.as_deref()
-                && !matches!(audio, "default" | "pcm" | "vorbis" | "opus")
-            {
-                return Err(ManifestError::UnknownAudioProfile(audio.into()));
             }
             ResolvedExportProfile {
                 preset: Some(name.into()),

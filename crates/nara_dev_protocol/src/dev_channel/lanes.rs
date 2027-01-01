@@ -22,13 +22,11 @@ impl Lane {
     pub(super) fn for_frame(frame: &DevChannelFrame) -> Self {
         match frame.topic.as_str() {
             TOPIC_CONTROL => Self::Control,
-            TOPIC_SESSION_RPC | TOPIC_BRIDGE | super::DETAIL_TOPIC => {
-                if frame.kind == super::DevFrameKind::Ack {
-                    Self::Reply
-                } else {
-                    Self::Rpc
-                }
-            }
+            TOPIC_SESSION_RPC | TOPIC_BRIDGE | super::DETAIL_TOPIC => match frame.kind {
+                super::DevFrameKind::Ack => Self::Reply,
+                super::DevFrameKind::Request => Self::Rpc,
+                super::DevFrameKind::Event => Self::Data,
+            },
             TOPIC_TELEMETRY => Self::Telemetry,
             _ => Self::Data,
         }

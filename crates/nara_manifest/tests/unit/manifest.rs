@@ -427,6 +427,10 @@ fn export_profiles_resolve_defaults_overrides_and_invalid_inputs() {
     }
     d.presets.get_mut("local").unwrap().audio_profile = Some("oops".into());
     assert!(matches!(
+        d.resolve_export_profile(Some("site"), None),
+        Err(Error::UnknownAudioProfile(_))
+    ));
+    assert!(matches!(
         d.resolve_export_profile(Some("local"), None),
         Err(Error::UnknownAudioProfile(_))
     ));
@@ -525,4 +529,30 @@ fn bitmask_serializer_does_not_shadow_storage_alias() {
     let mut trailing = bytes;
     trailing.push(0);
     assert!(Record::decode_postcard(&trailing).is_err());
+}
+
+#[test]
+fn drs_scale_domain_is_checked_during_toml_parsing() {
+    for n in [-1, 0, 1, 10000, 10001, 65536] {
+        let text = format!("{PROJECT}[verify.budget.health]\nmin_drs_scale_bps = {n}");
+        let result = ProjectManifest::parse_toml(&text);
+        if (1..=10000).contains(&n) {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("1..=10000"));
+        }
+    }
+}
+
+#[test]
+fn rejects_empty_features_and_invalid_unselected_presets() {
+    for invalid in [
+        "features = ['']",
+        "web_features = ['   ']",
+        "[delivery.presets.other]\ntarget = 'web'\nfeatures = ['ok',' ']",
+        "[delivery.presets.other]\ntarget = 'web'\naudio_profile = 'bad'",
+    ] {
+        let text = format!("{PROJECT}[delivery]\n{invalid}");
+        assert!(ProjectManifest::parse_toml(&text).is_err(), "{invalid}");
+    }
 }

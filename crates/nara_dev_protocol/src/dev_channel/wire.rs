@@ -516,9 +516,13 @@ pub struct DevTelemetrySample {
     pub frame_dt_ms: f32,
 }
 
+const TELEMETRY_BYTES: usize = 21;
+const SUMMARY_TAG: &[u8] = b"NPF2";
+const MAX_TELEMETRY_BYTES: usize = 1024;
+
 impl DevTelemetrySample {
     pub fn into_frame(self) -> DevChannelFrame {
-        let mut payload = Vec::with_capacity(21);
+        let mut payload = Vec::with_capacity(TELEMETRY_BYTES);
         payload.extend(self.frame_index.to_le_bytes());
         payload.extend(self.fixed_tick.to_le_bytes());
         payload.push(u8::from(self.paused));
@@ -526,15 +530,41 @@ impl DevTelemetrySample {
         DevChannelFrame::event(TOPIC_TELEMETRY, DevFrameEncoding::Binary, payload)
     }
 
-    pub fn from_frame(frame: &DevChannelFrame) -> io::Result<Self> {
+    pub(super) fn with_summary(
+        self,
+        summary: &super::PerfSummaryV2,
+    ) -> io::Result<DevChannelFrame> {
+        let mut frame = self.into_frame();
+        frame.payload.extend_from_slice(SUMMARY_TAG);
+        serde_json::to_writer(&mut frame.payload, summary)?;
+        if frame.payload.len() > MAX_TELEMETRY_BYTES {
+            return Err(invalid("oversized telemetry"));
+        }
+        Ok(frame)
+    }
+
+    // Parse the bounded binary envelope once. Only profiler consumers need to
+    // deserialize the optional summary, including on paused-frame retries.
+    pub(super) fn split(frame: &DevChannelFrame) -> io::Result<(Self, Option<&[u8]>)> {
         if !matches_frame(frame, TOPIC_TELEMETRY, DevFrameKind::Event) {
             return Err(invalid("expected a development telemetry event"));
         }
         let malformed = || invalid("invalid development telemetry sample");
-        let payload = if super::PerfSummaryV2::decode(frame).is_some() {
-            &frame.payload[..21]
+        if frame.payload.len() > MAX_TELEMETRY_BYTES {
+            return Err(malformed());
+        }
+        let (payload, tail) = frame
+            .payload
+            .split_at_checked(TELEMETRY_BYTES)
+            .ok_or_else(malformed)?;
+        let summary = if tail.is_empty() {
+            None
         } else {
-            &frame.payload
+            Some(
+                tail.strip_prefix(SUMMARY_TAG)
+                    .filter(|json| !json.is_empty())
+                    .ok_or_else(malformed)?,
+            )
         };
         let (frame, remaining) = payload.split_first_chunk().ok_or_else(malformed)?;
         let (tick, [paused, dt1, dt2, dt3, dt4]) =
@@ -546,12 +576,19 @@ impl DevTelemetrySample {
         if *paused > 1 || !frame_dt_ms.is_finite() || frame_dt_ms < 0.0 {
             return Err(invalid("invalid development telemetry sample"));
         }
-        Ok(Self {
-            frame_index: u64::from_le_bytes(*frame),
-            fixed_tick: u64::from_le_bytes(*tick),
-            paused: *paused == 1,
-            frame_dt_ms,
-        })
+        Ok((
+            Self {
+                frame_index: u64::from_le_bytes(*frame),
+                fixed_tick: u64::from_le_bytes(*tick),
+                paused: *paused == 1,
+                frame_dt_ms,
+            },
+            summary,
+        ))
+    }
+
+    pub fn from_frame(frame: &DevChannelFrame) -> io::Result<Self> {
+        Self::split(frame).map(|(base, _)| base)
     }
 }
 

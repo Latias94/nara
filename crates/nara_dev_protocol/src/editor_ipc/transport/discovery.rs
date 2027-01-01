@@ -367,7 +367,8 @@ impl Publication {
             Err(error) if error.code != EditorIpcErrorCode::NotFound => return Err(error),
             _ => 0,
         };
-        let last = current.max(names.last_epoch(&directory).map_err(publish_error)?);
+        let persisted = names.last_epoch(&directory).map_err(publish_error)?;
+        let last = current.max(persisted);
         if allocate {
             info.endpoint.boot_epoch = last.checked_add(1).ok_or_else(|| {
                 EditorIpcError::new(EditorIpcErrorCode::Conflict, "editor boot epoch exhausted")
@@ -392,7 +393,7 @@ impl Publication {
             published: None,
             committed: false,
         };
-        if allocate {
+        if info.endpoint.boot_epoch > persisted {
             names
                 .write_epoch(&directory, &stage.temporary, file, info.endpoint.boot_epoch)
                 .map_err(publish_error)?;
