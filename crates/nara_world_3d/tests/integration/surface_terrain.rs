@@ -1114,6 +1114,103 @@ mod gpu_native {
     use super::*;
     use nara_render_3d::ShadowConfig3d;
 
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn terrain_debug_selects_cascades_by_depth_and_rings_by_instance() {
+        use nara_render_3d::RenderDebugView3d;
+        use nara_render_core::gpu::post_process::HdrSettings;
+        let mut scene = Scene::new(vulkan(), None);
+        sun(&mut scene, 27.);
+        let pose = Transform::from_translation(Vec3::new(0., 12., 12.))
+            .with_looking_to(Vec3::new(0., -1., -1.), Vec3::Y);
+        scene.world.entity_mut(scene.camera).insert((
+            GlobalTransform::from_transform(pose),
+            HdrSettings::linear(),
+            RenderDebugView3d::ShadowCascades,
+        ));
+        scene.mapping = scene
+            .world
+            .get::<Camera>(scene.camera)
+            .unwrap()
+            .projection
+            .view_mapping(
+                pose.affine().into(),
+                ViewportRect::from_extent(scene.image.extent()).unwrap(),
+            )
+            .unwrap();
+        let mut terrain =
+            Terrain3d::new(Heightfield3dAsset::flat(193, 193, Vec2::splat(48.), 0.).unwrap());
+        terrain.settings.ring_grid_resolution = 16;
+        terrain.settings.cast_shadows = true;
+        terrain.settings.layers = vec![TerrainLayer3d {
+            base_color: Color::rgb(0.8, 0.15, 0.03),
+            ..Default::default()
+        }];
+        scene.world.spawn((terrain, GlobalTransform::IDENTITY));
+        // Orthographic splits at 9, 18 and 27 units from the near plane.
+        let (pixels, _) = scene.render(0).unwrap();
+        let [green, amber, sky, far] =
+            [14., 4., -8., -15.5].map(|z| scene.pixel(&pixels, Vec3::Z * z));
+        assert!(
+            green[1] > 190 && green[0] < 100 && green[2] < 140,
+            "{green:?}"
+        );
+        assert!(
+            amber[0] > amber[1] && amber[1] > 160 && amber[2] < 95,
+            "{amber:?}"
+        );
+        assert!(sky[2] > 200 && sky[1] > 135 && sky[0] < 100, "{sky:?}");
+        assert!(
+            far[2] > far[0] && far[0] > far[1] && far[2] < 150,
+            "{far:?}"
+        );
+        scene
+            .world
+            .entity_mut(scene.camera)
+            .insert(RenderDebugView3d::LodLevel);
+        let (pixels, _) = scene.render(1).unwrap();
+        // The camera anchor is at z=12. Ring radii are 2, 4 and 8 world units.
+        let [inner, middle, outer] = [12., 9., 6.].map(|z| scene.pixel(&pixels, Vec3::Z * z));
+        assert!(
+            inner[1] > 190 && inner[0] < 100 && inner[2] < 130,
+            "{inner:?}"
+        );
+        assert!(
+            middle[0] > 190 && middle[1] > 190 && middle[2] < 100,
+            "{middle:?}"
+        );
+        assert!(
+            outer[0] > 190 && (100..180).contains(&outer[1]) && outer[2] < 90,
+            "{outer:?}"
+        );
+        // Removing the diagnostic must restore the ordinary camera shader immediately.
+        scene
+            .world
+            .entity_mut(scene.camera)
+            .remove::<RenderDebugView3d>();
+        for (frame, shading, expected) in [
+            (2, nara_render_3d::CameraShading3d::Unlit, [231u8, 108, 48]),
+            (3, nara_render_3d::CameraShading3d::Normals, [188, 255, 188]),
+        ] {
+            scene
+                .world
+                .get_mut::<Camera>(scene.camera)
+                .unwrap()
+                .pbr_mut()
+                .unwrap()
+                .shading = shading;
+            let (pixels, _) = scene.render(frame).unwrap();
+            let actual = scene.pixel(&pixels, Vec3::ZERO);
+            assert!(
+                actual[..3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(&a, b)| a.abs_diff(b) <= 16),
+                "{shading:?}: {actual:?}"
+            );
+        }
+    }
+
     fn sun(scene: &mut Scene, distance: f32) {
         scene.world.insert_resource(ShadowConfig3d {
             cascade_resolution: 1024,

@@ -24,6 +24,7 @@ mod auto_exposure3d;
 pub mod cascade_fit;
 pub mod clusters;
 mod components3d;
+mod debug_view3d;
 mod detail_layer;
 mod effects3d;
 pub use clusters::PackedClusterView;
@@ -88,6 +89,7 @@ pub use components3d::{
     MaterialInstanceData3d, NotDecalReceiver, NotShadowCaster, NotShadowReceiver, Outline3d,
     Pickable3d, ProceduralSky, ShadowLodPolicy, ShadowMobility3d,
 };
+pub use debug_view3d::RenderDebugView3d;
 pub use detail_layer::{DetailLayer3d, SurfaceMapping3d};
 pub use gi3d::{
     AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, GiDirtyRegion3d, GiDirtyRegionShape3d,
@@ -190,8 +192,8 @@ pub mod prelude {
     pub use crate::model_scene::{ModelCharacterRig3d, ModelSkeletalClips3d, ModelTypedClipHandle};
     pub use crate::{
         AdmissionPolicy, CameraLightingCut3d, DetailLayer3d, InkCreaseSettings3d,
-        PainterlySettings3d, Pickable3d, RenderScalePolicy, SurfaceMapping3d, TemporalUpscaler,
-        UpscalerPreference,
+        PainterlySettings3d, Pickable3d, RenderDebugView3d, RenderScalePolicy, SurfaceMapping3d,
+        TemporalUpscaler, UpscalerPreference,
     };
     pub use nara_asset::AssetSlot;
     pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
@@ -211,6 +213,7 @@ macro_rules! render_components_3d {
             ShadowMobility3d,
             SkinnedMultiMesh3d,
             Pickable3d,
+            RenderDebugView3d,
             LodGroup3d,
             LodSettings3d,
             CameraOcclusionFade3d,
@@ -481,6 +484,7 @@ mod catalog_tests {
             "nara.Pickable3d",
             "nara.ProceduralSky",
             "nara.ReflectionCapture3d",
+            "nara.RenderDebugView3d",
             "nara.River3d",
             "nara.ShadowMobility3d",
             "nara.SkinnedMultiMesh3d",
@@ -549,6 +553,7 @@ mod tests {
 
         let schemas = super::builtin_render_data_3d_schemas().unwrap();
         for schema in [
+            super::RenderDebugView3d::type_schema().unwrap(),
             super::AutoExposure3d::type_schema().unwrap(),
             super::TaaSettings::type_schema().unwrap(),
             super::TemporalUpscaler::type_schema().unwrap(),

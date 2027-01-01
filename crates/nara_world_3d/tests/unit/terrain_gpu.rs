@@ -683,3 +683,29 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
     assert!(terrain.lighting.is_none());
     assert!(terrain.gpu.as_ref().unwrap().bindings.is_empty());
 }
+
+#[test]
+fn terrain_captures_shading_per_camera_and_clears_removed_overrides() {
+    use nara_core::ViewMapping3d;
+    use nara_render_3d::{CameraShading3d, RenderDebugView3d};
+    let mut world = World::new();
+    let mut camera = Camera::pbr_3d();
+    camera.pbr_mut().unwrap().shading = CameraShading3d::Normals;
+    let a = world.spawn((camera, RenderDebugView3d::LodLevel)).id();
+    let b = world
+        .spawn((Camera::pbr_3d(), RenderDebugView3d::ShadowCascades))
+        .id();
+    let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
+    let packet = crate::gpu::test_frame(&world, [(a, mapping), (b, mapping)]);
+    let mut feature = TerrainFeature3d::default();
+    assert_eq!(feature.name(), "world.terrain");
+    for expected in [[7, 5], [2, 0]] {
+        feature.extract(&world, &[&packet]);
+        let views = feature.views.lock().unwrap();
+        for (view, code) in packet.views().iter().zip(expected) {
+            assert_eq!(views[&view.id].shading, code);
+        }
+        world.entity_mut(a).remove::<RenderDebugView3d>();
+        world.entity_mut(b).insert(RenderDebugView3d::None);
+    }
+}

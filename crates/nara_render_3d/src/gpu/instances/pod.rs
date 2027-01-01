@@ -7,6 +7,22 @@ pub(super) const REFLECTED_SKIN: u32 = 1 << 3;
 pub(super) const NO_DECAL_RECEIVER: u32 = 1 << 6;
 pub(super) const NO_SHADOW_RECEIVER: u32 = 1 << 4;
 pub(super) const USES_SCENE_COLOR: u32 = 1 << 5;
+// Bit 6 belongs to decal exclusion. Bits 16..31 hold the occlusion loss.
+const DRAW_LOD_SHIFT: u32 = 7;
+const DRAW_IS_IMPOSTOR: u32 = 1 << 9;
+
+pub(super) fn is_impostor(shader: &ShaderMaterial3d) -> bool {
+    static DIGEST: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+    DIGEST
+        .get_or_init(|| {
+            nara_pbr_shader::builtin_octahedral_impostor_material()
+                .ok()
+                .map(|asset| asset.compiled().digest())
+        })
+        .as_ref()
+        == Some(&shader.digest())
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(in crate::gpu) struct DrawData {
@@ -50,6 +66,16 @@ impl DrawAppearance {
 }
 
 impl DrawData {
+    pub(super) fn set_lod_debug(&mut self, variant: Variant, impostor: bool) {
+        let level = match variant {
+            Variant::Authored => 0,
+            Variant::Level(level) | Variant::Dithered(_, level) => level.min(3) as u32,
+        };
+        self.flags = (self.flags & !(7 << DRAW_LOD_SHIFT))
+            | (level << DRAW_LOD_SHIFT)
+            | (u32::from(impostor) * DRAW_IS_IMPOSTOR);
+    }
+
     pub(in crate::gpu) fn skin_flags(self) -> u32 {
         self.flags & REFLECTED_SKIN
     }
@@ -58,6 +84,11 @@ impl DrawData {
         self.skin_count = 0;
         self.morph[2] = 0;
         self.flags &= !REFLECTED_SKIN;
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn lod_debug_bits(self) -> u32 {
+        (self.flags >> DRAW_LOD_SHIFT) & 7
     }
 
     #[cfg(test)]

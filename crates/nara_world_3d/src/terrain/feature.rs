@@ -21,8 +21,8 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
     gpu::{GpuAllocationId, SubmissionFieldTexture, WgpuRenderError, bind_group},
 };
-use nara_render_data::RenderLayers;
-use nara_render_data_3d::{TerrainMaterialSet3d, TerrainMaterialSplat3d};
+use nara_render_data::{Camera, CameraShading3d, RenderLayers};
+use nara_render_data_3d::{RenderDebugView3d, TerrainMaterialSet3d, TerrainMaterialSplat3d};
 
 use crate::{
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
@@ -46,6 +46,7 @@ mod clipmap;
 mod prepare;
 mod resources;
 mod uniforms;
+use uniforms::AccumulationUniform;
 
 use clipmap::{TileCache, terrain_bounds, visible_tiles};
 
@@ -77,7 +78,7 @@ struct TerrainUniform {
     texture_masks: [[u32; 4]; MAX_LAYERS / 4],
     material_grid: [u32; 4],
     blend: [f32; 4],
-    accumulation: AccumulationUniform,
+    accumulation: PackedAccumulation,
 }
 
 #[repr(C)]
@@ -91,7 +92,7 @@ struct LayerUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct AccumulationUniform {
+struct PackedAccumulation {
     cascades: [[f32; 4]; 3],
     snow: [f32; 4],
     litter: [f32; 4],
@@ -181,11 +182,18 @@ struct TerrainSnapshot {
 
 #[derive(Default)]
 struct TerrainView {
+    shading: u32,
     target: Option<(RenderTarget, RenderTarget, RenderPresentationStamp)>,
     world_origin: [f64; 3],
     snow: Option<SnowRevision>,
     untracked_snow: bool,
     tiles: TileCache,
+}
+
+#[derive(Clone, Copy)]
+struct TerrainOverrides {
+    accumulation: SurfaceAccumulationOverrides3d,
+    shading: u32,
 }
 
 /// Draws terrain into the opaque color and reverse-Z depth before translucency.
@@ -199,7 +207,7 @@ pub struct TerrainFeature3d {
     snapshot_world: Option<WorldId>,
     warned_splats: HashSet<Entity>,
     textures: Vec<TerrainTextures>,
-    overrides: Vec<SurfaceAccumulationOverrides3d>,
+    overrides: Vec<TerrainOverrides>,
     heightfield_buffers: SharedHeightfieldBuffers,
     gpu: Option<TerrainGpu>,
     submission: Option<NonZeroU64>,
@@ -308,6 +316,10 @@ impl TerrainFeature3d {
 }
 
 impl RenderFeature3d for TerrainFeature3d {
+    fn name(&self) -> &'static str {
+        "world.terrain"
+    }
+
     fn begin_frame_extraction(&mut self, _: &World, _: &[&RenderFramePacket], _: bool) {
         self.clear_views();
     }
@@ -410,9 +422,18 @@ impl RenderFeature3d for TerrainFeature3d {
         for frame in frames {
             for view in frame.views() {
                 if self.extraction.view_layers.contains_key(&view.id) {
+                    let camera = world
+                        .get::<Camera>(view.camera_entity)
+                        .and_then(Camera::pbr)
+                        .map_or(CameraShading3d::Lit, |camera| camera.shading);
+                    let debug = world
+                        .get::<RenderDebugView3d>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default();
                     views.insert(
                         view.id,
                         TerrainView {
+                            shading: debug.shading_id(camera),
                             target: Some((
                                 frame.target().logical_id(),
                                 frame.temporal_target(),
@@ -444,10 +465,13 @@ impl RenderFeature3d for TerrainFeature3d {
         self.overrides.clear();
         self.overrides
             .extend(self.extraction.surfaces.iter().map(|surface| {
-                world
-                    .get::<SurfaceAccumulationOverrides3d>(surface.entity)
-                    .copied()
-                    .unwrap_or_default()
+                TerrainOverrides {
+                    accumulation: world
+                        .get::<SurfaceAccumulationOverrides3d>(surface.entity)
+                        .copied()
+                        .unwrap_or_default(),
+                    shading: CameraShading3d::Lit as u32,
+                }
             }));
         if let Some(gpu) = &mut self.gpu {
             gpu.begin_submission(self.submission);
@@ -585,6 +609,22 @@ impl RenderFeature3d for TerrainFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
+        let shading = self
+            .views
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&view.view.id)
+            .map_or(0, |state| state.shading);
+        // All surfaces in a color pass use the same camera. Only switch on a mode change.
+        if self
+            .overrides
+            .first()
+            .is_some_and(|item| item.shading != shading)
+        {
+            for item in &mut self.overrides {
+                item.shading = shading;
+            }
+        }
         self.prepare_surface(view, gpu, view.into(), board, true)
     }
 
@@ -702,7 +742,8 @@ impl TerrainFeature3d {
             for ring in &tiles.transforms[..tiles.count] {
                 ring.map(f32::to_bits).hash(&mut hash);
             }
-            let scale = finite(self.overrides[*index].snow_scale, 1.0).clamp(0.0, 16.0);
+            let scale =
+                finite(self.overrides[*index].accumulation.snow_scale, 1.0).clamp(0.0, 16.0);
             if (snow != 0 || view.untracked_snow)
                 && scale > 0.0
                 && let Some(material) = self.snapshots[&surface.entity].snow_material()

@@ -43,6 +43,37 @@ const SHADING_LIT = 0u;
 const SHADING_UNLIT = 1u;
 const SHADING_NORMALS = 2u;
 const SHADING_AMBIENT_OCCLUSION = 3u;
+const SHADING_SHADOW_CASCADES = 5u;
+const SHADING_CLUSTER_DENSITY = 6u;
+const SHADING_LOD_LEVEL = 7u;
+const SURFACE_MASK = 0x00ffffffu;
+
+// Match directional_visibility, including the final fade to the far region.
+fn cascade_color(splits: vec4f, depth: f32) -> vec3f {
+    if splits.z <= 0.0 || depth >= splits.z { return vec3f(0.105, 0.045, 0.21); }
+    let level = u32(depth > splits.x) + u32(depth > splits.y);
+    let previous = select(0.0, splits[max(level, 1u) - 1u], level > 0u);
+    let end = splits[level];
+    let start = mix(end, previous, splits.w);
+    if depth > start {
+        return mix(vec3f(0.10, 0.95, 1.0), vec3f(0.92, 1.0, 1.0), smoothstep(start, end, depth));
+    }
+    return array<vec3f, 3>(vec3f(0.04, 0.92, 0.15), vec3f(1.0, 0.62, 0.035),
+        vec3f(0.08, 0.48, 1.0))[level];
+}
+
+fn density_color(count: u32) -> vec3f {
+    if count == 0u { return vec3f(0.015, 0.028, 0.07); }
+    if count <= 2u { return mix(vec3f(0.02, 0.20, 0.98), vec3f(0.02, 0.75, 0.74), f32(count - 1u)); }
+    if count <= 6u { return mix(vec3f(0.06, 0.86, 0.12), vec3f(1.0, 0.90, 0.04), f32(count - 3u) / 3.0); }
+    if count <= 12u { return vec3f(1.0, 0.42 - 0.045 * f32(count - 7u), 0.015); }
+    return vec3f(1.0, 0.02, 0.015);
+}
+
+fn debug_form(normal: vec3f) -> f32 {
+    // Fixed key light keeps diagnostics stable even without a sun.
+    return 0.78 + 0.22 * saturate(dot(normal, normalize(vec3f(0.4, 0.8, 0.45))));
+}
 
 struct Light {
     position_range: vec4<f32>,

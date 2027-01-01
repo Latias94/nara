@@ -313,7 +313,8 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         let prefix = counts + inclusive_scan(lane, visible);
         if visible.x != 0u {
             // Keep the original view instance index for the motion history lookup and pack signed LOD cross-fade in .z.
-            let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, fade_bits, templates[argument].surface_index_override);
+            let surface_lod = templates[argument].surface_index_override | (lod_info.y << 24u);
+            let draw_instance = vec4u(bounds[slot].draw_slot, batch.w + member, fade_bits, surface_lod);
             draw_slots[lod_info.x + prefix.x - 1u] = draw_instance;
             if visible.y != 0u {
                 draw_slots[params.slot_stride + lod_info.x + prefix.y - 1u] = draw_instance;
