@@ -494,3 +494,26 @@ fn a_zero_weight_blend_cannot_restore_an_out_of_bounds_origin_after_lens_refresh
     );
     assert_eq!(listener_position(w, eye), -Vec3::X * 4095.);
 }
+
+#[test]
+fn large_physical_and_directed_arms_keep_their_independent_offsets() {
+    let mut app = app();
+    let w = app.world_mut().unwrap();
+    let pivot = w.spawn(Transform::IDENTITY).id();
+    let eye = w
+        .spawn((
+            Camera::pbr_3d(),
+            CameraBrain::default(),
+            CameraFollowTarget(pivot),
+            SpringArm3d::new(Vec3::Z * 1e20),
+            AudioListener3d,
+        ))
+        .id();
+    w.spawn((VirtualCamera::pbr_3d(), Transform::from_xyz(1e20, 0., 0.)));
+    app.step_fixed(Duration::from_secs_f64(1. / 60.)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform>(eye).unwrap().translation,
+        Vec3::Z * 1e20
+    );
+    assert_eq!(listener_position(app.world(), eye), Vec3::X * 1e20);
+}

@@ -7,7 +7,7 @@ use image::{
     codecs::png::{PngDecoder, PngEncoder},
 };
 use nara_core::vfs::{open_and_read_bounded, write_atomic};
-use nara_dev_protocol::visual_verification::validate_png_output;
+use nara_dev_protocol::visual_verification::{OutputValidationError, validate_png_output};
 pub use nara_dev_protocol::visual_verification::{VisualDiffReport, VisualTolerance};
 
 #[derive(Debug, thiserror::Error)]
@@ -261,13 +261,13 @@ pub fn assert_png_matches(
     let (width, height) = actual.dimensions();
     let mut report = compare_rgba8(&actual, &golden, width, height, tolerance)?;
     if let Some(path) = diff_out {
-        let dest = validate_png_output(path, &[actual_path, golden_path]).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::InvalidInput && !path.is_dir() {
-                VisualDiffError::InvalidOutput(err)
-            } else {
-                VisualDiffError::Io(err)
-            }
-        })?;
+        let dest =
+            validate_png_output(path, &[actual_path, golden_path]).map_err(|err| match err {
+                OutputValidationError::InvalidRequest(error) => VisualDiffError::InvalidOutput(
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error),
+                ),
+                OutputValidationError::Io(error) => VisualDiffError::Io(error),
+            })?;
         let mut png = Vec::new();
         PngEncoder::new(&mut png).write_image(
             &heatmap(&actual, &golden),

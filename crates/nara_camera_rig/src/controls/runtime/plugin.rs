@@ -1,26 +1,4 @@
-use super::{checkpoint::*, cursor::CursorGrabLeases, pbr_override::*, step::*};
-use crate::{
-    CameraBrain, OrbitCamera3d, OrbitCameraState3d, RigDiagnostics, RigIssue, SpringArm3d,
-    SpringArmState3d,
-    director::{
-        advance_camera_frame, commit_camera_history, publish_brain_poses,
-        queue_fixed_timeline_cuts, rebase_brains, refresh_presented_lenses, resample_active_brains,
-    },
-    exact_step, follow,
-    optics::{sync_lens_dof, sync_lens_projection},
-    shake,
-};
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut, With, bevy_ecs};
-use nara_input::INPUT_PLUGIN_ID;
-use nara_render_data::{Camera, CameraBinding, CameraPipelines};
-use nara_render_frame::view_values::CameraCanvasSet;
-use nara_scene::{
-    WorldOriginRebase,
-    spatial::{
-        InheritedVisibility, OriginRebaseHandlerSet, SpatialExtractSet, SpatialFixedSet, SpatialSet,
-    },
-};
+use super::*;
 
 /// Installs the stock camera controller systems. Add a rig alongside [`Camera`] on a scene
 /// root. Combine [`OrbitCamera3d`] with [`SpringArm3d`] to damp and sweep the orbit's desired
@@ -31,9 +9,9 @@ use nara_scene::{
 /// a known logical pointer position.
 /// Follow targets should be written before the corresponding scene spatial propagation.
 /// Stock fly and orbit controls see only the selected seat's unconsumed input in the target window.
-/// Use [`crate::CameraInputTarget::viewport`] when rigs share a window and seat.
+/// Use [`CameraInputTarget::viewport`] when rigs share a window and seat.
 /// [`CameraBrain`] directs the presentation pose of cameras and their descendants. The rig
-/// supplies its fallback pose. [`crate::CameraShake`] offsets the extracted view.
+/// supplies its fallback pose. [`CameraShake`] offsets the extracted view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CameraRigPlugin;
 
@@ -84,7 +62,7 @@ impl Plugin for CameraRigPlugin {
         app.init_resource::<RigPoseWrites>()?;
         app.init_resource::<PreparedCameraFrame>()?
             .register_presentation_resource_checkpoint::<PreparedCameraFrame>()?;
-        app.init_resource::<crate::CameraPresentationPoses>()?;
+        app.init_resource::<CameraPresentationPoses>()?;
         app.init_resource::<nara_scene::spatial::AudioListenerPoses3d>()?;
         shake::install(app)?;
         #[cfg(feature = "3d")]
@@ -234,58 +212,10 @@ impl Plugin for CameraRigPlugin {
     }
 }
 
-fn has_brains(brains: Query<(), With<CameraBrain>>) -> bool {
-    !brains.is_empty()
-}
-
-// Runtime-only tools can evaluate both pipelines without installing view producers.
-fn require_pipelines(
-    installed: Option<Res<CameraPipelines>>,
-    cameras: Query<(
-        &Camera,
-        Option<&CameraBinding>,
-        Option<&InheritedVisibility>,
-    )>,
-) -> nara_ecs::SystemResult {
-    #[cfg(not(any(feature = "2d", feature = "3d")))]
-    if installed.is_none() {
-        return Ok(());
-    }
-    let empty = CameraPipelines::default();
-    let pipelines = installed.as_deref().unwrap_or(&empty);
-    for (camera, binding, visibility) in &cameras {
-        if camera.is_active(binding, visibility, false) {
-            pipelines
-                .require(camera.kind())
-                .map_err(bevy_ecs::error::BevyError::error)?;
-        }
-    }
-    Ok(())
-}
-
-fn clear_diagnostics(mut diagnostics: ResMut<RigDiagnostics>) {
-    diagnostics.0.clear();
-}
-type BrainBindings<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static mut CameraBrain,
-        Option<(
-            &'static Camera,
-            &'static nara_render_frame::CameraViewIdentity<Camera>,
-        )>,
-    ),
->;
-
-fn check_brains(mut brains: BrainBindings, mut diagnostics: ResMut<RigDiagnostics>) {
-    for (e, mut brain, physical) in &mut brains {
-        if let Some((camera, identity)) = physical {
-            brain.bind_camera(camera, identity.incarnation());
-        } else {
-            brain.unbind_camera();
-            diagnostics.report(e, RigIssue::MissingPhysicalCamera);
-        }
-    }
+#[cfg(feature = "3d")]
+fn publish_pbr_lenses(
+    resolved: Res<crate::ResolvedCameraLenses>,
+    mut active: ResMut<nara_render_data_3d::ActiveCameraLenses>,
+) {
+    active.0.extend(resolved.iter_dof());
 }

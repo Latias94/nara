@@ -1,193 +1,251 @@
-use super::{checkpoint::PreparedCameraFrame, cursor::CursorGrabLeases};
 #[cfg(feature = "physics-3d")]
-use crate::SpringArmCollision3d;
+use super::SpringArmCollision3d;
 use crate::{
-    CameraBrain, CameraConfiner, CameraFollowTarget, CameraLens, FlyCamera3d, OrbitCamera3d,
-    OrbitCameraState3d, RigDiagnostics, RigIssue, SpringArm3d, SpringArmState3d, TelephotoRig,
-    confiner::Constraints,
-    controls::{spring_arm::ArmGoal, telephoto::TelephotoState},
-    director::{publish_brain_poses, refresh_active_brains, refresh_presented_lenses},
-    input::{CameraInput, CameraInputTarget},
+    CameraBrain, CameraLens, CameraPresentationPoses, CameraShake, CameraShakeState, FlyCamera3d,
+    OrbitCamera3d, OrbitCameraState3d, SpringArm3d, SpringArmState3d,
+    controls::spring_arm::ArmGoal,
+    director::{
+        advance_camera_frame, commit_camera_history, publish_brain_poses,
+        queue_fixed_timeline_cuts, rebase_brains, refresh_active_brains, refresh_presented_lenses,
+        resample_active_brains, resample_camera_frame,
+    },
+    optics::{sync_lens_dof, sync_lens_projection},
+    shake,
+};
+
+use std::{collections::HashMap, f32::consts::FRAC_PI_2};
+
+use super::telephoto::TelephotoState;
+use crate::{
+    CameraConfiner, CameraFollowTarget, TelephotoRig, confiner::Constraints, follow,
     schema_values::PoseEntity3d,
 };
-use nara_app::{FixedTime, RealTime, VirtualTime};
-use nara_core::Vec3;
+use nara_app::{
+    App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    RealTime, VirtualTime,
+};
+use nara_core::{Quat, Vec3};
 use nara_ecs::{
-    ChildOf, Commands, DetectChangesMut, Entity, Has, Or, Query, Res, ResMut, Resource,
-    SystemParam, With, Without, World,
+    ChildOf, Commands, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query, Res, ResMut,
+    Resource, SystemParam, With, Without, World,
     bevy_ecs::{self, query::QueryData},
 };
-use nara_render_data::{Camera, CameraBinding};
+use nara_input::INPUT_PLUGIN_ID;
 use nara_scene::spatial::{
-    GlobalTransform, InheritedVisibility, SpatialRoots, Transform, propagate_dirty_entities,
+    GlobalTransform, InheritedVisibility, OriginRebaseHandlerSet, SpatialExtractSet,
+    SpatialFixedSet, SpatialRoots, SpatialSet, Transform, propagate_dirty_entities,
 };
-use nara_scene::{SceneManager, SceneMember, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
-use nara_window::{CursorOptions, PrimaryWindowId, Window};
+use nara_scene::{
+    SceneManager, SceneMember, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+};
+use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window};
+
+use crate::{
+    exact_step,
+    input::{CameraInput, CameraInputTarget},
+};
+
+use crate::{RigDiagnostics, RigIssue};
+use nara_render_data::{Camera, CameraBinding, CameraPipelines, CameraShotOverrides, ShotOverride};
+use nara_render_frame::view_values::CameraCanvasSet;
+mod plugin;
+mod rebase;
+pub use plugin::{CAMERA_RIG_PLUGIN_ID, CameraRigPlugin};
+use rebase::*;
 
 #[derive(Default, Resource)]
-pub(super) struct RigPoseWrites(Vec<Entity>);
+struct PreparedCameraFrame(Option<u64>);
 
-pub(super) fn propagate_rig_poses(world: &mut World) -> nara_ecs::SystemResult {
+// The frame and its directors are reversible presentation state. They have no
+// simulation owners or values to contribute to the fixed digest.
+impl nara_app::FixedResourceCheckpoint for PreparedCameraFrame {
+    const KEY: &'static str = "camera-rig.presentation";
+
+    fn encode(&self, _: &World, _: &mut nara_app::FixedBytes<'_>) {}
+
+    fn capture(
+        &self,
+        world: &World,
+    ) -> Result<nara_app::FixedCapturedResource, nara_app::FixedCheckpointError> {
+        type All = nara_ecs::Allow<nara_ecs::Disabled>;
+        let frame = self.0;
+        let mut saved = HashMap::new();
+        if let Some(mut query) = world.try_query_filtered::<(Entity, &CameraBrain), All>() {
+            saved.extend(query.iter(world).map(|(e, brain)| (e, brain.checkpoint())));
+        }
+        Ok(nara_app::FixedCapturedResource {
+            preflight: None,
+            restore: Box::new(move |world, phase| {
+                if phase == nara_app::FixedRestorePhase::Finalize {
+                    world.resource_mut::<PreparedCameraFrame>().0 = frame;
+                    // Camera lifetimes belong to the host. Clear newly created directors
+                    // without resurrecting any cameras removed since the snapshot.
+                    for (entity, mut brain, physical, binding, visibility, disabled) in world
+                        .query_filtered::<(
+                            Entity,
+                            &mut CameraBrain,
+                            Option<(&Camera, &nara_render_frame::CameraViewIdentity<Camera>)>,
+                            Option<&CameraBinding>,
+                            Option<&InheritedVisibility>,
+                            Has<nara_ecs::Disabled>,
+                        ), All>()
+                        .iter_mut(world)
+                    {
+                        if let Some(state) = saved.get(&entity)
+                            && let Some((camera, identity)) = physical
+                            && CameraBrain::matches_camera(state, camera, identity.incarnation())
+                            && camera.is_active(binding, visibility, disabled)
+                        {
+                            brain.restore_checkpoint(state);
+                        } else {
+                            brain.unbind_camera();
+                        }
+                    }
+                    // Listeners and descendants must immediately stop observing an
+                    // abandoned branch, even before another tick or display frame.
+                    world
+                        .run_system_cached::<(), _, _>(publish_brain_poses)
+                        .map_err(
+                            |_| nara_app::FixedCheckpointError::ResourceRestoreMismatch {
+                                resource: Self::KEY,
+                                reason: "could not republish camera poses",
+                            },
+                        )?;
+                }
+                Ok(())
+            }),
+        })
+    }
+}
+
+fn mark_camera_frame_prepared(now: Res<RealTime>, mut frame: ResMut<PreparedCameraFrame>) {
+    frame.0 = Some(now.frame);
+}
+
+fn has_brains(brains: Query<(), With<CameraBrain>>) -> bool {
+    !brains.is_empty()
+}
+
+#[derive(Default, Resource)]
+struct RigPoseWrites(Vec<Entity>);
+
+fn propagate_rig_poses(world: &mut World) -> nara_ecs::SystemResult {
     world.resource_scope(|world, writes: nara_ecs::Mut<RigPoseWrites>| {
         propagate_dirty_entities(world, &writes.0)
     })
 }
 
-type TargetlessOrbits<'w, 's> = Query<
-    'w,
-    's,
-    (
+fn advance_unprepared_camera_frame(world: &mut World) -> nara_ecs::SystemResult {
+    if world.resource::<PreparedCameraFrame>().0 == Some(world.resource::<RealTime>().frame) {
+        resample_camera_frame(world)
+    } else {
+        advance_camera_frame(world)
+    }
+}
+
+/// The brain supplies the unshaken presentation pose. Shake is sampled once for the view.
+#[derive(SystemParam)]
+struct CameraEffects3d<'w, 's> {
+    time: Res<'w, VirtualTime>,
+    now: Res<'w, RealTime>,
+    brains: Query<'w, 's, &'static CameraBrain>,
+    presentation: Res<'w, CameraPresentationPoses>,
+    shakes: Query<'w, 's, (&'static CameraShake, &'static mut CameraShakeState)>,
+}
+
+fn prepare_overrides(
+    mut effects: CameraEffects3d,
+    mut eyes: super::EyeSolver,
+    cameras: Query<(
         Entity,
-        &'static mut OrbitCamera3d,
-        Option<&'static mut OrbitCameraState3d>,
-        Option<&'static SpringArm3d>,
-    ),
-    (
-        Without<CameraFollowTarget>,
-        nara_ecs::Allow<nara_ecs::Disabled>,
-    ),
->;
-
-pub(super) fn rebase_orbit_focus(
-    mut orbits: TargetlessOrbits,
-    mut roots: SpatialRoots,
-    event: Res<WorldOriginRebaseEvent>,
+        &Camera,
+        &GlobalTransform,
+        Option<&CameraBinding>,
+        &InheritedVisibility,
+    )>,
+    mut overrides: ResMut<CameraShotOverrides>,
 ) {
-    for (entity, mut settings, state, arm) in &mut orbits {
-        if !roots.is_exempt(entity)
-            && settings.target.is_none()
-            && arm.is_none_or(|arm| arm.target.is_none())
-        {
-            settings.focus -= event.delta;
-            if let Some(mut state) = state {
-                state.rebase(|point| point - event.delta);
-            }
-        }
-    }
-}
-
-pub(super) fn rebase_rig_state(
-    mut teles: Query<
-        &mut TelephotoState,
-        (With<TelephotoRig>, nara_ecs::Allow<nara_ecs::Disabled>),
-    >,
-    mut springs: Query<(Entity, &mut SpringArmState3d), nara_ecs::Allow<nara_ecs::Disabled>>,
-    mut orbits: Query<(Entity, &mut OrbitCameraState3d), nara_ecs::Allow<nara_ecs::Disabled>>,
-    mut roots: SpatialRoots,
-    event: Res<WorldOriginRebaseEvent>,
-    poses: Res<WorldOriginRebasePoses3d>,
-) {
-    for mut state in &mut teles {
-        state.rebase(&poses, event.delta);
-    }
-    for (entity, mut spring) in &mut springs {
-        let anonymous_shift = if roots.is_exempt(entity) {
-            Vec3::ZERO
-        } else {
-            -event.delta
-        };
-        let fallback = if spring.target_exempt {
-            Vec3::ZERO
-        } else {
-            -event.delta
-        };
-        spring.rebase(|target, point| {
-            if target == entity {
-                point + anonymous_shift
-            } else {
-                poses.translate_position(target, point, fallback)
-            }
-        });
-    }
-    for (entity, mut orbit) in &mut orbits {
-        let fallback = if orbit.target_exempt {
-            Vec3::ZERO
-        } else {
-            -event.delta
-        };
-        orbit.rebase_target(|target, point| {
-            if target == entity {
-                point
-            } else {
-                poses.translate_position(target, point, fallback)
-            }
-        });
-    }
-}
-
-pub(super) fn refresh_rebased_rigs(world: &mut World) -> nara_ecs::SystemResult {
-    // The rebase schedule includes disabled rigs for cache maintenance. Eye publication uses
-    // the normal camera filters and the physics state already moved by the earlier handler.
-    world.run_system_cached(refresh_rig_eyes)?;
-    propagate_rig_poses(world)
-}
-
-fn refresh_rig_eyes(
-    mut cameras: Query<RigCamera, HasRig>,
-    mut writes: ResMut<RigPoseWrites>,
-    mut constraints: Constraints,
-    #[cfg(feature = "physics-3d")] mut physics: crate::controls::spring_arm::SpringArmPhysics,
-) {
-    writes.0.clear();
-    for rig in &mut cameras {
-        if !rig_is_active(&rig) || rig.fly.is_some() {
+    for (entity, camera, global, binding, visible) in &cameras {
+        if camera.pbr().is_none() || !camera.is_active(binding, Some(visible), false) {
             continue;
         }
-        let bounds = constraints.local(rig.entity, rig.confiner);
-        let eye = if let Some((settings, mut spring)) = rig.spring {
-            let eye = spring.refresh_eye(
-                settings,
-                #[cfg(feature = "physics-3d")]
-                &mut physics,
-                #[cfg(feature = "physics-3d")]
-                rig.collision.copied().unwrap_or_default(),
-            );
-            if let Some(bounds) = bounds {
-                spring.confine(&bounds).map(|(eye, conflict)| {
-                    if conflict && !rig.brain {
-                        constraints
-                            .diagnostics
-                            .report(rig.entity, RigIssue::ConfinerCollisionConflict)
-                    }
-                    eye
-                })
-            } else {
-                eye
-            }
-        } else {
-            rig.tele
-                .and_then(|(_, state)| state.target.map(|_| state.eye()))
-                .or_else(|| {
-                    rig.orbit
-                        .zip(rig.orbit_state)
-                        .and_then(|(_, state)| state.eye())
-                })
-                .map(|p| bounds.as_ref().map_or(p, |b| b.project_eye(p)))
-        };
-        if let Some(eye) = eye
-            && rig
-                .pose
-                .map_unchanged(|pose| &mut pose.translation)
-                .set_if_neq(eye)
+        let projection = effects
+            .brains
+            .get(entity)
+            .ok()
+            .and_then(CameraBrain::current_shot)
+            .map(|shot| shot.projection);
+        let mut offset = effects
+            .shakes
+            .get_mut(entity)
+            .ok()
+            .and_then(|(settings, mut state)| {
+                state.sample_frame(settings, effects.now.frame, &effects.time)
+            });
+        let presented = effects.presentation.get(entity);
+        if let Some(local) = offset.as_mut()
+            && local.w_axis.truncate() != Vec3::ZERO
         {
-            writes.0.push(rig.entity);
+            let world = presented.unwrap_or_else(|| global.affine());
+            let shaken = world.transform_point3(local.w_axis.truncate());
+            let eye = eyes.resolve(entity, shaken);
+            if eye != shaken {
+                let basis = world.matrix3;
+                let det = basis.determinant();
+                let volume = basis.x_axis.length() * basis.y_axis.length() * basis.z_axis.length();
+                let corrected = (det.is_finite() && det.abs() > 1e-6 * volume)
+                    .then(|| world.inverse())
+                    .filter(|inverse| inverse.is_finite())
+                    .map(|inverse| inverse.transform_point3(eye))
+                    .filter(|point| point.is_finite())
+                    .unwrap_or(Vec3::ZERO);
+                local.w_axis = corrected.extend(1.);
+            }
+        }
+        if projection.is_some() || offset.is_some() || presented.is_some() {
+            overrides.insert(
+                entity,
+                ShotOverride::Pbr {
+                    world_from_camera: presented.map_or_else(|| global.matrix(), Into::into),
+                    projection: projection.unwrap_or(camera.projection),
+                    local_offset: offset,
+                },
+            );
         }
     }
 }
 
-pub(super) fn refresh_rebased_camera_frame(world: &mut World) -> nara_ecs::SystemResult {
-    world.run_system_cached(refresh_active_brains)?;
-    world.run_system_cached::<(), _, _>(publish_brain_poses)?;
-    world.run_system_cached(refresh_presented_lenses)?;
+fn has_rigs_or_leases(rigs: Query<(), HasRig>, leases: Res<CursorGrabLeases>) -> bool {
+    !rigs.is_empty() || !leases.0.is_empty()
+}
+
+// Runtime-only tools can evaluate both pipelines without installing view producers.
+fn require_pipelines(
+    installed: Option<Res<CameraPipelines>>,
+    cameras: Query<(
+        &Camera,
+        Option<&CameraBinding>,
+        Option<&InheritedVisibility>,
+    )>,
+) -> nara_ecs::SystemResult {
+    #[cfg(not(any(feature = "2d", feature = "3d")))]
+    if installed.is_none() {
+        return Ok(());
+    }
+    let empty = CameraPipelines::default();
+    let pipelines = installed.as_deref().unwrap_or(&empty);
+    for (camera, binding, visibility) in &cameras {
+        if camera.is_active(binding, visibility, false) {
+            pipelines
+                .require(camera.kind())
+                .map_err(bevy_ecs::error::BevyError::error)?;
+        }
+    }
     Ok(())
 }
 
-pub(super) fn has_rigs_or_leases(rigs: Query<(), HasRig>, leases: Res<CursorGrabLeases>) -> bool {
-    !rigs.is_empty() || !leases.is_empty()
-}
-
 // A paused edit may go directly to Extract. Recover before camera validation consumes it.
-pub(super) fn restore_telephoto_projection(
+fn restore_telephoto_projection(
     mut rigs: Query<RigCamera, With<TelephotoRig>>,
     now: Res<RealTime>,
     mut diagnostics: ResMut<RigDiagnostics>,
@@ -207,7 +265,33 @@ pub(super) fn restore_telephoto_projection(
     }
 }
 
-pub(super) fn maintain_rig_state(
+fn clear_diagnostics(mut diagnostics: ResMut<RigDiagnostics>) {
+    diagnostics.0.clear();
+}
+type BrainBindings<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut CameraBrain,
+        Option<(
+            &'static Camera,
+            &'static nara_render_frame::CameraViewIdentity<Camera>,
+        )>,
+    ),
+>;
+
+fn check_brains(mut brains: BrainBindings, mut diagnostics: ResMut<RigDiagnostics>) {
+    for (e, mut brain, physical) in &mut brains {
+        if let Some((camera, identity)) = physical {
+            brain.bind_camera(camera, identity.incarnation());
+        } else {
+            brain.unbind_camera();
+            diagnostics.report(e, RigIssue::MissingPhysicalCamera);
+        }
+    }
+}
+fn maintain_rig_state(
     mut commands: Commands,
     orbits: Query<Entity, (With<OrbitCamera3d>, Without<OrbitCameraState3d>)>,
     arms: Query<Entity, (With<SpringArm3d>, Without<SpringArmState3d>)>,
@@ -230,7 +314,7 @@ pub(super) fn maintain_rig_state(
 
 #[derive(QueryData)]
 #[query_data(mutable)]
-pub(super) struct RigCamera {
+struct RigCamera {
     entity: Entity,
     camera: Option<&'static mut Camera>,
     binding: Option<&'static CameraBinding>,
@@ -262,7 +346,7 @@ type HasRig = Or<(
 )>;
 
 #[derive(SystemParam)]
-pub(super) struct RigFrame<'w, 's> {
+struct RigFrame<'w, 's> {
     input: CameraInput<'w, 's>,
     now: Res<'w, RealTime>,
     constraints: Constraints<'w, 's>,
@@ -271,14 +355,23 @@ pub(super) struct RigFrame<'w, 's> {
     cursor_leases: ResMut<'w, CursorGrabLeases>,
     writes: ResMut<'w, RigPoseWrites>,
     #[cfg(feature = "physics-3d")]
-    physics: crate::controls::spring_arm::SpringArmPhysics<'w, 's>,
+    physics: super::spring_arm::SpringArmPhysics<'w, 's>,
     world_poses: Query<'w, 's, &'static GlobalTransform>,
     cameras: Query<'w, 's, RigCamera, HasRig>,
     scenes: Option<Res<'w, SceneManager>>,
     commands: Commands<'w, 's>,
 }
 
-pub(super) fn advance_frame_rigs(
+#[derive(Default, Resource)]
+struct CursorGrabLeases(HashMap<Entity, CursorGrabLease>);
+
+struct CursorGrabLease {
+    original_visible: bool,
+    original_grab: CursorGrabMode,
+    active: bool,
+}
+
+fn advance_frame_rigs(
     frame: RigFrame,
     time: Res<VirtualTime>,
     now: Res<RealTime>,
@@ -292,7 +385,7 @@ pub(super) fn advance_frame_rigs(
     );
 }
 
-pub(super) fn advance_fixed_rigs(frame: RigFrame, time: Res<FixedTime>) {
+fn advance_fixed_rigs(frame: RigFrame, time: Res<FixedTime>) {
     advance_rigs(frame, time.delta().as_secs_f32(), false);
 }
 
@@ -308,7 +401,9 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
     let primary = frame.primary.as_ref().map(|primary| primary.0);
     frame.writes.0.clear();
     if !resample {
-        frame.cursor_leases.begin();
+        for lease in frame.cursor_leases.0.values_mut() {
+            lease.active = false;
+        }
     }
     for mut rig in &mut frame.cameras {
         let active = rig_is_active(&rig);
@@ -396,9 +491,7 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
                 && let Some(position) = target_position(target).filter(|v| v.is_finite())
             {
                 state.exempt = frame.constraints.roots.is_exempt(target);
-                let Some(goal) = state.advance(tele, target, position, seconds) else {
-                    continue;
-                };
+                let goal = state.advance(tele, target, position, seconds);
                 if let Some((settings, spring)) = arm.as_mut() {
                     let settings = SpringArm3d {
                         pivot_offset: Vec3::ZERO,
@@ -545,14 +638,63 @@ fn advance_rigs(mut frame: RigFrame, seconds: f32, resample: bool) {
         {
             frame
                 .cursor_leases
-                .acquire(window_entity, cursor, rig.entity);
+                .0
+                .entry(window_entity)
+                .and_modify(|lease| lease.active = true)
+                .or_insert(CursorGrabLease {
+                    original_visible: cursor.visible,
+                    original_grab: cursor.grab_mode,
+                    active: true,
+                });
         }
-        if rig.pose.set_if_neq(next) {
+        if next.translation.is_finite() && next.rotation.is_finite() && rig.pose.set_if_neq(next) {
             frame.writes.0.push(rig.entity);
         }
     }
     if resample {
         return;
     }
-    frame.cursor_leases.finish(&mut frame.windows);
+    frame.cursor_leases.0.retain(|&window, lease| {
+        let Ok((_, _, mut cursor)) = frame.windows.get_mut(window) else {
+            return false;
+        };
+        let active = lease.active;
+        let mut next = *cursor;
+        next.visible = !active && lease.original_visible;
+        next.grab_mode = if active {
+            CursorGrabMode::Locked
+        } else {
+            lease.original_grab
+        };
+        cursor.set_if_neq(next);
+        active
+    });
+}
+
+const MAX_PITCH: f32 = FRAC_PI_2 - 0.001;
+
+pub(super) fn clamp_pitch(pitch: f32, limit: f32) -> f32 {
+    let limit = limit.clamp(0.0, MAX_PITCH);
+    pitch.clamp(-limit, limit)
+}
+
+pub(super) fn view_rotation(yaw: f32, pitch: f32) -> Quat {
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
+}
+
+pub(super) fn damping_weight(damping: f32, seconds: f32) -> f32 {
+    if damping.is_finite() && damping > 0.0 {
+        -(-damping * crate::finite_nonnegative(seconds)).exp_m1()
+    } else {
+        1.0
+    }
+}
+
+#[test]
+fn damped_resamples_freeze_and_large_steps_converge() {
+    for delta in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1., 0.] {
+        assert_eq!(damping_weight(2., delta), 0.);
+    }
+    assert_eq!(damping_weight(f32::MAX, f32::MAX), 1.);
+    assert_eq!(damping_weight(0., 0.), 1.);
 }

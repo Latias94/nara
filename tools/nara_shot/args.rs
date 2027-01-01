@@ -35,7 +35,7 @@ enum Action {
         out: PathBuf,
         #[arg(long)]
         archive: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = scene_selector)]
         scene: Option<String>,
         #[command(flatten)]
         settings: SceneSettings,
@@ -45,7 +45,7 @@ enum Action {
     Budget {
         #[arg(long)]
         archive: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, value_parser = scene_selector)]
         scene: Option<String>,
         #[arg(long)]
         profile_out: Option<PathBuf>,
@@ -81,6 +81,12 @@ pub enum Command {
     Diff(crate::diff_cli::Options),
     Capture(Box<Options>, PathBuf),
     Budget(Box<Options>, Option<PathBuf>),
+}
+fn scene_selector(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("--scene requires a non-empty scene ID or path".into());
+    }
+    Ok(value.to_owned())
 }
 pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
     nara_capture_args::check_globals(&arguments)?;

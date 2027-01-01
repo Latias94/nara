@@ -115,20 +115,21 @@ impl OrbitCameraState3d {
             pitch: settings.pitch,
             focus: settings.focus,
         };
-        let previous = self.authored.replace(authored);
+        let previous = self.authored;
+        let mut desired = self.desired;
         if previous.is_none_or(|last| last.distance != authored.distance) {
-            self.desired.distance = authored.distance;
+            desired.distance = authored.distance;
         }
         if previous.is_none_or(|last| last.yaw != authored.yaw) {
-            self.desired.yaw = authored.yaw;
+            desired.yaw = authored.yaw;
         }
         if previous.is_none_or(|last| last.pitch != authored.pitch) {
-            self.desired.pitch = authored.pitch;
+            desired.pitch = authored.pitch;
         }
         if previous.is_none_or(|last| last.focus != authored.focus) {
-            self.desired.focus = authored.focus;
+            desired.focus = authored.focus;
         }
-        let prior_goal = self.desired.distance.clamp(min, max);
+        let prior_goal = desired.distance.clamp(min, max);
         let zoom = -controls.wheel * settings.zoom_sensitivity;
         let goal = if zoom.is_finite() {
             (prior_goal * zoom.exp()).clamp(min, max)
@@ -139,19 +140,27 @@ impl OrbitCameraState3d {
             .current
             .map_or(prior_goal, |pose| pose.distance)
             .clamp(min, max);
-        let distance = current + (goal - current) * damping_weight(settings.zoom_damping, seconds);
+        let w = f64::from(damping_weight(settings.zoom_damping, seconds));
+        let distance = if w <= 0.0 {
+            current
+        } else if w >= 1.0 {
+            goal
+        } else {
+            ((1.0 - w) * f64::from(current) + w * f64::from(goal)) as f32
+        }
+        .clamp(min, max);
 
         let look = controls.look * settings.orbit_sensitivity;
         let target_yaw = if look.x.is_finite() {
-            (self.desired.yaw + look.x) % TAU
+            (desired.yaw % TAU + look.x % TAU) % TAU
         } else {
-            self.desired.yaw % TAU
+            desired.yaw % TAU
         };
         let target_pitch = clamp_pitch(
             if look.y.is_finite() {
-                self.desired.pitch + look.y
+                desired.pitch + look.y
             } else {
-                self.desired.pitch
+                desired.pitch
             },
             settings.pitch_limit,
         );
@@ -170,9 +179,9 @@ impl OrbitCameraState3d {
             * Vec3::new(-controls.pan.x, controls.pan.y, 0.0)
             * (settings.pan_sensitivity * distance);
         let target_focus = if pan.is_finite() {
-            self.desired.focus + pan
+            desired.focus + pan
         } else {
-            self.desired.focus
+            desired.focus
         };
         let prev_focus = self.current.map_or(target_focus, |pose| pose.focus);
         let focus = prev_focus.lerp(target_focus, damping_weight(settings.pan_damping, seconds));
@@ -182,6 +191,7 @@ impl OrbitCameraState3d {
         if !(pivot + offset).is_finite() {
             return None;
         }
+        self.authored = Some(authored);
         self.desired = OrbitPose {
             distance: goal,
             yaw: target_yaw,
@@ -201,4 +211,55 @@ impl OrbitCameraState3d {
             rotation,
         })
     }
+}
+
+#[test]
+fn rejected_targets_are_atomic_and_large_finite_angles_wrap_before_addition() {
+    let settings = OrbitCamera3d {
+        yaw: f32::MAX,
+        orbit_sensitivity: 1.,
+        ..Default::default()
+    };
+    let mut state = OrbitCameraState3d::default();
+    let target = Entity::PLACEHOLDER;
+    assert!(
+        state
+            .advance(&settings, (target, Vec3::NAN), Default::default(), 1.)
+            .is_none()
+    );
+    assert!(state.authored.is_none());
+    let input = RigControls {
+        look: nara_core::Vec2::new(f32::MAX, 0.),
+        ..Default::default()
+    };
+    let shot = state
+        .advance(&settings, (target, Vec3::ZERO), input, 1.)
+        .unwrap();
+    assert!(shot.rotation.is_finite() && shot.offset.is_finite());
+}
+
+#[test]
+fn instant_zoom_reaches_the_minimum_across_eight_orders_of_magnitude() {
+    let settings = OrbitCamera3d {
+        distance: 1e8,
+        min_distance: 0.5,
+        max_distance: 1e8,
+        zoom_sensitivity: 1.,
+        zoom_damping: 0.,
+        ..Default::default()
+    };
+    let mut state = OrbitCameraState3d::default();
+    let shot = state
+        .advance(
+            &settings,
+            (Entity::PLACEHOLDER, Vec3::ZERO),
+            RigControls {
+                wheel: 100.,
+                ..Default::default()
+            },
+            1.,
+        )
+        .unwrap();
+    assert_eq!(state.current.unwrap().distance, 0.5);
+    assert_eq!(shot.offset, Vec3::Z * 0.5);
 }

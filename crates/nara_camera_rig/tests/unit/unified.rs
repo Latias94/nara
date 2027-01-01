@@ -1145,3 +1145,15 @@ fn lensless_blend_derives_source_fov_and_mode_switch_holds_optics() {
         assert_eq!(CameraShot::mix(from, to, 1.), to);
     }
 }
+
+#[test]
+fn confiner_clips_a_large_finite_arm_along_its_ray() {
+    let bounds = CameraBounds::Rect {
+        min: Vec2::new(3., -1.),
+        max: Vec2::new(5., 1.),
+    };
+    assert_eq!(
+        bounds.arm(Vec3::ZERO, Vec3::X * 1e20, 1e20, 1e20),
+        (5., false)
+    );
+}

@@ -6,7 +6,7 @@ use reelback_webtransport_web::{
 };
 
 // The upstream controller signals both the threshold and Worker coalescing.
-// BrowserVisibilityHandle groups those signals across ticks for this attempt.
+// BrowserVisibilityHandle groups those signals across ticks and racing attempts.
 impl<const WS: bool> Visible for BrowserDriver<WS> {
     fn visibility(&mut self, hidden: bool, now: Timestamp) {
         self.set_visibility(
@@ -46,9 +46,16 @@ pub fn connect(
     let page = BrowserVisibility::default();
     let attempts = page.clone();
     let dial: Factory = Box::new(move |index| {
+        let candidate = config
+            .candidates
+            .get(index)
+            .filter(|c| c.dialable(config.auth_payload.len()))
+            .ok_or(DisconnectReason::TransportFault(
+                TransportFaultKind::ConnectFailed,
+            ))?;
         let auth = config.auth_payload.clone();
         let hidden_resync_threshold_us = config.hidden_resync_threshold_us;
-        match &config.candidates[index] {
+        match candidate {
             BrowserCandidate::WebTransport {
                 url,
                 server_certificate_hashes,

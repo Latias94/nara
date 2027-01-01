@@ -356,7 +356,7 @@ impl<T: Copy> CameraBlendState<T> {
 
     pub(crate) fn sample(&mut self, delta: f64, to: T, mix: impl FnOnce(T, T, f32) -> T) -> T {
         let current = if let Some(blend) = &mut self.blend {
-            blend.elapsed += delta;
+            blend.elapsed += crate::elapsed_step(delta);
             if blend.elapsed >= blend.duration {
                 self.blend = None;
                 self.blend_origins.clear();
@@ -405,4 +405,18 @@ impl ShotIndex {
             .take_while(move |shot| shot.0 == channel)
             .map(|shot| shot.3)
     }
+}
+
+#[test]
+fn malformed_steps_neither_rewind_nor_poison_a_live_blend() {
+    let mut state = CameraBlendState::default();
+    assert!(state.retarget(None, 0.0, 1.0, Easing::Linear, true));
+    let mix = |_: f32, _: f32, w| w;
+    assert_eq!(state.advance(0.25, 1., mix), 0.25);
+    for delta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1., 0.] {
+        assert_eq!(state.advance(delta, 1., mix), 0.25);
+        assert_eq!(state.progress(), 0.25);
+    }
+    assert_eq!(state.advance(f64::MAX, 1., mix), 1.);
+    assert!(state.transition().is_none());
 }

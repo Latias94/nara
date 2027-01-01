@@ -39,7 +39,6 @@ pub const DEV_CHANNEL_ADDR_ENV: &str = "NARA_DEV_CHANNEL_ADDR";
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
-const READ_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
 
 // The worker owns its socket and queues. Wait for their release on normal exit,
 // but never block Drop on a stalled worker or thread-local destructor.
@@ -412,7 +411,6 @@ impl DevChannelClient {
 
     fn from_stream(stream: TcpStream) -> io::Result<Self> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(READ_CANCEL_INTERVAL))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let mut input = stream.try_clone()?;
         let mut output = stream.try_clone()?;
@@ -678,7 +676,13 @@ fn read_incoming(
     outbound: &DevChannelSender,
 ) -> io::Result<()> {
     let mut previous = 0;
-    while let Some(mut frame) = DevChannelFrame::read_cancelable(stream, &link.closed)? {
+    while let Some(mut frame) = DevChannelFrame::read_cancelable(
+        |buf, timeout| {
+            stream.set_read_timeout(Some(timeout))?;
+            stream.read(buf)
+        },
+        &link.closed,
+    )? {
         if frame.kind != DevFrameKind::Ack {
             if frame.sequence <= previous {
                 return Err(wire::invalid(

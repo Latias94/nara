@@ -2,6 +2,19 @@
 #![forbid(unsafe_code)]
 #![cfg(any(feature = "runtime", feature = "schema-2d", feature = "schema-3d"))]
 
+fn finite_nonnegative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn elapsed_step(delta: f64) -> f64 {
+    if delta.is_finite() { delta.max(0.) } else { 0. }
+}
+
 macro_rules! collect_schemas {
     ($($component:ty),+;) => {{
         use nara_reflect::Schema as _;
@@ -127,6 +140,7 @@ mod pixel_art_tests;
 #[path = "../tests/unit/unified.rs"]
 mod unified;
 
+#[cfg(feature = "runtime")]
 fn exp_decay_weight(rate: f32, dt: f32) -> f32 {
     if !dt.is_finite() || dt <= 0.0 || rate.is_nan() || rate <= 0.0 {
         return 0.0;
@@ -137,6 +151,7 @@ fn exp_decay_weight(rate: f32, dt: f32) -> f32 {
     (-(-rate * dt).exp_m1()).clamp(0.0, 1.0)
 }
 
+#[cfg(all(test, feature = "runtime"))]
 #[test]
 fn exponential_response_handles_degenerate_time_and_rate() {
     for dt in [0., -1., f32::NAN, f32::INFINITY] {

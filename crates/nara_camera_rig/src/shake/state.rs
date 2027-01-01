@@ -1,4 +1,7 @@
-use crate::effects::{CameraShakeNoise, CameraTrauma, finite_nonnegative};
+use crate::{
+    effects::{CameraShakeNoise, CameraTrauma},
+    finite_nonnegative,
+};
 use nara_app::{App, PluginError, VirtualTime};
 use nara_core::{Affine2, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{
@@ -20,8 +23,24 @@ pub struct CameraShakeState {
 }
 
 impl CameraShakeState {
+    // Both projections share one frame identity, local phase and pre-decay sample.
+    fn advance_clock(&mut self, settings: &CameraShake, frame: u64, time: &VirtualTime) -> f32 {
+        let delta = if self.last_frame.replace(frame) == Some(frame) {
+            std::time::Duration::ZERO
+        } else {
+            time.delta
+        };
+        self.elapsed += delta.as_secs_f64();
+        self.trauma.advance(
+            settings.initial_trauma,
+            settings.decay,
+            delta.as_secs_f32(),
+            frame,
+        )
+    }
+
     pub(crate) fn advance(&mut self, shake: &CameraShake, time: &VirtualTime) -> Affine2 {
-        let strength = self.advance_phase(shake, time.frame, time);
+        let strength = self.advance_clock(shake, time.frame, time);
         if strength == 0.0 {
             return Affine2::IDENTITY;
         }
@@ -80,27 +99,13 @@ impl CameraShakeState {
         self.elapsed = 0.0;
     }
 
-    fn advance_phase(&mut self, settings: &CameraShake, frame: u64, time: &VirtualTime) -> f32 {
-        let delta = if self.last_frame.replace(frame) == Some(frame) {
-            std::time::Duration::ZERO
-        } else {
-            time.delta
-        };
-        self.elapsed += delta.as_secs_f64();
-        self.trauma.advance(
-            settings.initial_trauma,
-            settings.decay,
-            delta.as_secs_f32(),
-            frame,
-        )
-    }
     pub(crate) fn sample_frame(
         &mut self,
         settings: &CameraShake,
         frame: u64,
         time: &VirtualTime,
     ) -> Option<Mat4> {
-        let strength = self.advance_phase(settings, frame, time);
+        let strength = self.advance_clock(settings, frame, time);
         if strength == 0.0 {
             return None;
         }
@@ -151,4 +156,28 @@ pub(crate) fn maintain_shake_state(
     for entity in &detached {
         commands.entity(entity).try_remove::<CameraShakeState>();
     }
+}
+
+#[test]
+fn flat_phase_is_local_repeatable_and_rewindable() {
+    let settings = CameraShake {
+        initial_trauma: 1.,
+        decay: 1.,
+        ..Default::default()
+    };
+    let mut state = CameraShakeState::default();
+    let mut time = VirtualTime {
+        frame: 1,
+        elapsed: std::time::Duration::from_secs(40),
+        delta: std::time::Duration::from_millis(125),
+    };
+    let first = state.advance(&settings, &time);
+    assert_eq!(first, state.advance(&settings, &time));
+    assert_eq!(state.elapsed(), 0.125);
+    assert_eq!(state.trauma(), 0.875);
+    state.reset();
+    state.impulse(1.);
+    time.frame += 1;
+    time.elapsed += time.delta;
+    assert_eq!(first, state.advance(&settings, &time));
 }

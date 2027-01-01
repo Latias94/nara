@@ -149,15 +149,20 @@ fn decoder_errors_still_retire_the_previous_texture_generation() {
 }
 
 #[test]
-fn empty_video_dimensions_are_not_drawable() {
+fn invalid_cutscene_dimensions_produce_empty_coverage() {
     for fit in [
-        VideoFit::Stretch,
         VideoFit::Fit,
-        VideoFit::Letterbox,
         VideoFit::Fill,
+        VideoFit::Letterbox,
+        VideoFit::Stretch,
     ] {
-        for size in [[0., 0.], [0., 32.], [1., f32::NAN]] {
-            assert_eq!(fit.rect(size, [640., 480.]), [0.; 4]);
+        for x in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(fit.rect([x, 1.], [1., 1.]), [0.; 4]);
+            assert_eq!(fit.rect([1., 1.], [1., x]), [0.; 4]);
         }
     }
+    assert_eq!(
+        VideoFit::Fill.rect([f32::MIN_POSITIVE, 1.], [f32::MAX, 1.]),
+        [0.; 4]
+    );
 }

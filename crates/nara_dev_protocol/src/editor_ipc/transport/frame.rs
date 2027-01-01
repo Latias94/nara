@@ -1,6 +1,6 @@
 use std::{
     io::{self, Read, Write},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -8,7 +8,7 @@ use serde_json::{from_slice as decode_json, to_writer as encode_json_to_writer};
 
 use super::super::{EditorControlEnvelope, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES};
 use super::{EditorIpcError, FRAME_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_TIME, Stream, io_error};
-use crate::local_ipc::{IO_CHUNK_BYTES, zeroize_bytes};
+use crate::local_ipc::{IO_CHUNK_BYTES, remaining_io_time, zeroize_bytes};
 
 const PREFIX_BYTES: usize = size_of::<u32>();
 // Leave enough calls for a full-size frame on a ready socket, while bounding
@@ -272,19 +272,22 @@ struct DeadlineStream<'a> {
 
 impl Read for DeadlineStream<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(budget(self.deadline)?)?;
+        self.stream
+            .set_read_timeout(remaining_io_time(self.deadline)?)?;
         self.stream.read(bytes)
     }
 }
 
 impl Write for DeadlineStream<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(budget(self.deadline)?)?;
+        self.stream
+            .set_write_timeout(remaining_io_time(self.deadline)?)?;
         self.stream.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.set_write_timeout(budget(self.deadline)?)?;
+        self.stream
+            .set_write_timeout(remaining_io_time(self.deadline)?)?;
         self.stream.flush()
     }
 }
@@ -322,17 +325,6 @@ fn complete_frame<T>(
     }
 }
 
-fn budget(deadline: Instant) -> io::Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| io::ErrorKind::TimedOut.into())
-}
-
-pub(super) fn remaining(deadline: Instant) -> Result<Duration, EditorIpcError> {
-    budget(deadline).map_err(|error| io_error("control deadline expired", error))
-}
-
 pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), EditorIpcError> {
     if now >= deadline {
         return Err(io_error(
@@ -346,6 +338,7 @@ pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), Edit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn completion_wins_over_a_deadline_crossed_during_io() {

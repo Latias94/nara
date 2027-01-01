@@ -1,6 +1,6 @@
 import package::core::color::{aces_fitted, agx, linear_to_srgb, srgb_to_linear};
 import package::post::fullscreen::{fullscreen_position, canvas_pixel, canvas_linear};
-import package::post::sanitize::sanitize_post_color;
+import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 import package::post::vignette::vignette_multiplier;
 
 struct Settings {
@@ -33,7 +33,6 @@ struct Settings {
 @group(2) @binding(0) var bloom: texture_2d<f32>;
 @group(3) @binding(0) var exposure_or_velocity: texture_2d<f32>;
 
-const HALF_FLOAT_MAX = 65504.0;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -202,7 +201,7 @@ fn tone_map(rgb: vec3f, alpha: f32) -> vec3f {
         return vec3f(0.0);
     }
     // Tone mapping is nonlinear. Apply it to straight color, then restore scene coverage.
-    let straight = clamp(rgb / alpha, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
+    let straight = clamp(rgb / alpha, vec3f(0.0), vec3f(POST_HALF_FLOAT_MAX));
     if settings.tone_mapping == 1u {
         return aces_fitted(straight) * alpha;
     }
@@ -216,14 +215,14 @@ fn world_pixel(position: vec2f) -> vec2i {
 fn raster_precision(color: vec4f) -> vec4f {
     // Match the Rgba16Float store without requiring shader f16 support. Subnormal values
     // use the same step as the smallest normal half float (biased f32 exponent 113).
-    let bounded = clamp(color, vec4f(-HALF_FLOAT_MAX), vec4f(HALF_FLOAT_MAX));
+    let bounded = clamp(color, vec4f(-POST_HALF_FLOAT_MAX), vec4f(POST_HALF_FLOAT_MAX));
     let exponent = bitcast<vec4u>(abs(bounded)) & vec4u(0x7f800000u);
     let step = bitcast<vec4f>(max(exponent, vec4u(113u << 23u)) - vec4u(10u << 23u));
     return round(bounded / step) * step;
 }
 
 fn scene_color(pixel: vec2i) -> vec4f {
-    return sanitize_post_color(textureLoad(source, pixel, 0), -HALF_FLOAT_MAX);
+    return sanitize_post_color(textureLoad(source, pixel, 0), -POST_HALF_FLOAT_MAX);
 }
 
 fn finish_camera(pixel: vec2i, color: vec4f) -> vec4f {
@@ -298,7 +297,7 @@ fn sharpen_scene(pixel: vec2i) -> vec4f {
     let adaptation = sqrt(clamp(min(soft_min, limit - soft_max) / max(soft_max, vec3f(1e-5)), vec3f(0.0), vec3f(1.0)));
     let weight = -settings.sharpen_strength * 0.2 * adaptation;
     let rgb = (center.rgb + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
-    return vec4f(clamp(rgb, vec3f(0.0), vec3f(HALF_FLOAT_MAX * center.a)), center.a);
+    return vec4f(clamp(rgb, vec3f(0.0), vec3f(POST_HALF_FLOAT_MAX * center.a)), center.a);
 }
 
 fn composite_pixel(position: vec2f) -> vec2i {
@@ -322,7 +321,7 @@ fn bloom_at(pixel: vec2i) -> vec3f {
 }
 
 fn bloom_scene(pixel: vec2i, scene: vec4f) -> vec4f {
-    let glow = clamp(bloom_at(pixel), vec3f(0.0), vec3f(HALF_FLOAT_MAX));
+    let glow = sanitize_post_color(vec4f(bloom_at(pixel), 0.0), 0.0).rgb;
     // Glow adds light to covered pixels. Retain scene coverage for downstream composition.
     let rgb = scene.rgb + glow * (settings.bloom_intensity * scene.a);
     return vec4f(rgb, scene.a);
@@ -352,13 +351,16 @@ fn fs_output(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = world_pixel(position.xy);
     if settings.linear_canvas != 0u {
         let color = canvas_linear(source, position.xy, settings.physical_rect);
-        return output_color(sanitize_post_color(color, -HALF_FLOAT_MAX), pixel);
+        return output_color(sanitize_post_color(color, -POST_HALF_FLOAT_MAX), pixel);
     }
     return output_color(scene_color(pixel), pixel);
 }
 
 fn exposure_multiplier() -> f32 {
-    return textureLoad(exposure_or_velocity, vec2i(0), 0).r;
+    let exposure = textureLoad(exposure_or_velocity, vec2i(0), 0).r;
+    // Invalid adaptation history must not poison even black pixels (0 * infinity).
+    if (bitcast<u32>(exposure) & 0x7f800000u) == 0x7f800000u { return 1.0; }
+    return max(exposure, 0.0);
 }
 
 

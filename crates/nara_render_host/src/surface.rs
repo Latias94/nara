@@ -537,6 +537,21 @@ fn multi_window_wait_counts_timeout_success_and_presentation_once() {
     assert_eq!(frame_wait, 21);
 }
 
+fn take_presentation_sequence(next: &mut u64) -> u64 {
+    // MAX is usable. A wrapped sequence can only present in a newer frame
+    // or epoch, as enforced by PresentationOwner::consume.
+    let current = *next;
+    *next = current.checked_add(1).unwrap_or(1);
+    current
+}
+
+#[test]
+fn replacement_surface_can_allocate_the_last_sequence_and_continue() {
+    let mut next = u64::MAX;
+    assert_eq!(take_presentation_sequence(&mut next), u64::MAX);
+    assert_eq!(take_presentation_sequence(&mut next), 1);
+}
+
 fn acquire_with_boundary<'surface>(
     handle: &'surface wgpu::Surface<'static>,
     lease: &Arc<WindowSurfaceLease>,
@@ -585,10 +600,7 @@ fn acquire_with_boundary<'surface>(
         CurrentSurfaceTexture::Validation => return Err(SurfaceError::Validation),
     };
     let slot = SwapchainSlot::acquire(configured_slot)?;
-    let presentation_sequence = *next_presentation_sequence;
-    *next_presentation_sequence = presentation_sequence
-        .checked_add(1)
-        .ok_or(SurfaceError::Validation)?;
+    let presentation_sequence = take_presentation_sequence(next_presentation_sequence);
     let permit = lease
         .acquire_permit(current.stamp, context.epoch().nonzero())
         .ok_or(SurfaceError::Validation)?;

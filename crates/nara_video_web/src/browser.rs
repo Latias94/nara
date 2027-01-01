@@ -7,8 +7,20 @@ use web_sys::VideoFrame;
 // into Rust, even if a browser delivers output after close or a rejected flush.
 #[wasm_bindgen(inline_js = r#"
 const progressTimeoutMs=5000;
-const invisibleTimestamp=Number.MIN_SAFE_INTEGER;
+const validDimension=n=>Number.isInteger(n) && n>0 && n<=16384;
+// WebM preroll can start before zero. Reserve the first unsafe integer for hidden pictures.
+const validTiming=(pts,duration)=>Number.isSafeInteger(pts) && Number.isSafeInteger(duration) && duration>=0;
+// Hardware decoders can expose padded backing surfaces. WebGPU copies the
+// visible picture, while the portable player accounts for the stream dimensions.
+function matchesPicture(f,w,h) {
+  if(!validDimension(f.codedWidth) || !validDimension(f.codedHeight))return false;
+  if(f.codedWidth===w && f.codedHeight===h)return true;
+  const v=f.visibleRect;
+  return v?.width===w && v.height===h && Number.isInteger(v.x) && Number.isInteger(v.y) &&
+         v.x>=0 && v.y>=0 && v.x+w<=f.codedWidth && v.y+h<=f.codedHeight;
+}
 export async function probe(codec,w,h) {
+  if (!validDimension(w) || !validDimension(h)) return false;
   if (!globalThis.VideoDecoder || !globalThis.EncodedVideoChunk) return false;
   const r=await VideoDecoder.isConfigSupported({codec,codedWidth:w,codedHeight:h});
   return r.supported === true;
@@ -16,6 +28,9 @@ export async function probe(codec,w,h) {
 export function revoke(s) {
   if (!s.active) return;
   s.active=false;
+  s.decoder.ondequeue=null;
+  s.boundary=null;
+  s.draining=false;
   s.reorder=0;
   s.inFlight.length=0;
   for(const f of s.issued) f.close();
@@ -24,15 +39,20 @@ export function revoke(s) {
   if(s.decoder.state!=='closed') s.decoder.close();
 }
 export function create(codec,w,h) {
+  if(!validDimension(w) || !validDimension(h))throw RangeError("invalid coded dimensions");
   const s={active:true,reorder:0,lastProgress:performance.now(),issued:new Set(),inFlight:[],frames:[],credit:3,outputLimit:3,failed:false,draining:false,done:false};
   const fail=()=>{if(s.active){s.failed=true; revoke(s)}};
   s.decoder=new VideoDecoder({output(f){
     // A hidden Matroska block can still produce a decoded picture. Its private
     // timestamp is outside the accepted media domain, so it needs no side table.
-    if(f.timestamp===invisibleTimestamp){f.close();return;}
+    if(f.timestamp===-9007199254740992){f.close();return;}
     if(!s.active) { f.close();return; }
-    // A grant can shrink after decode. Existing reservations remain valid.
-    if(!s.reorder){
+    // Validate before WebIDL getters can narrow malformed numbers to u32.
+    if(!validTiming(f.timestamp,f.duration ?? 0) || !matchesPicture(f,w,h) ||
+       !validDimension(f.displayWidth) || !validDimension(f.displayHeight)){
+      f.close();fail();return;
+    }
+    if(!s.reorder || s.frames.length+s.issued.size>=s.outputLimit){
       s.overflow=true;
       f.close();fail();return;
     }
@@ -42,19 +62,27 @@ export function create(codec,w,h) {
     s.frames.push(f);
   },error:fail});
   s.decoder.ondequeue=()=>{
+    if(!s.active)return;
     // WebCodecs has consumed the compressed bytes even for invisible packets.
     s.lastProgress=performance.now();
     s.inFlight.splice(0,Math.max(0,s.inFlight.length-s.decoder.decodeQueueSize));
+  };
+  s.flush=onComplete=>{
+    try{return s.decoder.flush().then(()=>{if(s.active)onComplete()},fail)}
+    catch(error){fail();throw error}
   };
   try{s.decoder.configure({codec,codedWidth:w,codedHeight:h})}catch(e){revoke(s);throw e}
   return s;
 }
 // Credits limit decoded frames only. Shrinking a live window cannot revoke leases.
 export function credit(s,n){
+  if(!s.active)return;
   s.credit=n;
-  if(!s.started)s.outputLimit=n;
+  if(!s.started && n>0)s.outputLimit=n;
 }
 export function waiting(s){
+  // A queued picture only needs a renewed delivery grant, never another callback.
+  if(s.frames.length && s.credit<=0)return 0;
   // Reorder reservations can still be settled by output or keyframe flush.
   if(!s.boundary && !s.draining && !s.reorder && !s.inFlight.length &&
      s.issued.size && s.issued.size>=s.outputLimit)return 1;
@@ -64,10 +92,13 @@ export function waiting(s){
 export function overflowed(s){return s.overflow===true}
 export function queued(s){return s.inFlight.length}
 export function pending(s){return s.inFlight.reduce((a,p)=>a+p.bytes,0)}
+export function revoked(s,f){return !s.active || !s.issued.has(f) || !f.codedWidth || !f.codedHeight}
 export function release(s,f){if(s.issued.delete(f)){s.lastProgress=performance.now();f.close()}}
 export function send(s,key,pts,duration,bytes,invisible=false){
   if(s.failed || !s.active || s.draining)throw Error('decoder unavailable');
+  if(!validTiming(pts,duration))throw RangeError("invalid packet timing");
   if(s.boundary || queued(s)>=3 || s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608)return false;
+  if(!invisible && s.credit<=0)return false;
   // Once a stalled dependency chain is broken, only a key can restart it.
   // Consume the intervening deltas within the player's normal pump budget.
   if(s.awaitKey && !key)return true;
@@ -81,39 +112,35 @@ export function send(s,key,pts,duration,bytes,invisible=false){
         s.awaitKey=true;
         return true;
       }
-      s.lastProgress=performance.now();s.boundary=s.decoder.flush().then(()=>{
-        if(s.active){s.reorder=0;s.boundary=null;s.lastProgress=performance.now()}
-      },()=>{if(s.active){s.failed=true;revoke(s)}});
+      s.lastProgress=performance.now();s.boundary=s.flush(()=>{
+        s.reorder=0;s.boundary=null;s.lastProgress=performance.now();
+      });
     }
     return false;
   }
-  const init={type:key?'key':'delta',timestamp:invisible?invisibleTimestamp:pts,data:bytes};
+  const init={type:key?'key':'delta',timestamp:invisible?-9007199254740992:pts,data:bytes};
   if(duration>0)init.duration=duration;
-  const chunk=new EncodedVideoChunk(init);
-  if(!invisible)s.reorder++;
-  s.inFlight.push({bytes:bytes.length});
-  try{s.decoder.decode(chunk)}catch(e){s.inFlight.pop();if(!invisible)s.reorder--;throw e}
   s.awaitKey=false;
   s.started=true;
+  if(!invisible)s.reorder++;
   s.lastProgress=performance.now();
+  s.inFlight.push({bytes:bytes.length});
+  try{s.decoder.decode(new EncodedVideoChunk(init))}catch(e){s.failed=true;revoke(s);throw e}
   return true;
 }
 export function receive(s){
-  if(s.failed)throw Error('decode failed');
-  if(!s.credit)return;
+  if(!s.active)throw Error('decoder unavailable');
+  if(s.credit<=0)return undefined;
   const f=s.frames.shift();
   if(f){s.credit--;s.issued.add(f)}
   return f;
 }
 export function drain(s){
-  if(s.failed)throw Error('flush failed');
+  if(!s.active)throw Error('decoder unavailable');
   if(!s.draining){
     s.draining=true;
     s.lastProgress=performance.now();
-    s.decoder.flush().then(
-      ()=>{if(s.active){s.inFlight.length=0;s.reorder=0;s.done=true}},
-      ()=>{if(s.active){s.failed=true;revoke(s)}}
-    );
+    s.flush(()=>{s.inFlight.length=0;s.reorder=0;s.done=true});
   }
   return s.done && s.frames.length===0;
 }
@@ -129,6 +156,7 @@ extern "C" {
     fn overflowed(state: &JsValue) -> bool;
     fn queued(state: &JsValue) -> u32;
     fn pending(state: &JsValue) -> u32;
+    fn revoked(state: &JsValue, frame: &VideoFrame) -> bool;
     fn release(state: &JsValue, frame: &VideoFrame);
     fn credit(state: &JsValue, n: u32);
     #[wasm_bindgen(catch)]
@@ -158,11 +186,13 @@ impl Drop for WebVideoFrameLease {
     }
 }
 impl ExternalFrameCopy for WebVideoFrameLease {
+    fn is_revoked(&self) -> bool {
+        revoked(&self.1, &self.0)
+    }
     fn copy(&self, queue: &wgpu::Queue, target: &wgpu::Texture) -> Result<(), WgpuRenderError> {
         let frame = &self.0;
         let size = target.size();
-        if frame.coded_width() == 0
-            || frame.coded_height() == 0
+        if self.is_revoked()
             || size.width != frame.display_width()
             || size.height != frame.display_height()
             || size.depth_or_array_layers != 1
@@ -297,7 +327,7 @@ impl VideoDecoder for WebVideoDecoder {
         if p.generation != self.generation {
             return Err(VideoError::StaleGeneration);
         }
-        if !super::valid_timestamp(p.pts.0)
+        if p.pts.0.unsigned_abs() >= 1 << 53
             || p.duration.as_micros() >= 1 << 53
             || p.data.len() > 8 << 20
         {
@@ -323,16 +353,15 @@ impl VideoDecoder for WebVideoDecoder {
         if f.is_undefined() {
             return Ok(None);
         }
-        let lease = WebVideoFrameLease(
-            f.dyn_into().map_err(|_| VideoError::Decoder)?,
-            self.state()?.clone(),
-            self.generation,
-        );
+        let state = self.state()?;
+        let frame = f.dyn_into().map_err(|_| {
+            let _ = revoke(state);
+            VideoError::Decoder
+        })?;
+        let lease = WebVideoFrameLease(frame, state.clone(), self.generation);
         let f = &lease.0;
-        let coded_size = [f.coded_width(), f.coded_height()];
-        if coded_size != self.size {
-            return Err(VideoError::InvalidFrame);
-        }
+        // The output callback verified the logical picture against this configuration.
+        let coded_size = self.size;
         Ok(Some(DecodedVideoFrame {
             stream_generation: self.generation,
             pts: MediaTime(f.timestamp() as i64),

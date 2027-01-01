@@ -50,57 +50,76 @@ pub fn step_camera_occlusion_fades(
     hits: impl IntoIterator<Item = Entity>,
     dt: f32,
 ) {
-    if !fade.enabled {
-        fades.clear_camera(camera);
-        return;
-    }
-    fades.set_camera_policy(camera, fade.view_policy());
-    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-    let step = if fade.fade_speed.is_finite() && fade.fade_speed > 0.0 {
-        (fade.fade_speed * dt).min(1.0)
-    } else {
-        1.0
-    };
-    let target = if fade.fade_opacity.is_finite() {
-        fade.fade_opacity.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let mut entering: EntityHashSet = hits.into_iter().filter(|&e| e != camera).collect();
-    let mut changes = Vec::new();
-    if let Some(previous) = fades.camera_fades(camera) {
-        for (&entity, &current) in previous {
-            let goal = if entering.remove(&entity) {
-                target
-            } else {
-                1.0
-            };
-            let next = goal.clamp(current - step, current + step);
-            if next != current {
-                changes.push((
-                    entity,
-                    if goal == 1.0 && next >= 1.0 - 1e-4 {
-                        1.0
-                    } else {
-                        next
-                    },
-                ));
-            }
-        }
-    }
-    for (entity, opacity) in changes {
-        fades.set_camera_fade(camera, entity, opacity);
-    }
-    for entity in entering {
-        fades.set_camera_fade(camera, entity, target.max(1.0 - step));
-    }
+    FadeScratch::default().step(fades, camera, fade, hits, dt);
 }
 
+#[derive(Default)]
+struct FadeScratch {
+    entering: EntityHashSet,
+    changes: Vec<(Entity, f32)>,
+}
+
+impl FadeScratch {
+    fn step(
+        &mut self,
+        fades: &mut ViewOcclusionFades3d,
+        camera: Entity,
+        fade: &CameraOcclusionFade3d,
+        hits: impl IntoIterator<Item = Entity>,
+        dt: f32,
+    ) {
+        if !fade.enabled {
+            fades.clear_camera(camera);
+            return;
+        }
+        fades.set_camera_policy(camera, fade.view_policy());
+        let dt = crate::finite_nonnegative(dt);
+        let step = if fade.fade_speed.is_finite() && fade.fade_speed > 0.0 {
+            (fade.fade_speed * dt).min(1.0)
+        } else {
+            1.0
+        };
+        let target = if fade.fade_opacity.is_finite() {
+            fade.fade_opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let Self { entering, changes } = self;
+        entering.extend(hits.into_iter().filter(|&e| e != camera));
+        if let Some(previous) = fades.camera_fades(camera) {
+            for (&entity, &current) in previous {
+                let goal = if entering.remove(&entity) {
+                    target
+                } else {
+                    1.0
+                };
+                let next = goal.clamp(current - step, current + step);
+                if next != current {
+                    changes.push((
+                        entity,
+                        if goal == 1.0 && next >= 1.0 - 1e-4 {
+                            1.0
+                        } else {
+                            next
+                        },
+                    ));
+                }
+            }
+        }
+        for (entity, opacity) in changes.drain(..) {
+            fades.set_camera_fade(camera, entity, opacity);
+        }
+        for entity in entering.drain() {
+            fades.set_camera_fade(camera, entity, target.max(1.0 - step));
+        }
+    }
+}
 // Only retire cameras previously controlled by this rig. Other systems can use the same table.
 #[derive(Default, Resource)]
 pub(crate) struct ManagedCameras {
     cameras: EntityHashSet,
     last_step: Option<(u64, u64)>,
+    scratch: FadeScratch,
 }
 
 type ProbeCameras<'w, 's> = Query<
@@ -163,8 +182,9 @@ pub(crate) fn update_fades(
         };
         // Despawned and newly excluded objects must never linger during recovery.
         if let Some(previous) = fades.camera_fades(camera) {
-            let stale: Vec<_> = previous.keys().copied().filter(|e| !eligible(e)).collect();
-            for entity in stale {
+            let stale = &mut managed.scratch.entering;
+            stale.extend(previous.keys().copied().filter(|e| !eligible(e)));
+            for entity in stale.drain() {
                 fades.remove_camera_fade(camera, entity);
             }
         }
@@ -190,7 +210,7 @@ pub(crate) fn update_fades(
             }
             queried.as_slice()
         };
-        step_camera_occlusion_fades(
+        managed.scratch.step(
             &mut fades,
             camera,
             fade,
@@ -250,4 +270,20 @@ fn probe(
             .map(|hit| hit.entity)
             .collect()
     }
+}
+
+#[test]
+fn shared_scratch_is_drained_between_cameras_and_recovery_steps() {
+    let mut world = nara_ecs::World::new();
+    let [first, second, wall] = [(); 3].map(|_| world.spawn_empty().id());
+    let mut scratch = FadeScratch::default();
+    let mut fades = ViewOcclusionFades3d::default();
+    let fade = CameraOcclusionFade3d::default().with_fade_speed(2.);
+    scratch.step(&mut fades, first, &fade, [wall, wall], 0.25);
+    scratch.step(&mut fades, second, &fade, [], 0.25);
+    assert!(fades.camera_fades(second).is_none());
+    scratch.step(&mut fades, first, &fade, [], f32::INFINITY);
+    assert_eq!(fades.camera_fades(first).unwrap()[&wall], 0.5);
+    scratch.step(&mut fades, first, &fade, [], f32::MAX);
+    assert!(!fades.has_any_fades());
 }

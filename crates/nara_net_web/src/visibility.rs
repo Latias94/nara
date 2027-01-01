@@ -2,7 +2,7 @@
 //! cannot keep its Worker alive or address a replacement with the same inner ID.
 use nara_net::reelback_core::*;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     rc::{Rc, Weak},
 };
 
@@ -14,16 +14,15 @@ pub(crate) trait Visible: ClientTransport {
 pub struct BrowserVisibilityHandle {
     driver: Weak<RefCell<dyn Visible>>,
     page: Weak<RefCell<Page>>,
-    delivered: Rc<Cell<bool>>,
 }
 impl BrowserVisibilityHandle {
     fn active_page(&self) -> Option<BrowserVisibility> {
         let page = self.page.upgrade()?;
         let current = page
             .borrow()
-            .active
-            .as_ref()
-            .is_some_and(|h| Rc::ptr_eq(&h.delivered, &self.delivered));
+            .attempts
+            .last()
+            .is_some_and(|h| h.driver.ptr_eq(&self.driver));
         (current && self.driver.strong_count() != 0).then_some(BrowserVisibility(page))
     }
     pub fn is_active(&self) -> bool {
@@ -37,7 +36,7 @@ impl BrowserVisibilityHandle {
     fn notify(&self, hidden: bool, now: Timestamp) {
         if let Some(driver) = self.driver.upgrade() {
             // Drain late Worker notices before beginning another hidden interval.
-            if hidden && self.delivered.replace(false) {
+            if hidden {
                 driver.borrow_mut().resync();
             }
             driver.borrow_mut().visibility(hidden, now);
@@ -45,23 +44,35 @@ impl BrowserVisibilityHandle {
     }
     pub fn take_foreground_resync_needed(&self) -> bool {
         // Always drain late Worker signals while visible, even after a threshold receipt.
-        if self
-            .active_page()
-            .is_none_or(|page| page.0.borrow().hidden_since.is_some())
-            || !self
-                .driver
-                .upgrade()
-                .is_some_and(|d| d.borrow_mut().resync())
+        let Some(page) = self.active_page() else {
+            return false;
+        };
+        let interval = {
+            let page = page.0.borrow();
+            if page.hidden_since.is_some() {
+                return false;
+            }
+            page.interval
+        };
+        if !self
+            .driver
+            .upgrade()
+            .is_some_and(|d| d.borrow_mut().resync())
         {
             return false;
         }
-        !self.delivered.replace(true)
+        let mut page = page.0.borrow_mut();
+        page.interval == interval && page.consumed.replace(interval) != Some(interval)
     }
 }
 #[derive(Default)]
 struct Page {
-    active: Option<BrowserVisibilityHandle>,
+    // The last live attempt owns the public handle. Reelback disconnects
+    // all losers on selection, exposing the winner regardless of dial order.
+    attempts: Vec<BrowserVisibilityHandle>,
     hidden_since: Option<Timestamp>,
+    interval: u64,
+    consumed: Option<u64>,
 }
 #[derive(Clone, Default)]
 pub struct BrowserVisibility(Rc<RefCell<Page>>);
@@ -69,20 +80,27 @@ impl BrowserVisibility {
     pub fn active(&self) -> Option<BrowserVisibilityHandle> {
         self.0
             .borrow()
-            .active
-            .clone()
+            .attempts
+            .last()
+            .cloned()
             .filter(BrowserVisibilityHandle::is_active)
     }
     /// Use for page-level notifications, including while reconnecting.
     pub fn set_visibility(&self, hidden: bool, now: Timestamp) {
         let mut page = self.0.borrow_mut();
+        if hidden == page.hidden_since.is_some() {
+            return;
+        }
         if hidden {
-            page.hidden_since.get_or_insert(now);
+            page.interval = page.interval.wrapping_add(1);
+            page.hidden_since = Some(now);
         } else {
             page.hidden_since = None;
         }
-        if let Some(active) = &page.active {
-            active.notify(hidden, now);
+        let attempts = page.attempts.clone();
+        drop(page);
+        for attempt in attempts {
+            attempt.notify(hidden, now);
         }
     }
     pub fn take_foreground_resync_needed(&self) -> bool {
@@ -94,17 +112,32 @@ impl BrowserVisibility {
         let handle = BrowserVisibilityHandle {
             driver: Rc::downgrade(&driver),
             page: Rc::downgrade(&self.0),
-            delivered: Rc::new(Cell::new(false)),
         };
         let mut page = self.0.borrow_mut();
-        if let Some(since) = page.hidden_since {
+        let since = page.hidden_since;
+        page.attempts.push(handle.clone());
+        drop(page);
+        if let Some(since) = since {
             handle.notify(true, since);
         }
-        page.active = Some(handle);
-        Box::new(Attempt(driver))
+        Box::new(Attempt(driver, handle))
     }
 }
-struct Attempt(Rc<RefCell<dyn Visible>>);
+struct Attempt(Rc<RefCell<dyn Visible>>, BrowserVisibilityHandle);
+impl Attempt {
+    fn retire(&self) {
+        if let Some(page) = self.1.page.upgrade() {
+            page.borrow_mut()
+                .attempts
+                .retain(|h| !h.driver.ptr_eq(&self.1.driver));
+        }
+    }
+}
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
 impl ClientTransport for Attempt {
     fn poll_client(
         &mut self,
@@ -122,6 +155,7 @@ impl ClientTransport for Attempt {
         self.0.borrow_mut().try_send(message, now)
     }
     fn disconnect(&mut self, reason: DisconnectReason) {
+        self.retire();
         self.0.borrow_mut().disconnect(reason)
     }
     fn flush(&mut self, now: Timestamp) {
@@ -142,6 +176,7 @@ impl ClientTransport for Attempt {
 mod tests {
     use super::*;
     use nara_net::drivers::FramedEndpoint;
+    use std::cell::Cell;
 
     impl Visible for InMemoryClientDriver {
         fn visibility(&mut self, hidden: bool, now: Timestamp) {
@@ -155,6 +190,24 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, ClientTransportEvent::Message { .. }))
         }
+    }
+    #[test]
+    fn repeated_hidden_events_and_disconnect_do_not_rearm_the_worker() {
+        let mut server =
+            InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let page = BrowserVisibility::default();
+        let mut driver = page.bind(server.connect_local_client(vec![]));
+        poll(&mut server, 0);
+        let handle = page.active().unwrap();
+        page.set_visibility(true, Timestamp(10));
+        page.set_visibility(true, Timestamp(20));
+        driver.flush(Timestamp(21));
+        assert_eq!(poll(&mut server, 1).len(), 1);
+        assert_eq!(page.0.borrow().hidden_since, Some(Timestamp(10)));
+        driver.disconnect(DisconnectReason::LocalClose(0));
+        assert!(!handle.is_active());
+        handle.set_visibility(false, Timestamp(30));
+        assert_eq!(page.0.borrow().hidden_since, Some(Timestamp(10)));
     }
     #[test]
     fn handle_visibility_survives_rebind_and_old_writer_is_retired() {
@@ -266,6 +319,87 @@ mod tests {
         assert_eq!(dials.get(), 1);
         assert!(!attempt.is_active());
         assert!(visibility.active().is_none());
+    }
+    #[test]
+    fn racing_attempts_share_one_foreground_receipt_before_selection() {
+        let mut servers = [0, 1]
+            .map(|_| InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default()));
+        let page = BrowserVisibility::default();
+        let bind = |server: &mut InMemoryServerDriver| {
+            let client = server.connect_local_client(vec![]);
+            let session = client.session_id();
+            let driver = page.bind(client);
+            poll(server, 0);
+            (driver, session)
+        };
+        let (_wt, first) = bind(&mut servers[0]);
+        let winner = page.active().unwrap();
+        let (mut ws, second) = bind(&mut servers[1]);
+        page.set_visibility(true, Timestamp::ZERO);
+        let shown = Timestamp::from_millis(10_000);
+        page.set_visibility(false, shown);
+        for (server, session) in servers.iter_mut().zip([first, second]) {
+            server
+                .try_send(session, OutboundMessage::reliable_ordered(vec![1]), shown)
+                .unwrap();
+            server.flush(shown);
+        }
+        assert!(page.take_foreground_resync_needed());
+        ws.disconnect(DisconnectReason::LocalClose(0));
+        assert!(winner.is_active());
+        assert!(!page.take_foreground_resync_needed());
+        assert!(!winner.driver.upgrade().unwrap().borrow_mut().resync());
+    }
+    #[test]
+    fn first_dial_winning_a_staggered_race_keeps_visibility_and_resync() {
+        let mut wt = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let ws = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let connectors = [wt.connector(), ws.connector()];
+        let page = BrowserVisibility::default();
+        let policy = ReconnectPolicy {
+            stagger_delay_us: Some(1000),
+            ..ReconnectPolicy::no_reconnect()
+        };
+        let fallback = FallbackTransportDriver::new(specs(), policy, |index: usize| {
+            Ok(page.bind(connectors[index].connect_local_client(vec![])))
+        })
+        .unwrap();
+        let mut endpoint = FramedEndpoint::wrap(ClientAsDriver::new(fallback), Default::default());
+        assert!(poll(&mut endpoint, 0).is_empty());
+        let first = page.active().unwrap();
+        assert!(poll(&mut endpoint, 1).is_empty());
+        let second = page.active().unwrap();
+        assert!(!first.is_active());
+        let events = poll(&mut wt, 1);
+        let [TransportEvent::Connected { session, .. }] = events.as_slice() else {
+            panic!("expected first transport to connect");
+        };
+        assert!(matches!(
+            poll(&mut endpoint, 2).as_slice(),
+            [TransportEvent::Connected { .. }]
+        ));
+        assert!(first.is_active());
+        assert!(!second.is_active());
+        page.set_visibility(true, Timestamp(3000));
+        second.set_visibility(false, Timestamp(4000));
+        assert_eq!(page.0.borrow().hidden_since, Some(Timestamp(3000)));
+        endpoint.flush(Timestamp(5000));
+        assert!(
+            matches!(poll(&mut wt,5).as_slice(),[TransportEvent::Message(m)] if m.payload.as_ref()==[1])
+        );
+        wt.try_send(
+            *session,
+            OutboundMessage::reliable_ordered(vec![1]),
+            Timestamp(6000),
+        )
+        .unwrap();
+        wt.flush(Timestamp(6000));
+        assert!(!page.take_foreground_resync_needed());
+        page.set_visibility(false, Timestamp(7000));
+        assert!(page.take_foreground_resync_needed());
+        assert!(!first.take_foreground_resync_needed());
+        drop(endpoint);
+        assert!(page.0.borrow().attempts.is_empty());
     }
     #[test]
     fn timed_out_attempt_cannot_signal_the_replacement() {

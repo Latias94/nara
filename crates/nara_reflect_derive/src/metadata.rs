@@ -176,14 +176,9 @@ fn unsupported_suffix(span: Span) -> Error {
     Error::new(span, "unsupported numeric suffix for schema attribute")
 }
 
-pub(super) enum FieldDefault {
-    Rust,
-    Expression(Box<Expr>),
-}
-
 #[derive(Default)]
 pub(super) struct FieldMetadata {
-    pub(super) default: Option<FieldDefault>,
+    pub(super) default: Option<Option<Box<Expr>>>,
     pub(super) skip: Option<Span>,
     pub(super) read_only: Option<Span>,
     pub(super) color_srgb: Option<Span>,
@@ -198,12 +193,12 @@ impl FieldMetadata {
     pub(super) fn parse(&mut self, meta: &ParseNestedMeta<'_>) -> Result<bool> {
         let span = meta.path.span();
         if meta.path.is_ident("default") {
-            let default = if meta.input.peek(Token![=]) {
-                FieldDefault::Expression(Box::new(meta.value()?.parse()?))
+            let expression = if meta.input.peek(Token![=]) {
+                Some(Box::new(meta.value()?.parse()?))
             } else {
-                FieldDefault::Rust
+                None
             };
-            set_once(&mut self.default, default, span, "default")?;
+            set_once(&mut self.default, expression, span, "default")?;
         } else if meta.path.is_ident("skip") {
             set_once(&mut self.skip, span, span, "skip")?;
         } else if meta.path.is_ident("read_only") {
@@ -295,11 +290,11 @@ impl FieldMetadata {
     }
 }
 
-pub(super) fn rust_default(default: Option<&FieldDefault>, ty: &Type) -> TokenStream {
+pub(super) fn rust_default(default: Option<&Expr>, ty: &Type) -> TokenStream {
     match default {
-        Some(FieldDefault::Expression(expr)) => {
+        Some(expr) => {
             quote!({ let field_default: #ty = #expr; field_default })
         }
-        Some(FieldDefault::Rust) | None => quote!(<#ty as ::core::default::Default>::default()),
+        None => quote!(<#ty as ::core::default::Default>::default()),
     }
 }

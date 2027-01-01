@@ -18,7 +18,7 @@ use crate::{
     CameraShakeState, RigIssue,
     blend::{EntityOrigin, ShotOrigin},
     confiner::{Constraints, PreparedBounds, project_flat},
-    effects::finite_nonnegative,
+    finite_nonnegative,
 };
 /// A live follow target for a code-first camera. Overrides the authored scene reference.
 #[derive(Debug, Clone, Copy, Component)]
@@ -133,12 +133,7 @@ impl TargetSample {
                 let delta_seconds = sample_delta.as_secs_f32();
                 let raw = (position - previous.position) / delta_seconds;
                 if raw.is_finite() {
-                    let smooth_time = finite_nonnegative(rig.look_ahead_smooth_time);
-                    let weight = if smooth_time > 0.0 {
-                        crate::exp_decay_weight(smooth_time.recip(), delta_seconds)
-                    } else {
-                        1.0
-                    };
+                    let weight = super::smoothing_weight(rig.look_ahead_smooth_time, delta_seconds);
                     sample.velocity = previous.velocity.lerp(raw, weight);
                     let threshold = finite_nonnegative(rig.look_ahead_speed_threshold);
                     let leading = |speed: f32, was_leading| {

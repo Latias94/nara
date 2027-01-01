@@ -1,12 +1,5 @@
-//! CPU staging buffers, remap callbacks and YUV conversion commands.
-use super::{Result, VideoStats, buffer};
-use nara_render_core::gpu::*;
-use nara_video::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
-};
-
+//! Aligned plane staging and asynchronous remapping.
+use super::*;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UploadState {
@@ -48,15 +41,22 @@ impl UploadStatus {
 pub(super) struct Upload {
     pub(super) staging: wgpu::Buffer,
     uniform: wgpu::Buffer,
-    planes: Vec<wgpu::Texture>,
+    planes: Vec<(wgpu::Texture, PlaneCopy)>,
     group: wgpu::BindGroup,
     pub(super) status: Arc<UploadStatus>,
     pub(super) retries: u8,
     pub(super) repaired: bool,
 }
 const VIDEO_UNIFORM_BYTES: u64 = 48;
+// One immutable layout drives the allocation, mapped writes and GPU copies.
+#[derive(Clone, Copy)]
+struct PlaneCopy {
+    offset: u64,
+    pitch: u32,
+}
+
 pub(super) struct UploadLayout {
-    planes: Vec<wgpu::TextureDescriptor<'static>>,
+    planes: Vec<(wgpu::TextureDescriptor<'static>, PlaneCopy)>,
     staging: u64,
     textures: u64,
 }
@@ -78,27 +78,34 @@ impl UploadLayout {
                 _ => (wgpu::TextureFormat::R8Unorm, 1),
             };
             let row_bytes = row as u64;
-            staging = staging.saturating_add(
-                row_bytes
-                    .checked_next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
-                    .ok_or(WgpuRenderError::Capacity("video pitch"))?
-                    .saturating_mul(h as u64),
-            );
-            textures = textures.saturating_add(row_bytes.saturating_mul(h as u64));
-            planes.push(wgpu::TextureDescriptor {
-                label: Some("video plane"),
-                size: wgpu::Extent3d {
-                    width: (row / channels) as u32,
-                    height: h as u32,
-                    depth_or_array_layers: 1,
+            let pitch = u32::try_from(row)
+                .ok()
+                .and_then(|n| n.checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+                .ok_or(WgpuRenderError::Capacity("video pitch"))?;
+            let copy = PlaneCopy {
+                offset: staging,
+                pitch,
+            };
+            // PixelFormat::layout bounds both axes to 16K.
+            staging += u64::from(pitch) * h as u64;
+            textures += row_bytes * h as u64;
+            planes.push((
+                wgpu::TextureDescriptor {
+                    label: Some("video plane"),
+                    size: wgpu::Extent3d {
+                        width: (row / channels) as u32,
+                        height: h as u32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+                copy,
+            ));
         }
         Ok(Self {
             planes,
@@ -126,7 +133,7 @@ impl Upload {
         let planes: Vec<_> = layout
             .planes
             .iter()
-            .map(|desc| d.create_texture(desc))
+            .map(|(desc, copy)| (d.create_texture(desc), *copy))
             .collect();
         stats.created_texture_calls += planes.len() as u64;
         let staging = buffer(
@@ -144,7 +151,7 @@ impl Upload {
         stats.created_buffer_calls += 2;
         let views: Vec<_> = planes
             .iter()
-            .map(|p| p.create_view(&Default::default()))
+            .map(|(p, _)| p.create_view(&Default::default()))
             .collect();
         let tex = |i: usize| {
             binding(
@@ -213,16 +220,13 @@ impl Upload {
         mapped
             .slice(..VIDEO_UNIFORM_BYTES as usize)
             .copy_from_slice(bytemuck::cast_slice(&params));
-        let mut base = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-        for p in &planes.0 {
-            let pitch = p
-                .row_bytes
-                .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        for (p, (_, copy)) in planes.0.iter().zip(&self.planes) {
+            let mut base = copy.offset as usize;
             for y in 0..p.rows {
                 mapped
                     .slice(base..base + p.row_bytes)
                     .copy_from_slice(p.row(y).unwrap());
-                base += pitch;
+                base += copy.pitch as usize;
             }
         }
         drop(mapped);
@@ -235,24 +239,19 @@ impl Upload {
             0,
             VIDEO_UNIFORM_BYTES,
         );
-        let mut offset = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        for (p, t) in planes.0.iter().zip(&self.planes) {
-            let pitch = p
-                .row_bytes
-                .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        for (t, copy) in &self.planes {
             context.encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.staging,
                     layout: wgpu::TexelCopyBufferLayout {
-                        offset,
-                        bytes_per_row: Some(pitch as u32),
+                        offset: copy.offset,
+                        bytes_per_row: Some(copy.pitch),
                         rows_per_image: None,
                     },
                 },
                 t.as_image_copy(),
                 t.size(),
             );
-            offset += (pitch * p.rows) as u64;
         }
         let mut pass = begin_color_pass(
             context,
@@ -269,5 +268,38 @@ impl Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         self.status.set(UploadState::Retiring);
+    }
+}
+
+#[test]
+fn odd_planes_share_one_aligned_copy_layout() {
+    for (format, expected) in [
+        (PixelFormat::Rgba8, vec![(257, 3, 1280)]),
+        (PixelFormat::Nv12, vec![(257, 3, 512), (129, 2, 512)]),
+        (
+            PixelFormat::I420,
+            vec![(257, 3, 512), (129, 2, 256), (129, 2, 256)],
+        ),
+    ] {
+        let layout = UploadLayout::new(&VideoStreamConfig {
+            codec: VideoCodec::Vp9,
+            coded_size: [257, 3],
+            format,
+            color: Default::default(),
+            profile: 0,
+            bit_depth: 8,
+            codec_private: vec![],
+        })
+        .unwrap();
+        let mut offset = 256;
+        assert_eq!(layout.planes.len(), expected.len());
+        for ((desc, copy), (w, h, pitch)) in layout.planes.iter().zip(expected) {
+            assert_eq!(
+                (desc.size.width, desc.size.height, copy.pitch, copy.offset),
+                (w, h, pitch, offset)
+            );
+            offset += u64::from(pitch * h);
+        }
+        assert_eq!(layout.staging, offset);
     }
 }

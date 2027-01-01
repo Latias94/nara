@@ -1,7 +1,5 @@
 use super::*;
-use nara_asset::{Handle, RenderImage2d};
 use nara_render_frame::{RenderFramePacket, RenderTarget};
-use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoFit {
     Fit,
@@ -14,7 +12,7 @@ impl VideoFit {
         if source
             .into_iter()
             .chain(target)
-            .any(|v| !v.is_finite() || v <= 0.)
+            .any(|x| !x.is_finite() || x <= 0.)
         {
             return [0.; 4];
         }
@@ -25,6 +23,12 @@ impl VideoFit {
             Self::Fill => (w / x).max(h / y),
             Self::Stretch => return [0., 0., w, h],
         };
+        if ![x * scale, y * scale]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+        {
+            return [0.; 4];
+        }
         [
             (w - x * scale) * 0.5,
             (h - y * scale) * 0.5,
@@ -104,6 +108,10 @@ impl RenderPass for VideoCutscenePass {
         self.cache.clear()
     }
     fn execute(&mut self, c: &mut RenderPassContext<'_>) -> Result<()> {
+        self.cache.retain_mut(|p| {
+            p.groups.retain(|b| b.allocation.is_live());
+            p.epoch == c.epoch
+        });
         if !matches_destination(self.target, c.frame) {
             return Ok(());
         }
@@ -116,11 +124,7 @@ impl RenderPass for VideoCutscenePass {
             [e.width as f32, e.height as f32],
             [dst.width as f32, dst.height as f32],
         );
-        if rect[2] == 0. || rect[3] == 0. {
-            return Ok(());
-        }
         let format = c.target.format;
-        self.cache.retain(|p| p.epoch == c.epoch);
         let mut stats = self.stats.snapshot();
         let idx = if let Some(i) = self.cache.iter().position(|p| p.format == format) {
             i
@@ -141,12 +145,10 @@ impl RenderPass for VideoCutscenePass {
         };
         let p = &mut self.cache[idx];
         let key = out.allocation_id();
-        p.groups.retain(|b| b.allocation.is_live());
         let index = if let Some(i) = p.groups.iter().position(|b| b.allocation == key) {
             i
         } else {
-            // Three rotating outputs plus the clear fallback can all remain live.
-            if p.groups.len() >= 4 {
+            if p.groups.len() >= 3 {
                 p.groups.remove(0);
             }
             let u = buffer(

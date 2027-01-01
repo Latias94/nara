@@ -1,15 +1,26 @@
 //! Transactional, main-thread video outputs for the shared renderer.
 #![forbid(unsafe_code)]
-mod texture;
-mod upload;
+use nara_asset::{Handle, RenderImage2d, TextureRef};
+use nara_core::MemoryPressureLevel;
 pub use nara_render_core::gpu::WgpuRenderError;
 use nara_render_core::gpu::*;
-use nara_video::VideoLimits;
-pub use texture::{ExternalFrameCopy, VideoTexture, VideoTextureObserver};
+use nara_video::*;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
+#[cfg(all(test, feature = "reference-codec", not(target_family = "wasm")))]
+mod gpu_tests;
 mod stream;
 pub use stream::*;
 mod cutscene;
 pub use cutscene::*;
+mod texture;
+pub use texture::{ExternalFrameCopy, VideoTexture, VideoTextureObserver};
 type Result<T> = std::result::Result<T, WgpuRenderError>;
 
 /// Match player queue depth to the upload ring. Encoded input uses a quarter,
@@ -76,30 +87,4 @@ fn buffer(d: &wgpu::Device, size: u64, usage: wgpu::BufferUsages, mapped: bool) 
         usage,
         mapped_at_creation: mapped,
     })
-}
-
-// Keep the native entry points in the GPU group selected by the workspace runner.
-#[cfg(all(test, feature = "reference-codec", not(target_family = "wasm")))]
-mod gpu_tests {
-    use super::texture::tests::gpu_tests as cases;
-    #[test]
-    #[ignore = "requires a native WGPU adapter"]
-    fn pressure_retires_mapping_slots_and_rebuilds_lazily() {
-        cases::pressure_retires_mapping_slots_and_rebuilds_lazily();
-    }
-    #[test]
-    #[ignore = "requires a native WGPU adapter"]
-    fn double_buffer_exhaustion_recovers_the_pending_frame_exactly_once() {
-        cases::double_buffer_exhaustion_recovers_the_pending_frame_exactly_once();
-    }
-    #[test]
-    #[ignore = "requires a native WGPU adapter"]
-    fn all_remap_retries_exhausted_can_start_a_new_repair_cycle() {
-        cases::all_remap_retries_exhausted_can_start_a_new_repair_cycle();
-    }
-    #[test]
-    #[ignore = "requires a native WGPU adapter"]
-    fn failed_remap_is_skipped_then_repaired_without_rebuilding_the_pool() {
-        cases::failed_remap_is_skipped_then_repaired_without_rebuilding_the_pool();
-    }
 }

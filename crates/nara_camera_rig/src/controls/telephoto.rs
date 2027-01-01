@@ -154,10 +154,8 @@ impl TelephotoState {
         target: Entity,
         position: Vec3,
         seconds: f32,
-    ) -> Option<ArmGoal> {
-        if !seconds.is_finite() || seconds < 0. {
-            return None;
-        }
+    ) -> ArmGoal {
+        let seconds = crate::finite_nonnegative(seconds);
         let rotation = super::runtime::view_rotation(rig.yaw, rig.pitch);
         let goal = position.as_dvec3() + rig.pivot_offset.as_dvec3();
         let mut pivot = goal;
@@ -185,12 +183,12 @@ impl TelephotoState {
                 rig.sway_amplitude.y * (2. * phi).sin() as f32,
                 rig.distance,
             );
-        Some(ArmGoal {
+        ArmGoal {
             target,
             pivot: pivot.as_vec3(),
             offset: self.offset,
             rotation,
-        })
+        }
     }
 }
 
@@ -201,7 +199,7 @@ fn fixed_angles_preserve_span_sway_and_elapsed_across_step_rates() {
     let sample = |hz: u32, seconds: f32| {
         let mut state = TelephotoState::default();
         let target = Entity::PLACEHOLDER;
-        let initial = state.advance(&settings, target, Vec3::ZERO, 0.).unwrap();
+        let initial = state.advance(&settings, target, Vec3::ZERO, 0.);
         assert!((initial.offset.length() - 24.).abs() < 1e-5);
         for _ in 0..hz {
             state.advance(&settings, target, Vec3::ZERO, seconds / hz as f32);
@@ -244,19 +242,16 @@ fn large_coordinate_eye_is_step_invariant_and_keeps_subgrid_motion_after_rebase(
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
-fn invalid_time_does_not_bind_or_advance_telephoto() {
+fn invalid_steps_preserve_telephoto_phase_and_pivot() {
     let mut state = TelephotoState::default();
-    for seconds in [-1., f32::NAN, f32::INFINITY] {
-        assert!(
-            state
-                .advance(
-                    &TelephotoRig::default(),
-                    Entity::PLACEHOLDER,
-                    Vec3::ZERO,
-                    seconds
-                )
-                .is_none()
-        );
-        assert!(state.target.is_none());
+    let rig = TelephotoRig::default();
+    let target = Entity::PLACEHOLDER;
+    state.advance(&rig, target, Vec3::ZERO, 0.);
+    let eye = state.eye();
+    for dt in [f32::NAN, -1., f32::INFINITY] {
+        state.advance(&rig, target, Vec3::splat(100.), dt);
+        assert_eq!(state.eye(), eye);
     }
+    state.advance(&rig, target, Vec3::splat(100.), f32::MAX);
+    assert!(state.eye().is_finite());
 }

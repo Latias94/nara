@@ -1,3 +1,4 @@
+//! Serializable capture evidence and diagnostic summaries.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(crate = "serde")]
 pub struct CaptureEvidence {
@@ -379,6 +380,25 @@ pub struct CaptureMissingMatProbe {
     pub unavailable_reason: Option<String>,
 }
 
+impl CaptureMissingMatProbe {
+    /// Each failed mesh contributes to exactly one counter, even beyond the detail cap.
+    pub fn total_findings(&self) -> u64 {
+        [
+            self.unassigned_meshes,
+            self.missing_resource_meshes,
+            self.invalid_resource_meshes,
+            self.rejected_pipeline_meshes,
+            self.unresolved_meshes,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    pub fn omitted_findings(&self) -> u64 {
+        self.total_findings()
+            .saturating_sub(self.findings.len() as u64)
+    }
+}
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(crate = "serde")]
 pub struct CaptureMissingMaterial {

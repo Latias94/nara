@@ -1,14 +1,24 @@
 //! Shared security and encoding helpers for local-machine IPC protocols.
 
 use std::{
+    io,
     ops::{Deref, DerefMut},
     sync::atomic::{Ordering, compiler_fence},
+    time::{Duration, Instant},
 };
 
 /// Shared bounded I/O chunk size for framed local IPC transports (`dev_channel` & `editor_ipc`).
 pub(crate) const IO_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Volatile overwrite that resists dead-store elimination before buffer release.
+/// Recompute before every blocking syscall, including retries and direction changes.
+pub(crate) fn remaining_io_time(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+/// Overwrites every byte in `bytes` with zero using volatile stores and a compiler fence.
 pub fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: `byte` is a valid, uniquely borrowed, aligned pointer to a live `u8`.

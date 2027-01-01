@@ -878,7 +878,7 @@ fn four_active_textures_allow_incremental_growth_and_cold_recovery() {
         (Nominal, 3, 1),
         (Elevated, 2, 1),
         (Nominal, 3, 1),
-        (Nominal, 2, 2),
+        (Nominal, 1, 2),
         (Nominal, 3, 2),
     ]
     .into_iter()
@@ -908,6 +908,113 @@ fn four_active_textures_allow_incremental_growth_and_cold_recovery() {
                 .all(|(old, new)| old.ptr_eq(&new))
         );
     }
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn reset_reuses_an_idle_slot_at_the_four_texture_limit() {
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let t = VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 3, false).unwrap();
+    let mut runner = pressure_runner(gpu(), &[&t], Some(4));
+    t.submit(decoded(&c, 0)).unwrap();
+    let mut draw = || {
+        let frame = runner.step(Duration::ZERO).unwrap();
+        runner.readback_target(&frame, t.image()).unwrap()
+    };
+    assert!(draw().iter().any(|&v| v != 0));
+    let pool = t.output_leases();
+    assert_eq!(pool.len(), 3);
+    t.reset(StreamGeneration(2)).unwrap();
+    assert!(draw().iter().all(|&v| v == 0));
+    for i in 1..=3 {
+        let mut frame = decoded(&c, i);
+        frame.stream_generation = StreamGeneration(2);
+        t.submit(frame).unwrap();
+        assert!(draw().iter().any(|&v| v != 0));
+        assert_eq!(t.stats().commits, u64::from(i) + 1);
+    }
+    assert!(
+        pool.iter()
+            .zip(t.output_leases())
+            .all(|(a, b)| a.ptr_eq(&b))
+    );
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn double_buffer_replaces_placeholder_and_recovers_after_critical_pressure() {
+    use nara_core::MemoryPressureLevel::*;
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let t = VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 2, false).unwrap();
+    let mut runner = pressure_runner(gpu(), &[&t], Some(3));
+    let mut draw = || {
+        let out = runner.step(Duration::ZERO).unwrap();
+        runner.readback_target(&out, t.image()).unwrap()
+    };
+    assert!(draw().iter().all(|&v| v == 0));
+    for i in 0..4 {
+        if i == 2 {
+            t.set_memory_pressure(Critical);
+            assert!(t.output_leases().is_empty());
+            assert!(draw().iter().any(|&v| v != 0));
+            t.set_memory_pressure(Nominal);
+        }
+        t.submit(decoded(&c, i)).unwrap();
+        assert!(draw().iter().any(|&v| v != 0));
+        assert_eq!(t.stats().commits, u64::from(i) + 1);
+        assert_eq!(t.output_leases().len(), 1 + (i as usize % 2));
+    }
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn dropping_superseded_renderer_preserves_new_epoch_pool_clear_and_input() {
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let t = VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 2, false).unwrap();
+    let mut old = pressure_runner(gpu(), &[&t], None);
+    t.submit(decoded(&c, 0)).unwrap();
+    old.step(Duration::ZERO).unwrap();
+    let mut current = pressure_runner(gpu(), &[&t], None);
+    t.submit(decoded(&c, 1)).unwrap();
+    let first = current.step(Duration::ZERO).unwrap();
+    assert!(
+        current
+            .readback_target(&first, t.image())
+            .unwrap()
+            .iter()
+            .any(|&v| v != 0)
+    );
+    let pool = t.output_leases();
+    let held: Vec<_> = pool.iter().map(|w| w.upgrade().unwrap()).collect();
+    t.reset(StreamGeneration(2)).unwrap();
+    let mut next = decoded(&c, 2);
+    next.stream_generation = StreamGeneration(2);
+    t.submit(next).unwrap();
+    drop(old);
+    assert_eq!(t.output_leases().len(), 2);
+    assert!(
+        pool.iter()
+            .zip(t.output_leases())
+            .all(|(a, b)| a.ptr_eq(&b))
+    );
+    let blank = current.step(Duration::ZERO).unwrap();
+    assert!(
+        current
+            .readback_target(&blank, t.image())
+            .unwrap()
+            .iter()
+            .all(|&v| v == 0)
+    );
+    drop(held);
+    let resumed = current.step(Duration::ZERO).unwrap();
+    assert!(
+        current
+            .readback_target(&resumed, t.image())
+            .unwrap()
+            .iter()
+            .any(|&v| v != 0)
+    );
+    assert_eq!(t.stats().commits, 3);
 }
 
 struct ExternalCallback(Option<VideoTexture>);
@@ -996,4 +1103,169 @@ fn lost_epoch_clears_pending_external_input_after_critical_retirement() {
     runner.step(Duration::ZERO).unwrap();
     assert_eq!(t.stats().commits, 2);
     assert_eq!(drops.get(), 1);
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn reset_during_another_producers_copy_clears_the_old_generation() {
+    struct Paint(Option<VideoTexture>);
+    impl ExternalFrameCopy for Paint {
+        fn copy(&self, queue: &wgpu::Queue, target: &wgpu::Texture) -> Result<(), WgpuRenderError> {
+            if let Some(other) = &self.0 {
+                other.reset(StreamGeneration(2)).unwrap();
+            }
+            queue.write_texture(
+                target.as_image_copy(),
+                &[255; 32 * 32 * 4],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(128),
+                    rows_per_image: None,
+                },
+                target.size(),
+            );
+            Ok(())
+        }
+    }
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let g = StreamGeneration(1);
+    let [a, b] =
+        std::array::from_fn(|_| VideoTexture::new(c.clone(), c.coded_size, g, 2, true).unwrap());
+    let mut runner = pressure_runner(gpu(), &[&a, &b], None);
+    for t in [&a, &b] {
+        t.submit_external(g, Paint(None)).unwrap();
+    }
+    let first = runner.step(Duration::ZERO).unwrap();
+    for t in [&a, &b] {
+        assert!(
+            runner
+                .readback_target(&first, t.image())
+                .unwrap()
+                .iter()
+                .all(|&v| v == 255)
+        );
+    }
+    a.submit_external(g, Paint(Some(b.clone()))).unwrap();
+    b.submit_external(g, Paint(Some(a.clone()))).unwrap();
+    let second = runner.step(Duration::ZERO).unwrap();
+    assert_eq!(a.stats().commits + b.stats().commits, 3);
+    let reset = if a.stats().commits == 1 { &a } else { &b };
+    assert!(
+        runner
+            .readback_target(&second, reset.image())
+            .unwrap()
+            .iter()
+            .all(|&v| v == 0)
+    );
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn revoked_external_input_is_retired_while_retryable_failure_keeps_its_lease() {
+    use std::{cell::Cell, rc::Rc};
+    struct Lease(Rc<Cell<bool>>);
+    impl ExternalFrameCopy for Lease {
+        fn is_revoked(&self) -> bool {
+            self.0.get()
+        }
+        fn copy(&self, _: &wgpu::Queue, _: &wgpu::Texture) -> Result<(), WgpuRenderError> {
+            Err(WgpuRenderError::InvalidTarget("copy failed"))
+        }
+    }
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let g = StreamGeneration(1);
+    let t = VideoTexture::new(c, [32, 32], g, 2, true).unwrap();
+    let mut runner = pressure_runner(gpu(), &[&t], None);
+    t.submit_external(g, ExternalCallback(None)).unwrap();
+    let initial = runner.step(Duration::ZERO).unwrap();
+    let revoked = Rc::new(Cell::new(false));
+    // A decoder callback can close an issued lease before the first GPU copy.
+    t.submit_external(g, Lease(revoked.clone())).unwrap();
+    revoked.set(true);
+    assert!(runner.step(Duration::ZERO).is_err());
+    assert_eq!(Rc::strong_count(&revoked), 1);
+    revoked.set(false);
+    t.submit_external(g, Lease(revoked.clone())).unwrap();
+    assert!(runner.step(Duration::ZERO).is_err());
+    assert_eq!(
+        t.submit_external(g, ExternalCallback(None)),
+        Err(VideoError::InvalidState)
+    );
+    revoked.set(true);
+    assert!(runner.step(Duration::ZERO).is_err());
+    assert_eq!(Rc::strong_count(&revoked), 1);
+    assert_eq!(t.stats().commits, 1);
+    let last = runner.step(Duration::ZERO).unwrap();
+    let allocation = |out: &RenderFrameOutput| {
+        out.images
+            .iter()
+            .find(|(packet, _)| packet.image() == t.image())
+            .unwrap()
+            .1
+            .allocation_id()
+    };
+    assert_eq!(allocation(&initial), allocation(&last));
+    t.submit_external(g, ExternalCallback(None)).unwrap();
+    runner.step(Duration::ZERO).unwrap();
+    assert_eq!(t.stats().commits, 2);
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn pinning_idle_clear_slots_after_planning_defers_only_the_busy_target() {
+    use nara_render_host::offscreen::OffscreenRunnerError;
+    use std::{cell::RefCell, rc::Rc};
+    struct PinOnce {
+        other: VideoTexture,
+        held: Rc<RefCell<Option<Vec<Arc<TextureLease>>>>>,
+    }
+    impl ExternalFrameCopy for PinOnce {
+        fn copy(&self, _: &wgpu::Queue, _: &wgpu::Texture) -> Result<(), WgpuRenderError> {
+            if let Some(held) = self.held.borrow_mut().as_mut() {
+                held.extend(
+                    self.other
+                        .output_leases()
+                        .iter()
+                        .map(|w| w.upgrade().unwrap()),
+                );
+            }
+            Ok(())
+        }
+    }
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let [a, b] = std::array::from_fn(|_| {
+        VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 2, true).unwrap()
+    });
+    let mut runner = pressure_runner(gpu(), &[&a, &b], Some(5));
+    for t in [&a, &b] {
+        t.submit_external(StreamGeneration(1), ExternalCallback(None))
+            .unwrap();
+    }
+    runner.step(Duration::ZERO).unwrap();
+    let held = Rc::new(RefCell::new(Some(Vec::new())));
+    for (t, other) in [(&a, &b), (&b, &a)] {
+        t.reset(StreamGeneration(2)).unwrap();
+        t.submit_external(
+            StreamGeneration(2),
+            PinOnce {
+                other: other.clone(),
+                held: held.clone(),
+            },
+        )
+        .unwrap();
+    }
+    // Target isolation lets the first producer commit. The runner reports the
+    // skipped target as incomplete instead of publishing its old image.
+    let Err(OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(missing))) =
+        runner.step(Duration::ZERO)
+    else {
+        panic!("expected one skipped video target");
+    };
+    assert_eq!(held.take().unwrap().len(), 2);
+    assert_eq!(a.stats().commits + b.stats().commits, 3);
+    let skipped = if a.stats().commits == 1 { &a } else { &b };
+    assert_eq!(missing, skipped.image());
+    assert_eq!(skipped.stats().backpressure, 1);
+    runner.step(Duration::ZERO).unwrap();
+    assert_eq!((a.stats().commits, b.stats().commits), (2, 2));
 }

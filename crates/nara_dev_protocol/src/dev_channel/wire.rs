@@ -1,7 +1,12 @@
 use std::{
-    io::{self, Read, Write},
+    io::{self, Write},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
+
+use super::POLL_INTERVAL;
+#[cfg(test)]
+use std::io::Read;
 
 pub const MAX_DEV_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DEV_FRAME_BYTES: usize = MAX_DEV_PAYLOAD_BYTES + FRAME_FIELDS_BYTES + MAX_TOPIC_BYTES;
@@ -104,26 +109,27 @@ impl DevChannelFrame {
     #[cfg(test)]
     pub(super) fn read(stream: &mut impl Read) -> io::Result<Option<Self>> {
         let never_closed = AtomicBool::new(false);
-        Self::read_cancelable(stream, &never_closed)
+        Self::read_cancelable(|buf, _| stream.read(buf), &never_closed)
     }
 
     pub(super) fn read_cancelable(
-        stream: &mut impl Read,
+        read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
         closed: &AtomicBool,
     ) -> io::Result<Option<Self>> {
-        Self::read_until(stream, closed, std::time::Duration::from_secs(5))
+        Self::read_until(read, closed, Duration::from_secs(5), Instant::now)
     }
     fn read_until(
-        stream: &mut impl Read,
+        mut receive: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
         closed: &AtomicBool,
-        timeout: std::time::Duration,
+        timeout: Duration,
+        now: impl Fn() -> Instant,
     ) -> io::Result<Option<Self>> {
         let mut length = [0; 4];
         loop {
             if closed.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            match stream.read(&mut length[..1]) {
+            match receive(&mut length[..1], POLL_INTERVAL) {
                 Ok(0) => return Ok(None),
                 Ok(_) => break,
                 Err(error)
@@ -139,8 +145,10 @@ impl DevChannelFrame {
                 Err(error) => return Err(error),
             }
         }
-        let deadline = std::time::Instant::now() + timeout;
-        read_exact_cancelable(stream, &mut length[1..], closed, deadline)?;
+        let deadline = now() + timeout;
+        let mut read_exact =
+            |buf: &mut [u8]| read_exact_cancelable(&mut receive, buf, closed, deadline, &now);
+        read_exact(&mut length[1..])?;
         let length = u32::from_le_bytes(length) as usize;
         if !(FRAME_FIELDS_BYTES + 1..=MAX_DEV_FRAME_BYTES).contains(&length) {
             return Err(invalid("invalid development channel frame length"));
@@ -149,9 +157,9 @@ impl DevChannelFrame {
         let mut sequence = [0; 8];
         let mut topic_len = [0; 2];
         let mut flags = [0; 2];
-        read_exact_cancelable(stream, &mut sequence, closed, deadline)?;
-        read_exact_cancelable(stream, &mut topic_len, closed, deadline)?;
-        read_exact_cancelable(stream, &mut flags, closed, deadline)?;
+        read_exact(&mut sequence)?;
+        read_exact(&mut topic_len)?;
+        read_exact(&mut flags)?;
         let sequence = u64::from_le_bytes(sequence);
         let topic_len = u16::from_le_bytes(topic_len) as usize;
         let flags = u16::from_le_bytes(flags);
@@ -173,7 +181,7 @@ impl DevChannelFrame {
             DevFrameEncoding::Json
         };
         let mut topic = vec![0; topic_len];
-        read_exact_cancelable(stream, &mut topic, closed, deadline)?;
+        read_exact(&mut topic)?;
         if !valid_topic(&topic) {
             return Err(invalid("invalid development channel topic"));
         }
@@ -190,7 +198,7 @@ impl DevChannelFrame {
                     io::Error::new(io::ErrorKind::OutOfMemory, "frame allocation failed")
                 })?;
             payload.resize(chunk_end, 0);
-            read_exact_cancelable(stream, &mut payload[read..chunk_end], closed, deadline)?;
+            read_exact(&mut payload[read..chunk_end])?;
             read = chunk_end;
         }
         Ok(Some(Self {
@@ -204,22 +212,28 @@ impl DevChannelFrame {
 }
 
 fn read_exact_cancelable(
-    stream: &mut impl Read,
+    receive: &mut impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
     mut buf: &mut [u8],
     closed: &AtomicBool,
-    deadline: std::time::Instant,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
 ) -> io::Result<()> {
-    while !buf.is_empty() {
+    loop {
         if closed.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if std::time::Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "development frame completion deadline exceeded",
             ));
         }
-        match stream.read(buf) {
+        // Check completion after the final read as well, even if it filled the buffer.
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match receive(buf, remaining.min(POLL_INTERVAL)) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => buf = &mut buf[count..],
             Err(error)
@@ -232,7 +246,6 @@ fn read_exact_cancelable(
             Err(error) => return Err(error),
         }
     }
-    Ok(())
 }
 
 fn valid_topic(topic: &[u8]) -> bool {
@@ -601,6 +614,31 @@ pub(super) fn invalid(message: &'static str) -> io::Error {
 }
 
 #[test]
+fn final_payload_read_must_finish_before_the_deadline() {
+    let mut bytes = vec![];
+    DevChannelFrame::ack(1, TOPIC_CONTROL, DevFrameEncoding::Binary, vec![42])
+        .write(&mut bytes)
+        .unwrap();
+    let mut input = bytes.as_slice();
+    let now = std::cell::Cell::new(Instant::now());
+    let timeout = POLL_INTERVAL / 2;
+    let result = DevChannelFrame::read_until(
+        |buf, limit| {
+            if input.len() == 1 {
+                assert_eq!(limit, timeout);
+                now.set(now.get() + limit);
+            }
+            input.read(buf)
+        },
+        &AtomicBool::new(false),
+        timeout,
+        || now.get(),
+    );
+    assert!(input.is_empty());
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
 fn stalled_partial_frame_times_out() {
     struct Stalled(bool);
     impl Read for Stalled {
@@ -616,9 +654,10 @@ fn stalled_partial_frame_times_out() {
     }
     let mut stream = Stalled(false);
     let err = DevChannelFrame::read_until(
-        &mut stream,
+        |buf, _| stream.read(buf),
         &AtomicBool::new(false),
-        std::time::Duration::from_millis(1),
+        Duration::from_millis(1),
+        Instant::now,
     )
     .unwrap_err();
     assert!(stream.0);
