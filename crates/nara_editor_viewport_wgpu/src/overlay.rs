@@ -317,7 +317,7 @@ impl PreviewScene {
         let world = self.visible_pose(active)?;
         let rotation = if space == GizmoSpace::Local {
             let rows = &document.entities;
-            let row = &rows[rows.binary_search_by_key(&active, |row| row.id).ok()?];
+            let row = &rows[Self::find_scene_entity_index(rows, active)?];
             let local = row
                 .typed::<nara_scene::spatial::Transform>()
                 .ok()?

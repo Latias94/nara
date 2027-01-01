@@ -5,6 +5,17 @@ use std::collections::hash_map::Entry;
 use std::path::Path;
 
 impl PreviewScene {
+    // Editor projections normally sort by UUID, but validation accepts any entity order.
+    pub(crate) fn find_scene_entity_index(
+        entities: &[SceneEntity],
+        id: EntityUuid,
+    ) -> Option<usize> {
+        entities
+            .binary_search_by_key(&id, |entity| entity.id)
+            .ok()
+            .or_else(|| entities.iter().position(|entity| entity.id == id))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_document(
         &mut self,
@@ -307,6 +318,7 @@ impl PreviewScene {
                     })
                 })?
                 .output?;
+            self.discard_missing_flipbook_preview();
             self.propagate_scene()?;
         }
         self.tilesets = tilesets;
@@ -364,13 +376,24 @@ impl PreviewScene {
             }
             return Ok(());
         }
+        let missing_image = |key: AssetProductRef| {
+            if key.is_primary() {
+                let id = key.source_id();
+                !self.images.contains_key(&id)
+                    && (assets.images.contains_key(&id) || !assets.errors.contains_key(&key))
+            } else {
+                self.world()
+                    .get_resource::<AssetServer>()
+                    .and_then(|server| server.get_product_handle::<ImageAsset>(key))
+                    .is_none()
+                    && (assets.surfaces.images.contains_key(&key)
+                        || !assets.errors.contains_key(&key))
+            }
+        };
         let mut rows = Vec::with_capacity(changes.added.len() + changes.updated.len());
         let mut tilemap_validity_updates = Vec::new();
         for id in changes.added.iter().chain(&changes.updated) {
-            let Ok(index) = document
-                .entities
-                .binary_search_by_key(id, |entity| entity.id)
-            else {
+            let Some(index) = Self::find_scene_entity_index(&document.entities, *id) else {
                 return self.install_document(document, Some(assets));
             };
             let mut row = SceneRow::read(&document.entities[index])?;
@@ -404,32 +427,15 @@ impl PreviewScene {
             } else {
                 tilemap_validity_updates.push((row.id, false));
             }
-            if let Some(sprite) = &row.sprite {
-                let missing_primary = |id: AssetId| {
-                    !self.images.contains_key(&id)
-                        && (assets.images.contains_key(&id)
-                            || !assets.errors.contains_key(&AssetProductRef::primary(id)))
-                };
-                let missing_image = |key: AssetProductRef| {
-                    if key.is_primary() {
-                        missing_primary(key.source_id())
-                    } else {
-                        self.world()
-                            .get_resource::<AssetServer>()
-                            .and_then(|server| server.get_product_handle::<ImageAsset>(key))
-                            .is_none()
-                            && (assets.surfaces.images.contains_key(&key)
-                                || !assets.errors.contains_key(&key))
-                    }
-                };
-                if sprite.image.is_some_and(missing_image)
-                    || sprite.normal_map.is_some_and(missing_image)
-                    || sprite
-                        .material
-                        .is_some_and(|id| !self.materials.contains_key(&id))
-                {
-                    return self.install_document(document, Some(assets));
-                }
+            let sprite = row.sprite.as_ref();
+            if row.sky.and_then(|sky| sky.image).is_some_and(missing_image)
+                || sprite.and_then(|s| s.image).is_some_and(missing_image)
+                || sprite.and_then(|s| s.normal_map).is_some_and(missing_image)
+                || sprite
+                    .and_then(|s| s.material)
+                    .is_some_and(|id| !self.materials.contains_key(&id))
+            {
+                return self.install_document(document, Some(assets));
             }
             rows.push(row);
         }
@@ -468,6 +474,7 @@ impl PreviewScene {
                 .map(|(&key, error)| (key, error.to_string()))
                 .collect();
             self.document = None;
+            self.discard_missing_flipbook_preview();
             self.propagate_scene()?;
         }
         Ok(())

@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    io::{self, Read as _},
+    io::{Error as IoError, ErrorKind},
     path::PathBuf,
     sync::Arc,
 };
@@ -8,9 +8,8 @@ use std::{
 use nara_asset::tilemap::TileSetAsset;
 use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetSourceKind, AssetSourcePath,
-    IMAGE_IMPORTER, NpakEntryKind, ProjectAssetDatabase, SuffixClassification,
-    classify_authoring_filename,
-    image::{ImageAsset, ImageColorSpace, ImageContentHash, MAX_PNG_BYTES, decode_image_source},
+    NpakEntryKind, ProjectAssetDatabase, SuffixClassification, classify_authoring_filename,
+    image::{ImageAsset, ImageContentHash},
     source::SourceDirectory,
 };
 use nara_core::{
@@ -26,68 +25,22 @@ use nara_scene::components::{
 };
 use nara_sprite_anim::{MAX_SPRITE_ANIMATION_SOURCE_BYTES, SpriteAnimationSet};
 
-use super::{
-    PreviewError, ViewportImageDecodeError, ViewportKtx2DecodeError, ViewportMaterialError,
-    scene::typed,
-};
+use super::{PreviewError, ViewportMaterialError, scene::typed};
 
+mod io;
 mod ktx2;
 mod model;
 mod tilemap_products;
+pub(crate) use io::{decode_primary_image_bytes, read_bytes};
+pub use io::{decode_thumbnail_image, read_flipbook, supports_image};
+use io::{
+    image_byte_limit, load_image_diagnostic_fallback, load_sprite_image, material_path, read_text,
+};
 pub use ktx2::Ktx2DecodeError;
 #[cfg(test)]
 pub(crate) use ktx2::encode_test_ktx2;
 pub use model::{CollisionModels, model_thumbnail};
 pub(super) use model::{PreparedModel, Surfaces};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviewImageKind {
-    Raster,
-    Ktx2,
-}
-
-fn classify_preview_image(path: &str) -> Option<PreviewImageKind> {
-    match classify_authoring_filename(path) {
-        Some(SuffixClassification::Importer {
-            importer: IMAGE_IMPORTER,
-            primary_kind: Some(NpakEntryKind::Image),
-            suffix: "png" | "jpg" | "jpeg" | "webp",
-            ..
-        }) => Some(PreviewImageKind::Raster),
-        Some(SuffixClassification::UnsupportedDiscovery { suffix: "ktx2" }) => {
-            Some(PreviewImageKind::Ktx2)
-        }
-        _ => None,
-    }
-}
-
-pub fn supports_image(path: &str) -> bool {
-    classify_preview_image(path).is_some()
-}
-
-fn image_byte_limit(path: &str) -> usize {
-    match classify_preview_image(path) {
-        Some(PreviewImageKind::Ktx2) => ktx2::MAX_KTX2_BYTES,
-        _ => MAX_PNG_BYTES,
-    }
-}
-
-/// Decodes raw preview image bytes (PNG, JPEG, WebP, or KTX2) for thumbnail generation.
-pub fn decode_thumbnail_image(path: &str, bytes: &[u8]) -> Result<ImageAsset, io::Error> {
-    let image = match classify_preview_image(path) {
-        Some(PreviewImageKind::Raster) => {
-            ImageAsset::from_encoded(bytes, ImageColorSpace::Srgb).map_err(io::Error::other)?
-        }
-        Some(PreviewImageKind::Ktx2) => ktx2::decode_ktx2(bytes, None).map_err(io::Error::other)?,
-        None => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("unsupported image preview format: {path}"),
-            ));
-        }
-    };
-    image.materialize_base_rgba8().map_err(io::Error::other)
-}
 
 const MAX_MATERIAL_BYTES: u64 = 64 * 1024;
 const MAX_SHADER_BYTES: u64 = 1024 * 1024;
@@ -159,14 +112,14 @@ impl PreparedMaterial {
         {
             return Ok(old.clone());
         }
-        let import_error = |error| read_error(io::Error::other(error));
+        let import_error = |error| read_error(IoError::other(error));
         let mut registry = nara_asset::ImporterRegistry::new();
         nara_render_2d::material::register_wesl_importers(&mut registry).map_err(import_error)?;
         let (bundle, dependencies) = registry
             .import_with_dependencies(&bytes, &context)
             .map_err(import_error)?;
         let shader = std::str::from_utf8(&bundle.primary().bytes)
-            .map_err(|error| read_error(io::Error::other(error)))?;
+            .map_err(|error| read_error(IoError::other(error)))?;
         let binding = if let Some(old) =
             cached.filter(|old| old.binding.generation().shader().user_source() == shader)
         {
@@ -308,7 +261,7 @@ impl PreviewAssets {
                         };
                         return import().map_err(|error| PreviewError::ReadMaterial {
                             path: path.to_string(),
-                            source: io::Error::other(error),
+                            source: IoError::other(error),
                         });
                     }
                     read_flipbook(source, path, importer, id)
@@ -316,7 +269,7 @@ impl PreviewAssets {
             let set = match result {
                 Ok(set) => Some(set),
                 Err(error) => {
-                    let transient = matches!(&error, PreviewError::ReadMaterial { source, .. } if source.kind() != io::ErrorKind::NotFound);
+                    let transient = matches!(&error, PreviewError::ReadMaterial { source, .. } if source.kind() != ErrorKind::NotFound);
                     assets
                         .errors
                         .insert(AssetProductRef::primary(id), Arc::new(error));
@@ -554,15 +507,15 @@ impl PreviewAssets {
             };
             source
                 .chain()
-                .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                .filter_map(|cause| cause.downcast_ref::<IoError>())
                 .any(|error| {
                     matches!(
                         error.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                            | io::ErrorKind::NotFound
-                            | io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::TimedOut
+                        ErrorKind::WouldBlock
+                            | ErrorKind::Interrupted
+                            | ErrorKind::NotFound
+                            | ErrorKind::UnexpectedEof
+                            | ErrorKind::TimedOut
                     )
                 })
         })
@@ -640,20 +593,6 @@ impl PreviewAssets {
     }
 }
 
-fn reuse_cached_image(
-    previous: &PreviewAssets,
-    same_root: bool,
-    id: AssetId,
-    image: ImageAsset,
-) -> ImageAsset {
-    previous
-        .images
-        .get(&id)
-        .filter(|cached| same_root && cached.content_hash() == image.content_hash())
-        .cloned()
-        .unwrap_or(image)
-}
-
 fn retain_cached_tileset(
     tilesets: &mut HashMap<AssetProductRef, TileSetAsset>,
     images: &mut HashMap<AssetId, ImageAsset>,
@@ -676,251 +615,6 @@ fn retain_cached_tileset(
         images.entry(dep).or_insert_with(|| prev_image.clone());
     }
     tilesets.insert(id, prev_set.clone());
-}
-
-fn load_sprite_image(
-    images: &mut HashMap<AssetId, ImageAsset>,
-    errors: &mut std::collections::BTreeMap<AssetProductRef, Arc<PreviewError>>,
-    source: &DirAssetSource,
-    database: &ProjectAssetDatabase,
-    previous: &PreviewAssets,
-    same_root: bool,
-    id: AssetId,
-) -> Result<(), PreviewError> {
-    let key = AssetProductRef::primary(id);
-    if images.contains_key(&id) || errors.contains_key(&key) {
-        return Ok(());
-    }
-    let record = image_record(database, id)?;
-    match classify_preview_image(record.path().as_str()) {
-        Some(PreviewImageKind::Raster) => {
-            let image = read_raster(source, record)?;
-            let image = reuse_cached_image(previous, same_root, id, image);
-            images.insert(id, image);
-            Ok(())
-        }
-        Some(PreviewImageKind::Ktx2) => match read_ktx2(source, record) {
-            Ok(image) => {
-                let image = reuse_cached_image(previous, same_root, id, image);
-                images.insert(id, image);
-                Ok(())
-            }
-            Err(error) => {
-                errors.insert(key, Arc::new(error));
-                if same_root && let Some(cached) = previous.images.get(&id) {
-                    images.insert(id, cached.clone());
-                }
-                Ok(())
-            }
-        },
-        None => Err(PreviewError::UnsupportedImage(record.path().to_string())),
-    }
-}
-
-/// Loads a tileset backing image (PNG, JPEG, WebP, or KTX2), keeping the last valid image and
-/// recording a structured diagnostic on failure.
-fn load_image_diagnostic_fallback(
-    images: &mut HashMap<AssetId, ImageAsset>,
-    errors: &mut std::collections::BTreeMap<AssetProductRef, Arc<PreviewError>>,
-    source: &DirAssetSource,
-    database: &ProjectAssetDatabase,
-    previous: &PreviewAssets,
-    same_root: bool,
-    id: AssetId,
-) -> Result<(), PreviewError> {
-    if images.contains_key(&id) {
-        return Ok(());
-    }
-    let key = AssetProductRef::primary(id);
-    if let Some(existing_error) = errors.get(&key) {
-        return Err(PreviewError::Tilemap(existing_error.to_string()));
-    }
-    let result = image_record(database, id).and_then(|record| read_image_record(source, record));
-    match result {
-        Ok(image) => {
-            let image = reuse_cached_image(previous, same_root, id, image);
-            images.insert(id, image);
-            Ok(())
-        }
-        Err(error) => {
-            if same_root && let Some(cached) = previous.images.get(&id) {
-                errors.insert(key, Arc::new(error));
-                images.insert(id, cached.clone());
-                Ok(())
-            } else {
-                let message = error.to_string();
-                errors.insert(key, Arc::new(error));
-                Err(PreviewError::Tilemap(message))
-            }
-        }
-    }
-}
-
-fn image_record(
-    database: &ProjectAssetDatabase,
-    id: AssetId,
-) -> Result<&AssetRecord, PreviewError> {
-    let record = database
-        .record_for_stable_id(id)
-        .ok_or(PreviewError::MissingImageAsset { id })?;
-    if record.source_kind() != &AssetSourceKind::Image {
-        return Err(PreviewError::InvalidImageAssetKind {
-            id,
-            path: record.path().to_string(),
-            kind: record.source_kind().clone(),
-        });
-    }
-    if !supports_image(record.path().as_str()) {
-        return Err(PreviewError::UnsupportedImage(record.path().to_string()));
-    }
-    Ok(record)
-}
-
-fn material_path<'a>(
-    database: &'a ProjectAssetDatabase,
-    id: AssetId,
-    importer: &'static str,
-) -> Result<&'a AssetSourcePath, PreviewError> {
-    database
-        .record_for_stable_id(id)
-        .filter(|record| matches!(record.source_kind(), AssetSourceKind::Other(kind) if kind == importer))
-        .map(AssetRecord::path)
-        .ok_or(PreviewError::MaterialSource { id, importer })
-}
-
-/// Reads a bounded authoring source using the same animation importers as Cook.
-pub fn read_flipbook(
-    source: &DirAssetSource,
-    path: &AssetSourcePath,
-    importer: &str,
-    id: AssetId,
-) -> Result<SpriteAnimationSet, PreviewError> {
-    if !matches!(
-        importer,
-        nara_asset::SPRITE_ANIMATION_IMPORTER | nara_asset::ASEPRITE_IMPORTER
-    ) {
-        return Err(PreviewError::MaterialSource {
-            id,
-            importer: nara_asset::SPRITE_ANIMATION_IMPORTER,
-        });
-    }
-    let read_error = |source| PreviewError::ReadMaterial {
-        path: path.to_string(),
-        source,
-    };
-    let bytes = read_bytes(
-        source,
-        path,
-        MAX_SPRITE_ANIMATION_SOURCE_BYTES as u64,
-        read_error,
-    )?;
-    if importer == nara_asset::ASEPRITE_IMPORTER {
-        return nara_cook::import_2d::preview_animation(path.as_str(), &bytes)
-            .map_err(|error| read_error(io::Error::other(error)));
-    }
-    SpriteAnimationSet::from_ron_bytes(&bytes).map_err(|error| read_error(io::Error::other(error)))
-}
-
-fn read_image_record(
-    source: &DirAssetSource,
-    record: &AssetRecord,
-) -> Result<ImageAsset, PreviewError> {
-    match classify_preview_image(record.path().as_str()) {
-        Some(PreviewImageKind::Raster) => read_raster(source, record),
-        Some(PreviewImageKind::Ktx2) => read_ktx2(source, record),
-        None => Err(PreviewError::UnsupportedImage(record.path().to_string())),
-    }
-}
-
-pub(super) fn decode_primary_image_bytes(
-    path: &str,
-    bytes: &[u8],
-    meta: &AssetMeta,
-) -> Result<ImageAsset, PreviewError> {
-    match classify_preview_image(path) {
-        Some(PreviewImageKind::Raster) => decode_image_source(bytes, meta).map_err(|source| {
-            PreviewError::DecodeImage(Box::new(ViewportImageDecodeError {
-                path: path.to_owned(),
-                source,
-            }))
-        }),
-        Some(PreviewImageKind::Ktx2) => ktx2::decode_ktx2(bytes, Some(meta)).map_err(|source| {
-            PreviewError::DecodeKtx2(Box::new(ViewportKtx2DecodeError {
-                path: path.to_owned(),
-                source,
-            }))
-        }),
-        None => Err(PreviewError::UnsupportedImage(path.to_owned())),
-    }
-}
-
-fn read_raster(source: &DirAssetSource, record: &AssetRecord) -> Result<ImageAsset, PreviewError> {
-    let path = record.path();
-    let bytes = read_bytes(source, path, MAX_PNG_BYTES as u64, |source| {
-        PreviewError::ReadImage {
-            path: path.to_string(),
-            source,
-        }
-    })?;
-    let decoded = match record.meta() {
-        Some(meta) => decode_image_source(&bytes, meta),
-        None => ImageAsset::from_encoded(&bytes, ImageColorSpace::Srgb).map_err(Into::into),
-    };
-    decoded.map_err(|source| {
-        PreviewError::DecodeImage(Box::new(ViewportImageDecodeError {
-            path: path.to_string(),
-            source,
-        }))
-    })
-}
-
-fn read_ktx2(source: &DirAssetSource, record: &AssetRecord) -> Result<ImageAsset, PreviewError> {
-    let path = record.path();
-    let bytes = read_bytes(source, path, ktx2::MAX_KTX2_BYTES as u64, |source| {
-        PreviewError::ReadImage {
-            path: path.to_string(),
-            source,
-        }
-    })?;
-    ktx2::decode_ktx2(&bytes, record.meta()).map_err(|source| {
-        PreviewError::DecodeKtx2(Box::new(ViewportKtx2DecodeError {
-            path: path.to_string(),
-            source,
-        }))
-    })
-}
-
-fn read_text(
-    source: &DirAssetSource,
-    path: &AssetSourcePath,
-    limit: u64,
-) -> Result<String, PreviewError> {
-    let read_error = |source| PreviewError::ReadMaterial {
-        path: path.to_string(),
-        source,
-    };
-    let bytes = read_bytes(source, path, limit, read_error)?;
-    String::from_utf8(bytes).map_err(|error| read_error(io::Error::other(error)))
-}
-
-pub(super) fn read_bytes(
-    source: &DirAssetSource,
-    path: &AssetSourcePath,
-    limit: u64,
-    read_error: impl FnOnce(io::Error) -> PreviewError,
-) -> Result<Vec<u8>, PreviewError> {
-    let mut bytes = Vec::new();
-    VfsPath::new(path.as_str())
-        .and_then(|path| source.open(&path))
-        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(read_error)?;
-    if bytes.len() as u64 > limit {
-        return Err(PreviewError::SourceTooLarge {
-            path: path.to_string(),
-            limit,
-        });
-    }
-    Ok(bytes)
 }
 
 /// Import once per preview update so all views of a source observe the same edit.
@@ -999,190 +693,4 @@ pub fn editor_products(
     )
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nara_asset::{
-        AssetScanMode,
-        image::{ImageExtent, ImageFormat},
-    };
-    use nara_scene::authoring::{SceneDocument, SceneEntity, SpriteSource};
-    use std::fs;
-
-    // 2x2 solid red-crimson (240, 20, 40) baseline JPEG (quality 95).
-    const TEST_JPEG_2X2: &[u8] = &[
-        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
-        0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x02, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03, 0x02, 0x02, 0x02,
-        0x02, 0x05, 0x04, 0x04, 0x03, 0x04, 0x06, 0x05, 0x06, 0x06, 0x06, 0x05, 0x06, 0x06, 0x06,
-        0x07, 0x09, 0x08, 0x06, 0x07, 0x09, 0x07, 0x06, 0x06, 0x08, 0x0b, 0x08, 0x09, 0x0a, 0x0a,
-        0x0a, 0x0a, 0x0a, 0x06, 0x08, 0x0b, 0x0c, 0x0b, 0x0a, 0x0c, 0x09, 0x0a, 0x0a, 0x0a, 0xff,
-        0xdb, 0x00, 0x43, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x05, 0x03, 0x03, 0x05, 0x0a,
-        0x07, 0x06, 0x07, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
-        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
-        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
-        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02,
-        0x00, 0x02, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
-        0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
-        0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05,
-        0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
-        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
-        0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a,
-        0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37,
-        0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
-        0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
-        0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93,
-        0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
-        0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
-        0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
-        0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
-        0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
-        0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00, 0x02, 0x01, 0x02,
-        0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00, 0x01, 0x02,
-        0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22,
-        0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
-        0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
-        0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47,
-        0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
-        0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84,
-        0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a,
-        0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
-        0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
-        0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
-        0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01,
-        0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xf9, 0x7e, 0x8a, 0x28, 0xaf, 0xc4, 0xcf,
-        0xf6, 0xc0, 0xff, 0xd9,
-    ];
-
-    // 2x2 solid RGBA (12, 180, 99, 200) lossless VP8L WebP.
-    const TEST_WEBP_2X2: &[u8] = &[
-        0x52, 0x49, 0x46, 0x46, 0x1e, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
-        0x4c, 0x11, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x10, 0x07, 0x50, 0xda, 0x32, 0x74,
-        0xac, 0xc8, 0x81, 0x88, 0xe8, 0x7f, 0x00, 0x00,
-    ];
-
-    #[test]
-    fn supports_and_decodes_jpeg_and_webp_thumbnails_and_preview_assets() {
-        for supported in [
-            "sprite.png",
-            "sprite.PNG",
-            "photo.jpg",
-            "photo.JPG",
-            "photo.jpeg",
-            "photo.JPEG",
-            "ui.webp",
-            "ui.WEBP",
-            "packed.ktx2",
-        ] {
-            assert!(
-                supports_image(supported),
-                "expected support for {supported}"
-            );
-        }
-        for unsupported in ["sky.hdr", "sky.exr", "art.psd", "legacy.bmp"] {
-            assert!(
-                !supports_image(unsupported),
-                "expected rejection for {unsupported}"
-            );
-            let err = decode_thumbnail_image(unsupported, TEST_JPEG_2X2).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        }
-
-        // Real JPEG thumbnail decode.
-        for name in ["photo.jpg", "photo.JPEG"] {
-            let decoded = decode_thumbnail_image(name, TEST_JPEG_2X2).unwrap();
-            assert_eq!(decoded.extent(), ImageExtent::new(2, 2));
-            assert_eq!(decoded.format(), ImageFormat::Rgba8);
-            assert_eq!(decoded.color_space(), ImageColorSpace::Srgb);
-            let px = &decoded.pixels()[..4];
-            assert!(px[0] > 210 && px[1] < 50 && px[2] < 70 && px[3] == 255);
-        }
-
-        // Real lossless WebP thumbnail decode.
-        let decoded_webp = decode_thumbnail_image("sprite.webp", TEST_WEBP_2X2).unwrap();
-        assert_eq!(decoded_webp.extent(), ImageExtent::new(2, 2));
-        assert_eq!(decoded_webp.format(), ImageFormat::Rgba8);
-        assert_eq!(decoded_webp.color_space(), ImageColorSpace::Srgb);
-        assert_eq!(decoded_webp.pixels(), [12, 180, 99, 200].repeat(4));
-
-        // Animated WebP guard remains enforced by ImageAsset::from_encoded.
-        let vp8l_chunk = &TEST_WEBP_2X2[12..];
-        let mut anmf_payload = Vec::with_capacity(16 + vp8l_chunk.len());
-        anmf_payload.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, 0]);
-        anmf_payload.extend_from_slice(vp8l_chunk);
-        let mut anim_body = Vec::new();
-        anim_body.extend_from_slice(b"WEBP");
-        anim_body.extend_from_slice(b"VP8X");
-        anim_body.extend_from_slice(&10u32.to_le_bytes());
-        anim_body.extend_from_slice(&[0x12, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
-        anim_body.extend_from_slice(b"ANIM");
-        anim_body.extend_from_slice(&6u32.to_le_bytes());
-        anim_body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
-        anim_body.extend_from_slice(b"ANMF");
-        anim_body.extend_from_slice(&(anmf_payload.len() as u32).to_le_bytes());
-        anim_body.extend_from_slice(&anmf_payload);
-        if !anmf_payload.len().is_multiple_of(2) {
-            anim_body.push(0);
-        }
-        let mut anim_webp = Vec::with_capacity(8 + anim_body.len());
-        anim_webp.extend_from_slice(b"RIFF");
-        anim_webp.extend_from_slice(&(anim_body.len() as u32).to_le_bytes());
-        anim_webp.extend_from_slice(&anim_body);
-        assert!(decode_thumbnail_image("anim.webp", &anim_webp).is_err());
-
-        // Viewport PreviewAssets::load decodes JPEG and WebP sprite assets from disk.
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let jpg_id: AssetId = "0193a100-9999-7000-8000-000000000001".parse().unwrap();
-        let webp_id: AssetId = "0193a100-9999-7000-8000-000000000002".parse().unwrap();
-        fs::create_dir_all(root.join("assets")).unwrap();
-        fs::write(root.join("assets/photo.jpg"), TEST_JPEG_2X2).unwrap();
-        fs::write(
-            root.join("assets/photo.jpg.meta"),
-            format!(r#"AssetMeta(id:"{jpg_id}",importer:"nara.image",settings:())"#),
-        )
-        .unwrap();
-        fs::write(root.join("assets/icon.webp"), TEST_WEBP_2X2).unwrap();
-        fs::write(
-            root.join("assets/icon.webp.meta"),
-            format!(r#"AssetMeta(id:"{webp_id}",importer:"nara.image",settings:(srgb:false))"#),
-        )
-        .unwrap();
-
-        let mut doc = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7838373".parse().unwrap());
-        for (idx, image_id) in [(1u16, jpg_id), (2u16, webp_id)] {
-            let mut entity = SceneEntity::new(
-                format!("80b87da8-b82a-4a5f-90d0-ab6ea377{idx:04x}")
-                    .parse()
-                    .unwrap(),
-                format!("Sprite{idx}"),
-            );
-            entity
-                .set(&SpriteSource {
-                    image: Some(AssetProductRef::primary(image_id)),
-                    ..SpriteSource::default()
-                })
-                .unwrap();
-            doc.entities.push(entity);
-        }
-
-        let source = DirAssetSource::new(root).unwrap();
-        let database = ProjectAssetDatabase::scan(
-            root,
-            &[AssetSourcePath::new("assets").unwrap()],
-            AssetScanMode::ReadOnly,
-        )
-        .unwrap();
-        let preview =
-            PreviewAssets::load(&doc, &source, &database, &PreviewAssets::default()).unwrap();
-        assert_eq!(preview.diagnostics().count(), 0);
-        let jpg_img = preview.images.get(&jpg_id).expect("loaded JPEG preview");
-        assert_eq!(jpg_img.extent(), ImageExtent::new(2, 2));
-        assert_eq!(jpg_img.color_space(), ImageColorSpace::Srgb);
-        let webp_img = preview.images.get(&webp_id).expect("loaded WebP preview");
-        assert_eq!(webp_img.extent(), ImageExtent::new(2, 2));
-        assert_eq!(webp_img.color_space(), ImageColorSpace::Linear);
-        assert_eq!(webp_img.pixels(), [12, 180, 99, 200].repeat(4));
-    }
-}
+mod tests;
