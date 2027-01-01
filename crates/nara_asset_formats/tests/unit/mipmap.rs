@@ -175,3 +175,82 @@ fn odd_hdr_box_footprint_averages_linear_radiance_above_one() {
     assert!((right[1] - 1.0).abs() < 0.01, "right: {right:?}");
     assert!((right[3] - 0.2).abs() < 0.01, "right alpha: {right:?}");
 }
+
+#[test]
+fn cpu_coverage_then_dilation_propagates_independently_on_every_level() {
+    use crate::image::ImageMipFilter;
+    let mut pixels = [0, 0, 0, 0].repeat(16);
+    pixels[..4].copy_from_slice(&[7, 91, 235, 255]);
+    let image = ImageAsset::new(
+        ImageExtent::new(16, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap();
+    let chain = image
+        .generate_mips(ImageMipFilter::AlphaCoverage { cutoff: 0.5 })
+        .unwrap();
+    let dilated = chain.clone().dilate_transparent_rgb(2).unwrap();
+    assert_eq!(dilated.mips().len(), 5);
+    for (before, after) in chain.mips().zip(dilated.mips()) {
+        for (i, (src, dst)) in before
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after.bytes.as_chunks::<4>().0)
+            .enumerate()
+        {
+            assert_eq!(src[3], dst[3]);
+            assert_eq!(dst[..3], if i <= 2 { [7, 91, 235] } else { [0; 3] });
+        }
+    }
+    let pma = chain.with_flags(ImageFlags::PREMULTIPLIED_ALPHA);
+    assert!(matches!(
+        pma.dilate_transparent_rgb(1),
+        Err(ImageAssetCreateError::PremultipliedDilation)
+    ));
+}
+
+#[test]
+fn cpu_dilation_averages_diagonal_neighbors_and_validates_the_slice() {
+    let extent = ImageExtent::new(3, 3);
+    let mut pixels = [[0; 4]; 9];
+    pixels[0] = [100, 0, 0, 1];
+    pixels[8] = [0, 200, 0, 255];
+    dilate_transparent_rgb(extent, pixels.as_flattened_mut(), ImageFlags::empty(), 1).unwrap();
+    assert_eq!(pixels[4], [50, 100, 0, 0]);
+    assert_eq!(pixels[2], [0; 4]);
+    assert!(matches!(
+        dilate_transparent_rgb(extent, &mut [], ImageFlags::empty(), 1),
+        Err(ImageAssetCreateError::PixelLengthMismatch { .. })
+    ));
+}
+
+#[test]
+fn cpu_mips_support_hdr_and_keep_quarter_coverage_below_cutoff_at_one_texel() {
+    use crate::image::ImageMipFilter;
+    let extent = ImageExtent::new(2, 2);
+    let hdr = ImageAsset::new(
+        extent,
+        ImageFormat::Rgba16Float,
+        ImageColorSpace::Linear,
+        vec![0; 32],
+    )
+    .unwrap();
+    assert_eq!(
+        hdr.generate_mips(ImageMipFilter::Color)
+            .unwrap()
+            .mips()
+            .len(),
+        2
+    );
+    let mut pixels = vec![0; 16];
+    pixels[3] = 255;
+    let mask = ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Linear, pixels)
+        .unwrap()
+        .generate_alpha_coverage_mips(0.5)
+        .unwrap();
+    assert!(mask.mips().last().unwrap().bytes[3] < 128);
+}

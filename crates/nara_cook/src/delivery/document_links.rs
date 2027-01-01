@@ -135,8 +135,6 @@ pub(crate) fn visit_component_links(
         surface.visit_asset_links(&mut immediate);
     }
     for image in [
-        row.get::<AtmosphereSettings>()
-            .and_then(|settings| settings.lut.as_ref()?.image().product_ref()),
         row.get::<MeshSkin2d>()
             .and_then(|skin| skin.normal_map.as_ref()?.product_ref()),
         row.get::<GpuParticleEmitter2d>()
@@ -271,6 +269,12 @@ pub(crate) fn visit_rgba8_links(
     row: &PreparedSceneRow<'_>,
     mut visit: impl FnMut(AssetProductRef),
 ) {
+    if let Some(image) = row
+        .get::<AtmosphereSettings>()
+        .and_then(|settings| settings.lut.as_ref()?.image().product_ref())
+    {
+        visit(image);
+    }
     for image in row
         .get::<ColorGradingSettings>()
         .into_iter()

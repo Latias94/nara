@@ -1,5 +1,5 @@
 use super::*;
-use crate::image::{ImageAsset, ImageFormat::*};
+use crate::image::{ImageAsset, ImageFormat::*, MAX_IMPORT_DIMENSION};
 
 const MOBILE: [ImageFormat; 10] = [
     Etc2Rgb8Unorm,
@@ -542,5 +542,23 @@ fn nimg_v1_mobile_directory_round_trips_and_rejects_bad_ranges() {
                 assert!(ImageAsset::inspect_cooked(&bad).is_err());
             }
         }
+    }
+}
+
+#[test]
+fn astc_alpha_endpoints_preserve_fourteen_passing_texels_despite_rgb_extremes() {
+    let mut pixels = [128, 128, 128, 255].repeat(16);
+    pixels[..8].copy_from_slice(&[0, 0, 0, 1, 255, 255, 255, 1]);
+    for format in [Astc4x4Unorm, Astc4x4UnormSrgb] {
+        let decoded = round_trip(format, ImageExtent::new(4, 4), &pixels);
+        assert_eq!(
+            decoded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] >= 128)
+                .count(),
+            14
+        );
     }
 }

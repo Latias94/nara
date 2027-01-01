@@ -5,7 +5,7 @@ mod etc2;
 mod etc2_encode;
 use super::{
     ImageAssetCreateError as Error, ImageColorSpace, ImageExtent, ImageFormat, ImageMip,
-    MAX_IMPORT_DIMENSION, MAX_IMPORT_PIXELS, mip_byte_len,
+    layout::validate_mip, mip_byte_len,
 };
 
 fn validate_encoder(format: ImageFormat) -> Result<(), Error> {
@@ -111,27 +111,6 @@ pub fn decode_mobile_block_rgba8(
         )
         .ok_or(invalid)?,
         _ => return Err(Error::UnsupportedBlockCodec { format }),
-    }
-    Ok(())
-}
-
-fn validate_mip(extent: ImageExtent, format: ImageFormat, bytes: &[u8]) -> Result<(), Error> {
-    if extent.pixel_count() == 0 {
-        return Err(Error::ZeroExtent { extent });
-    }
-    if extent.width > MAX_IMPORT_DIMENSION
-        || extent.height > MAX_IMPORT_DIMENSION
-        || extent.pixel_count() > MAX_IMPORT_PIXELS
-    {
-        return Err(Error::MipExtentLimit { extent });
-    }
-    let expected = mip_byte_len(extent, format)?;
-    if bytes.len() != expected {
-        return Err(Error::PixelLengthMismatch {
-            extent,
-            expected,
-            actual: bytes.len(),
-        });
     }
     Ok(())
 }

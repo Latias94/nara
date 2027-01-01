@@ -44,18 +44,27 @@ impl ImportCacheKey {
         let mut hash = blake3::Hasher::new();
         hash.update(b"nara.import-cache.context-key.v1\0");
         hash.update(self.0.as_bytes());
-        // Direct cache clients can reuse one platform string across texture targets.
-        if context.texture_profile() != nara_asset_core::TextureProfile::Default {
-            hash_field(&mut hash, b"texture-profile-v2");
-            hash_field(&mut hash, context.texture_profile().as_str().as_bytes());
+        // The prefix already includes the complete sidecar (compression, explicit
+        // cutoff and dilation). Keep the requested target and consumer inputs distinct
+        // even when they currently resolve to the same effective format.
+        if context.requested_texture_profile() != nara_asset_core::TextureProfile::Default {
+            hash_field(&mut hash, b"texture-profile-v3");
+            hash_field(
+                &mut hash,
+                context.requested_texture_profile().as_str().as_bytes(),
+            );
         }
         if let Some(constraints) = context.texture_constraints() {
             for product in &constraints.rgba8 {
                 hash_field(&mut hash, b"requires-rgba8");
                 hash_field(&mut hash, &product.to_bytes());
             }
-            if let Some(cutoff) = constraints.alpha_cutoff() {
-                hash_field(&mut hash, b"alpha-coverage");
+            for product in &constraints.masks {
+                hash_field(&mut hash, b"material-mask");
+                hash_field(&mut hash, &product.to_bytes());
+            }
+            for &cutoff in &constraints.alpha_cutoffs {
+                hash_field(&mut hash, b"material-cutoff");
                 hash_field(&mut hash, &[cutoff]);
             }
         }

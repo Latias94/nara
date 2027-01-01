@@ -212,10 +212,43 @@ impl Cooker {
                 let extent = image.extent();
                 let mut final_format = image.format();
                 let color_space = image.color_space();
-                let exact = links
-                    .textures
-                    .get(&reference.source_id())
-                    .is_some_and(|c| c.rgba8.contains(&reference));
+                let constraints = links.textures.get(&reference.source_id());
+                // Only the stock raster importer verifies the encoded mip chain. Its
+                // explicit cutoff marks the importer's storage decision as final, even
+                // for a cached RGBA8 fallback with no material referring to the image.
+                let cutout = if reference.is_primary()
+                    && asset.meta.importer() == nara_asset::IMAGE_IMPORTER
+                    && super::importers::is_stock(self.importers.resolve(asset.meta)?)?
+                {
+                    Some(
+                        nara_asset::image::ImageImportSettings::from_meta(asset.meta)
+                            .map_err(|error| asset.error(error))?,
+                    )
+                    .filter(|settings| settings.alpha_cutoff.is_some())
+                } else {
+                    None
+                };
+                let explicit = cutout.is_some_and(|settings| settings.allows_cutout_compression());
+                let exact = constraints.is_some_and(|c| c.requires_rgba8(reference, explicit));
+                if let Some(target) = cutout.and_then(|settings| settings.alpha_cutoff)
+                    && let Some(consumers) = constraints.filter(|c| !c.rgba8.contains(&reference))
+                    && consumers
+                        .alpha_cutoffs
+                        .iter()
+                        .any(|code| code.abs_diff(target) > 1)
+                {
+                    let mut warning = crate::diagnostics::Diagnostic::warning(
+                        "nara.image.alpha_cutoff_conflict",
+                        "cook",
+                        format!(
+                            "Image {reference} uses explicit alpha_cutoff {target} for material passing codes {:?}",
+                            consumers.alpha_cutoffs
+                        ),
+                    );
+                    warning.asset_id = Some(reference.source_id());
+                    warning.product_ref = Some(reference);
+                    links.texture_warnings.push(warning);
+                }
                 if exact && image.format() != ImageFormat::Rgba8 {
                     return Err(DeliveryError::RequiresRgba8 {
                         reference,
@@ -223,6 +256,7 @@ impl Cooker {
                     });
                 }
                 if !exact
+                    && cutout.is_none()
                     && let Some(profile) =
                         self.export_profile.as_ref().and_then(|p| p.texture_profile)
                 {

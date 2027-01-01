@@ -3,11 +3,9 @@ use std::sync::Arc;
 #[cfg(feature = "mip-bake")]
 use block_compression::{BC7Settings, CompressionVariant, encode::compress_rgba8};
 
-#[cfg(feature = "mip-bake")]
-use super::ImageFormat;
 use super::{
-    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, f16_to_f32,
-    f32_to_f16,
+    ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat,
+    f16_to_f32, f32_to_f16,
 };
 
 #[cfg(test)]
@@ -15,6 +13,34 @@ use super::{
 mod tests;
 
 impl ImageAsset {
+    /// Bleeds straight RGB into transparent texels independently on each resident RGBA8 level.
+    /// Call after mip generation and coverage adjustment, before any lossy encoding.
+    pub fn dilate_transparent_rgb(self, radius_px: u8) -> Result<Self, ImageAssetCreateError> {
+        if self.format != ImageFormat::Rgba8 {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        }
+        self.extent.validate_bake_extent()?;
+        let super::ImageStorage::Resident(storage) = self.storage else {
+            return Err(ImageAssetCreateError::InvalidMipSource);
+        };
+        let mut pixels = Arc::unwrap_or_clone(storage.packed);
+        let mut remaining = pixels.as_mut_slice();
+        for level in 0..self.mip_level_count {
+            let extent = self.extent.mip_extent(level).expect("validated mip count");
+            let (mip, rest) = remaining.split_at_mut(extent.pixel_count() as usize * 4);
+            dilate_transparent_rgb(extent, mip, self.flags, radius_px)?;
+            remaining = rest;
+        }
+        Self::with_mips_and_flags(
+            self.extent,
+            self.format,
+            self.color_space,
+            self.flags,
+            self.mip_level_count,
+            pixels,
+        )
+    }
+
     /// Generates color mips and scales each level's alpha to approximate the base level's
     /// fraction of texels at or above `cutoff`. A level keeps its original alpha when it already
     /// has a closest achievable coverage. Straight RGB is averaged in linear light, weighted
@@ -63,6 +89,63 @@ impl ImageAsset {
             pixels,
         )
     }
+}
+
+/// Fills up to `radius_px` eight-connected rings in one packed RGBA8 level.
+/// RGB averages use the stored channel codes. Alpha is never modified.
+pub fn dilate_transparent_rgb(
+    extent: ImageExtent,
+    rgba: &mut [u8],
+    flags: ImageFlags,
+    radius_px: u8,
+) -> Result<(), ImageAssetCreateError> {
+    if flags.contains(ImageFlags::PREMULTIPLIED_ALPHA) {
+        return Err(ImageAssetCreateError::PremultipliedDilation);
+    }
+    super::layout::validate_mip(extent, ImageFormat::Rgba8, rgba)?;
+    if radius_px == 0 {
+        return Ok(());
+    }
+    let pixels = rgba.as_chunks_mut::<4>().0;
+    let (width, height) = (extent.width as usize, extent.height as usize);
+    let mut valid: Vec<bool> = pixels.iter().map(|p| p[3] != 0).collect();
+    if valid.iter().all(|&v| v == valid[0]) {
+        return Ok(());
+    }
+    let mut next = valid.clone();
+    for _ in 0..radius_px {
+        let mut changed = false;
+        for (i, &filled) in valid.iter().enumerate() {
+            if filled {
+                continue;
+            }
+            let (x, y) = (i % width, i / width);
+            let mut sum = [0u16; 3];
+            let mut count = 0;
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let j = ny * width + nx;
+                    if valid[j] {
+                        for (total, value) in sum.iter_mut().zip(pixels[j]) {
+                            *total += u16::from(value);
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                // Only previous-ring pixels are read, so RGB can be written in place.
+                pixels[i][..3].copy_from_slice(&sum.map(|v| ((v + count / 2) / count) as u8));
+                next[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        valid.copy_from_slice(&next);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "mip-bake")]
