@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use super::{
     Material2dAssetError, Material2dGeneration, MaterialParameters, ShaderMaterial2d,
     combat_fx::{bind, bounded},

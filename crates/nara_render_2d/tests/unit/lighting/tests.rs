@@ -1303,3 +1303,124 @@ fn tilemap_source_hydrates_and_retires_only_generated_caches() {
     assert!(world.get::<TilemapOccluder2d>(authored).is_none());
     assert!(world.get::<TilemapOccluder2d>(code_owned).is_some());
 }
+
+fn assert_rotated_rect(world: &World, entity: Entity, half: Vec2) {
+    let blocker = ExtractedLightOccluder2d::for_entity(world, entity).unwrap();
+    let points = blocker
+        .polygon
+        .as_deref()
+        .expect("rotated rectangle contour");
+    let affine = crate::projected_affine(world.get::<GlobalTransform>(entity).unwrap()).unwrap();
+    let corners = [
+        -half,
+        Vec2::new(half.x, -half.y),
+        half,
+        Vec2::new(-half.x, half.y),
+    ]
+    .map(|p| affine.transform_point2(p));
+    assert_eq!(points.len(), 4);
+    for corner in corners {
+        assert!(points.iter().any(|p| p.abs_diff_eq(corner, 1e-5)));
+    }
+    assert!((points[1] - points[0]).perp_dot(points[2] - points[1]) > 0.);
+    assert_eq!(
+        (blocker.min, blocker.max),
+        contour_bounds(&corners).unwrap()
+    );
+    assert_eq!(blocker.translation, Vec2::ZERO);
+}
+
+#[test]
+fn thin_occluder_keeps_its_rotated_contour_under_reflection() {
+    for scale in [1., -1.] {
+        let mut world = World::new();
+        let half = Vec2::new(20., 0.125);
+        let id = world
+            .spawn((
+                LightOccluder2d::rect(half * 2.),
+                Transform::from_xy(3., -2.)
+                    .with_rotation_z(std::f32::consts::FRAC_PI_4)
+                    .with_scale(Vec3::new(scale, 1., 1.)),
+            ))
+            .id();
+        spatial_schedule(&mut world).run(&mut world);
+        assert_rotated_rect(&world, id, half);
+    }
+}
+
+#[test]
+fn mirrored_open_ridge_keeps_the_rotated_segment_contour() {
+    use crate::{
+        mesh2d::Mesh2dPlugin,
+        spline_terrain::{SplineTerrain2d, SplineTerrain2dPlugin, SplineTerrainCache2d},
+    };
+    use nara_core::spline::BezierKnot2d;
+    use nara_scene::{Spline2d, spatial::SpatialPlugin};
+    let mut app = nara_app::App::new();
+    app.add_plugins((
+        nara_asset::AssetPlugin,
+        SpatialPlugin,
+        Mesh2dPlugin,
+        SplineTerrain2dPlugin,
+    ))
+    .unwrap();
+    let knots = [Vec2::ZERO, Vec2::new(12., 0.)].map(|position| BezierKnot2d {
+        position,
+        handle_in: position,
+        handle_out: position,
+    });
+    let ridge = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Spline2d::try_bezier(knots, false).unwrap(),
+            SplineTerrain2d {
+                generate_occluder: true,
+                curve_tolerance: 0.25,
+                ..Default::default()
+            },
+            Transform::from_xy(2., 1.)
+                .with_rotation_z(std::f32::consts::FRAC_PI_4)
+                .with_scale(Vec3::new(-1., 2., 1.)),
+        ))
+        .id();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world();
+    let mut segments = world
+        .get::<SplineTerrainCache2d>(ridge)
+        .unwrap()
+        .children()
+        .iter()
+        .copied()
+        .filter(|&child| world.get::<LightOccluder2d>(child).is_some());
+    assert_rotated_rect(world, segments.next().unwrap(), Vec2::new(6., 0.125));
+    assert!(segments.next().is_none());
+}
+
+#[cfg(feature = "tilemap-source-hydration")]
+#[test]
+fn repeated_nan_occluder_source_does_not_dirty_the_cache() {
+    use nara_ecs::DetectChanges;
+    let mut world = World::new();
+    let entity = world
+        .spawn((
+            crate::tilemap::Tilemap::new(Vec2::ONE),
+            TilemapOccluderSource2d {
+                inset: f32::NAN,
+                corner_chamfer: f32::NAN,
+            },
+        ))
+        .id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(hydrate_tilemap_occluders);
+    schedule.run(&mut world);
+    world.clear_trackers();
+    schedule.run(&mut world);
+    assert!(
+        !world
+            .entity(entity)
+            .get_ref::<TilemapOccluder2d>()
+            .unwrap()
+            .is_changed()
+    );
+}

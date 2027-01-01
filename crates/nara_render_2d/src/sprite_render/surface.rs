@@ -464,9 +464,11 @@ pub(crate) fn gi_emitters(
         let x = affine.transform_vector2(x);
         let y = affine.transform_vector2(y);
         let opacity = nonnegative(opacity * source.color.a, 0.).min(1.);
-        if opacity > 0. && x.perp_dot(y).recip().is_finite() {
+        let det = x.perp_dot(y);
+        let origin = affine.transform_point2(origin);
+        if opacity > 0. && origin.is_finite() && det.is_finite() && det.recip().is_finite() {
             emitters.push(GiEmitter {
-                origin: affine.transform_point2(origin),
+                origin,
                 x,
                 y,
                 shape,
@@ -477,13 +479,20 @@ pub(crate) fn gi_emitters(
     };
     if let Some(shape) = world.get::<SdfShape2d>(entity) {
         let mut corners = [0.; 4];
+        let inner_ratio = |inner: f32, outer: f32| {
+            (inner.is_finite() && outer.is_finite() && outer > 0.)
+                .then(|| inner.clamp(0., outer) / outer)
+        };
         let (half, kind) = match shape.primitive {
             Primitive::Circle { radius } => (Vec2::splat(radius), [1., 0.]),
             Primitive::Ellipse { radii } => (radii, [1., 0.]),
             Primitive::Ring {
                 outer_radius,
                 inner_radius,
-            } => (Vec2::splat(outer_radius), [1., inner_radius / outer_radius]),
+            } => (
+                Vec2::splat(outer_radius),
+                [1., inner_ratio(inner_radius, outer_radius)?],
+            ),
             Primitive::RoundedRect { size, radii } => {
                 let half = size * 0.5;
                 let limit = half.min_element();
@@ -499,10 +508,19 @@ pub(crate) fn gi_emitters(
             Primitive::Capsule {
                 half_length,
                 radius,
-            } => (
-                Vec2::new(half_length + radius, radius),
-                [3., half_length / radius],
-            ),
+            } => {
+                if !half_length.is_finite()
+                    || half_length < 0.
+                    || !radius.is_finite()
+                    || radius <= 0.
+                {
+                    return None;
+                }
+                (
+                    Vec2::new(half_length + radius, radius),
+                    [3., half_length / radius],
+                )
+            }
             Primitive::RegularPolygon { radius, sides } => {
                 (Vec2::splat(radius), [4., sides as f32])
             }
@@ -512,9 +530,15 @@ pub(crate) fn gi_emitters(
                 points,
             } => (
                 Vec2::splat(outer_radius),
-                [-(points as f32), inner_radius / outer_radius],
+                [
+                    -(points.max(3) as f32),
+                    inner_ratio(inner_radius, outer_radius)?,
+                ],
             ),
         };
+        if !half.is_finite() || half.min_element() <= 0. || !kind[1].is_finite() {
+            return None;
+        }
         add(
             Vec2::ZERO,
             Vec2::X * half.x,
@@ -545,4 +569,88 @@ pub(crate) fn gi_emitters(
         }
     }
     (!emitters.is_empty()).then_some(emitters)
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+#[test]
+fn gi_rejects_invalid_footprints_and_limits_inner_radii() {
+    use nara_render_data::{SdfPrimitive2d::*, SdfShape2d};
+    use nara_scene::spatial::{GlobalTransform, Transform};
+    let source = Emissive2d {
+        intensity: 1.,
+        ..Default::default()
+    };
+    let capture = |primitive, scale| {
+        let mut world = nara_ecs::World::new();
+        let entity = world
+            .spawn(SdfShape2d {
+                primitive,
+                ..Default::default()
+            })
+            .id();
+        let transform =
+            GlobalTransform::from(Transform::default().with_scale(Vec2::splat(scale).extend(1.)));
+        gi_emitters(&world, entity, &source, &transform)
+    };
+    assert!(capture(Circle { radius: 1. }, 1e20).is_none());
+    for inner_radius in [f32::NAN, f32::INFINITY] {
+        assert!(
+            capture(
+                Ring {
+                    outer_radius: 2.,
+                    inner_radius
+                },
+                1.
+            )
+            .is_none()
+        );
+        assert!(
+            capture(
+                Star {
+                    outer_radius: 2.,
+                    inner_radius,
+                    points: 5
+                },
+                1.
+            )
+            .is_none()
+        );
+    }
+    for invalid in [-0.5, f32::NAN, f32::INFINITY] {
+        assert!(
+            capture(
+                Capsule {
+                    half_length: invalid,
+                    radius: 1.
+                },
+                1.
+            )
+            .is_none()
+        );
+        assert!(
+            capture(
+                Capsule {
+                    half_length: 1.,
+                    radius: invalid
+                },
+                1.
+            )
+            .is_none()
+        );
+    }
+    for (inner_radius, expected) in [(-1., 0.), (1., 0.5), (3., 1.)] {
+        for primitive in [
+            Ring {
+                outer_radius: 2.,
+                inner_radius,
+            },
+            Star {
+                outer_radius: 2.,
+                inner_radius,
+                points: 5,
+            },
+        ] {
+            assert_eq!(capture(primitive, 1.).unwrap()[0].shape[1], expected);
+        }
+    }
 }

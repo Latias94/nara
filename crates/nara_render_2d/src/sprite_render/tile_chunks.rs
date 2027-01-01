@@ -71,7 +71,9 @@ impl TileChunkCache {
             affine: affine.to_cols_array().map(f32::to_bits),
             tile_size: map.tile_size.to_array().map(f32::to_bits),
             projection: map.projection,
-            sprite_size: map.sprite_size,
+            sprite_size: map
+                .sprite_size
+                .map(|size| size.to_array().map(f32::to_bits)),
             y_sort_anchor: map
                 .y_sort_anchor
                 .map(|anchor| anchor.to_array().map(f32::to_bits)),
@@ -181,7 +183,7 @@ struct ChunkGeometryKey {
     affine: [u32; 6],
     tile_size: [u32; 2],
     projection: TileGridProjection2d,
-    sprite_size: Option<Vec2>,
+    sprite_size: Option<[u32; 2]>,
     y_sort_anchor: Option<[u32; 2]>,
     tint: [u32; 4],
     textured: bool,
@@ -447,11 +449,12 @@ impl TileChunkGeometry {
                     tile: cell.tile,
                     valid_uv,
                     column_offset: *column_offset,
-                    world_sort_y: anchor
-                        .map_or(if projected { local_center.y } else { 0.0 }, |anchor| {
-                            affine.transform_point2(anchor).y
-                        }),
-                    sort_y_from_entity: anchor.map(|anchor| affine.transform_vector2(anchor).y),
+                    world_sort_y: anchor.map_or(if projected { center.y } else { 0.0 }, |anchor| {
+                        affine.transform_point2(anchor).y
+                    }),
+                    sort_y_from_entity: anchor
+                        .map(|anchor| affine.transform_vector2(anchor).y)
+                        .or(projected.then_some(center_from_entity.y)),
                     center_from_entity,
                 },
                 SpriteInstance {

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Headless, GPU- and window-free shared and 2D rendering and gameplay authoring components.
 //!
 //! It stays free of `wgpu`, `winit`, `nara_window`, `nara_render_core`, `nara_render_data_3d`,
@@ -15,6 +17,7 @@ macro_rules! render_setters {
     )+};
 }
 
+mod asset_links;
 mod gi2d;
 mod sdf_shape_2d;
 mod spline_terrain_2d;
@@ -266,11 +269,7 @@ pub fn register_render_data_schemas(
         ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
     render_components!(register);
-    nara_scene::register_scene_dependency_kinds(
-        app,
-        <SplineTerrain2d as nara_scene::components::SceneAssetLinks>::visit_asset_links,
-    )
-    .map_err(nara_scene::SceneError::from)?;
+    asset_links::register(app).map_err(nara_scene::SceneError::from)?;
     nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
         for (field, product) in ["lut", "secondary_lut"]
             .into_iter()

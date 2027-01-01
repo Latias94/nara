@@ -1,140 +1,29 @@
-use std::{cmp::Ordering, collections::HashMap, sync::Arc};
-
-use crate::{
-    material::AlphaMode,
-    sprite::{PainterOrder, SpriteMaterial},
+use super::{CrispOrigin, SpriteView, saturating_u32};
+use crate::camera::parallax::ParallaxPlacement;
+use crate::material::AlphaMode;
+#[cfg(feature = "wgpu")]
+use crate::sprite::PainterOrder;
+use crate::sprite::SpriteMaterial;
+use crate::sprite_render::tile_chunks::{ExtractedTilemap, TileChunk};
+use crate::sprite_render::{
+    ExtractedSprite, NormalMapState, PreparedMaterial2d, PreparedTexture2d, QueuedSpriteItem,
+    QueuedSpriteItems, SpriteBatchKind, SpriteInstance, SpriteMaterialKey, SpriteRenderStats,
+    SpriteTileChunk, TextureUvRect,
 };
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
-use nara_ecs::{Entity, Local, Res, ResMut, SystemParam};
+use nara_ecs::Entity;
+#[cfg(test)]
+use nara_render_core::ExtractedView;
 use nara_render_core::image::ImageAsset;
-use nara_render_core::{ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d};
-use nara_render_data::RenderLayers;
+use nara_render_core::{RenderViewId, ViewMapping2d};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
-
-use super::capacity::Usage;
-use super::tile_chunks::{ExtractedTilemap, TileChunk};
-
-use crate::sprite_render::{
-    ExtractedSprite, ExtractedSprites, NormalMapState, PreparedMaterial2d, PreparedTexture2d,
-    QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
-    SpriteInstance, SpriteMaterialKey, SpriteRenderStats, SpriteTileChunk, TextureUvRect,
-};
-
-#[derive(SystemParam)]
-pub(super) struct SpriteViews<'w, 's> {
-    views: Res<'w, ExtractedViews>,
-    scratch_usage: Local<'s, [Usage; 2]>,
-    visible: Local<'s, Vec<SpriteView>>,
-    parallax: ParallaxScene<'w, 's>,
-    placements: Local<'s, HashMap<(RenderViewId, Entity), Option<ParallaxPlacement>>>,
-    #[cfg(feature = "wgpu")]
-    subtrees: Option<Res<'w, super::subtrees::ExtractedSubtrees>>,
-    #[cfg(feature = "wgpu")]
-    scene: Option<Res<'w, super::scene::ExtractedScene2d>>,
-}
-
-#[derive(Clone, Copy)]
-struct CrispOrigin {
-    entity: Entity,
-    first_corner: Vec2,
-    snapped_px: Vec2,
-}
-struct SpriteView {
-    crisp: std::cell::Cell<Option<CrispOrigin>>,
-    index: usize,
-    view: ExtractedView,
-    mapping: ViewMapping2d,
-    layers: RenderLayers,
-    parallax: bool,
-}
-
-impl SpriteView {
-    fn new(index: usize, view: &ExtractedView, parallax: bool) -> Option<Self> {
-        let mapping = view.mapping_2d()?;
-        if !mapping.world_to_clip_matrix().is_finite()
-            || !mapping.clip_to_world_matrix().is_finite()
-        {
-            return None;
-        }
-        Some(Self {
-            crisp: Default::default(),
-            index,
-            view: *view,
-            mapping,
-            layers: view.view_layers.into(),
-            parallax,
-        })
-    }
-}
-
-pub(super) fn queue_sprites(
-    mut queued: ResMut<QueuedSpriteItems>,
-    mut stats: ResMut<SpriteRenderStats>,
-    mut cameras: SpriteViews,
-    extracted: Res<ExtractedSprites>,
-) {
-    #[cfg(feature = "wgpu")]
-    {
-        queued.canvas_order.enabled = super::scene::has_canvas(cameras.subtrees.as_deref());
-        queued.source_orders = cameras
-            .scene
-            .as_ref()
-            .and_then(|scene| scene.source_orders.clone());
-    }
-    let SpriteViews {
-        views,
-        visible,
-        scratch_usage,
-        parallax,
-        placements,
-        #[cfg(feature = "wgpu")]
-        scene,
-        ..
-    } = &mut cameras;
-    visible.clear();
-    placements.clear();
-    visible.extend(
-        views
-            .as_slice()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, view)| SpriteView::new(index, view, parallax.enabled(view))),
-    );
-    let has_parallax = !parallax.is_empty();
-    #[cfg(feature = "wgpu")]
-    let has_parallax = scene
-        .as_ref()
-        .map_or(has_parallax, |scene| scene.has_parallax());
-    queue_for_views(
-        &mut queued,
-        &mut stats,
-        &extracted.snapshot,
-        visible,
-        placements,
-        has_parallax,
-        |entity, mapping| {
-            #[cfg(feature = "wgpu")]
-            if let Some(scene) = scene {
-                return scene.placement(entity, mapping);
-            }
-            parallax.placement(entity, mapping)
-        },
-    );
-    #[cfg(feature = "wgpu")]
-    {
-        queued.views = Some(Arc::from(views.as_slice()));
-        queued.snapshot = Some(Arc::clone(&extracted.snapshot));
-    }
-    scratch_usage[0].trim_vec(visible);
-    scratch_usage[1].trim_map(placements);
-}
-
-fn queue_for_views(
+pub(super) fn queue_for_views(
     queued: &mut QueuedSpriteItems,
     stats: &mut SpriteRenderStats,
-    extracted: &super::types::SpriteSnapshot,
+    extracted: &crate::sprite_render::types::SpriteSnapshot,
     views: &[SpriteView],
     placements: &mut HashMap<(RenderViewId, Entity), Option<ParallaxPlacement>>,
     has_parallax: bool,
@@ -180,7 +69,7 @@ fn queue_for_views(
         ) else {
             continue;
         };
-        if let super::ExtractedSpriteKind::Glyph(draw) = sprite.kind {
+        if let crate::sprite_render::ExtractedSpriteKind::Glyph(draw) = sprite.kind {
             material.key.glyph = Some(draw);
         }
         if let Some(surface) = extracted.surfaces.get(&sprite.entity) {
@@ -311,7 +200,7 @@ fn queue_item(
 ) -> Option<QueuedSpriteItem> {
     let mapping = view.mapping;
     let mut instance = project_sprite(mapping, sprite, placement, view.parallax);
-    if let super::ExtractedSpriteKind::Glyph(draw) = sprite.kind
+    if let crate::sprite_render::ExtractedSpriteKind::Glyph(draw) = sprite.kind
         && draw.crisp
         && instance.x_axis.y == 0.
         && instance.y_axis.x == 0.
@@ -471,7 +360,7 @@ fn queue_tile_item(
 }
 
 #[cfg(feature = "wgpu")]
-impl super::types::CanvasQueueOrder {
+impl crate::sprite_render::types::CanvasQueueOrder {
     fn record(&mut self, view: usize, entity: Entity, order: PainterOrder) {
         if self.enabled {
             self.first
@@ -486,222 +375,7 @@ impl super::types::CanvasQueueOrder {
     }
 }
 
-#[derive(Default)]
-pub(super) struct BatchUsage {
-    queue: Usage,
-    batches: Usage,
-    instances: Usage,
-    #[cfg(feature = "wgpu")]
-    canvas: Usage,
-}
-
-pub fn sort_and_batch_sprites(
-    mut usage: Local<BatchUsage>,
-    mut queued: ResMut<QueuedSpriteItems>,
-    mut batches: ResMut<SpriteBatches>,
-    mut stats: ResMut<SpriteRenderStats>,
-) {
-    finish_batches(&mut queued, &mut batches, &mut usage);
-    stats.batches = saturating_u32(batches.len());
-}
-
-pub(super) fn finish_batches(
-    queued: &mut QueuedSpriteItems,
-    batches: &mut SpriteBatches,
-    usage: &mut BatchUsage,
-) {
-    queued.trim(&mut usage.queue);
-    #[cfg(feature = "wgpu")]
-    {
-        usage.canvas.trim_map(&mut queued.canvas_order.first);
-        batches.snapshot = queued.snapshot.take();
-    }
-    queued.sort();
-    #[cfg(feature = "wgpu")]
-    {
-        queued.source_orders = None;
-    }
-    let items = queued.as_slice();
-    batches.surfaces = queued.surfaces.clone();
-    batches.tilemap_surfaces = queued.tilemap_surfaces.clone();
-    if Arc::get_mut(&mut batches.batches).is_none() {
-        batches.batches = Arc::new(Vec::with_capacity(batches.len()));
-    }
-    let output = Arc::make_mut(&mut batches.batches);
-    fill_batches_with_usage(items, output, &mut usage.instances);
-    usage.batches.trim_vec(output);
-    #[cfg(feature = "wgpu")]
-    {
-        batches.views = queued.views.clone();
-        if !queued.canvas_order.enabled && !batches.canvas_orders.is_empty() {
-            batches.canvas_orders = Arc::default();
-        }
-        // A retained packet owns its old entity stream. Reuse only an unshared,
-        // exactly sized stream and check pickability during the same traversal.
-        let mut has_picks = false;
-        let mut has_order_coordinates = false;
-        let owners = items.iter().map(|item| {
-            has_picks |= item.pickable;
-            has_order_coordinates |= item.world_z != 0.0 || item.world_sort_y != 0.0;
-            item.entity
-        });
-        if let Some(previous) = batches.owners.as_mut().and_then(Arc::get_mut)
-            && previous.len() == items.len()
-        {
-            for (slot, owner) in previous.iter_mut().zip(owners) {
-                *slot = owner;
-            }
-        } else {
-            batches.owners = Some(owners.collect());
-        }
-        if has_order_coordinates {
-            if let Some(previous) = Arc::get_mut(&mut batches.painter_orders)
-                .filter(|previous| previous.len() == items.len())
-            {
-                for (slot, item) in previous.iter_mut().zip(items) {
-                    *slot = painter_order(item);
-                }
-            } else {
-                batches.painter_orders = items.iter().map(painter_order).collect();
-            }
-        } else if !batches.painter_orders.is_empty() {
-            batches.painter_orders = Arc::default();
-        }
-        if queued.canvas_order.enabled {
-            batches.canvas_orders = queued
-                .canvas_order
-                .first
-                .iter()
-                .map(|(&(view, entity), &order)| (view, entity, order))
-                .collect();
-        }
-        if !has_picks {
-            if !batches.picks.is_empty() {
-                batches.picks = Arc::default();
-            }
-            return;
-        }
-        use crate::sprite_render::presentation::{DrawPosition, PickQuad2d};
-        let mut items = queued.as_slice();
-        batches.picks = batches
-            .as_slice()
-            .iter()
-            .enumerate()
-            .flat_map(|(batch_index, batch)| {
-                let (current, remaining) = items.split_at(batch.instances.len());
-                items = remaining;
-                current
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| item.pickable)
-                    .map(move |(index, item)| {
-                        PickQuad2d::from_item(item, DrawPosition(batch_index, index))
-                    })
-            })
-            .collect();
-    }
-}
-
-#[cfg(feature = "wgpu")]
-impl SpriteBatches {
-    pub(crate) fn has_frame_images(&self, frame: &nara_render_core::RenderFramePacket) -> bool {
-        if self.matches_packet(frame) {
-            return self
-                .as_slice()
-                .iter()
-                .any(|batch| batch.frame_images(true).next().is_some());
-        }
-        // A retained camera can reveal previously culled sprites. Check the frozen
-        // sources before paying to project the packet again.
-        self.snapshot.as_deref().is_some_and(|snapshot| {
-            snapshot
-                .sprites_for_queue(true)
-                .iter()
-                .map(|item| (&item.material, &item.material_extension))
-                .chain(
-                    snapshot
-                        .tilemaps()
-                        .iter()
-                        .map(|map| (&map.material, &map.material_extension)),
-                )
-                .any(|(material, extra)| {
-                    matches!(
-                        material.texture,
-                        Some(nara_asset::TextureRef::RenderTarget(_))
-                    ) || extra.as_ref().is_some_and(|extra| {
-                        extra
-                            .textures
-                            .iter()
-                            .any(|(_, texture)| texture.target().is_some())
-                    })
-                })
-        })
-    }
-
-    fn matches_packet(&self, frame: &nara_render_core::RenderFramePacket) -> bool {
-        self.views.as_deref().is_none_or(|queued| {
-            frame.views().iter().enumerate().all(|(local, view)| {
-                view.mapping_2d().is_none()
-                    || frame
-                        .extraction_view_index(local)
-                        .and_then(|index| queued.get(index))
-                        .is_some_and(|candidate| {
-                            *view
-                                == ExtractedView {
-                                    load: view.load,
-                                    ..*candidate
-                                }
-                        })
-            })
-        })
-    }
-
-    pub(crate) fn for_packet(
-        &self,
-        scene: &super::scene::ExtractedScene2d,
-        effects: Option<&super::subtrees::ExtractedSubtrees>,
-        frame: &nara_render_core::RenderFramePacket,
-    ) -> Self {
-        if self.matches_packet(frame) {
-            return self.clone();
-        }
-        // Retained packets can outlive the queue's camera projection and visibility decisions.
-        let Some(snapshot) = self.snapshot.as_deref() else {
-            return Self::default();
-        };
-        let views: Vec<_> = frame
-            .views()
-            .iter()
-            .enumerate()
-            .filter_map(|(local, view)| {
-                SpriteView::new(
-                    frame.extraction_view_index(local)?,
-                    view,
-                    !scene.view(view).disable_parallax,
-                )
-            })
-            .collect();
-        let mut queued = QueuedSpriteItems::default();
-        queued.canvas_order.enabled = super::scene::has_canvas(effects);
-        queued.source_orders = scene.source_orders.clone();
-        let mut placements = HashMap::new();
-        queue_for_views(
-            &mut queued,
-            &mut SpriteRenderStats::default(),
-            snapshot,
-            &views,
-            &mut placements,
-            scene.has_parallax(),
-            |entity, mapping| scene.placement(entity, mapping),
-        );
-        queued.snapshot = self.snapshot.clone();
-        let mut batches = Self::default();
-        finish_batches(&mut queued, &mut batches, &mut BatchUsage::default());
-        batches
-    }
-}
-
-pub(super) fn project_sprite(
+pub(in crate::sprite_render) fn project_sprite(
     mapping: ViewMapping2d,
     sprite: &ExtractedSprite,
     placement: Option<ParallaxPlacement>,
@@ -852,129 +526,6 @@ fn clip_quad_may_intersect(instance: &SpriteInstance, projection_margin: Vec2) -
     )
 }
 
-#[cfg(test)]
-#[must_use]
-pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
-    let mut batches = Vec::<SpriteBatch>::new();
-
-    fill_batches(items, &mut batches);
-    batches
-}
-
-#[cfg(test)]
-pub(super) fn fill_batches(items: &[QueuedSpriteItem], batches: &mut Vec<SpriteBatch>) {
-    fill_batches_with_usage(items, batches, &mut Usage::default());
-}
-
-fn fill_batches_with_usage(
-    items: &[QueuedSpriteItem],
-    batches: &mut Vec<SpriteBatch>,
-    usage: &mut Usage,
-) {
-    // Drop the ranges before trying to reclaim the stream. An outstanding packet or a
-    // separately retained batch keeps its data immutable until its last reader is gone.
-    if items.is_empty() {
-        batches.clear();
-        return;
-    }
-    let mut stream = batches
-        .pop()
-        .map(|batch| batch.instances.data)
-        .unwrap_or_else(|| Arc::new(Vec::with_capacity(items.len())));
-    batches.clear();
-    if Arc::get_mut(&mut stream).is_none() {
-        stream = Arc::new(Vec::with_capacity(items.len()));
-    }
-    let data = Arc::get_mut(&mut stream).unwrap();
-    data.clear();
-    data.reserve(items.len());
-    // Fuse copying and matching for the first run (often the entire stream).
-    // Once we share the Arc, remaining runs only need to find their boundaries.
-    let mut end = 1;
-    data.push(items[0].instance);
-    for item in &items[1..] {
-        if !compatible(&items[0], item, end) {
-            break;
-        }
-        data.push(item.instance);
-        end += 1;
-    }
-    data.extend(items[end..].iter().map(|item| item.instance));
-    usage.trim_vec(data);
-    let mut index = 0;
-    loop {
-        let item = &items[index];
-        batches.push(SpriteBatch {
-            view_index: item.view_index,
-            view_order: item.view_order,
-            target: item.target,
-            kind: item.kind,
-            unlit: item.unlit,
-            layer: item.layer,
-            sort_key: item.sort_key,
-            material: item.material,
-            image: item.image.clone(),
-            normal_map: item.normal_map.clone(),
-            material_extension: item.material_extension.clone(),
-            instances: super::types::SpriteInstances {
-                data: stream.clone(),
-                range: index..end,
-            },
-            tile_chunk: item.tile_chunk.clone(),
-        });
-        if end == items.len() {
-            break;
-        }
-        index = end;
-        end += 1;
-        while end < items.len() && compatible(&items[index], &items[end], end - index) {
-            end += 1;
-        }
-    }
-}
-
-fn compatible(first: &QueuedSpriteItem, item: &QueuedSpriteItem, count: usize) -> bool {
-    first.view_index == item.view_index
-        && first.view_order == item.view_order
-        && first.target == item.target
-        && first.kind == item.kind
-        && first.unlit == item.unlit
-        && first.layer == item.layer
-        && first.sort_key == item.sort_key
-        && first.material == item.material
-        && first.image == item.image
-        && first.normal_map == item.normal_map
-        && first.material_extension == item.material_extension
-        && match (&first.tile_chunk, &item.tile_chunk) {
-            (None, None) => true,
-            (Some(first), Some(next)) => first.is_followed_by(count, next),
-            _ => false,
-        }
-}
-
-pub fn compare_queued_sprite_items(left: &QueuedSpriteItem, right: &QueuedSpriteItem) -> Ordering {
-    compare_painter_keys(left, right).then_with(|| left.source_order.cmp(&right.source_order))
-}
-
-pub(super) fn compare_painter_keys(left: &QueuedSpriteItem, right: &QueuedSpriteItem) -> Ordering {
-    (left.view_order, left.view_index)
-        .cmp(&(right.view_order, right.view_index))
-        .then_with(|| painter_order(left).compare(&painter_order(right)))
-}
-
-pub(crate) fn painter_order(item: &QueuedSpriteItem) -> PainterOrder {
-    PainterOrder {
-        layer: item.layer,
-        z: item.world_z,
-        sort_key: item.sort_key,
-        sort_y: item.world_sort_y,
-    }
-}
-
-fn saturating_u32(value: usize) -> u32 {
-    value.min(u32::MAX as usize) as u32
-}
-
 struct ResolvedMaterial<'a> {
     key: SpriteMaterialKey,
     image: Option<PreparedTexture2d>,
@@ -983,7 +534,7 @@ struct ResolvedMaterial<'a> {
 }
 
 fn resolve_sprite_material<'a>(
-    extracted: &'a super::types::SpriteSnapshot,
+    extracted: &'a crate::sprite_render::types::SpriteSnapshot,
     value: &SpriteMaterial,
     normal_map: Option<Handle<ImageAsset>>,
     extension: Option<&'a Arc<PreparedMaterial2d>>,

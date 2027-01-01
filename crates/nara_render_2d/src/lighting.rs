@@ -261,14 +261,24 @@ fn capture_occluder(
         return None;
     }
     if linear.x_axis.y != 0.0 || linear.y_axis.x != 0.0 {
-        let corners = [
+        let mut corners = [
             -local_half,
             Vec2::new(local_half.x, -local_half.y),
             local_half,
             Vec2::new(-local_half.x, local_half.y),
         ]
         .map(|corner| affine.transform_point2(corner));
-        contour_bounds(&corners)?;
+        let (min, max) = contour_bounds(&corners)?;
+        if linear.determinant() < 0.0 {
+            corners.reverse();
+        }
+        return Some(ExtractedLightOccluder2d {
+            min,
+            max,
+            polygon: Some(corners.into()),
+            translation: Vec2::ZERO,
+            metadata,
+        });
     }
     let half_extents = linear.x_axis.abs() * local_half.x + linear.y_axis.abs() * local_half.y;
     let center = affine.translation;

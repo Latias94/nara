@@ -12,7 +12,7 @@ pub struct WaterSurface2dState {
     heights: Vec<f32>,
     velocities: Vec<f32>,
     width: f32,
-    time: f32,
+    ticks: u64,
     remainder: u128,
     // Modified upper diagonal and RHS of the tridiagonal velocity solve.
     work: Vec<[f64; 2]>,
@@ -34,7 +34,7 @@ impl WaterSurface2dState {
             velocities: vec![0.; n],
             work: vec![[0.; 2]; n],
             width: surface.width(),
-            time: 0.,
+            ticks: 0,
             remainder: 0,
             dirty: true,
             frame: None,
@@ -48,13 +48,22 @@ impl WaterSurface2dState {
         &self.velocities
     }
     pub fn time(&self) -> f32 {
-        self.time
+        self.elapsed_seconds() as f32
+    }
+
+    fn elapsed_seconds(&self) -> f64 {
+        self.ticks as f64 / f64::from(HZ)
+    }
+
+    // The shader's two waves advance at 2 and 3 radians per second.
+    pub(super) fn phase(&self) -> f32 {
+        self.elapsed_seconds().rem_euclid(std::f64::consts::TAU) as f32
     }
 
     pub fn reset(&mut self) {
         self.heights.fill(0.);
         self.velocities.fill(0.);
-        self.time = 0.;
+        self.ticks = 0;
         self.remainder = 0;
         self.dirty = true;
     }
@@ -138,7 +147,7 @@ impl WaterSurface2dState {
         let steps = (self.remainder / NANOS).min(u128::from(budget)) as u32;
         self.remainder %= NANOS;
         for _ in 0..steps {
-            self.time += 1.0 / HZ as f32;
+            self.ticks += 1;
             if self
                 .heights
                 .iter()
@@ -206,4 +215,21 @@ fn cosine_weight(d: f32) -> f32 {
         cos = 1. - x * x * cos / f64::from(2 * k * (2 * k - 1));
     }
     (cos * cos) as f32
+}
+
+#[test]
+fn wave_phase_advances_one_step_after_a_hundred_million_ticks() {
+    let surface = WaterSurface2d::default();
+    let mut state = WaterSurface2dState {
+        ticks: 100_000_000,
+        ..WaterSurface2dState::new(&surface)
+    };
+    let before = state.phase();
+    state.advance(&surface, Duration::from_nanos(8_333_333));
+    let after = state.phase();
+    assert!((0.0..std::f32::consts::TAU).contains(&after));
+    let delta = (after - before).rem_euclid(std::f32::consts::TAU);
+    assert!((delta - 1. / HZ as f32).abs() < 1e-6);
+    state.reset();
+    assert_eq!(state.phase(), 0.);
 }
