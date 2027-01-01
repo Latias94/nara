@@ -45,7 +45,15 @@ impl Scenario {
         (dt, cfg): (Duration, RollbackConfig),
         runner: RollbackWorldRunner,
     ) -> Result<Self, NetError> {
+        Self::start_with((dt, cfg), runner, |_| Ok(()))
+    }
+    pub fn start_with(
+        (dt, cfg): (Duration, RollbackConfig),
+        runner: RollbackWorldRunner,
+        configure: impl FnOnce(&mut NaraSimulation<QuantizedInputFrame>) -> Result<(), NetError>,
+    ) -> Result<Self, NetError> {
         let mut sim = NaraSimulation::with_step(runner, dt)?;
+        configure(&mut sim)?;
         let mut core = DeterministicSession::new(cfg, QuantizedInputFrame::default()).unwrap();
         core.initialize(&mut sim, 5).unwrap();
         Ok(Self { sim, core })

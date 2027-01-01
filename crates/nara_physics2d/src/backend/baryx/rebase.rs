@@ -130,6 +130,9 @@ impl BaryxWorld2d {
                     || entry.pose.character_target.as_ref().is_some_and(|m| {
                         !valid(&m.before)
                             || !valid(&m.written)
+                            || m.posture.is_some_and(|pose| {
+                                !context.translate(entity, pose.translation).is_finite()
+                            })
                             || !context.translate(entity, m.target.translation).is_finite()
                     })
                 {

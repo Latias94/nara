@@ -1,4 +1,4 @@
-use super::{OriginDomains, OriginHistory, PickUnavailable, types::Checkpoint};
+use super::{OriginHistory, PickUnavailable, domains::OriginDomain, types::Checkpoint};
 use nara_ecs::{Entity, EntityHashSet};
 
 #[derive(Clone, Copy, Default)]
@@ -31,6 +31,27 @@ impl OriginHistory {
             nominal,
             recorded: sample.map_or([0.; 3], |s| subtract(self.prefix, s.prefix)),
         })
+    }
+
+    #[cfg(feature = "2d")]
+    pub(crate) fn has_rebased(&self) -> bool {
+        self.cursor() != 0
+    }
+
+    #[cfg(feature = "2d")]
+    pub(crate) fn flat_shift(
+        &self,
+        target: nara_render_frame::RenderTarget,
+        stamp: super::Stamp,
+        view: nara_render_frame::RenderViewId,
+        current: [f64; 3],
+    ) -> Result<Option<PresentationShift<'_>>, PickUnavailable> {
+        // Sprite geometry validates its own submission, including before receipt reconciliation.
+        let Some(capture) = self.capture(target, stamp, view) else {
+            return Ok(None);
+        };
+        self.since(capture.lease.epoch(), subtract(capture.offset, current))
+            .map(Some)
     }
 
     #[cfg(feature = "3d")]
@@ -69,7 +90,7 @@ impl<'a> PresentationShift<'a> {
             .flat_map(|s| s.changes.keys().copied())
     }
 
-    pub(crate) fn for_entity(self, entity: Entity, domains: &OriginDomains) -> [f64; 3] {
+    pub(crate) fn for_entity(self, entity: Entity, domains: &impl OriginDomain) -> [f64; 3] {
         let change = self.sample.and_then(|s| s.changes.get(&entity));
         let mut delta = if self.captured.is_some_and(|c| c.contains(&entity)) {
             self.recorded
@@ -79,7 +100,7 @@ impl<'a> PresentationShift<'a> {
         if let Some(c) = change {
             delta = add(delta, c.lifecycle);
         }
-        if delta != self.nominal && !domains.is_exempt(entity) {
+        if delta != self.nominal && !domains.exempt(entity) {
             delta = self.nominal;
         }
         change.map_or(delta, |c| add(delta, c.exception))

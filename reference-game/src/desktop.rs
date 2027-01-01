@@ -13,7 +13,10 @@ use nara::{
     },
     input::{ActionPhase, InputBinding},
     prelude::*,
-    render2d::{animation::SpriteAnimationUpdateSet, sprite::SpriteSourceHydrationSet},
+    render2d::{
+        animation::SpriteAnimationUpdateSet, particles::ParticleUpdateSet,
+        sprite::SpriteSourceHydrationSet,
+    },
     scene::spatial::{SpatialConsumerSet, SpatialFixedSet, propagate_spatial},
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,7 +34,7 @@ use crate::{
     audio::MENU_BUS,
     campaign::{Campaign, Sector, resolve_switch},
     scene_roles::register_scene_roles,
-    simulation::{ArenaInstance, GameplayActive, gameplay_active},
+    simulation::{ArenaInstance, GameplayActive, gameplay_active, simulation_active},
 };
 
 #[cfg(all(feature = "editor-play", any(unix, windows)))]
@@ -377,8 +380,30 @@ fn configure_presentation(
     install_presentation_systems(app, target)
 }
 
+fn install_world_clocks(app: &mut App) -> Result<(), Box<dyn Error>> {
+    app.configure_sets(
+        FixedUpdate,
+        (
+            nara::animation::AnimationSet::Fixed.run_if(simulation_active),
+            SpriteAnimationUpdateSet.run_if(simulation_active),
+            ParticleUpdateSet.run_if(simulation_active),
+        ),
+    )?
+    .configure_sets(
+        Update,
+        (
+            nara::animation::AnimationSet::Frame.run_if(simulation_active),
+            SpriteAnimationUpdateSet.run_if(simulation_active),
+        ),
+    )?
+    .configure_sets(PostUpdate, ParticleUpdateSet.run_if(simulation_active))?
+    .add_systems(Update, world::update_fade)?;
+    Ok(())
+}
+
 fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
     use nara::save::prelude::{ManagedSaveSlot, SaveAppExt};
+    install_world_clocks(app)?;
     app.register_save_slot_close(|campaign: &mut Campaign| campaign.save.as_mut())?
         .register_save_slot_close(|slot: &mut ManagedSaveSlot<settings::SettingsSnapshot>| {
             Some(slot)
@@ -409,7 +434,6 @@ fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(
     )?
     .add_systems(First, fonts::sync_budget)?
     .add_systems(FrameIntent, controls)?
-    .add_systems(Update, world::update_fade)?
     .add_systems(
         CoreStage::PostUpdate,
         hud::update

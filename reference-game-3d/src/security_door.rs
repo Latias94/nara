@@ -12,7 +12,9 @@ use nara::{
         ActiveOffMeshLink3d, MotionMode, NavAgent3d, NavMesh3dQuery, NavPathStatus, NavQueryError,
         OffMeshLinkController3d, OffMeshLinkId, OffMeshLinkPolicy,
     },
-    physics3d::{ExternalForce3d, Joint3d, RigidBody3d, Teleport3d, Velocity3d},
+    physics3d::{
+        ExternalForce3d, Joint3d, JointKind3d, PhysicsPose3d, RigidBody3d, Teleport3d, Velocity3d,
+    },
     prelude::Name,
     scene::spatial::Transform,
 };
@@ -20,7 +22,7 @@ use nara::{
 use crate::{
     GameResult,
     level_geometry::{GATE_HALF, GATE_HINGE_PIVOT, SECURITY_DOOR_LINK_TAG, VAULT_GEOMETRY},
-    simulation::{AdvanceRun, Phase, Run, RunRestarted},
+    simulation::{AdvanceRun, Phase, Run, RunRestarted, simulation_active},
 };
 
 /// Near-side staging location for the vault courier drone inside the mid chamber.
@@ -49,6 +51,42 @@ const DIGEST_DOMAIN: &str = "relay-vault.security-door.v1";
 pub(crate) enum DoorDriveMode {
     PilotJoint,
     Interlocked,
+}
+
+// Keep entity IDs out of snapshots. The hinge binds to the receiving world's post.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PilotDrive {
+    kind: JointKind3d,
+    velocity: Velocity3d,
+    force: ExternalForce3d,
+}
+
+fn apply_gate_drive_mode(world: &mut World, mode: DoorDriveMode, pilot: PilotDrive) {
+    let actors = world.resource::<Run>().actors;
+    let mut gate = world.entity_mut(actors.gate);
+    match mode {
+        DoorDriveMode::PilotJoint => {
+            // Revolute joints turn about local X. Align it with world Y.
+            let axis = Quat::from_rotation_z(FRAC_PI_2);
+            let hinge = Joint3d::new(actors.gate_post, actors.gate, pilot.kind).with_frames(
+                PhysicsPose3d::new(Vec3::ZERO, axis),
+                PhysicsPose3d::new(Vec3::NEG_X * GATE_HALF.x, axis),
+            );
+            gate.insert((RigidBody3d::Dynamic, hinge, pilot.velocity, pilot.force));
+        }
+        DoorDriveMode::Interlocked => {
+            gate.remove::<(Joint3d, ExternalForce3d, Velocity3d)>()
+                .insert(RigidBody3d::KinematicPosition);
+        }
+    }
+}
+
+pub(crate) fn reset_gate_drive(world: &mut World) {
+    // The pilot can also play on meshes without a doorway link.
+    let mode = world
+        .get_resource::<SecurityDoorInterlock>()
+        .map_or(DoorDriveMode::PilotJoint, |door| door.drive_mode);
+    apply_gate_drive_mode(world, mode, PilotDrive::default());
 }
 
 /// High-level mission state for the cross-door vault courier drone.
@@ -83,7 +121,6 @@ pub(crate) struct SecurityDoorInterlock {
     gate_entity: Entity,
     courier_entity: Entity,
     occupancy: usize,
-    gate_detached: bool,
 }
 
 impl SecurityDoorInterlock {
@@ -252,7 +289,6 @@ pub(crate) fn install(app: &mut App) -> GameResult<bool> {
             gate_entity,
             courier_entity,
             occupancy: 0,
-            gate_detached: false,
         });
         true
     };
@@ -273,7 +309,10 @@ pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
     )?
     .add_systems(
         CoreStage::FixedUpdate,
-        sync_courier_and_occupancy.in_set(FixedUpdateSet::Finalize),
+        sync_courier_and_occupancy
+            .in_set(FixedUpdateSet::Finalize)
+            .before(crate::simulation::ResolveSensors)
+            .run_if(simulation_active),
     )?;
     Ok(())
 }
@@ -288,7 +327,7 @@ fn step_security_door(
     mut restarts: MessageReader<RunRestarted>,
     mut couriers: Query<(&mut VaultCourierDrone, &mut NavAgent3d, &mut Transform)>,
     other_agents: Query<&NavAgent3d, Without<VaultCourierDrone>>,
-    mut gates: Query<(&mut Transform, &mut RigidBody3d), Without<VaultCourierDrone>>,
+    mut gates: Query<(&mut Transform, &RigidBody3d), Without<VaultCourierDrone>>,
 ) {
     if !restarts.is_empty() {
         restarts.clear();
@@ -304,16 +343,9 @@ fn step_security_door(
             *agent = courier_agent(FAR_OBJECTIVE);
             *pose = Transform::from_translation(staging);
         }
-        if interlock.drive_mode == DoorDriveMode::Interlocked
-            && let Ok((mut gate_pose, mut body)) = gates.get_mut(interlock.gate_entity)
-        {
-            *body = RigidBody3d::KinematicPosition;
-            *gate_pose = door_leaf_pose(interlock.controller.progress());
-            commands.entity(interlock.gate_entity).insert(Teleport3d);
-        }
         return;
     }
-    if run.paused || run.phase == Phase::Won {
+    if !run.simulation_active() {
         return;
     }
 
@@ -339,18 +371,13 @@ fn step_security_door(
         .step_and_sync(&mut nav, dt, active_crossers);
     interlock.occupancy = active_crossers;
 
-    if interlock.drive_mode == DoorDriveMode::Interlocked {
-        let gate_entity = interlock.gate_entity;
-        if !interlock.gate_detached {
-            commands
-                .entity(gate_entity)
-                .remove::<(Joint3d, ExternalForce3d, Velocity3d)>();
-            interlock.gate_detached = true;
+    if interlock.drive_mode == DoorDriveMode::Interlocked
+        && let Ok((mut gate_pose, body)) = gates.get_mut(interlock.gate_entity)
+    {
+        if *body != RigidBody3d::KinematicPosition {
+            commands.queue(reset_gate_drive);
         }
-        if let Ok((mut gate_pose, mut body)) = gates.get_mut(gate_entity) {
-            *body = RigidBody3d::KinematicPosition;
-            *gate_pose = door_leaf_pose(interlock.controller.progress());
-        }
+        *gate_pose = door_leaf_pose(interlock.controller.progress());
     }
 }
 
@@ -465,6 +492,7 @@ pub(crate) struct SecurityDoorSnapshot {
     pub(crate) policy: OffMeshLinkPolicy,
     pub(crate) occupancy: usize,
     pub(crate) gate_pose: Transform,
+    pilot_drive: PilotDrive,
     pub(crate) courier_mission: CourierMission,
     pub(crate) courier_position: Vec3,
     pub(crate) courier_rotation: Quat,
@@ -499,6 +527,20 @@ pub(crate) fn capture_snapshot(world: &World) -> GameResult<SecurityDoorSnapshot
         policy: interlock.controller.policy(),
         occupancy: interlock.occupancy,
         gate_pose,
+        pilot_drive: PilotDrive {
+            kind: world
+                .get::<Joint3d>(interlock.gate_entity)
+                .map(|joint| joint.kind)
+                .unwrap_or_default(),
+            velocity: world
+                .get::<Velocity3d>(interlock.gate_entity)
+                .copied()
+                .unwrap_or_default(),
+            force: world
+                .get::<ExternalForce3d>(interlock.gate_entity)
+                .copied()
+                .unwrap_or_default(),
+        },
         courier_mission: courier.mission,
         courier_position: courier_pose.translation,
         courier_rotation: courier_pose.rotation,
@@ -543,21 +585,6 @@ pub(crate) fn restore_snapshot(
         controller.sync_query(&mut nav);
     }
 
-    if snapshot.drive_mode == DoorDriveMode::Interlocked {
-        world
-            .entity_mut(gate_entity)
-            .remove::<(Joint3d, ExternalForce3d, Velocity3d)>()
-            .insert((
-                RigidBody3d::KinematicPosition,
-                snapshot.gate_pose,
-                Teleport3d,
-            ));
-    } else {
-        world
-            .entity_mut(gate_entity)
-            .insert((snapshot.gate_pose, Teleport3d));
-    }
-
     let mut agent = match snapshot.courier_destination {
         Some(destination) => courier_agent(destination),
         None => {
@@ -573,6 +600,10 @@ pub(crate) fn restore_snapshot(
         snapshot.courier_position
     };
 
+    apply_gate_drive_mode(world, snapshot.drive_mode, snapshot.pilot_drive);
+    world
+        .entity_mut(gate_entity)
+        .insert((snapshot.gate_pose, Teleport3d));
     world.entity_mut(courier_entity).insert((
         VaultCourierDrone {
             mission: snapshot.courier_mission,
@@ -589,7 +620,6 @@ pub(crate) fn restore_snapshot(
     interlock.controller = controller;
     interlock.drive_mode = snapshot.drive_mode;
     interlock.occupancy = snapshot.occupancy;
-    interlock.gate_detached = snapshot.drive_mode == DoorDriveMode::Interlocked;
     Ok(())
 }
 
@@ -736,6 +766,100 @@ mod tests {
             }
         }
         Err("vault courier never entered the mid-crossing window".into())
+    }
+
+    #[test]
+    fn pause_and_win_freeze_crossing_and_pending_delivery() -> GameResult<()> {
+        let mut app = doorway_app()?;
+        advance_until_mid_crossing(&mut app)?;
+        let entity = app
+            .world()
+            .resource::<SecurityDoorInterlock>()
+            .courier_entity();
+        let frozen = capture_snapshot(app.world())?;
+        assert_eq!(frozen.courier_mission, CourierMission::FetchFarObjective);
+        assert!(frozen.crossing.is_some());
+        for (paused, phase) in [(true, Phase::FindCell), (false, Phase::Won)] {
+            let mut run = app.world_mut()?.resource_mut::<Run>();
+            run.paused = paused;
+            run.phase = phase;
+            step(&mut app, 180)?;
+            assert_eq!(capture_snapshot(app.world())?, frozen);
+        }
+        app.world_mut()?.resource_mut::<Run>().phase = Phase::FindCell;
+        step(&mut app, 180)?;
+        let mission = |app: &App| {
+            app.world()
+                .get::<VaultCourierDrone>(entity)
+                .unwrap()
+                .mission
+        };
+        assert_eq!(mission(&app), CourierMission::Delivered);
+
+        // An arrived agent isolates the finalizer from the navigation run condition.
+        let world = app.world_mut()?;
+        world.get_mut::<VaultCourierDrone>(entity).unwrap().mission =
+            CourierMission::FetchFarObjective;
+        world.resource_mut::<Run>().paused = true;
+        step(&mut app, 2)?;
+        assert_eq!(mission(&app), CourierMission::FetchFarObjective);
+        app.world_mut()?.resource_mut::<Run>().paused = false;
+        step(&mut app, 1)?;
+        assert_eq!(mission(&app), CourierMission::Delivered);
+        Ok(())
+    }
+
+    #[test]
+    fn interlocked_restart_and_pilot_restore_reconcile_gate_components() -> GameResult<()> {
+        use nara::input::{ButtonTransitionPhase::Pressed, KeyCode};
+        let mut app = doorway_app()?;
+        step(&mut app, 2)?;
+        let gate = app.world().resource::<Run>().actors.gate;
+        let hinge = *app.world().get::<Joint3d>(gate).unwrap();
+        let pilot = capture_snapshot(app.world())?;
+        app.world_mut()?
+            .resource_mut::<SecurityDoorInterlock>()
+            .request_open();
+        step(&mut app, 8)?;
+        let assert_interlocked = |world: &World| {
+            assert_eq!(
+                world.get::<RigidBody3d>(gate),
+                Some(&RigidBody3d::KinematicPosition)
+            );
+            assert!(world.get::<Joint3d>(gate).is_none());
+            assert!(world.get::<Velocity3d>(gate).is_none());
+            assert!(world.get::<ExternalForce3d>(gate).is_none());
+            assert!(!world.resource::<PhysicsWorld3d>().contains_joint(gate));
+        };
+        assert_interlocked(app.world());
+        app.world_mut()?
+            .write_message(simulation::key_edge(KeyCode::KeyR, Pressed))
+            .unwrap();
+        step(&mut app, 1)?;
+        assert_interlocked(app.world());
+        assert_eq!(
+            app.world().resource::<SecurityDoorInterlock>().progress(),
+            1.0
+        );
+        restore_snapshot(app.world_mut()?, &pilot)?;
+        let world = app.world();
+        assert_eq!(world.get::<RigidBody3d>(gate), Some(&RigidBody3d::Dynamic));
+        assert_eq!(world.get::<Joint3d>(gate), Some(&hinge));
+        assert_eq!(
+            world.get::<Velocity3d>(gate),
+            Some(&pilot.pilot_drive.velocity)
+        );
+        assert_eq!(
+            world.get::<ExternalForce3d>(gate),
+            Some(&pilot.pilot_drive.force)
+        );
+        step(&mut app, 1)?;
+        assert!(
+            app.world()
+                .resource::<PhysicsWorld3d>()
+                .contains_joint(gate)
+        );
+        Ok(())
     }
 
     #[test]

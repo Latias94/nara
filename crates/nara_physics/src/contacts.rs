@@ -164,7 +164,7 @@ pub fn prefer_contact<const N: usize>(
             && point
                 .iter()
                 .zip(previous_point)
-                .map(|(a, b)| a.total_cmp(&b))
+                .map(|(a, b)| (a + 0.0).total_cmp(&(b + 0.0)))
                 .find(|order| !order.is_eq())
                 .is_some_and(|order| order.is_lt()))
 }
@@ -867,4 +867,13 @@ fn hit_rank_orders_non_finite_distance_and_quality_strictly_last() {
         assert_eq!(finite.compare(&invalid), std::cmp::Ordering::Less);
         assert_eq!(invalid.compare(&finite), std::cmp::Ordering::Greater);
     }
+}
+
+#[test]
+fn signed_zero_does_not_preempt_later_contact_coordinates() {
+    let a = (1., [-0., 2.]);
+    let b = (1., [0., 1.]);
+    assert!(prefer_contact(b, a));
+    assert!(!prefer_contact(a, b));
+    assert!(!prefer_contact((1., [-0.]), (1., [0.])));
 }

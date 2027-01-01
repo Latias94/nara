@@ -246,10 +246,21 @@ pub(super) fn drive_characters(
             }
             Err(error) => warnings.report(entity, "character", error),
         }
-        if input.transform.xy() != before.xy() {
+        // The posture center is the start of kinematic travel, even when movement
+        // exactly cancels the resize. Keep the query world fixed throughout this pass.
+        let posture = (base.translation != before.xy()).then_some(base);
+        if posture.is_some() || input.transform.xy() != before.xy() {
             let committed = *input.transform;
             let target = PhysicsPose2d::new(committed.xy(), base.rotation);
-            physics.record_character_target(entity, before, target, committed);
+            physics.record_character_target(
+                entity,
+                crate::simulation::MotorTarget {
+                    before,
+                    posture,
+                    target,
+                    written: committed,
+                },
+            );
         }
         let result = CharacterState2d {
             movement: Some(movement),
@@ -407,8 +418,6 @@ fn adjust_posture(
         *controller = TopDownCharacter::new(resized, controller.margin())?;
     }
     physics.set_posture_residual(entity, residual);
-    // A height edit must not become a kinematic velocity or launch nearby bodies.
-    physics.set_character_pose_immediate(entity, new_base)?;
     posture.commit_adjustment(step, false);
     *base = new_base;
     input.transform.set_xy(base.translation);

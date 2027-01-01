@@ -641,41 +641,11 @@ impl BaryxWorld2d {
         }
     }
 
-    pub(crate) fn record_character_target(
-        &mut self,
-        entity: Entity,
-        before: Transform,
-        target: PhysicsPose2d,
-        written: Transform,
-    ) {
+    pub(crate) fn record_character_target(&mut self, entity: Entity, target: MotorTarget) {
         if let Some(entry) = self.state.bodies.get_mut(&entity) {
-            entry.pose.character_target = Some(MotorTarget {
-                before,
-                target,
-                written,
-            });
+            entry.pose.character_target =
+                Some(MotorTarget::chain(entry.pose.character_target, target));
         }
-    }
-
-    pub(crate) fn set_character_pose_immediate(
-        &mut self,
-        entity: Entity,
-        pose: PhysicsPose2d,
-    ) -> Result<(), PhysicsError2d> {
-        if let Some(entry) = self.state.bodies.get(&entity) {
-            let tf = self.to_world_tf(pose)?;
-            checked_native!(
-                self,
-                self.storage
-                    .world_mut()
-                    .set_body_transform(entry.body_id, tf)
-            );
-            self.storage
-                .world_mut()
-                .sync_queries()
-                .map_err(|_| PhysicsError2d::InvalidPose)?;
-        }
-        Ok(())
     }
 
     pub(crate) fn retain_posture_residuals(&mut self, mut keep: impl FnMut(Entity) -> bool) {

@@ -158,6 +158,10 @@ impl RapierWorld2d {
                     false,
                 ) == nara_physics::PoseSource::Motor
             });
+        let posture = motor
+            .and_then(|m| m.posture)
+            .map(PhysicsPose2d::native)
+            .transpose()?;
         let edited_input = motor.map_or(local, |motor| &motor.before);
         let edited = prior.is_some_and(|entry| !same_planar_pose(edited_input, &entry.accepted));
         let mode = input.interpolation.copied().unwrap_or(default_mode);
@@ -302,10 +306,14 @@ impl RapierWorld2d {
             let body = &mut self.native.bodies[entry.handle];
             body.set_body_type(body_type, true);
             body.set_position(pose, true);
-        } else if body_type == RigidBodyType::KinematicPositionBased
-            && body.next_position() != &pose
-        {
-            self.native.bodies[entry.handle].set_next_kinematic_position(pose);
+        } else if body_type == RigidBodyType::KinematicPositionBased {
+            let body = &mut self.native.bodies[entry.handle];
+            if let Some(base) = posture {
+                body.set_position(base, true);
+            }
+            if body.next_position() != &pose {
+                body.set_next_kinematic_position(pose);
+            }
         } else if body.is_fixed() && body.position() != &pose {
             self.native.bodies[entry.handle].set_position(pose, false);
         }

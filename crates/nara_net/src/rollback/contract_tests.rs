@@ -445,3 +445,241 @@ fn closed_tick_gate_preserves_messages_and_boundary_for_retry() {
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].0, 53);
 }
+
+#[derive(Clone, PartialEq, nara_ecs::Resource)]
+struct Counter(u32);
+
+struct Owner(std::any::TypeId);
+impl CheckpointParticipant for Owner {
+    fn id(&self) -> &'static str {
+        "owner"
+    }
+    fn covers_resource(&self) -> Option<std::any::TypeId> {
+        Some(self.0)
+    }
+    fn capture_into(&self, _: &mut World, _: &mut ParticipantSlot) -> Result<(), NetError> {
+        unreachable!()
+    }
+    fn preflight_restore(&self, _: &World, _: &dyn Any) -> Result<(), NetError> {
+        unreachable!()
+    }
+    fn restore(&self, _: &mut World, _: &dyn Any) -> Result<(), NetError> {
+        unreachable!()
+    }
+    fn recycle(&self, _: &mut World, _: &mut ParticipantSlot) {
+        unreachable!()
+    }
+    fn digest(&self, _: &World, _: &mut CanonicalDigest) -> Result<(), NetError> {
+        Ok(())
+    }
+}
+struct Hook(&'static str);
+impl crate::participant::SettlementHook for Hook {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+    fn settle(
+        &self,
+        _: &mut World,
+        _: u64,
+        _: u64,
+        _: AuthorityDomain,
+    ) -> Result<Vec<NaraEffect>, NetError> {
+        Ok(vec![])
+    }
+}
+impl crate::participant::PortableParticipant for Hook {
+    fn section_id(&self) -> &'static str {
+        self.0
+    }
+    fn export(&self, _: &World) -> Result<Vec<u8>, NetError> {
+        Ok(vec![])
+    }
+    fn import(&self, _: &mut World, _: &[u8]) -> Result<(), NetError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn failed_resource_claims_leave_coverage_and_digest_unchanged() {
+    use std::any::TypeId;
+    let mut sim = portable();
+    let r = sim.runner_mut();
+    let audit = r.coverage_audit();
+    let digest = r.canonical_digest().unwrap();
+    assert!(matches!(
+        r.register_resource::<Counter>("", |_, _| Ok(())),
+        Err(NetError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        r.register_resource_checkpoint::<Counter, _>("", |c| c.0, |_, _| {}, |_, _| Ok(())),
+        Err(NetError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        r.register_resource::<RollbackRng>("rng", |_, _| Ok(())),
+        Err(NetError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        r.register_participant(Owner(TypeId::of::<RollbackRng>())),
+        Err(NetError::InvalidConfig(_))
+    ));
+    assert_eq!(r.coverage_audit(), audit);
+    assert_eq!(r.canonical_digest().unwrap(), digest);
+    r.require_coverage(true).unwrap();
+    r.register_resource::<Counter>("counter", |_, _| Ok(()))
+        .unwrap();
+    let audit = r.coverage_audit();
+    assert!(matches!(
+        r.register_resource::<Counter>("duplicate", |_, _| Ok(())),
+        Err(NetError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        r.register_participant(Owner(TypeId::of::<Counter>())),
+        Err(NetError::InvalidConfig(_))
+    ));
+    assert_eq!(r.coverage_audit(), audit);
+    let mut other = runner().unwrap();
+    other
+        .register_participant(Owner(TypeId::of::<Counter>()))
+        .unwrap();
+    assert!(matches!(
+        other.register_resource::<Counter>("other", |_, _| Ok(())),
+        Err(NetError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        other.register_resource_checkpoint::<Counter, _>(
+            "other",
+            |c| c.0,
+            |_, _| {},
+            |_, _| Ok(())
+        ),
+        Err(NetError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn live_snapshots_lock_every_registration_path_until_recycled() {
+    #[derive(nara_ecs::Component, Clone, PartialEq, nara_reflect::Schema)]
+    #[schema(id = "test.Late", version = 1)]
+    struct Late {
+        value: u32,
+    }
+    let mut app = App::new();
+    app.add_plugins(InputPlugin)
+        .unwrap()
+        .add_rollback_message::<Command>()
+        .unwrap()
+        .insert_fixed_state(0u32)
+        .unwrap();
+    let mut sim =
+        NaraSimulation::<QuantizedInputFrame>::new(RollbackWorldRunner::new(app).unwrap()).unwrap();
+    let r = sim.runner_mut();
+    let snapshot = r.capture_checkpoint().unwrap();
+    let audit = r.coverage_audit();
+    let root = r.canonical_digest().unwrap();
+    assert!(r.register_component::<Late>().is_err());
+    assert!(
+        r.register_resource::<Counter>("counter", |_, _| Ok(()))
+            .is_err()
+    );
+    assert!(
+        r.register_resource_checkpoint::<Counter, _>("counter", |c| c.0, |_, _| {}, |_, _| Ok(()))
+            .is_err()
+    );
+    assert!(
+        r.register_fixed_state::<u32>("phase", |_, _| Ok(()))
+            .is_err()
+    );
+    assert!(r.register_digest("extra", |_, _| Ok(())).is_err());
+    assert!(
+        r.register_participant(Owner(std::any::TypeId::of::<Counter>()))
+            .is_err()
+    );
+    assert!(r.register_settlement(Hook("effects")).is_err());
+    assert!(r.register_portable(Hook("portable")).is_err());
+    assert!(sim.register_message::<Command>(1, "command").is_err());
+    assert_eq!(sim.runner().coverage_audit(), audit);
+    assert_eq!(sim.runner().canonical_digest().unwrap(), root);
+    sim.runner_mut().recycle_checkpoint(snapshot);
+    sim.register_message::<Command>(1, "command").unwrap();
+    sim.runner_mut()
+        .register_component::<Late>()
+        .unwrap()
+        .register_fixed_state::<u32>("phase", |_, _| Ok(()))
+        .unwrap();
+}
+
+#[test]
+fn failed_host_registration_is_atomic_and_preserves_all_hooks() {
+    use crate::rooms::{ArenaBackend, SettlementCoordinator};
+    let mut sim = portable();
+    let mut coordinator = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
+    coordinator.register(Box::new(Hook("b"))).unwrap();
+    for id in ["a", "b", "c"] {
+        sim.runner_mut().register_settlement(Hook(id)).unwrap();
+    }
+    let manifest = sim.setup.as_ref().unwrap().manifest.clone();
+    assert!(sim.register_host(&manifest, &mut coordinator).is_err());
+    assert_eq!(
+        sim.runner().hooks.keys().copied().collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+    // Retrying against the conflicting coordinator must still fail atomically.
+    assert!(sim.register_host(&manifest, &mut coordinator).is_err());
+    // A clean coordinator receives all three hooks atomically.
+    let mut clean = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
+    sim.register_host(&manifest, &mut clean).unwrap();
+    assert!(sim.runner().hooks.is_empty());
+    for id in ["a", "b", "c"] {
+        assert!(clean.register(Box::new(Hook(id))).is_err());
+    }
+}
+
+#[test]
+fn partial_multi_seat_commit_allows_later_message_claim_on_same_frame() {
+    use nara_input::InputSeatId;
+    let mut sim = portable();
+    sim.queue_fixed_message(Command(7)).unwrap();
+    let seat0 = sim.sample_local(0, &[InputSeatId::new(0)]).unwrap();
+    let seat1 = sim.sample_local(0, &[InputSeatId::new(1)]).unwrap();
+    assert_eq!(seat0.host_messages.len(), 1);
+    assert!(seat1.host_messages.is_empty());
+    sim.commit_local_at(&seat0, InputSeatId::new(0), BeforeFrame(0))
+        .unwrap();
+    sim.queue_fixed_message(Command(8)).unwrap();
+    let seat2 = sim.sample_local(0, &[InputSeatId::new(2)]).unwrap();
+    assert_eq!(seat2.host_messages.len(), 1);
+    sim.commit_local_at(&seat2, InputSeatId::new(2), BeforeFrame(0))
+        .unwrap();
+    sim.commit_local_at(&seat1, InputSeatId::new(1), BeforeFrame(0))
+        .unwrap();
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn seat_overflow_cannot_confirm_the_primary_seat() {
+    use crate::rooms::ArenaBackend;
+    let mut sim = portable();
+    sim.queue_fixed_message(Command(4)).unwrap();
+    let input = sim.local_frame(Default::default()).unwrap();
+    assert!(
+        sim.local_committed_at(&input, 1usize << 32, BeforeFrame(0))
+            .is_err()
+    );
+    sim.local_committed_at(&input, 0, BeforeFrame(0)).unwrap();
+}
+
+#[test]
+fn live_snapshots_also_freeze_host_and_portable_setup() {
+    use crate::rooms::{ArenaBackend, SettlementCoordinator};
+    let mut sim = portable();
+    let setup = sim.setup.take().unwrap();
+    let snapshot = sim.runner_mut().capture_checkpoint().unwrap();
+    let mut coordinator = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
+    assert!(
+        sim.register_host(&setup.manifest, &mut coordinator)
+            .is_err()
+    );
+    assert!(sim.enable_portable(setup).is_err());
+    sim.runner_mut().recycle_checkpoint(snapshot);
+}

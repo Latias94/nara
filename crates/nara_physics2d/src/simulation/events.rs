@@ -332,13 +332,22 @@ impl RapierEvents {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain(..)
             .filter_map(|(force, impact)| {
+                let total_force = scene_vector(force.total_force);
+                let max_force_direction = scene_vector(force.max_force_direction);
+                if !total_force.is_finite()
+                    || !force.total_force_magnitude.is_finite()
+                    || !max_force_direction.is_finite()
+                    || !force.max_force_magnitude.is_finite()
+                {
+                    return None;
+                }
                 Some((
                     ContactForceEvent2d {
                         a: physics.collider_entity(force.collider1)?,
                         b: physics.collider_entity(force.collider2)?,
-                        total_force: scene_vector(force.total_force),
+                        total_force,
                         total_force_magnitude: force.total_force_magnitude,
-                        max_force_direction: scene_vector(force.max_force_direction),
+                        max_force_direction,
                         max_force_magnitude: force.max_force_magnitude,
                     },
                     impact,
@@ -351,7 +360,13 @@ impl RapierEvents {
             |impact| &mut impact.normal,
         );
         for (_, force, impact) in self.forces.drain(..) {
-            if impact.peak > 0.0 {
+            if impact.peak > 0.0
+                && impact.point.is_finite()
+                && impact.normal.is_finite()
+                && impact.total.is_finite()
+                && impact.peak.is_finite()
+                && impact.tangent.is_finite()
+            {
                 messages.impacts.write(ImpactEvent2d {
                     a: force.a,
                     b: force.b,

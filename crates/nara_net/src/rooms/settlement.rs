@@ -52,6 +52,40 @@ impl SettlementCoordinator {
         self.hooks.sort_by_key(|h| h.id());
         Ok(())
     }
+    pub(crate) fn register_all(
+        &mut self,
+        hooks: &mut std::collections::BTreeMap<&'static str, Box<dyn SettlementHook>>,
+    ) -> Result<(), NetError> {
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        if self.pending.is_some() {
+            return Err(NetError::InvalidConfig("pending settlement"));
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_sources = std::collections::HashSet::new();
+        for hook in hooks.values() {
+            let id = hook.id();
+            let source = hook.source();
+            if id.is_empty()
+                || source.is_empty()
+                || is_reserved_effect_source(source)
+                || !seen_ids.insert(id)
+                || !seen_sources.insert(source)
+                || self
+                    .hooks
+                    .iter()
+                    .any(|h| h.id() == id || h.source() == source)
+            {
+                return Err(NetError::InvalidConfig("duplicate or late settlement hook"));
+            }
+        }
+        while let Some((_, hook)) = hooks.pop_first() {
+            self.hooks.push(hook);
+        }
+        self.hooks.sort_by_key(|h| h.id());
+        Ok(())
+    }
     /// Explicitly take custody of a failed match's staged effects before replacing its
     /// session. The caller must archive or discard them under the old match identity.
     #[must_use]

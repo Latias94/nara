@@ -1,0 +1,409 @@
+use super::*;
+use crate::{Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
+use nara_app::App;
+
+fn backend(app: &App) -> &BaryxWorld2d {
+    app.world()
+        .resource::<PhysicsWorld2d>()
+        .inner
+        .as_baryx()
+        .expect("expected Baryx")
+}
+
+#[test]
+fn rejected_native_step_keeps_teleport_and_committed_tick() {
+    for hooks in [false, true] {
+        let impulse = ExternalImpulse2d {
+            impulse: Vec2::X,
+            ..Default::default()
+        };
+        let pass = OneWayPassThrough2d {
+            remaining_seconds: 1.,
+            ..Default::default()
+        };
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+        let id = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.5),
+                Transform::IDENTITY,
+                Velocity2d::default(),
+                Teleport2d,
+                impulse,
+                pass.clone(),
+            ))
+            .id();
+        if hooks {
+            app.world_mut().unwrap().spawn((
+                Collider2d::circle(0.5),
+                OneWayCollider2d::default(),
+                Transform::from_xy(0., -1.),
+            ));
+        }
+        let before = backend(&app).state.committed_tick;
+        use nara_ecs::bevy_ecs::system::RunSystemOnce;
+        let mut clock = App::new();
+        clock.step_fixed(Duration::from_nanos(1)).unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(*clock.world().resource::<FixedTime>());
+        let result: Result<(), _> = world.run_system_once(crate::simulation::step_physics);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, nara_ecs::bevy_ecs::system::RunSystemError::Failed(err) if matches!(err.downcast_ref::<PhysicsError2d>(), Some(PhysicsError2d::SimulationFailed(_)))),
+            "{error:?}"
+        );
+        world
+            .run_system_once(crate::simulation::write_back_dynamic_state)
+            .unwrap();
+        assert!(app.world().get::<Teleport2d>(id).is_some());
+        assert_eq!(backend(&app).state.committed_tick, before);
+        assert!(!backend(&app).scratch.writeback_ready);
+        assert_eq!(app.world().get::<OneWayPassThrough2d>(id), Some(&pass));
+        assert_eq!(app.world().get::<ExternalImpulse2d>(id), Some(&impulse));
+        assert!(
+            app.world()
+                .resource::<Messages<PhysicsAreaEvent2d>>()
+                .is_empty()
+        );
+        assert!(
+            app.world()
+                .resource::<Messages<ContactEvent2d>>()
+                .is_empty()
+        );
+        assert!(app.world().resource::<Messages<ImpactEvent2d>>().is_empty());
+        // A subsequent valid step must apply the unconsumed impulse exactly once (never 2x).
+        let mut valid_clock = App::new();
+        valid_clock.step_fixed(Duration::from_millis(16)).unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(*valid_clock.world().resource::<FixedTime>());
+        let step_ok: Result<(), _> = world.run_system_once(crate::simulation::step_physics);
+        step_ok.unwrap();
+        world
+            .run_system_once(crate::simulation::write_back_dynamic_state)
+            .unwrap();
+        let vx_after_retry = app.world().get::<Velocity2d>(id).unwrap().linear.x;
+        assert_eq!(
+            app.world().get::<ExternalImpulse2d>(id),
+            Some(&ExternalImpulse2d::default())
+        );
+
+        let mut baseline = App::new();
+        baseline.add_plugin(Physics2dPlugin::baryx()).unwrap();
+        let base_id = baseline
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.5),
+                Transform::IDENTITY,
+                Velocity2d::default(),
+                Teleport2d,
+                impulse,
+                pass.clone(),
+            ))
+            .id();
+        if hooks {
+            baseline.world_mut().unwrap().spawn((
+                Collider2d::circle(0.5),
+                OneWayCollider2d::default(),
+                Transform::from_xy(0., -1.),
+            ));
+        }
+        let base_world = baseline.world_mut().unwrap();
+        base_world.insert_resource(*valid_clock.world().resource::<FixedTime>());
+        let base_ok: Result<(), _> = base_world.run_system_once(crate::simulation::step_physics);
+        base_ok.unwrap();
+        base_world
+            .run_system_once(crate::simulation::write_back_dynamic_state)
+            .unwrap();
+        let vx_baseline = baseline
+            .world()
+            .get::<Velocity2d>(base_id)
+            .unwrap()
+            .linear
+            .x;
+        assert!(
+            (vx_after_retry - vx_baseline).abs() < 1e-5,
+            "{vx_after_retry} vs {vx_baseline}"
+        );
+    }
+}
+
+#[test]
+fn live_body_edits_keep_native_identity_and_only_index_active_bodies() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+    let dt = Duration::from_millis(16);
+    let body = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.5),
+            Transform::IDENTITY,
+            crate::Ccd2d,
+            PhysicsDisablePolicy2d::Sleep,
+            OneWayCollider2d::default(),
+        ))
+        .id();
+    app.step_fixed(dt).unwrap();
+    let initial = &backend(&app).state.bodies[&body];
+    assert!(initial.ccd);
+    let id = initial.body_id;
+    let version = initial.mass_version;
+    let locks = LockedAxes2d {
+        lock_translation_x: true,
+        ..LockedAxes2d::ROTATION_LOCKED
+    };
+    app.world_mut().unwrap().entity_mut(body).insert((
+        locks,
+        Teleport2d,
+        Transform::from_xy(4., 7.),
+    ));
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    assert_eq!(physics.state.bodies[&body].body_id, id);
+    assert_eq!(physics.state.bodies[&body].mass_version, version);
+    assert_eq!(
+        physics.storage.world().body_locked_axes(id),
+        Some(baryx_2d::LockedAxes2d::LOCK_LIN_X | baryx_2d::LockedAxes2d::LOCK_ROT)
+    );
+    assert!(physics.state.dynamic_bodies.contains(&body));
+    assert!(physics.state.one_way_platforms.contains(&body));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .insert(RigidBody2d::KinematicPosition);
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    assert_eq!(physics.state.bodies[&body].body_id, id);
+    assert!(!physics.state.bodies[&body].ccd);
+    assert_eq!(
+        physics.storage.world().body_locked_axes(id),
+        Some(baryx_2d::LockedAxes2d::NONE)
+    );
+    assert!(!physics.state.dynamic_bodies.contains(&body));
+    assert!(physics.state.kinematic_bodies.contains(&body));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .insert(nara_ecs::Disabled);
+    app.step_fixed(dt).unwrap();
+    let state = &backend(&app).state;
+    assert!(state.bodies[&body].parked);
+    assert!(!state.kinematic_bodies.contains(&body));
+    assert!(!state.one_way_platforms.contains(&body));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .remove::<nara_ecs::Disabled>();
+    app.step_fixed(dt).unwrap();
+    let state = &backend(&app).state;
+    assert_eq!(state.bodies[&body].body_id, id);
+    assert!(state.kinematic_bodies.contains(&body));
+    assert!(state.one_way_platforms.contains(&body));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .remove::<OneWayCollider2d>()
+        .insert(RigidBody2d::Dynamic);
+    app.step_fixed(dt).unwrap();
+    let state = &backend(&app).state;
+    assert!(state.bodies[&body].ccd);
+    assert!(state.dynamic_bodies.contains(&body));
+    assert!(!state.kinematic_bodies.contains(&body));
+    assert!(!state.one_way_platforms.contains(&body));
+}
+
+#[test]
+fn motor_edits_keep_joint_identity_and_count_each_contact_veto() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+    let dt = Duration::from_millis(16);
+    let world = app.world_mut().unwrap();
+    let a = world.spawn((RigidBody2d::Static, Transform::IDENTITY)).id();
+    let b = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Transform::IDENTITY,
+            Collider2d::circle(0.5),
+        ))
+        .id();
+    let first = world.spawn(Joint2d::revolute(a, b)).id();
+    let second = world.spawn(Joint2d::revolute(b, a)).id();
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    let id = physics.state.joints[&first].joint_id;
+    let key = (a.min(b), a.max(b));
+    assert_eq!(physics.state.disabled_contact_joint_count[&key], 2);
+    for speed in [1., -2.] {
+        let motor = JointMotor2d {
+            target_vel: speed,
+            damping: 2.,
+            max_force: 10.,
+            ..Default::default()
+        };
+        app.world_mut().unwrap().entity_mut(first).insert(motor);
+        app.step_fixed(dt).unwrap();
+        let physics = backend(&app);
+        assert_eq!(physics.state.joints[&first].joint_id, id);
+        assert_eq!(physics.state.joints[&first].motor, Some(motor));
+        assert!(
+            matches!(physics.storage.world().joint_desc(id).unwrap().kind,
+            BxJointKind2d::Revolute { enable_motor:true,motor_speed,.. } if motor_speed == speed)
+        );
+    }
+    let world = app.world_mut().unwrap();
+    world.entity_mut(first).remove::<JointMotor2d>();
+    world.get_mut::<Joint2d>(first).unwrap().contacts_enabled = true;
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    assert_eq!(physics.state.joints[&first].joint_id, id);
+    assert!(matches!(
+        physics.storage.world().joint_desc(id).unwrap().kind,
+        BxJointKind2d::Revolute {
+            enable_motor: false,
+            ..
+        }
+    ));
+    assert_eq!(physics.state.disabled_contact_joint_count[&key], 1);
+    assert!(physics.state.joint_disables_contacts(b, a));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(second)
+        .remove::<Joint2d>();
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    assert!(!physics.state.joint_disables_contacts(a, b));
+    assert!(physics.state.disabled_contact_joint_count.is_empty());
+}
+
+#[test]
+fn writeback_includes_sleep_transition_once_and_resumes_on_wake() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .set_gravity(Vec2::ZERO)
+        .unwrap();
+    let body = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Transform::default(),
+            Collider2d::Circle { radius: 0.5 },
+            Velocity2d::default(),
+        ))
+        .id();
+    let dt = Duration::from_millis(50);
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    assert_eq!(physics.synced_last_tick, 1);
+    assert_eq!(physics.writeback_candidates_last_tick, 1);
+    assert_eq!(physics.written_back_last_tick, 1);
+    let id = physics.state.bodies[&body].body_id;
+    for _ in 0..30 {
+        app.step_fixed(dt).unwrap();
+        if backend(&app).storage.world().is_body_awake(id) == Some(false) {
+            break;
+        }
+    }
+    let physics = backend(&app);
+    assert_eq!(physics.storage.world().is_body_awake(id), Some(false));
+    assert_eq!(physics.writeback_candidates_last_tick, 1);
+    assert_eq!(physics.written_back_last_tick, 1);
+    let last = physics.state.bodies[&body].pose.tick;
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    assert_eq!(physics.synced_last_tick, 0);
+    assert_eq!(physics.writeback_candidates_last_tick, 0);
+    assert_eq!(physics.written_back_last_tick, 0);
+    assert_eq!(physics.state.bodies[&body].pose.tick, last);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .insert(Velocity2d::linear(Vec2::X));
+    app.step_fixed(dt).unwrap();
+    let physics = backend(&app);
+    assert_eq!(physics.storage.world().is_body_awake(id), Some(true));
+    assert_eq!(physics.synced_last_tick, 1);
+    assert_eq!(physics.writeback_candidates_last_tick, 1);
+    assert_eq!(physics.written_back_last_tick, 1);
+    assert!(physics.state.bodies[&body].pose.tick > last);
+}
+
+#[test]
+fn overflowing_kinematic_difference_does_not_feed_platform_carry() {
+    let before = Transform2::default();
+    let after = Transform2 {
+        p: BxVec2::X * 10.,
+        ..before
+    };
+    assert_eq!(
+        kinematic_velocity(before, after, 0.5, 1.0),
+        (Vec2::X * 20., 0.)
+    );
+    assert_eq!(
+        kinematic_velocity(before, after, f32::MIN_POSITIVE, 1.0),
+        (Vec2::ZERO, 0.)
+    );
+    assert_eq!(
+        kinematic_velocity(
+            before,
+            Transform2 {
+                p: BxVec2::X * 1.0e35,
+                ..before
+            },
+            1.0e-3,
+            100.0
+        ),
+        (Vec2::ZERO, 0.)
+    );
+}
+
+#[test]
+fn clock_change_defers_damping_until_the_body_wakes() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .set_gravity(Vec2::ZERO)
+        .unwrap();
+    let body = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.5),
+            Transform::IDENTITY,
+            crate::Damping2d {
+                linear: 3.,
+                angular: 2.,
+            },
+        ))
+        .id();
+    app.step_fixed(Duration::from_millis(20)).unwrap();
+    let entry = &backend(&app).state.bodies[&body];
+    let (id, old) = (entry.body_id, entry.active_damping);
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let b = match &mut physics.inner {
+        crate::backend::WorldInner2d::Baryx(b) => b,
+        #[cfg(feature = "rapier")]
+        _ => unreachable!(),
+    };
+    b.storage.world_mut().set_body_sleeping(id, true).unwrap();
+    let dt = Duration::from_millis(50);
+    for _ in 0..2 {
+        app.step_fixed(dt).unwrap();
+        assert_eq!(backend(&app).storage.world().is_body_awake(id), Some(false));
+        assert_eq!(backend(&app).state.bodies[&body].active_damping, old);
+    }
+    app.world_mut()
+        .unwrap()
+        .entity_mut(body)
+        .insert(Velocity2d::linear(Vec2::X));
+    app.step_fixed(dt).unwrap();
+    assert_ne!(backend(&app).state.bodies[&body].active_damping, old);
+}

@@ -1,4 +1,4 @@
-pub use nara_input::replay::CanonicalDigest;
+pub(super) use super::world::push_rotation;
 
 use nara_ecs::{Entity, World};
 use nara_scene_data::{EntityIdentity, EntityOrderKey};
@@ -45,19 +45,9 @@ pub(super) fn entity_order(world: &World, entity: Entity) -> EntityOrderKey {
     EntityOrderKey::new(entity, world.get::<EntityIdentity>(entity))
 }
 
-pub(super) fn push_rotation(
-    digest: &mut CanonicalDigest,
-    value: nara_core::Quat,
-) -> Result<(), crate::NetError> {
-    for channel in nara_core::canonical_quat_hemisphere(value).ok_or(crate::NetError::NonFinite)? {
-        digest.push_f32(channel)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::CanonicalDigest, push_rotation};
     use nara_core::Quat;
 
     fn rotation_digest(value: Quat) -> [u8; 32] {

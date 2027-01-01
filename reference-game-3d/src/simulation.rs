@@ -18,6 +18,7 @@ use nara::{
         GamepadButton, InputBinding, InputContextLayer, KeyCode, ModalPolicy, PausePolicy,
         replay::ReplayCausalEvent,
     },
+    nav::Nav3dUpdateSet,
     physics3d::{
         Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionGroups3d, Damping3d,
         ExternalForce3d, GravityScale3d, Joint3d, JointKind3d, Physics3dSet, PhysicsPose3d,
@@ -44,6 +45,9 @@ use nara::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) struct AdvanceRun;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub(crate) struct ResolveSensors;
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
 
@@ -103,6 +107,7 @@ pub(crate) struct Actors {
     pub(crate) player: Entity,
     pub(crate) station: Entity,
     pub(crate) gate: Entity,
+    pub(crate) gate_post: Entity,
     pub(crate) cell: Entity,
     pub(crate) relay: Entity,
     pub(crate) exit: Entity,
@@ -130,6 +135,10 @@ pub(crate) struct Run {
 }
 
 impl Run {
+    pub(crate) fn simulation_active(&self) -> bool {
+        !self.paused && self.phase != Phase::Won
+    }
+
     fn new(actors: Actors) -> Self {
         Self {
             actors,
@@ -270,6 +279,7 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
     let (station, cell) = install_authored_room(world)?;
     let actors = spawn_level(world, capsule, station, cell);
     world.insert_resource(Run::new(actors));
+    crate::security_door::reset_gate_drive(world);
     world.insert_resource(PlayerController(controller));
     install_systems(app)
 }
@@ -284,7 +294,10 @@ pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
         .add_message::<RunRestarted>()?
         .configure_sets(
             CoreStage::FixedUpdate,
-            Physics3dSet::Step.run_if(physics_active),
+            (
+                Physics3dSet::Step.run_if(simulation_active),
+                Nav3dUpdateSet.run_if(simulation_active),
+            ),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
@@ -294,7 +307,9 @@ pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            resolve_sensor_overlaps.in_set(FixedUpdateSet::Finalize),
+            resolve_sensor_overlaps
+                .in_set(ResolveSensors)
+                .in_set(FixedUpdateSet::Finalize),
         )?;
     Ok(())
 }
@@ -409,48 +424,38 @@ fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: En
         ))
         .id();
 
-    let pivot = Vec3::NEG_X * GATE_HALF.x;
-    let post = world
+    let gate_post = world
         .spawn((
             RigidBody3d::Static,
-            Transform::from_translation(GATE_CENTER + pivot),
+            Transform::from_translation(crate::level_geometry::GATE_HINGE_PIVOT),
         ))
         .id();
     let gate = world
         .spawn((
             Transform::from_translation(GATE_CENTER),
-            RigidBody3d::Dynamic,
             cuboid(GATE_HALF),
             SOLID_GROUPS,
             GravityScale3d(0.0),
-            Velocity3d::default(),
-            ExternalForce3d::default(),
             Damping3d {
                 angular: 6.0,
                 ..Default::default()
             },
         ))
         .id();
-    // Revolute joints use their frame's local X axis. The hinge must turn about world Y.
-    let axis = Quat::from_rotation_z(FRAC_PI_2);
-    world.entity_mut(gate).insert(Joint3d {
-        first_frame: PhysicsPose3d::new(Vec3::ZERO, axis),
-        second_frame: PhysicsPose3d::new(pivot, axis),
-        ..Joint3d::new(post, gate, JointKind3d::Fixed)
-    });
 
     Actors {
         player,
         station,
         gate,
+        gate_post,
         cell,
         relay,
         exit,
     }
 }
 
-fn physics_active(run: Res<Run>) -> bool {
-    !run.paused && run.phase != Phase::Won
+pub(crate) fn simulation_active(run: Res<Run>) -> bool {
+    run.simulation_active()
 }
 
 fn advance_run(
@@ -495,15 +500,10 @@ fn advance_run(
             transform.rotation = Quat::IDENTITY;
             commands.entity(entity).insert(Teleport3d);
         }
-        commands
-            .entity(gate)
-            .insert((Velocity3d::default(), ExternalForce3d::default()));
+        commands.queue(crate::security_door::reset_gate_drive);
         commands
             .entity(cell)
             .insert((cell_rest.collider.clone(), cell_rest.visibility));
-        if let Ok(mut hinge) = joints.get_mut(gate) {
-            hinge.kind = JointKind3d::Fixed;
-        }
         *run = Run {
             held_buttons: run.held_buttons,
             ..Run::new(run.actors)
@@ -518,7 +518,7 @@ fn advance_run(
         let event = if run.paused { "paused" } else { "resumed" };
         ReplayTrace::event(trace.as_deref_mut(), event, PILOT, None);
     }
-    if run.paused || run.phase == Phase::Won {
+    if !run.simulation_active() {
         run.running = false;
         return Ok(());
     }
@@ -673,10 +673,10 @@ fn resolve_sensor_overlaps(
         cell,
         relay,
         exit,
-        station: _,
+        ..
     } = run.actors;
     for &event in sensors.read() {
-        if run.paused {
+        if !run.simulation_active() {
             continue;
         }
         match run.phase {

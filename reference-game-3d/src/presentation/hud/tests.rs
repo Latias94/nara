@@ -8,12 +8,52 @@ use nara::{
 
 use super::*;
 
-fn mounted() -> App {
+fn hud_app() -> App {
     let mut app =
         crate::simulation::headless_app(&crate::test_support::cooked_room().unwrap()).unwrap();
     install(&mut app, RenderTarget::PrimaryWindow).unwrap();
+    app
+}
+
+fn mounted() -> App {
+    let mut app = hud_app();
     app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
     app
+}
+
+#[test]
+fn frame_intent_and_update_publish_each_status_once() {
+    let mut app = hud_app();
+    app.add_systems(
+        FrameIntent,
+        (|run: Res<Run>, surfaces: Res<VaultUi>, mut ui: NonSendMut<Ui>| {
+            if run.phase != Phase::ChargeGate {
+                return;
+            }
+            let mut doc = ui.document_mut(surfaces.terminal).unwrap();
+            let data = doc.data_mut();
+            let path = data.path("vault.phase");
+            assert_eq!(data.get(path).unwrap().as_str(), Some("charge"));
+            // A second publication in Update would overwrite this edit.
+            assert!(data.set(path, UiValue::Str("open".into())));
+        })
+        .after(update_status)
+        .before(sync_focus),
+    )
+    .unwrap();
+    app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    app.world_mut().unwrap().resource_mut::<Run>().phase = Phase::ChargeGate;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let id = world.resource::<VaultUi>().terminal;
+    let doc = world.non_send::<Ui>().document(id).unwrap();
+    let data = doc.data();
+    assert_eq!(
+        data.get(data.find_path("vault.phase").unwrap())
+            .unwrap()
+            .as_str(),
+        Some("open")
+    );
 }
 
 fn click_terminal(app: &mut App) {

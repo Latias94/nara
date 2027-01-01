@@ -294,13 +294,13 @@ impl BodyForces {
 
     // Both temporary effects and restoration leave ECS change detection and native sleep alone.
     fn write(self, body: &mut RigidBody) {
-        if body.gravity_scale().to_bits() != self.gravity_scale.to_bits() {
+        if body.gravity_scale() != self.gravity_scale {
             body.set_gravity_scale(self.gravity_scale, false);
         }
-        if body.linear_damping().to_bits() != self.linear_damping.to_bits() {
+        if body.linear_damping() != self.linear_damping {
             body.set_linear_damping(self.linear_damping);
         }
-        if body.angular_damping().to_bits() != self.angular_damping.to_bits() {
+        if body.angular_damping() != self.angular_damping {
             body.set_angular_damping(self.angular_damping);
         }
         if body.user_force() != self.force {

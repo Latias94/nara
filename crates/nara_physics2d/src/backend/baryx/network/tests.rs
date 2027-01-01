@@ -1200,6 +1200,13 @@ fn committed_reconcile_updates_point_queries_immediately() {
     t.position[0] = 0.08;
     t.authoritative_sleeping = false;
     let point = Vec2::X * 0.54;
+    p.network_backend_mut()
+        .unwrap()
+        .state
+        .bodies
+        .get_mut(&ids[0])
+        .unwrap()
+        .kinematic_vel = (Vec2::X, 1.);
     assert!(
         p.colliders_at_point(point, Default::default())
             .unwrap()
@@ -1213,6 +1220,10 @@ fn committed_reconcile_updates_point_queries_immediately() {
     assert_eq!(
         p.colliders_at_point(point, Default::default()).unwrap(),
         ids
+    );
+    assert_eq!(
+        p.network_backend().unwrap().state.bodies[&ids[0]].kinematic_vel,
+        (Vec2::ZERO, 0.)
     );
 }
 
@@ -1367,4 +1378,68 @@ fn mover_round_trips_after_reentry_and_soft_correction() {
         source.networked_full_digest().unwrap(),
         dest.networked_full_digest().unwrap()
     );
+}
+
+#[test]
+fn posture_sweep_reads_committed_geometry_and_failed_host_step_restores_it() {
+    use crate::{CharacterMotor2d, CharacterPosture, Physics2dSet};
+    use nara_ecs::{IntoScheduleConfigs, Res};
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, Physics2dPlugin::baryx()))
+        .unwrap();
+    app.insert_resource(FixedTime::new(DT).unwrap()).unwrap();
+    let actor = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            CharacterMotor2d::default(),
+            CharacterPosture::new(2., 1.),
+            Collider2d::rect(Vec2::new(1., 2.)),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let mut physics = PhysicsWorld2d::new_networked_baryx(DT.as_secs_f32()).unwrap();
+    physics.register_networked_entity(actor, key(0), 2).unwrap();
+    app.insert_resource(physics).unwrap();
+    let inspect = move |physics: &PhysicsWorld2d| {
+        let host = physics.networked_host().unwrap();
+        let id = host.body_id(key(0)).unwrap();
+        assert_eq!(host.world().body_transform(id).unwrap().p, BxVec2::ZERO);
+        let hit = physics
+            .cast_shape(
+                Collider2d::circle(0.05),
+                PhysicsPose2d::new(Vec2::new(-2., 0.8), 0.),
+                Vec2::X * 4.,
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(hit.map(|h| h.entity), Some(actor));
+    };
+    app.add_systems(
+        nara_app::CoreStage::FixedUpdate,
+        (move |physics: Res<PhysicsWorld2d>, poses: Query<&Transform>, time: Res<FixedTime>| {
+            if time.tick() == 1 {
+                return;
+            }
+            assert_eq!(poses.get(actor).unwrap().xy(), Vec2::NEG_Y * 0.5);
+            inspect(&physics);
+        })
+        .after(Physics2dSet::DriveCharacters)
+        .before(Physics2dSet::SimulateBodies),
+    )
+    .unwrap();
+    app.step_fixed(DT).unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<CharacterPosture>(actor).unwrap().crouching = true;
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .network_backend_mut()
+        .unwrap()
+        .storage
+        .host_mut()
+        .unwrap()
+        .driver_mut()
+        .fail_step = true;
+    assert!(app.step_fixed(DT).is_err());
+    inspect(app.world().resource::<PhysicsWorld2d>());
 }

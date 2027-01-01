@@ -145,12 +145,6 @@ pub(super) fn update(
     );
 
     let remaining = round.remaining();
-    // A new round starts at full charge. Hot reload can change the next round's rules mid-flight.
-    let shield_capacity = state
-        .round
-        .filter(|last| last.sector == campaign.sector && !round.elapsed.is_zero())
-        .map_or(round.shields(), |last| last.shield_capacity)
-        .max(1);
     let readout = Readout {
         sector: campaign.sector,
         entering_sector: campaign.pending.is_some(),
@@ -169,7 +163,7 @@ pub(super) fn update(
         status: round.status(),
         cells: round.collected(),
         shields: round.shields(),
-        shield_capacity,
+        shield_capacity: round.shield_capacity(),
         seconds: remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
     };
     if state.round == Some(readout) {
@@ -243,7 +237,9 @@ pub(super) fn update(
     );
     set(
         "hud.shield_fraction",
-        UiValue::F64((f64::from(readout.shields) / f64::from(readout.shield_capacity)).min(1.0)),
+        UiValue::F64(
+            (f64::from(readout.shields) / f64::from(readout.shield_capacity.max(1))).min(1.0),
+        ),
     );
 }
 
@@ -252,6 +248,41 @@ mod tests {
     use nara::ui::core::layout::ViewportMetrics;
 
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn post_update_sees_new_capacity_even_when_restart_tick_was_skipped_by_hud()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{PilotInput, RunRules, route::STEP};
+        let mut app = crate::replay_probe::test_app()?;
+        app.init_resource::<Campaign>()?
+            .add_systems(nara::app::CoreStage::PostUpdate, update)?;
+        setup(app.world_mut()?, RenderTarget::PrimaryWindow).unwrap();
+        let shields = |world: &World| {
+            let id = world.resource::<HudState>().id();
+            let doc = world.non_send::<Ui>().document(id).unwrap();
+            let data = doc.data();
+            data.get(data.find_path("hud.shields").unwrap())
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        app.update_with_delta(STEP)?;
+        assert_eq!(shields(app.world()), "Shields  3/3");
+        let world = app.world_mut()?;
+        world
+            .query::<&mut RunRules>()
+            .single_mut(world)?
+            .shield_charges = 5;
+        app.update_with_delta(STEP)?;
+        assert_eq!(app.world().resource::<Round>().shield_capacity(), 3);
+        app.world_mut()?.resource_mut::<PilotInput>().restart = true;
+        app.update_with_delta(STEP * 2)?;
+        assert_eq!(app.world().resource::<Round>().elapsed, STEP);
+        assert_eq!(shields(app.world()), "Shields  5/5");
+        Ok(())
+    }
 
     #[test]
     fn mounted_hud_draws_both_meter_tracks_and_proportional_fills() {
