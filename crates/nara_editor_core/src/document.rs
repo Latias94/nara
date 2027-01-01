@@ -218,9 +218,9 @@ impl EditorSession {
         registry: EditorRegistry,
     ) -> Result<Vec<SceneDocumentError>, EditorError> {
         self.require_idle_for_edit()?;
-        let rebind = SceneSchemaRebind::new(
-            self.registry.catalog().components(),
-            registry.catalog().components(),
+        let rebind = SceneSchemaRebind::new_authoring_draft(
+            self.registry.draft_catalog().components(),
+            registry.draft_catalog().components(),
         )?;
         let mut scene = self.document.scene.clone();
         scene.validate()?;

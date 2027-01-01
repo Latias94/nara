@@ -18,25 +18,58 @@ use layout::{Layout, Node};
 
 type Assets = BTreeMap<String, SceneAssetRecord>;
 
+type Builtins = BTreeMap<ComponentTypeId, ComponentSchema>;
+
+#[derive(Clone, Copy)]
+pub(super) enum SchemaMode {
+    Strict,
+    AuthoringDraft,
+}
+
+impl SchemaMode {
+    pub(super) fn builtins(self) -> Result<&'static Builtins, ComponentCodecError> {
+        type Cache = std::sync::OnceLock<Result<Builtins, ComponentCodecError>>;
+        static STRICT: Cache = Cache::new();
+        static DRAFT: Cache = Cache::new();
+        let cache = match self {
+            Self::Strict => &STRICT,
+            Self::AuthoringDraft => &DRAFT,
+        };
+        cache
+            .get_or_init(|| {
+                Ok(builtin_component_schemas()?
+                    .into_iter()
+                    .map(|schema| {
+                        let schema = match self {
+                            Self::Strict => schema,
+                            Self::AuthoringDraft => super::draft::builtin(schema),
+                        };
+                        (schema.id().clone(), schema)
+                    })
+                    .collect())
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
 pub(super) struct Schemas<'a> {
-    builtin: &'static BTreeMap<ComponentTypeId, ComponentSchema>,
+    builtin: &'static Builtins,
     project: BTreeMap<&'a ComponentTypeId, &'a ComponentSchema>,
 }
 
 impl<'a> Schemas<'a> {
     pub(super) fn new(schemas: &'a [ComponentSchema]) -> Result<Self, SceneDocumentError> {
-        static BUILTIN: std::sync::OnceLock<
-            Result<BTreeMap<ComponentTypeId, ComponentSchema>, ComponentCodecError>,
-        > = std::sync::OnceLock::new();
-        let builtin = BUILTIN
-            .get_or_init(|| {
-                Ok(builtin_component_schemas()?
-                    .into_iter()
-                    .map(|s| (s.id().clone(), s))
-                    .collect())
-            })
-            .as_ref()
-            .map_err(|error| SceneDocumentError::BuiltinSchemas(error.clone()))?;
+        Self::with_mode(schemas, SchemaMode::Strict)
+    }
+
+    pub(super) fn with_mode(
+        schemas: &'a [ComponentSchema],
+        mode: SchemaMode,
+    ) -> Result<Self, SceneDocumentError> {
+        let builtin = mode
+            .builtins()
+            .map_err(SceneDocumentError::BuiltinSchemas)?;
         let mut project = BTreeMap::new();
         for schema in schemas {
             if builtin.contains_key(schema.id()) {

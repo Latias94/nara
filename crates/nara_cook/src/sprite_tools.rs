@@ -543,6 +543,13 @@ fn scan(
             continue;
         };
         let path = dir.join(&entry.name);
+        if entry.is_link {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sprite atlas source directory cannot contain links",
+            )
+            .into());
+        }
         if entry.is_dir {
             let mut child = handle
                 .as_ref()

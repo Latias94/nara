@@ -105,36 +105,6 @@ pub(crate) fn applicable(
     }
 }
 
-/// The inspector switches shape before it can offer the corresponding mesh picker.
-/// Keep field constraints and all other native validators in the preview projection.
-pub(crate) fn draft_catalog(
-    catalog: &nara_reflect::ComponentSchemaCatalog,
-) -> Result<Option<nara_reflect::ComponentSchemaCatalog>, nara_reflect::ComponentRegistryError> {
-    let Some(collider) = catalog.get(Collider3dSource::COMPONENT_ID) else {
-        return Ok(None);
-    };
-    if !collider.has_value_validator() {
-        return Ok(None);
-    }
-    let schemas = catalog.components().iter().cloned().map(|schema| {
-        if schema.id() != collider.id() {
-            return schema;
-        }
-        schema.with_value_validator(|_, value| {
-            if ColliderProduct::for_value(value.as_value()).is_some()
-                && matches!(
-                    value.as_value().get("mesh"),
-                    None | Some(ComponentValue::Null)
-                )
-            {
-                return Ok(());
-            }
-            Collider3dSource::decode_component(value).map(|_| ())
-        })
-    });
-    nara_reflect::ComponentSchemaCatalog::from_components(schemas).map(Some)
-}
-
 /// Companion writes belong to the same staged command, including prefab overrides.
 pub(crate) fn companions(
     current: &ComponentValue,
@@ -181,10 +151,11 @@ pub(crate) fn companions(
         }
         (ColliderSource::COMPONENT_ID, "radius")
             if *next == ComponentValue::Null
-                && ColliderSource::decode_component(current.into())?
-                    .half_extents
-                    .min_element()
-                    <= 0.0 =>
+                && current
+                    .get("half_extents")
+                    .map(|v| nara_core::Vec2::decode(v.into(), "half_extents"))
+                    .transpose()?
+                    .is_some_and(|v| v.min_element() <= 0.0) =>
         {
             writes.push((
                 "half_extents",
@@ -294,19 +265,7 @@ pub(crate) fn validate(
             ColliderSource::decode_component(value.into())?;
         }
         Collider3dSource::COMPONENT_ID => {
-            let c = Collider3dSource::decode_component(value.into())?;
-            if c.shape == "trimesh" {
-                for tri in c.indices.0.as_chunks::<3>().0 {
-                    let [a, b, d] = tri.map(|i| c.vertices[i as usize]);
-                    let area = (b - a).cross(d - a).length_squared();
-                    if !area.is_finite() || area <= 0. {
-                        return Err(ComponentCodecError::invalid_field(
-                            "indices",
-                            "non-degenerate triangles",
-                        ));
-                    }
-                }
-            }
+            Collider3dSource::decode_component(value.into())?;
         }
         _ => return nara_scene::components::validate_builtin_component(id.as_str(), value.into()),
     }

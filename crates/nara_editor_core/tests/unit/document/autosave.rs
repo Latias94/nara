@@ -24,6 +24,44 @@ fn add(session: &mut EditorSession) {
 }
 
 #[test]
+fn default_registry_round_trips_collider_drafts_through_save_and_autosave() {
+    use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue};
+    let project = setup();
+    let path = project.path().join(SCENE);
+    let mut scene = SceneDocument::read(&path).unwrap();
+    let id = EntityUuid::try_random().unwrap();
+    let mut row = SceneEntity::new(id, "Body");
+    let collider = ComponentTypeId::new("nara.Collider3dSource");
+    row.components.insert(
+        collider.clone(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([("shape", ComponentValue::from("mesh_bounds"))]),
+        ),
+    );
+    scene.entities.push(row);
+    fs::write(&path, scene.to_ron_authoring_draft_with(&[]).unwrap()).unwrap();
+    let mut session = open(project.path());
+    assert!(session.registry().editable(&collider).is_err());
+    session
+        .apply(EditorCommand::Rename {
+            entity: id,
+            name: "Renamed".into(),
+        })
+        .unwrap();
+    assert!(session.write_autosave().unwrap());
+    let mut reopened = open(project.path());
+    assert!(reopened.restore_autosave_recovery().unwrap());
+    assert_eq!(reopened.document().scene(), session.document().scene());
+    reopened.save().unwrap();
+    assert_eq!(
+        open(project.path()).document().scene(),
+        session.document().scene()
+    );
+    assert!(SceneDocument::read(path).is_err());
+}
+
+#[test]
 fn autosave_rejects_a_scene_outside_the_project_without_losing_its_binding() {
     let project = setup();
     let other = tempfile::tempdir().unwrap();

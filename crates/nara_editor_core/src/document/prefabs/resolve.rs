@@ -264,15 +264,16 @@ pub(in crate::document) fn expand_strict(
     prefabs: &Library,
     registry: &EditorRegistry,
 ) -> Result<Option<Arc<ExpandedScene>>, EditorError> {
-    let catalog = registry.catalog();
+    let catalog = registry.draft_catalog();
     let expanded =
         expand_resolving_for_asset(scene, self_asset, catalog, |asset| prefabs.get(&asset))?;
     // Sparse overrides are serialized as raw fields. Check the resulting components,
-    // including inherited companion fields, before accepting a persisted version.
+    // including inherited companion fields, against the authoring draft catalog before
+    // accepting a persisted version (cook-blocking collider drafts surface via CookDiagnostic).
     let document = expanded.as_ref().map_or(scene, |view| &view.document);
     for row in &document.entities {
         for (id, record) in &row.components {
-            if let Some(schema) = registry.schema(id)
+            if let Some(schema) = catalog.get(id.as_str())
                 && schema.has_value_validator()
                 && record.version() == schema.version()
                 && let Some(value) = record.value()

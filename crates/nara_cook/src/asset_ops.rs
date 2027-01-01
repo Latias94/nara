@@ -254,7 +254,8 @@ pub fn stage_asset_copy(
         let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
         let source = std::str::from_utf8(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut document = SceneDocument::parse(source).map_err(invalid)?;
+        let mut document =
+            SceneDocument::parse_authoring_draft_with(source, &[]).map_err(invalid)?;
         let id = nara_core::DocumentId::try_from_uuid(try_uuid_v7()?).map_err(io::Error::other)?;
         if id == document.id {
             return Err(AssetOpError::Conflict(
@@ -277,7 +278,7 @@ pub fn stage_asset_copy(
         tx.push(TxOp::WriteFile {
             rel_path: req.dst.clone(),
             bytes: document
-                .to_ron_for_path(&encode_path, &[])
+                .to_ron_authoring_draft_for_path(&encode_path, &[])
                 .map_err(invalid)?
                 .into_bytes(),
             overwrite: req.overwrite,
@@ -628,6 +629,58 @@ mod tests {
         );
         assert_eq!(copied.settings_ron(), "(srgb: false)");
     }
+    #[test]
+    fn copying_a_collider_draft_rotates_identity_and_keeps_cook_strict() {
+        use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue};
+        use nara_scene::authoring::{SceneComponent, SceneEntity};
+        let temp = fixture();
+        let root = temp.path();
+        for (suffix, importer) in [
+            ("scene.ron", nara_asset::SCENE_IMPORTER),
+            ("prefab.ron", nara_asset::PREFAB_IMPORTER),
+        ] {
+            let req = AssetCpRequest {
+                src: format!("assets/a/wip.{suffix}"),
+                dst: format!("assets/b/wip.{suffix}"),
+                overwrite: false,
+                dry_run: false,
+            };
+            let mut doc = SceneDocument::new(
+                nara_core::DocumentId::try_from_uuid(try_uuid_v7().unwrap()).unwrap(),
+            );
+            let mut row = SceneEntity::new(nara_core::EntityUuid::try_random().unwrap(), "Body");
+            row.components.insert(
+                ComponentTypeId::new("nara.Collider3dSource"),
+                SceneComponent::known(
+                    ComponentSchemaVersion::ONE,
+                    ComponentValue::map([("shape", ComponentValue::from("mesh_bounds"))]),
+                ),
+            );
+            doc.entities.push(row);
+            let src = root.join(&req.src);
+            fs::write(
+                &src,
+                doc.to_ron_authoring_draft_for_path(&src, &[]).unwrap(),
+            )
+            .unwrap();
+            let meta = AssetMeta::generated(fresh_id().unwrap(), importer).unwrap();
+            fs::write(root.join(format!("{}.meta", req.src)), meta.as_ron()).unwrap();
+            let copy = asset_cp(root, &req, &mut hook()).unwrap();
+            let original = SceneDocument::read_authoring_draft_with(&src, &[]).unwrap();
+            let copied =
+                SceneDocument::read_authoring_draft_with(root.join(&req.dst), &[]).unwrap();
+            assert_ne!(copy.asset_id.unwrap(), meta.id());
+            assert_ne!(copied.id, original.id);
+            assert_eq!(copied.entities, original.entities);
+            assert!(copied.to_ron().is_err());
+            #[cfg(feature = "delivery")]
+            assert!(
+                nara_scene::cook::cook_scene(&copied, &Default::default(), |_| Err("no prefab"))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn copy_rotates_scene_and_prefab_ids_and_guards_the_source() {
         let temp = fixture();

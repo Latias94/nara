@@ -109,7 +109,9 @@ fn open_child_with(
         Attributes: OBJ_DONT_REPARSE,
         ..OBJECT_ATTRIBUTES::default()
     };
-    let kind = if directory {
+    let kind = if disposition == FILE_OPEN {
+        0
+    } else if directory {
         FILE_DIRECTORY_FILE
     } else {
         FILE_NON_DIRECTORY_FILE
@@ -244,6 +246,7 @@ fn read_directory_records(
                 name: OsString::from_wide(&wide),
                 is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0
                     && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                is_link: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
             })?;
         }
         if next == 0 {

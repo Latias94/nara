@@ -205,7 +205,24 @@ impl SpatialMarker {
             })
         };
         let mut half = Vec3::splat(if light.is_some() { 0.28 } else { 0.5 });
-        let source = typed::<Collider3dSource>(entity)?;
+        let source = match typed::<Collider3dSource>(entity) {
+            Ok(source) => source,
+            Err(err) => {
+                let draft = collider_draft::<Collider3dSource>(entity).ok_or(err)?;
+                let half_extents = Vec3::splat(0.5);
+                return Ok(Self {
+                    bounds: Aabb3d::from_center_half_extents(Vec3::ZERO, half_extents)
+                        .expect("unit bounds"),
+                    collider: nara_editor_core::ColliderProduct::for_value(draft)
+                        .map(|_| ColliderOverlay3d::Box { half_extents }),
+                    sprite: false,
+                    camera,
+                    empty: false,
+                    suggests_3d_view,
+                    light,
+                });
+            }
+        };
         if let Some(c) = &source {
             let measured = match c.shape.as_str() {
                 "trimesh" | "convex_hull" => Some(Aabb3d::from_points(c.vertices.iter().copied())),

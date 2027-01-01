@@ -337,7 +337,8 @@ fn merge_components(
         }
         merge_fields(before, target, value).map_err(|()| conflict())?;
         if let Some(schema) = registry
-            .schema(component)
+            .draft_catalog()
+            .get(component.as_str())
             .filter(|schema| schema.version() == *version)
         {
             validate_component_value(schema, &*value)?;

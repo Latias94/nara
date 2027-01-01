@@ -355,6 +355,13 @@ impl PreviewScene {
     }
 }
 
+fn collider_draft<T: Schema>(entity: &SceneEntity) -> Option<&nara_reflect::ComponentValue> {
+    let id = nara_reflect::ComponentTypeId::new(T::COMPONENT_ID);
+    let record = entity.components.get(&id)?;
+    nara_scene::authoring::validate_collider_draft_component(record, &id).ok()?;
+    record.value()
+}
+
 pub(crate) fn typed<T: Schema>(entity: &SceneEntity) -> Result<Option<T>, PreviewError> {
     entity
         .typed::<T>()

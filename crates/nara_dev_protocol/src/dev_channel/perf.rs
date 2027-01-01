@@ -48,7 +48,7 @@ impl PerfSummaryV2 {
             p95: r.checks[0].observed,
             coverage: r.gpu_coverage_bps,
             verdict: r.verdict,
-            hitch: spec.classify_hitch(f).map(|h| h.primary),
+            hitch: r.hitches.last().map(|h| h.primary),
             dropped,
         })
     }
@@ -334,7 +334,7 @@ fn paused_and_step_retry_after_the_telemetry_lane_drains() {
 }
 
 #[test]
-fn summary_hitch_only_describes_the_latest_frame() {
+fn summary_hitch_reflects_rolling_capture_window() {
     let mut capture = PerfCapture::default();
     capture.frames.push(FrameSample {
         cpu_work_ns: Measurement::Measured(50_000_000),
@@ -345,7 +345,15 @@ fn summary_hitch_only_describes_the_latest_frame() {
         PerfSummaryV2::sample(&capture, false, 0).unwrap().hitch,
         Some(HitchClass::CpuWork)
     );
+    // A subsequent fast frame within the same rolling capture window keeps the
+    // hitch visible so slow frames between 200 ms publications are not dropped.
     capture.frames.push(FrameSample::default());
+    assert_eq!(
+        PerfSummaryV2::sample(&capture, false, 0).unwrap().hitch,
+        Some(HitchClass::CpuWork)
+    );
+    // Once the hitch ages out of the capture window, the summary clears it.
+    capture.frames.remove(0);
     assert_eq!(
         PerfSummaryV2::sample(&capture, false, 0).unwrap().hitch,
         None

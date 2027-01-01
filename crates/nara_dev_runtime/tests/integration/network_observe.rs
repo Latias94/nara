@@ -103,8 +103,9 @@ fn outer_world_publishes_perf_status_and_snapshot_without_requiring_rendering() 
     }
     #[cfg(all(feature = "render-data", feature = "asset"))]
     assert!(perf.data["residency"].is_object());
+    assert!(perf.data["health"].is_object());
     #[cfg(not(feature = "render-data"))]
-    assert_eq!(perf.data.as_object().unwrap().len(), 1);
+    assert_eq!(perf.data.as_object().unwrap().len(), 2);
     let Response::Observe(status) = query(&mut s, ObserveView::Status, Some(8), None) else {
         panic!()
     };

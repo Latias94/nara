@@ -246,6 +246,40 @@ fn prefab_drop_keeps_reference_and_inherits_scale_and_rotation_through_nested_ro
 }
 
 #[test]
+fn nested_prefab_drop_preserves_incomplete_collider_override() {
+    use nara_scene::{authoring::RawRon, components::Collider3dSource};
+    let mut session = session();
+    let before = session.document().scene().clone();
+    let asset = source("prefabs/Body.prefab.ron");
+    let base_id = "44444444-4444-4444-8444-444444444444".parse().unwrap();
+    let mut base = SceneDocument::new("55555555-5555-4555-8555-555555555555".parse().unwrap());
+    let mut root = SceneEntity::new(entity(10), "Body");
+    root.set(&Transform::from_scale(Vec3::splat(2.0))).unwrap();
+    root.set(&Collider3dSource::default()).unwrap();
+    base.entities.push(root);
+    let mut nested = SceneDocument::new("66666666-6666-4666-8666-666666666666".parse().unwrap());
+    let mut mount = SceneEntity::new(entity(12), "Nested");
+    let mut instance = PrefabInstance::new(base_id);
+    instance.overrides.insert(
+        "nara.Collider3dSource.shape".into(),
+        RawRon::from_ron(r#""mesh_bounds""#).unwrap(),
+    );
+    mount.prefab = Some(instance);
+    nested.entities.push(mount);
+    session
+        .set_prefabs([(base_id, base), (asset.id, nested)].into())
+        .unwrap();
+    let placement = ground_placement();
+    commit_asset_drop_3d(&mut session, entity(1), asset, placement).unwrap();
+    let root = &session.preview_scene().entities[0];
+    let transform = root.typed::<Transform>().unwrap().unwrap();
+    assert_eq!(transform.scale, Vec3::splat(2.0));
+    assert_eq!(transform.translation, placement.position());
+    assert!(root.typed::<Collider3dSource>().is_err());
+    check_one_undo_and_redo(&mut session, &before);
+}
+
+#[test]
 fn prefab_without_transform_receives_one_as_an_instance_component() {
     let mut session = session();
     let before = session.document().scene().clone();

@@ -705,6 +705,53 @@ fn model_sidecar_repair_reports_the_changed_source_or_sidecar() {
 }
 
 #[test]
+fn writing_a_saved_collider_draft_checks_the_baseline_and_allows_repairs() {
+    use nara_scene::components::Collider3dSource;
+    let directory = project();
+    let path = directory.path().join("assets/piece.prefab.ron");
+    let id = "01951a29-2e18-7000-9000-000000000001".parse().unwrap();
+    let mut source = document(1);
+    source.entities[0].components.insert(
+        ComponentTypeId::new("nara.Collider3dSource"),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([("shape", ComponentValue::from("mesh_bounds"))]),
+        ),
+    );
+    fs::write(
+        &path,
+        source.to_ron_authoring_draft_for_path(&path, &[]).unwrap(),
+    )
+    .unwrap();
+    sidecar(&path, id, "nara.prefab");
+    let catalog =
+        ComponentSchemaCatalog::from_components(builtin_component_schemas().unwrap()).unwrap();
+    let project = EditorProject::open(directory.path()).unwrap();
+    let mut draft = SceneDocument::read_authoring_draft_with(&path, &[]).unwrap();
+    let expected = BTreeMap::from([(id, draft.clone())]);
+    draft.entities[0].name = "Renamed".into();
+    project
+        .write_prefab_with_warning(id, &draft, &expected, &catalog)
+        .unwrap();
+    assert_eq!(
+        SceneDocument::read_authoring_draft_with(&path, &[]).unwrap(),
+        draft
+    );
+    let mut repaired = draft.clone();
+    repaired.entities[0]
+        .set(&Collider3dSource::default())
+        .unwrap();
+    assert!(matches!(
+        project.write_prefab(id, &repaired, &expected, &catalog),
+        Err(ProjectError::PrefabChanged(_))
+    ));
+    project
+        .write_prefab(id, &repaired, &BTreeMap::from([(id, draft)]), &catalog)
+        .unwrap();
+    assert_eq!(SceneDocument::read(&path).unwrap(), repaired);
+}
+
+#[test]
 fn publishing_a_prefab_never_overwrites_another_identity_at_its_old_path() {
     let directory = project();
     let path = directory.path().join("assets/piece.prefab.ron");

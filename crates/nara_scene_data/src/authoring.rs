@@ -1,6 +1,9 @@
 //! Compact RON source documents for scenes and prefabs.
 
 pub(crate) mod compact;
+mod draft;
+use compact::SchemaMode;
+pub use draft::{authoring_draft_catalog, validate_collider_draft_component};
 pub mod prefab;
 pub mod spatial_snapshot;
 mod wire;
@@ -136,10 +139,26 @@ impl SceneDocument {
         source: &str,
         schemas: &[ComponentSchema],
     ) -> Result<Self, SceneDocumentError> {
+        Self::parse_in_mode(source, schemas, SchemaMode::Strict)
+    }
+
+    /// Parses a work in progress, permitting incomplete collider geometry only.
+    pub fn parse_authoring_draft_with(
+        source: &str,
+        schemas: &[ComponentSchema],
+    ) -> Result<Self, SceneDocumentError> {
+        Self::parse_in_mode(source, schemas, SchemaMode::AuthoringDraft)
+    }
+
+    fn parse_in_mode(
+        source: &str,
+        schemas: &[ComponentSchema],
+        mode: SchemaMode,
+    ) -> Result<Self, SceneDocumentError> {
         if source.len() > MAX_SOURCE_DOCUMENT_BYTES {
             return Err(SceneDocumentError::DocumentTooLarge);
         }
-        let schemas = compact::Schemas::new(schemas)?;
+        let schemas = compact::Schemas::with_mode(schemas, mode)?;
         let document = wire::decode(source, &schemas)?;
         document.validate()?;
         Ok(document)
@@ -156,6 +175,15 @@ impl SceneDocument {
         schemas: &[ComponentSchema],
     ) -> Result<Self, SceneDocumentError> {
         Self::parse_with(&read_document_text(path.as_ref())?, schemas)
+    }
+
+    /// Reads a native source document with the authoring draft policy.
+    #[cfg(any(unix, windows))]
+    pub fn read_authoring_draft_with(
+        path: impl AsRef<Path>,
+        schemas: &[ComponentSchema],
+    ) -> Result<Self, SceneDocumentError> {
+        Self::parse_authoring_draft_with(&read_document_text(path.as_ref())?, schemas)
     }
 
     /// Parses a native document and hashes the exact bytes used for parsing.
@@ -176,7 +204,19 @@ impl SceneDocument {
 
     /// Produces canonical scene RON with known fields in schema declaration order.
     pub fn to_ron_with(&self, schemas: &[ComponentSchema]) -> Result<String, SceneDocumentError> {
-        self.encode(schemas, wire::DocumentKind::Scene)
+        self.encode(schemas, wire::DocumentKind::Scene, SchemaMode::Strict)
+    }
+
+    /// Encodes an authoring snapshot that may contain incomplete collider geometry.
+    pub fn to_ron_authoring_draft_with(
+        &self,
+        schemas: &[ComponentSchema],
+    ) -> Result<String, SceneDocumentError> {
+        self.encode(
+            schemas,
+            wire::DocumentKind::Scene,
+            SchemaMode::AuthoringDraft,
+        )
     }
 
     /// Atomically replaces a native file using built-in schemas.
@@ -205,6 +245,26 @@ impl SceneDocument {
         path: &Path,
         schemas: &[ComponentSchema],
     ) -> Result<String, SceneDocumentError> {
+        self.encode_for_path(path, schemas, SchemaMode::Strict)
+    }
+
+    /// Encodes an authoring draft using the native scene or prefab header and size limit.
+    #[cfg(any(unix, windows))]
+    pub fn to_ron_authoring_draft_for_path(
+        &self,
+        path: &Path,
+        schemas: &[ComponentSchema],
+    ) -> Result<String, SceneDocumentError> {
+        self.encode_for_path(path, schemas, SchemaMode::AuthoringDraft)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn encode_for_path(
+        &self,
+        path: &Path,
+        schemas: &[ComponentSchema],
+        mode: SchemaMode,
+    ) -> Result<String, SceneDocumentError> {
         let kind = if path.file_name().is_some_and(|name| {
             matches!(
                 nara_asset::classify_authoring_filename(&name.to_string_lossy()),
@@ -218,7 +278,7 @@ impl SceneDocument {
         } else {
             wire::DocumentKind::Scene
         };
-        let source = self.encode(schemas, kind)?;
+        let source = self.encode(schemas, kind, mode)?;
         check_document_size(source.len() as u64).map_err(|error| document_io(path, error))?;
         Ok(source)
     }
@@ -227,9 +287,10 @@ impl SceneDocument {
         &self,
         schemas: &[ComponentSchema],
         kind: wire::DocumentKind,
+        mode: SchemaMode,
     ) -> Result<String, SceneDocumentError> {
         self.validate()?;
-        wire::encode(self, &compact::Schemas::new(schemas)?, kind)
+        wire::encode(self, &compact::Schemas::with_mode(schemas, mode)?, kind)
     }
 
     /// Returns the bindings for valid animation owners in this document.
@@ -378,6 +439,17 @@ impl<'a> SceneSchemaRebind<'a> {
         Ok(Self {
             previous: compact::Schemas::new(previous)?,
             current: compact::Schemas::new(current)?,
+        })
+    }
+
+    /// Rebinds both sides of an editor schema refresh under the same draft policy.
+    pub fn new_authoring_draft(
+        previous: &'a [ComponentSchema],
+        current: &'a [ComponentSchema],
+    ) -> Result<Self, SceneDocumentError> {
+        Ok(Self {
+            previous: compact::Schemas::with_mode(previous, SchemaMode::AuthoringDraft)?,
+            current: compact::Schemas::with_mode(current, SchemaMode::AuthoringDraft)?,
         })
     }
 
@@ -706,6 +778,13 @@ impl SceneComponent {
     /// Decodes a known record already selected by the schema's component ID.
     pub fn typed<T: Schema>(&self) -> Result<T, SceneComponentError> {
         let schema = provider_schema::<T>()?;
+        Ok(T::decode_component(self.validated_value(&schema)?.into())?)
+    }
+
+    fn validated_value(
+        &self,
+        schema: &ComponentSchema,
+    ) -> Result<&ComponentValue, SceneComponentError> {
         let stored = self.version();
         if stored != schema.version() {
             return Err(SceneComponentError::VersionMismatch {
@@ -717,8 +796,8 @@ impl SceneComponent {
         let value = self.value().ok_or_else(|| SceneComponentError::Opaque {
             component: schema.id().clone(),
         })?;
-        nara_reflect::validate_component_value(&schema, value)?;
-        Ok(T::decode_component(value.into())?)
+        nara_reflect::validate_component_value(schema, value)?;
+        Ok(value)
     }
 }
 

@@ -51,14 +51,13 @@ impl PlayBaselineSnapshot {
         if !staged.apply(command.clone())? {
             return Ok(false);
         }
-        let schemas = staged.registry().catalog();
-        staged
-            .document()
-            .scene()
-            .to_ron_with(schemas.components())?;
-        CompactScene::new(staged.preview_scene(), schemas)
+        let saved = compact_capture_scene(&staged)?;
+        let normalized = CompactScene::new(&saved, staged.registry().catalog())
             .field(&sample.field)?
             .ok_or(CaptureError::MissingAuthoringField)?;
+        if normalized != sample.value {
+            return Err(CaptureError::RoundTripMismatch);
+        }
         Ok(authoring.apply(command)?)
     }
 
@@ -380,12 +379,12 @@ fn apply_capture(
 }
 
 fn compact_capture_scene(authoring: &EditorSession) -> Result<SceneDocument, CaptureError> {
-    let schemas = authoring.registry().catalog();
+    let schemas = authoring.registry().draft_catalog();
     let ron = authoring
         .document()
         .scene()
-        .to_ron_with(schemas.components())?;
-    let saved = SceneDocument::parse_with(&ron, schemas.components())?;
+        .to_ron_authoring_draft_with(schemas.components())?;
+    let saved = SceneDocument::parse_authoring_draft_with(&ron, schemas.components())?;
     if authoring.expanded_scene().is_some() {
         let projection = expand_prefabs_for_editor(&saved, schemas, |asset| {
             authoring

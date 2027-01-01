@@ -203,7 +203,8 @@ fn index_scene(record: &mut AuthoringDocRecord, scene: &SceneDocument, registry:
                 continue;
             };
             let Some(schema) = registry
-                .schema(id)
+                .draft_catalog()
+                .get(id.as_str())
                 .filter(|s| s.version() == component.version())
             else {
                 record.opaque = true;
@@ -255,7 +256,8 @@ fn index_text(
         .source_path
         .as_ref()
         .is_some_and(|path| matches!(AssetKind::of(path), AssetKind::Scene | AssetKind::Prefab))
-        && let Ok(scene) = SceneDocument::parse_with(text, registry.catalog().components())
+        && let Ok(scene) =
+            SceneDocument::parse_authoring_draft_with(text, registry.draft_catalog().components())
     {
         index_scene(record, &scene, registry);
     } else if record
@@ -354,6 +356,71 @@ mod tests {
     use crate::{EditorCommand, EditorDocument};
     use nara_scene::authoring::SceneAssetRecord;
     use std::fs;
+
+    #[test]
+    fn empty_registry_indexes_typed_asset_fields_alongside_collider_drafts() {
+        use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue};
+        use nara_scene::authoring::{SceneComponent, SceneEntity, SpriteSource};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("nara.toml"),
+            "[project]\nname = 'Graph'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("assets")).unwrap();
+        let path = root.join("assets/body.scene.ron");
+        let mut scene = SceneDocument::new("f2ccaa32-1010-7000-8000-000000000003".parse().unwrap());
+        let entity = "f2ccaa32-1010-7000-8000-000000000004".parse().unwrap();
+        let image = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let mut row = SceneEntity::new(entity, "Body");
+        row.set(&SpriteSource {
+            image: Some(nara_asset::AssetProductRef::primary(image)),
+            ..Default::default()
+        })
+        .unwrap();
+        let collider = ComponentTypeId::new("nara.Collider3dSource");
+        row.components.insert(
+            collider.clone(),
+            SceneComponent::known(
+                ComponentSchemaVersion::ONE,
+                ComponentValue::map([("shape", ComponentValue::from("mesh_bounds"))]),
+            ),
+        );
+        scene.entities.push(row);
+        fs::write(&path, scene.to_ron_authoring_draft_with(&[]).unwrap()).unwrap();
+        let project = EditorProject::open(root).unwrap();
+        let mut ws = DocumentWorkspace::new();
+        for overlay in [false, true] {
+            if overlay {
+                let registry = EditorRegistry::default();
+                assert!(registry.editable_draft(&collider).is_err());
+                let doc = ws
+                    .open_scene(EditorSession::new(
+                        EditorDocument::open(&path).unwrap(),
+                        registry,
+                    ))
+                    .unwrap();
+                ws.apply(
+                    doc,
+                    EditorCommand::Rename {
+                        entity,
+                        name: "New name".into(),
+                    },
+                )
+                .unwrap();
+            }
+            let graph = ws.authoring_references(&project).unwrap();
+            let edges = graph.direct_dependents(&AuthoringRefTarget::AssetId(image));
+            let edge = edges
+                .iter()
+                .find(|edge| edge.field_path == "nara.SpriteSource.image")
+                .unwrap();
+            assert_eq!(edge.kind, AuthoringRefKind::ExactStructured);
+            assert_eq!(edge.from_unsaved_overlay, overlay);
+            assert!(!graph.opaque_documents().contains(&edge.source));
+        }
+    }
 
     #[test]
     fn variant_mounts_and_unknown_overrides_are_indexed_conservatively() {

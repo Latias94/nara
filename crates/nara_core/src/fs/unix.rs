@@ -102,6 +102,7 @@ pub(super) fn visit_dir_entries(
         visit(SafeDirEntry {
             name: OsStr::from_bytes(name.to_bytes()).to_owned(),
             is_dir: kind == FileType::Directory,
+            is_link: kind == FileType::Symlink,
         })?;
     }
     Ok(())

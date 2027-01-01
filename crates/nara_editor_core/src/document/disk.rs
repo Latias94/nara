@@ -292,7 +292,11 @@ pub(super) fn read_scene(
     let digest = document_digest(&bytes);
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| disk_io(path, io::Error::new(io::ErrorKind::InvalidData, error)))?;
-    Ok((SceneDocument::parse_with(text, schemas)?, digest, identity))
+    Ok((
+        SceneDocument::parse_authoring_draft_with(text, schemas)?,
+        digest,
+        identity,
+    ))
 }
 
 pub(super) fn verify_version(
@@ -706,7 +710,7 @@ impl EditorSession {
         stage_document(
             &self.document.scene,
             path,
-            self.registry.catalog().components(),
+            self.registry.draft_catalog().components(),
         )
     }
 
@@ -828,7 +832,7 @@ fn stage_document(
     path: &Path,
     schemas: &[ComponentSchema],
 ) -> Result<StagedDocument, EditorError> {
-    let source = scene.to_ron_for_path(path, schemas)?;
+    let source = scene.to_ron_authoring_draft_for_path(path, schemas)?;
     if source.len() as u64 > DOCUMENT_BYTE_LIMIT {
         return Err(disk_io(path, io::ErrorKind::FileTooLarge.into()));
     }

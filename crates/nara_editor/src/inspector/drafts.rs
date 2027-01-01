@@ -506,8 +506,13 @@ fn inline_collider_text_drafts_save_cook_and_undo_as_a_batch() {
         }
         assert!(
             panel.apply_pending_drafts(&mut store, &mut ws),
-            "{shape} {:?}",
-            crate::panels::get_str(&store, "nara.inspector.notice")
+            "{shape} notice={:?} console={:?}",
+            crate::panels::get_str(&store, "nara.inspector.notice"),
+            ws.console
+                .entries()
+                .iter()
+                .map(|e| &e.message)
+                .collect::<Vec<_>>()
         );
         let saved = ws.save(0);
         assert!(

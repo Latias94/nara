@@ -120,7 +120,7 @@ impl EditorProject {
             Some((path, meta)) => (previous.clone(), path, meta),
             None => self.find_moved_document(source.root(), asset, kind)?,
         };
-        if SceneDocument::read(&path)?.id != document {
+        if SceneDocument::read_authoring_draft_with(&path, &[])?.id != document {
             return Err(ProjectError::DocumentChanged(document));
         }
         if relative != previous {

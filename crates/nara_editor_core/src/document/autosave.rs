@@ -87,7 +87,7 @@ impl AutosaveSnapshot {
             return Ok(false);
         }
         let scene = self.scene;
-        let body = scene.to_ron_with(self.schemas.components())?;
+        let body = scene.to_ron_authoring_draft_with(self.schemas.components())?;
         if body.len() as u64 > disk::DOCUMENT_BYTE_LIMIT {
             return Err(invalid("autosave exceeds the scene size limit").into());
         }
@@ -347,7 +347,7 @@ impl EditorSession {
             epoch,
             base_hash: self.document.baseline_hash.ok_or(EditorError::NoPath)?,
             scene: self.document.scene().clone(),
-            schemas: self.registry.catalog().clone(),
+            schemas: self.registry.draft_catalog().clone(),
         }))
     }
 
@@ -431,7 +431,10 @@ impl EditorSession {
         }
         // Recovery never publishes to the source, so do not create a save lock beside it.
         disk::verify_version(path, path, metadata.base_hash, None)?;
-        let mut scene = SceneDocument::parse_with(&body, self.registry.catalog().components())?;
+        let mut scene = SceneDocument::parse_authoring_draft_with(
+            &body,
+            self.registry.draft_catalog().components(),
+        )?;
         if metadata.document != self.document.scene.id || scene.id != metadata.document {
             return Err(EditorError::ReloadedDocumentId);
         }
@@ -446,7 +449,7 @@ impl EditorSession {
             })
         {
             additions = project
-                .load_prefabs(&scene, self.registry.catalog().components())
+                .load_prefabs(&scene, self.registry.draft_catalog().components())
                 .map_err(io::Error::other)?;
             additions.retain(|asset, _| !self.prefabs.contains_key(asset));
         }

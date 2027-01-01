@@ -54,7 +54,7 @@ impl DocumentWorkspace {
                     .ok_or_else(|| format!("missing prefab {asset}"))
             };
             let options = ExpandOptions::default().with_field_provenance(true);
-            let catalog = session.registry.catalog();
+            let catalog = session.registry.draft_catalog();
             let result = if scene.variant.is_some() {
                 let asset = session
                     .asset_id

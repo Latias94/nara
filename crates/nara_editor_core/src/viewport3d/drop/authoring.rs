@@ -182,7 +182,7 @@ fn inherited_transform(
 ) -> Result<Option<Transform>, AssetDropError3D> {
     let mut probe = SceneDocument::new(session.document().scene().id);
     probe.entities.push(instance.clone());
-    let expanded = expand_prefabs_for_editor(&probe, session.registry().catalog(), |id| {
+    let expanded = expand_prefabs_for_editor(&probe, session.registry().draft_catalog(), |id| {
         session
             .prefab_sources()
             .get(&id)

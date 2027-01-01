@@ -33,7 +33,7 @@ impl<'a> Destination<'a> {
         let override_owner = OverrideOwner::resolve(scene, owner);
         let mut context = OverrideContext {
             scope: OverrideScope::Document,
-            catalog: registry.catalog(),
+            catalog: registry.draft_catalog(),
             assets: &scene.assets,
         };
         let missing = || EditorError::MissingEntity(entity);

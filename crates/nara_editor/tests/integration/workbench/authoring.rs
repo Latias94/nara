@@ -1,4 +1,5 @@
 use super::*;
+use nara_reflect::Schema;
 use nara_scene::components::Collider3dSource;
 
 impl Workbench {
@@ -9,7 +10,7 @@ impl Workbench {
     }
 }
 
-fn disk_collider(path: &Path, id: EntityUuid, complete: bool) -> Collider3dSource {
+fn disk_collider(path: &Path, id: EntityUuid) -> Collider3dSource {
     let opened = EditorDocument::open(path).unwrap();
     let collider = opened
         .scene()
@@ -24,9 +25,29 @@ fn disk_collider(path: &Path, id: EntityUuid, complete: bool) -> Collider3dSourc
         EditorDocument::open(path.with_file_name("work-light.prefab.ron"))
             .map(|doc| doc.scene().clone())
     });
-    assert_eq!(collider.validate().is_ok(), complete, "{collider:?}");
-    assert_eq!(cooked.is_ok(), complete, "{cooked:?}");
+    assert!(collider.validate().is_ok(), "{collider:?}");
+    assert!(cooked.is_ok(), "{cooked:?}");
     collider
+}
+
+fn disk_collider_draft_shape(path: &Path, id: EntityUuid) -> String {
+    let opened = EditorDocument::open(path).unwrap();
+    let row = opened.scene().entities.iter().find(|e| e.id == id).unwrap();
+    assert!(row.typed::<Collider3dSource>().is_err());
+    let cooked = nara_scene::cook::cook_scene(opened.scene(), &Default::default(), |_| {
+        EditorDocument::open(path.with_file_name("work-light.prefab.ron"))
+            .map(|doc| doc.scene().clone())
+    });
+    assert!(cooked.is_err(), "{cooked:?}");
+    row.components
+        .get(&nara_reflect::ComponentTypeId::new(
+            Collider3dSource::COMPONENT_ID,
+        ))
+        .and_then(|record| record.value())
+        .and_then(|value| value.get("shape"))
+        .and_then(|value| value.as_str())
+        .unwrap()
+        .to_owned()
 }
 
 #[test]
@@ -72,7 +93,7 @@ fn mounted_collider_switches_save_and_cook_with_one_step_undo() {
             .path()
             .unwrap()
             .to_owned();
-        let original = disk_collider(&path, id, true);
+        let original = disk_collider(&path, id);
         assert!(ui.has_row("nara.Collider3dSource::half_extents"));
         for field in ["radius", "mesh", "heights", "heightfield_scale", "vertices"] {
             assert!(!ui.has_row(&format!("nara.Collider3dSource::{field}")));
@@ -81,7 +102,7 @@ fn mounted_collider_switches_save_and_cook_with_one_step_undo() {
         assert!(!ui.assign_mesh());
         assert!(ui.feedback().contains("available asset slot"));
         assert!(!ui.workspace().has_dirty_documents());
-        assert_eq!(disk_collider(&path, id, true), original);
+        assert_eq!(disk_collider(&path, id), original);
 
         ui.choose_shape("mesh_bounds");
         assert!(ui.has_row("nara.Collider3dSource::mesh"));
@@ -98,7 +119,7 @@ fn mounted_collider_switches_save_and_cook_with_one_step_undo() {
             ui.feedback()
                 .contains("Saved with cook-blocking errors (1)")
         );
-        assert_eq!(disk_collider(&path, id, false).shape, "mesh_bounds");
+        assert_eq!(disk_collider_draft_shape(&path, id), "mesh_bounds");
         ui.inspector_frame();
         ui.workspace().selected_asset = Some(VfsPath::new("work-light.prefab.ron").unwrap());
         assert!(!ui.assign_mesh());
@@ -109,20 +130,20 @@ fn mounted_collider_switches_save_and_cook_with_one_step_undo() {
         assert!(find_key(&ui.inspector, "cook-warning").is_err());
         ui.workspace().console.clear();
         ui.save_shortcut();
-        assert!(ui.feedback().contains("Saved to disk"));
+        assert!(ui.feedback().contains("Saved to disk"), "{}", ui.feedback());
         assert!(!ui.feedback().contains("cook-blocking"));
-        let paired = disk_collider(&path, id, true);
+        let paired = disk_collider(&path, id);
         assert!(!paired.mesh.unwrap().is_primary());
         ui.inspector_frame();
         ui.choose_shape("cuboid");
         ui.save_shortcut();
-        assert_eq!(disk_collider(&path, id, true), original);
+        assert_eq!(disk_collider(&path, id), original);
         assert!(ui.workspace().undo());
         ui.save_shortcut();
-        assert_eq!(disk_collider(&path, id, true), paired);
+        assert_eq!(disk_collider(&path, id), paired);
         assert!(ui.workspace().redo());
         ui.save_shortcut();
-        assert_eq!(disk_collider(&path, id, true), original);
+        assert_eq!(disk_collider(&path, id), original);
     })
     .unwrap();
 }

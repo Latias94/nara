@@ -621,8 +621,67 @@ fn pending_mesh_is_a_field_draft_only_and_can_be_cancelled() {
 }
 
 #[test]
-fn inherited_collider_drafts_cannot_be_saved_or_adopted_as_disk_baselines() {
-    use nara_editor_core::{DocumentWorkspace, EditorCommand};
+fn schema_refresh_preserves_live_undo_and_redo_collider_drafts() {
+    use nara_editor_core::EditorCommand;
+    use nara_reflect::Schema;
+    use nara_scene::components::Collider3dSource;
+    let component = ComponentTypeId::new(Collider3dSource::COMPONENT_ID);
+    let mut scene = document(37);
+    let mut row = SceneEntity::new(entity(1), "Body");
+    row.set(&Collider3dSource::default()).unwrap();
+    scene.entities.push(row);
+    let shape = |shape: &str| EditorCommand::SetField {
+        entities: vec![entity(1)],
+        component: component.clone(),
+        path: "shape".parse().unwrap(),
+        value: ComponentValue::from(shape),
+    };
+    let refreshed =
+        |project| EditorRegistry::new([Collider3dSource::type_schema().unwrap()], project).unwrap();
+    let mut tab = EditorSession::new(
+        EditorDocument::new(scene.clone()).unwrap(),
+        refreshed(Default::default()),
+    );
+    assert!(tab.apply(shape("mesh_bounds")).unwrap());
+    let draft = tab.document().scene().clone();
+    let project = ComponentSchemaCatalog::from_components([registry()
+        .schema(&component_id())
+        .unwrap()
+        .clone()])
+    .unwrap();
+    assert!(
+        tab.set_registry(refreshed(project.clone()))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(tab.document().scene(), &draft);
+    assert!(tab.apply(shape("sphere")).unwrap());
+    assert!(
+        tab.set_registry(refreshed(Default::default()))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(tab.undo().unwrap());
+    assert_eq!(tab.document().scene(), &draft);
+    assert!(tab.undo().unwrap());
+    assert_eq!(tab.document().scene(), &scene);
+    assert!(tab.set_registry(refreshed(project)).unwrap().is_empty());
+    assert!(tab.redo().unwrap());
+    assert_eq!(tab.document().scene(), &draft);
+    assert!(tab.redo().unwrap());
+    assert_eq!(
+        tab.document().scene().entities[0]
+            .typed::<Collider3dSource>()
+            .unwrap()
+            .unwrap()
+            .shape,
+        "sphere"
+    );
+}
+
+#[test]
+fn inherited_collider_drafts_save_with_cook_diagnostics_and_round_trip() {
+    use nara_editor_core::{DocumentWorkspace, EditorCommand, InspectorModel};
     use nara_reflect::Schema;
     use nara_scene::{authoring::prefab::PrefabVariant, components::Collider3dSource};
     let registry = EditorRegistry::new(
@@ -669,7 +728,6 @@ fn inherited_collider_drafts_cannot_be_saved_or_adopted_as_disk_baselines() {
         let mut tab = EditorSession::new(EditorDocument::new(scene).unwrap(), registry.clone());
         tab.set_prefabs(library).unwrap();
         tab.save_as(&path).unwrap();
-        let original = std::fs::read(&path).unwrap();
         let target = tab
             .preview_scene()
             .entities
@@ -684,8 +742,12 @@ fn inherited_collider_drafts_cannot_be_saved_or_adopted_as_disk_baselines() {
             value: ComponentValue::from("mesh_bounds"),
         };
         assert!(tab.apply(edit).unwrap());
-        assert!(tab.save().is_err(), "{kind}");
+        let diagnostics = InspectorModel::for_session_targets(&tab, &[target]).cook_diagnostics;
+        assert_eq!(diagnostics.len(), 1, "{kind}: {diagnostics:?}");
+        assert!(diagnostics[0].message.contains("mesh_bounds"), "{kind}");
+        tab.save().unwrap();
         let draft = tab.document().scene().clone();
+        let draft_bytes = std::fs::read(&path).unwrap();
         let mut ws = DocumentWorkspace::new();
         let id = if variant {
             ws.open_prefab(wrapper, tab)
@@ -693,12 +755,124 @@ fn inherited_collider_drafts_cannot_be_saved_or_adopted_as_disk_baselines() {
             ws.open_scene(tab)
         }
         .unwrap();
-        assert!(ws.save(id).is_err(), "{kind}");
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let provenance = ws
+            .query_prefab_provenance(&nara_dev_protocol::editor_ipc::QueryPrefabProvenanceWire {
+                document_id: id,
+                entity: Some(target),
+                component: Some(component.to_string()),
+                include_field_provenance: true,
+                cursor: 0,
+                limit: Some(16),
+                max_bytes: None,
+            })
+            .unwrap();
+        assert!(
+            provenance.entities[0].field_provenance[component.as_str()].fields["shape"]
+                .iter()
+                .any(|layer| layer.overridden),
+            "{kind}"
+        );
+        ws.save(id).unwrap();
         assert!(ws.undo(id).unwrap());
-        draft.write(&path).unwrap();
+        ws.save(id).unwrap();
+        std::fs::write(&path, &draft_bytes).unwrap();
+        ws.accept_disk_version(id).unwrap();
+        assert_eq!(ws.session(id).unwrap().document().scene(), &draft, "{kind}");
+    }
+}
+
+#[test]
+fn inherited_invalid_non_draft_overrides_cannot_be_adopted_as_disk_baselines() {
+    use nara_editor_core::{DocumentWorkspace, EditorCommand};
+    use nara_reflect::Schema;
+    use nara_scene::{
+        authoring::{RawRon, prefab::PrefabVariant},
+        components::SpotLight,
+    };
+    let registry = EditorRegistry::new(
+        nara_scene::authoring::builtin_component_schemas().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let base = AssetId::try_from_uuid(entity(44).as_uuid()).unwrap();
+    let wrapper = AssetId::try_from_uuid(entity(45).as_uuid()).unwrap();
+    let component = ComponentTypeId::new(SpotLight::COMPONENT_ID);
+    for kind in ["ordinary", "nested", "variant"] {
+        let temp = tempfile::tempdir().unwrap();
+        let variant = kind == "variant";
+        let path = temp.path().join(if variant {
+            "spot.prefab.ron"
+        } else {
+            "spot.scene.ron"
+        });
+        let mut template = document(34);
+        let mut root = SceneEntity::new(entity(14), "Spot");
+        root.set(&SpotLight {
+            inner_angle: 0.2,
+            outer_angle: 0.5,
+            ..SpotLight::default()
+        })
+        .unwrap();
+        template.entities.push(root);
+        let mut library = std::collections::BTreeMap::from([(base, template)]);
+        let mut scene = document(35);
+        if variant {
+            scene.variant = Some(PrefabVariant::new(base));
+        } else {
+            let mut mount = SceneEntity::new(entity(2), "Mount");
+            let asset = if kind == "nested" {
+                let mut nested = document(36);
+                nested.entities.push(SceneEntity::new(entity(15), "Parent"));
+                let mut child = SceneEntity::new(entity(16), "Nested");
+                child.parent = Some(entity(15));
+                child.prefab = Some(PrefabInstance::new(base));
+                nested.entities.push(child);
+                library.insert(wrapper, nested);
+                wrapper
+            } else {
+                base
+            };
+            mount.prefab = Some(PrefabInstance::new(asset));
+            scene.entities.push(mount);
+        }
+        let mut tab = EditorSession::new(EditorDocument::new(scene).unwrap(), registry.clone());
+        tab.set_prefabs(library).unwrap();
+        tab.save_as(&path).unwrap();
+        let target = tab
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.components.contains_key(&component))
+            .unwrap()
+            .id;
+        assert!(
+            tab.apply(EditorCommand::SetField {
+                entities: vec![target],
+                component: component.clone(),
+                path: "inner_angle".parse().unwrap(),
+                value: ComponentValue::f64(0.3).unwrap(),
+            })
+            .unwrap()
+        );
+        let mut corrupt = tab.document().scene().clone();
+        let overrides = if let Some(var) = corrupt.variant.as_mut() {
+            &mut var.overrides
+        } else {
+            &mut corrupt.entities[0].prefab.as_mut().unwrap().overrides
+        };
+        assert_eq!(overrides.len(), 1, "{kind}");
+        *overrides.values_mut().next().unwrap() = RawRon::from_ron("0.9").unwrap();
+        assert!(tab.undo().unwrap());
+        let mut ws = DocumentWorkspace::new();
+        let id = if variant {
+            ws.open_prefab(wrapper, tab)
+        } else {
+            ws.open_scene(tab)
+        }
+        .unwrap();
+        corrupt.write(&path).unwrap();
         assert!(ws.accept_disk_version(id).is_err(), "{kind}");
-        assert_ne!(ws.session(id).unwrap().document().scene(), &draft);
+        assert_ne!(ws.session(id).unwrap().document().scene(), &corrupt);
     }
 }
 

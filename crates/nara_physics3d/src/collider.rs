@@ -420,21 +420,10 @@ fn positive_vector(value: Vec3) -> bool {
 
 #[cfg(feature = "rapier")]
 fn trimesh(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<SharedShape, PhysicsError3d> {
-    if indices.is_empty()
-        || u32::try_from(indices.len()).is_err()
-        || vertices.iter().any(|vertex| !vertex.is_finite())
+    if u32::try_from(indices.len()).is_err()
+        || !nara_scene::components::Collider3dSource::valid_trimesh(vertices, indices)
     {
         return Err(PhysicsError3d::InvalidCollider);
-    }
-    for &[a, b, c] in indices {
-        let [Some(a), Some(b), Some(c)] =
-            [a, b, c].map(|index| vertices.get(index as usize).copied())
-        else {
-            return Err(PhysicsError3d::InvalidCollider);
-        };
-        if !positive_finite((b - a).cross(c - a).length_squared()) {
-            return Err(PhysicsError3d::InvalidCollider);
-        }
     }
     let vertices = vertices.iter().copied().map(native_vector).collect();
     SharedShape::trimesh_with_flags(vertices, indices.to_vec(), TriMeshFlags::FIX_INTERNAL_EDGES)

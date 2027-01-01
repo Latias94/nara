@@ -103,10 +103,11 @@ pub fn extract_public_rust_items(source: &str) -> Result<Vec<String>, String> {
 }
 
 const PROFILES: &[(&str, &[&str])] = &[
-    ("headless", &["runtime-core"]),
+    ("headless", &["runtime-profile"]),
     (
         "2d",
         &[
+            "runtime-profile",
             "physics-2d",
             "render-2d",
             "camera-rig-2d",
@@ -118,6 +119,7 @@ const PROFILES: &[(&str, &[&str])] = &[
     (
         "3d",
         &[
+            "runtime-profile",
             "physics-3d",
             "render-3d",
             "camera-rig-3d",

@@ -61,7 +61,11 @@ impl SceneRow {
             orientations: typed(entity)?,
             tileset: None,
             sprite,
-            collider: typed::<ColliderSource>(entity)?,
+            collider: match typed::<ColliderSource>(entity) {
+                Ok(collider) => collider,
+                Err(_) if collider_draft::<ColliderSource>(entity).is_some() => None,
+                Err(error) => return Err(error),
+            },
             geometry: typed(entity)?,
             clip_mask: typed(entity)?,
             canvas_group: typed(entity)?,

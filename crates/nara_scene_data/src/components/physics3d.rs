@@ -145,6 +145,22 @@ impl Collider3dSource {
         self.mesh.filter(|_| self.shape == "convex_hull_set")
     }
 
+    /// Shared admission for inline source geometry and native physics triangle meshes.
+    #[must_use]
+    pub fn valid_trimesh(vertices: &[Vec3], triangles: &[[u32; 3]]) -> bool {
+        !triangles.is_empty()
+            && vertices.iter().all(|vertex| vertex.is_finite())
+            && triangles.iter().all(|triangle| {
+                let [Some(a), Some(b), Some(c)] =
+                    triangle.map(|index| vertices.get(index as usize).copied())
+                else {
+                    return false;
+                };
+                let area_squared = (b - a).cross(c - a).length_squared();
+                area_squared.is_finite() && area_squared > 0.0
+            })
+    }
+
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
         let valid = match self.shape.as_str() {
             "cuboid" => positive_vector(self.half_extents),
@@ -157,14 +173,8 @@ impl Collider3dSource {
             }
             "convex_hull" => spans_volume(&self.vertices),
             "trimesh" => {
-                !self.indices.0.is_empty()
-                    && self.indices.0.len().is_multiple_of(3)
-                    && self.vertices.iter().all(|vertex| vertex.is_finite())
-                    && self
-                        .indices
-                        .0
-                        .iter()
-                        .all(|&index| (index as usize) < self.vertices.len())
+                let (triangles, remainder) = self.indices.0.as_chunks::<3>();
+                remainder.is_empty() && Self::valid_trimesh(&self.vertices, triangles)
             }
             "heightfield" => {
                 self.heightfield_rows >= 2

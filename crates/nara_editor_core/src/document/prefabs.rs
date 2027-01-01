@@ -460,7 +460,7 @@ pub(super) fn visit_override_assets(
     registry: &EditorRegistry,
     mut visit: impl FnMut(&str, nara_asset::AssetRef),
 ) -> bool {
-    let catalog = registry.catalog();
+    let catalog = registry.draft_catalog();
     let mut complete = true;
     let overrides = authored_rows(scene)
         .filter_map(|row| row.prefab.as_ref().map(|p| &p.overrides))

@@ -81,6 +81,7 @@ pub struct SafeDir {
 pub struct SafeDirEntry {
     pub name: OsString,
     pub is_dir: bool,
+    pub is_link: bool,
 }
 
 impl SafeDir {

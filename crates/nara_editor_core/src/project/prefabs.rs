@@ -107,6 +107,8 @@ impl EditorProject {
         let journal = crate::document::journal::Journal::for_project(self)?;
         journal.require_clean()?;
         let index = self.scan(AssetScanMode::ReadOnly)?;
+        let catalog =
+            &nara_scene::authoring::authoring_draft_catalog(catalog).map_err(EditorError::from)?;
         let schemas = catalog.components();
         let path = self.prefab_path(&index, id)?;
         if !expected.contains_key(&id) {
@@ -143,7 +145,9 @@ impl EditorProject {
                 .get(&asset)
                 .filter(|(_, is_prefab, _)| *is_prefab)
                 .ok_or(ProjectError::MissingPrefab(asset))?;
-            if current.to_ron_with(schemas)? != document.to_ron_with(schemas)? {
+            if current.to_ron_authoring_draft_with(schemas)?
+                != document.to_ron_authoring_draft_with(schemas)?
+            {
                 return Err(ProjectError::PrefabChanged(asset));
             }
         }

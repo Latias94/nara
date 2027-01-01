@@ -793,6 +793,99 @@ fn model_reload_preserves_instances_and_reports_invalid_sources_without_losing_t
 }
 
 #[test]
+fn full_and_incremental_preview_only_fall_back_for_valid_collider_drafts() {
+    use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue, SchemaValue};
+    use nara_scene::authoring::SceneComponent;
+    let id = entity_id(1);
+    let assets = PreviewAssets::default();
+    let mut scene = PreviewScene::new().unwrap();
+    let original = document(vec![SceneEntity::new(id, "Body")]);
+    let changes = SceneChangeSet {
+        updated: vec![id],
+        ..Default::default()
+    };
+    let mesh = || ComponentValue::from("mesh_bounds");
+    let bad = ComponentValue::Bool(false);
+    let negative = ComponentValue::f64(-1.).unwrap();
+    let product = AssetProductRef::primary(asset_id(1)).encode().unwrap();
+    let two = ColliderSource::COMPONENT_ID;
+    let three = Collider3dSource::COMPONENT_ID;
+    for (component, version, value, accepted) in [
+        (
+            two,
+            1,
+            ComponentValue::map([("radius", bad.clone())]),
+            false,
+        ),
+        (
+            two,
+            2,
+            ComponentValue::map([("radius", negative.clone())]),
+            false,
+        ),
+        (three, 2, ComponentValue::map([("shape", mesh())]), false),
+        (
+            three,
+            1,
+            ComponentValue::map([("shape", mesh()), ("radius", negative.clone())]),
+            false,
+        ),
+        (
+            three,
+            1,
+            ComponentValue::map([("shape", mesh()), ("vertices", bad)]),
+            false,
+        ),
+        (
+            three,
+            1,
+            ComponentValue::map([("shape", ComponentValue::from("unknown"))]),
+            false,
+        ),
+        (
+            three,
+            1,
+            ComponentValue::map([
+                ("shape", ComponentValue::from("trimesh")),
+                ("mesh", product),
+            ]),
+            false,
+        ),
+        (two, 1, ComponentValue::map([("radius", negative)]), true),
+        (three, 1, ComponentValue::map([("shape", mesh())]), true),
+        (
+            three,
+            1,
+            ComponentValue::map([("shape", ComponentValue::from("trimesh"))]),
+            true,
+        ),
+    ] {
+        let mut doc = original.clone();
+        doc.entities[0].components.insert(
+            ComponentTypeId::new(component),
+            SceneComponent::known(ComponentSchemaVersion(version), value),
+        );
+        for incremental in [false, true] {
+            scene.install_document(&original, Some(&assets)).unwrap();
+            let result = if incremental {
+                scene.install_changes(&doc, &assets, &changes)
+            } else {
+                scene.install_document(&doc, Some(&assets))
+            };
+            if accepted {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(PreviewError::Component { .. })),
+                    "{doc:?} {result:?}"
+                );
+                assert_eq!(scene.document.as_ref(), Some(&original));
+            }
+        }
+    }
+}
+
+#[test]
 fn failed_proxy_install_preserves_previous_world_and_assets() {
     use nara_asset::{AssetEvents, AssetStates};
     use nara_render_3d::Mesh3d;

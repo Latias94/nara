@@ -6,10 +6,28 @@ use nara_reflect::{
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Owns the engine and last successfully discovered project schemas.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct EditorRegistry {
     catalog: Arc<ComponentSchemaCatalog>,
     drafts: Arc<ComponentSchemaCatalog>,
+}
+
+impl Default for EditorRegistry {
+    fn default() -> Self {
+        static BUILTINS: std::sync::LazyLock<Arc<ComponentSchemaCatalog>> =
+            std::sync::LazyLock::new(|| {
+                Arc::new(
+                    nara_scene::authoring::authoring_draft_catalog(
+                        &ComponentSchemaCatalog::default(),
+                    )
+                    .expect("native scene schemas form a valid catalog"),
+                )
+            });
+        Self {
+            catalog: Arc::default(),
+            drafts: Arc::clone(&BUILTINS),
+        }
+    }
 }
 
 impl EditorRegistry {
@@ -56,12 +74,12 @@ impl EditorRegistry {
         let catalog = Arc::new(ComponentSchemaCatalog::from_components(
             schemas.into_values(),
         )?);
-        let drafts = crate::collider::draft_catalog(&catalog)?
-            .map_or_else(|| Arc::clone(&catalog), Arc::new);
+        let drafts = Arc::new(nara_scene::authoring::authoring_draft_catalog(&catalog)?);
         Ok(Self { catalog, drafts })
     }
 
-    /// Only field editing and prefab preview may see incomplete geometry.
+    /// Authoring field editing, prefab preview, and WIP scene saves may see incomplete collider
+    /// geometry; cook diagnostics and scene cooking remain strict against `catalog`.
     pub(crate) fn draft_catalog(&self) -> &ComponentSchemaCatalog {
         &self.drafts
     }
@@ -87,6 +105,8 @@ impl EditorRegistry {
         &self,
         id: &ComponentTypeId,
     ) -> Result<&ComponentSchema, EditorError> {
+        // Document readers can see every built-in, even in an empty or partial registry.
+        self.editable(id)?;
         editable_schema(&self.drafts, id)
     }
 }

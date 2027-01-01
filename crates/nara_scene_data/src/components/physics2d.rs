@@ -26,7 +26,18 @@ pub struct ColliderSource {
 
 impl ColliderSource {
     fn validate(&self) -> Result<(), ComponentCodecError> {
-        ColliderShapeSource::from(*self).validate()
+        match self.radius {
+            Some(radius) if !(radius.is_finite() && radius > 0.0) => Err(
+                ComponentCodecError::invalid_field("radius", "a positive finite radius"),
+            ),
+            None if !(self.half_extents.is_finite() && self.half_extents.min_element() > 0.0) => {
+                Err(ComponentCodecError::invalid_field(
+                    "half_extents",
+                    "positive finite half extents",
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 }
 impl ColliderGeometrySource {

@@ -86,6 +86,46 @@ fn local() -> (PlayBaselineSnapshot, EditorSession, LiveFieldSample) {
 }
 
 #[test]
+fn single_and_batch_capture_preserve_an_unrelated_collider_draft() {
+    use nara_scene::components::Collider3dSource;
+    let mut authored = scene();
+    let pilot = row();
+    let sample = sample(pilot.id, 12.0);
+    let mut body = SceneEntity::new(
+        "e66193e0-2e80-4a44-934a-08330b93cb76".parse().unwrap(),
+        "Body",
+    );
+    let id = body.id;
+    body.set(&Collider3dSource::default()).unwrap();
+    authored.entities.extend([pilot, body]);
+    let baseline = PlayBaselineSnapshot::for_instance(authored.clone(), 37, LiveSceneInstanceId(2));
+    let mut editor = EditorSession::new(EditorDocument::new(authored).unwrap(), registry());
+    editor
+        .apply(EditorCommand::SetField {
+            entities: vec![id],
+            component: ComponentTypeId::new(Collider3dSource::COMPONENT_ID),
+            path: "shape".parse().unwrap(),
+            value: ComponentValue::from("mesh_bounds"),
+        })
+        .unwrap();
+    let draft = editor.document().scene().clone();
+    assert!(draft.to_ron().is_err());
+    assert!(
+        baseline
+            .capture_live_value(&mut editor, &sample, CaptureResolution::default())
+            .unwrap()
+    );
+    assert!(editor.undo().unwrap());
+    assert_eq!(editor.document().scene(), &draft);
+    let report = baseline
+        .capture_live_batch(&mut editor, &[sample], BatchCapturePolicy::default())
+        .unwrap();
+    assert_eq!(report.captured_count, 1);
+    assert!(editor.undo().unwrap());
+    assert_eq!(editor.document().scene(), &draft);
+}
+
+#[test]
 fn batch_captures_multiple_fields_components_and_entities_in_one_undo() {
     let (baseline, mut authoring, samples) = multiple_fields();
     let before = authoring.document().scene().clone();
