@@ -4,12 +4,22 @@ use std::{
     rc::Rc,
     sync::{
         Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
     },
 };
 const CHUNK: usize = 128;
-const CAPACITY: usize = 131072;
+const SLAB_COUNT: usize = 3;
+const CAPACITY: usize = 65_536;
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static NEXT_THREAD: AtomicU32 = AtomicU32::new(1);
+fn next_thread_id() -> u32 {
+    loop {
+        let id = NEXT_THREAD.fetch_add(1, Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 #[derive(Clone, Copy, Default)]
 struct Chunk {
     recorder: u64,
@@ -19,8 +29,8 @@ struct Chunk {
 }
 thread_local! {
     static WRITERS: RefCell<[Chunk; 4]> = Default::default();
-    static THREAD:u32=NEXT.fetch_add(1,Relaxed) as u32;
-    static PARENTS:RefCell<Vec<(u64, u32)>>=const{RefCell::new(Vec::new())};
+    static THREAD: u32 = next_thread_id();
+    static PARENTS: RefCell<Vec<(u64, u32)>> = const { RefCell::new(Vec::new()) };
 }
 #[cfg_attr(
     feature = "serde",
@@ -122,7 +132,7 @@ impl Slab {
 }
 #[derive(Debug)]
 pub struct SpanRecorder {
-    slabs: [Slab; 2],
+    slabs: [Slab; SLAB_COUNT],
     active: RwLock<usize>,
     draining: Mutex<()>,
     id: u64,
@@ -140,6 +150,9 @@ impl Default for SpanRecorder {
     }
 }
 impl SpanRecorder {
+    pub const fn slab_capacity(&self) -> usize {
+        CAPACITY
+    }
     pub fn pool_bytes(&self) -> usize {
         self.slabs
             .iter()
@@ -204,7 +217,7 @@ impl SpanRecorder {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
         // Snapshot reservations under the same lock that pins writers. Prefer
-        // an empty slab for new work while the previous one is being consumed.
+        // an empty slab for new work while prior slabs are being consumed.
         let snapshots = {
             let mut active = self.active.write().unwrap();
             let snapshots = self.slabs.each_ref().map(|slab| {
@@ -213,18 +226,21 @@ impl SpanRecorder {
                 let idle = started == slab.finished.load(Acquire);
                 (end, idle.then_some(started))
             });
-            let spare = 1 - *active;
-            if snapshots[spare].0 == 0 {
-                *active = spare;
+            if let Some(empty) = (1..SLAB_COUNT)
+                .map(|offset| (*active + offset) % SLAB_COUNT)
+                .find(|&i| snapshots[i].0 == 0)
+            {
+                *active = empty;
             }
             snapshots
         };
         for (slab, (end, _)) in self.slabs.iter().zip(snapshots) {
             slab.collect(end, &mut consume);
         }
-        // A pinned slab may span many frames. Reclaim its idle neighbor even
-        // if rotation was impossible. Never call user code under this lock.
-        let _active = self.active.write().unwrap();
+        // A pinned slab may span many frames. Reclaim every idle neighbor and
+        // immediately rotate away from a non-empty active slab if an empty slab
+        // became available. Never call user code under this lock.
+        let mut active = self.active.write().unwrap();
         for (slab, (end, idle_at)) in self.slabs.iter().zip(snapshots) {
             if end != 0 && idle_at == Some(slab.started.load(Relaxed)) {
                 slab.generation.store(NEXT.fetch_add(1, Relaxed), Release);
@@ -232,6 +248,13 @@ impl SpanRecorder {
                 slab.started.store(0, Relaxed);
                 slab.finished.store(0, Relaxed);
             }
+        }
+        if self.slabs[*active].next.load(Relaxed) != 0
+            && let Some(empty) = (1..SLAB_COUNT)
+                .map(|offset| (*active + offset) % SLAB_COUNT)
+                .find(|&i| self.slabs[i].next.load(Relaxed) == 0)
+        {
+            *active = empty;
         }
     }
 }
@@ -273,7 +296,8 @@ impl SpanGuard<'_> {
 impl Drop for SpanGuard<'_> {
     fn drop(&mut self) {
         let r = self.record;
-        PARENTS.with_borrow_mut(|stack| {
+        let _ = PARENTS.try_with(|stack| {
+            let mut stack = stack.borrow_mut();
             if let Some(i) = stack
                 .iter()
                 .rposition(|&entry| entry == (self.generation, r.span_id))

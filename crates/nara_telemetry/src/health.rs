@@ -307,11 +307,15 @@ impl<W: Eq, L: Copy + Eq> PressureCursor<W, L> {
         let mut state = lock();
         let old = state.as_ref().filter(|s| s.world == world);
         // An overlapping observation may already have committed a newer cursor.
-        if state.as_ref().is_some_and(|s| s.revision != revision)
-            && let Some(newer) = old
-            && newer.serial >= serial
+        if let Some(current) = state.as_ref()
+            && current.revision != revision
         {
-            return newer.level;
+            if current.world != world {
+                return current.level;
+            }
+            if current.serial >= serial {
+                return current.level;
+            }
         }
         let level = if serial != last && event.is_some() {
             event

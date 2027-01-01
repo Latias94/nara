@@ -687,4 +687,11 @@ fn stop_without_asset_source_is_consumed_once() {
     );
     assert_eq!(playback.state(), PlaybackState::Stopped);
     assert!(playback.request.is_none());
+    // Tick 2 with assets still None must keep Stopped rather than bouncing to WaitingForClip.
+    assert!(
+        playback
+            .resolve_asset(clip, None, &mut mixer, &AudioBusId::SFX)
+            .is_none()
+    );
+    assert_eq!(playback.state(), PlaybackState::Stopped);
 }

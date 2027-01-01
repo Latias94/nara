@@ -217,7 +217,7 @@ impl Effect for RingDelay {
             self.damped_tap =
                 super::flush_frame(self.damped_tap + (delayed - self.damped_tap) * damping_step);
             let feedback_tap = delayed * (1.0 - damping) + self.damped_tap * damping;
-            self.buffer[cursor] = sanitize_frame(dry + feedback_tap * feedback);
+            self.buffer[cursor] = super::flush_frame(sanitize_frame(dry + feedback_tap * feedback));
             self.cursor = if cursor + 1 == capacity {
                 0
             } else {

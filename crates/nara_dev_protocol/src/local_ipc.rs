@@ -8,10 +8,12 @@ use std::{
 /// Shared bounded I/O chunk size for framed local IPC transports (`dev_channel` & `editor_ipc`).
 pub(crate) const IO_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Best-effort safe overwrite. Keep the cleared buffer observable before release.
+/// Volatile overwrite that resists dead-store elimination before buffer release.
 pub fn zeroize_bytes(bytes: &mut [u8]) {
-    bytes.fill(0);
-    std::hint::black_box(bytes);
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, uniquely borrowed, aligned pointer to a live `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
     compiler_fence(Ordering::SeqCst);
 }
 

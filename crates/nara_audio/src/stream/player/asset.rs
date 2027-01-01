@@ -17,7 +17,7 @@ impl AudioStreamPlayback {
             if self.request == Some(Request::Stop) {
                 self.request = None;
                 self.reset(PlaybackState::Stopped);
-            } else {
+            } else if self.state != PlaybackState::Stopped || self.request == Some(Request::Play) {
                 self.begin_candidate(PlaybackState::WaitingForClip);
             }
             return None;

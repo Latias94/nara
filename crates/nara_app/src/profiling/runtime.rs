@@ -147,9 +147,7 @@ impl RuntimeTelemetry {
             self.history[i].gpu_ns = next;
         }
     }
-    /// A device retires only after all its owners exit. MAX closes the session.
-    pub fn retire_gpu_through(&mut self, session: u64, epoch: u64) {
-        self.gpu_epochs.retire((session, epoch));
+    fn expire_retired_gpu(&mut self) {
         self.evicted_through
             .retain(|&k, _| !self.gpu_epochs.retired(k));
         for i in 0..self.submissions.len() {
@@ -163,6 +161,16 @@ impl RuntimeTelemetry {
                 self.credit_gpu(key, state);
             }
         }
+    }
+    /// Retires a single GPU device epoch after all of its owners exit.
+    pub fn retire_gpu_through(&mut self, session: u64, epoch: u64) {
+        self.gpu_epochs.retire((session, epoch));
+        self.expire_retired_gpu();
+    }
+    /// Closes an entire session epoch, expiring every pending or late GPU submission in it.
+    pub fn retire_gpu_session(&mut self, session: u64) {
+        self.gpu_epochs.retire_session(session);
+        self.expire_retired_gpu();
     }
     /// Admit a report once. Keep the public ticket history independent of frame totals.
     pub fn register_gpu(&mut self, owner: u64, key: FrameKey, ticket: SubmissionTicket) -> bool {
@@ -311,7 +319,7 @@ impl RuntimeTelemetry {
         if let Some(old) = t.frame
             && old.session_epoch < epoch
         {
-            t.retire_gpu_through(old.session_epoch, u64::MAX);
+            t.retire_gpu_session(old.session_epoch);
         }
         t.frame = Some(key);
         t.steps.clear();
@@ -621,7 +629,7 @@ mod regression {
     fn gpu_less_closed_session_rejects_its_first_late_ticket() {
         let mut t = RuntimeTelemetry::default();
         t.history.push_back(FrameSample::default());
-        t.retire_gpu_through(0, u64::MAX);
+        t.retire_gpu_session(0);
         assert!(!t.register_gpu(
             1,
             FrameKey::default(),
@@ -787,7 +795,7 @@ mod regression {
         world.init_resource::<RuntimeTelemetry>();
         RuntimeTelemetry::open(&mut world);
         let pool = world.resource::<RuntimeTelemetry>().pool.clone();
-        for _ in 0..131075 {
+        for _ in 0..pool.slab_capacity() + 3 {
             drop(pool.begin(Default::default(), || 1));
         }
         RuntimeTelemetry::finish(&mut world, Instant::now());

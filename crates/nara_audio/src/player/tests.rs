@@ -610,7 +610,7 @@ fn idle_and_finished_players_skip_zone_scans_and_send_updates() {
         direct: true,
     };
     let scans = Cell::new(0);
-    let settings = |mixer: &AudioMixer| {
+    let settings = |mixer: &AudioMixer, _started: bool| {
         let zone = std::iter::once((&zone, &pose, &InheritedVisibility::VISIBLE))
             .inspect(|_| scans.set(scans.get() + 1));
         let mut zones = Vec::new();

@@ -186,12 +186,13 @@ impl AudioPlayerUpdate<'_, '_> {
             let velocity = velocity.or(estimated.as_ref());
             // Transient voices need the room impulse at onset. Their route changes
             // still pass through the renderer's ten millisecond ramp.
-            let reset = playback.transport.is_none() || !self.blends.contains_key(&entity);
+            let has_blend = self.blends.contains_key(&entity);
             let delta = match player.clock_mode {
                 Gameplay => gameplay_delta,
                 Realtime => realtime_delta,
             };
-            let settings = |mixer: &AudioMixer| {
+            let settings = |mixer: &AudioMixer, started: bool| {
+                let reset = started || !has_blend;
                 let attenuation = attenuation.copied().unwrap_or_default();
                 let spatial = if let Some(spatial_3d) = spatial_3d {
                     SpatialMix::spatial_3d(

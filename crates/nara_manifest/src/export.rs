@@ -114,7 +114,12 @@ fn canonical_target(id: &TargetProfileId) -> Result<&'static str, ManifestError>
 }
 
 pub(super) fn validate_features(features: &[String]) -> Result<(), ManifestError> {
-    if features.iter().any(|feature| feature.trim().is_empty()) {
+    if features.iter().any(|feature| {
+        feature.is_empty()
+            || feature
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch == ',' || ch.is_control())
+    }) {
         return Err(ManifestError::EmptyFeature);
     }
     Ok(())

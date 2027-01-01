@@ -286,7 +286,13 @@ impl SampleWindow for NativeWindow {
         let (requests, read_requests) = command_writer_and_reader();
         let worker = spawn_decoder(pump, output_lease, &state, move |state| {
             if let Err(_panic) = catch_unwind(AssertUnwindSafe(|| {
-                prefetch(window, send, read_requests, &state.stopping, &mut errors);
+                prefetch(
+                    window,
+                    send,
+                    read_requests,
+                    &state.stopping,
+                    &mut |_, err| errors.stage(err),
+                );
             })) {
                 errors.stage(AudioStreamError::DecoderPanicked);
                 state.panicked.store(true, Ordering::Release);
@@ -352,7 +358,7 @@ pub(super) struct MusicWorker {
     range: ReadRange,
     base: u64,
     next: u64,
-    errors: rtrb::Consumer<AudioStreamError>,
+    errors: rtrb::Consumer<(Option<u64>, AudioStreamError)>,
 }
 impl MusicWorker {
     pub(super) fn open(
@@ -370,19 +376,26 @@ impl MusicWorker {
         });
         let (send, batches) = pcm_queue(pump.budget.native_batches);
         let (requests, read_requests) = command_writer_and_reader();
-        let (tx, errors) = rtrb::RingBuffer::new(8);
-        let mut failures = DecodeErrors(tx);
+        let (mut failures, errors) = rtrb::RingBuffer::new(8);
         let worker = spawn_decoder(pump, output_lease, &state, move |state| {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let decoder = super::open_decoder(&stream)?;
                 let window = DecodedWindow::new(decoder, range)?;
-                prefetch(window, send, read_requests, &state.stopping, &mut failures);
+                prefetch(
+                    window,
+                    send,
+                    read_requests,
+                    &state.stopping,
+                    &mut |generation, err| {
+                        let _ = failures.push((Some(generation), err));
+                    },
+                );
                 Ok::<_, AudioStreamError>(())
             }));
             match result {
                 Err(_) => state.panicked.store(true, Ordering::Release),
                 Ok(Err(e)) => {
-                    failures.stage(e);
+                    let _ = failures.push((None, e));
                 }
                 Ok(Ok(())) => {}
             }
@@ -407,11 +420,19 @@ impl MusicWorker {
             errors,
         })
     }
+    fn pop_current_error(&mut self) -> Option<AudioStreamError> {
+        let current = self.window.request.generation;
+        while let Ok((generation, error)) = self.errors.pop() {
+            if generation.is_none() || generation == Some(current) {
+                return Some(error);
+            }
+        }
+        None
+    }
     pub(super) fn request(&mut self, phase: u64) {
         if phase.saturating_sub(self.next)
             > (self.window.batches.buffer().capacity() * BATCH_FRAMES) as u64
         {
-            while self.errors.pop().is_ok() {}
             self.base = phase;
             self.next = phase;
             self.window.reset(ReadRange {
@@ -424,17 +445,22 @@ impl MusicWorker {
         if self.window.state.stopping.load(Ordering::Acquire) {
             return Err(AudioStreamError::SourceChanged);
         }
-        if let Ok(e) = self.errors.pop() {
-            return Err(e);
+        if let Some(error) = self.pop_current_error() {
+            return Err(error);
         }
         if self.window.state.panicked.load(Ordering::Acquire) {
             return Err(AudioStreamError::DecoderPanicked);
         }
         let sample = self.window.frame(phase - self.base).map_err(|_| {
-            self.errors
-                .pop()
+            self.pop_current_error()
                 .unwrap_or(AudioStreamError::DecoderPanicked)
         })?;
+        if sample.is_none() && self.window.state.exited.load(Ordering::Acquire) {
+            if let Some(error) = self.pop_current_error() {
+                return Err(error);
+            }
+            return Err(AudioStreamError::DecoderPanicked);
+        }
         if sample.is_some() {
             self.next = phase + 1;
         }
@@ -446,7 +472,7 @@ fn prefetch(
     mut send: Producer,
     mut requests: CommandReader<ReadRequest>,
     stopping: &AtomicBool,
-    errors: &mut DecodeErrors,
+    on_error: &mut impl FnMut(u64, AudioStreamError),
 ) {
     let mut generation = 0;
     let mut offset = 0;
@@ -474,7 +500,7 @@ fn prefetch(
                     }
                 }
                 Err(error) => {
-                    errors.stage(error);
+                    on_error(generation, error);
                     pending = Some(PcmBatch {
                         generation,
                         pcm: None,

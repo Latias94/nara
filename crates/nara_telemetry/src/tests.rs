@@ -486,3 +486,46 @@ fn one_long_lived_guard_does_not_exhaust_the_other_slab() {
     assert_eq!(final_records.len(), 1);
     assert_eq!(final_records[0].start_ns, 0);
 }
+
+#[test]
+fn pinned_slab_never_starves_concurrent_background_writers() {
+    use std::sync::{Arc, mpsc};
+    let recorder = Arc::new(SpanRecorder::default());
+    // Pin slab 0 with a long-lived guard.
+    let held = recorder.begin(Default::default(), || 0).unwrap();
+    let (req_tx, req_rx) = mpsc::channel::<()>();
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let worker_rec = Arc::clone(&recorder);
+    let writer = std::thread::spawn(move || {
+        while req_rx.recv().is_ok() {
+            drop(worker_rec.begin(Default::default(), || 2).unwrap());
+            ack_tx.send(()).unwrap();
+        }
+    });
+    // Drain 20 waves of 5,000 spans (100,000 > CAPACITY=65,536) while a background
+    // writer overlaps EVERY drain() collect() callback. With 3 slabs, the idle slab
+    // is always reclaimed without starvation or overflow.
+    let mut drained = 0usize;
+    let mut background_emitted = 0usize;
+    for _ in 0..20 {
+        for _ in 0..5_000 {
+            drop(recorder.begin(Default::default(), || 1).unwrap());
+        }
+        let mut overlapped = false;
+        recorder.drain(|_| {
+            if !overlapped {
+                overlapped = true;
+                req_tx.send(()).unwrap();
+                ack_rx.recv().unwrap();
+                background_emitted += 1;
+            }
+            drained += 1;
+        });
+    }
+    drop(req_tx);
+    writer.join().unwrap();
+    drop(held);
+    recorder.drain(|_| drained += 1);
+    assert_eq!(recorder.overflow_count(), 0);
+    assert_eq!(drained, 20 * 5_000 + background_emitted + 1);
+}

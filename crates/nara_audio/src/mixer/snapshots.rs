@@ -76,10 +76,14 @@ impl AudioMixer {
                     };
                     let value = gain(from, to, w);
                     target.volume = Some(value);
-                    if let Some(muted) = b.muted
-                        && (w > 0. || target.muted.is_none())
-                    {
-                        target.muted = Some(muted && w == 1.);
+                    if let Some(muted) = b.muted {
+                        if w == 0. {
+                            target.muted.get_or_insert(false);
+                        } else if muted {
+                            target.muted = Some(target.muted.unwrap_or(false) || w == 1.);
+                        } else {
+                            target.muted = Some(false);
+                        }
                     }
                 }
                 for (&i, e) in &b.effects {
@@ -99,7 +103,17 @@ impl AudioMixer {
                             e.mix.unwrap_or(wet(cfg))
                         };
                         t.mix = Some(a + (b - a) * w);
-                        t.bypassed = Some(false);
+                        if let Some(bypassed) = e.bypassed {
+                            let baseline_bypassed =
+                                matches!(cfg, BusEffectConfig::LookaheadLimiter(s) if !s.enabled);
+                            if w == 0. {
+                                t.bypassed.get_or_insert(baseline_bypassed);
+                            } else if bypassed {
+                                t.bypassed = Some(t.bypassed.unwrap_or(false) || w == 1.);
+                            } else {
+                                t.bypassed = Some(false);
+                            }
+                        }
                     }
                 }
                 for (send, &level) in &b.send_levels {
