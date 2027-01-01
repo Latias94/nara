@@ -37,8 +37,15 @@ fn region_chunks(r: Region) -> std::ops::RangeInclusive<(Region, GridChunkCoord)
     (r, lo)..=(r, hi)
 }
 
-pub(super) type Proxies<'w, 's> =
-    Query<'w, 's, (&'static mut MultiMesh3d, &'static mut GridKitPickMap)>;
+pub(super) type Proxies<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut MultiMesh3d,
+        &'static mut GridKitPickMap,
+        &'static Transform,
+    ),
+>;
 
 fn region_origin(map: &GridMap3d, chunks: Region) -> Vec3 {
     let base = chunks.map(|v| v * i64::from(CHUNK_SIZE));
@@ -192,7 +199,8 @@ impl Regions {
             }
             for (key, batch) in self.batches(r, map, parent) {
                 if let Some(&id) = old.get(&key)
-                    && let Ok((mut multi, mut picks)) = proxies.get_mut(id)
+                    && let Ok((mut multi, mut picks, transform)) = proxies.get_mut(id)
+                    && transform.translation == origin
                     && multi.mesh.product_ref() == Some(key.mesh)
                     && picks.anchors == batch.anchors
                     && multi.displacement_margin == batch.margin

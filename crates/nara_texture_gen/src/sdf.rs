@@ -1,15 +1,15 @@
 //! Negative inside, positive outside. Centered primitives take a local point.
 use crate::{Field2d, TextureGenError};
 use nara_core::Vec2;
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 pub fn sd_circle(p: Vec2, radius: f32) -> f32 {
     (f64::from(p.x).hypot(f64::from(p.y)) - f64::from(radius)) as f32
 }
 
 pub fn sd_box(p: Vec2, half_size: Vec2) -> f32 {
-    let q = p.abs() - half_size;
-    q.max(Vec2::ZERO).length() + q.max_element().min(0.)
+    let q = p.as_dvec2().abs() - half_size.as_dvec2();
+    (q.x.max(0.).hypot(q.y.max(0.)) + q.max_element().min(0.)) as f32
 }
 
 pub fn sd_rounded_box(p: Vec2, half_size: Vec2, radius: f32) -> f32 {
@@ -84,14 +84,16 @@ pub fn sd_ring(p: Vec2, radius: f32, half_width: f32) -> f32 {
 
 /// Circumradius, with the first side facing +X. Fewer than three sides give a triangle.
 pub fn sd_regular_polygon(p: Vec2, radius: f32, sides: u32) -> f32 {
-    let half = PI / sides.max(3) as f32;
+    let p = p.as_dvec2();
+    let radius = f64::from(radius);
+    let half = PI / f64::from(sides.max(3));
     let angle = (p.y.atan2(p.x) + half).rem_euclid(2. * half) - half;
     let (s, c) = angle.sin_cos();
     let (sy, cx) = half.sin_cos();
-    let length = p.length();
+    let length = p.x.hypot(p.y);
     let x = length * c - radius * cx;
     let y = (length * s.abs() - radius * sy).max(0.);
-    x.signum() * (x * x + y * y).sqrt()
+    x.hypot(y).copysign(x) as f32
 }
 
 pub fn op_union(a: f32, b: f32) -> f32 {
@@ -168,6 +170,21 @@ impl Field2d {
     pub fn coverage_mask(&self, footprint: f32) -> Result<Self, TextureGenError> {
         self.map(|d| coverage(d, footprint))
     }
+}
+
+#[test]
+fn box_and_polygon_distances_stay_finite_at_large_scales() {
+    let size = 1e20;
+    let p = Vec2::new(0.6, -0.8) * size;
+    for distance in [
+        sd_box(p, Vec2::ONE),
+        sd_rounded_box(p, Vec2::ONE, 0.5),
+        sd_regular_polygon(p, 1., 6),
+    ] {
+        assert!((distance / size - 1.).abs() <= f32::EPSILON, "{distance}");
+    }
+    // Even a short input can have a large distance to a polygon edge.
+    assert_eq!(sd_regular_polygon(Vec2::ZERO, size, 3), -0.5 * size);
 }
 
 #[test]
