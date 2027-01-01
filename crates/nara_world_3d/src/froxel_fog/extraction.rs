@@ -29,10 +29,12 @@ pub(super) struct FogExtraction {
     surfaces: SurfaceExtraction<FogVolume3d>,
     pub views: HashMap<RenderViewId, FogView>,
     volume_candidates: Vec<Candidate>,
+    warned_overlap: bool,
     pub volume_stats: WorldBudgetCount3d,
 }
 
 pub(super) struct FogView {
+    pub sky: Option<nara_render_data_3d::atmosphere3d::AtmosphereParams>,
     pub settings: VolumetricFog3d,
     pub layers: RenderLayers,
     pub volumes: Vec<Candidate>,
@@ -121,8 +123,10 @@ impl FogExtraction {
             let fog = fog.sanitized();
             fog.enabled
                 && has_layers(entity)
-                && fog.base_density > 0.0
-                && (fog.extinction_scale > 0.0 || fog.emissive_color.to_vec3().max_element() > 0.0)
+                && (fog.aerial_perspective.enabled
+                    || (fog.base_density > 0.0
+                        && (fog.extinction_scale > 0.0
+                            || fog.emissive_color.to_vec3().max_element() > 0.0)))
                 && world
                     .get::<InheritedVisibility>(entity)
                     .is_none_or(|v| v.get())
@@ -236,11 +240,29 @@ impl FogExtraction {
                             .iter()
                             .any(|channel| *channel > 0.0))
             });
-            if !has_global_fog && !has_local_fog {
+            if !has_global_fog && !has_local_fog && !settings.aerial_perspective.enabled {
                 self.views.remove(&view.id);
                 continue;
             }
+            if settings.aerial_perspective.enabled
+                && !self.warned_overlap
+                && world
+                    .get::<nara_render_3d::Fog3d>(view.camera_entity)
+                    .is_some()
+            {
+                self.warned_overlap = true;
+                nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+                    severity: nara_core::DiagnosticSeverity::Warning,
+                    code: Some("aerial_fog_overlap".into()),
+                    message: format!(
+                        "Camera {:?} combines Fog3d with VolumetricFog3d aerial perspective. Both attenuate distant geometry.",
+                        view.camera_entity
+                    ),
+                    location: None,
+                });
+            }
             let captured = self.views.entry(view.id).or_insert_with(|| FogView {
+                sky: None,
                 volumes: Vec::new(),
                 noise_revision: None,
                 elapsed: 0.0,
@@ -248,6 +270,8 @@ impl FogExtraction {
                 settings,
                 stats,
             });
+            captured.sky = nara_render_3d::atmospheric_sky_for_view(world, view.camera_entity)
+                .map(|(_, sky)| (&sky).into());
             captured.settings = settings;
             captured.layers = layers;
             captured.stats = stats;
@@ -468,6 +492,43 @@ mod tests {
             world.despawn(local);
         }
     }
+    #[test]
+    fn aerial_only_demand_resolves_camera_sky_and_warns_once() {
+        let mut world = World::new();
+        let sky = nara_render_3d::AtmosphericSky3d::CLEAR;
+        let camera = world.spawn((sky, nara_render_3d::Fog3d::default())).id();
+        let mapping = CameraProjection::default()
+            .view_mapping(Mat4::IDENTITY, ViewportRect::new(0, 0, 32, 32).unwrap())
+            .unwrap();
+        let frame = crate::gpu::test_frame(&world, [(camera, mapping)]);
+        let mut fog = VolumetricFog3d {
+            base_density: 0.,
+            extinction_scale: 0.,
+            ..Default::default()
+        };
+        fog.aerial_perspective.enabled = true;
+        let entity = world.spawn(fog).id();
+        let mut extraction = FogExtraction::default();
+        assert!(extraction.has_demand(&world));
+        extraction.capture(&world, &[&frame]);
+        assert!(extraction.warned_overlap);
+        assert!(extraction.views[&frame.views()[0].id].sky.is_some());
+        world
+            .entity_mut(camera)
+            .remove::<nara_render_3d::AtmosphericSky3d>()
+            .insert(nara_render_3d::Skybox::default());
+        extraction.capture(&world, &[&frame]);
+        assert!(extraction.views[&frame.views()[0].id].sky.is_none());
+        world
+            .get_mut::<VolumetricFog3d>(entity)
+            .unwrap()
+            .aerial_perspective
+            .enabled = false;
+        extraction.capture(&world, &[&frame]);
+        assert!(!extraction.has_demand(&world));
+        assert!(extraction.views.is_empty());
+    }
+
     #[test]
     fn fog_demand_uses_presented_pose() {
         let mut world = World::new();

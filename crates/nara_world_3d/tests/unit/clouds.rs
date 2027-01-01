@@ -29,6 +29,7 @@ fn stage(
     let view = &frame.views()[0];
     let temporal = temporal(frame, sequence);
     let sample = CloudSample {
+        aerial: Default::default(),
         identity: feature.authored.identity(view.id, feature.origin),
         advection: [1.0e10 + sequence as f64 * 0.125, 0.],
     };

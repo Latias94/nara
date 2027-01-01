@@ -322,14 +322,14 @@ impl TerrainTextureCache {
     pub(super) fn views(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        textures: Option<(&TerrainTextures, &[TerrainLayer3d], f32)>,
+        textures: Option<(&TerrainTextures, &Terrain3d, f32)>,
     ) -> Result<(TerrainArrays, [u32; MAX_LAYERS]), WgpuRenderError> {
         let mut views = TerrainArrays {
             views: std::array::from_fn(|_| self.fallback.clone()),
             ids: [None; 3],
         };
         let mut masks = [0; MAX_LAYERS];
-        let Some((textures, material_layers, px_per_local_unit)) = textures else {
+        let Some((textures, terrain, px_per_local_unit)) = textures else {
             return Ok((views, masks));
         };
         let edge_limit = MAX_LAYER_EDGE.min(gpu.device().limits().max_texture_dimension_2d);
@@ -351,7 +351,15 @@ impl TerrainTextureCache {
             {
                 let max_extent = first.extent().width.max(first.extent().height);
                 let max_mip = first.mip_level_count().saturating_sub(1);
-                let min_uv_scale = material_layers
+                let macro_scale = if slot == TextureSlot::Albedo as usize
+                    && terrain.settings.macro_blend_strength > 0.0
+                {
+                    terrain.settings.macro_uv_scale
+                } else {
+                    f32::INFINITY
+                };
+                let min_uv_scale = terrain
+                    .material_layers()
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| array.key.layers.get(*i).is_some_and(Option::is_some))
@@ -362,7 +370,7 @@ impl TerrainTextureCache {
                             0.0
                         }
                     })
-                    .fold(f32::INFINITY, f32::min);
+                    .fold(macro_scale, f32::min);
                 let desired_mip =
                     terrain_array_desired_mip(max_extent, max_mip, min_uv_scale, px_per_local_unit);
                 let priority = px_per_local_unit.clamp(1.0, 65_535.0) as u32;

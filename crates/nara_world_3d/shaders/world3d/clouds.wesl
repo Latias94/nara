@@ -1,3 +1,4 @@
+import package::world3d::froxel_grid::{AerialMedium, aerial_transmission};
 import package::core::scattering::henyey_greenstein;
 import package::pbr::fog_profile::{ViewFog, fog_path};
 import package::post::fullscreen::fullscreen_position;
@@ -259,6 +260,7 @@ struct CloudUniform {
     tiles: array<vec4u, 32>,
     hero_min: vec4f,
     hero_max: vec4f,
+    aerial: AerialMedium,
 }
 
 @group(0) @binding(0) var<uniform> clouds: CloudUniform;
@@ -638,7 +640,13 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                 }
                 let light = scatter * (1.0 - 0.65 * deck_sample.y / density);
                 let relative = ray.origin + ray.direction * distance;
-                let fog_t = volume_fog_transmittance(clouds.view, relative);
+                var fog_t = volume_fog_transmittance(clouds.view, relative);
+                if clouds.aerial.horizon.w > 0.0 {
+                    let axis = clouds.view.depth_axis.xyz;
+                    let ds = max(dot(relative, axis) - clouds.aerial.horizon.w, 0.0) / max(dot(ray.direction, axis), 1e-5);
+                    // Attenuate both premultiplied light and opacity so the sky shows through.
+                    fog_t *= aerial_transmission(clouds.aerial, ray.direction, ds);
+                }
                 color += (fog_t * clouds.view.fog.near_center.w) * light * weight;
                 visible_opacity += fog_t * weight;
                 weighted_distance += distance * weight;

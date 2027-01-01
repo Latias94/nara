@@ -141,7 +141,11 @@ mod tests {
             (
                 "TERRAIN_3D",
                 builtin::TERRAIN_3D(),
-                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+                &[
+                    (Vertex, "vs_main"),
+                    (Fragment, "fs_main"),
+                    (Fragment, "fs_depth_coverage"),
+                ][..],
             ),
             (
                 "WATER_3D",

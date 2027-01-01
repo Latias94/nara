@@ -57,17 +57,29 @@ fn world_cloud_visibility(view: WorldView, world: vec3f, toward_light: vec3f) ->
     );
 }
 
-fn world_visibility(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
+struct WorldVisibility {
+    csm: f32,
+    contact: f32,
+    cloud: f32,
+}
+
+fn world_visibility_components(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> WorldVisibility {
     let dx = dpdx(world);
     let dy = dpdy(world);
     let cloud = world_cloud_visibility(view, world, view.caster_direction.xyz);
     if view.caster_direction.w == 0.0 {
-        return cloud;
+        return WorldVisibility(1.0, 1.0, cloud);
     }
     let max_pixel = textureDimensions(sscs_mask) - vec2u(1u);
     let contact = textureLoad(sscs_mask, vec2i(min(vec2u(pixel), max_pixel))).r;
-    return contact * cloud * directional_visibility(world_csm, world_csm_sampler, view.csm, world, normal,
+    let csm = directional_visibility(world_csm, world_csm_sampler, view.csm, world, normal,
         view.caster_direction.xyz, shadow_rotation(pixel), dx, dy, 16u);
+    return WorldVisibility(csm, contact, cloud);
+}
+
+fn world_visibility(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
+    let visibility = world_visibility_components(view, world, normal, pixel);
+    return visibility.contact * visibility.cloud * visibility.csm;
 }
 
 fn unshadowed_sun(view: WorldView) -> vec3f {

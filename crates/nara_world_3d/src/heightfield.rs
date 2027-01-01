@@ -103,6 +103,15 @@ impl SharedHeightfieldBuffers {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         asset: &Heightfield3dAsset,
     ) -> Result<(wgpu::Buffer, wgpu::Buffer), WgpuRenderError> {
+        self.terrain_samples(gpu, asset, asset.heights())
+    }
+
+    pub(crate) fn terrain_samples(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        asset: &Heightfield3dAsset,
+        samples: &Arc<[f32]>,
+    ) -> Result<(wgpu::Buffer, wgpu::Buffer), WgpuRenderError> {
         let mut buffers = self.0.checkout();
         let epoch = Some(gpu.gpu_context().epoch());
         if buffers.epoch != epoch {
@@ -111,12 +120,12 @@ impl SharedHeightfieldBuffers {
                 ..HeightfieldBuffers::default()
             };
         }
-        let heights = resident_samples(&mut buffers.heights, asset.heights(), || {
+        let heights = resident_samples(&mut buffers.heights, samples, || {
             immutable_buffer(
                 gpu,
                 "nara_world3d_heights",
                 wgpu::BufferUsages::STORAGE,
-                bytemuck::cast_slice(asset.heights()),
+                bytemuck::cast_slice(samples),
             )
         })?;
         let splats = if let Some(source) = asset.splat_weights() {

@@ -1,4 +1,5 @@
 use super::*;
+use nara_render_data_3d::atmosphere3d::AtmosphereParams;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -20,6 +21,9 @@ pub(super) struct FogParameters {
     pub(super) temporal: [f32; 4],
     pub(super) cloud_bounds: [f32; 4],
     pub(super) cloud_direction: [f32; 4],
+    atmosphere: AtmosphereParams,
+    aerial: crate::clouds::AerialMedium,
+    sky_flags: [f32; 4],
 }
 
 impl FogParameters {
@@ -116,6 +120,14 @@ impl FogParameters {
                 previous.map_or(0.0, |_| settings.temporal_blend),
                 atlas_columns(width, slices) as f32,
             ],
+            atmosphere: fog.sky.unwrap_or_else(AtmosphereParams::zeroed),
+            aerial: settings.into(),
+            sky_flags: [
+                f32::from(fog.sky.is_some()),
+                f32::from(settings.aerial_perspective.enabled),
+                0.,
+                0.,
+            ],
             cloud_bounds,
             cloud_direction: projection
                 .map_or(Vec4::ZERO, |cloud| cloud.light_direction.extend(0.0))
@@ -131,4 +143,46 @@ pub(super) struct HistorySample {
     pub(super) layers: RenderLayers,
     pub(super) sequence: u64,
     pub(super) jitter: f32,
+}
+
+#[test]
+fn fog_parameters_match_all_shader_stages() {
+    use std::mem::{align_of, offset_of};
+    assert_eq!(size_of::<AtmosphereParams>(), 160);
+    assert_eq!(align_of::<FogParameters>(), 16);
+    assert_eq!(size_of::<FogParameters>(), 576);
+    assert_eq!(offset_of!(FogParameters, atmosphere), 368);
+    assert_eq!(offset_of!(FogParameters, aerial), 528);
+    assert_eq!(offset_of!(FogParameters, sky_flags), 560);
+    for shader in [
+        FROXEL_INJECT(),
+        FROXEL_LIGHT(),
+        FROXEL_TEMPORAL_INTEGRATE(),
+        FROXEL_APPLY(),
+    ] {
+        let module = naga::front::wgsl::parse_str(shader).unwrap();
+        let (_,fog) = module.global_variables.iter().find(|(_,v)| {
+            v.space==naga::AddressSpace::Uniform && v.binding.is_some_and(|b|b.binding==0) &&
+                matches!(&module.types[v.ty].inner,naga::TypeInner::Struct {members,..} if members.last().is_some_and(|m|m.name.as_deref()==Some("sky_flags")))
+        }).expect("fog uniform");
+        let naga::TypeInner::Struct { members, span } = &module.types[fog.ty].inner else {
+            unreachable!()
+        };
+        assert_eq!(*span, 576);
+        assert_eq!(
+            members
+                .iter()
+                .rev()
+                .take(3)
+                .map(|m| m.offset)
+                .collect::<Vec<_>>(),
+            [560, 528, 368]
+        );
+        let naga::TypeInner::Struct { members, span } =
+            &module.types[members[members.len() - 2].ty].inner
+        else {
+            unreachable!()
+        };
+        assert_eq!((*span, members[1].offset), (32, 16));
+    }
 }

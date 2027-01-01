@@ -4,14 +4,14 @@ import package::pbr::scene_lighting::{scene_lighting_surface, scene_local_light,
 import package::world3d::light_cookies::world_directional_radiance;
 import package::world3d::lighting::{
     WorldView, sky_radiance, to_eye, world_screen_indirect, world_cloud_visibility, world_fog,
-    world_visibility,
+    world_visibility_components,
 };
 
 struct Layer {
     color_roughness: vec4f,
     params: vec4f, // Metallic, repeats per unit, triplanar sharpness, slope threshold.
     receptivity_bias: vec4f,
-    projection: vec4f,
+    phase_cliff: vec4f,
 }
 
 struct Accumulation {
@@ -31,11 +31,15 @@ struct Terrain {
     grid: vec4u, // Source columns/rows, ring resolution, ring count.
     terrain: vec4f, // XZ extent, height scale, skirt depth.
     slope: vec4f, // Cliff layer, slope start/end, has splat grid.
+    projection: vec4f, // Steep slope interval, macro repeats per metre and strength.
+    macro_phase: vec4f, // XYZ phase and maximum shadow distance.
+    cutout: vec4f, // Half-open world XZ bounds relative to the terrain anchor.
+    edge_steps: vec4f, // -X, -Z, +X, +Z. Zero means no neighbor.
     rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     layers: array<Layer, 16>,
     texture_masks: array<vec4u, 4>,
-    material_grid: vec4u, // Indexed grid columns/rows, palette length.
-    blend: vec4f,
+    material_grid: vec4u, // Indexed grid columns/rows, palette length, far shadow steps.
+    blend: vec4f, // Height sharpness, ghost width, cutout enabled, reserved.
     accumulation: Accumulation,
 }
 
@@ -57,12 +61,14 @@ fn grid_index(p: vec2u) -> u32 {
 }
 
 fn grid_height(p: vec2u) -> f32 {
-    return heights[grid_index(p)] * surface.terrain.z;
+    let stride = surface.grid.x + 2u * u32(surface.blend.y);
+    return heights[p.y * stride + p.x] * surface.terrain.z;
 }
 
 fn bilinear_height(p: vec2f) -> f32 {
-    let a = vec2u(p);
-    let b = min(a + 1u, surface.grid.xy - 1u);
+    let pad = u32(surface.blend.y);
+    let a = vec2u(floor(p) + f32(pad));
+    let b = min(a + 1u, surface.grid.xy + 2u * pad - 1u);
     let f = fract(p);
     let north = mix(grid_height(a), grid_height(vec2u(b.x, a.y)), f.x);
     let south = mix(grid_height(vec2u(a.x, b.y)), grid_height(b), f.x);
@@ -251,10 +257,18 @@ struct TerrainVertex {
     @location(2) local_height: f32,
     @location(3) field_position: vec2f,
     @location(4) lifted_height: f32,
+    @location(5) anchor_xz: vec2f,
 }
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) level: u32) -> TerrainVertex {
     return terrain_vertex(index, level);
+}
+
+// Quantize only the tangent. Both tiles use the coarser shared lattice,
+// including the clipped final interval on non-power-of-two grids.
+fn snap_edge(t: f32, last: f32, spacing: f32) -> f32 {
+    if t >= last { return last; }
+    return min(floor(t / spacing + 0.5) * spacing, last);
 }
 
 fn terrain_vertex(index: u32, level: u32) -> TerrainVertex {
@@ -284,9 +298,15 @@ fn terrain_vertex(index: u32, level: u32) -> TerrainVertex {
         source += (surface.rings[level - 1u].xy - ring.xy) * shift;
     }
     // Fully outside triangles collapse onto a footprint edge (or a corner).
-    let p = clamp(source, vec2f(0.0), last_sample());
+    let last = last_sample();
+    var p = clamp(source, vec2f(0.0), last);
+    let lo = p == vec2f(0.0);
+    let hi = p == last;
+    let spacing = select(vec2f(0.0), surface.edge_steps.xy, lo) + select(vec2f(0.0), surface.edge_steps.zw, hi);
+    if spacing.x > 0.0 { p.y = snap_edge(p.y, last.y, spacing.x); }
+    if spacing.y > 0.0 { p.x = snap_edge(p.x, last.x, spacing.y); }
     var height = displaced_height(p);
-    if level + 1u < surface.grid.w && edge > 0.75 {
+    if all(spacing == vec2f(0.0)) && level + 1u < surface.grid.w && edge > 0.75 {
         height = mix(height, coarse_height(p, ring), smoothstep(0.75, 1.0, edge));
     }
     if on_skirt {
@@ -296,15 +316,15 @@ fn terrain_vertex(index: u32, level: u32) -> TerrainVertex {
     let field_position = (surface.world_from_local * vec4f(xz.x, height.x, xz.y, 0.0)).xz;
     let local = vec4f(xz.x, height.y, xz.y, 1.0);
     let world = surface.world_from_local * local;
-    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, height.x, field_position, height.y);
+    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, height.x, field_position, height.y, (surface.world_from_local * vec4f(local.xyz, 0.0)).xz);
 }
 
 fn terrain_normal(p: vec2f) -> vec3f {
-    let lo = max(p - 1.0, vec2f(0.0));
-    let hi = min(p + 1.0, last_sample());
+    let lo = max(p - 1.0, select(vec2f(0.0), vec2f(-1.0), surface.edge_steps.xy > vec2f(0.0)));
+    let hi = min(p + 1.0, last_sample() + select(vec2f(0.0), vec2f(1.0), surface.edge_steps.zw > vec2f(0.0)));
     let x = bilinear_height(vec2f(hi.x, p.y)) - bilinear_height(vec2f(lo.x, p.y));
     let z = bilinear_height(vec2f(p.x, hi.y)) - bilinear_height(vec2f(p.x, lo.y));
-    let span = (hi - lo) / last_sample() * surface.terrain.xy;
+    let span = (hi - lo) * (surface.terrain.xy / last_sample());
     return unit(vec3f(-x / span.x, 1.0, -z / span.y), vec3f(0.0, 1.0, 0.0));
 }
 
@@ -312,7 +332,14 @@ fn projection_weights(normal: vec3f, sharpness: f32, threshold: f32, cliff_weigh
     let slope = 1.0 - clamp(normal.y, 0.0, 1.0);
     let blend = smoothstep(max(0.0, threshold - 0.10), min(1.0, threshold + 0.10), slope);
     let weights = pow(abs(normal), vec3f(sharpness));
-    return mix(vec3f(0.0, 1.0, 0.0), weights / dot(weights, vec3f(1.0)), blend * cliff_weight);
+    let interval = surface.projection.xy;
+    var steep = 0.0;
+    if interval.x < 1.0 {
+        steep = smoothstep(interval.x, max(interval.y, interval.x + 1e-6), slope);
+    }
+    let projected = mix(vec3f(0.0, 1.0, 0.0), weights / dot(weights, vec3f(1.0)), max(blend * cliff_weight, steep));
+    let retained = projected * smoothstep(vec3f(0.02), vec3f(0.04), projected);
+    return retained / dot(retained, vec3f(1.0));
 }
 
 struct LayerSample {
@@ -336,6 +363,8 @@ fn sample_layer(
     layer: i32, flags: u32, geometric_normal: vec3f, axes: array<mat3x3f, 3>, weights: vec3f,
     position: vec3f, dx: vec3f, dy: vec3f,
 ) -> LayerSample {
+    let material = surface.layers[layer];
+    let scale = material.params.y;
     var sampled = LayerSample(vec3f(0.0), vec3f(0.0), vec3f(0.0));
     for (var axis = 0u; axis < 3u; axis += 1u) {
         let weight = weights[axis];
@@ -344,14 +373,22 @@ fn sample_layer(
         }
         let basis = axes[axis];
         let project = transpose(basis);
-        let uv = (project * position).xy;
+        let uv = (project * (position * scale + material.phase_cliff.xyz)).xy;
         let du = (project * dx).xy;
         let dv = (project * dy).xy;
         if (flags & 1u) != 0u {
-            sampled.albedo += weight * textureSampleGrad(layer_albedo, layer_sampler, uv, layer, du, dv).rgb;
+            var color = textureSampleGrad(layer_albedo, layer_sampler, uv, layer, du * scale, dv * scale).rgb;
+            let footprint = max(length(du), length(dv)) * scale;
+            let amount = surface.projection.w * smoothstep(0.02, 0.25, footprint);
+            if amount > 0.0 {
+                let frequency = surface.projection.z;
+                let macro_uv = (project * (position * frequency + surface.macro_phase.xyz)).xy;
+                color = mix(color, textureSampleGrad(layer_albedo, layer_sampler, macro_uv, layer, du * frequency, dv * frequency).rgb, amount);
+            }
+            sampled.albedo += weight * color;
         }
         if (flags & 2u) != 0u {
-            let encoded = textureSampleGrad(layer_normal, layer_sampler, uv, layer, du, dv).rgb;
+            let encoded = textureSampleGrad(layer_normal, layer_sampler, uv, layer, du * scale, dv * scale).rgb;
             let detail = clamp((encoded.rg * 255.0 - 128.0) / 127.0, vec2f(-1.0), vec2f(1.0));
             let detail_z = max(encoded.b * 2.0 - 1.0, 0.0);
             // Whiteout adds the tangential detail and multiplies the axis component.
@@ -361,13 +398,66 @@ fn sample_layer(
             sampled.normal_offset += weight * (world_basis * vec3f(detail, axial * (detail_z - 1.0)));
         }
         if (flags & 4u) != 0u {
-            sampled.ao_roughness_height += weight * textureSampleGrad(layer_ao_roughness_height, layer_sampler, uv, layer, du, dv).rgb;
+            sampled.ao_roughness_height += weight * textureSampleGrad(layer_ao_roughness_height, layer_sampler, uv, layer, du * scale, dv * scale).rgb;
         }
     }
     return sampled;
 }
 
+fn terrain_cutout_discard(world_xz: vec2f) -> bool {
+    return surface.blend.z != 0.0 && all(world_xz >= surface.cutout.xy) && all(world_xz < surface.cutout.zw);
+}
+
+@fragment fn fs_depth_coverage(input: TerrainVertex) {
+    if terrain_cutout_discard(input.anchor_xz) { discard; }
+}
+
+fn far_weight(splits: vec4f, depth: f32) -> f32 {
+    let start = mix(splits.z, splits.y, splits.w);
+    if start >= splits.z { return step(splits.z, depth); }
+    return smoothstep(start, splits.z, depth);
+}
+
+fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
+    let steps = surface.material_grid.w;
+    let reach = surface.macro_phase.w;
+    if steps == 0u || reach <= 0.0 || length(toward_light.xz) < 1e-4 { return 1.0; }
+    let direction = transpose(surface.normal_from_local) * toward_light;
+    if length(direction.xz) < 1e-8 { return 1.0; }
+    let size = surface.terrain.xy;
+    let origin = local.xz + 0.5 * size;
+    let cell = size / last_sample();
+    let stride = reach / f32(steps);
+    let fade_width = max(cell, abs(direction.xz) * stride);
+    let edge = min(origin, size - origin) / fade_width;
+    let fade = smoothstep(0.0, 1.0, min(edge.x, edge.y));
+    if fade == 0.0 { return 1.0; }
+    // A coarse triangle may lie below the source at the receiver. Starting
+    // inside the full-resolution surface produces false shadows at LOD seams.
+    let receiver = max(local.y, bilinear_height(clamp(origin / cell, vec2f(0.0), last_sample())));
+    var occlusion = 0.0;
+    for (var i = 0u; i < steps; i += 1u) {
+        let distance = f32(i + 1u) * stride;
+        let point = origin + direction.xz * distance;
+        if any(point < vec2f(0.0)) || any(point > size) { break; }
+        let h = bilinear_height(min(point / cell, last_sample()));
+        if h > receiver + direction.y * distance + 0.02 {
+            let blocker = vec4f(point.x - 0.5 * size.x, h, point.y - 0.5 * size.y, 0.0);
+            if terrain_cutout_discard((surface.world_from_local * blocker).xz) { continue; }
+            let remaining = min(point, size - point) / fade_width;
+            occlusion = max(occlusion, smoothstep(0.0, 1.0, min(remaining.x, remaining.y)));
+            if occlusion >= 1.0 { break; }
+        }
+    }
+    return 1.0 - fade * occlusion;
+}
+
+fn sun_visibility(csm: f32, weight: f32, far: f32) -> f32 {
+    return clamp(csm - weight * (1.0 - far), 0.0, 1.0);
+}
+
 @fragment fn fs_main(input: TerrainVertex) -> @location(0) vec4f {
+    if terrain_cutout_discard(input.anchor_xz) { discard; }
     let p = clamp(input.grid_position, vec2f(0.0), last_sample());
     let local_normal = terrain_normal(p);
     let terrain_up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
@@ -379,7 +469,7 @@ fn sample_layer(
     let position = vec3f(xz.x, input.local_height, xz.y);
     let dx = dpdx(position);
     let dy = dpdy(position);
-    let footprint = max(length(dx.xz), length(dy.xz));
+    let footprint = max(length(dx), length(dy));
     let sx = select(-1.0, 1.0, local_normal.x >= 0.0);
     let sz = select(-1.0, 1.0, local_normal.z >= 0.0);
     // Tangent, bitangent, and outward axis. Both cliff projections put height on V.
@@ -408,17 +498,17 @@ fn sample_layer(
         var albedo = vec3f(1.0);
         var ao_roughness_height = vec3f(1.0, 1.0, 0.5);
         if flags != 0u {
-            let triplanar = projection_weights(local_normal, material.params.z, material.params.w, material.projection.x);
+            let triplanar = projection_weights(local_normal, material.params.z, material.params.w, material.phase_cliff.w);
             let sample = sample_layer(i32(layer), flags, geometric_normal, axes, triplanar,
-                position * scale, dx * scale, dy * scale);
+                position, dx, dy);
             albedo = select(albedo, sample.albedo, (flags & 1u) != 0u);
             ao_roughness_height = select(ao_roughness_height, sample.ao_roughness_height, (flags & 4u) != 0u);
             normals[i] = sample.normal_offset;
         }
         if (flags & 1u) == 0u {
-            let uv = xz * scale;
+            let uv = xz * scale + material.phase_cliff.xz;
             let mask = 1.0 - smoothstep(0.10, 0.30, footprint * scale);
-            let detail = 1.0 + 0.13 * mask * sin(dot(uv, vec2f(6.1, 4.7))) * sin(dot(uv, vec2f(-3.7, 7.3)));
+            let detail = 1.0 + 0.13 * mask * sin(6.28318530718 * (uv.x + uv.y)) * sin(6.28318530718 * (uv.y - uv.x));
             albedo *= detail;
         }
         colors[i] = material.color_roughness.rgb * albedo;
@@ -468,9 +558,26 @@ fn sample_layer(
     let lifted = vec3f(xz.x, input.lifted_height, xz.y);
     let relative = world_axes * lifted + surface.world_from_local[3].xyz;
     let radiance = world_directional_radiance(surface.view, relative, world_axes * dpdx(lifted), world_axes * dpdy(lifted));
+    let visibility = world_visibility_components(surface.view, input.world, geometric_normal, input.position.xy);
+    var csm = visibility.csm;
+    var sun = world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz);
+    if surface.material_grid.w > 0u {
+        // A dominant caster already carries the sun. A secondary caster must
+        // retain its own independent CSM and contact visibility.
+        if surface.view.caster_direction.w == 2.0 {
+            let cascades = surface.view.csm;
+            let w = far_weight(cascades.splits, dot(vec4f(input.world, 1.0), cascades.depth_axis));
+            if w > 0.0 && any(radiance.caster > vec3f(0.0)) {
+                csm = sun_visibility(csm, w, far_visibility(lifted, surface.view.caster_direction.xyz));
+            }
+        } else if any(radiance.sun > vec3f(0.0)) {
+            sun *= far_visibility(lifted, surface.view.sun_direction.xyz);
+        }
+    }
+    let caster = visibility.contact * visibility.cloud * csm;
     var direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz)
-        * (radiance.sun * world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz))
-        + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * radiance.caster * world_visibility(surface.view, input.world, geometric_normal, input.position.xy);
+        * (radiance.sun * sun)
+        + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * radiance.caster * caster;
     let receiver = scene_lighting_surface(input.position.xy, relative, geometric_normal);
     let local_range = scene_local_range(input.position.xy, relative);
     for (var word = local_range.x; word < local_range.y; word += 1u) {

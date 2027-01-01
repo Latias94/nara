@@ -18,6 +18,7 @@ impl TileCache {
     pub(super) fn get(
         &mut self,
         surfaces: &[crate::gpu::Surface<Arc<Terrain3d>>],
+        geometry: &HashMap<Entity, apron::TileGeometry>,
         mask: &nara_render_3d::ViewVisibility,
         origin: Vec3,
         clip: Mat4,
@@ -37,7 +38,12 @@ impl TileCache {
             }
             let eye = surface.local_eye(origin);
             if eye.into_iter().all(f64::is_finite)
-                && let Some(tiles) = visible_tiles(surface, eye, frustum.as_ref())
+                && let Some(tiles) = visible_tiles(
+                    surface,
+                    eye,
+                    frustum.as_ref(),
+                    geometry[&surface.entity].steps,
+                )
             {
                 self.visible.push((index, tiles));
             }
@@ -64,6 +70,7 @@ pub(super) fn visible_tiles(
     surface: &crate::gpu::Surface<Arc<Terrain3d>>,
     eye: [f64; 3],
     frustum: Option<&SurfaceFrustum>,
+    edge_steps: [f32; 4],
 ) -> Option<VisibleTiles> {
     let terrain = &surface.component;
     let field = &terrain.heightfield;
@@ -79,6 +86,10 @@ pub(super) fn visible_tiles(
     let mut quadrants = [0; MAX_RINGS];
     let last = Vec2::new((field.columns() - 1) as f32, (field.rows() - 1) as f32);
     let local = |p: Vec2| ((p / last).clamp(Vec2::ZERO, Vec2::ONE) - 0.5) * field.size();
+    // A shared border can move half a coarse interval tangentially. Keep the
+    // full vertical range even for cutout tiles since coverage is per fragment.
+    let [west, north, east, south] = edge_steps;
+    let snap = 0.5 * Vec2::new(north.max(south), west.max(east));
     for level in 0..count {
         let [x, z, step, _] = transforms[level];
         let center = Vec2::new(x, z);
@@ -91,8 +102,8 @@ pub(super) fn visible_tiles(
                     if q & 1 == 0 { radius } else { 0.0 },
                     if q & 2 == 0 { radius } else { 0.0 },
                 );
-            let lo = local(start);
-            let hi = local(start + (radius + shift));
+            let lo = local(start - snap);
+            let hi = local(start + (radius + shift) + snap);
             let tile = bounds.and_then(|b| {
                 Aabb3d::new(
                     Vec3::new(lo.x, b.min().y, lo.y),
@@ -216,7 +227,7 @@ fn terrain_tiles_use_the_pass_frustum_and_include_skirts() {
     let tiles = |x, y, z| {
         let clip = directx::orthographic(x, x + 3.0, y, y + 0.2, z + 3.0, z);
         let frustum = SurfaceFrustum::relative(clip, origin).unwrap();
-        visible_tiles(&surface, [0.0; 3], Some(&frustum))
+        visible_tiles(&surface, [0.0; 3], Some(&frustum), [0.; 4])
     };
     assert!(tiles(80.0, 0.0, 1.0).is_none());
     let visible = tiles(5.0, -1.0, 4.0).unwrap();
