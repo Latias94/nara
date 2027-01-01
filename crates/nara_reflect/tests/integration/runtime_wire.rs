@@ -1,7 +1,26 @@
-use nara_reflect::ComponentValueKind;
+use nara_reflect::{ComponentValue, ComponentValueKind};
 
-#[cfg(feature = "postcard")]
-use nara_reflect::ComponentValue;
+#[test]
+fn runtime_primitive_lists_round_trip_within_the_byte_budget() {
+    let value = ComponentValue::List((0..17_000).map(ComponentValue::U64).collect());
+    assert!(value.validate().is_err());
+    #[cfg(feature = "postcard")]
+    assert_eq!(
+        postcard::from_bytes(&postcard::to_stdvec(&value).unwrap()),
+        Ok(value.clone())
+    );
+    #[cfg(feature = "serde")]
+    {
+        assert_eq!(
+            serde_json::from_slice::<ComponentValue>(&serde_json::to_vec(&value).unwrap()).unwrap(),
+            value
+        );
+        assert_eq!(
+            ron::from_str::<ComponentValue>(&ron::to_string(&value).unwrap()).unwrap(),
+            value
+        );
+    }
+}
 
 #[cfg(feature = "serde")]
 #[test]
@@ -56,6 +75,36 @@ fn postcard_only_component_values_and_paths_reject_human_readable_codecs() {
             .to_string(),
     ] {
         assert!(error.contains("enable the serde feature for human-readable field paths"));
+    }
+}
+
+#[cfg(feature = "postcard")]
+#[test]
+fn primitive_sequences_cannot_expand_beyond_the_wire_budget() {
+    let bytes = 4 * 1024 * 1024;
+    let slots = bytes / size_of::<ComponentValue>() + 1;
+    let packed = bytes / size_of::<u32>() + 1;
+    for (tag, count, value) in [
+        (
+            6,
+            slots,
+            ComponentValue::List(vec![ComponentValue::U64(0); slots]),
+        ),
+        (11, packed, ComponentValue::PackedU32(vec![0; packed])),
+    ] {
+        assert!(postcard::to_stdvec(&value).is_err());
+        // Supply all elements so the decoder cannot reject a truncated frame first.
+        let mut wire = vec![tag];
+        wire.extend(postcard::to_stdvec(&count).unwrap());
+        if tag == 6 {
+            wire.extend(std::iter::repeat_n([3, 0], count).flatten()); // U64(0)
+        } else {
+            wire.resize(wire.len() + count, 0);
+        }
+        assert_eq!(
+            postcard::from_bytes::<ComponentValue>(&wire),
+            Err(postcard::Error::SerdeDeCustom)
+        );
     }
 }
 

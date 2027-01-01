@@ -35,6 +35,33 @@ use nara_scene::{
     spatial::{RenderOrder2d, Transform},
 };
 
+#[test]
+fn live_batch_preserves_write_confirmation_before_a_large_primitive_read() {
+    use nara_reflect::runtime_wire::{decode_json, encode_json};
+    use nara_scene::bridge::{
+        MAX_RUNTIME_BRIDGE_RESPONSE_BYTES, RUNTIME_BRIDGE_PROTOCOL_VERSION, RuntimeBatchResponse,
+        RuntimeOpResult,
+    };
+    let response = RuntimeBatchResponse {
+        protocol_version: RUNTIME_BRIDGE_PROTOCOL_VERSION,
+        session: 1,
+        revision: 2,
+        error: None,
+        results: vec![
+            RuntimeOpResult::Written,
+            RuntimeOpResult::Value(ComponentValue::List(
+                (0..17_000).map(ComponentValue::U64).collect(),
+            )),
+        ],
+    };
+    let bytes = encode_json(&response).unwrap();
+    assert!(bytes.len() < MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
+    assert_eq!(
+        decode_json::<RuntimeBatchResponse>(&bytes).unwrap(),
+        response
+    );
+}
+
 fn entity(index: u64) -> EntityUuid {
     format!("68ae151d-b7ef-43da-bb4c-{index:012x}")
         .parse()

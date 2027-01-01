@@ -483,6 +483,31 @@ fn dropping_play_service_finishes_a_pending_read_with_the_client_still_connected
 }
 
 #[test]
+fn shutdown_timeout_can_be_retried_after_discovery_lock_contention() {
+    let root = tempfile::tempdir().unwrap();
+    let server = EditorControlServer::bind(root.path(), root.path(), 1).unwrap();
+    let path = server.discovery_path().to_owned();
+    let lock_path = path.with_file_name(format!("{}.lock", server.endpoint().workspace_hash));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap();
+    lock.lock().unwrap();
+    let mut inbox = server.into_background(|| {}).unwrap();
+    assert_eq!(
+        inbox
+            .shutdown_timeout(Duration::from_millis(125))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    drop(lock);
+    inbox.shutdown_timeout(TEST_TIMEOUT).unwrap();
+    assert!(!path.try_exists().unwrap());
+}
+
+#[test]
 fn dropping_inbox_does_not_wait_for_a_stalled_or_panicking_wake() {
     for panic in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -494,7 +519,7 @@ fn dropping_inbox_does_not_wait_for_a_stalled_or_panicking_wake() {
             .into_background(move || {
                 wake.send(()).unwrap();
                 assert!(!panic, "test wake panic");
-                let _ = blocked.recv_timeout(TEST_TIMEOUT);
+                let _ = blocked.recv();
             })
             .unwrap();
         thread::scope(|scope| {
@@ -512,14 +537,11 @@ fn dropping_inbox_does_not_wait_for_a_stalled_or_panicking_wake() {
                 let _ = done.send(());
             });
             let result = dropped.recv_timeout(Duration::from_secs(2));
-            drop(release);
             result.expect("drop waited for the wake callback");
+            assert!(!discovery.try_exists().unwrap());
+            assert!(EditorControlClient::connect(root.path(), root.path()).is_err());
+            drop(release);
         });
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while discovery.try_exists().unwrap() {
-            assert!(Instant::now() < deadline, "worker did not unpublish");
-            thread::yield_now();
-        }
     }
 }
 

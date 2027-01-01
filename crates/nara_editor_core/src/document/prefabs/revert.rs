@@ -22,14 +22,16 @@ pub(in crate::document) fn revert_to_layer(
             OverrideMaps::consumer(scene, edit.instance)?.remove(&edit.address);
             return Ok(());
         }
-        let expanded = expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
+        let expanded =
+            expand_preview(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
         return clear_applied_overrides(scene, edit, registry, &expanded);
     }
 
     // Revert to a deeper layer (`Asset(id)` or `RootBase`): read the effective value at that
     // target layer, clear the local override if it already matches the immediate parent, or write
     // an override restoring the target layer's value.
-    let expanded = expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
+    let expanded =
+        expand_preview(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
     let catalog = registry.catalog();
     let chain = resolve_layer_chain(scene, library, edit.instance, edit.asset, &edit.path)?;
     let target_index = target.index(&chain)?;
@@ -37,7 +39,7 @@ pub(in crate::document) fn revert_to_layer(
     let target_doc = library
         .get(&target_step.asset)
         .ok_or(EditorError::MissingPrefab(target_step.asset))?;
-    let target_expanded = expand(target_doc, library, registry)?;
+    let target_expanded = expand_preview(target_doc, library, registry)?;
     let target_view = target_expanded
         .as_deref()
         .map_or(target_doc, |e| &e.document);
@@ -62,7 +64,7 @@ pub(in crate::document) fn revert_to_layer(
     // First remove the local override to see what the immediate parent provides.
     clear_applied_overrides(scene, edit, registry, &expanded)?;
     let without_local =
-        expand(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
+        expand_preview(scene, library, registry)?.ok_or(EditorError::StalePrefabOverride)?;
     let without_target =
         resolve_consumer_entity(scene, &without_local, edit.instance, edit.path.child_path())
             .ok_or(EditorError::StalePrefabOverride)?;

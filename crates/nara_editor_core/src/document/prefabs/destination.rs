@@ -256,13 +256,15 @@ pub(in crate::document) fn set_component(
     let expanded = projection(scene, prefabs, registry, previous, entity)?;
     let mut destination =
         Destination::resolve(scene, registry, expanded.as_deref(), entity, schema)?;
-    if let Storage::Records(_, records) = &mut destination.storage
-        && matches!(destination.context.scope, OverrideScope::Document)
-    {
+    if let Storage::Records(_, records) = &mut destination.storage {
+        let candidate = destination.context.scope.remap(replacement)?;
         if let Some(current) = records.get(component) {
-            check_read_only_fields(schema, known(component, current, schema)?, replacement)?;
+            validate_change(schema, known(component, current, schema)?, &candidate)?;
         }
-        records.insert(component.clone(), record.clone());
+        records.insert(
+            component.clone(),
+            SceneComponent::known(record.version(), candidate.into_owned()),
+        );
         return Ok(());
     }
     let target = destination

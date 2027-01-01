@@ -383,7 +383,9 @@ impl DocumentWorkspace {
         let saved_changes = replacements
             .iter()
             .filter_map(|&(id, next)| {
-                (next.document.saved_scene != self.sessions[&id].document.saved_scene).then_some(id)
+                (next.document.saved_scene != self.sessions[&id].document.saved_scene
+                    || self.pending_saves.contains_key(&id))
+                .then_some(id)
             })
             .collect();
         self.validate_saved_reloads(&replacements, &saved_changes)?;

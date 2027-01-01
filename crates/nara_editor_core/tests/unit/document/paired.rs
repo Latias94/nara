@@ -46,11 +46,17 @@ fn registry() -> EditorRegistry {
 }
 
 fn session(scene: SceneDocument, save: Option<&Path>) -> EditorSession {
-    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry());
-    if let Some(path) = save {
-        session.save_as(path).unwrap();
-    }
-    session
+    // Seed disk fixtures before the workspace supplies their open prefab libraries.
+    let registry = registry();
+    let document = if let Some(path) = save {
+        scene
+            .write_with(path, registry.catalog().components())
+            .unwrap();
+        EditorDocument::open_with(path, registry.catalog().components()).unwrap()
+    } else {
+        EditorDocument::new(scene).unwrap()
+    };
+    EditorSession::new(document, registry)
 }
 
 fn set(entity: u64, path: &str, value: ComponentValue) -> EditorCommand {
@@ -653,6 +659,48 @@ fn incoming_scene_and_prefab_histories_are_checked_before_admission() {
             assert_eq!(fixture.workspace.revisions(), revisions);
         }
     }
+}
+
+#[test]
+fn external_prefab_reload_checks_the_saved_consumer_after_history_pruning() {
+    let folder = tempfile::tempdir().unwrap();
+    let Fixture {
+        mut workspace,
+        source,
+        sibling,
+        ..
+    } = Fixture::new(Some(folder.path()));
+    let asset = *workspace.sources.keys().next().unwrap();
+    let shorter = workspace.session(source).unwrap().document.scene.clone();
+    workspace
+        .apply(source, set(1, "slots", slots(&[1, 2, 3])))
+        .unwrap();
+    workspace.save(source).unwrap();
+    workspace
+        .apply(sibling, set(3, "slots[2]", ComponentValue::U64(90)))
+        .unwrap();
+    workspace.save(sibling).unwrap();
+    let edit = workspace
+        .session(sibling)
+        .unwrap()
+        .prefab_overrides(id(3))
+        .pop()
+        .unwrap();
+    workspace
+        .apply(sibling, EditorCommand::RevertPrefabOverride(edit))
+        .unwrap();
+    for index in 0..256 {
+        workspace
+            .apply(sibling, rename(3, format!("Edit {index}")))
+            .unwrap();
+    }
+    workspace.close_document(source).unwrap();
+    let before = workspace.revisions();
+    assert!(
+        matches!(workspace.reload_open_sources(BTreeMap::new(),[(asset,shorter)].into()),Err(EditorError::PrefabApplyDocument { document, .. }) if document == sibling)
+    );
+    assert_eq!(workspace.revisions(), before);
+    assert_eq!(projected(&workspace, sibling), slots(&[1, 2, 3]));
 }
 
 #[test]

@@ -52,6 +52,35 @@ impl ComponentValueDecodeBudget {
         Ok(())
     }
 
+    // Only standalone tagged lists can carry runtime primitive vectors. Dynamic schema
+    // fields and all structural nodes retain the ordinary shared node limit.
+    pub(super) fn check_list<E: de::Error>(&self, count: Option<usize>) -> Result<(), E> {
+        if !self.standalone {
+            return self.check_children(count);
+        }
+        if let Some(count) = count {
+            check_wire_bytes(list_bytes(count)).map_err(E::custom)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_item<E: de::Error>(&mut self, value: &ComponentValue) -> Result<(), E> {
+        if !self.standalone {
+            return Ok(());
+        }
+        let payload = match value {
+            ComponentValue::Bool(_)
+            | ComponentValue::U64(_)
+            | ComponentValue::I64(_)
+            | ComponentValue::F64(_) => 8,
+            ComponentValue::AssetReference(_) | ComponentValue::EntityReference(_) => 16,
+            _ => return Ok(()),
+        };
+        self.usage
+            .account_scalar_slot(payload)
+            .map_err(budget_error)
+    }
+
     pub(super) fn check_bytes<E: de::Error>(&self, bytes: usize) -> Result<(), E> {
         self.usage.check_bytes(bytes).map_err(budget_error)
     }
@@ -96,6 +125,23 @@ impl ComponentValueDecodeBudget {
             "enable the postcard feature for binary component values",
         ))
     }
+}
+
+// A tagged list has an eight-byte container charge in both codecs. Primitive
+// elements occupy full ComponentValue slots, even when the wire uses varints.
+pub(super) fn list_bytes(count: usize) -> usize {
+    count
+        .saturating_mul(size_of::<ComponentValue>())
+        .saturating_add(8)
+}
+
+pub(super) fn check_wire_bytes(bytes: usize) -> Result<(), ComponentShapeError> {
+    ShapeBudget::default()
+        .check_bytes(bytes)
+        .map_err(|kind| ComponentShapeError {
+            path: Default::default(),
+            kind,
+        })
 }
 
 pub(super) fn budget_error<E: de::Error>(kind: ComponentShapeErrorKind) -> E {

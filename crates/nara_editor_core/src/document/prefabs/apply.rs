@@ -130,7 +130,7 @@ impl EditorSession {
                 && (!nested_path.is_empty() || !has_local_component(target, path.component()));
 
             if collider::is_collider(schema.id()) {
-                let projection = expand(&upstream, &self.prefabs, &self.registry)?;
+                let projection = expand_preview(&upstream, &self.prefabs, &self.registry)?;
                 let target_row_proj = if use_nested_override {
                     projection
                         .as_ref()
@@ -194,7 +194,7 @@ impl EditorSession {
                     &SceneComponent::known(schema.version(), next),
                 )?;
             } else if use_nested_override {
-                let projected = expand(&upstream, &self.prefabs, &self.registry)?
+                let projected = expand_preview(&upstream, &self.prefabs, &self.registry)?
                     .ok_or(EditorError::NotPrefabInstance(upstream_entity))?;
                 let nested = PrefabOverridePath::new(
                     nested_path.iter().copied(),
@@ -252,7 +252,7 @@ impl EditorSession {
         let mut after = self.document.scene.clone();
         clear_applied_overrides(&mut after, edit, &self.registry, expanded)?;
         upstream.validate()?;
-        let preview = expand(&after, &library, &self.registry)?;
+        let preview = expand_preview(&after, &library, &self.registry)?;
         let observed = applied_value_with_catalog(
             &after,
             preview.as_deref().ok_or(EditorError::StalePrefabOverride)?,
@@ -318,7 +318,7 @@ fn apply_value_to_variant(
         return set_record_field(records, schema, *first, field, value);
     }
 
-    let current_expanded = expand(doc, prefabs, registry)?;
+    let current_expanded = expand_preview(doc, prefabs, registry)?;
     // Applying from a scene into a variant must use the same mount and relative
     // address as an edit made directly in the variant's Inspector.
     if let [mount, rest @ ..] = relative_child_path
@@ -353,7 +353,7 @@ fn apply_value_to_variant(
         })
         .or_else(|| {
             prefabs.get(&variant_base_asset).and_then(|base_doc| {
-                let base_exp = expand(base_doc, prefabs, registry).ok().flatten();
+                let base_exp = expand_preview(base_doc, prefabs, registry).ok().flatten();
                 relative_entity(
                     base_exp.as_deref().map_or(base_doc, |e| &e.document),
                     None,

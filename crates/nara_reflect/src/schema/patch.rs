@@ -414,15 +414,12 @@ impl KeyedListPatch {
                     key: target_key.clone(),
                 });
             }
-            for (field_path, replacement) in field_patches {
+            for field_path in field_patches.keys() {
                 if field_path.is_empty() {
                     return Err(KeyedListPatchError::EmptyPatchFieldPath {
                         key: target_key.clone(),
                     });
                 }
-                replacement
-                    .validate()
-                    .map_err(|err| KeyedListPatchError::Validation(err.to_string()))?;
                 if matches!(
                     field_path.segments().first(),
                     Some(ComponentFieldPathSegment::Field(name)) if name == &member.name
@@ -468,7 +465,7 @@ impl KeyedListPatch {
             let mut indexes = crate::value::NestedIndexes::default();
             let target_val = &mut working.nodes[index].value;
             for (field_path, replacement) in field_patches {
-                let resolved = indexes
+                let (resolved, leaf) = indexes
                     .resolve_write(target_val, field_path, item)
                     .map_err(|source| match source {
                         ComponentFieldPathError::CannotMutateKeyMember { member, .. } => {
@@ -482,6 +479,11 @@ impl KeyedListPatch {
                             source: other,
                         },
                     })?;
+                match leaf {
+                    Some(shape) => shape.validate_value(replacement),
+                    None => replacement.validate(),
+                }
+                .map_err(|err| KeyedListPatchError::Validation(err.to_string()))?;
                 target_val
                     .set_path(&resolved, replacement.clone())
                     .map_err(|source| KeyedListPatchError::Path {
@@ -883,6 +885,49 @@ mod keyed_list_tests {
     }
 
     #[test]
+    fn insert_and_patch_accept_the_same_large_typed_list() {
+        let id = ComponentFieldId::new("id");
+        let scalar = ComponentValueShape::scalar(ComponentValueKind::U64);
+        let shape = ComponentValueShape::keyed_list(
+            ComponentValueShape::Record {
+                members: vec![
+                    ComponentShapeMember::new("id", scalar.clone()).with_id(id.clone()),
+                    ComponentShapeMember::new("data", ComponentValueShape::list(scalar))
+                        .with_id(ComponentFieldId::new("data")),
+                ],
+            },
+            id,
+        );
+        let data = ComponentValue::List((0..17_000).map(ComponentValue::U64).collect());
+        let item = |data| ComponentValue::map([("id", ComponentValue::U64(1)), ("data", data)]);
+        let insert = KeyedListPatch {
+            insert: vec![KeyedListInsert {
+                value: item(data.clone()),
+                anchor: InsertAnchor::End,
+            }],
+            ..Default::default()
+        };
+        let patch = KeyedListPatch {
+            patch: BTreeMap::from([(
+                ComponentPropertyKey::U64(1),
+                BTreeMap::from([(ComponentFieldPath::from_fields(["data"]), data)]),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            insert
+                .validate_and_apply(&ComponentValue::List(vec![]), &shape)
+                .unwrap(),
+            patch
+                .validate_and_apply(
+                    &ComponentValue::List(vec![item(ComponentValue::List(vec![]))]),
+                    &shape
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn nested_batch_resolves_children_once_and_invalidates_replaced_lists() {
         let count = MAX_KEYED_LIST_PATCH_OPS;
         let key = ComponentPropertyKey::String("parent".into());
@@ -928,7 +973,7 @@ mod keyed_list_tests {
             indexes.resolve_write(&target, &path(i), &item).unwrap();
         }
         assert_eq!(indexes.builds(), 1);
-        let replacement = indexes
+        let (replacement, _) = indexes
             .resolve_write(
                 &target,
                 &ComponentFieldPath::from_fields(["children"]),
@@ -945,6 +990,7 @@ mod keyed_list_tests {
             indexes
                 .resolve_write(&target, &path(2), &item)
                 .unwrap()
+                .0
                 .to_string(),
             "children[0].damage"
         );

@@ -908,6 +908,108 @@ fn rejected_new_and_copy_paths_create_no_document_locks() {
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn local_journal_rollback_validates_new_consumers_before_adopting_any_baseline() {
+    use nara_core::vfs::VfsPath;
+    let (root, project) = save_project();
+    let example = Fixture::new(None);
+    let source_scene = example
+        .workspace
+        .session(example.source)
+        .unwrap()
+        .document
+        .scene
+        .clone();
+    let path = project.asset_directory().join("inventory.prefab.ron");
+    source_scene
+        .write_with(&path, registry().catalog().components())
+        .unwrap();
+    let mut project = crate::EditorProject::open(root.path()).unwrap();
+    let asset = project
+        .asset_reference(&VfsPath::new("inventory.prefab.ron").unwrap())
+        .unwrap()
+        .id;
+    let mut ws = DocumentWorkspace::new();
+    let source = ws
+        .open_prefab(
+            asset,
+            EditorSession::new(
+                EditorDocument::open_with(&path, registry().catalog().components()).unwrap(),
+                registry(),
+            ),
+        )
+        .unwrap();
+    let mut other = doc(72);
+    other.entities.push(SceneEntity::new(id(73), "Before"));
+    let other = ws.open_scene(session(other, None)).unwrap();
+    let (other_asset, _) = ws
+        .save_new_scene(
+            &mut project,
+            other,
+            &VfsPath::new("other.scene.ron").unwrap(),
+            0,
+        )
+        .unwrap();
+    let other_path = project.asset_directory().join("other.scene.ron");
+    let before = fs::read(&other_path).unwrap();
+    ws.apply(source, set(1, "slots", slots(&[1, 2, 3])))
+        .unwrap();
+    ws.apply(other, rename(73, "Published")).unwrap();
+    let resolve = |tab| Some(if tab == source { asset } else { other_asset });
+    crate::document::disk::FAIL_SCENE_SYNC.set(true);
+    let result = ws.save_selected(&mut project, resolve, 0, None);
+    assert!(result.failures.is_empty(), "{result:?}");
+    assert_eq!(ws.pending_saves.len(), 2);
+    let mut consumer = doc(82);
+    let mut mount = SceneEntity::new(id(83), "Consumer");
+    mount.prefab = Some(PrefabInstance::new(asset));
+    consumer.entities.push(mount);
+    let mut tab = session(consumer, None);
+    tab.set_prefabs(ws.session(source).unwrap().prefabs.clone())
+        .unwrap();
+    tab.apply(set(83, "slots[2]", ComponentValue::U64(99)))
+        .unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    tab.save_as(folder.path().join("consumer.scene.ron"))
+        .unwrap();
+    // The old two-slot version now exists only in the journal, outside Undo.
+    for index in 0..256 {
+        ws.apply(source, rename(1, format!("Source edit {index}")))
+            .unwrap();
+    }
+    let consumer = ws.open_scene(tab).unwrap();
+    ws.apply(other, rename(73, "Local edit")).unwrap();
+    let baseline = ws.session(other).unwrap().document.baseline_hash;
+    let history = ws.session(other).unwrap().history.revision();
+    fs::write(&other_path, before).unwrap();
+    let result = ws.save_selected(&mut project, resolve, 0, Some(consumer));
+    assert!(
+        matches!(result.failures.as_slice(), [WorkspaceSaveError::Journal(_)]),
+        "{result:?}"
+    );
+    assert_eq!(ws.pending_saves.len(), 2);
+    let unchanged = ws.session(other).unwrap();
+    assert_eq!(unchanged.document.baseline_hash, baseline);
+    assert_eq!(unchanged.history.revision(), history);
+    assert!(unchanged.is_dirty());
+    assert_eq!(unchanged.document.scene.entities[0].name, "Local edit");
+    assert_eq!(projected(&ws, consumer), slots(&[1, 2, 99]));
+    ws.close_document(consumer).unwrap();
+    let inactive = ws.open_scene(session(doc(88), None)).unwrap();
+    let result = ws.save_selected(&mut project, resolve, 0, Some(inactive));
+    assert!(result.failures.is_empty(), "{result:?}");
+    assert!(ws.pending_saves.is_empty());
+    let recovered = ws.session(other).unwrap();
+    assert_eq!(
+        recovered.document.saved_scene.as_ref().unwrap().entities[0].name,
+        "Before"
+    );
+    assert_eq!(recovered.history.revision(), history);
+    assert_eq!(recovered.document.scene.entities[0].name, "Local edit");
+    assert!(recovered.is_dirty());
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn failed_target_barrier_preserves_journal_and_recovers_every_published_baseline() {
     use nara_core::{ProjectWorkspaceLayout, vfs::VfsPath};
     let (root, mut project) = save_project();

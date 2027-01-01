@@ -987,7 +987,7 @@ impl InspectorTarget<'_> {
             return Some(
                 if field
                     .default_value()
-                    .is_some_and(|default| same_compact_value(field.shape(), default, value))
+                    .is_some_and(|default| same_schema_value(field.shape(), default, value))
                 {
                     PersistentSource::Default
                 } else {
@@ -1070,7 +1070,7 @@ impl InspectorTarget<'_> {
     }
 }
 
-fn same_compact_value(
+fn same_schema_value(
     shape: &ComponentValueShape,
     left: &ComponentValue,
     right: &ComponentValue,
@@ -1079,7 +1079,7 @@ fn same_compact_value(
     use ComponentValueShape as Shape;
     left == right
         || match (shape, left, right) {
-            (Shape::Optional { value }, _, _) => same_compact_value(value, left, right),
+            (Shape::Optional { value }, _, _) => same_schema_value(value, left, right),
             (Shape::Set { item }, _, _) => same_set_members(item, left, right),
             (
                 Shape::Scalar {
@@ -1089,21 +1089,35 @@ fn same_compact_value(
                 Value::F64(left),
                 Value::F64(right),
             ) => left.get() as f32 == right.get() as f32,
+            (Shape::Enum { variants }, Value::Map(left), Value::Map(right))
+                if left.len() == 1 && right.len() == 1 =>
+            {
+                let (name, payload) = left.first_key_value().unwrap();
+                variants
+                    .iter()
+                    .find(|variant| &variant.name == name)
+                    .and_then(|variant| variant.payload.as_ref())
+                    .zip(right.get(name))
+                    .is_some_and(|(shape, other)| same_schema_value(shape, payload, other))
+            }
             (Shape::Record { members }, Value::Map(left), Value::Map(right)) => {
-                members.iter().all(|member| {
-                    match (left.get(&member.name), right.get(&member.name)) {
-                        (Some(left), Some(right)) => same_compact_value(&member.shape, left, right),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                })
+                left.len() == right.len()
+                    && members.iter().all(|member| {
+                        match (left.get(&member.name), right.get(&member.name)) {
+                            (Some(left), Some(right)) => {
+                                same_schema_value(&member.shape, left, right)
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        }
+                    })
             }
             (Shape::Map { value }, Value::Map(left), Value::Map(right)) => {
                 left.len() == right.len()
                     && left.iter().all(|(key, left)| {
                         right
                             .get(key)
-                            .is_some_and(|right| same_compact_value(value, left, right))
+                            .is_some_and(|right| same_schema_value(value, left, right))
                     })
             }
             (
@@ -1115,7 +1129,7 @@ fn same_compact_value(
                     && left
                         .iter()
                         .zip(right)
-                        .all(|(left, right)| same_compact_value(item, left, right))
+                        .all(|(left, right)| same_schema_value(item, left, right))
             }
             _ => false,
         }
@@ -1147,11 +1161,10 @@ fn same_field_value(
     left: Option<&ComponentValue>,
     right: Option<&ComponentValue>,
 ) -> bool {
-    match (shape, left, right) {
-        (ComponentValueShape::Set { item }, Some(left), Some(right)) => {
-            same_set_members(item, left, right)
-        }
-        _ => left == right,
+    match (left, right) {
+        (Some(left), Some(right)) => same_schema_value(shape, left, right),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -1179,8 +1192,25 @@ fn reordered_set_matches_both_default_and_sample_baseline() {
     };
     let left = ComponentValue::List(vec![ComponentValue::I64(1), ComponentValue::I64(2)]);
     let right = ComponentValue::List(vec![ComponentValue::I64(2), ComponentValue::I64(1)]);
-    assert!(same_compact_value(&shape, &left, &right));
+    assert!(same_schema_value(&shape, &left, &right));
     assert!(same_field_value(&shape, Some(&left), Some(&right)));
+    let optional = ComponentValueShape::optional(shape.clone());
+    assert!(same_field_value(&optional, Some(&left), Some(&right)));
+    let tagged = ComponentValueShape::Enum {
+        variants: vec![nara_reflect::ComponentEnumVariant {
+            name: "Members".into(),
+            discriminant: 0,
+            payload: Some(shape),
+        }],
+    };
+    let wrap = |value| ComponentValue::map([("Members", value)]);
+    assert!(same_field_value(
+        &tagged,
+        Some(&wrap(left.clone())),
+        Some(&wrap(right.clone()))
+    ));
+    let ordered = ComponentValueShape::list(nara_reflect::ComponentValueKind::I64.into());
+    assert!(!same_field_value(&ordered, Some(&left), Some(&right)));
 }
 
 #[test]

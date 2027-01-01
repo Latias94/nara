@@ -220,9 +220,13 @@ pub struct QuantizedHostMessage {
     pub payload: Vec<u8>,
 }
 
+/// Unique identity shared by clones of a locally frozen message batch.
+#[derive(Clone, Debug)]
+pub struct LocalMessageReceipt(pub(crate) std::sync::Arc<()>);
+
 /// Orphan-rule-safe deterministic wire input bundle for one player (supporting one or more local
 /// seats, ordered host fixed messages, and replay buffer-clear decisions bound to a single frame).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct QuantizedInputFrame {
     pub layout_version: u16,
     pub held: Vec<QuantizedHeldAction>,
@@ -232,7 +236,25 @@ pub struct QuantizedInputFrame {
     pub buffer_discards: Vec<u32>,
     pub replay_buffer_clear: bool,
     pub host_messages: Vec<QuantizedHostMessage>,
+    /// Local receipt for a frozen queue prefix. Excluded from prediction, equality and wire data.
+    pub receipt: Option<LocalMessageReceipt>,
 }
+
+// Reelback compares deterministic input, including after a wire round trip.
+impl PartialEq for QuantizedInputFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout_version == other.layout_version
+            && self.held == other.held
+            && self.continuous == other.continuous
+            && self.edges == other.edges
+            && self.progress == other.progress
+            && self.buffer_discards == other.buffer_discards
+            && self.replay_buffer_clear == other.replay_buffer_clear
+            && self.host_messages == other.host_messages
+    }
+}
+
+impl Eq for QuantizedInputFrame {}
 
 impl Default for QuantizedInputFrame {
     fn default() -> Self {
@@ -245,6 +267,7 @@ impl Default for QuantizedInputFrame {
             buffer_discards: Vec::new(),
             replay_buffer_clear: false,
             host_messages: Vec::new(),
+            receipt: None,
         }
     }
 }
@@ -269,6 +292,11 @@ pub trait NetworkInput: Clone + PartialEq + Default + InputCodec + Send + Sync +
     }
     fn host_messages(&self) -> &[QuantizedHostMessage] {
         &[]
+    }
+    /// Match a local submission to its frozen queue prefix. Only inputs frozen by
+    /// the simulation can acknowledge pending host messages.
+    fn same_local_sample(&self, other: &Self) -> bool {
+        self.host_messages().is_empty() && self == other
     }
     /// Optional frame-bound `replay_buffer_clear` override.
     fn replay_buffer_clear(&self) -> Option<bool> {
@@ -297,6 +325,52 @@ pub(crate) fn validate_arena_actions(
         ));
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct FrameCapacity {
+    held: usize,
+    continuous: usize,
+    edges: usize,
+    progress: usize,
+    discards: usize,
+}
+
+impl FrameCapacity {
+    fn include(&mut self, input: &QuantizedInputFrame, predicted: bool) -> Result<(), NetError> {
+        fn add(total: &mut usize, count: usize, limit: usize) -> Result<(), NetError> {
+            *total = total
+                .checked_add(count)
+                .filter(|&n| n <= limit)
+                .ok_or(nara_input::RecordedActionsError::InvalidSnapshot)?;
+            Ok(())
+        }
+        let continuous = input.continuous.as_ref().unwrap_or(&input.held).len();
+        add(
+            &mut self.held,
+            if predicted {
+                continuous
+            } else {
+                input.held.len()
+            },
+            MAX_FIXED_HELD_ACTIONS,
+        )?;
+        add(&mut self.continuous, continuous, MAX_FIXED_HELD_ACTIONS)?;
+        add(
+            &mut self.progress,
+            input.progress.len(),
+            MAX_FIXED_HELD_ACTIONS,
+        )?;
+        if !predicted {
+            add(&mut self.edges, input.edges.len(), MAX_FIXED_EDGES)?;
+            add(
+                &mut self.discards,
+                input.buffer_discards.len(),
+                MAX_SEAT_ACTION_MAPS,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl QuantizedInputFrame {
@@ -367,6 +441,7 @@ impl QuantizedInputFrame {
             buffer_discards,
             replay_buffer_clear,
             host_messages,
+            receipt: None,
         };
         frame.validate()?;
         Ok(frame)
@@ -432,6 +507,10 @@ impl QuantizedInputFrame {
 
     /// Merges multiple disjoint player frames into one deterministic [`RecordedActions`] snapshot.
     pub fn merge_to_recorded_actions(frames: &[Self]) -> Result<RecordedActions, NetError> {
+        let mut capacity = FrameCapacity::default();
+        for frame in frames {
+            capacity.include(frame, false)?;
+        }
         let mut by_seat = BTreeMap::new();
         for frame in frames {
             frame.collect_seats(&mut by_seat)?;
@@ -504,31 +583,41 @@ impl QuantizedInputFrame {
                 }
                 *source = Some((frame, input));
             }
-            let mut by_seat = BTreeMap::new();
+            // Keep borrowed confirmations and prediction sources until the complete frame
+            // fits. Only Reelback can resolve evicted predecessors and retired players.
+            let mut capacity = FrameCapacity::default();
+            let mut inputs = Vec::with_capacity(queues.len());
             for (player, queue) in queues.iter().enumerate() {
-                if let Some(confirmed) = queue.get_confirmed(frame) {
+                use std::borrow::Cow;
+                let (input, prediction) = if let Some(confirmed) = queue.get_confirmed(frame) {
                     sources[player] = None;
-                    confirmed.collect_seats(&mut by_seat)?;
+                    (Cow::Borrowed(confirmed), None)
                 } else if let Some((at, proposed)) = sources[player] {
-                    if at == frame {
-                        proposed.collect_seats(&mut by_seat)?;
-                    } else {
-                        NaraInputPredictor
-                            .predict(
-                                PredictionContext {
-                                    player,
-                                    target_frame: frame,
-                                    last_confirmed_frame: Some(at),
-                                },
-                                Some(proposed),
-                                &default,
-                            )
-                            .collect_seats(&mut by_seat)?;
-                    }
+                    (Cow::Borrowed(proposed), (at != frame).then_some(at))
                 } else {
                     let (input, _) = queue
                         .peek_for_sim(player, frame, &NaraInputPredictor, &default)
                         .map_err(|_| NetError::InvalidConfig("missing retained player input"))?;
+                    (Cow::Owned(input), None)
+                };
+                capacity.include(&input, prediction.is_some())?;
+                inputs.push((input, prediction));
+            }
+            let mut by_seat = BTreeMap::new();
+            for (player, (input, prediction)) in inputs.into_iter().enumerate() {
+                if let Some(at) = prediction {
+                    NaraInputPredictor
+                        .predict(
+                            PredictionContext {
+                                player,
+                                target_frame: frame,
+                                last_confirmed_frame: Some(at),
+                            },
+                            Some(&input),
+                            &default,
+                        )
+                        .collect_seats(&mut by_seat)?;
+                } else {
                     input.collect_seats(&mut by_seat)?;
                 }
             }
@@ -611,6 +700,11 @@ impl NetworkInput for QuantizedInputFrame {
         Ok(recorded)
     }
 
+    fn same_local_sample(&self, other: &Self) -> bool {
+        self == other
+            && (self.host_messages.is_empty()
+                || matches!((&self.receipt, &other.receipt), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(&a.0,&b.0)))
+    }
     fn host_messages(&self) -> &[QuantizedHostMessage] {
         &self.host_messages
     }
@@ -680,6 +774,7 @@ impl InputPredictor<QuantizedInputFrame> for NaraInputPredictor {
             buffer_discards: Vec::new(),
             replay_buffer_clear: false,
             host_messages: Vec::new(),
+            receipt: None,
         }
     }
 }
@@ -824,6 +919,7 @@ impl InputCodec for QuantizedInputFrame {
             buffer_discards,
             replay_buffer_clear,
             host_messages,
+            receipt: None,
         };
         frame.validate().map_err(|_| DecodeError::ValueOutOfRange)?;
         Ok(frame)

@@ -692,7 +692,7 @@ impl EditorSession {
             return Err(EditorError::WorkspaceManagedDocument);
         }
         self.require_idle_for_edit()?;
-        let expanded = prefabs::expand(&document.scene, &prefabs, &self.registry)?;
+        let expanded = prefabs::expand_strict(&document.scene, None, &prefabs, &self.registry)?;
         #[cfg(any(unix, windows))]
         self.clear_clean_autosave()?;
         #[cfg(any(unix, windows))]

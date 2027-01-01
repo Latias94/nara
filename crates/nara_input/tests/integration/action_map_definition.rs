@@ -1126,6 +1126,32 @@ fn cloned_bindings_retain_the_actual_definition_owner_until_the_last_handle_drop
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn same_input_rebind_rebuilds_storage_independently_of_the_resource_owner() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let owner = Arc::new(DefinitionOwner {
+        definition: sample_definition(ActionMapLimits::default()).unwrap(),
+        drops: Arc::clone(&drops),
+    });
+    let weak = Arc::downgrade(&owner);
+    let bindings = ActionMapBindings::from_owner(Arc::clone(&owner));
+    let original = bindings.definition();
+    let selected = &original.bindings()[0];
+    let rebound = original
+        .rebind(0, selected, selected.input, RebindPolicy::Replace)
+        .unwrap()
+        .into_bindings();
+    assert_eq!(original.bindings(), rebound.definition().bindings());
+    assert!(!std::ptr::eq(
+        original.bindings(),
+        rebound.definition().bindings()
+    ));
+    drop((owner, bindings));
+    assert!(weak.upgrade().is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(rebound.definition().bindings().len(), 3);
+}
+
 struct StateRetention {
     drops: Arc<AtomicUsize>,
 }

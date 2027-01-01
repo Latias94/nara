@@ -122,9 +122,7 @@ impl ActionMapDefinition {
     ) -> Result<Self, ActionMapError> {
         let selected = self.rebind_target(slot, expected)?;
         if selected.input == input && self.is_binding_active(slot) {
-            return Ok(Self {
-                data: self.data.clone(),
-            });
+            return self.rebuild(self.limits(), |_, _, _| {});
         }
         let swap = if policy == RebindPolicy::Swap {
             let mut conflicts = self

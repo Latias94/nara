@@ -70,6 +70,17 @@ impl ShapeBudget {
         }
     }
 
+    #[cfg(any(feature = "serde", feature = "postcard"))]
+    pub(crate) fn account_scalar_slot(
+        &mut self,
+        payload: usize,
+    ) -> Result<(), ComponentShapeErrorKind> {
+        // Replace the provisional scalar node and payload charge with its inline list slot.
+        self.add_bytes(size_of::<ComponentValue>() - payload)?;
+        self.nodes -= 1;
+        Ok(())
+    }
+
     pub(crate) fn check_nodes(&self, count: usize) -> Result<(), ComponentShapeErrorKind> {
         if count > MAX_SHAPE_NODES - self.nodes {
             Err(ComponentShapeErrorKind::NodeLimit)

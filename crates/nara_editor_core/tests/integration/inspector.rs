@@ -621,6 +621,151 @@ fn pending_mesh_is_a_field_draft_only_and_can_be_cancelled() {
 }
 
 #[test]
+fn inherited_collider_drafts_cannot_be_saved_or_adopted_as_disk_baselines() {
+    use nara_editor_core::{DocumentWorkspace, EditorCommand};
+    use nara_reflect::Schema;
+    use nara_scene::{authoring::prefab::PrefabVariant, components::Collider3dSource};
+    let registry = EditorRegistry::new(
+        [Collider3dSource::type_schema().unwrap()],
+        Default::default(),
+    )
+    .unwrap();
+    let base = AssetId::try_from_uuid(entity(42).as_uuid()).unwrap();
+    let wrapper = AssetId::try_from_uuid(entity(43).as_uuid()).unwrap();
+    let component = ComponentTypeId::new(Collider3dSource::COMPONENT_ID);
+    for kind in ["ordinary", "nested", "variant"] {
+        let temp = tempfile::tempdir().unwrap();
+        let variant = kind == "variant";
+        let path = temp.path().join(if variant {
+            "test.prefab.ron"
+        } else {
+            "test.scene.ron"
+        });
+        let mut template = document(32);
+        let mut root = SceneEntity::new(entity(11), "Collider");
+        root.set(&Collider3dSource::default()).unwrap();
+        template.entities.push(root);
+        let mut library = std::collections::BTreeMap::from([(base, template)]);
+        let mut scene = document(31);
+        if variant {
+            scene.variant = Some(PrefabVariant::new(base));
+        } else {
+            let mut mount = SceneEntity::new(entity(1), "Mount");
+            let asset = if kind == "nested" {
+                let mut nested = document(33);
+                nested.entities.push(SceneEntity::new(entity(12), "Parent"));
+                let mut child = SceneEntity::new(entity(13), "Nested");
+                child.parent = Some(entity(12));
+                child.prefab = Some(PrefabInstance::new(base));
+                nested.entities.push(child);
+                library.insert(wrapper, nested);
+                wrapper
+            } else {
+                base
+            };
+            mount.prefab = Some(PrefabInstance::new(asset));
+            scene.entities.push(mount);
+        }
+        let mut tab = EditorSession::new(EditorDocument::new(scene).unwrap(), registry.clone());
+        tab.set_prefabs(library).unwrap();
+        tab.save_as(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let target = tab
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.components.contains_key(&component))
+            .unwrap()
+            .id;
+        let edit = EditorCommand::SetField {
+            entities: vec![target],
+            component: component.clone(),
+            path: "shape".parse().unwrap(),
+            value: ComponentValue::from("mesh_bounds"),
+        };
+        assert!(tab.apply(edit).unwrap());
+        assert!(tab.save().is_err(), "{kind}");
+        let draft = tab.document().scene().clone();
+        let mut ws = DocumentWorkspace::new();
+        let id = if variant {
+            ws.open_prefab(wrapper, tab)
+        } else {
+            ws.open_scene(tab)
+        }
+        .unwrap();
+        assert!(ws.save(id).is_err(), "{kind}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(ws.undo(id).unwrap());
+        draft.write(&path).unwrap();
+        assert!(ws.accept_disk_version(id).is_err(), "{kind}");
+        assert_ne!(ws.session(id).unwrap().document().scene(), &draft);
+    }
+}
+
+#[test]
+fn set_component_replaces_a_mount_owned_collider_as_one_value() {
+    use nara_editor_core::EditorCommand;
+    use nara_reflect::Schema;
+    use nara_scene::components::Collider3dSource;
+    let registry = EditorRegistry::new(
+        [Collider3dSource::type_schema().unwrap()],
+        Default::default(),
+    )
+    .unwrap();
+    let asset = AssetId::try_from_uuid(entity(42).as_uuid()).unwrap();
+    let mesh = AssetId::try_from_uuid(entity(43).as_uuid()).unwrap();
+    let mut prefab = document(32);
+    prefab.entities.push(SceneEntity::new(entity(11), "Root"));
+    let mut scene = document(31);
+    scene.assets.insert(
+        "mesh".into(),
+        SceneAssetRecord {
+            id: mesh,
+            hint: VfsPath::new("mesh.glb").unwrap(),
+        },
+    );
+    let mut mount = SceneEntity::new(entity(1), "Mount");
+    let mut instance = PrefabInstance::new(asset);
+    let component = ComponentTypeId::new(Collider3dSource::COMPONENT_ID);
+    let record = |source: Collider3dSource| {
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            source.encode_component().unwrap(),
+        )
+    };
+    instance.added_components.insert(
+        component.clone(),
+        record(Collider3dSource {
+            shape: "mesh_bounds".into(),
+            mesh: Some(nara_asset::AssetProductRef::primary(mesh)),
+            ..Default::default()
+        }),
+    );
+    mount.prefab = Some(instance);
+    scene.entities.push(mount);
+    let mut tab = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
+    tab.set_prefabs([(asset, prefab)].into()).unwrap();
+    let cuboid = record(Collider3dSource::default());
+    assert!(
+        tab.apply(EditorCommand::SetComponent {
+            entities: vec![entity(1)],
+            component: component.clone(),
+            value: cuboid.clone()
+        })
+        .unwrap()
+    );
+    assert_eq!(
+        tab.document().scene().entities[0]
+            .prefab
+            .as_ref()
+            .unwrap()
+            .added_components[&component],
+        cuboid
+    );
+    assert!(tab.undo().unwrap());
+}
+
+#[test]
 fn collider_shape_and_geometry_are_one_transaction_even_on_a_prefab() {
     use nara_editor_core::EditorCommand;
     use nara_reflect::Schema;

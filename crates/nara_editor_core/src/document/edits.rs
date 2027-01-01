@@ -123,7 +123,7 @@ pub(super) fn prepare_document(
         return Ok(None);
     }
     after.validate()?;
-    let projection = SceneProjection::admitted(prefabs::expand(&after, sources, registry)?);
+    let projection = SceneProjection::admitted(prefabs::expand_preview(&after, sources, registry)?);
     Ok(Some((after, projection)))
 }
 

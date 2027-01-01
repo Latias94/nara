@@ -309,9 +309,10 @@ impl<'de> Visitor<'de> for CollectionSeed<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut sequence: A) -> Result<Self::Value, A::Error> {
-        self.node.budget.check_children(sequence.size_hint())?;
+        self.node.budget.check_list(sequence.size_hint())?;
         let mut values = Vec::new();
         while let Some(value) = sequence.next_element_seed(self.node.child())? {
+            self.node.budget.list_item(&value)?;
             values.push(value);
         }
         Ok(ComponentValue::List(values))

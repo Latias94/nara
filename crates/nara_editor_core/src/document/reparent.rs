@@ -229,7 +229,7 @@ pub(super) fn preserve_world(
     entities: Vec<EntityUuid>,
     parent: Option<EntityUuid>,
 ) -> Result<(), EditorError> {
-    let expanded = prefabs::expand(scene, sources, registry)?;
+    let expanded = prefabs::expand_preview(scene, sources, registry)?;
     let view = expanded
         .as_ref()
         .map_or(&*scene, |projection| &projection.document);

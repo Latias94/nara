@@ -735,7 +735,7 @@ impl RollbackWorldRunner {
         actions: RecordedActions,
     ) -> Result<AppFrameOutcome, NetError> {
         let clear = self.replay_buffer_clear_pending();
-        let result = self.step_with_inputs(delta, actions, clear, |_| {})?;
+        let result = self.step_with_inputs(delta, actions, clear, |_| |_| {})?;
         if clear {
             self.commit_buffer_clear()?;
         }
@@ -768,12 +768,12 @@ impl RollbackWorldRunner {
             .is_some_and(FixedInputReplay::buffer_clear_pending)
     }
 
-    pub(super) fn step_with_inputs(
+    pub(super) fn step_with_inputs<R: FnOnce(&mut World)>(
         &mut self,
         delta: Duration,
         actions: RecordedActions,
         replay_buffer_clear: bool,
-        publish: impl FnOnce(&mut World),
+        publish: impl FnOnce(&mut World) -> R,
     ) -> Result<AppFrameOutcome, NetError> {
         self.validate_checkpoint_resources()?;
         if !self.app.fixed_tick_admitted() {
@@ -787,13 +787,16 @@ impl RollbackWorldRunner {
             .world_mut()?
             .remove_resource::<FixedInputOverride>();
         self.app.insert_resource(input)?;
-        // Admission must finish before host messages become visible to the fixed schedule.
-        publish(self.app.world_mut()?);
+        // The app rechecks admission with the override and host messages visible.
+        let rollback = publish(self.app.world_mut()?);
         let result = self.app.step_fixed_simulation(delta);
         let world = self.app.world_mut()?;
         world.remove_resource::<FixedInputOverride>();
         if let Some(previous) = previous {
             world.insert_resource(previous);
+        }
+        if !matches!(&result, Ok(outcome) if outcome.status.fixed_steps > 0) {
+            rollback(world);
         }
         let outcome = result.map_err(Box::new)?;
         if outcome.status.fixed_steps == 0 {
