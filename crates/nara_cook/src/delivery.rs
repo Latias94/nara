@@ -11,6 +11,8 @@ mod failures;
 mod font_delivery;
 pub use font_delivery::{DeliveryPolicy, FontDeliveryError, FontDeliveryPlan, FontShardPlan};
 mod freshness;
+#[cfg(feature = "3d")]
+pub mod impostor;
 mod inspection;
 mod planning;
 pub(crate) mod product_graph;

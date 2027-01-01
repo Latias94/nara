@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod accounting;
+mod activation;
 mod demand;
 mod migration;
 mod volume;
@@ -37,6 +38,7 @@ mod index;
 mod ledger;
 mod residency;
 
+pub use activation::{PartitionActivationLedger, PartitionAttemptToken, PartitionCommitOutcome};
 pub use residency::{PartitionCellResidency, PartitionResidencyError, PartitionResidencySnapshot};
 
 use index::PartitionIndex;

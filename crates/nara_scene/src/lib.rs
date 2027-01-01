@@ -54,7 +54,8 @@ pub mod partition;
 pub use partition::{
     ActivePlacement, ChunkCoord2d, ChunkEntityPersistedState, ChunkEntityState,
     ChunkEntityStateSnapshot, ChunkLookup, ChunkStateSnapshot, MigratedInboundRecord,
-    OwnershipTarget, PartitionApplyContext, PartitionCellResidency, PartitionChunkLedger,
+    OwnershipTarget, PartitionActivationLedger, PartitionApplyContext, PartitionAttemptToken,
+    PartitionCellResidency, PartitionChunkLedger, PartitionCommitOutcome,
     PartitionEntityStateAppliers, PartitionLedgerError, PartitionLedgerSnapshot,
     PartitionResidencyBudget, PartitionResidencyError, PartitionResidencySnapshot,
     PartitionResidencyStats, PartitionStateApplierFn, PartitionTrackedEntity, PersistedEntityState,

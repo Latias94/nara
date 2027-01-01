@@ -14,6 +14,8 @@ mod hot_reload_impact;
 mod migration;
 #[cfg(feature = "runtime")]
 mod partition_2d_large_map;
+#[cfg(feature = "runtime")]
+mod partition_activation;
 mod pool;
 #[cfg(feature = "authoring")]
 mod prefab;
