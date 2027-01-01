@@ -502,7 +502,7 @@ impl BaryxWorld2d {
         max_toi: f32,
         margin: f32,
         require_ground_normal: bool,
-    ) -> Option<BaryxGroundHit2d> {
+    ) -> Result<Option<BaryxGroundHit2d>, PhysicsError2d> {
         let character::CharacterSweepCtx2d {
             shape,
             up,
@@ -512,11 +512,11 @@ impl BaryxWorld2d {
             ..
         } = ctx;
         if !ctx.one_way || max_toi <= 0.0 {
-            return None;
+            return Ok(None);
         }
         let dir_len = direction.length();
         if dir_len <= 0.0 {
-            return None;
+            return Ok(None);
         }
         let motion_eps = dir_len * ONE_WAY_EPSILON;
         let eps = ctx.config.one_way_epsilon(1.0);
@@ -524,19 +524,25 @@ impl BaryxWorld2d {
             p: tf.p + to_bx_vec2(direction * max_toi),
             q: tf.q,
         };
-        let b0 = shape.bounds_at(tf).ok()?;
-        let b1 = shape.bounds_at(end_tf).ok()?;
+        let b0 = shape.bounds_at(tf)?;
+        let b1 = shape.bounds_at(end_tf)?;
         let pad = margin + eps + 1.0e-3;
         let inv_ppm = self.inv_ppm();
         let search = Aabb2 {
             min: BxVec2::new(b0.min.x.min(b1.min.x) - pad, b0.min.y.min(b1.min.y) - pad),
             max: BxVec2::new(b0.max.x.max(b1.max.x) + pad, b0.max.y.max(b1.max.y) + pad),
         };
+        if !search.min.is_finite()
+            || !search.max.is_finite()
+            || !nara_physics::has_finite_squared_length((direction * max_toi).to_array())
+        {
+            return Err(PhysicsError2d::InvalidQueryBounds);
+        }
         let mut candidates = Vec::new();
         self.storage
             .world()
             .query_aabb(search, qf, &mut candidates)
-            .ok()?;
+            .map_err(|_| PhysicsError2d::InvalidQueryBounds)?;
         candidates.extend(
             self.zero_mask_shapes(filter.query)
                 .map(|(_, sid, _, _)| sid),
@@ -664,7 +670,7 @@ impl BaryxWorld2d {
             }
             best = self.nearer_ground(up, best, candidate);
         }
-        best
+        Ok(best)
     }
 
     pub(super) fn track_character_passages_2d(

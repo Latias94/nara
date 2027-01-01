@@ -141,13 +141,13 @@ impl BaryxWorld2d {
             return Ok(blocked);
         }
         if self
-            .cast_solid_2d(ctx, tf, travel_m / dist, dist, 0.0)?
+            .cast_solid_2d(ctx, tf, travel_m / dist, dist, 0.0, false)?
             .is_some()
         {
             return Ok(true);
         }
         Ok(self
-            .cast_one_way_2d(ctx, tf, travel_m, 1.0, 0.0, false)
+            .cast_one_way_2d(ctx, tf, travel_m, 1.0, 0.0, false)?
             .is_some())
     }
 
@@ -308,7 +308,7 @@ impl BaryxWorld2d {
             self.resolve_character_penetration(ctx, tf, &mut acc)?
         };
         let starting_ground = if is_platformer {
-            self.ground_hit_2d(ctx, sweep_tf, GROUND_PREDICTION, margin + NORMAL_NUDGE)
+            self.ground_hit_2d(ctx, sweep_tf, GROUND_PREDICTION, margin + NORMAL_NUDGE)?
         } else {
             None
         };
@@ -371,10 +371,9 @@ impl BaryxWorld2d {
             validate(&shape, native, displacement)?;
             native
         };
+        config.validate_distances(self.state.pixels_per_meter)?;
         let config = scale_platformer_config(config, factor);
-        if !positive_finite(config.margin) {
-            return Err(PhysicsError2d::InvalidMargin);
-        }
+        config.validate_distances(1.)?;
         Ok(CharacterCast {
             shape,
             pose,
@@ -458,7 +457,7 @@ impl BaryxWorld2d {
                 },
                 snap,
                 margin,
-            )
+            )?
         {
             translation -= up * hit.toi;
             ground = Some(hit);
@@ -473,7 +472,7 @@ impl BaryxWorld2d {
             ground = if translation == Vec2::ZERO {
                 starting_ground
             } else {
-                self.ground_hit_2d(ctx, end, probe_dist, probe_margin)
+                self.ground_hit_2d(ctx, end, probe_dist, probe_margin)?
             };
         }
 
@@ -521,7 +520,7 @@ impl BaryxWorld2d {
                         carried_end,
                         probe_dist,
                         probe_margin,
-                    );
+                    )?;
                     ground = if taking_off {
                         obstacle_ground
                     } else {
@@ -538,7 +537,7 @@ impl BaryxWorld2d {
                             relative_end,
                             probe_dist,
                             probe_margin,
-                        );
+                        )?;
                         self.nearer_ground(up, obstacle_ground, support_ground)
                     };
                 }

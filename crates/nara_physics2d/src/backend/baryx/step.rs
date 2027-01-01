@@ -24,7 +24,8 @@ impl BaryxWorld2d {
         ),
         (default_mode, dt): (PhysicsInterpolation, f32),
         #[cfg(feature = "reelback")] tick: u64,
-    ) {
+    ) -> Result<(), PhysicsError2d> {
+        self.scratch.writeback_ready = false;
         #[cfg(test)]
         {
             self.synced_last_tick = 0;
@@ -36,7 +37,7 @@ impl BaryxWorld2d {
             Ok(b) => b,
             Err(e) => {
                 self.failure = Some(e);
-                return;
+                return Err(e);
             }
         };
 
@@ -57,35 +58,39 @@ impl BaryxWorld2d {
             &mut consumed_inputs,
         );
         self.flush_contact_retirements();
-        #[cfg(feature = "reelback")]
-        let proceed = self.failure.is_none();
-        #[cfg(not(feature = "reelback"))]
-        let proceed = true;
-        if proceed {
+        let result = (|| {
+            #[cfg(feature = "reelback")]
+            if let Some(error) = self.failure {
+                return Err(error);
+            }
             self.apply_persistent_forces();
+            self.sync_native_queries()?;
             let active_areas =
                 self.sync_areas_and_effective_damping(&area_inputs, dt, &mut area_events);
-            #[cfg(feature = "reelback")]
-            let step_ok = self.failure.is_none();
-            #[cfg(not(feature = "reelback"))]
-            let step_ok = true;
-            if step_ok {
-                self.prepare_and_step_native_world(dt, &drop_throughs, &mut poses);
+            let result = self.prepare_and_step_native_world(dt, &drop_throughs, &mut poses);
+            if result.is_ok() {
                 self.post_step_reconcile(dt, &mut poses, &active_areas, &mut area_events);
                 self.publish_step_outputs(dt, &mut poses, &mut drop_throughs, warnings, messages);
             }
             self.scratch.areas.active = active_areas;
-        }
+            result
+        })();
         self.scratch.poses = poses;
         self.scratch.consumed = consumed_inputs;
         self.scratch.area_events = area_events;
         #[cfg(feature = "reelback")]
         {
+            if let Err(error) = result
+                && backup.is_some()
+            {
+                self.failure.get_or_insert(error);
+            }
             self.finish_step(backup);
-            if self.failure.is_some() {
-                return;
+            if let Some(error) = self.failure {
+                return Err(error);
             }
         }
+        result?;
         messages
             .areas
             .write_batch(self.scratch.area_events.drain(..));
@@ -109,6 +114,8 @@ impl BaryxWorld2d {
                     .insert(ExternalImpulseAtPoint2d::default());
             }
         }
+        self.scratch.writeback_ready = true;
+        Ok(())
     }
 
     fn sync_dirty_bodies(
@@ -251,9 +258,6 @@ impl BaryxWorld2d {
         dt: f32,
         area_events: &mut Vec<PhysicsAreaEvent2d>,
     ) -> Vec<(Entity, PhysicsArea2d)> {
-        // Ensure query BVH is synced before areas & drop-throughs.
-        checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
-
         // Apply physics areas and sync substep-equivalent damping/gravity only when changed
         // (avoids calling `set_body_damping` every tick, which would reset Baryx sleep timers).
         let substeps = self.storage.world().config().substeps.max(1);
@@ -308,7 +312,11 @@ impl BaryxWorld2d {
         dt: f32,
         drop_throughs: &DropThroughs,
         poses: &mut StepPoses,
-    ) {
+    ) -> Result<(), PhysicsError2d> {
+        #[cfg(feature = "reelback")]
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         let inv_ppm = self.inv_ppm();
         poses.explicit.clear();
         poses.drop_throughs.clear();
@@ -388,14 +396,13 @@ impl BaryxWorld2d {
                 );
             }
         }
-        match &mut self.storage {
-            BaryxStorage::Standalone(w) => {
-                let _ = if use_hooks {
-                    w.step_with_hooks(dt, &InlineScheduler, &hooks)
-                } else {
-                    w.step(dt)
-                };
+        let result = match &mut self.storage {
+            BaryxStorage::Standalone(w) => if use_hooks {
+                w.step_with_hooks(dt, &InlineScheduler, &hooks)
+            } else {
+                w.step(dt)
             }
+            .map_err(PhysicsError2d::SimulationFailed),
             #[cfg(feature = "reelback")]
             BaryxStorage::Networked(h) => {
                 h.driver_mut().hooks = use_hooks.then(|| std::mem::take(&mut hooks));
@@ -403,13 +410,12 @@ impl BaryxWorld2d {
                 if let Some(used) = h.driver_mut().hooks.take() {
                     hooks = used;
                 }
-                if let Err(e) = result {
-                    self.failure.get_or_insert(network::network_error(e));
-                }
+                result.map_err(network::network_error)
             }
-        }
+        };
         self.scratch.hooks = hooks;
-        checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
+        result?;
+        self.sync_native_queries()
     }
 
     fn prepare_hook_bodies(
@@ -735,8 +741,7 @@ impl BaryxWorld2d {
             nara_ecs::With<crate::RigidBody2d>,
         >,
     ) {
-        #[cfg(feature = "reelback")]
-        if self.failure.is_some() {
+        if !std::mem::take(&mut self.scratch.writeback_ready) {
             return;
         }
         self.state.committed_tick = time.tick();
@@ -848,6 +853,72 @@ mod tests {
             .inner
             .as_baryx()
             .expect("expected Baryx")
+    }
+
+    #[test]
+    fn rejected_native_step_keeps_teleport_and_committed_tick() {
+        for hooks in [false, true] {
+            let impulse = ExternalImpulse2d {
+                impulse: Vec2::X,
+                ..Default::default()
+            };
+            let pass = OneWayPassThrough2d {
+                remaining_seconds: 1.,
+                ..Default::default()
+            };
+            let mut app = App::new();
+            app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+            let id = app
+                .world_mut()
+                .unwrap()
+                .spawn((
+                    RigidBody2d::Dynamic,
+                    Collider2d::circle(0.5),
+                    Transform::IDENTITY,
+                    Teleport2d,
+                    impulse,
+                    pass.clone(),
+                ))
+                .id();
+            if hooks {
+                app.world_mut().unwrap().spawn((
+                    Collider2d::circle(0.5),
+                    OneWayCollider2d::default(),
+                    Transform::from_xy(0., -1.),
+                ));
+            }
+            let before = backend(&app).state.committed_tick;
+            use nara_ecs::bevy_ecs::system::RunSystemOnce;
+            let mut clock = App::new();
+            clock.step_fixed(Duration::from_nanos(1)).unwrap();
+            let world = app.world_mut().unwrap();
+            world.insert_resource(*clock.world().resource::<FixedTime>());
+            let result: Result<(), _> = world.run_system_once(crate::simulation::step_physics);
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, nara_ecs::bevy_ecs::system::RunSystemError::Failed(err) if matches!(err.downcast_ref::<PhysicsError2d>(), Some(PhysicsError2d::SimulationFailed(_)))),
+                "{error:?}"
+            );
+            world
+                .run_system_once(crate::simulation::write_back_dynamic_state)
+                .unwrap();
+            assert!(app.world().get::<Teleport2d>(id).is_some());
+            assert_eq!(backend(&app).state.committed_tick, before);
+            assert!(!backend(&app).scratch.writeback_ready);
+            assert_eq!(app.world().get::<OneWayPassThrough2d>(id), Some(&pass));
+            assert_eq!(app.world().get::<ExternalImpulse2d>(id), Some(&impulse));
+            assert!(
+                app.world()
+                    .resource::<Messages<PhysicsAreaEvent2d>>()
+                    .is_empty()
+            );
+            assert!(
+                app.world()
+                    .resource::<Messages<ContactEvent2d>>()
+                    .is_empty()
+            );
+            assert!(app.world().resource::<Messages<ImpactEvent2d>>().is_empty());
+        }
     }
 
     #[test]

@@ -1,7 +1,25 @@
-use crate::ContactPair;
+use crate::{ContactPair, RigidBodyMode};
 use nara_app::FixedBytes;
 use nara_ecs::{Entity, EntityHashSet, Message};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Producer responsible for maintaining a contact across simulation ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactSource {
+    Sensor,
+    Solver,
+    Kinematic,
+}
+
+pub fn contact_source(a: RigidBodyMode, b: RigidBodyMode, sensor: bool) -> Option<ContactSource> {
+    use RigidBodyMode::{Dynamic, Static};
+    match (a, b) {
+        (Static, Static) => None,
+        _ if sensor => Some(ContactSource::Sensor),
+        (Dynamic, _) | (_, Dynamic) => Some(ContactSource::Solver),
+        _ => Some(ContactSource::Kinematic),
+    }
+}
 
 /// Rank stateless hits and character supports without consulting allocation order.
 /// Treat signed zero as a tie and prefer the most upward-facing support.
@@ -232,6 +250,38 @@ impl<V: Copy> ContactLifecycle<V> {
         });
     }
 
+    /// Compare both endpoints only after the entire edit batch has committed. A source
+    /// that stayed the same keeps both the first contact and all its fixture references.
+    pub fn retire_changed_sources<S: Ord>(
+        &mut self,
+        old_motion: &nara_ecs::EntityHashMap<RigidBodyMode>,
+        endpoint: impl Fn(Entity) -> Option<(RigidBodyMode, bool)>,
+        shapes: &mut ActiveShapePairs<S>,
+        events: &mut Vec<(ContactPair<V>, bool)>,
+    ) {
+        if old_motion.is_empty() {
+            return;
+        }
+        self.0.retain(|key @ &(a, b, sensor), pair| {
+            if !old_motion.contains_key(&a) && !old_motion.contains_key(&b) {
+                return true;
+            }
+            if let (Some((ma, sa)), Some((mb, sb))) = (endpoint(a), endpoint(b)) {
+                let before = contact_source(
+                    *old_motion.get(&a).unwrap_or(&ma),
+                    *old_motion.get(&b).unwrap_or(&mb),
+                    sensor,
+                );
+                if before.is_some() && before == contact_source(ma, mb, sa || sb) {
+                    return true;
+                }
+            }
+            shapes.0.remove(key);
+            events.push((*pair, false));
+            false
+        });
+    }
+
     /// Compact new callbacks in place after any already reconstructed rebase events.
     pub fn reconstruct(&mut self, events: &mut Vec<(ContactPair<V>, bool)>, start: usize) {
         let mut write = start;
@@ -258,6 +308,77 @@ impl<V: Copy> ContactLifecycle<V> {
 /// alive so compound colliders emit a single enter on `0 -> 1` and a single exit on `1 -> 0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveShapePairs<S: Ord>(BTreeMap<(Entity, Entity, bool), BTreeSet<S>>);
+
+/// Committed entity ordinal and authored part index, independent of native handles.
+pub type ContactPartKey = (u64, u32);
+pub type ContactPartGroup = ((Entity, Entity), (bool, BTreeSet<(usize, usize)>));
+
+#[derive(Clone, Copy)]
+pub enum PartMultiplicity {
+    Preserve,
+    Unique,
+}
+
+impl<S: Ord + Copy> ActiveShapePairs<(S, S)> {
+    /// The fixed encoding uses four u64 fields followed by the sensor flag.
+    pub fn encode_parts(
+        &self,
+        out: &mut FixedBytes<'_>,
+        multiplicity: PartMultiplicity,
+        part: impl Fn(S, &FixedBytes<'_>) -> Option<ContactPartKey>,
+    ) {
+        let mut rows = Vec::new();
+        for (&(_, _, sensor), pairs) in self.iter() {
+            for &(a, b) in pairs {
+                let (Some(a), Some(b)) = (part(a, out), part(b, out)) else {
+                    continue;
+                };
+                if a.0 != u64::MAX && b.0 != u64::MAX {
+                    rows.push((a.min(b), a.max(b), sensor));
+                }
+            }
+        }
+        rows.sort_unstable();
+        if matches!(multiplicity, PartMultiplicity::Unique) {
+            rows.dedup();
+        }
+        out.len_prefix(rows.len());
+        for ((a, i), (b, j), sensor) in rows {
+            out.u64(a);
+            out.u64(u64::from(i));
+            out.u64(b);
+            out.u64(u64::from(j));
+            out.flag(sensor);
+        }
+    }
+
+    /// Portable v1 groups indices by network endpoint order, preserving compound ownership.
+    pub fn part_groups<K: Ord>(
+        &self,
+        key: impl Fn(Entity) -> K,
+        part: impl Fn(&S) -> Option<(Entity, usize)>,
+    ) -> Option<Vec<ContactPartGroup>> {
+        let mut groups = Vec::new();
+        for (&(a, b, sensor), pairs) in self.iter() {
+            let (a, b) = if key(a) < key(b) { (a, b) } else { (b, a) };
+            let mut indices = BTreeSet::new();
+            for (x, y) in pairs {
+                let (ea, ia) = part(x)?;
+                let (eb, ib) = part(y)?;
+                indices.insert(if (ea, eb) == (a, b) {
+                    (ia, ib)
+                } else if (ea, eb) == (b, a) {
+                    (ib, ia)
+                } else {
+                    return None;
+                });
+            }
+            groups.push(((a, b), (sensor, indices)));
+        }
+        groups.sort_unstable_by_key(|&((a, b), (sensor, _))| (key(a), key(b), sensor));
+        Some(groups)
+    }
+}
 
 impl<S: Ord> Default for ActiveShapePairs<S> {
     fn default() -> Self {
@@ -668,4 +789,42 @@ fn batch_retirement_closes_shared_endpoints_once_and_keeps_other_shapes() {
     assert_eq!(shapes.len(), 1);
     assert!(!shapes.end_pair(d, c, false, &1));
     assert!(shapes.end_pair(d, c, false, &2));
+}
+
+#[test]
+fn swapping_motion_authority_preserves_compound_references_until_source_changes() {
+    use RigidBodyMode::{Dynamic, KinematicVelocity, Static};
+    let mut world = nara_ecs::World::new();
+    let [a, b] = std::array::from_fn(|_| world.spawn_empty().id());
+    let mut contacts = ContactLifecycle::default();
+    let pair = ContactPair {
+        a,
+        b,
+        is_sensor: false,
+        point: 1,
+        normal: 2,
+        penetration: 0.5,
+    };
+    contacts.transition(pair, true).unwrap();
+    let mut shapes = ActiveShapePairs::default();
+    shapes.begin_pair(a, b, false, (1, 2));
+    shapes.begin_pair(a, b, false, (1, 3));
+    let before = [(a, Dynamic), (b, Static)].into_iter().collect();
+    let mut events = Vec::new();
+    contacts.retire_changed_sources(
+        &before,
+        |e| Some((if e == a { Static } else { Dynamic }, false)),
+        &mut shapes,
+        &mut events,
+    );
+    assert!(events.is_empty());
+    assert_eq!(shapes.pairs(a, b, false).unwrap().len(), 2);
+    contacts.retire_changed_sources(
+        &before,
+        |_| Some((KinematicVelocity, false)),
+        &mut shapes,
+        &mut events,
+    );
+    assert_eq!(events, [(pair, false)]);
+    assert!(!shapes.is_active(a, b, false));
 }

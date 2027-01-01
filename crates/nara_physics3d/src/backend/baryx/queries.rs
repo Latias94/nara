@@ -154,18 +154,6 @@ impl BaryxWorld3d {
         .exclude_bodies(&excluded[..count])
     }
 
-    pub(super) fn compare_hits(
-        &self,
-        a_distance: f32,
-        a: Entity,
-        b_distance: f32,
-        b: Entity,
-    ) -> std::cmp::Ordering {
-        (a_distance + 0.0)
-            .total_cmp(&(b_distance + 0.0))
-            .then_with(|| (self.entity_order(a), a).cmp(&(self.entity_order(b), b)))
-    }
-
     pub(super) fn validate_ray_3d(
         origin: Vec3,
         direction: Vec3,
@@ -305,8 +293,12 @@ impl BaryxWorld3d {
         let (ray, _) = Self::validate_ray_3d(origin, direction, max_distance)?;
         let mut excluded = [BodyId::default(); 4];
         let qf = self.query_filter(filter, &mut excluded);
-        let mut record =
-            |h: RayHit3d, part| visit(h, self.hit_rank(h.entity, h.distance, h.normal, part));
+        let mut record = |h: RayHit3d, part| {
+            visit(
+                h,
+                crate::query::ray_rank(&h, self.entity_order(h.entity), part),
+            )
+        };
         self.storage
             .world()
             .cast_ray_with_control(ray, qf, |hit| {
@@ -375,8 +367,8 @@ impl BaryxWorld3d {
         let mut excluded = [BodyId::default(); 4];
         let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = to_bx_vec3(point);
-        let mut best: Option<PointProjection3d> = None;
-        let mut consider = |entity, shape: &Shape3d, world_tf, radius: Option<f32>| {
+        let mut best: Option<(PointProjection3d, _)> = None;
+        let mut consider = |entity, shape: &Shape3d, world_tf, part, radius: Option<f32>| {
             // Convex projections bound distance to the surface, even inside.
             let (projected, distance, is_inside) = if solid
                 && point_in_shape_3d(shape, world_tf, bx_pt)
@@ -384,25 +376,32 @@ impl BaryxWorld3d {
                 (point, 0.0, true)
             } else {
                 let search_r = radius.unwrap_or_else(|| {
-                    best.map_or(f32::MAX, |b| b.distance.next_up().min(f32::MAX))
+                    best.map_or(f32::MAX, |(b, _)| b.distance.next_up().min(f32::MAX))
                 });
                 let h = project_point_bounded_3d(shape, world_tf, bx_pt, search_r, SimdMode::Auto);
                 if !h.distance.is_finite() {
                     return;
                 }
                 let p = from_bx_vec3(h.point);
-                (p, point.distance(p), h.inside)
+                let Some(distance) = crate::query::query_distance(point, p) else {
+                    return;
+                };
+                (p, distance, h.inside)
             };
-            if best.is_none_or(|prev| {
-                self.compare_hits(prev.distance, prev.entity, distance, entity)
-                    .is_gt()
-            }) {
-                best = Some(PointProjection3d {
-                    entity,
-                    point: projected,
-                    distance,
-                    is_inside,
-                });
+            let rank = self.hit_rank(entity, distance, Vec3::ZERO, part);
+            if best
+                .as_ref()
+                .is_none_or(|(_, prior)| rank.compare(prior).is_lt())
+            {
+                best = Some((
+                    PointProjection3d {
+                        entity,
+                        point: projected,
+                        distance,
+                        is_inside,
+                    },
+                    rank,
+                ));
             }
         };
         if let Some(first) = self
@@ -447,17 +446,23 @@ impl BaryxWorld3d {
                     q: body_pose.q,
                 };
                 let world_tf = compose_tf3(body_tf, desc.local_transform);
-                consider(entity, &desc.shape, world_tf, Some(search_r));
+                consider(
+                    entity,
+                    &desc.shape,
+                    world_tf,
+                    self.shape_part_index(entity, sid),
+                    Some(search_r),
+                );
             }
         }
         self.visit_zero_mask_shapes(
             filter,
             |_| true,
-            |entity, shape, world_tf, _| {
-                consider(entity, shape, world_tf, None);
+            |entity, shape, world_tf, part| {
+                consider(entity, shape, world_tf, part, None);
             },
         );
-        Ok(best)
+        Ok(best.map(|(hit, _)| hit))
     }
 
     pub(crate) fn colliders_at_point(

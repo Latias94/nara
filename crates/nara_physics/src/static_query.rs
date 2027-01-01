@@ -91,6 +91,52 @@ pub struct StaticShapeContacts<V> {
     pub unsupported_ids: Vec<StaticColliderId>,
 }
 
+/// Per-collider reduction. One unsupported fixture permanently invalidates the collider.
+#[derive(Default)]
+pub struct StaticContactAccumulator<V>(
+    std::collections::BTreeMap<StaticColliderId, Option<StaticShapeContact<V>>>,
+);
+
+impl<V> StaticContactAccumulator<V> {
+    pub fn unsupported(&mut self, id: StaticColliderId) {
+        self.0.insert(id, None);
+    }
+
+    pub fn record(
+        &mut self,
+        candidate: StaticShapeContact<V>,
+        prefer: impl FnOnce(&StaticShapeContact<V>, &StaticShapeContact<V>) -> bool,
+    ) {
+        use std::collections::btree_map::Entry;
+        match self.0.entry(candidate.id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(candidate));
+            }
+            Entry::Occupied(mut entry) => {
+                if let Some(prior) = entry.get_mut()
+                    && prefer(&candidate, prior)
+                {
+                    *prior = candidate;
+                }
+            }
+        }
+    }
+
+    pub fn finish(self) -> StaticShapeContacts<V> {
+        let mut results = StaticShapeContacts {
+            contacts: Vec::new(),
+            unsupported_ids: Vec::new(),
+        };
+        for (id, slot) in self.0 {
+            match slot {
+                Some(contact) => results.contacts.push(contact),
+                None => results.unsupported_ids.push(id),
+            }
+        }
+        results
+    }
+}
+
 #[test]
 fn ray_distances_tie_at_signed_zero_and_reject_nan() {
     let hit = StaticRayHit {

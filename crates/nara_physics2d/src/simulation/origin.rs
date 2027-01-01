@@ -145,20 +145,16 @@ pub(crate) fn rebase_physics(
         WorldInner2d::Baryx(world) => {
             #[cfg(feature = "reelback")]
             world.configure_before_rebase(*inputs.config);
-            world.rebase_physics(
-                &context,
-                &mut roots,
-                &mut inputs,
-                &mut contacts,
-                &mut impacts,
-            );
+            world
+                .rebase_physics(
+                    &context,
+                    &mut roots,
+                    &mut inputs,
+                    &mut contacts,
+                    &mut impacts,
+                )
+                .map_err(nara_ecs::BevyError::error)?;
         }
-    }
-    #[cfg(feature = "reelback")]
-    if physics.is_networked_baryx() {
-        physics
-            .networked_step_result()
-            .map_err(nara_ecs::BevyError::error)?;
     }
     Ok(())
 }
@@ -172,6 +168,55 @@ mod tests {
         FloatingOrigin3d, FloatingOriginSettings3d, SpatialPlugin, WorldOriginOffset3d,
     };
     use std::time::Duration;
+
+    #[test]
+    #[cfg(feature = "baryx")]
+    fn failed_native_shift_leaves_pose_mirrors_unchanged() {
+        use bevy_ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins((SpatialPlugin, crate::Physics2dPlugin::baryx()))
+            .unwrap();
+        app.insert_resource(Physics2dConfig::with_pixels_per_meter(0.5).unwrap())
+            .unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let id = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(1.),
+                Transform::IDENTITY,
+                ExternalForceAtPoint2d {
+                    point: Vec2::X,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(WorldOriginRebaseEvent {
+            delta: nara_core::Vec3::X * f32::MAX,
+            accumulated_offset: [0.; 3],
+            generation: 1,
+        });
+        world.init_resource::<WorldOriginRebasePoses3d>();
+        let result: Result<(), _> = world.run_system_once(rebase_physics);
+        assert!(result.is_err());
+        assert_eq!(
+            world.get::<ExternalForceAtPoint2d>(id).unwrap().point,
+            Vec2::X
+        );
+        let mut physics = world.resource_mut::<PhysicsWorld2d>();
+        assert_eq!(physics.test_body(id).1.pose.current.translation, Vec2::ZERO);
+        assert_eq!(
+            physics.test_body(id).1.pose.previous.translation,
+            Vec2::ZERO
+        );
+    }
 
     #[test]
     fn rebase_keeps_solver_and_all_planar_snapshots_aligned_at_rounding_boundary() {

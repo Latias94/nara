@@ -480,7 +480,7 @@ pub(in crate::picking3d) fn test_cuboid(size: Vec3) -> Arc<MeshAsset> {
 }
 #[test]
 fn bvh_matches_draw_order_for_sheared_reflected_and_inside_rays() {
-    use super::{Surface, cast_mesh};
+    use super::{MeshRay, Surface, cast_mesh};
     let mut positions = Vec::new();
     let mut indices = Vec::new();
     for z in [-1., 1.] {
@@ -535,9 +535,13 @@ fn bvh_matches_draw_order_for_sheared_reflected_and_inside_rays() {
                         surface,
                         transform,
                     };
-                    let fast =
-                        cast_mesh(candidate, Some(&mut QueryBvhs::default()), ray, origin, 16.);
-                    let brute = cast_mesh(candidate, None, ray, origin, 16.);
+                    let fast = cast_mesh(
+                        candidate,
+                        Some(&mut QueryBvhs::default()),
+                        MeshRay::direct(ray),
+                        16.,
+                    );
+                    let brute = cast_mesh(candidate, None, MeshRay::direct(ray), 16.);
                     assert_eq!(fast.map(bits), brute.map(bits));
                     hits += usize::from(fast.is_some());
                 }
@@ -549,7 +553,7 @@ fn bvh_matches_draw_order_for_sheared_reflected_and_inside_rays() {
 
 #[test]
 fn bvh_equal_distance_prefers_the_earlier_triangle_even_in_the_far_child() {
-    use super::{Surface, cast_mesh};
+    use super::{MeshRay, Surface, cast_mesh};
     // The tilted triangles occupy the nearer slab, but intersect the ray at the
     // same point as the first (horizontal) triangle.
     let vertices = vec![
@@ -582,8 +586,7 @@ fn bvh_equal_distance_prefers_the_earlier_triangle_even_in_the_far_child() {
             transform: Affine3A::IDENTITY,
         },
         Some(&mut QueryBvhs::default()),
-        ray,
-        ray.origin(),
+        MeshRay::direct(ray),
         2.,
     )
     .unwrap();

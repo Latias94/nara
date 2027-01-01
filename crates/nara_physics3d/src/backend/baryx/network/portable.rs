@@ -4,90 +4,20 @@ use super::*;
 use PhysicsError3d::CheckpointFailed as Invalid;
 use std::collections::BTreeSet;
 type Result<T> = std::result::Result<T, PhysicsError3d>;
-struct Writer<'a> {
-    data: Vec<u8>,
-    keys: &'a EntityHashMap<EntityKey>,
+use nara_physics::portable::{self, Wire};
+struct Schema;
+impl portable::Codec for Schema {
+    type Bindings = EntityHashMap<EntityKey>;
+    type Entities<'a> = BTreeMap<EntityKey, Entity>;
+    type Error = PhysicsError3d;
+    const INVALID: Self::Error = Invalid;
 }
-struct Reader<'a> {
-    data: &'a [u8],
-    entities: BTreeMap<EntityKey, Entity>,
-}
-const VERSION: u32 = 1;
-trait Wire: Sized {
-    const MIN_WIRE_BYTES: usize;
-    fn write(&self, w: &mut Writer) -> Result<()>;
-    fn read(r: &mut Reader) -> Result<Self>;
-}
-impl Writer<'_> {
-    fn put<T: Wire>(&mut self, t: T) -> Result<()> {
-        t.write(self)
-    }
-}
-impl Reader<'_> {
-    fn get<T: Wire>(&mut self) -> Result<T> {
-        T::read(self)
-    }
-    fn count<T: Wire>(&mut self) -> Result<usize> {
-        let n = u32::read(self)? as usize;
-        if n > self.data.len() / T::MIN_WIRE_BYTES.max(1) {
-            return Err(Invalid);
-        }
-        Ok(n)
-    }
-}
-macro_rules! number {
-    ($t:ty) => {
-        impl Wire for $t {
-            const MIN_WIRE_BYTES: usize = size_of::<Self>();
-            fn write(&self, w: &mut Writer) -> Result<()> {
-                if !(*self as f64).is_finite() {
-                    return Err(Invalid);
-                }
-                w.data.extend(self.to_le_bytes());
-                Ok(())
-            }
-            fn read(r: &mut Reader) -> Result<Self> {
-                let (a, b) = r.data.split_at_checked(size_of::<Self>()).ok_or(Invalid)?;
-                r.data = b;
-                let x = Self::from_le_bytes(a.try_into().map_err(|_| Invalid)?);
-                if !(x as f64).is_finite() {
-                    return Err(Invalid);
-                }
-                Ok(x)
-            }
-        }
-    };
-}
-number!(u32);
-number!(u64);
-number!(f32);
-number!(f64);
-impl Wire for usize {
-    const MIN_WIRE_BYTES: usize = 4;
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(u32::try_from(*self).map_err(|_| Invalid)?)
-    }
-    fn read(r: &mut Reader) -> Result<Self> {
-        Ok(u32::read(r)? as usize)
-    }
-}
-impl Wire for bool {
-    const MIN_WIRE_BYTES: usize = 4;
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(u32::from(*self))
-    }
-    fn read(r: &mut Reader) -> Result<Self> {
-        match u32::read(r)? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Invalid),
-        }
-    }
-}
-impl Wire for Entity {
+type Writer<'a> = portable::Writer<'a, Schema>;
+type Reader<'a> = portable::Reader<'a, Schema>;
+impl Wire<Schema> for Entity {
     const MIN_WIRE_BYTES: usize = 12;
     fn write(&self, w: &mut Writer) -> Result<()> {
-        let k = w.keys.get(self).copied().ok_or(Invalid)?;
+        let k = w.bindings.get(self).copied().ok_or(Invalid)?;
         w.put(k.network_id.get())?;
         w.put(k.spawn_incarnation)
     }
@@ -96,102 +26,14 @@ impl Wire for Entity {
         r.entities.get(&k).copied().ok_or(Invalid)
     }
 }
-impl<T: Wire> Wire for Option<T> {
-    const MIN_WIRE_BYTES: usize = 4;
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(self.is_some())?;
-        if let Some(v) = self {
-            v.write(w)?;
-        }
-        Ok(())
-    }
-    fn read(r: &mut Reader) -> Result<Self> {
-        if r.get()? {
-            Ok(Some(r.get()?))
-        } else {
-            Ok(None)
-        }
-    }
-}
-impl<A: Wire, B: Wire> Wire for (A, B) {
-    const MIN_WIRE_BYTES: usize = A::MIN_WIRE_BYTES + B::MIN_WIRE_BYTES;
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        self.0.write(w)?;
-        self.1.write(w)
-    }
-    fn read(r: &mut Reader) -> Result<Self> {
-        Ok((r.get()?, r.get()?))
-    }
-}
-impl<T: Wire + Ord> Wire for BTreeSet<T> {
-    const MIN_WIRE_BYTES: usize = 4;
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(self.len())?;
-        for x in self {
-            x.write(w)?;
-        }
-        Ok(())
-    }
-    fn read(r: &mut Reader) -> Result<Self> {
-        let mut out = Self::new();
-        for _ in 0..r.count::<T>()? {
-            if !out.insert(r.get()?) {
-                return Err(Invalid);
-            }
-        }
-        Ok(out)
-    }
-}
-impl<T: Wire> Wire for Vec<T> {
-    const MIN_WIRE_BYTES: usize = 4;
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(self.len())?;
-        for x in self {
-            x.write(w)?;
-        }
-        Ok(())
-    }
-    fn read(r: &mut Reader) -> Result<Self> {
-        (0..r.count::<T>()?).map(|_| r.get()).collect()
-    }
-}
-impl<T: Wire + Default + Copy, const N: usize> Wire for [T; N] {
-    const MIN_WIRE_BYTES: usize = T::MIN_WIRE_BYTES * N;
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        for x in self {
-            x.write(w)?;
-        }
-        Ok(())
-    }
-    fn read(r: &mut Reader) -> Result<Self> {
-        let mut a = [T::default(); N];
-        for x in &mut a {
-            *x = r.get()?;
-        }
-        Ok(a)
-    }
-}
-macro_rules! vector {
-    ($t:ty) => {
-        impl Wire for $t {
-            const MIN_WIRE_BYTES: usize = size_of::<Self>();
-            fn write(&self, w: &mut Writer) -> Result<()> {
-                w.put(self.to_array())
-            }
-            fn read(r: &mut Reader) -> Result<Self> {
-                Ok(Self::from_array(r.get()?))
-            }
-        }
-    };
-}
-vector!(Vec3);
+const VERSION: u32 = 1;
 // Infer the wire type from each field, independently of struct layout and padding.
-const fn field_min<R, T: Wire>(_: fn(&R) -> &T) -> usize {
+const fn field_min<R, T: Wire<Schema>>(_: fn(&R) -> &T) -> usize {
     T::MIN_WIRE_BYTES
 }
 macro_rules! record {
     ($t:ty,$($f:ident),+) => {
-        impl Wire for $t {
+        impl Wire<Schema> for $t {
             const MIN_WIRE_BYTES: usize = 0 $(+ field_min(|x: &Self| &x.$f))+;
             fn write(&self,w:&mut Writer)->Result<()>{
                 $(self.$f.write(w)?;)+
@@ -236,7 +78,7 @@ record!(
     penetration,
     is_sensor
 );
-vector!(Quat);
+
 record!(crate::Sleeping3d, sleeping, can_sleep);
 record!(
     HierarchyPosition,
@@ -265,13 +107,12 @@ impl PhysicsWorld3d {
         // share no staging buffer and the entire checkpoint retains the host limit.
         let mut out = Vec::new();
         h.encode_checkpoint(&mut out).map_err(network_error)?;
-        let native_len = u32::try_from(out.len()).map_err(|_| Invalid)?;
-        if out.len() + extra.len() + 4 > reelback_baryx::DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES {
-            return Err(Invalid);
-        }
-        out.extend_from_slice(&extra);
-        out.extend(native_len.to_le_bytes());
-        Ok(out)
+        portable::frame(
+            out,
+            &extra,
+            reelback_baryx::DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES,
+        )
+        .ok_or(Invalid)
     }
     /// Import into a candidate with matching registered entities and synchronized
     /// authored topology. All native and wrapper state is checked before publication.
@@ -284,13 +125,9 @@ impl PhysicsWorld3d {
         let b = candidate.network_backend_mut()?;
         b.install(self.network_backend()?.companion());
         let h = b.storage.host_mut()?;
-        if data.len() > reelback_baryx::DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES {
-            return Err(Invalid);
-        }
-        let (payload, len) = data.split_last_chunk::<4>().ok_or(Invalid)?;
-        let (native, extra) = payload
-            .split_at_checked(u32::from_le_bytes(*len) as usize)
-            .ok_or(Invalid)?;
+        let (native, extra) =
+            portable::split_frame(data, reelback_baryx::DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES)
+                .ok_or(Invalid)?;
         let frame = h.decode_checkpoint(native).map_err(network_error)?;
         let expected = b.decode_extra(extra)?;
         if candidate.networked_full_digest()? != expected {
@@ -328,7 +165,7 @@ impl BaryxWorld3d {
     fn encode_extra(&self, digest: [u8; 32]) -> Result<Vec<u8>> {
         let mut w = Writer {
             data: digest.to_vec(),
-            keys: &self.network.keys,
+            bindings: &self.network.keys,
         };
         w.put(VERSION)?;
         w.put(self.storage.host().ok_or(Invalid)?.driver().dt)?;
@@ -442,24 +279,11 @@ impl BaryxWorld3d {
                 }
             }
         }
-        let mut groups = Vec::new();
-        for (&(a, b, sensor), pairs) in self.state.active_shape_pairs.iter() {
-            let (a, b) = if key(a) < key(b) { (a, b) } else { (b, a) };
-            let mut indices = BTreeSet::new();
-            for (x, y) in pairs {
-                let (ea, ia) = *parts.get(x).ok_or(Invalid)?;
-                let (eb, ib) = *parts.get(y).ok_or(Invalid)?;
-                indices.insert(if (ea, eb) == (a, b) {
-                    (ia, ib)
-                } else if (ea, eb) == (b, a) {
-                    (ib, ia)
-                } else {
-                    return Err(Invalid);
-                });
-            }
-            groups.push(((a, b), (sensor, indices)));
-        }
-        groups.sort_unstable_by_key(|&((a, b), (sensor, _))| (key(a), key(b), sensor));
+        let groups = self
+            .state
+            .active_shape_pairs
+            .part_groups(key, |shape| parts.get(shape).copied())
+            .ok_or(Invalid)?;
         w.put(groups)?;
         let mut overlaps: Vec<_> = self.state.areas.overlaps.pairs().collect();
         overlaps.sort_unstable_by_key(|&(a, b)| (key(a), key(b)));
@@ -677,6 +501,23 @@ impl BaryxWorld3d {
                 return Err(Invalid);
             }
         }
+        if !nara_physics::validate_moving_bodies(
+            &self.state.moving_bodies,
+            h.world().step_index(),
+            self.state
+                .bodies
+                .iter()
+                .filter(|(_, body)| body.motion != RigidBodyMode::Static)
+                .map(|(&entity, body)| {
+                    (
+                        entity,
+                        body.pose.tick,
+                        body.pose.tick != 0 || body.pose.previous != body.pose.current,
+                    )
+                }),
+        ) {
+            return Err(Invalid);
+        }
         if !owners.is_empty()
             || h.entities().len() != self.state.bodies.len() + self.network.parked.len()
         {
@@ -684,11 +525,7 @@ impl BaryxWorld3d {
         }
         self.state.pending_wakes = r.get()?;
         let mut seen = EntityHashSet::default();
-        for list in [
-            &self.state.moving_bodies,
-            &self.state.writeback,
-            &self.state.pending_wakes,
-        ] {
+        for list in [&self.state.writeback, &self.state.pending_wakes] {
             seen.clear();
             if !list
                 .iter()
