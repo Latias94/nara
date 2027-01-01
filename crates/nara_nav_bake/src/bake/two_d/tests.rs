@@ -560,3 +560,146 @@ fn authored_obstacles_bake_scaled_hulls_capsules_and_open_edges() {
     input.add_authored_obstacle(&path, &pose, 0.1).unwrap();
     assert_eq!(input.holes.len(), 4);
 }
+
+#[test]
+fn malformed_authored_poses_are_atomic_for_every_shape() {
+    use nara_core::{Quat, Vec3};
+    use nara_scene::{components::ColliderShapeSource as Shape, spatial::Transform};
+    let mut input = room();
+    let before = input.holes.clone();
+    for shape in [
+        Shape::Rect {
+            half_extents: Vec2::ONE,
+        },
+        Shape::Circle { radius: 1. },
+        Shape::default(),
+        Shape::Segment {
+            a: Vec2::ZERO,
+            b: Vec2::X,
+        },
+        Shape::Polyline {
+            vertices: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+        },
+        Shape::ConvexPolygon {
+            vertices: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+        },
+    ] {
+        for pose in [
+            Transform {
+                rotation: Quat::NAN,
+                ..Transform::IDENTITY
+            },
+            Transform::from_translation(Vec3::new(0., 0., f32::INFINITY)),
+            Transform::IDENTITY.with_scale(Vec3::new(0., 1., 1.)),
+            Transform::IDENTITY.with_scale(Vec3::new(1., -0., 1.)),
+            Transform::IDENTITY.with_scale(Vec3::new(1., 1., f32::NAN)),
+        ] {
+            assert!(matches!(
+                input.add_authored_obstacle(&shape, &pose, 0.1),
+                Err(NavBake2dError::InvalidObstacle)
+            ));
+            assert_eq!(input.holes, before);
+        }
+    }
+}
+#[test]
+fn union_rejects_outside_courtyards_at_the_original_hole_index() {
+    let mut input = room();
+    input.holes.extend([
+        rectangle(5., 4., 7., 6.),
+        rectangle(12., 1., 18., 2.),
+        rectangle(12., 6., 18., 7.),
+        rectangle(12., 2., 13., 6.),
+        rectangle(17., 2., 18., 6.),
+    ]);
+    assert!(matches!(
+        bake_nav_mesh_2d(input, Default::default()),
+        Err(NavBake2dError::InvalidHole(2))
+    ));
+}
+#[test]
+fn crossing_a_walkable_edge_reports_the_authored_rectangle_before_union() {
+    let mut input = room();
+    input
+        .holes
+        .extend([rectangle(5., 4., 7., 6.), rectangle(6., 4., 8., 11.)]);
+    assert!(matches!(
+        bake_nav_mesh_2d(input, Default::default()),
+        Err(NavBake2dError::OverlappingBoundaries {
+            first: NavBake2dContour::Walkable(0),
+            second: NavBake2dContour::Hole(2)
+        })
+    ));
+}
+#[test]
+fn rectangles_inside_polygon_holes_keep_their_input_indices() {
+    use NavBake2dContour::Hole;
+    let mut input = room();
+    input.holes = vec![
+        rectangle(1., 1., 2., 2.),
+        rectangle(2., 1., 3., 2.),
+        polygon([[3., 3.], [9., 3.], [6., 9.]]),
+        rectangle(5., 4., 6., 5.),
+        rectangle(6., 4., 7., 5.),
+    ];
+    assert!(matches!(
+        bake_nav_mesh_2d(input, Default::default()),
+        Err(NavBake2dError::OverlappingBoundaries {
+            first: Hole(3),
+            second: Hole(2)
+        })
+    ));
+}
+#[test]
+fn grid_and_contour_reject_the_same_area_cost_before_baking() {
+    for mut input in [
+        room(),
+        NavBake2dInput::from_solid_grid(3, 3, 1., Vec2::ZERO, |_, _| false).unwrap(),
+    ] {
+        for cost in [0., -1., f32::NAN, f32::INFINITY] {
+            input.area_costs[7] = cost;
+            assert!(matches!(
+                bake_nav_mesh_2d(input.clone(), Default::default()),
+                Err(NavBake2dError::Asset(NavMeshError::InvalidAreaCost(
+                    NavAreaId(7)
+                )))
+            ));
+        }
+    }
+}
+
+#[test]
+fn backend_budget_and_empty_surface_have_typed_errors() {
+    assert!(matches!(
+        bake_2d_error(hodox_bake::BakeError::BudgetExceeded),
+        NavBake2dError::TooLarge
+    ));
+    assert!(matches!(
+        bake_2d_error(hodox_bake::BakeError::EmptySurface),
+        NavBake2dError::Empty
+    ));
+}
+
+#[test]
+fn unions_on_nested_walkable_islands_remain_independent() {
+    let input = NavBake2dInput {
+        walkable: vec![rectangle(0., 0., 12., 12.), rectangle(3., 3., 9., 9.)],
+        holes: vec![
+            rectangle(1., 1., 11., 11.),
+            rectangle(4., 4., 6., 6.),
+            rectangle(5., 4., 7., 6.),
+        ],
+        ..Default::default()
+    };
+    let mesh = bake_nav_mesh_2d(input.clone(), Default::default()).unwrap();
+    assert_eq!(total_area(&mesh, 0), 144. - 100. + 36. - 6.);
+    let mut crossing = input;
+    crossing.holes[2] = rectangle(5., 4., 10., 6.);
+    assert!(matches!(
+        bake_nav_mesh_2d(crossing, Default::default()),
+        Err(NavBake2dError::OverlappingBoundaries {
+            first: NavBake2dContour::Walkable(1),
+            second: NavBake2dContour::Hole(2)
+        })
+    ));
+}

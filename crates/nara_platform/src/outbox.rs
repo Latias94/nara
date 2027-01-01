@@ -192,11 +192,10 @@ impl AchievementOutbox {
         let entries = &mut self.snapshot.entries;
         if entries
             .iter()
-            .any(|e| e.key.achievement_id == key.achievement_id && e.state != Discarded)
+            .any(|e| e.key.achievement_id == key.achievement_id)
         {
             return Ok(false);
         }
-        entries.retain(|e| e.state != Discarded);
         if entries.len() >= 65536 {
             return Err(OutboxError::InvalidSnapshot);
         }
@@ -217,11 +216,9 @@ impl AchievementOutbox {
         Ok(true)
     }
     pub fn rollback_from(&mut self, tick: u64) {
-        for e in &mut self.snapshot.entries {
-            if e.state == Speculative && e.confirmed_tick >= tick {
-                e.state = Discarded;
-            }
-        }
+        self.snapshot.entries.retain(|e| {
+            e.state != Discarded && (e.state != Speculative || e.confirmed_tick < tick)
+        });
     }
     pub fn confirm_through(&mut self, tick: u64) {
         for e in &mut self.snapshot.entries {
@@ -304,15 +301,14 @@ impl AchievementOutbox {
         durability: StorageDurability,
     ) -> Result<Option<PlatformCommand>, OutboxError> {
         let commit = commit.borrow();
-        if let OutboxCommit::Ready(write) = commit
-            && write.0.operation_id != receipt_id
-        {
+        let OutboxCommit::Ready(write) = commit else {
+            return Err(OutboxError::Busy);
+        };
+        if write.0.operation_id != receipt_id {
             return Err(OutboxError::StaleReceipt);
         }
         if !durability.persistent() {
-            if matches!(commit, OutboxCommit::Ready(_)) {
-                self.cancel(commit)?;
-            }
+            self.cancel(commit)?;
             return Err(OutboxError::NotDurable);
         }
         let batch = self.settle(commit)?;

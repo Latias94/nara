@@ -387,6 +387,9 @@ impl NavBake3dGeometry {
                 }
             }
         }
+        if parts.is_empty() {
+            return Ok(());
+        }
         let compound = CompoundCollider3d::from_hull_sets(
             parts.iter().map(|(set, affine)| (set.as_ref(), *affine)),
         )?;

@@ -35,7 +35,7 @@ impl StagedJoin {
         self.account.upgrade().is_some_and(|a| {
             a.provider == self.request.provider
                 && a.generation == self.account_generation
-                && a.clock.generation() == a.generation
+                && a.clock.is_current(a.generation)
         })
     }
 }

@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use glam::DVec2;
 use nara_core::Vec2;
 use rstar::{
     RTree, RTreeObject,
     primitives::{GeomWithData, Rectangle},
 };
 
-use super::{Contour, MAX_ROWS, NavBake2dError, NavBake2dInput, containing_contours, index_edges};
+use super::{
+    Contour, Edge, MAX_ROWS, NavBake2dError, NavBake2dInput, clearance::validate_boundaries,
+};
 
 const MAX_GRID_CELLS: usize = 4 * MAX_ROWS;
 type Point = [usize; 2];
@@ -139,7 +140,8 @@ fn make_ring(points: &[Point], columns: &[f32], rows: &[f32]) -> (Vec<Vec2>, boo
 
 pub(super) fn merge_rectangles(
     input: &mut NavBake2dInput,
-    walkable: &[Contour],
+    contours: &[Contour],
+    edges: &RTree<Edge>,
 ) -> Result<bool, NavBake2dError> {
     let rectangles: Vec<_> = input
         .holes
@@ -154,21 +156,21 @@ pub(super) fn merge_rectangles(
         })
         .collect();
     if rectangles.len() < 2 {
+        super::validate_contours(contours, edges)?;
         return Ok(false);
     }
-
-    // A rectangle on an island inside a larger hole belongs to a different walkable ring.
-    let walkable_edges = index_edges(walkable);
-    let mut containing = BTreeSet::new();
-    let mut islands = BTreeMap::<Vec<usize>, Vec<IndexedRect>>::new();
+    let mut candidates = vec![false; contours.len()];
+    for rect in &rectangles {
+        candidates[input.walkable.len() + rect.data] = true;
+    }
+    let mut domains = vec![0; input.holes.len()];
+    validate_boundaries(contours, edges, &candidates, |hole, domain| {
+        domains[hole] = domain
+    })?;
+    let mut islands = BTreeMap::<usize, Vec<IndexedRect>>::new();
     for rectangle in rectangles {
-        let bounds = rectangle.envelope();
-        let [left, bottom] = bounds.lower().map(f64::from);
-        let right = f64::from(bounds.upper()[0]);
-        let point = DVec2::new(left.midpoint(right), bottom);
-        containing_contours(&walkable_edges, point, &mut containing);
         islands
-            .entry(containing.iter().copied().collect())
+            .entry(domains[rectangle.data])
             .or_default()
             .push(rectangle);
     }

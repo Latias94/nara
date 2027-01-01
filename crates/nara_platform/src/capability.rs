@@ -2,6 +2,10 @@ use nara_ecs::Resource;
 use std::collections::BTreeMap;
 
 pub type PlatformProviderId = String;
+
+pub(crate) fn valid_identifier(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CapabilityStatus {
     Available,
@@ -31,6 +35,8 @@ pub struct PlatformCapabilitiesSnapshot(
     pub(crate) BTreeMap<PlatformProviderId, ProviderCapabilities>,
 );
 impl PlatformCapabilitiesSnapshot {
+    /// A presentation fallback for absent providers. Only entries in the map
+    /// represent validated adapters, even when the requested generation is zero.
     pub fn get(&self, provider: &str) -> ProviderCapabilities {
         self.0.get(provider).copied().unwrap_or_default()
     }
@@ -42,7 +48,7 @@ impl PlatformCapabilitiesSnapshot {
 pub enum PlatformError {
     #[error("platform queue full")]
     QueueFull,
-    #[error("cloud slot must be non-empty")]
+    #[error("cloud slot and any expected ETag must be non-empty")]
     InvalidCloudSlot,
     #[error("duplicate platform provider")]
     DuplicateProvider,

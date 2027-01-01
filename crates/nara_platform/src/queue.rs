@@ -89,6 +89,8 @@ impl PlatformCommands {
     pub fn depth(&self) -> usize {
         self.pending.len()
     }
+    /// Provider, lobby and user IDs are 1..=256 bytes. Presence text can be
+    /// empty to clear a status and is limited to 4096 bytes.
     /// Coalesced presence updates share the original request ID until dispatch.
     pub fn try_push(
         &mut self,
@@ -96,8 +98,20 @@ impl PlatformCommands {
         generation: u64,
         command: PlatformCommand,
     ) -> Result<PlatformRequestId, PlatformError> {
-        if let PlatformCommand::Cloud(request) = &command {
-            request.validate()?;
+        if !valid_identifier(provider) {
+            return Err(PlatformError::InvalidAdapter);
+        }
+        match &command {
+            PlatformCommand::Cloud(request) => request.validate()?,
+            PlatformCommand::Presence(p) if !valid_identifier(&p.user) || p.status.len() > 4096 => {
+                return Err(PlatformError::InvalidAdapter);
+            }
+            PlatformCommand::Invite { lobby, user }
+                if !valid_identifier(lobby) || !valid_identifier(user) =>
+            {
+                return Err(PlatformError::InvalidAdapter);
+            }
+            _ => {}
         }
         if let PlatformCommand::Presence(new) = &command {
             for (id, old) in &mut self.pending {
@@ -113,6 +127,7 @@ impl PlatformCommands {
         if self.depth() >= self.capacity {
             return Err(PlatformError::QueueFull);
         }
+        // Hosts can drain multiple independent queues into the same flight table.
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let request_sequence = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
