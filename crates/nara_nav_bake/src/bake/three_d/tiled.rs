@@ -12,10 +12,16 @@ impl NavBake3dSettings {
     // Hodox fits integral cells to the tile and erodes by whole voxels, with
     // three additional contour cells. Round outward at both conversions.
     pub(super) fn tile_border(self, size: f32) -> f32 {
+        if !valid_tile_size(size) {
+            return 0.;
+        }
         let guard_cells = 3.;
         let cell = (self.sampling_radius() / 3.).min(size / 4.);
         let size = f64::from(size);
         let spacing = size / (size / f64::from(cell)).round();
+        if !spacing.is_normal() || spacing <= 0. {
+            return 0.;
+        }
         let radius = f64::from(self.agent_radius);
         let cells = (radius / spacing).ceil();
         let guard = if cells * spacing < radius {
@@ -29,7 +35,10 @@ impl NavBake3dSettings {
 }
 
 fn outward(exact: f64) -> f32 {
-    let rounded = exact as f32;
+    let rounded = exact.clamp(0., f64::from(f32::MAX)) as f32;
+    if !rounded.is_finite() || rounded == f32::MAX {
+        return f32::MAX;
+    }
     if f64::from(rounded) < exact {
         rounded.next_up()
     } else {
@@ -73,28 +82,16 @@ impl RerecastTileBaker {
         })
     }
     fn prepare(&self, grid: TileGridSpec) -> Result<Arc<TiledBaker3d>, NavBakeError> {
-        let baker = if let Some(baker) = &self.prepared
+        if let Some(baker) = &self.prepared
             && baker.grid() == grid
         {
-            baker.clone()
-        } else {
-            let mut settings = self.settings.bake_settings(&self.geometry.areas)?;
-            settings.min_region_area = 0;
-            // Single-cell tiles have no interior contour after raster border removal.
-            settings.cell_size = settings.cell_size.min((grid.tile_size / 4.) as f32);
-            let source = IndexedSurface3d {
-                vertices: self
-                    .geometry
-                    .vertices
-                    .iter()
-                    .map(|v| v.to_array().map(f64::from))
-                    .collect(),
-                triangles: self.geometry.indices.iter().map(|f| f.to_array()).collect(),
-                areas: None,
-            };
-            Arc::new(TiledBaker3d::new(source, settings, grid).map_err(bake_error)?)
-        };
-        Ok(baker)
+            return Ok(baker.clone());
+        }
+        Ok(Arc::new(prepare_geometry(
+            &self.geometry,
+            self.settings,
+            grid,
+        )?))
     }
     /// Bake the sparse grid and retain its exact voxel frame for subsequent requests.
     pub fn bake_initial(&self, config: NavTileConfig) -> Result<TiledNavMesh3d, NavTileBakeError> {
@@ -102,10 +99,7 @@ impl RerecastTileBaker {
         if let Some(error) = self.border_error(config.tile_border) {
             return Err(error);
         }
-        let baker = self.prepare(TileGridSpec::new(
-            config.origin.as_dvec2().to_array(),
-            config.tile_size.into(),
-        ))?;
+        let baker = self.prepare(grid_spec(config))?;
         let build = baker.bake_all().map_err(bake_error)?;
         if let Some(bundle) = build.compile().map_err(bake_error)? {
             for (key, tile) in bundle.tiles {
@@ -131,7 +125,7 @@ fn tile_asset(bundle: CookedBundle3d) -> Result<NavMeshTile3d, NavBakeError> {
 }
 impl NavTileBaker for RerecastTileBaker {
     fn for_grid(&self, config: NavTileConfig) -> Option<Arc<dyn NavTileBaker>> {
-        let grid = TileGridSpec::new(config.origin.as_dvec2().to_array(), config.tile_size.into());
+        let grid = grid_spec(config);
         // A failed preparation is retried by bake so dispatch can publish the typed error.
         let prepared = self.prepare(grid).ok()?;
         Some(Arc::new(Self {
@@ -161,43 +155,15 @@ impl NavTileBaker for RerecastTileBaker {
     fn bake(
         &self,
         coord: NavTileCoord,
-        request: NavTileBakeRequest,
+        mut request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
-        let frame = request.grid;
-        if request.coord != coord
-            || frame.tile_bounds(coord) != Some(request.bounds)
-            || frame.tile_border != request.border_margin
-        {
-            return Err(NavBakeError::InvalidSettings.into());
-        }
-        let spec = TileGridSpec::new(
-            frame.origin.as_dvec2().to_array(),
-            f64::from(frame.tile_size),
-        );
-        if let Some(error) = self.border_error(frame.tile_border) {
+        validate_request(coord, &request)?;
+        if let Some(error) = self.border_error(request.border_margin) {
             return Err(error);
         }
-        let baker = self.prepare(spec)?;
-        let obstacles: Vec<_> = request
-            .obstacles
-            .into_iter()
-            .filter(|o| o.carve)
-            .map(Obstacle)
-            .collect();
-        let inputs: Vec<_> = obstacles
-            .iter()
-            .map(|o| o as &dyn VoxelObstacle3d)
-            .collect();
-        let result = baker
-            .bake_tile(coord.into(), request.generation, &inputs)
-            .map_err(bake_error)?;
-        let mut build = TiledBuild3d::new(&baker);
-        build.replace(result).map_err(bake_error)?;
-        Ok(build
-            .compile()
-            .map_err(bake_error)?
-            .map(tile_asset)
-            .transpose()?)
+        widen_border(self, &mut request);
+        let baker = self.prepare(grid_spec(request.grid))?;
+        bake_single_tile(&baker, request)
     }
     fn obstacle_clearance_height(&self) -> f32 {
         self.settings.agent_height
@@ -206,23 +172,101 @@ impl NavTileBaker for RerecastTileBaker {
         Some(self.fingerprint)
     }
 }
-fn baker_fingerprint(geometry: &NavBake3dGeometry, settings: NavBake3dSettings) -> [u8; 32] {
-    fn floats(bytes: &mut Vec<u8>, values: impl IntoIterator<Item = f32>) {
-        for value in values {
-            let value = if value == 0.0 { 0.0 } else { value };
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
+fn valid_tile_size(size: f32) -> bool {
+    size.is_finite() && size > 0. && (size / 4.).is_normal()
+}
 
+pub(super) fn validate_request(
+    coord: NavTileCoord,
+    request: &NavTileBakeRequest,
+) -> Result<(), NavBakeError> {
+    let frame = request.grid;
+    if !valid_tile_size(frame.tile_size)
+        || !request.border_margin.is_finite()
+        || request.border_margin < 0.
+        || frame.tile_border != request.border_margin
+        || request.coord != coord
+        || frame.tile_bounds(coord) != Some(request.bounds)
+    {
+        return Err(NavBakeError::InvalidSettings);
+    }
+    Ok(())
+}
+pub(super) fn widen_border(baker: &dyn NavTileBaker, request: &mut NavTileBakeRequest) {
+    request.border_margin = request
+        .border_margin
+        .max(baker.minimum_border(request.grid.tile_size));
+    request.grid.tile_border = request.border_margin;
+}
+pub(super) fn grid_spec(frame: NavTileConfig) -> TileGridSpec {
+    TileGridSpec::new(frame.origin.as_dvec2().to_array(), frame.tile_size.into())
+}
+pub(super) fn prepare_geometry(
+    geometry: &NavBake3dGeometry,
+    settings: NavBake3dSettings,
+    grid: TileGridSpec,
+) -> Result<TiledBaker3d, NavBakeError> {
+    let mut settings = settings.bake_settings(&geometry.areas)?;
+    settings.min_region_area = 0;
+    // Single-cell tiles have no interior contour after raster border removal.
+    settings.cell_size = settings.cell_size.min((grid.tile_size / 4.) as f32);
+    let source = IndexedSurface3d {
+        vertices: geometry
+            .vertices
+            .iter()
+            .map(|v| v.to_array().map(f64::from))
+            .collect(),
+        triangles: geometry.indices.iter().map(|f| f.to_array()).collect(),
+        areas: None,
+    };
+    TiledBaker3d::new(source, settings, grid).map_err(bake_error)
+}
+pub(super) fn bake_single_tile(
+    baker: &TiledBaker3d,
+    request: NavTileBakeRequest,
+) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
+    let minimum = outward(baker.required_border());
+    if request.border_margin < minimum {
+        return Err(NavBakeError::TileBorder { minimum }.into());
+    }
+    let obstacles: Vec<_> = request
+        .obstacles
+        .into_iter()
+        .filter(|o| o.carve)
+        .map(Obstacle)
+        .collect();
+    let inputs: Vec<_> = obstacles
+        .iter()
+        .map(|o| o as &dyn VoxelObstacle3d)
+        .collect();
+    let result = baker
+        .bake_tile(request.coord.into(), request.generation, &inputs)
+        .map_err(bake_error)?;
+    let mut build = TiledBuild3d::new(baker);
+    build.replace(result).map_err(bake_error)?;
+    Ok(build
+        .compile()
+        .map_err(bake_error)?
+        .map(tile_asset)
+        .transpose()?)
+}
+
+pub(super) fn hash_canonical_f32s(bytes: &mut Vec<u8>, values: impl IntoIterator<Item = f32>) {
+    for value in values {
+        let value = if value == 0.0 { 0.0 } else { value };
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+pub(super) fn hash_settings(bytes: &mut Vec<u8>, settings: NavBake3dSettings) {
     let NavBake3dSettings {
         agent_radius,
         agent_height,
         max_slope_degrees,
         max_step_height,
     } = settings;
-    let mut bytes = b"nara.nav.hodox-tile-baker.v2".to_vec();
-    floats(
-        &mut bytes,
+    hash_canonical_f32s(
+        bytes,
         [
             agent_radius,
             agent_height,
@@ -230,8 +274,12 @@ fn baker_fingerprint(geometry: &NavBake3dGeometry, settings: NavBake3dSettings) 
             max_step_height,
         ],
     );
+}
+fn baker_fingerprint(geometry: &NavBake3dGeometry, settings: NavBake3dSettings) -> [u8; 32] {
+    let mut bytes = b"nara.nav.hodox-tile-baker.v1".to_vec();
+    hash_settings(&mut bytes, settings);
     bytes.extend_from_slice(&(geometry.vertices.len() as u64).to_le_bytes());
-    floats(
+    hash_canonical_f32s(
         &mut bytes,
         geometry
             .vertices
@@ -242,10 +290,10 @@ fn baker_fingerprint(geometry: &NavBake3dGeometry, settings: NavBake3dSettings) 
     for index in geometry.indices.iter().flat_map(|face| face.to_array()) {
         bytes.extend_from_slice(&index.to_le_bytes());
     }
-    floats(&mut bytes, geometry.areas.costs);
+    hash_canonical_f32s(&mut bytes, geometry.areas.costs);
     bytes.extend_from_slice(&(geometry.areas.regions.len() as u64).to_le_bytes());
     for region in &geometry.areas.regions {
-        floats(&mut bytes, region.min.into_iter().chain(region.max));
+        hash_canonical_f32s(&mut bytes, region.min.into_iter().chain(region.max));
         bytes.push(region.area);
     }
     nara_asset::source::content_digest(&bytes)

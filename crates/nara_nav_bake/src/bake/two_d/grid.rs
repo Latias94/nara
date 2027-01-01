@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use glam::DVec2;
 use nara_core::Vec2;
 use rstar::{
     RTree, RTreeObject,
     primitives::{GeomWithData, Rectangle},
 };
 
-use super::{Contour, MAX_ROWS, NavBake2dError, NavBake2dInput, containing_contours, index_edges};
+use super::{
+    Contour, Edge, MAX_ROWS, NavBake2dError, NavBake2dInput, clearance::validate_boundaries,
+};
 
 const MAX_GRID_CELLS: usize = 4 * MAX_ROWS;
 type Point = [usize; 2];
@@ -139,8 +140,9 @@ fn make_ring(points: &[Point], columns: &[f32], rows: &[f32]) -> (Vec<Vec2>, boo
 
 pub(super) fn merge_rectangles(
     input: &mut NavBake2dInput,
-    walkable: &[Contour],
-) -> Result<bool, NavBake2dError> {
+    contours: &[Contour],
+    edges: &RTree<Edge>,
+) -> Result<Option<Vec<usize>>, NavBake2dError> {
     let rectangles: Vec<_> = input
         .holes
         .iter()
@@ -154,48 +156,57 @@ pub(super) fn merge_rectangles(
         })
         .collect();
     if rectangles.len() < 2 {
-        return Ok(false);
+        super::validate_contours(contours, edges)?;
+        return Ok(None);
     }
-
-    // A rectangle on an island inside a larger hole belongs to a different walkable ring.
-    let walkable_edges = index_edges(walkable);
-    let mut containing = BTreeSet::new();
-    let mut islands = BTreeMap::<Vec<usize>, Vec<IndexedRect>>::new();
+    let mut candidates = vec![false; contours.len()];
+    for rect in &rectangles {
+        candidates[input.walkable.len() + rect.data] = true;
+    }
+    let mut domains = vec![0; input.holes.len()];
+    validate_boundaries(contours, edges, &candidates, |hole, domain| {
+        domains[hole] = domain
+    })?;
+    let mut islands = BTreeMap::<usize, Vec<IndexedRect>>::new();
     for rectangle in rectangles {
-        let bounds = rectangle.envelope();
-        let [left, bottom] = bounds.lower().map(f64::from);
-        let right = f64::from(bounds.upper()[0]);
-        let point = DVec2::new(left.midpoint(right), bottom);
-        containing_contours(&walkable_edges, point, &mut containing);
         islands
-            .entry(containing.iter().copied().collect())
+            .entry(domains[rectangle.data])
             .or_default()
             .push(rectangle);
     }
 
     let mut replaced = BTreeSet::new();
-    let mut merged = Rings::default();
+    let mut merged = Vec::new();
     for rectangles in islands.into_values() {
         merge_island_rectangles(rectangles, &mut replaced, &mut merged)?;
     }
     if replaced.is_empty() {
-        return Ok(false);
+        // Resolve any deferred contacts even when no rectangles met.
+        super::validate_contours(contours, edges)?;
+        return Ok(None);
     }
+    let mut originals = Vec::new();
     let mut index = 0;
     input.holes.retain(|_| {
         let keep = !replaced.contains(&index);
+        if keep {
+            originals.push(index);
+        }
         index += 1;
         keep
     });
-    input.holes.extend(merged.filled);
-    input.walkable.extend(merged.cutouts);
-    Ok(true)
+    for (origin, rings) in merged {
+        originals.extend(std::iter::repeat_n(origin, rings.filled.len()));
+        input.holes.extend(rings.filled);
+        input.walkable.extend(rings.cutouts);
+    }
+    Ok(Some(originals))
 }
 
 fn merge_island_rectangles(
     rectangles: Vec<IndexedRect>,
     replaced: &mut BTreeSet<usize>,
-    merged: &mut Rings,
+    merged: &mut Vec<(usize, Rings)>,
 ) -> Result<(), NavBake2dError> {
     if rectangles.len() < 2 {
         return Ok(());
@@ -219,7 +230,8 @@ fn merge_island_rectangles(
             index += 1;
         }
         if group.len() > 1 {
-            groups_union(&group, merged)?;
+            // Groups are seeded in caller order. Identify each union by its first member.
+            merged.push((group[0].data, groups_union(&group)?));
             replaced.extend(group.iter().map(|rect| rect.data));
         }
     }
@@ -260,7 +272,7 @@ fn rectangle_bounds(ring: &[Vec2]) -> Option<[[f32; 2]; 2]> {
     ])
 }
 
-fn groups_union(group: &[IndexedRect], merged: &mut Rings) -> Result<(), NavBake2dError> {
+fn groups_union(group: &[IndexedRect]) -> Result<Rings, NavBake2dError> {
     let axis = |axis| {
         let mut positions: Vec<f32> = group
             .iter()
@@ -306,10 +318,7 @@ fn groups_union(group: &[IndexedRect], merged: &mut Rings) -> Result<(), NavBake
                 };
         }
     }
-    let rings = extract(&columns, &rows, |column, row| {
+    extract(&columns, &rows, |column, row| {
         coverage[row * stride + column] > 0
-    })?;
-    merged.filled.extend(rings.filled);
-    merged.cutouts.extend(rings.cutouts);
-    Ok(())
+    })
 }

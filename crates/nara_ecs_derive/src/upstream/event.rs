@@ -7,7 +7,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
     Data, DataStruct, DeriveInput, Fields, Generics, Index, Lifetime, Member, Path, Result, Token,
-    Type, parse_quote, spanned::Spanned,
+    Type, ext::IdentExt, parse_quote, spanned::Spanned,
 };
 
 const EVENT: &str = "event";
@@ -84,6 +84,7 @@ pub(crate) fn derive_entity_event(
                 Err(meta.error(format!("duplicate attribute: {ident}")))
             }
             Some(ident) if ident == AUTO_PROPAGATE => {
+                crate::check_flag(&meta, auto_propagate)?;
                 propagate = true;
                 auto_propagate = true;
                 processed_attrs.push(AUTO_PROPAGATE);
@@ -189,6 +190,9 @@ fn get_event_target_field(ast: &DeriveInput) -> Result<Member> {
             .iter()
             .filter(|attr| attr.path().is_ident(EVENT_TARGET))
         {
+            attr.meta.require_path_only().map_err(|err| {
+                syn::Error::new(err.span(), "event_target is a flag without arguments")
+            })?;
             if target.is_some() {
                 return Err(syn::Error::new(
                     attr.span(),
@@ -207,7 +211,7 @@ fn get_event_target_field(ast: &DeriveInput) -> Result<Member> {
     match fields {
         Fields::Named(fields) => fields.named.iter()
             .filter_map(|field| field.ident.as_ref())
-            .find(|&ident| ident == "entity")
+            .find(|&ident| ident.unraw() == "entity")
             .map(|ident| Member::Named(ident.clone()))
             .ok_or_else(|| syn::Error::new(
                 fields.span(),

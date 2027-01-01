@@ -1,5 +1,8 @@
 use bevy_ecs_macro_logic::component::{DeriveComponent, StorageAttribute, StorageTy};
-use bevy_macro_utils::derive_label;
+use bevy_macro_utils::{
+    derive_label,
+    fq_std::{FQSend, FQSync},
+};
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -52,7 +55,23 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
 fn expand_component(mut input: DeriveInput) -> Result<TokenStream2> {
     let component = DeriveComponent::parse(&input, StorageAttribute::Allowed)?;
     let ecs = ecs_path(&input.attrs)?;
-    component.impl_component(&mut input, &ecs, StorageTy::Table)
+    component_impl(component, &mut input, &ecs, StorageTy::Table)
+}
+
+fn component_impl(
+    component: DeriveComponent,
+    input: &mut DeriveInput,
+    ecs: &Path,
+    storage: StorageTy,
+) -> Result<TokenStream2> {
+    let implementation = component.impl_component(input, ecs, storage)?;
+    // Bevy's clone specialization and required-component constructors use trait methods.
+    Ok(quote! {
+        const _: () = {
+            use ::core::{convert::Into as _, default::Default as _};
+            #implementation
+        };
+    })
 }
 
 #[proc_macro_derive(Resource, attributes(component, require, nara_ecs))]
@@ -66,6 +85,12 @@ pub fn derive_resource(input: TokenStream) -> TokenStream {
 fn expand_resource(input: &mut DeriveInput) -> Result<TokenStream2> {
     let ecs = ecs_path(&input.attrs)?;
     let mut component = DeriveComponent::parse(input, StorageAttribute::Disallowed)?;
+    if component.summary_tick {
+        return Err(Error::new_spanned(
+            &input.ident,
+            "Resource uses sparse-set storage and cannot enable summary_tick",
+        ));
+    }
     let name = &input.ident;
     let (_, type_generics, _) = input.generics.split_for_impl();
     component.additional_requires.push(quote! {
@@ -80,7 +105,7 @@ fn expand_resource(input: &mut DeriveInput) -> Result<TokenStream2> {
             #ecs::resource::IsResource::new(resource_component_id)
         });
     });
-    let component_impl = component.impl_component(input, &ecs, StorageTy::SparseSet)?;
+    let component_impl = component_impl(component, input, &ecs, StorageTy::SparseSet)?;
     let name = &input.ident;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {
@@ -109,11 +134,16 @@ pub fn derive_entity_event(input: TokenStream) -> TokenStream {
 
 #[proc_macro_derive(Message, attributes(nara_ecs))]
 pub fn derive_message(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
+    let mut input = parse_macro_input!(input as DeriveInput);
     let ecs = match ecs_path(&input.attrs) {
         Ok(ecs) => ecs,
         Err(error) => return error.into_compile_error().into(),
     };
+    input
+        .generics
+        .make_where_clause()
+        .predicates
+        .push(parse_quote!(Self: #FQSend + #FQSync + 'static));
     let name = &input.ident;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     quote! {
@@ -144,6 +174,17 @@ fn derive_ecs_label(input: TokenStream, trait_name: &str) -> TokenStream {
     derive_label(parsed, trait_name, &path)
 }
 
+fn check_flag(meta: &syn::meta::ParseNestedMeta<'_>, duplicate: bool) -> Result<()> {
+    let path = &meta.path;
+    if duplicate {
+        return Err(meta.error(format!("duplicate flag {}", quote!(#path))));
+    }
+    if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+        return Err(meta.error(format!("{} is a flag without arguments", quote!(#path))));
+    }
+    Ok(())
+}
+
 fn ecs_path(attrs: &[Attribute]) -> Result<Path> {
     let mut facade = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("nara_ecs")) {
@@ -154,7 +195,12 @@ fn ecs_path(attrs: &[Attribute]) -> Result<Path> {
             if facade.is_some() {
                 return Err(meta.error("duplicate ECS crate path"));
             }
-            facade = Some(meta.value()?.parse::<LitStr>()?.parse::<Path>()?);
+            let value = meta.value()?;
+            facade = Some(if value.peek(LitStr) {
+                value.parse::<LitStr>()?.parse_with(Path::parse_mod_style)?
+            } else {
+                value.call(Path::parse_mod_style)?
+            });
             Ok(())
         })?;
     }
@@ -168,22 +214,52 @@ fn ecs_path(attrs: &[Attribute]) -> Result<Path> {
 fn facade_path() -> Result<Path> {
     // Cargo manifest discovery can see inactive optional and dev dependencies.
     for package in ["nara", "nara_ecs"] {
-        let name = match crate_name(package) {
-            Ok(FoundCrate::Itself) => package.to_owned(),
-            Ok(FoundCrate::Name(name)) => name,
-            Err(_) => continue,
+        let Ok(found) = crate_name(package) else {
+            continue;
         };
-        let dependency = Ident::new(&name, Span::call_site());
+        let root = dependency_root(package, found)?;
         return Ok(if package == "nara" {
-            parse_quote!(::#dependency::ecs)
+            parse_quote!(#root::ecs)
         } else {
-            parse_quote!(::#dependency)
+            root
         });
     }
 
     Err(Error::new(
         Span::call_site(),
         "nara ECS derives require a direct nara or nara_ecs dependency",
+    ))
+}
+
+fn dependency_root(package: &str, found: FoundCrate) -> Result<Path> {
+    let dependency = match found {
+        // Both facades provide self aliases that also resolve from rustdoc examples.
+        FoundCrate::Itself => crate_ident(package)?,
+        FoundCrate::Name(name) => crate_ident(&name)?,
+    };
+    Ok(parse_quote!(::#dependency))
+}
+
+fn crate_ident(name: &str) -> Result<Ident> {
+    use syn::{ext::IdentExt, parse::Parser};
+
+    // syn 2 also accepts the Rust 2024 keyword gen as an ordinary identifier.
+    if let Ok(ident) = syn::parse_str::<Ident>(name)
+        && name != "gen"
+        && ident == name
+    {
+        return Ok(ident);
+    }
+    if !matches!(name, "self" | "super" | "crate" | "Self" | "_")
+        && Ident::parse_any
+            .parse_str(name)
+            .is_ok_and(|ident| ident == name)
+    {
+        return Ok(Ident::new_raw(name, Span::call_site()));
+    }
+    Err(Error::new(
+        Span::call_site(),
+        format!("invalid dependency name {name:?}"),
     ))
 }
 
@@ -246,6 +322,155 @@ mod tests {
                     .to_string(),
                 "duplicate #[event_target] attribute"
             );
+        }
+    }
+
+    #[test]
+    fn sparse_resources_reject_summary_ticks_but_table_components_allow_them() {
+        let mut input = parse_quote! {
+            #[nara_ecs(crate = "engine")] #[component(summary_tick)] struct Tick;
+        };
+        assert!(
+            super::expand_resource(&mut input)
+                .unwrap_err()
+                .to_string()
+                .contains("summary_tick")
+        );
+        assert!(
+            super::expand_component(input)
+                .unwrap()
+                .to_string()
+                .contains("HAS_SUMMARY_TICK")
+        );
+    }
+
+    #[test]
+    fn overrides_accept_only_quoted_or_unquoted_module_paths() {
+        use quote::quote;
+        for path in [quote!("::r#type::ecs"), quote!(::r#type::ecs)] {
+            let ecs = super::ecs_path(&[parse_quote!(#[nara_ecs(crate = #path)])]).unwrap();
+            assert_eq!(quote!(#ecs).to_string(), ":: r#type :: ecs :: bevy_ecs");
+        }
+        for path in [
+            quote!("ecs<u32>"),
+            quote!(ecs<u32>),
+            quote!(""),
+            quote!("::"),
+            quote!(ecs::),
+            quote!("a b"),
+        ] {
+            assert!(super::ecs_path(&[parse_quote!(#[nara_ecs(crate = #path)])]).is_err());
+        }
+    }
+
+    #[test]
+    fn bundle_flags_require_bare_unique_paths() {
+        for input in [
+            parse_quote!(
+                #[bundle(ignore_from_components = true)]
+                struct Bad;
+            ),
+            parse_quote!(
+                #[bundle(ignore_from_components())]
+                struct Bad;
+            ),
+            parse_quote!(
+                #[bundle(ignore_from_components, ignore_from_components)]
+                struct Bad;
+            ),
+            parse_quote!(
+                struct Bad(#[bundle(ignore = true)] T);
+            ),
+            parse_quote!(
+                struct Bad(#[bundle(ignore())] T);
+            ),
+            parse_quote!(
+                struct Bad(
+                    #[bundle(ignore)]
+                    #[bundle(ignore)]
+                    T,
+                );
+            ),
+        ] {
+            let err = bundle::derive_bundle(input, &parse_quote!(engine)).unwrap_err();
+            assert!(err.to_string().contains("ignore"), "{err}");
+        }
+    }
+
+    #[test]
+    fn event_target_and_auto_propagate_are_path_only() {
+        for input in [
+            parse_quote!(
+                struct Hit(#[event_target()] Entity);
+            ),
+            parse_quote!(
+                struct Hit(#[event_target = true] Entity);
+            ),
+            parse_quote!(
+                #[entity_event(auto_propagate = true)]
+                struct Hit(Entity);
+            ),
+            parse_quote!(
+                #[entity_event(auto_propagate())]
+                struct Hit(Entity);
+            ),
+            parse_quote!(
+                #[entity_event(auto_propagate, auto_propagate)]
+                struct Hit(Entity);
+            ),
+        ] {
+            let err = event::derive_entity_event(input, &parse_quote!(engine)).unwrap_err();
+            assert!(
+                err.to_string().contains("event_target")
+                    || err.to_string().contains("auto_propagate"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_aliases_resolve_in_libraries_and_doctests() {
+        use proc_macro_crate::FoundCrate;
+        use quote::quote;
+        for (package, found, expected) in [
+            ("nara", FoundCrate::Itself, ":: nara"),
+            ("nara", FoundCrate::Name("nara".into()), ":: nara"),
+            ("nara_ecs", FoundCrate::Itself, ":: nara_ecs"),
+            (
+                "nara_ecs",
+                FoundCrate::Name("nara_ecs".into()),
+                ":: nara_ecs",
+            ),
+            ("nara_ecs", FoundCrate::Name("renamed".into()), ":: renamed"),
+        ] {
+            let root = super::dependency_root(package, found).unwrap();
+            assert_eq!(quote!(#root).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn cargo_dependency_names_are_single_safe_identifiers() {
+        for (name, expected) in [
+            ("renderer", "renderer"),
+            ("type", "r#type"),
+            ("match", "r#match"),
+            ("gen", "r#gen"),
+        ] {
+            assert_eq!(super::crate_ident(name).unwrap().to_string(), expected);
+        }
+        for name in [
+            "self",
+            "super",
+            "crate",
+            "Self",
+            "_",
+            "",
+            "bad-name",
+            "1st",
+            "two names",
+            "type ",
+        ] {
+            assert!(super::crate_ident(name).is_err(), "{name}");
         }
     }
 }

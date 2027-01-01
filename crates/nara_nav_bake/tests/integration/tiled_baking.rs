@@ -65,6 +65,10 @@ fn a_two_centimeter_wall_between_voxel_centers_blocks_a_clearance_column() {
         tile_border: 0.625,
         ..Default::default()
     };
+    // The fixed source covers the agent, but standalone baking still has to
+    // widen this authored margin to the fitted voxel halo.
+    assert!(config.tile_border >= settings.agent_radius);
+    assert!(config.tile_border < baker.minimum_border(config.tile_size));
     let mut grid = TiledNavMesh3d::new(config).unwrap();
     let bounds = config.tile_bounds(CENTER).unwrap();
     let west = Vec3::new(0.75, 0.0, 2.0);
@@ -707,4 +711,194 @@ fn gridmap_baker_swap_preserves_authored_portable_binding() {
     assert_eq!(export_3d(&target, &[]).unwrap(), bytes);
     import_3d(&mut target, &[], &bytes, Default::default()).unwrap();
     assert_eq!(export_3d(&target, &[]).unwrap(), bytes);
+}
+
+fn empty_gridmap_baker(
+    translation: Vec3,
+    settings: NavBake3dSettings,
+) -> nara_nav_bake::GridMapNavTileBaker {
+    let map = nara_gridmap_3d::GridMap3d::default();
+    let snapshot = nara_nav_bake::GridMapNavSnapshot::translated(&map, translation).unwrap();
+    nara_nav_bake::GridMapNavTileBaker::new(snapshot.into(), settings).unwrap()
+}
+#[test]
+fn gridmap_source_rejects_nonfinite_translation_even_without_chunks() {
+    for translation in [Vec3::NAN, Vec3::splat(f32::INFINITY)] {
+        assert!(
+            nara_nav_bake::GridMapNavSnapshot::translated(
+                &nara_gridmap_3d::GridMap3d::default(),
+                translation
+            )
+            .is_err()
+        );
+    }
+}
+#[test]
+fn both_baker_fingerprints_canonicalize_signed_zero() {
+    let digest = |zero| {
+        let settings = NavBake3dSettings {
+            max_step_height: zero,
+            ..Default::default()
+        };
+        (
+            empty_gridmap_baker(Vec3::splat(zero), settings).fingerprint(),
+            RerecastTileBaker::new(floor(zero, 8.), settings)
+                .unwrap()
+                .fingerprint(),
+        )
+    };
+    assert_eq!(digest(0.), digest(-0.));
+}
+#[test]
+fn minimum_border_is_total_for_all_tile_sizes() {
+    let gridmap = empty_gridmap_baker(Vec3::ZERO, Default::default());
+    let fixed = RerecastTileBaker::new(floor(0., 8.), Default::default()).unwrap();
+    for size in [
+        0.,
+        -0.,
+        -1.,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+    ] {
+        for margin in [gridmap.minimum_border(size), fixed.minimum_border(size)] {
+            assert!(margin.is_finite() && margin >= 0., "{size} -> {margin}");
+        }
+    }
+}
+#[test]
+fn invalid_tile_requests_fail_before_widening_or_empty_source_lookup() {
+    let map = empty_gridmap_baker(Vec3::ZERO, Default::default());
+    let fixed = RerecastTileBaker::new(floor(0., 8.), Default::default()).unwrap();
+    for (size, border, margin) in [
+        (8., 1., 2.),
+        (8., -1., -1.),
+        (8., f32::INFINITY, f32::INFINITY),
+        (8., 0., f32::NAN),
+        (0., 1., 1.),
+        (f32::NAN, 1., 1.),
+        (f32::from_bits(1), 1., 1.),
+    ] {
+        let grid = NavTileConfig {
+            tile_size: size,
+            tile_border: border,
+            ..Default::default()
+        };
+        let request = NavTileBakeRequest {
+            grid,
+            coord: CENTER,
+            bounds: grid.tile_bounds(CENTER).unwrap_or(NavTileBounds {
+                min: Vec2::ZERO,
+                max: Vec2::ONE,
+            }),
+            border_margin: margin,
+            generation: 1,
+            obstacles: vec![],
+        };
+        for baker in [&map as &dyn NavTileBaker, &fixed] {
+            assert!(baker.bake(CENTER, request.clone()).is_err());
+            assert!(baker.bake_prepared(CENTER, request.clone()).is_err());
+        }
+    }
+}
+#[test]
+fn zero_authored_border_dispatch_widens_gridmap_but_rejects_fixed_source() {
+    let config = NavTileConfig {
+        tile_size: 8.,
+        tile_border: 0.,
+        ..Default::default()
+    };
+    let map = empty_gridmap_baker(Vec3::ZERO, Default::default());
+    let fixed = RerecastTileBaker::new(floor(0., 8.), Default::default()).unwrap();
+    assert!(fixed.border_error(0.).is_some());
+    assert!(map.border_error(0.).is_none());
+    let minimum = map.minimum_border(config.tile_size);
+    let mut grid = TiledNavMesh3d::new(config).unwrap().with_baker(map);
+    assert_eq!(grid.config().tile_border, minimum);
+    grid.mark_dirty(CENTER).unwrap();
+    let mut app = deterministic_app();
+    app.insert_resource(grid).unwrap();
+    app.step_fixed_simulation(Duration::from_millis(16))
+        .unwrap();
+    let stats = app.world().resource::<TiledNavMeshStats>();
+    assert_eq!(stats.failed_bakes, 0);
+    assert_eq!(stats.completed_swaps, 1);
+    assert_eq!(stats.dirty_queue_len, 0);
+    assert!(
+        empty_gridmap_baker(Vec3::ZERO, Default::default())
+            .border_error(-1.)
+            .is_some()
+    );
+}
+
+#[test]
+fn empty_geometry_fingerprint_uses_the_v1_domain() {
+    let settings = NavBake3dSettings::default();
+    let baker = RerecastTileBaker::new(NavBake3dGeometry::default(), settings).unwrap();
+    let mut bytes = b"nara.nav.hodox-tile-baker.v1".to_vec();
+    for value in [
+        settings.agent_radius,
+        settings.agent_height,
+        settings.max_slope_degrees,
+        settings.max_step_height,
+    ] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend([0; 16]); // vertex and triangle counts
+    for cost in nara_nav::DEFAULT_AREA_COSTS {
+        bytes.extend(cost.to_le_bytes());
+    }
+    bytes.extend([0; 8]); // region count
+    assert_eq!(
+        baker.fingerprint(),
+        Some(nara_asset::source::content_digest(&bytes))
+    );
+}
+
+#[test]
+fn populated_gridmap_pivot_signed_zero_preserves_portable_binding() {
+    use nara_gridmap_3d::prelude::*;
+    use nara_nav::portable::{export_3d, import_3d};
+    use nara_nav_bake::{GridMapNavSnapshot, GridMapNavTileBaker};
+    let build = |pivot| {
+        let mut map = GridMap3d::default();
+        let floor = PaletteId::new(1).unwrap();
+        let kit = PaletteId::new(2).unwrap();
+        map.insert_palette_entry(GridPaletteEntry::new(floor, "floor", GridBlockShape::Solid))
+            .unwrap();
+        let mut entry = GridPaletteEntry::new(kit, "kit", GridBlockShape::Solid);
+        entry.visual = VisualRepr::KitMesh {
+            mesh: nara_asset::AssetProductRef::primary(
+                "0193f100-9999-7000-8000-000000000088".parse().unwrap(),
+            ),
+            pivot_offset: Vec3::splat(pivot),
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: false,
+        };
+        map.insert_palette_entry(entry).unwrap();
+        let mut patch = GridMap3dPatch::new();
+        patch
+            .set_cell(&map, GridCellCoord::new(0, 0, 0), GridCellValue::new(floor))
+            .unwrap();
+        patch
+            .set_cell(&map, GridCellCoord::new(1, 0, 0), GridCellValue::new(kit))
+            .unwrap();
+        patch.apply(&mut map).unwrap();
+        let snapshot = GridMapNavSnapshot::from_map(&map).unwrap();
+        let baker = GridMapNavTileBaker::new(snapshot.into(), Default::default()).unwrap();
+        let fingerprint = baker.fingerprint().unwrap();
+        let mut world = World::new();
+        world.insert_resource(TiledNavMesh3d::default().with_baker(baker));
+        (fingerprint, world)
+    };
+    let (positive, source) = build(0.0);
+    let (negative, mut target) = build(-0.0);
+    assert_ne!(positive, build(0.25).0);
+    assert_eq!(positive, negative);
+    let checkpoint = export_3d(&source, &[]).unwrap();
+    import_3d(&mut target, &[], &checkpoint, Default::default()).unwrap();
+    assert_eq!(export_3d(&target, &[]).unwrap(), checkpoint);
 }

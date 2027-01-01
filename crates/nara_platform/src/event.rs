@@ -38,7 +38,7 @@ impl OverlayStateTable {
         }
         std::sync::Arc::make_mut(&mut self.open).retain(|(p, _), _| p != provider);
         if n != self.open.len() {
-            self.sequence += 1
+            self.sequence = self.sequence.wrapping_add(1)
         }
     }
 }
@@ -54,7 +54,7 @@ impl StagedEvent {
                     && !credential.upgrade().is_some_and(|a| {
                         a.provider == id.provider_id
                             && a.generation == id.account_generation
-                            && a.clock.generation() == a.generation
+                            && a.clock.is_current(a.generation)
                     })
                 {
                     *result = Err(PlatformError::StaleAccount);
@@ -97,18 +97,36 @@ impl PlatformEventSink<'_> {
     /// Check before removing unsolicited invites from an adapter queue. Reserved
     /// replies and overlay transitions can still progress when ingress is full.
     pub fn can_accept_join(&self, generation: u64) -> bool {
-        self.remaining > 0 && (generation != self.generation || !self.queues.full())
+        self.remaining > 0
+            && (generation < self.observed_generation()
+                || (generation == self.generation && !self.queues.full()))
     }
-    fn accept(&mut self, generation: u64) -> Result<bool, PlatformError> {
+    fn observed_generation(&self) -> u64 {
+        self.queues
+            .accounts
+            .get(self.provider)
+            .map_or(self.generation, |account| {
+                account.clock.generation().max(self.generation)
+            })
+    }
+    // A newer callback belongs to the next synchronized poll. Preserve it just
+    // like a callback that could not fit in this poll's budget.
+    fn stale(&mut self, generation: u64) -> Result<bool, PlatformError> {
+        if generation < self.observed_generation() {
+            self.queues.stats.stale_callbacks += 1;
+            Ok(true)
+        } else if generation > self.generation {
+            Err(PlatformError::QueueFull)
+        } else {
+            Ok(false)
+        }
+    }
+    fn charge(&mut self) -> Result<(), PlatformError> {
         self.remaining = self
             .remaining
             .checked_sub(1)
             .ok_or(PlatformError::QueueFull)?;
-        if generation != self.generation {
-            self.queues.stats.stale_callbacks += 1;
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(())
     }
     pub fn complete(
         &mut self,
@@ -118,9 +136,15 @@ impl PlatformEventSink<'_> {
         if id.provider_id != self.provider {
             return Err(PlatformError::InvalidAdapter);
         }
-        if self.accept(id.account_generation)? {
-            self.queues.finish(id, result)
+        if self.stale(id.account_generation)? {
+            return Ok(());
         }
+        if !self.queues.has_flight(&id) {
+            self.queues.stats.duplicate_callbacks += 1;
+            return Ok(());
+        }
+        self.charge()?;
+        self.queues.finish(id, result);
         Ok(())
     }
     /// Overlay changes bypass completion backpressure. The latest state survives long pauses.
@@ -130,13 +154,13 @@ impl PlatformEventSink<'_> {
         user: String,
         open: bool,
     ) -> Result<(), PlatformError> {
-        if !self.accept(generation)? {
-            return Ok(());
-        }
-        let table = &mut self.queues.ingress.overlays;
-        if user.len() > 256 {
+        if !valid_identifier(&user) {
             return Err(PlatformError::InvalidAdapter);
         }
+        if self.stale(generation)? {
+            return Ok(());
+        }
+        let table = &self.queues.ingress.overlays;
         let key = (self.provider.to_owned(), user);
         if table.open.contains_key(&key) == open {
             return Ok(());
@@ -144,37 +168,43 @@ impl PlatformEventSink<'_> {
         if open && table.open.len() >= OverlayStateTable::CAPACITY {
             return Err(PlatformError::QueueFull);
         }
+        self.charge()?;
+        let table = &mut self.queues.ingress.overlays;
         let entries = std::sync::Arc::make_mut(&mut table.open);
-        let changed = if open {
-            entries.insert(key, generation).is_none()
+        if open {
+            entries.insert(key, generation);
         } else {
-            entries.remove(&key).is_some()
-        };
-        if changed {
-            table.sequence += 1
+            entries.remove(&key);
         }
+        table.sequence = table.sequence.wrapping_add(1);
         Ok(())
     }
     pub fn join(&mut self, generation: u64, request: JoinRequest) -> Result<(), PlatformError> {
-        if !self.accept(generation)? {
-            return Ok(());
-        }
         if request.provider != self.provider
-            || request.lobby.is_empty()
-            || request.lobby.len() > 256
+            || !valid_identifier(&request.lobby)
             || request.join_descriptor.is_empty()
             || request.join_descriptor.len() > 4096
         {
             return Err(PlatformError::InvalidAdapter);
         }
+        if self.stale(generation)? {
+            return Ok(());
+        }
+        let account = std::sync::Arc::downgrade(
+            self.queues
+                .accounts
+                .get(self.provider)
+                .ok_or(PlatformError::InvalidAdapter)?,
+        );
         if self.queues.full() {
             return Err(PlatformError::QueueFull);
         }
+        self.charge()?;
         self.queues.ingress.events.push_back(StagedEvent {
             account: None,
             event: PlatformEvent::JoinRequested(StagedJoin {
                 account_generation: generation,
-                account: std::sync::Arc::downgrade(&self.queues.accounts[self.provider]),
+                account,
                 request,
             }),
         });

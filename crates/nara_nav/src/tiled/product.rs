@@ -684,7 +684,7 @@ impl TiledNavMesh3d {
         AgentProfile::new(
             p.radius(),
             p.height(),
-            f64::from(self.source_config.portal_height_tolerance).max(f64::MIN_POSITIVE),
+            f64::from(self.source_config.portal_height_tolerance),
             std::f64::consts::FRAC_PI_2,
         )
         .unwrap()
@@ -902,6 +902,30 @@ mod portable {
                     .map_err(|_| Invalid)?;
             }
             Ok(Arc::new(t))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NavTileConfig;
+
+    #[test]
+    fn zero_portal_height_tolerance_preserves_exact_positive_zero_max_climb() {
+        let base = AgentProfile::humanoid_default();
+        for tolerance in [0.0_f32, -0.0_f32] {
+            let cfg = NavTileConfig {
+                portal_height_tolerance: tolerance,
+                ..NavTileConfig::default()
+            };
+            let grid = TiledNavMesh3d::new_with_profile(cfg, base).unwrap();
+            let profile = grid.product_profile(base);
+            assert_eq!(profile.max_climb().to_bits(), 0.0_f64.to_bits());
+            assert_eq!(
+                grid.runtime.profile.max_climb().to_bits(),
+                0.0_f64.to_bits()
+            );
         }
     }
 }

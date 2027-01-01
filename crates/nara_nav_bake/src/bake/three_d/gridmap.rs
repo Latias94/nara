@@ -1,4 +1,4 @@
-use super::{BakeAreas, NavBake3dGeometry, NavBake3dSettings, NavBakeError, RerecastTileBaker};
+use super::{BakeAreas, NavBake3dGeometry, NavBake3dSettings, NavBakeError, tiled};
 use hodox_cook::hodox::spatial::{Aabb, Bvh};
 use nara_core::{Aabb3d, Affine3A, Vec2, Vec3};
 use nara_gridmap_3d::{GridMap3d, GridMap3dError, NavBakeSourceGeometry, bake_chunk};
@@ -25,11 +25,12 @@ impl GridMapNavSnapshot {
         Self::translated(map, Vec3::ZERO)
     }
     pub fn translated(map: &GridMap3d, translation: Vec3) -> Result<Self, GridMap3dError> {
+        if !translation.is_finite() {
+            return Err(GridMap3dError::CoordinateOverflow);
+        }
         let mut chunks = Vec::new();
         let mut bytes = b"nara.gridmap.nav-source.v1".to_vec();
-        for value in translation.to_array() {
-            bytes.extend(value.to_le_bytes());
-        }
+        tiled::hash_canonical_f32s(&mut bytes, translation.to_array());
         for coord in map.occupied_chunks() {
             let product = bake_chunk(&map.snapshot(coord)?)?;
             let source = product.nav_source;
@@ -82,14 +83,7 @@ impl GridMapNavTileBaker {
     ) -> Result<Self, NavBakeError> {
         settings.bake_settings(&BakeAreas::default())?;
         let mut bytes = snapshot.digest.to_vec();
-        for v in [
-            settings.agent_radius,
-            settings.agent_height,
-            settings.max_slope_degrees,
-            settings.max_step_height,
-        ] {
-            bytes.extend(v.to_le_bytes());
-        }
+        tiled::hash_settings(&mut bytes, settings);
         Ok(Self {
             snapshot,
             settings,
@@ -102,36 +96,41 @@ impl NavTileBaker for GridMapNavTileBaker {
         // The installed BakeSource caches this for the entire grid.
         self.settings.tile_border(size)
     }
+    // The snapshot indexes the whole map. Unlike a fixed source envelope,
+    // even a zero authored border can be widened before selecting chunks.
+    fn border_error(&self, authored: f32) -> Option<NavTileBakeError> {
+        (!authored.is_finite() || authored < 0.).then(|| NavBakeError::InvalidSettings.into())
+    }
     fn bake(
         &self,
         coord: NavTileCoord,
         mut request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
-        if !request.border_margin.is_finite()
-            || request.border_margin < 0.
-            || !request.bounds.min.is_finite()
-            || !request.bounds.max.is_finite()
-            || !request.bounds.min.cmplt(request.bounds.max).all()
-        {
-            return Err(NavBakeError::InvalidSettings.into());
-        }
-        request.border_margin = request
-            .border_margin
-            .max(self.minimum_border(request.grid.tile_size));
-        request.grid.tile_border = request.border_margin;
-        self.bake_prepared(coord, request)
+        tiled::validate_request(coord, &request)?;
+        tiled::widen_border(self, &mut request);
+        self.bake_chunks(coord, request)
     }
     fn bake_prepared(
         &self,
         coord: NavTileCoord,
         request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
-        if request.coord != coord
-            || request.grid.tile_bounds(coord) != Some(request.bounds)
-            || request.grid.tile_border != request.border_margin
-        {
-            return Err(NavBakeError::InvalidSettings.into());
-        }
+        tiled::validate_request(coord, &request)?;
+        self.bake_chunks(coord, request)
+    }
+    fn obstacle_clearance_height(&self) -> f32 {
+        self.settings.agent_height
+    }
+    fn fingerprint(&self) -> Option<[u8; 32]> {
+        Some(self.fingerprint)
+    }
+}
+impl GridMapNavTileBaker {
+    fn bake_chunks(
+        &self,
+        coord: NavTileCoord,
+        request: NavTileBakeRequest,
+    ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
         let (min, max) = request.grid.bake_bounds(coord);
         let mut indices = Vec::new();
         self.snapshot
@@ -150,13 +149,8 @@ impl NavTileBaker for GridMapNavTileBaker {
                 Affine3A::from_translation(chunk.origin),
             )?;
         }
-        // Reuse the single-tile compiler, obstacle filtering and bundle validation.
-        RerecastTileBaker::new(geometry, self.settings)?.bake(coord, request)
-    }
-    fn obstacle_clearance_height(&self) -> f32 {
-        self.settings.agent_height
-    }
-    fn fingerprint(&self) -> Option<[u8; 32]> {
-        Some(self.fingerprint)
+        let baker =
+            tiled::prepare_geometry(&geometry, self.settings, tiled::grid_spec(request.grid))?;
+        tiled::bake_single_tile(&baker, request)
     }
 }

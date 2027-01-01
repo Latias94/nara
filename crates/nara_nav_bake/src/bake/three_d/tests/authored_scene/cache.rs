@@ -125,7 +125,7 @@ fn legacy_cache_cannot_bypass_retired_transform_checks() {
     register_nav_3d_importer(&mut current).unwrap();
     assert_eq!(
         current.get(NAV_MESH_3D_IMPORTER).unwrap().version(),
-        "nara.nav-mesh-3d.hodxbn.v1"
+        "nara.nav-mesh-3d.hodxbn.v1.1"
     );
     let bake = || cache.get_or_import_bundle(&current, recipe, &context());
     let assert_rejected = |document: &str, retired: &str| {
@@ -146,4 +146,50 @@ fn legacy_cache_cannot_bypass_retired_transform_checks() {
     assert_eq!(bake().unwrap(), (baked, true));
     write_prefab("nara.Transform3d");
     assert_rejected(&prefab_id, "nara.Transform3d");
+}
+
+#[test]
+fn zero_step_recipe_misses_the_previous_hodxbn_cache_once() {
+    let fixture = CacheFixture::new();
+    let cache = ImportCache::new(&fixture.0).unwrap();
+    let meta = recipe_meta();
+    let context = ImportContext::new(&meta, "test");
+    let recipe = br#"(
+        settings: (max_step_height: 0.0),
+        geometry: [Cuboid(center: (0.0, 0.0, 0.0), half_extents: (4.0, 0.15, 4.0))],
+    )"#;
+    let mut previous = ImporterRegistry::default();
+    previous
+        .register_adapter(
+            NAV_MESH_3D_IMPORTER,
+            "nara.nav-mesh-3d.hodxbn.v1",
+            |bytes, ctx| {
+                let mesh = bake_recipe_with_scene_overrides(bytes, ctx, &[])?;
+                Ok(ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    NpakEntryKind::NavMesh3d,
+                    mesh.encode_cooked(),
+                    Vec::new(),
+                ))
+            },
+        )
+        .unwrap();
+    let import = |registry| {
+        cache
+            .get_or_import_bundle(registry, recipe, &context)
+            .unwrap()
+    };
+    let (old, hit) = import(&previous);
+    assert!(!hit);
+    assert_eq!(import(&previous), (old, true));
+    let mut current = ImporterRegistry::default();
+    register_nav_3d_importer(&mut current).unwrap();
+    let (bundle, hit) = import(&current);
+    assert!(!hit);
+    let mesh = nara_nav::NavMesh3dAsset::from_cooked(&bundle.primary().bytes).unwrap();
+    assert_eq!(
+        mesh.agent_profile().max_climb().to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(import(&current), (bundle, true));
 }

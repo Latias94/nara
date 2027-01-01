@@ -23,9 +23,15 @@ pub trait CloudStorageService {
 }
 
 impl CloudRequest {
+    pub(crate) fn slot(&self) -> &str {
+        match self {
+            Self::Get { slot } | Self::Put { slot, .. } => slot,
+        }
+    }
     pub(crate) fn validate(&self) -> Result<(), PlatformError> {
-        let (Self::Get { slot } | Self::Put { slot, .. }) = self;
-        if slot.is_empty() {
+        if self.slot().is_empty()
+            || matches!(self, Self::Put {expected_etag: Some(tag), ..} if tag.is_empty())
+        {
             Err(PlatformError::InvalidCloudSlot)
         } else {
             Ok(())

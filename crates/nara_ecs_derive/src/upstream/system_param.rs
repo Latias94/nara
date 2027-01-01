@@ -9,17 +9,7 @@ use proc_macro2::Ident;
 use quote::{ToTokens, format_ident, quote};
 use syn::{DeriveInput, GenericParam, parse_quote};
 
-/// Every lifecycle method and the builder use the same ordered tuple tree.
-fn ordered_tuple(mut fields: Vec<proc_macro2::TokenStream>) -> proc_macro2::TokenStream {
-    const LIMIT: usize = 16;
-    while fields.len() > LIMIT {
-        fields = fields
-            .chunks(LIMIT)
-            .map(|chunk| quote!((#(#chunk,)*)))
-            .collect();
-    }
-    quote!((#(#fields,)*))
-}
+use super::ordered_tuple;
 
 /// The state outlives any particular fetch. Bounds on a fetched lifetime must
 /// therefore hold for every fetch, including the static state projection.
@@ -68,18 +58,7 @@ fn state_generics(generics: &syn::Generics, input: &TokenStream) -> syn::Result<
                 // A trait bound may already quantify its own arguments. Split siblings
                 // before hoisting that binder so it cannot capture another bound.
                 for bound in &p.bounds {
-                    let mut single = p.clone();
-                    let mut bound = bound.clone();
-                    if let syn::TypeParamBound::Trait(trait_bound) = &mut bound
-                        && let Some(inner) = trait_bound.lifetimes.take()
-                    {
-                        single
-                            .lifetimes
-                            .get_or_insert_default()
-                            .lifetimes
-                            .extend(inner.lifetimes);
-                    }
-                    single.bounds = std::iter::once(bound).collect();
+                    let mut single = single_bound(&p, bound);
                     let mut visitor = FetchLifetimes {
                         names: &fetch,
                         used: Default::default(),
@@ -108,6 +87,27 @@ fn state_generics(generics: &syn::Generics, input: &TokenStream) -> syn::Result<
         }
     }
     Ok(state)
+}
+
+fn single_bound(predicate: &syn::PredicateType, bound: &syn::TypeParamBound) -> syn::PredicateType {
+    let mut single = predicate.clone();
+    let mut bound = bound.clone();
+    if let syn::TypeParamBound::Trait(trait_bound) = &mut bound
+        && let Some(inner) = &trait_bound.lifetimes
+    {
+        let outer = single.lifetimes.get_or_insert_default();
+        let overlaps = inner.lifetimes.iter().any(|param| {
+            matches!(param, GenericParam::Lifetime(a) if outer.lifetimes.iter().any(|other| {
+                matches!(other, GenericParam::Lifetime(b) if a.lifetime == b.lifetime)
+            }))
+        });
+        if !overlaps {
+            outer.lifetimes.extend(inner.lifetimes.iter().cloned());
+            trait_bound.lifetimes = None;
+        }
+    }
+    single.bounds = std::iter::once(bound).collect();
+    single
 }
 
 struct FetchLifetimes<'a> {
@@ -140,6 +140,13 @@ impl FetchLifetimes<'_> {
     fn bound(&mut self, bound: &mut syn::TypeParamBound) {
         match bound {
             syn::TypeParamBound::Lifetime(lt) => self.lifetime(lt),
+            syn::TypeParamBound::PreciseCapture(capture) => {
+                for param in &mut capture.params {
+                    if let syn::CapturedParam::Lifetime(lt) = param {
+                        self.lifetime(lt);
+                    }
+                }
+            }
             syn::TypeParamBound::Trait(b) => {
                 let scope = self.shadowed.len();
                 self.enter_binder(b.lifetimes.as_ref());
@@ -241,6 +248,38 @@ impl FetchLifetimes<'_> {
     }
 }
 
+fn validation_message(attrs: &[syn::Attribute]) -> syn::Result<syn::Expr> {
+    let mut message = None;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("system_param")) {
+        attr.parse_nested_meta(|nested| {
+            if !nested.path.is_ident("validation_message") {
+                return Err(nested.error("Unsupported attribute, expected validation_message"));
+            }
+            if message.is_some() {
+                return Err(nested.error("duplicate validation_message"));
+            }
+            message = Some(nested.value()?.parse::<syn::Expr>()?);
+            Ok(())
+        })?;
+    }
+    Ok(message.unwrap_or_else(|| parse_quote!(err.message)))
+}
+
+fn has_builder(attrs: &[syn::Attribute]) -> syn::Result<bool> {
+    let mut builder = false;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("system_param")) {
+        attr.parse_nested_meta(|nested| {
+            if !nested.path.is_ident("builder") {
+                return Err(nested.error("Unsupported attribute, expected builder"));
+            }
+            crate::check_flag(&nested, builder)?;
+            builder = true;
+            Ok(())
+        })?;
+    }
+    Ok(builder)
+}
+
 pub(crate) fn derive_system_param(
     token_stream: TokenStream,
     ast: DeriveInput,
@@ -255,25 +294,10 @@ pub(crate) fn derive_system_param(
     let field_types = fields.iter().map(|f| &f.ty).collect::<Vec<_>>();
 
     let field_validation_names = fields.members().map(|m| format!("::{}", quote! { #m }));
-    let mut field_validation_messages = Vec::with_capacity(fields.len());
-    for attr in fields
+    let field_validation_messages = fields
         .iter()
-        .map(|f| f.attrs.iter().find(|a| a.path().is_ident("system_param")))
-    {
-        let mut field_validation_message = None;
-        if let Some(attr) = attr {
-            attr.parse_nested_meta(|nested| {
-                if nested.path.is_ident("validation_message") {
-                    field_validation_message = Some(nested.value()?.parse()?);
-                    Ok(())
-                } else {
-                    Err(nested.error("Unsupported attribute"))
-                }
-            })?;
-        }
-        field_validation_messages
-            .push(field_validation_message.unwrap_or_else(|| quote! { err.message }));
-    }
+        .map(|field| validation_message(&field.attrs))
+        .collect::<syn::Result<Vec<_>>>()?;
 
     let generics = ast.generics;
 
@@ -319,12 +343,18 @@ pub(crate) fn derive_system_param(
     alias.params.insert(0, parse_quote!('w));
     let (alias_params, _, _) = alias.split_for_impl();
     let shadowed_lifetimes: Vec<_> = generics.lifetimes().map(|_| quote!('_)).collect();
-    let tuple_types = ordered_tuple(field_types.iter().map(ToTokens::to_token_stream).collect());
+    let tuple_types =
+        ordered_tuple::<16>(field_types.iter().map(ToTokens::to_token_stream).collect());
     let tuple_patterns =
-        ordered_tuple(field_locals.iter().map(ToTokens::to_token_stream).collect());
+        ordered_tuple::<16>(field_locals.iter().map(ToTokens::to_token_stream).collect());
     // Create a where clause for the `ReadOnlySystemParam` impl.
     // Ensure that each field implements `ReadOnlySystemParam`.
     let mut read_only_generics = state.clone();
+    for (index, lifetime) in generics.lifetimes().enumerate() {
+        read_only_generics
+            .params
+            .insert(index, GenericParam::Lifetime(lifetime.clone()));
+    }
     let read_only_where_clause = read_only_generics.make_where_clause();
     for field_type in &field_types {
         read_only_where_clause
@@ -332,6 +362,7 @@ pub(crate) fn derive_system_param(
             .push(syn::parse_quote!(#field_type: #path::system::ReadOnlySystemParam));
     }
 
+    let (read_only_params, _, read_only_where_clause) = read_only_generics.split_for_impl();
     let fields_alias =
         ensure_no_collision(format_ident!("__StructFieldsAlias"), token_stream.clone());
 
@@ -340,35 +371,21 @@ pub(crate) fn derive_system_param(
     let state_struct_name =
         ensure_no_collision(format_ident!("__NaraFetchState"), token_stream.clone());
 
-    let mut builder_name = None;
-    for meta in ast
-        .attrs
-        .iter()
-        .filter(|a| a.path().is_ident("system_param"))
-    {
-        meta.parse_nested_meta(|nested| {
-            if nested.path.is_ident("builder") {
-                builder_name = Some(format_ident!("{struct_name}Builder"));
-                Ok(())
-            } else {
-                Err(nested.error("Unsupported attribute"))
-            }
-        })?;
-    }
-
+    let builder_name = has_builder(&ast.attrs)?.then(|| format_ident!("{}Builder", struct_name));
     let builder = builder_name.map(|builder_name| {
         let builder_type_parameters: Vec<Ident> = (0..fields.len())
             .map(|index| ensure_no_collision(format_ident!("__NaraBuilder{index}"), token_stream.clone()))
             .collect();
         let builder_doc_comment = format!("A SystemParamBuilder for a [`{struct_name}`].");
+        let visibility = fields.iter().map(|field| &field.vis);
         let body = match fields {
-            syn::Fields::Named(_) => quote!({ #(#field_members: #builder_type_parameters,)* }),
-            syn::Fields::Unnamed(_) => quote!((#(#builder_type_parameters,)*);),
+            syn::Fields::Named(_) => quote!({ #(#visibility #field_members: #builder_type_parameters,)* }),
+            syn::Fields::Unnamed(_) => quote!((#(#visibility #builder_type_parameters,)*);),
             syn::Fields::Unit => quote!(;),
         };
         let builder_struct = quote! {
             #[doc = #builder_doc_comment]
-            struct #builder_name<#(#builder_type_parameters,)*> #body
+            #state_struct_visibility struct #builder_name<#(#builder_type_parameters,)*> #body
         };
         let mut builder_generics = state.clone();
         for lifetime in generics.lifetimes() {
@@ -462,11 +479,96 @@ pub(crate) fn derive_system_param(
             }
 
             // Safety: Each field is `ReadOnlySystemParam`, so this can only read from the `World`
-            unsafe impl #alias_params #path::system::ReadOnlySystemParam for #struct_name #ty_generics #read_only_where_clause {}
+            unsafe impl #read_only_params #path::system::ReadOnlySystemParam for #struct_name #ty_generics #read_only_where_clause {}
 
             #builder_impl
         };
 
         #builder_struct
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_message_is_one_expression_across_all_attributes() {
+        let message: syn::Attribute =
+            parse_quote!(#[system_param(validation_message = concat!("a", "b"),)]);
+        let unknown: syn::Attribute = parse_quote!(#[system_param(bogus = 1)]);
+        let trailing: syn::Attribute =
+            parse_quote!(#[system_param(validation_message = "bad", bogus = 1)]);
+        let duplicate: syn::Attribute =
+            parse_quote!(#[system_param(validation_message = "a", validation_message = "b")]);
+        let expr = validation_message(std::slice::from_ref(&message)).unwrap();
+        assert!(matches!(expr, syn::Expr::Macro(_)));
+        for (attrs, diagnostic) in [
+            (vec![message.clone(), unknown], "Unsupported"),
+            (vec![trailing], "Unsupported"),
+            (vec![duplicate], "duplicate"),
+            (vec![message.clone(), message], "duplicate"),
+        ] {
+            let err = validation_message(&attrs).err().unwrap();
+            assert!(err.to_string().contains(diagnostic), "{err}");
+        }
+    }
+
+    #[test]
+    fn builder_requires_one_bare_flag() {
+        for attrs in [
+            vec![parse_quote!(#[system_param(builder = true)])],
+            vec![parse_quote!(#[system_param(builder())])],
+            vec![parse_quote!(#[system_param(builder, builder)])],
+            vec![
+                parse_quote!(#[system_param(builder)]),
+                parse_quote!(#[system_param(builder)]),
+            ],
+        ] {
+            assert!(
+                has_builder(&attrs)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("builder")
+            );
+        }
+    }
+
+    #[test]
+    fn nested_binders_only_hoist_disjoint_names() {
+        let syn::WherePredicate::Type(predicate) =
+            parse_quote!(for<'a> T: for<'a> A<'a> + for<'b> B<'a, 'b>)
+        else {
+            unreachable!()
+        };
+        for (bound, count) in predicate.bounds.iter().zip([1, 2]) {
+            let single = single_bound(&predicate, bound);
+            let binder = single.lifetimes.unwrap();
+            assert_eq!(binder.lifetimes.len(), count);
+            let syn::TypeParamBound::Trait(inner) = &single.bounds[0] else {
+                unreachable!()
+            };
+            assert_eq!(inner.lifetimes.is_some(), count == 1);
+        }
+    }
+
+    #[test]
+    fn precise_capture_rewrites_only_unshadowed_fetch_lifetimes() {
+        let mut bound = parse_quote!(use<'w, 's, T>);
+        let names = [
+            (&format_ident!("w"), format_ident!("fetch_w")),
+            (&format_ident!("s"), format_ident!("fetch_s")),
+        ];
+        let mut visitor = FetchLifetimes {
+            names: &names,
+            shadowed: vec![format_ident!("s")],
+            used: Default::default(),
+        };
+        visitor.bound(&mut bound);
+        assert_eq!(
+            quote!(#bound).to_string(),
+            quote!(use<'fetch_w, 's, T>).to_string()
+        );
+        assert_eq!(visitor.used.len(), 1);
+    }
 }

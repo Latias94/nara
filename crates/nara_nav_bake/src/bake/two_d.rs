@@ -77,33 +77,27 @@ impl NavBake2dInput {
     ) -> Result<&mut Self, NavBake2dError> {
         use nara_scene::components::ColliderShapeSource;
 
+        if !transform.translation.is_finite()
+            || !transform.rotation.is_finite()
+            || !transform.scale.is_finite()
+            || transform.scale.x == 0.
+            || transform.scale.y == 0.
+        {
+            return Err(NavBake2dError::InvalidObstacle);
+        }
         let invalid = |_| NavBake2dError::InvalidObstacle;
-        let curved = matches!(
-            source,
-            ColliderShapeSource::Circle { .. } | ColliderShapeSource::Capsule { .. }
-        );
-        let (vertices, closed) = if curved {
-            let mut scaled = source.scaled(transform.scale.truncate()).map_err(invalid)?;
-            let (ColliderShapeSource::Circle { radius }
-            | ColliderShapeSource::Capsule { radius, .. }) = &mut scaled
-            else {
-                unreachable!("scaling a rounded primitive preserves its shape");
-            };
+        // Match the planar pose and local scaling used by the physics adapter.
+        let mut scaled = source.scaled(transform.scale.truncate()).map_err(invalid)?;
+        if let ColliderShapeSource::Circle { radius }
+        | ColliderShapeSource::Capsule { radius, .. } = &mut scaled
+        {
             *radius /= (std::f32::consts::PI / 32.0).cos();
-            let (mut vertices, closed) = scaled.outline(Vec2::ONE).map_err(invalid)?;
-            let rotation = Vec2::from_angle(transform.z_angle());
-            for vertex in &mut vertices {
-                *vertex = transform.xy() + rotation.rotate(*vertex);
-            }
-            (vertices, closed)
-        } else {
-            let (mut vertices, closed) = source.outline(Vec2::ONE).map_err(invalid)?;
-            let affine = transform.affine();
-            for vertex in &mut vertices {
-                *vertex = affine.transform_point3(vertex.extend(0.0)).truncate();
-            }
-            (vertices, closed)
-        };
+        }
+        let (mut vertices, closed) = scaled.outline(Vec2::ONE).map_err(invalid)?;
+        let rotation = Vec2::from_angle(transform.z_angle());
+        for vertex in &mut vertices {
+            *vertex = transform.xy() + rotation.rotate(*vertex);
+        }
         if closed {
             return self.add_obstacle(vertices);
         }
@@ -362,12 +356,30 @@ pub enum NavBake2dError {
     Asset(#[from] NavMeshError),
 }
 
+fn bake_2d_error(error: hodox_bake::BakeError) -> NavBake2dError {
+    use hodox_bake::BakeError;
+    match error {
+        BakeError::BudgetExceeded => NavBake2dError::TooLarge,
+        BakeError::PrecisionLoss => NavBake2dError::ConstraintPrecision,
+        BakeError::EmptySurface => NavBake2dError::Empty,
+        BakeError::Cook(error) => NavBake2dError::Asset(error.into()),
+        other => other.into(),
+    }
+}
+
 /// Bake unmodified grids directly. Authored boundaries use mitered clearance
 /// offsets before Hodox clips the ordered area regions and triangulates them.
 pub fn bake_nav_mesh_2d(
     mut input: NavBake2dInput,
     settings: NavBake2dSettings,
 ) -> Result<NavMesh2dAsset, NavBake2dError> {
+    if let Some(area) = input
+        .area_costs
+        .iter()
+        .position(|&cost| !nara_nav::is_valid_nav_cost(cost))
+    {
+        return Err(NavMeshError::InvalidAreaCost(NavAreaId(area as u8)).into());
+    }
     let radius = f64::from(settings.agent_radius);
     if !radius.is_finite() || radius < 0.0 {
         return Err(NavBake2dError::InvalidSettings);
@@ -381,13 +393,8 @@ pub fn bake_nav_mesh_2d(
         && grid.walkable == input.walkable
         && grid.holes == input.holes
     {
-        let bundle =
-            bake_tilemap_2d_to_bundle(&grid.map, nara_nav::NAV_SURFACE_GRID).map_err(|error| {
-                match error {
-                    hodox_bake::BakeError::Cook(error) => NavBake2dError::Asset(error.into()),
-                    _ => NavBake2dError::InvalidGrid,
-                }
-            })?;
+        let bundle = bake_tilemap_2d_to_bundle(&grid.map, nara_nav::NAV_SURFACE_GRID)
+            .map_err(bake_2d_error)?;
         let mesh = NavMesh2dAsset::from_bundle(bundle)?;
         if input.off_mesh_links.is_empty() && input.area_costs == DEFAULT_AREA_COSTS {
             return Ok(mesh);
@@ -396,13 +403,18 @@ pub fn bake_nav_mesh_2d(
         return Ok(mesh.with_navigation(areas, input.area_costs, input.off_mesh_links)?);
     }
     let mut contours = input_contours(&input)?;
-    let walkable_count = input.walkable.len();
-    if grid::merge_rectangles(&mut input, &contours[..walkable_count])? {
+    let mut edges = index_edges(&contours);
+    if let Some(original_holes) = grid::merge_rectangles(&mut input, &contours, &edges)? {
         contours = input_contours(&input)?;
+        for contour in &mut contours {
+            if let NavBake2dContour::Hole(index) = &mut contour.id {
+                *index = original_holes[*index];
+            }
+        }
+        edges = index_edges(&contours);
+        validate_contours(&contours, &edges)?;
     }
     let walkable_count = input.walkable.len();
-    let edges = index_edges(&contours);
-    validate_contours(&contours, &edges)?;
 
     let (contours, edges) = match prepare_contours(&contours, &edges, radius, false) {
         Err(NavBake2dError::Clearance) => prepare_contours(&contours, &edges, radius, true)?,
@@ -458,12 +470,7 @@ pub fn bake_nav_mesh_2d(
         area_costs: input.area_costs.map(f64::from),
         ..Default::default()
     })
-    .map_err(|e| match e {
-        hodox_bake::BakeError::BudgetExceeded => NavBake2dError::TooLarge,
-        hodox_bake::BakeError::PrecisionLoss => NavBake2dError::ConstraintPrecision,
-        hodox_bake::BakeError::EmptySurface => NavBake2dError::Empty,
-        other => other.into(),
-    })?;
+    .map_err(bake_2d_error)?;
     let bundle = raw
         .compile_single_tile(
             Default::default(),

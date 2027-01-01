@@ -483,11 +483,10 @@ impl NavBake3dSettings {
     }
 
     fn profile(self) -> Result<AgentProfile, NavBakeError> {
-        // A positive binary64 sentinel rounds to exactly zero in Recast.
         AgentProfile::new(
             self.sampling_radius().into(),
             self.agent_height.into(),
-            f64::from(self.max_step_height).max(f64::MIN_POSITIVE),
+            f64::from(self.max_step_height),
             f64::from(self.max_slope_degrees).to_radians(),
         )
         .ok_or(NavBakeError::InvalidSettings)

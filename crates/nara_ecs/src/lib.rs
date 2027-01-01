@@ -5,6 +5,7 @@
 //! `nara_ecs` dependency, including renamed dependencies, without requiring a direct Bevy
 //! dependency. If both are declared, derives prefer `nara`. Use
 //! `#[nara_ecs(crate = "::renamed_ecs")]` to select a different path to the ECS facade.
+//! Unquoted module paths such as `#[nara_ecs(crate = ::renamed_ecs)]` work too.
 //!
 //! [`bevy_ecs`] exposes the complete substrate for advanced integration. Its API follows the
 //! bound Bevy version; upstream derives not re-exported here do not receive Nara's dependency
@@ -50,9 +51,13 @@ pub use prelude::*;
 
 /// Component hooks and lifecycle patterns for observers such as `On<Add<Player>>`.
 /// Bevy calls the pre-replacement (including removal) pattern `Discard`.
+///
+/// ```compile_fail,E0432
+/// use nara_ecs::lifecycle::Replace;
+/// ```
 pub mod lifecycle {
     pub use bevy_ecs::lifecycle::{
-        Add, ComponentHooks, Despawn, Discard, Discard as Replace, HookContext, Insert, Remove,
+        Add, ComponentHooks, Despawn, Discard, HookContext, Insert, Remove,
     };
 }
 

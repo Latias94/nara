@@ -46,6 +46,31 @@ pub fn derive_material_parameters(input: TokenStream) -> TokenStream {
         .into()
 }
 
+// Keep these compile-time checks in sync with nara_render_frame::material.
+const MAX_MATERIAL_PARAMETERS: usize = 32;
+
+fn validate_semantic_id(id: &LitStr) -> Result<()> {
+    let value = id.value();
+    if value.trim().is_empty() {
+        return Err(Error::new_spanned(
+            id,
+            "material semantic id must not be empty",
+        ));
+    }
+    if value.len() > 128
+        || !value.as_bytes()[0].is_ascii_alphanumeric()
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(Error::new_spanned(
+            id,
+            "material semantic id must start with an ASCII letter or digit and contain at most 128 ASCII letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    Ok(())
+}
+
 fn expand(input: DeriveInput) -> Result<TokenStream2> {
     if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
         return Err(Error::new_spanned(
@@ -70,6 +95,12 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
             ));
         }
     };
+    if fields.len() > MAX_MATERIAL_PARAMETERS {
+        return Err(Error::new_spanned(
+            &input.ident,
+            format!("MaterialParameters supports at most {MAX_MATERIAL_PARAMETERS} fields"),
+        ));
+    }
     let explicit = crate_override(&input.attrs)?;
     let mut ids = BTreeSet::new();
     let mut declarations = Vec::new();
@@ -104,12 +135,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
             })?;
         }
         let id = id.unwrap_or_else(|| LitStr::new(&ident.unraw().to_string(), ident.span()));
-        if id.value().trim().is_empty() {
-            return Err(Error::new_spanned(
-                &id,
-                "material field id must not be empty",
-            ));
-        }
+        validate_semantic_id(&id)?;
         if !ids.insert(id.value()) {
             return Err(Error::new_spanned(
                 &id,
@@ -134,7 +160,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
         });
         encoders.push(quote! {
             values.insert(
-                ::std::string::String::from(#id),
+                <::std::string::String as ::core::convert::From<&::core::primitive::str>>::from(#id),
                 #support::material_parameter_value::<#ty>(#id, &self.#ident)?,
             );
         });
@@ -221,6 +247,7 @@ fn uniform_implementation(
         quote!(#field: <#ty as #support::MaterialParameterField>::uniform(&self.#field))
     });
     let declaration = quote! {
+        #[allow(non_snake_case)]
         struct #uniform { #(#declarations,)* }
     };
     let input = encase_syn::parse2(declaration.clone()).map_err(convert_error)?;
@@ -277,9 +304,9 @@ fn crate_override(attributes: &[syn::Attribute]) -> Result<Option<Path>> {
             }
             let value = meta.value()?;
             explicit = Some(if value.peek(LitStr) {
-                value.parse::<LitStr>()?.parse::<Path>()?
+                value.parse::<LitStr>()?.parse_with(Path::parse_mod_style)?
             } else {
-                value.parse::<Path>()?
+                value.call(Path::parse_mod_style)?
             });
             Ok(())
         })?;
@@ -306,11 +333,11 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
                 parse_quote!(crate)
             }
             Ok(FoundCrate::Itself) => {
-                let dependency = Ident::new(package, Span::call_site());
+                let dependency = crate_ident(package)?;
                 parse_quote!(::#dependency)
             }
             Ok(FoundCrate::Name(name)) => {
-                let dependency = Ident::new(&name, Span::call_site());
+                let dependency = crate_ident(&name)?;
                 parse_quote!(::#dependency)
             }
             Err(_) => continue,
@@ -324,6 +351,29 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
     Err(Error::new(
         Span::call_site(),
         "material derives require a direct dependency on a Nara renderer or the nara facade; use #[material(crate = \"path\")] to override it",
+    ))
+}
+
+fn crate_ident(name: &str) -> Result<Ident> {
+    use syn::{ext::IdentExt, parse::Parser};
+
+    // syn 2 also accepts the Rust 2024 keyword gen as an ordinary identifier.
+    if let Ok(ident) = syn::parse_str::<Ident>(name)
+        && name != "gen"
+        && ident == name
+    {
+        return Ok(ident);
+    }
+    if !matches!(name, "self" | "super" | "crate" | "Self" | "_")
+        && Ident::parse_any
+            .parse_str(name)
+            .is_ok_and(|ident| ident == name)
+    {
+        return Ok(Ident::new_raw(name, Span::call_site()));
+    }
+    Err(Error::new(
+        Span::call_site(),
+        format!("invalid dependency name {name:?}"),
     ))
 }
 
@@ -463,6 +513,116 @@ mod tests {
         ] {
             let expanded = expand(input).expect("valid declaration expands");
             syn::parse2::<syn::File>(expanded).expect("derive emits complete Rust items");
+        }
+    }
+
+    #[test]
+    fn checks_runtime_id_grammar_and_uniform_limits() {
+        for id in [
+            "_leading",
+            "bad id!",
+            ".first",
+            "a+b",
+            "é",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                error(parse_quote!(
+                    struct P {
+                        #[material(id = #id)]
+                        tint: f32,
+                    }
+                ))
+                .contains("semantic id")
+            );
+        }
+        assert!(
+            error(parse_quote!(
+                struct P {
+                    _tint: f32,
+                }
+            ))
+            .contains("semantic id")
+        );
+        let id = "a".repeat(128);
+        let uniform = |count| {
+            let fields = (1..count).map(|i| quote::format_ident!("value{i}"));
+            parse_quote! {
+                #[material(crate = engine)] struct P {
+                    #[material(id = #id)] _tint: f32, #(#fields: f32,)*
+                }
+            }
+        };
+        expand(uniform(32)).unwrap();
+        assert!(error(uniform(33)).contains("32"));
+    }
+
+    #[test]
+    fn generated_uniform_preserves_shader_spelling_without_reader_impls() {
+        let tokens = expand(parse_quote! {
+            #[material(crate = engine)] struct P { baseColor: f32, r#type: f32 }
+        })
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("# [allow (non_snake_case)] struct __NaraUniform"));
+        assert!(tokens.contains("baseColor :") && tokens.contains("r#type :"));
+        assert!(tokens.contains("WriteInto") && tokens.contains("ShaderSize"));
+        assert!(!tokens.contains("ReadFrom") && !tokens.contains("CreateFrom"));
+        assert!(tokens.contains(":: core :: convert :: From"));
+    }
+
+    #[test]
+    fn parameter_ids_use_primitive_str_even_with_a_local_alias() {
+        let expanded = expand(parse_quote! {
+            #[material(crate = engine)] struct P { value: str }
+        })
+        .unwrap();
+        let module: syn::File = syn::parse2(quote! { type str = u32; #expanded }).unwrap();
+        let conversion = quote!(::core::convert::From<&::core::primitive::str>);
+        assert!(
+            quote!(#module)
+                .to_string()
+                .contains(&conversion.to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_non_module_overrides() {
+        for path in [
+            quote!("engine<u32>"),
+            quote!(engine<u32>),
+            quote!(""),
+            quote!("::"),
+            quote!(engine::),
+            quote!("a b"),
+        ] {
+            assert!(crate_override(&[parse_quote!(#[material(crate = #path)])]).is_err());
+        }
+    }
+
+    #[test]
+    fn cargo_dependency_names_are_single_safe_identifiers() {
+        for (name, expected) in [
+            ("renderer", "renderer"),
+            ("type", "r#type"),
+            ("match", "r#match"),
+            ("gen", "r#gen"),
+        ] {
+            assert_eq!(super::crate_ident(name).unwrap().to_string(), expected);
+        }
+        for name in [
+            "self",
+            "super",
+            "crate",
+            "Self",
+            "_",
+            "",
+            "bad-name",
+            "1st",
+            "two names",
+            "type ",
+        ] {
+            assert!(super::crate_ident(name).is_err(), "{name}");
         }
     }
 }

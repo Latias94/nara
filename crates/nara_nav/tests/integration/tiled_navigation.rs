@@ -1589,3 +1589,55 @@ fn procedural_river_bridge_stitches_and_withdraws_portals_atomically() {
         );
     }
 }
+
+#[test]
+fn zero_portal_height_tolerance_stitches_coplanar_seams_only() {
+    let tile_at = |x: i32, y: f32| {
+        let min = x as f32 * 4.;
+        let max = min + 4.;
+        let mesh = NavMesh3dAsset::new(
+            vec![
+                Vec3::new(min, y, 0.),
+                Vec3::new(max, y, 0.),
+                Vec3::new(max, y, 4.),
+                Vec3::new(min, y, 4.),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        NavMeshTile3d::new(mesh)
+    };
+
+    for tolerance in [0.0_f32, -0.0_f32] {
+        let cfg = NavTileConfig {
+            origin: Vec2::ZERO,
+            portal_height_tolerance: tolerance,
+            ..config()
+        };
+        let mut coplanar = TiledNavMesh3d::new(cfg).unwrap();
+        coplanar
+            .insert_tile(NavTileCoord::new(0, 0), tile_at(0, 0.0))
+            .unwrap();
+        coplanar
+            .insert_tile(NavTileCoord::new(1, 0), tile_at(1, 0.0))
+            .unwrap();
+        assert!(
+            coplanar
+                .find_path(Vec3::new(2., 0., 2.), Vec3::new(6., 0., 2.), 0.02)
+                .is_some()
+        );
+
+        let mut offset = TiledNavMesh3d::new(cfg).unwrap();
+        offset
+            .insert_tile(NavTileCoord::new(0, 0), tile_at(0, 0.0))
+            .unwrap();
+        offset
+            .insert_tile(NavTileCoord::new(1, 0), tile_at(1, 1e-4))
+            .unwrap();
+        assert!(
+            offset
+                .find_path(Vec3::new(2., 0., 2.), Vec3::new(6., 1e-4, 2.), 0.02)
+                .is_none()
+        );
+    }
+}
