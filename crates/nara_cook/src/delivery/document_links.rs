@@ -28,7 +28,7 @@ use nara_scene::{
 };
 
 // Dependency edges are cached independently of the component schema fingerprint.
-pub(crate) const LINK_VERSION: &str = "links4";
+pub(crate) const LINK_VERSION: &str = "links5";
 
 static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
 
@@ -254,7 +254,11 @@ pub(crate) fn visit_component_links(
     let cells = row
         .get::<WorldPartitionGridSource>()
         .into_iter()
-        .flat_map(|grid| grid.cells.iter().map(|cell| cell.scene));
+        .flat_map(|grid| {
+            grid.cells
+                .iter()
+                .flat_map(|cell| std::iter::once(cell.scene).chain(cell.hlod_scene))
+        });
     let volumes = row
         .get::<StreamingVolume3d>()
         .into_iter()
@@ -349,4 +353,43 @@ pub(crate) fn dependency_edges(
             UnknownComponentPolicy::Skip,
         )?))
     }
+}
+
+#[test]
+fn partition_links_require_scene_products_for_both_layers() {
+    use nara_reflect::ComponentSchemaCatalog;
+    use nara_scene::{
+        WorldPartitionCellSource,
+        authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
+        cook::cook_flattened_scene,
+    };
+    let [detail, proxy] = [1, 2].map(|b| nara_core::AssetId::try_from_bytes([b; 16]).unwrap());
+    let mut row = SceneEntity::new(
+        "0193f100-2222-7000-8000-000000000003".parse().unwrap(),
+        "Grid",
+    );
+    row.set(&WorldPartitionGridSource {
+        cells: vec![WorldPartitionCellSource {
+            scene: detail,
+            hlod_scene: Some(proxy),
+            coord: nara_core::IVec3::ZERO,
+            bounds: None,
+            priority: 0,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut doc = SceneDocument::new("0193f100-2222-7000-8000-000000000004".parse().unwrap());
+    doc.entities.push(row);
+    let schemas =
+        ComponentSchemaCatalog::from_components(builtin_component_schemas().unwrap()).unwrap();
+    let cooked = cook_flattened_scene(&doc, &schemas).unwrap();
+    assert_eq!(
+        dependency_edges(NpakEntryKind::Scene, &cooked.bytes).unwrap(),
+        [detail, proxy].map(|id| AssetDependencyEdge::new(
+            AssetProductRef::primary(id),
+            Some(NpakEntryKind::Scene),
+            AssetDependencyKind::Weak
+        ))
+    );
 }

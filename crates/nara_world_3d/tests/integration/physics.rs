@@ -251,3 +251,34 @@ fn bridge_shares_height_storage_replaces_revisions_and_retires_generated_collide
     tick(&mut app);
     assert_eq!(app.world().get::<Collider3d>(terrain), Some(&manual));
 }
+
+#[test]
+fn invalid_or_padding_only_masks_leave_a_solid_collider() {
+    let mut app = app();
+    let mut tile = Terrain3d::new(Heightfield3dAsset::flat(4, 4, Vec2::splat(6.), 0.).unwrap());
+    tile.settings.holes = vec![0xff];
+    let e = app
+        .world_mut()
+        .unwrap()
+        .spawn((tile, TerrainCollider3d))
+        .id();
+    for (bytes, expected) in [
+        (vec![255], None),
+        (vec![0, 255], Some([0, 1])),
+        (vec![0, 254], None),
+        (vec![1, 2, 3], None),
+    ] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Terrain3d>(e)
+            .unwrap()
+            .settings
+            .holes = bytes;
+        tick(&mut app);
+        let Collider3d::Heightfield { holes, .. } = app.world().get::<Collider3d>(e).unwrap()
+        else {
+            panic!("missing terrain collider")
+        };
+        assert_eq!(holes.as_deref(), expected.as_ref().map(|m| m.as_slice()));
+    }
+}

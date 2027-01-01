@@ -381,6 +381,25 @@ fn pending_3d_fields_change_the_digest_and_restore() {
         Collider3d::Sphere { radius: 2. },
         "radius",
     );
+    let mut digest = |mask: Option<[u8; 2]>| {
+        r.app_mut()
+            .world_mut()
+            .unwrap()
+            .entity_mut(a)
+            .insert(Collider3d::Heightfield {
+                rows: 4,
+                columns: 4,
+                heights: std::sync::Arc::from([0.; 16]),
+                scale: Vec3::ONE,
+                holes: mask.map(std::sync::Arc::from),
+            });
+        r.canonical_digest().unwrap()
+    };
+    let solid = digest(None);
+    assert_eq!(solid, digest(Some([0, 0])));
+    assert_eq!(solid, digest(Some([0, 0xfe])));
+    assert_ne!(solid, digest(Some([0, 1])));
+    assert_eq!(digest(Some([0, 1])), digest(Some([0, 0xff])));
     let field = |byte| Collider3d::Heightfield {
         rows: 3,
         columns: 3,

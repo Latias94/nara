@@ -708,7 +708,7 @@ mod spatial {
                 rows.write(o);
                 columns.write(o);
                 heights.write(o);
-                o.option(holes.as_deref(), |o, bytes| o.bytes(bytes));
+                o.option(holes.as_deref().and_then(|mask| Collider3d::canonical_heightfield_holes(*rows,*columns,mask)).as_deref(), |o, bytes| o.bytes(bytes));
                 scale.write(o);
             }
         }, cache_if matches!(v, Collider3d::TriMesh{..}|Collider3d::ConvexHull{..}|Collider3d::Heightfield{..}), PartialEq::eq

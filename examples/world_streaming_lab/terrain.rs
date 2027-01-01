@@ -2,6 +2,7 @@
 use super::*;
 use Vec3 as V;
 use nara::geometry_gen as geo;
+use nara_ecs::bevy_ecs::world::WorldId;
 use std::f32::consts::{FRAC_PI_2, TAU};
 type Mat = StandardMaterial;
 // The six stationary placements per sector are followed by two mobile units.
@@ -14,7 +15,6 @@ const WHITE: u32 = 0xe1e9ec;
 const AMBER: u32 = 0xff921c;
 const MINT: u32 = 0x37ffdf;
 const RED: u32 = 0xff4b35;
-#[cfg(feature = "world-3d")]
 const BIOMES: [u32; 9] = [
     0x977d70, 0x507fa2, 0x8c6b92, 0x71906a, 0x448485, 0xaa7050, 0x998a52, 0x7e7399, 0x476e98,
 ];
@@ -98,7 +98,7 @@ struct Kit {
 }
 #[derive(Default)]
 struct Group {
-    source: Option<(Entity, bool)>,
+    source: Option<(WorldId, Entity, bool)>,
     pieces: Vec<(Entity, V)>,
 }
 struct Builder<'a> {
@@ -414,12 +414,18 @@ pub fn build(w: &mut World, target: RenderTarget) -> DemoResult {
         geo::cone(0.5, 1., 6)?,
     ]
     .map(Mesh3d::from_mesh);
+    #[cfg(not(feature = "world-3d"))]
+    w.spawn((
+        meshes[0].clone(),
+        paint(0x173956),
+        Transform::from_xyz(0., -1.5, 0.).with_scale(v(240., 1., 240.)),
+    ));
     #[cfg(feature = "world-3d")]
     let vista = {
         let sim = w.non_send::<Lab>().sim.world();
         let terrain = sim
             .get::<Terrain3d>(sim.resource::<Vista>().0)
-            .unwrap()
+            .ok_or("missing simulation vista")?
             .clone();
         w.spawn(terrain).id()
     };
@@ -512,8 +518,9 @@ pub fn draw(w: &mut World) {
             }
         }
         for (index, group) in groups.iter_mut().enumerate() {
-            let live = placement(&w.non_send::<Lab>().sim, index);
-            let key = live.map(|(entity, on, _)| (entity, on));
+            let sim = &w.non_send::<Lab>().sim;
+            let live = placement(sim, index);
+            let key = live.map(|(entity, on, _)| (sim.world().id(), entity, on));
             if group.source == key {
                 if index >= VEHICLE
                     && let Some((_, _, p)) = live
@@ -535,6 +542,11 @@ pub fn draw(w: &mut World) {
                     group,
                     base,
                 };
+                #[cfg(not(feature = "world-3d"))]
+                if index < VEHICLE && index % PROPS == DECK {
+                    let color = if on { DARK } else { BIOMES[index / PROPS] };
+                    b.block(v(0., -0.6, 0.), v(19.9, 1.2, 19.9), color);
+                }
                 match index {
                     VEHICLE => b.rover(),
                     ESCORT => b.drone(),
@@ -563,14 +575,18 @@ pub fn draw(w: &mut World) {
                             #[cfg(feature = "world-3d")]
                             {
                                 let sim = b.w.non_send::<Lab>().sim.world();
-                                let (_, Some(tile)) = sim
+                                let expected = region(index / PROPS);
+                                let Some(terrain) = sim
                                     .resource::<WorldStreamingRuntime>()
-                                    .mounted(region(index / PROPS).coord())
-                                    .unwrap()
+                                    .mounted(expected.coord())
+                                    .filter(|(key, _)| key.region == expected)
+                                    .and_then(|(_, tile)| sim.get::<Terrain3d>(tile?))
+                                    .cloned()
                                 else {
-                                    unreachable!()
+                                    // Retry the same placement when the payload is published.
+                                    b.group.source = None;
+                                    continue;
                                 };
-                                let terrain = sim.get::<Terrain3d>(tile).unwrap().clone();
                                 let e =
                                     b.w.spawn((terrain, Transform::from_translation(base))).id();
                                 b.group.pieces.push((e, V::ZERO));
@@ -582,7 +598,7 @@ pub fn draw(w: &mut World) {
                         TOWER => b.tower(index / PROPS),
                         CACHE => b.cargo(),
                         SIGNAL => b.signal(on),
-                        _ => unreachable!(),
+                        _ => continue,
                     },
                 }
             }

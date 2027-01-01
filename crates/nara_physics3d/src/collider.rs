@@ -78,6 +78,34 @@ pub enum Collider3d {
 }
 
 impl Collider3d {
+    /// Canonical row-major cell bits. Invalid lengths and empty masks mean solid ground.
+    #[must_use]
+    pub fn canonical_heightfield_holes(
+        rows: usize,
+        columns: usize,
+        mask: &[u8],
+    ) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let cells = rows.checked_sub(1)?.checked_mul(columns.checked_sub(1)?)?;
+        if mask.len() != cells.div_ceil(8) {
+            return None;
+        }
+        let (&last, prefix) = mask.split_last()?;
+        let tail = cells % 8;
+        let clean = if tail == 0 {
+            last
+        } else {
+            last & ((1u8 << tail) - 1)
+        };
+        if clean == 0 && prefix.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let mut bytes = std::borrow::Cow::Borrowed(mask);
+        if clean != last {
+            bytes.to_mut()[prefix.len()] = clean;
+        }
+        Some(bytes)
+    }
+
     /// Creates a cuboid from its full size along each axis.
     #[must_use]
     pub fn cuboid(full_size: Vec3) -> Self {

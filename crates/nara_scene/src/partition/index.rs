@@ -19,8 +19,7 @@ pub(super) struct PartitionIndex {
     owners: BTreeMap<AssetId, [i32; 3]>,
     scene_coords: BTreeMap<AssetId, [i32; 3]>,
     pub(super) scene_rows: BTreeMap<AssetId, usize>,
-    pub(super) proxies: BTreeMap<AssetId, AssetId>,
-    pub(super) proxy_scenes: std::collections::BTreeSet<AssetId>,
+    pub(super) proxy_children: BTreeMap<AssetId, Vec<AssetId>>,
 }
 
 impl PartitionIndex {
@@ -59,10 +58,12 @@ impl PartitionIndex {
             cells: grid.cells.clone(),
             ..Self::default()
         };
+        let mut proxies = BTreeMap::new();
         for (row, cell) in grid.cells.iter().enumerate() {
             if let Some(proxy) = cell.hlod_scene.filter(|id| *id != cell.scene) {
-                index.proxies.insert(cell.scene, proxy);
-                index.proxy_scenes.insert(proxy);
+                proxies.insert(cell.scene, proxy);
+            } else {
+                proxies.remove(&cell.scene);
             }
             for scene in std::iter::once(cell.scene).chain(cell.hlod_scene) {
                 let coord = index.scene_coords.entry(scene).or_insert(cell.coord);
@@ -85,6 +86,9 @@ impl PartitionIndex {
                     .or_default()
                     .push(row);
             }
+        }
+        for (child, proxy) in proxies {
+            index.proxy_children.entry(proxy).or_default().push(child);
         }
         if !index.explicit.is_empty() {
             index.explicit_root = Some(BoundsNode::build(&mut index.explicit, 0));

@@ -355,48 +355,73 @@ impl TerrainGpu {
 }
 
 use super::apron::Tile;
-pub(super) fn hash_coverage(
-    hash: &mut DefaultHasher,
-    settings: &crate::TerrainSettings3d,
+// Hash and upload exactly the same receiver-visible cutouts in caster space.
+fn cutouts(
+    tile: &Tile,
     anchor: [f64; 3],
-) {
-    settings.holes.hash(hash);
-    for rect in settings.cutouts() {
-        [
-            rect.min_x - anchor[0],
-            rect.min_z - anchor[2],
-            rect.max_x - anchor[0],
-            rect.max_z - anchor[2],
-        ]
-        .map(f64::to_bits)
-        .hash(hash);
-    }
+    limit: Option<crate::WorldRectXz3d>,
+) -> impl Iterator<Item = [u32; 4]> {
+    tile.component
+        .settings
+        .cutouts()
+        .filter(move |r| {
+            limit.is_none_or(|v| {
+                r.min_x < v.max_x && r.max_x > v.min_x && r.min_z < v.max_z && r.max_z > v.min_z
+            })
+        })
+        .take(crate::TerrainSettings3d::MAX_CUTOUTS)
+        .map(move |r| {
+            [
+                r.min_x - anchor[0],
+                r.min_z - anchor[2],
+                r.max_x - anchor[0],
+                r.max_z - anchor[2],
+            ]
+            .map(|v| (v as f32).to_bits())
+        })
 }
 
-// The immutable height SSBO has a variable-length tail. Offsets are word indices,
-// so a solid isolated tile still shares the original height allocation.
-pub(super) fn append_coverage(words: &mut Vec<f32>, tile: &Tile, anchor: [f64; 3]) -> [u32; 4] {
-    let settings = &tile.component.settings;
+pub(super) fn hash_coverage(
+    hash: &mut DefaultHasher,
+    tile: &Tile,
+    anchor: [f64; 3],
+    limit: Option<crate::WorldRectXz3d>,
+) -> bool {
+    let field = &tile.component.heightfield;
+    let holes = tile
+        .component
+        .settings
+        .canonical_holes(field.rows(), field.columns());
+    holes.hash(hash);
+    let mut covered = holes.is_some();
+    for rect in cutouts(tile, anchor, limit) {
+        rect.hash(hash);
+        covered = true;
+    }
+    covered
+}
+
+// All offsets are word indices. Hole bits and offsets never undergo float arithmetic.
+pub(super) fn append_coverage(
+    words: &mut Vec<u32>,
+    tile: &Tile,
+    anchor: [f64; 3],
+    limit: Option<crate::WorldRectXz3d>,
+) -> [u32; 4] {
     let field = &tile.component.heightfield;
     let start = words.len();
-    for r in settings
-        .cutouts()
-        .take(crate::TerrainSettings3d::MAX_CUTOUTS)
-    {
-        words.extend([
-            (r.min_x - anchor[0]) as f32,
-            (r.min_z - anchor[2]) as f32,
-            (r.max_x - anchor[0]) as f32,
-            (r.max_z - anchor[2]) as f32,
-        ]);
-    }
+    words.extend(cutouts(tile, anchor, limit).flatten());
     let mut header = [start as u32, ((words.len() - start) / 4) as u32, 0, 0];
-    if !settings.holes.is_empty() && settings.valid_holes(field.rows(), field.columns()) {
+    if let Some(mask) = tile
+        .component
+        .settings
+        .canonical_holes(field.rows(), field.columns())
+    {
         header[2] = words.len() as u32;
-        for chunk in settings.holes.chunks(4) {
+        for chunk in mask.chunks(4) {
             let mut bytes = [0; 4];
             bytes[..chunk.len()].copy_from_slice(chunk);
-            words.push(f32::from_bits(u32::from_le_bytes(bytes)));
+            words.push(u32::from_le_bytes(bytes));
         }
     }
     header
@@ -404,7 +429,8 @@ pub(super) fn append_coverage(words: &mut Vec<f32>, tile: &Tile, anchor: [f64; 3
 
 pub(super) fn axis_aligned(tile: &Tile) -> bool {
     let m = tile.world_from_local.matrix3;
-    m.x_axis.x > 0.
+    m.is_finite()
+        && m.x_axis.x > 0.
         && m.y_axis.y > 0.
         && m.z_axis.z > 0.
         && m.x_axis.y == 0.
@@ -438,6 +464,7 @@ pub(super) fn relative_bounds(
 }
 
 pub(super) struct ShadowTile<'a> {
+    pub limit: Option<crate::WorldRectXz3d>,
     pub other: &'a Tile,
     pub bounds: [f32; 4],
     pub offset: f32,
@@ -447,36 +474,40 @@ pub(super) struct ShadowTile<'a> {
 
 // Detail entries precede parent vistas. Preserve the original cell mask even
 // when elevation samples are decimated to at most 65x65 per caster.
-pub(super) fn append_shadows(words: &mut Vec<f32>, tiles: &[ShadowTile<'_>]) -> u32 {
+pub(super) fn append_shadows(words: &mut Vec<u32>, tiles: &[ShadowTile<'_>]) -> u32 {
     let base = words.len();
-    words.push(f32::from_bits(tiles.len() as u32));
-    words.resize(base + 1 + tiles.len() * 16, 0.);
+    words.push(tiles.len() as u32);
+    words.resize(base + 1 + tiles.len() * 16, 0);
     for (i, tile) in tiles.iter().enumerate() {
         let field = &tile.other.component.heightfield;
         let m = tile.other.world_from_local.matrix3;
         let cells = [field.columns() - 1, field.rows() - 1];
         let [nx, nz] = cells.map(|n| n.min(64));
-        let coverage = append_coverage(words, tile.other, tile.anchor);
+        let coverage = append_coverage(words, tile.other, tile.anchor, tile.limit);
         let data = words.len() as u32;
         let start = base + 1 + 16 * i;
         let entry = &mut words[start..start + 16];
-        entry[..4].copy_from_slice(&tile.bounds);
-        entry[4..8].copy_from_slice(&[cells[0] as f32, cells[1] as f32, nx as f32, nz as f32]);
-        entry[8..12].copy_from_slice(&coverage.map(f32::from_bits));
+        entry[..4].copy_from_slice(&tile.bounds.map(f32::to_bits));
+        entry[4..8].copy_from_slice(
+            &[cells[0] as f32, cells[1] as f32, nx as f32, nz as f32].map(f32::to_bits),
+        );
+        entry[8..12].copy_from_slice(&coverage);
         entry[12..15].copy_from_slice(&[
-            field.size().x * m.x_axis.x,
-            field.size().y * m.z_axis.z,
-            f32::from_bits(data),
+            (field.size().x * m.x_axis.x).to_bits(),
+            (field.size().y * m.z_axis.z).to_bits(),
+            data,
         ]);
+        entry[15] = u32::from(tile.other.component.settings.is_vista);
         for z in 0..=nz {
             for x in 0..=nx {
                 let col = (x * cells[0] + nx / 2) / nx;
                 let row = (z * cells[1] + nz / 2) / nz;
                 words.push(
-                    tile.offset
+                    (tile.offset
                         + tile.factor
                             * field.heights()[row * field.columns() + col]
-                            * field.height_scale(),
+                            * field.height_scale())
+                    .to_bits(),
                 );
             }
         }
@@ -510,10 +541,11 @@ fn coverage_words_preserve_half_open_rects_and_full_resolution_neighbor_holes() 
         nara_core::Affine3A::IDENTITY,
     )
     .unwrap();
-    let mut words = vec![0.; 10];
+    let mut words = vec![0u32; 10];
     let base = append_shadows(
         &mut words,
         &[ShadowTile {
+            limit: None,
             other: &tile,
             bounds: [64., -1., 192., 1.],
             offset: 4.,
@@ -522,12 +554,18 @@ fn coverage_words_preserve_half_open_rects_and_full_resolution_neighbor_holes() 
         }],
     ) as usize;
     let entry = base + 1;
-    assert_eq!(&words[entry + 4..entry + 8], &[128., 2., 64., 2.]);
-    assert_eq!(words[entry + 9].to_bits(), 16);
-    let rects = words[entry + 8].to_bits() as usize;
-    assert_eq!(&words[rects + 60..rects + 64], &[15., -1., 15.5, 1.]);
-    let mask = words[entry + 10].to_bits() as usize;
-    assert_eq!(words[mask + 7].to_bits(), 1 << 31);
-    let samples = words[entry + 14].to_bits() as usize;
-    assert_eq!(&words[samples..], &[10.; 65 * 3]);
+    assert_eq!(
+        &words[entry + 4..entry + 8],
+        &[128., 2., 64., 2.].map(f32::to_bits)
+    );
+    assert_eq!(words[entry + 9], 16);
+    let rects = words[entry + 8] as usize;
+    assert_eq!(
+        &words[rects + 60..rects + 64],
+        &[15., -1., 15.5, 1.].map(f32::to_bits)
+    );
+    let mask = words[entry + 10] as usize;
+    assert_eq!(words[mask + 7], 1 << 31);
+    let samples = words[entry + 14] as usize;
+    assert_eq!(&words[samples..], &[10f32.to_bits(); 65 * 3]);
 }

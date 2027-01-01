@@ -358,6 +358,34 @@ impl TerrainSettings3d {
         !self.holes.is_empty() || self.cutouts().next().is_some()
     }
 
+    /// Canonical row-major cell bits. Invalid lengths and empty masks mean solid ground.
+    #[must_use]
+    pub fn canonical_holes(
+        &self,
+        rows: usize,
+        columns: usize,
+    ) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if !self.valid_holes(rows, columns) {
+            return None;
+        }
+        let mask = self.holes.as_slice();
+        let (&last, prefix) = mask.split_last()?;
+        let tail = ((rows - 1) * (columns - 1)) % 8;
+        let clean = if tail == 0 {
+            last
+        } else {
+            last & ((1u8 << tail) - 1)
+        };
+        if clean == 0 && prefix.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let mut bytes = std::borrow::Cow::Borrowed(mask);
+        if clean != last {
+            bytes.to_mut()[prefix.len()] = clean;
+        }
+        Some(bytes)
+    }
+
     pub fn valid_holes(&self, rows: usize, columns: usize) -> bool {
         self.holes.is_empty()
             || (rows > 1
