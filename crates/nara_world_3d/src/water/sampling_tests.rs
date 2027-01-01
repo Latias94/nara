@@ -241,3 +241,25 @@ fn water_clock_tracks_fixed_time_across_discard_excess_hitches() {
         "{actual_world} vs {expected}"
     );
 }
+
+#[test]
+fn gerstner_height_matches_periodic_uniform_at_a_million_metres() {
+    let waves = Gerstner::new(&Water3d::default(), 5.3);
+    let xz = Vec2::new(1_000_000., -915_312.5);
+    let mut expected = 0.;
+    for (i, direction) in [
+        Vec2::new(0.8, 0.6),
+        Vec2::new(-0.6, 0.8),
+        Vec2::new(0.28, -0.96),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let k = waves.frequency * [1., 1.91, 3.23][i];
+        let phase = super::periodic_phase(
+            f64::from(waves.phase[i]) - f64::from(k) * direction.as_dvec2().dot(xz.as_dvec2()),
+        );
+        expected -= phase.sin() * waves.amplitude * [0.55, 0.29, 0.16][i];
+    }
+    assert!((waves.evaluate(xz).0.y - expected).abs() < 1e-6);
+}

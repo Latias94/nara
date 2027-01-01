@@ -175,7 +175,12 @@ fn cloud_tiles_bound_eight_towers_and_preserve_near_plane_crossings() {
         tiles.iter().flatten().filter(|&&mask| mask == 0).count(),
         124
     );
-    assert_eq!(hero_tiles(&[hero], Mat4::ZERO, 1600, 900), [[1; 4]; 32]);
+    let mut projection = Mat4::IDENTITY;
+    projection.z_axis.w = -1.;
+    projection.w_axis.w = 0.;
+    assert_eq!(hero_tiles(&[hero], projection, 1600, 900), [[1; 4]; 32]);
+    hero.center_density[2] = 2.;
+    assert_eq!(hero_tiles(&[hero], projection, 1600, 900), [[0; 4]; 32]);
 }
 
 #[test]

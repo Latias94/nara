@@ -115,10 +115,14 @@ pub(super) struct Snapshot {
     owners: Vec<Entity>,
     pub records: Vec<Interactor>,
     pub sdf: Option<StaticSdfVolume3d>,
+    pub sdf_basis: crate::vfx::rebase::SdfBasis,
 }
 impl Snapshot {
     pub fn capture(&mut self, w: &World) -> ParticleInteractionStats {
         self.sdf = w.get_resource::<StaticSdfVolume3d>().cloned();
+        if let Some(sdf) = &self.sdf {
+            self.sdf_basis = crate::vfx::rebase::SdfBasis::capture(w, sdf);
+        }
         self.owners.clear();
         self.owners.extend(self.query.iter(w).map(|r| r.0));
         self.owners.sort_unstable();

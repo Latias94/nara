@@ -1,0 +1,254 @@
+use super::*;
+
+#[derive(PartialEq, Eq, Hash)]
+struct WaterPipelineKey {
+    target: PipelineKey,
+    river: bool,
+}
+
+const CUSTOM_PIPELINE_LIMIT: usize = 16;
+
+// Stock variants live for the device lifetime. Only custom hooks participate in LRU
+// eviction. Submitted draws hold their own cloned pipeline handles.
+struct WaterPipelines<K, V> {
+    stock: HashMap<K, V>,
+    custom: VecDeque<(K, [u8; 32], V)>,
+}
+
+impl<K: Eq + std::hash::Hash, V> WaterPipelines<K, V> {
+    fn new() -> Self {
+        Self {
+            stock: HashMap::new(),
+            custom: VecDeque::new(),
+        }
+    }
+
+    fn get_or_create(&mut self, key: K, hook: Option<[u8; 32]>, create: impl FnOnce() -> V) -> &V {
+        let Some(digest) = hook else {
+            return self.stock.entry(key).or_insert_with(create);
+        };
+        let pipeline = if let Some(index) = self
+            .custom
+            .iter()
+            .position(|(k, d, _)| *k == key && *d == digest)
+        {
+            self.custom.remove(index).unwrap().2
+        } else {
+            if self.custom.len() == CUSTOM_PIPELINE_LIMIT {
+                self.custom.pop_front();
+            }
+            create()
+        };
+        self.custom.push_back((key, digest, pipeline));
+        &self.custom.back().unwrap().2
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/water_pipelines.rs"]
+mod water_pipelines;
+
+pub(in crate::water) struct WaterPipelineCache {
+    pub(in crate::water) device: wgpu::Device,
+    pub(super) surface_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipelines: WaterPipelines<WaterPipelineKey, wgpu::RenderPipeline>,
+    pub(in crate::water) lighting: WorldLighting,
+    pub(in crate::water) foam: Option<FoamCompute>,
+    pub(in crate::water) ocean_compute: Option<OceanCompute>,
+}
+impl WaterPipelineCache {
+    pub(in crate::water) fn new(
+        device: &wgpu::Device,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+        scene_lighting: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let lighting = WorldLighting::new(device);
+        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(WATER_LABEL),
+            entries: &surface_entries(),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(WATER_LABEL),
+            bind_group_layouts: &[
+                Some(&surface_layout),
+                Some(&lighting.layout),
+                None,
+                Some(scene_lighting),
+            ],
+            immediate_size: 0,
+        });
+        Self {
+            device: device.clone(),
+            surface_layout,
+            pipeline_layout,
+            shader: shader_module(device, WATER_LABEL, WATER_3D()),
+            pipeline_cache: pipeline_cache.cloned(),
+            pipelines: WaterPipelines::new(),
+            lighting,
+            foam: None,
+            ocean_compute: None,
+        }
+    }
+    pub(in crate::water) fn resident(
+        &self,
+        target: PipelineKey,
+        river: bool,
+        hook: Option<&crate::water::surface::Shader>,
+    ) -> bool {
+        let key = WaterPipelineKey { target, river };
+        match hook {
+            None => self.pipelines.stock.contains_key(&key),
+            Some(shader) => self
+                .pipelines
+                .custom
+                .iter()
+                .any(|(k, d, _)| *k == key && *d == shader.digest),
+        }
+    }
+    pub(in crate::water) fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        view: EffectPsoView3d,
+        river: bool,
+        hook: Option<&crate::water::surface::Shader>,
+    ) -> wgpu::RenderPipeline {
+        let key = WaterPipelineKey {
+            target: PipelineKey::effect(view).unwrap(),
+            river,
+        };
+        self.pipelines
+            .get_or_create(key, hook.map(|shader| shader.digest), || {
+                let custom = hook.map(|hook| shader_module(device, WATER_LABEL, hook.source()));
+                let shader = custom.as_ref().unwrap_or(&self.shader);
+                nara_render_core::gpu::GpuContext::create_render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some(WATER_LABEL),
+                        layout: Some(&self.pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: if river {
+                                &[Some(crate::water::river::VERTEX_LAYOUT)]
+                            } else {
+                                &[Some(crate::water::river::GRID_VERTEX_LAYOUT)]
+                            },
+                        },
+                        primitive: Default::default(),
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: view.depth_format.unwrap(),
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: wgpu::MultisampleState {
+                            count: view.sample_count,
+                            ..Default::default()
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: shader,
+                            entry_point: Some("fs_main"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(view.color_format.into())],
+                        }),
+                        multiview_mask: None,
+                        cache: self.pipeline_cache.as_ref(),
+                    },
+                )
+            })
+            .clone()
+    }
+}
+
+pub(in crate::water) fn admit_surface(
+    device: nara_render_core::gpu::PipelineDevice<'_>,
+    key: Option<PipelineKey>,
+    river: bool,
+) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+    let target = key.as_ref().map_or(
+        nara_render_core::gpu::PipelineTarget::Raster {
+            colors: &[],
+            depth: None,
+            samples: 1,
+            vertex_buffers: 0,
+        },
+        |key| key.target(1),
+    );
+    let layout = key.map(|_| {
+        if river {
+            crate::water::river::VERTEX_LAYOUT
+        } else {
+            crate::water::river::GRID_VERTEX_LAYOUT
+        }
+    });
+    target.admit_with_vertices(
+        device,
+        WATER_LABEL,
+        &[
+            &surface_entries(),
+            &WorldLighting::layout_entries(false),
+            &[],
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+        layout.as_slice(),
+    )
+}
+
+fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
+    let fragment = wgpu::ShaderStages::FRAGMENT;
+    let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let texture =
+        |binding, stage, ty| texture_layout(binding, stage, ty, wgpu::TextureViewDimension::D2);
+    [
+        dynamic_buffer_layout(
+            0,
+            both,
+            wgpu::BufferBindingType::Uniform,
+            size_of::<WaterUniform>(),
+        ),
+        texture(
+            1,
+            fragment,
+            wgpu::TextureSampleType::Float { filterable: false },
+        ),
+        texture(2, fragment, wgpu::TextureSampleType::Depth),
+        texture(3, fragment, FILTERED),
+        sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
+        texture_layout(5, wgpu::ShaderStages::VERTEX, FILTERED, ARRAY_VIEW),
+        texture_layout(6, fragment, FILTERED, ARRAY_VIEW),
+        sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
+        texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
+        wake_layout(9, both),
+        texture(10, both, FILTERED),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_water_layout() {
+    crate::gpu::assert_visibility(WATER_3D(), 0, &surface_entries());
+    nara_render_core::gpu::adapter_matrix::check(
+        crate::gpu::raster_target(1),
+        &[
+            &surface_entries(),
+            &WorldLighting::layout_entries(false),
+            &[],
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+        (6, 3),
+        "Portable-Core",
+    );
+    nara_render_3d::assert_webgpu_core_layout(
+        WATER_LABEL,
+        &[
+            &surface_entries(),
+            &WorldLighting::layout_entries(false),
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+    );
+}

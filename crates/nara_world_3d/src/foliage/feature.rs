@@ -717,9 +717,7 @@ impl FoliageFeature3d {
         let pending_trails = &mut self.pending_trails;
         pending_trails.clear();
         let device_capacity = FoliageGpu::blade_limit(gpu.device());
-        let wind = board
-            .get::<nara_render_3d::WindField3d>()
-            .expect("view wind field");
+        let wind = crate::gpu::required_wind(board.get::<nara_render_3d::WindField3d>())?;
         let light_mask = board.get::<nara_render_3d::ProjectedLightMask>().copied();
         for (index, distance, use_live_only, trail_binding) in self.field_trails.drain(..) {
             let field = self.fields[index].resolve(mask);

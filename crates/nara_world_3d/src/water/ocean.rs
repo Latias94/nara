@@ -277,8 +277,35 @@ pub(super) struct OceanMaps {
     bindings: wgpu::BindGroup,
     pub(super) reservation: GpuByteReservation,
     pub(super) last_use: u64,
+    updates: OceanUpdates,
+}
+
+type TargetKey = (RenderTarget, RenderPresentationStamp);
+
+#[derive(Default)]
+struct OceanUpdates {
     committed: Option<OceanUniform>,
-    staged: Vec<((RenderTarget, RenderPresentationStamp), OceanUniform)>,
+    committed_h0: Option<SpectrumKey>,
+    staged: Vec<(TargetKey, OceanUniform)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SpectrumKey {
+    seed: u32,
+    bands: [[f32; 4]; CASCADE_COUNT as usize],
+    wind_speed: f32,
+    wind_direction: [f32; 2],
+}
+
+impl OceanUniform {
+    fn spectrum_key(self) -> SpectrumKey {
+        SpectrumKey {
+            seed: self.seed,
+            bands: self.bands,
+            wind_speed: self.wind_speed,
+            wind_direction: self.wind_direction,
+        }
+    }
 }
 
 impl OceanMaps {
@@ -335,30 +362,21 @@ impl OceanMaps {
             bindings,
             reservation,
             last_use: 0,
-            committed: None,
-            staged: Vec::new(),
+            updates: OceanUpdates::default(),
         }
     }
 
     pub(super) fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         let key = target_key(frame);
-        self.staged.retain(|(owner, values)| {
-            if *owner != key {
-                return true;
-            }
-            if submitted {
-                self.committed = Some(*values);
-            }
-            false
-        });
+        self.updates.finish(key, submitted);
     }
 
     pub(super) fn has_recorded_update(&self) -> bool {
-        self.committed.is_some() || !self.staged.is_empty()
+        self.updates.committed.is_some() || !self.updates.staged.is_empty()
     }
 
     pub(super) fn discard_unsubmitted(&mut self) {
-        self.staged.clear();
+        self.updates.staged.clear();
     }
 
     pub(super) fn update(
@@ -368,14 +386,9 @@ impl OceanMaps {
         values: OceanUniform,
         (source, offset): (&wgpu::Buffer, u64),
     ) {
-        let prior = self
-            .staged
-            .last()
-            .map(|(_, values)| *values)
-            .or(self.committed);
-        if prior == Some(values) {
+        let Some(initialize) = self.updates.stage(target_key(gpu.frame_packet()), values) else {
             return;
-        }
+        };
         gpu.encoder().copy_buffer_to_buffer(
             source,
             offset,
@@ -383,15 +396,6 @@ impl OceanMaps {
             0,
             size_of::<OceanUniform>() as u64,
         );
-        // The immediately preceding producer is either committed or belongs to this
-        // target or an earlier retained encoder. Target rollback removes only its own writes.
-        let initialize = prior.is_none_or(|prior| {
-            prior.seed != values.seed
-                || prior.bands != values.bands
-                || prior.wind_speed != values.wind_speed
-                || prior.wind_direction != values.wind_direction
-        });
-        self.staged.push((target_key(gpu.frame_packet()), values));
         use crate::shader::builtin::{
             FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE,
             FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, dispatch,
@@ -426,4 +430,69 @@ impl OceanMaps {
             pass.dispatch_workgroups(x, y, z);
         }
     }
+}
+
+impl OceanUpdates {
+    fn finish(&mut self, key: TargetKey, submitted: bool) {
+        self.staged.retain(|(owner, values)| {
+            if *owner != key {
+                return true;
+            }
+            if submitted {
+                self.committed = Some(*values);
+                self.committed_h0 = Some(values.spectrum_key());
+            }
+            false
+        });
+    }
+
+    fn stage(&mut self, key: TargetKey, values: OceanUniform) -> Option<bool> {
+        // A peer encoder may be discarded. Only this target's own writes can
+        // supply unsubmitted maps or the initial spectrum for a later pass.
+        let local = self
+            .staged
+            .iter()
+            .rev()
+            .find(|(owner, _)| *owner == key)
+            .map(|(_, values)| *values);
+        let prior = local.or(self.committed);
+        if prior == Some(values) {
+            return None;
+        }
+        let initialize = local.map(OceanUniform::spectrum_key).or(self.committed_h0)
+            != Some(values.spectrum_key());
+        self.staged.push((key, values));
+        Some(initialize)
+    }
+}
+
+#[test]
+fn aborted_peer_cannot_supply_another_targets_spectrum() {
+    let mut world = nara_ecs::World::new();
+    let camera = world.spawn_empty().id();
+    let key = || {
+        target_key(&crate::gpu::test_frame(
+            &world,
+            [(
+                camera,
+                nara_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+            )],
+        ))
+    };
+    let (a, b) = (key(), key());
+    let mut updates = OceanUpdates::default();
+    let mut values = OceanUniform::new(Default::default(), 1.);
+    assert_eq!(updates.stage(a, values), Some(true));
+    assert_eq!(updates.stage(b, values), Some(true));
+    updates.finish(a, false);
+    updates.finish(b, true);
+    assert_eq!(updates.stage(b, values), None);
+    values.seconds += 1.;
+    assert_eq!(updates.stage(b, values), Some(false));
+    values.seed ^= 1;
+    assert_eq!(updates.stage(a, values), Some(true));
+    assert_eq!(updates.stage(b, values), Some(true));
+    updates.finish(b, true);
+    updates.finish(a, false);
+    assert_eq!(updates.stage(a, values), None);
 }

@@ -109,9 +109,7 @@ pub(crate) fn camera_origin(
     origin
 }
 
-pub(crate) fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
-}
+pub(crate) use crate::sanitize::finite;
 
 pub(crate) fn padded_mat3(matrix: Mat3) -> [[f32; 4]; 3] {
     [matrix.x_axis, matrix.y_axis, matrix.z_axis].map(|column| column.extend(0.0).to_array())
@@ -343,4 +341,22 @@ fn clear_invalidates_outstanding_checkout() {
     cache.clear();
     drop(state);
     assert!(cache.checkout().is_empty());
+}
+
+pub(crate) fn required_wind(
+    field: Option<&nara_render_3d::WindField3d>,
+) -> Result<&nara_render_3d::WindField3d, nara_render_core::gpu::WgpuRenderError> {
+    field.ok_or(nara_render_core::gpu::WgpuRenderError::InvalidTarget(
+        "missing view wind field",
+    ))
+}
+
+#[test]
+fn missing_wind_is_a_typed_error() {
+    assert!(matches!(
+        required_wind(None),
+        Err(nara_render_core::gpu::WgpuRenderError::InvalidTarget(
+            "missing view wind field"
+        ))
+    ));
 }

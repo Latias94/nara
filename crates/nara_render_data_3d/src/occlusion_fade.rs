@@ -111,11 +111,7 @@ pub struct ViewOcclusionFades3d {
 }
 
 fn sanitize_opacity(opacity: f32) -> f32 {
-    if opacity.is_finite() {
-        opacity.clamp(0.0, 1.0)
-    } else {
-        1.0
-    }
+    crate::sanitize::finite_or(opacity, 1.).clamp(0., 1.)
 }
 
 impl ViewOcclusionFades3d {

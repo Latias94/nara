@@ -22,6 +22,7 @@ mod heightfield;
 mod hydrology;
 pub mod interactors;
 pub mod modular_kit;
+mod sanitize;
 #[cfg(feature = "render")]
 mod surface_accumulation;
 mod terrain;
