@@ -21,6 +21,7 @@ impl WaterFeature3d {
         }
         let view = board.attachments();
         self.device.draws.clear();
+        self.device.replay = None;
         self.device.lighting = None;
         self.device.pending.clear();
         let Some(mask) = self
@@ -437,7 +438,7 @@ impl WaterFeature3d {
                 (grid.indices.clone(), grid.count, grid.ring_start, None)
             };
             let hook = self.hooks.get(&draw.entity).map(|(shader, _)| shader);
-            if !state.cache.resident(target, draw.is_river, hook) {
+            if !state.cache.resident(target, draw.is_river, false, hook) {
                 gpu::admit_surface(gpu.gpu_context().into(), Some(target), draw.is_river)?;
             }
             let pipeline = state.cache.pipeline(
@@ -448,6 +449,7 @@ impl WaterFeature3d {
                     sample_count: view.sample_count,
                 },
                 draw.is_river,
+                false,
                 hook,
             );
             let (displacement, normal, ocean_id) = if let Some(config) = draw.spectrum {
@@ -516,6 +518,7 @@ impl WaterFeature3d {
             let bindings = binding.group;
             self.device.draws.push(WaterDraw {
                 pipeline,
+                reactive: None,
                 entity: draw.entity,
                 foam,
                 foam_layer: use_foam.then_some(draw.uniform.control[1]),

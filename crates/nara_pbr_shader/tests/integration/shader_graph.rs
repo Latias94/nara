@@ -88,7 +88,7 @@ fn compile(source: &str) -> nara_pbr_shader::CompiledMaterial3d {
 }
 #[test]
 fn webgpu_core_wind_fresnel_two_texture_graph() {
-    assert_eq!(MATERIAL_3D_HOOK_ABI_VERSION, 1);
+    assert_eq!(MATERIAL_3D_HOOK_ABI_VERSION, 2);
     let graph = stylized();
     let text = graph.emit_wesl().unwrap();
     assert_eq!(text, graph.emit_wesl().unwrap());

@@ -227,8 +227,7 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
                 "{}",
                 entry.name,
             );
-            assert_pbr_entry_budget(&module, entry, entry_info);
-            assert_decal_isolation(&module, entry, entry_info, source == PBR_FALLBACK_UNLIT());
+            assert_replay_contract(&module, entry, entry_info, source == PBR_FALLBACK_UNLIT());
             if matches!(
                 entry.name.as_str(),
                 "vs_mesh"
@@ -255,9 +254,23 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
 
 #[test]
 #[cfg(feature = "shader-reflect")]
-fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
-    let hooks =
-        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }";
+fn webgpu_core_hook_v2_replay_validates_every_stock_fallback_and_custom_tier() {
+    let hooks = r"
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            let axes = input.world_from_local_x + input.world_from_local_y + input.world_from_local_z;
+            let offset = select(axes, input.instance_center_camera_relative, input.is_previous_frame || input.is_shadow_pass);
+            return VertexDisplacement(offset, input.world_normal, input.world_tangent);
+        }
+        fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+            let basis = mat3x3f(input.world_from_local_x, input.world_from_local_y, input.world_from_local_z);
+            return SurfaceOverrideOutput(input.base_color, basis * input.local_view_direction,
+                input.metallic, input.roughness, input.ao, input.emissive, input.alpha_cutoff);
+        }
+        fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
+            return select(abs(input.local_view_direction.z), input.base_color_alpha, input.is_shadow_pass);
+        }
+        fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }
+    ";
     for tier in [
         MaterialLayoutTier::FullPbr,
         MaterialLayoutTier::LeanPbr,
@@ -272,6 +285,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         )
         .unwrap();
         let gpu = custom.shader().gpu_source(false);
+        let cloudy = custom.shader().gpu_source(true);
         let stock: &[(&str, bool)] = match tier {
             MaterialLayoutTier::FullPbr => &[
                 (PBR(), false),
@@ -286,6 +300,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         for (base, glass) in [
             (stock_source(tier, true, false, false, false), false),
             (gpu.as_str(), false),
+            (cloudy.as_str(), false),
         ]
         .into_iter()
         .chain(stock.iter().copied())
@@ -328,8 +343,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
                 let module = parse_wgsl(&linked).unwrap();
                 let info = validate_wgsl(&module, &linked).unwrap();
                 for (index, entry) in module.entry_points.iter().enumerate() {
-                    assert_pbr_entry_budget(&module, entry, info.get_entry_point(index));
-                    assert_decal_isolation(
+                    assert_replay_contract(
                         &module,
                         entry,
                         info.get_entry_point(index),
@@ -349,7 +363,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             let info =
                 validate_wgsl(&module, &source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
             for (i, entry) in module.entry_points.iter().enumerate() {
-                assert_decal_isolation(
+                assert_replay_contract(
                     &module,
                     entry,
                     info.get_entry_point(i),
@@ -373,7 +387,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         let module = parse_wgsl(source).unwrap();
         let info = validate_wgsl(&module, source).unwrap();
         for (i, entry) in module.entry_points.iter().enumerate() {
-            assert_decal_isolation(&module, entry, info.get_entry_point(i), false);
+            assert_replay_contract(&module, entry, info.get_entry_point(i), false);
         }
     }
     for cloud in [false, true] {
@@ -385,7 +399,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
         let mut masks = 0;
         for (i, entry) in module.entry_points.iter().enumerate() {
             masks += usize::from(entry.name.starts_with("fs_outline"));
-            assert_decal_isolation(&module, entry, info.get_entry_point(i), false);
+            assert_replay_contract(&module, entry, info.get_entry_point(i), false);
         }
         assert_eq!(masks, 6);
         for (prefix_base, extension, entries) in [
@@ -434,7 +448,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             let module = parse_wgsl(&source).unwrap();
             let info = validate_wgsl(&module, &source).unwrap();
             for (i, entry) in module.entry_points.iter().enumerate() {
-                assert_decal_isolation(&module, entry, info.get_entry_point(i), false);
+                assert_replay_contract(&module, entry, info.get_entry_point(i), false);
             }
             for entry in entries {
                 assert!(
@@ -450,13 +464,41 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
 }
 
 #[cfg(feature = "shader-reflect")]
-fn assert_decal_isolation(
+fn assert_replay_contract(
     module: &naga::Module,
     entry: &naga::EntryPoint,
     info: &naga::valid::FunctionInfo,
     all_entries: bool,
 ) {
+    assert_pbr_entry_budget(module, entry, info);
     let name = entry.name.as_str();
+    if entry.stage == ShaderStage::Vertex
+        && let Some(output) = &entry.function.result
+        && let TypeInner::Struct { members, .. } = &module.types[output.ty].inner
+    {
+        let mut locations = 0;
+        for member in members {
+            if let Some(Binding::Location { location, .. }) = member.binding {
+                assert!(location < 16, "{name} uses location {location}");
+                locations += 1;
+            }
+        }
+        assert!(
+            locations <= 16,
+            "{name} uses {locations} inter-stage variables"
+        );
+    }
+    if !name.contains("shadow") {
+        for (handle, global) in module.global_variables.iter() {
+            if global
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.group == 0 && b.binding == 6)
+            {
+                assert!(info[handle].is_empty(), "{name} reads shadow_camera");
+            }
+        }
+    }
     if all_entries
         || ["shadow", "depth", "outline"]
             .iter()

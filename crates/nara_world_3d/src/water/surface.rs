@@ -340,7 +340,9 @@ mod tests {
         assert!(!stock.contains("water_surface"));
         let hook = Shader::compile(TINT).unwrap();
         let counts = |source| assert_webgpu_core("water", source, false);
-        assert_eq!(counts(stock), counts(hook.source()));
+        let mut shared = counts(stock);
+        shared.retain(|(name, _)| !name.ends_with("/fs_reactive"));
+        assert_eq!(shared, counts(hook.source()));
     }
 
     #[test]

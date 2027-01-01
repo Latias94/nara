@@ -29,6 +29,20 @@ impl WaterFeature3d {
         if !out.contains(&key) {
             out.push(key);
         }
+        // The mask replays stock geometry and lighting for both stock and custom colors.
+        let mask = EffectPsoRecipeKey3d {
+            pass: EffectPsoPassKind::ReactiveMask,
+            view: EffectPsoView3d {
+                color_format: wgpu::TextureFormat::R8Unorm,
+                depth_format: view.depth_format,
+                sample_count: 1,
+            },
+            variant: u64::from(river),
+            ..key
+        };
+        if !out.contains(&mask) {
+            out.push(mask);
+        }
         let fixed = EffectPsoView3d {
             color_format: wgpu::TextureFormat::Rgba16Float,
             depth_format: None,
@@ -83,8 +97,17 @@ impl WaterFeature3d {
             return Unsupported;
         };
         let river = key.variant & 1 != 0;
+        let reactive = key.pass == EffectPsoPassKind::ReactiveMask;
         let mut hook = None;
         let target = match key.pass {
+            EffectPsoPassKind::ReactiveMask
+                if key.variant <= 1
+                    && key.view.sample_count == 1
+                    && key.view.color_format == wgpu::TextureFormat::R8Unorm
+                    && key.view.depth_format.is_some() =>
+            {
+                crate::gpu::PipelineKey::effect(key.view)
+            }
             EffectPsoPassKind::OpaqueComposite => {
                 let Some(target) = crate::gpu::PipelineKey::effect(key.view) else {
                     return Unsupported;
@@ -117,7 +140,7 @@ impl WaterFeature3d {
             if cache.device != *ctx.device {
                 self.reset_device_state();
             } else if match target {
-                Some(target) => cache.resident(target, river, hook.as_ref()),
+                Some(target) => cache.resident(target, river, reactive, hook.as_ref()),
                 None if key.variant == FOAM => live || cache.foam.is_some(),
                 None => cache
                     .ocean_compute
@@ -151,7 +174,7 @@ impl WaterFeature3d {
         };
         match target {
             Some(_) => {
-                cache.pipeline(ctx.device, key.view, river, hook.as_ref());
+                cache.pipeline(ctx.device, key.view, river, reactive, hook.as_ref());
             }
             None if key.variant == FOAM => {
                 cache.foam = Some(foam::FoamCompute::new(ctx.device, ctx.pipeline_cache))

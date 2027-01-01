@@ -1,4 +1,24 @@
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(in crate::foliage::feature) enum BladePass<'a> {
+    Color(&'a wgpu::BindGroupLayout),
+    Depth,
+    Shadow { coverage: bool },
+    Velocity,
+}
+
+impl BladePass<'_> {
+    fn key(self, view: &RenderFeature3dView<'_>) -> PipelineKey {
+        match self {
+            Self::Color(_) => PipelineKey::from(view).with_lighting(true),
+            Self::Depth => PipelineKey::depth(view, false),
+            Self::Shadow { coverage } => PipelineKey::foliage_shadow(view, coverage),
+            Self::Velocity => PipelineKey::from(view),
+        }
+    }
+}
+
 struct FoliageLayoutEntries {
     compute: [wgpu::BindGroupLayoutEntry; 6],
     scratch: [wgpu::BindGroupLayoutEntry; 1],
@@ -74,18 +94,20 @@ fn webgpu_core_foliage_layouts() {
     );
     let trail_entries = trail_compute_layout_entries();
     nara_render_3d::assert_webgpu_core_layout("Foliage trail", &[&trail_entries]);
-    nara_render_3d::assert_webgpu_core_layout(
-        "Foliage draw and motion",
+    crate::shader::audit_surface_layout(
+        "Foliage color",
         &[
             &entries.render,
             &crate::gpu::WorldLighting::layout_entries(true),
             &entries.motion,
             &nara_render_3d::scene_lighting_layout_entries(),
         ],
+        [[2, 2, 2, 0, 2], [9, 4, 6, 3, 5]],
     );
-    nara_render_3d::assert_webgpu_core_layout(
-        "Foliage depth and shadow coverage",
-        &[&entries.render, &entries.motion],
+    crate::shader::audit_surface_layout(
+        "Foliage depth, shadow coverage and velocity",
+        &[&entries.render, &[], &entries.motion],
+        [[2, 2, 2, 0, 1], [0, 0, 0, 0, 1]],
     );
 }
 
@@ -188,18 +210,13 @@ impl FoliageGpu {
         &self,
         gpu: &GpuContext,
         view: &RenderFeature3dView<'_>,
-        color: bool,
-        shadow: bool,
-        coverage: bool,
+        pass: BladePass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if self
-            .pipelines
-            .contains_key(&PipelineKey::foliage(view, color, shadow, coverage))
-        {
+        if self.pipelines.contains_key(&pass.key(view)) {
             return Ok(());
         }
         let entries = layout_entries();
-        if color {
+        if matches!(pass, BladePass::Color(_)) {
             crate::gpu::PipelineKey::from(view).target(0).admit(
                 gpu,
                 "nara_foliage3d_draw",
@@ -211,13 +228,11 @@ impl FoliageGpu {
                 ],
             )
         } else {
-            crate::gpu::PipelineKey::depth(view, shadow)
-                .target(0)
-                .admit(
-                    gpu,
-                    "nara_foliage3d_depth",
-                    &[&entries.render, &[], &entries.motion],
-                )
+            pass.key(view).target(0).admit(
+                gpu,
+                "nara_foliage3d_depth",
+                &[&entries.render, &[], &entries.motion],
+            )
         }
     }
     pub(in crate::foliage::feature) fn new(
@@ -337,13 +352,13 @@ impl FoliageGpu {
         &mut self,
         device: &wgpu::Device,
         view: &RenderFeature3dView<'_>,
-        scene_lighting: Option<&wgpu::BindGroupLayout>,
-        shadow: bool,
-        coverage_discard: bool,
+        pass: BladePass<'_>,
     ) -> wgpu::RenderPipeline {
-        let format = scene_lighting.map(|_| view.color_format);
-        let depth_coverage = format.is_none() && coverage_discard;
-        let layout = if let Some(scene_lighting) = scene_lighting {
+        let velocity = matches!(pass, BladePass::Velocity);
+        let shadow = matches!(pass, BladePass::Shadow { .. });
+        let depth_coverage = matches!(pass, BladePass::Shadow { coverage: true });
+        let format = (!shadow && !matches!(pass, BladePass::Depth)).then_some(view.color_format);
+        let layout = if let BladePass::Color(scene_lighting) = pass {
             self.pipeline_layout.get_or_insert_with(|| {
                 device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("nara_foliage3d_draw"),
@@ -360,12 +375,7 @@ impl FoliageGpu {
             &self.depth_layout
         };
         self.pipelines
-            .entry(PipelineKey::foliage(
-                view,
-                format.is_some(),
-                shadow,
-                depth_coverage,
-            ))
+            .entry(pass.key(view))
             .or_insert_with(|| {
                 let targets = format.map(|format| wgpu::ColorTargetState {
                     format,
@@ -375,7 +385,7 @@ impl FoliageGpu {
                 let fragment = if format.is_some() {
                     Some(wgpu::FragmentState {
                         module: &self.render_shader,
-                        entry_point: Some("fs_main"),
+                        entry_point: Some(if velocity { "fs_velocity" } else { "fs_main" }),
                         compilation_options: Default::default(),
                         targets: std::slice::from_ref(&targets),
                     })
@@ -400,7 +410,7 @@ impl FoliageGpu {
                         layout: Some(layout),
                         vertex: wgpu::VertexState {
                             module: &self.render_shader,
-                            entry_point: Some("vs_main"),
+                            entry_point: Some(if velocity { "vs_velocity" } else { "vs_main" }),
                             compilation_options: Default::default(),
                             buffers: &[],
                         },
@@ -411,7 +421,7 @@ impl FoliageGpu {
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: view.depth_format,
                             depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                            depth_write_enabled: Some(true),
+                            depth_write_enabled: Some(!velocity),
                             bias: if shadow {
                                 wgpu::DepthBiasState {
                                     constant: -2,

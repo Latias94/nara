@@ -135,7 +135,7 @@ impl ShaderGraphIr {
         generated: bool,
     ) -> Result<(String, BTreeMap<usize, ShaderNodeId>), Error> {
         let mut offsets = Vec::new();
-        let mut source = String::from("// Nara ShaderMaterial3d hook ABI v1\n");
+        let mut source = String::from("// Nara ShaderMaterial3d hook ABI v2\n");
         let mut textures = BTreeSet::new();
         let mut params = BTreeSet::new();
         let mut hooks = String::new();

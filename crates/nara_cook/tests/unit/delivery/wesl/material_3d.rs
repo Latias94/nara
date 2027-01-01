@@ -28,7 +28,7 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     let importers = default_importers().unwrap();
     let version = importers.get(SHADER_3D_IMPORTER).unwrap().version();
     let (library, bases) = version
-        .strip_prefix("nara.material3d.nm3s.v1.abi1.uniformity1.")
+        .strip_prefix("nara.material3d.nm3s.v1.abi2.uniformity1.")
         .unwrap()
         .split_once('.')
         .unwrap();
@@ -55,10 +55,13 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     assert!(archive.entry(SHARED_MODULE.parse().unwrap()).is_none());
     let decoded = |archive: &NpakArchive, id| {
         let bytes = archive.read_kind(id, NpakEntryKind::Shader3d).unwrap();
-        assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+        assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x02\0\0\0");
         let mut unsupported_abi = bytes.clone();
-        unsupported_abi[8] = 2;
-        assert!(Shader3dAsset::from_cooked(&unsupported_abi).is_err());
+        unsupported_abi[8] = 1;
+        assert!(matches!(
+            Shader3dAsset::from_cooked(&unsupported_abi),
+            Err(nara_pbr_shader::Shader3dAssetError::HookAbi(1))
+        ));
         Shader3dAsset::from_cooked(&bytes).unwrap()
     };
     assert_eq!(

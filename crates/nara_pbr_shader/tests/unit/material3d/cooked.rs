@@ -64,7 +64,7 @@ fn round_trips_declared_and_reflected_parameters_and_resources() {
             let compiled = compile_material_3d(&source, declared, options).unwrap();
             let shader = Shader3dAsset::from_compiled(compiled);
             let bytes = shader.encode_cooked().unwrap();
-            assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+            assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x02\0\0\0");
             let cooked = Shader3dAsset::from_cooked(&bytes).unwrap();
             assert_eq!(cooked.encode_cooked().unwrap(), bytes);
             let (original, decoded) = (shader.compiled(), cooked.compiled());
@@ -164,7 +164,7 @@ fn rejects_invalid_envelopes_and_resigned_metadata() {
         Err(Error::Digest)
     ));
 
-    for abi in [0u32, 2] {
+    for abi in [0u32, 1, 3] {
         let mut invalid = body.to_vec();
         invalid[8..12].copy_from_slice(&abi.to_le_bytes());
         sign(&mut invalid);

@@ -14,6 +14,8 @@ import package::pbr::bindings::MATERIAL_UNLIT;
 import package::pbr::numeric::{finite_rgb, finite_scalar, surface_normal, surface_roughness};
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{SurfaceOverrideInput, surface_override};
 import package::pbr::vertex::{Varyings};
+@if(MATERIAL_HOOKS) import package::pbr::vertex::{local_direction, toward_camera};
+@if(MATERIAL_HOOKS) import package::pbr::bindings::draws;
 
 fn transform_uv(uv: vec3f, rows: UvRows) -> vec2f {
     return vec2f(dot(rows.u.xyz, uv), dot(rows.v.xyz, uv));
@@ -437,9 +439,12 @@ fn material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: Mater
     let emissive = surfaces[surface_index].emissive_cutoff.rgb * emissive_sample;
     let cutoff = surfaces[surface_index].emissive_cutoff.w;
 
+    @if(MATERIAL_HOOKS) let rows = draws[input.draw_index].world_from_local_rows;
+    @if(MATERIAL_HOOKS) let basis = transpose(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz));
     @if(MATERIAL_HOOKS) let surface = surface_override(SurfaceOverrideInput(
         input.relative, input.world, normal, geometric, raw_uv.xy, raw_uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,
         view.globals.wind_motion.z, input.instance_custom, input.instance_color,
+        local_direction(input.draw_index, toward_camera(input.relative)), basis[0], basis[1], basis[2],
     ));
     @if(!MATERIAL_HOOKS) let surface = SurfaceOverrideOutput(base, normal, metal, rough, ao, emissive, cutoff);
     @if(PBR_LIT) let lit = (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u;

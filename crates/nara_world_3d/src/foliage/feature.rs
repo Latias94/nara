@@ -32,7 +32,7 @@ use crate::{
     gpu::{Surface, finite, rgb, shadow_view},
     heightfield::SharedHeightfieldBuffers,
 };
-use gpu::{FoliageGpu, FoliageUniform};
+use gpu::{BladePass, FoliageGpu, FoliageUniform};
 use interactions::FootprintTrail;
 use trail::{FoliageTrailPreVisibility, FoliageTrailShared, TrailSampleBinding};
 
@@ -209,6 +209,7 @@ pub struct FoliageFeature3d {
     recording_stamp: Option<RenderPresentationStamp>,
     next_slot: usize,
     draws: Range<usize>,
+    velocity_draws: HashMap<RenderViewId, Range<usize>>,
     depth_draws: HashMap<RenderViewId, Range<usize>>,
     pipeline: Option<wgpu::RenderPipeline>,
     coverage_pipeline: Option<wgpu::RenderPipeline>,
@@ -287,7 +288,8 @@ impl RenderFeature3d for FoliageFeature3d {
                 | nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES
                 | nara_render_3d::FeatureFlags::DEPTH_PREPASS
-                | nara_render_3d::FeatureFlags::CAST_SHADOWS,
+                | nara_render_3d::FeatureFlags::CAST_SHADOWS
+                | nara_render_3d::FeatureFlags::WRITE_SURFACE_VELOCITY,
             shared_reads: &[nara_render_3d::FeatureTextureRead {
                 key: crate::CLOUD_LIGHT_MASK,
                 hook: nara_render_3d::FeatureHook::Prepare,
@@ -427,6 +429,7 @@ impl RenderFeature3d for FoliageFeature3d {
         self.stamp = frames.first().map(|frame| frame.presentation_stamp());
         self.draws = 0..0;
         self.depth_draws.clear();
+        self.velocity_draws.clear();
         self.pipeline = None;
         self.coverage_pipeline = None;
         self.lighting = None;
@@ -609,12 +612,49 @@ impl RenderFeature3d for FoliageFeature3d {
         Ok(())
     }
 
+    fn prepare_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output != nara_render_3d::FeatureSurfaceOutputs::Velocity || view.temporal.reset_geometry
+        {
+            return Ok(());
+        }
+        if let Some(draws) = self.velocity_draws.get(&view.view.id)
+            && let Some(state) = &mut self.gpu
+        {
+            state.admit_draw(gpu.gpu_context(), view, BladePass::Velocity)?;
+            self.pipeline = Some(state.pipeline(gpu.device(), view, BladePass::Velocity));
+            gpu.record_draw_calls(draws.len());
+        }
+        Ok(())
+    }
+
+    fn draw_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        pass: &mut wgpu::RenderPass<'_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if output == nara_render_3d::FeatureSurfaceOutputs::Velocity
+            && !view.temporal.reset_geometry
+            && let Some(draws) = self.velocity_draws.remove(&view.view.id)
+            && let Some(state) = &self.gpu
+        {
+            state.draw(pass, draws, true, self.pipeline.as_ref(), None);
+        }
+        Ok(())
+    }
+
     fn clear_caches(&mut self) {
         self.heightfield_buffers.clear();
         self.recording_stamp = None;
         self.next_slot = 0;
         self.draws = 0..0;
         self.depth_draws.clear();
+        self.velocity_draws.clear();
         self.field_trails.clear();
         self.pending_trails.clear();
         self.pipeline = None;
@@ -890,32 +930,28 @@ impl FoliageFeature3d {
             return Ok(());
         }
         if plain > 0 {
-            state.admit_draw(gpu.gpu_context(), view, color, shadow, false)?;
+            let pass = if color {
+                BladePass::Color(gpu.scene_lighting_layout().ok_or(
+                    WgpuRenderError::InvalidTarget(
+                        "FoliageFeature3d requires the scene lighting layout",
+                    ),
+                )?)
+            } else if shadow {
+                BladePass::Shadow { coverage: false }
+            } else {
+                BladePass::Depth
+            };
+            state.admit_draw(gpu.gpu_context(), view, pass)?;
+            self.pipeline = Some(state.pipeline(gpu.device(), view, pass));
         }
         if shadow && plain < self.draws.len() {
-            state.admit_draw(gpu.gpu_context(), view, false, true, true)?;
+            let pass = BladePass::Shadow { coverage: true };
+            state.admit_draw(gpu.gpu_context(), view, pass)?;
+            self.coverage_pipeline = Some(state.pipeline(gpu.device(), view, pass));
         }
-        let scene_lighting = if color {
-            Some(
-                gpu.scene_lighting_layout()
-                    .ok_or(WgpuRenderError::InvalidTarget(
-                        "FoliageFeature3d requires the scene lighting layout",
-                    ))?,
-            )
-        } else {
-            None
-        };
         if color {
-            self.pipeline = Some(state.pipeline(gpu.device(), view, scene_lighting, shadow, false));
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
-        } else {
-            if plain > 0 {
-                self.pipeline = Some(state.pipeline(gpu.device(), view, None, shadow, false));
-            }
-            if shadow && plain < self.draws.len() {
-                self.coverage_pipeline =
-                    Some(state.pipeline(gpu.device(), view, None, shadow, true));
-            }
+            self.velocity_draws.insert(view.view.id, self.draws.clone());
         }
         gpu.record_draw_calls(count);
         Ok(())

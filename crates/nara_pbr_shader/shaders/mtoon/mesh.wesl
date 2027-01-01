@@ -37,7 +37,7 @@ fn mtoon_outline_varyings(
     has_aux: bool,
 ) -> Varyings {
     var v = mesh_varyings(
-        base, vertex_index, draw_index, view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux,
+        base, vertex_index, draw_index, view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux, false,
     );
     let mode = mtoon.flags.z & 3u;
     let outline_uv = mtoon_outline_vertex_uv(v.uv);
@@ -92,13 +92,13 @@ fn mtoon_outline_varyings(
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
+    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false, false);
 }
 
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }
@@ -106,13 +106,13 @@ fn vs_mesh_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, true, false);
 }
 
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, view.world_to_clip, view.camera_world_origin.xyz, aux, true, false);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }
@@ -120,13 +120,13 @@ fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: ve
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false);
+    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
 }
 
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }
@@ -134,13 +134,13 @@ fn vs_shadow_indirect(base: Vertex, @location(8) slot_data: vec3u, @builtin(vert
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
+    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
 }
 
 @if(!MTOON_OUTLINE)
 @vertex
 fn vs_shadow_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) slot_data: vec3u, @builtin(vertex_index) vertex_index: u32) -> Varyings {
-    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
+    var out = mesh_varyings(base, vertex_index, slot_data.x, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true, true);
     out.indirect_lod_fade = bitcast<f32>(slot_data.z);
     return out;
 }

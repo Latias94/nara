@@ -247,7 +247,7 @@ impl TreeParams {
             self.canopy_density,
             self.leaf_cluster_size,
         ]
-        .map(f32::to_bits);
+        .map(tree_product_bits);
         let source = tree_product_source(&format!(
             "meshes/v1/{:?}/{:016x}/{}/{}/{shape:x?}",
             self.species, self.seed, self.branch_levels, self.branch_count,
@@ -261,7 +261,7 @@ impl TreeParams {
     }
 
     fn image_products(&self) -> [AssetProductRef; 3] {
-        let rgb_bits = |color: Color| [color.r, color.g, color.b].map(f32::to_bits);
+        let rgb_bits = |color: Color| [color.r, color.g, color.b].map(tree_product_bits);
         let bark = tree_product_source(&format!(
             "bark/v1/{:?}/{:016x}/{:x?}",
             self.species,
@@ -281,6 +281,10 @@ impl TreeParams {
             AssetProductRef::primary(canopy),
         ]
     }
+}
+
+fn tree_product_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
 }
 
 fn tree_product_source(name: &str) -> AssetId {

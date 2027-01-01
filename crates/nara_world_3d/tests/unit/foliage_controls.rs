@@ -37,11 +37,11 @@ fn foliage_controls_match_draw_and_cull_uniforms() {
             std::mem::offset_of!(FoliageUniform, grid_axes),
             size_of::<ViewUniform>()
         );
-        let tail = &members[members.len() - 6..];
+        let tail = &members[members.len() - 10..];
         assert!(
             tail.iter()
                 .map(|field| field.offset - offset)
-                .eq([0, 4, 8, 12, 16, 32])
+                .eq([0, 4, 8, 12, 16, 32, 96, 160, 256, 272])
         );
     }
 }
