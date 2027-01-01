@@ -360,9 +360,16 @@ pub fn compare(
         total += diff.into_iter().map(u64::from).sum::<u64>();
         outliers += usize::from(peak > budget.channel_tolerance);
     }
-    let mean = total as f64 / pixels.len() as f64;
-    let ratio = outliers as f64 / (pixels.len() / 4) as f64;
     let mut exceeded = Vec::new();
+    let (mean, ratio) = if pixels.is_empty() || pixels.len() != reference.as_raw().len() {
+        exceeded.push("invalid_pixel_count".into());
+        (0.0, 0.0)
+    } else {
+        (
+            total as f64 / pixels.len() as f64,
+            outliers as f64 / (pixels.len() / 4) as f64,
+        )
+    };
     if budget.max_channel_diff.is_some_and(|limit| largest > limit) {
         exceeded.push("max_channel_diff".into());
     }
@@ -597,6 +604,23 @@ mod tests {
             decode_reference(&png, 4097, 1),
             Err(PixelError::Png(image::ImageError::Limits(_)))
         ));
+    }
+
+    #[test]
+    fn empty_or_truncated_buffers_cannot_pass_comparison() {
+        let reference = RgbaImage::new(2, 1);
+        let budget = Budget {
+            channel_tolerance: 0,
+            max_channel_diff: None,
+            max_mean_abs_error: None,
+            max_outlier_ratio: None,
+        };
+        for pixels in [&[][..], &[0; 3], &[0; 4]] {
+            let report = compare(pixels, &reference, Path::new("reference.png"), budget);
+            assert!(!report.passed);
+            assert_eq!(report.exceeded_budgets, ["invalid_pixel_count"]);
+            assert!(report.mean_abs_error.is_finite() && report.outlier_ratio.is_finite());
+        }
     }
 
     #[test]

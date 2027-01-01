@@ -1,318 +1,20 @@
-use std::{
-    f32::consts::{PI, TAU},
-    sync::Arc,
-};
-
-use nara_asset::{
-    image::{ImageAsset, SamplerDescriptor},
-    model::{AlphaMode, TextureUvSet, UvTransform2d},
-};
-use nara_core::{Vec2, Vec3, Vec4};
-use nara_render_data::RenderLayers;
-use nara_render_data_3d::{AmbientCubeGrid3d, IrradianceSh3d, LightmapPageLayout};
-
-use super::{
+use crate::{
     BakeError,
     environment::Environment,
-    light::{Light, LightSample, limit},
-    texture::sample,
+    light::{Light, LightSample, finite_non_neg_clamped, finite_signed_clamped},
 };
+use nara_core::{Vec2, Vec3};
+use nara_render_data::RenderLayers;
+use nara_render_data_3d::{AmbientCubeGrid3d, IrradianceSh3d, LightmapPageLayout};
+use std::f32::consts::PI;
 
-#[derive(Clone)]
-pub(super) struct Triangle {
-    pub(super) positions: [Vec3; 3],
-    pub(super) normals: [Vec3; 3],
-    pub(super) normal: Vec3,
-    pub(super) albedo: Vec3,
-    pub(super) emissive: Vec3,
-    pub(super) alpha_mode: AlphaMode,
-    pub(super) double_sided: bool,
-    pub(super) layers: RenderLayers,
-    pub(super) casts_shadows: bool,
-    pub(super) receives_shadows: bool,
-    pub(super) use_vertex_colors: bool,
-    pub(super) colors: [Vec3; 3],
-    pub(super) color_alpha: [f32; 3],
-    pub(super) base_alpha: f32,
-    pub(super) uv0: Option<[Vec2; 3]>,
-    pub(super) uv1: Option<[Vec2; 3]>,
-    pub(super) base_texture: Option<TextureSample>,
-    pub(super) emissive_texture: Option<TextureSample>,
-}
-
-#[derive(Clone)]
-pub(super) struct TextureSample {
-    pub(super) image: Arc<ImageAsset>,
-    pub(super) sampler: SamplerDescriptor,
-    pub(super) uv_set: TextureUvSet,
-    pub(super) transform: UvTransform2d,
-}
-
-impl Triangle {
-    pub(super) fn interpolate(values: [Vec3; 3], bary: Vec2) -> Vec3 {
-        values[0] * (1.0 - bary.x - bary.y) + values[1] * bary.x + values[2] * bary.y
-    }
-
-    pub(super) fn normal_at(&self, bary: Vec2) -> Vec3 {
-        Self::interpolate(self.normals, bary)
-            .try_normalize()
-            .unwrap_or(self.normal)
-    }
-
-    fn hit(&self, ray: Ray) -> Option<(f32, Vec2, bool)> {
-        let [a, b, c] = self.positions;
-        let ab = b - a;
-        let ac = c - a;
-        let cross = ray.direction.cross(ac);
-        let det = ab.dot(cross);
-        if det == 0.0 || (det < 0.0 && !self.double_sided) {
-            return None;
-        }
-        let offset = ray.origin - a;
-        let u = offset.dot(cross) / det;
-        let cross = offset.cross(ab);
-        let v = ray.direction.dot(cross) / det;
-        let distance = ac.dot(cross) / det;
-        (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && distance > 0.0 && distance < ray.limit)
-            .then_some((distance, Vec2::new(u, v), det > 0.0))
-    }
-
-    fn uv_at(&self, set: TextureUvSet, bary: Vec2) -> Option<Vec2> {
-        let values = match set {
-            TextureUvSet::Uv0 => self.uv0,
-            TextureUvSet::Uv1 => self.uv1,
-        }?;
-        Some(Self::interpolate_uv(values, bary))
-    }
-
-    fn texture_at(&self, texture: &TextureSample, bary: Vec2) -> Vec4 {
-        self.uv_at(texture.uv_set, bary)
-            .map(|uv| sample(&texture.image, texture.transform.apply(uv), texture.sampler))
-            .unwrap_or(Vec4::ONE)
-    }
-
-    fn opacity_at(&self, bary: Vec2) -> f32 {
-        let vertex_alpha = if self.use_vertex_colors {
-            Self::interpolate_scalar(self.color_alpha, bary)
-        } else {
-            1.0
-        };
-        let texture_alpha = self
-            .base_texture
-            .as_ref()
-            .map_or(1.0, |texture| self.texture_at(texture, bary).w);
-        self.base_alpha * vertex_alpha * texture_alpha
-    }
-
-    fn ray_is_blocked(&self, bary: Vec2) -> bool {
-        match self.alpha_mode {
-            AlphaMode::Blend(_) => false,
-            AlphaMode::Mask { cutoff } => self.opacity_at(bary) >= cutoff,
-            AlphaMode::Opaque => true,
-        }
-    }
-
-    fn albedo_at(&self, bary: Vec2) -> Vec3 {
-        let vertex = if self.use_vertex_colors {
-            Self::interpolate(self.colors, bary)
-        } else {
-            Vec3::ONE
-        };
-        let texture = self.base_texture.as_ref().map_or(Vec3::ONE, |texture| {
-            self.texture_at(texture, bary).truncate()
-        });
-        self.albedo * vertex * texture
-    }
-
-    fn emission_at(&self, bary: Vec2) -> Vec3 {
-        self.emissive_texture
-            .as_ref()
-            .map_or(self.emissive, |texture| {
-                self.emissive * self.texture_at(texture, bary).truncate()
-            })
-    }
-
-    fn interpolate_uv(values: [Vec2; 3], bary: Vec2) -> Vec2 {
-        values[0] * (1.0 - bary.x - bary.y) + values[1] * bary.x + values[2] * bary.y
-    }
-
-    fn interpolate_scalar(values: [f32; 3], bary: Vec2) -> f32 {
-        values[0] * (1.0 - bary.x - bary.y) + values[1] * bary.x + values[2] * bary.y
-    }
-
-    fn bounds(&self) -> Bounds {
-        let [a, b, c] = self.positions;
-        Bounds {
-            min: a.min(b).min(c),
-            max: a.max(b).max(c),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Ray {
-    origin: Vec3,
-    direction: Vec3,
-    limit: f32,
-}
-
-#[derive(Clone, Copy)]
-struct Bounds {
-    min: Vec3,
-    max: Vec3,
-}
-
-impl Bounds {
-    fn union(self, other: Self) -> Self {
-        Self {
-            min: self.min.min(other.min),
-            max: self.max.max(other.max),
-        }
-    }
-
-    fn intersects(self, ray: Ray) -> bool {
-        let (mut near, mut far) = (0.0_f32, ray.limit);
-        for axis in 0..3 {
-            let (position, direction) = (ray.origin[axis], ray.direction[axis]);
-            if direction == 0.0 {
-                if position < self.min[axis] || position > self.max[axis] {
-                    return false;
-                }
-            } else {
-                let a = (self.min[axis] - position) / direction;
-                let b = (self.max[axis] - position) / direction;
-                near = near.max(a.min(b));
-                far = far.min(a.max(b));
-                if near > far {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-}
-
-pub(super) const BVH_BYTES_PER_FACE: usize = 2 * size_of::<Node>() + size_of::<usize>();
-struct Node {
-    bounds: Bounds,
-    content: NodeContent,
-}
-enum NodeContent {
-    Leaf(std::ops::Range<usize>),
-    Branch(Box<[Node; 2]>),
-}
-
-impl Node {
-    fn build(
-        bounds_for: &impl Fn(usize) -> Bounds,
-        order: &mut [usize],
-        start: usize,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<Option<Self>, BakeError> {
-        if stop() {
-            return Err(BakeError::Interrupted);
-        }
-        let Some(&first) = order.first() else {
-            return Ok(None);
-        };
-        let mut bounds = bounds_for(first);
-        for (i, &index) in order.iter().enumerate() {
-            if i % 1024 == 0 && stop() {
-                return Err(BakeError::Interrupted);
-            }
-            bounds = bounds.union(bounds_for(index));
-        }
-        let content = if order.len() <= 6 {
-            NodeContent::Leaf(start..start + order.len())
-        } else {
-            let span = bounds.max - bounds.min;
-            let axis = if span.x >= span.y && span.x >= span.z {
-                0
-            } else if span.y >= span.z {
-                1
-            } else {
-                2
-            };
-            let center = |i| {
-                let b = bounds_for(i);
-                b.min[axis] * 0.5 + b.max[axis] * 0.5
-            };
-            let median = order.len() / 2;
-            order.select_nth_unstable_by(median, |&a, &b| {
-                center(a).total_cmp(&center(b)).then(a.cmp(&b))
-            });
-            let (left, right) = order.split_at_mut(median);
-            NodeContent::Branch(Box::new([
-                Self::build(bounds_for, left, start, stop)?.unwrap(),
-                Self::build(bounds_for, right, start + median, stop)?.unwrap(),
-            ]))
-        };
-        Ok(Some(Self { bounds, content }))
-    }
-    fn candidates(
-        &self,
-        point: Vec3,
-        order: &[usize],
-        out: &mut std::collections::BTreeSet<usize>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<(), BakeError> {
-        if stop() {
-            return Err(BakeError::Interrupted);
-        }
-        if point.cmplt(self.bounds.min).any() || point.cmpgt(self.bounds.max).any() {
-            return Ok(());
-        }
-        match &self.content {
-            NodeContent::Leaf(range) => out.extend(&order[range.clone()]),
-            NodeContent::Branch(children) => {
-                for child in children.iter() {
-                    child.candidates(point, order, out, stop)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn hit(
-        &self,
-        tracer: &Tracer,
-        ray: &mut Ray,
-        shadow: bool,
-        layers: RenderLayers,
-    ) -> Option<(usize, Vec2, bool)> {
-        if !self.bounds.intersects(*ray) {
-            return None;
-        }
-        match &self.content {
-            NodeContent::Leaf(range) => {
-                let mut best = None;
-                for &index in &tracer.order[range.clone()] {
-                    let triangle = &tracer.triangles[index];
-                    if !layers.intersects(triangle.layers) || shadow && !triangle.casts_shadows {
-                        continue;
-                    }
-                    if let Some((distance, bary, front_face)) = triangle.hit(*ray)
-                        && triangle.ray_is_blocked(bary)
-                    {
-                        if shadow {
-                            return Some((index, bary, front_face));
-                        }
-                        ray.limit = distance;
-                        best = Some((index, bary, front_face));
-                    }
-                }
-                best
-            }
-            NodeContent::Branch(children) => {
-                let left = children[0].hit(tracer, ray, shadow, layers);
-                if shadow && left.is_some() {
-                    return left;
-                }
-                children[1].hit(tracer, ray, shadow, layers).or(left)
-            }
-        }
-    }
-}
+mod bvh;
+mod sampling;
+mod triangle;
+pub(super) use bvh::BVH_BYTES_PER_FACE;
+use bvh::{Bounds, Node, Ray};
+use sampling::{Sampler, add_cube, add_l1, add_sh, hemisphere, offset, project_radiance, sphere};
+pub(super) use triangle::{TextureSample, Triangle};
 
 pub(super) struct PageLighting {
     directional: bool,
@@ -521,12 +223,12 @@ impl Tracer {
                 .as_ref()
                 .and_then(|tree| tree.hit(self, &mut ray, false, layers))
             else {
-                result += weight * environment.sample(ray.direction);
+                result += weight * finite_non_neg_clamped(environment.sample(ray.direction));
                 break;
             };
             let triangle = &self.triangles[index];
             if front_face || triangle.double_sided {
-                result += weight * limit(triangle.emission_at(bary));
+                result += weight * finite_non_neg_clamped(triangle.emission_at(bary));
             }
             if depth == self.bounces {
                 break;
@@ -569,7 +271,7 @@ impl Tracer {
                 limit: f32::INFINITY,
             };
         }
-        Ok(limit(result))
+        Ok(finite_non_neg_clamped(result))
     }
 
     pub(super) fn irradiance(
@@ -658,13 +360,7 @@ impl Tracer {
                 })) as f32;
             }
         }
-        coefficients[0] = limit(coefficients[0]);
-        for coefficient in &mut coefficients[1..] {
-            *coefficient = coefficient.clamp(
-                Vec3::splat(-nara_core::MAX_HALF_FLOAT),
-                Vec3::splat(nara_core::MAX_HALF_FLOAT),
-            );
-        }
+        sanitize_bands(&mut coefficients);
         Ok(TexelLighting {
             coefficients,
             shadowmask,
@@ -745,7 +441,7 @@ impl Tracer {
         self.probe_direct(point, layers, stripped_layers, stop, |sample| {
             add_cube(&mut cube, sample.direction, sample.radiance / PI);
         })?;
-        Ok(cube)
+        Ok(cube.map(finite_non_neg_clamped))
     }
 
     fn probe_direct(
@@ -814,145 +510,25 @@ impl Tracer {
                     * (4.0 * PI / self.samples as f32);
             project_radiance(&mut bands, direction, rgb);
         }
+        sanitize_bands(&mut bands);
         Ok(IrradianceSh3d::from_coefficients(
             bands.map(|band| band.to_array()),
         ))
     }
 }
 
+fn sanitize_bands(bands: &mut [Vec3]) {
+    if let Some((l0, signed)) = bands.split_first_mut() {
+        *l0 = finite_non_neg_clamped(*l0);
+        for band in signed {
+            *band = finite_signed_clamped(*band);
+        }
+    }
+}
+
 pub(super) struct TexelLighting {
     pub(super) coefficients: [Vec3; 4],
     pub(super) shadowmask: [f32; 4],
-}
-
-fn add_l1(coefficients: &mut [Vec3; 4], direction: Vec3, irradiance: Vec3) {
-    // Real SH through L1, pre-multiplied by basis normalization at evaluation and
-    // the Lambertian cosine kernel. The result evaluates as L0 + L1 · normal.
-    coefficients[0] += irradiance * 0.25;
-    for (band, axis) in coefficients[1..].iter_mut().zip(direction.to_array()) {
-        *band += irradiance * (0.5 * axis);
-    }
-}
-
-fn add_cube(cube: &mut [Vec3; 6], direction: Vec3, irradiance: Vec3) {
-    for (axis, cosine) in direction.to_array().into_iter().enumerate() {
-        let face = axis * 2 + usize::from(cosine < 0.0);
-        cube[face] += irradiance * cosine.abs();
-    }
-}
-
-fn sphere(uv: Vec2) -> Vec3 {
-    let y = 1.0 - 2.0 * uv.x;
-    let (sin, cos) = (TAU * uv.y).sin_cos();
-    let r = (1.0 - y * y).max(0.0).sqrt();
-    Vec3::new(r * cos, y, r * sin)
-}
-
-fn project_radiance(sum: &mut [Vec3; 9], direction: Vec3, integrated: Vec3) {
-    // The directional constructor applies another 1/PI after the cosine band weights.
-    add_sh(
-        sum,
-        IrradianceSh3d::from_directional(direction, integrated * PI),
-    );
-}
-
-fn add_sh(sum: &mut [Vec3; 9], sh: IrradianceSh3d) {
-    for (band, &rgb) in sum.iter_mut().zip(sh.coefficients()) {
-        *band += Vec3::from_array(rgb);
-    }
-}
-
-fn offset(point: Vec3, normal: Vec3) -> Vec3 {
-    Vec3::new(
-        bias_coordinate(point.x, normal.x),
-        bias_coordinate(point.y, normal.y),
-        bias_coordinate(point.z, normal.z),
-    )
-}
-
-fn bias_coordinate(position: f32, normal: f32) -> f32 {
-    if normal == 0.0 {
-        return position;
-    }
-    // Near zero, a few ULPs of the coordinate will not clear intersection roundoff.
-    if position.abs() < 1.0 / 32.0 {
-        return position + normal * (4.0 * f32::EPSILON);
-    }
-    let steps = (normal.abs() * 4.0).ceil() as u32;
-    let bits = position.to_bits();
-    let shifted = if position.is_sign_negative() == normal.is_sign_negative() {
-        f32::from_bits(bits + steps)
-    } else {
-        f32::from_bits(bits - steps)
-    };
-    if shifted.is_finite() {
-        shifted
-    } else {
-        position
-    }
-}
-
-fn hemisphere(normal: Vec3, sample: Vec2) -> Vec3 {
-    let tangent = normal
-        .cross(if normal.z.abs() < 0.9 {
-            Vec3::Z
-        } else {
-            Vec3::Y
-        })
-        .normalize();
-    let (sin, cos) = (TAU * sample.y).sin_cos();
-    let r = sample.x.sqrt();
-    tangent * (r * cos) + normal.cross(tangent) * (r * sin) + normal * (1.0 - sample.x).sqrt()
-}
-
-struct Sampler {
-    key: u64,
-    bounce: u32,
-    dimension: u32,
-    scramble: u32,
-}
-impl Sampler {
-    fn new(texel: u64, sample: u32) -> Self {
-        const SEED: u64 = 0x243f_6a88_85a3_08d3;
-        let stream = mix(SEED ^ texel);
-        let key = mix(stream ^ u64::from(sample));
-        Self {
-            key,
-            bounce: 0,
-            dimension: 0,
-            scramble: stream as u32,
-        }
-    }
-    fn bounce(&mut self, bounce: u32) {
-        self.bounce = bounce;
-        self.dimension = 0;
-    }
-    fn stratified(&mut self, sample: u32, count: u32) -> Vec2 {
-        Vec2::new(
-            (sample as f32 + self.next()) / count as f32,
-            unit(sample.reverse_bits() ^ self.scramble),
-        )
-        .min(Vec2::splat(1.0 - f32::EPSILON))
-    }
-
-    fn next(&mut self) -> f32 {
-        let counter = (u64::from(self.bounce) << 32) | u64::from(self.dimension);
-        self.dimension += 1;
-        unit(mix(self.key ^ counter) as u32)
-    }
-    fn pair(&mut self) -> Vec2 {
-        Vec2::new(self.next(), self.next())
-    }
-}
-
-fn unit(bits: u32) -> f32 {
-    (bits >> 8) as f32 * (1.0 / 16_777_216.0)
-}
-
-fn mix(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }
 
 #[cfg(test)]

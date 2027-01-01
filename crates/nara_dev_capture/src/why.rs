@@ -389,6 +389,54 @@ fn clip_triangle_depth(tri: [Vec4; 3]) -> ([Vec4; 5], usize) {
     (poly, len)
 }
 
+fn max_texel_alpha(
+    bytes: &[u8],
+    extent: nara_asset::image::ImageExtent,
+    lo: Vec2,
+    hi: Vec2,
+) -> f32 {
+    // A point on a texel boundary still samples a texel, including at UV 1.
+    let span = |lo: f32, hi: f32, size: u32| {
+        let start = ((lo * size as f32).floor() as usize).min(size as usize - 1);
+        let end = ((hi * size as f32).ceil() as usize).clamp(start + 1, size as usize);
+        start..end
+    };
+    let columns = span(lo.x, hi.x, extent.width);
+    let mut alpha = 0;
+    for y in span(lo.y, hi.y, extent.height) {
+        let offset = y * extent.width as usize;
+        let row = &bytes[4 * (offset + columns.start)..4 * (offset + columns.end)];
+        for pixel in row.as_chunks::<4>().0 {
+            alpha = alpha.max(pixel[3]);
+        }
+    }
+    f32::from(alpha) / 255.
+}
+
+#[test]
+fn opaque_point_and_edge_uvs_are_not_discarded_at_texel_boundaries() {
+    let extent = nara_asset::image::ImageExtent::new(2, 2);
+    for (lo, hi) in [
+        (Vec2::ZERO, Vec2::ZERO),
+        (Vec2::ONE, Vec2::ONE),
+        (Vec2::splat(0.5), Vec2::splat(0.5)),
+        (Vec2::X, Vec2::ONE),
+        (Vec2::Y, Vec2::ONE),
+    ] {
+        assert_eq!(max_texel_alpha(&[255; 16], extent, lo, hi), 1.0);
+    }
+    let mut pixels = [0; 16];
+    pixels[15] = 255;
+    assert_eq!(
+        max_texel_alpha(&pixels, extent, Vec2::splat(0.5), Vec2::splat(0.5)),
+        1.0
+    );
+    assert_eq!(
+        max_texel_alpha(&pixels, extent, Vec2::ZERO, Vec2::ZERO),
+        0.0
+    );
+}
+
 impl Draw {
     fn max_alpha(&self) -> f32 {
         let Some(image) = self.surface.image.as_ref().filter(|_| {
@@ -413,18 +461,7 @@ impl Draw {
         }
         let mip = image.resident_base_mip();
         let extent = mip.extent;
-        let size = Vec2::new(extent.width as f32, extent.height as f32);
-        let start = (lo * size).floor();
-        let end = (hi * size).ceil();
-        let mut alpha = 0;
-        for y in start.y as usize..end.y as usize {
-            let offset = y * extent.width as usize;
-            let span = &mip.bytes[4 * (offset + start.x as usize)..4 * (offset + end.x as usize)];
-            for pixel in span.as_chunks::<4>().0 {
-                alpha = alpha.max(pixel[3]);
-            }
-        }
-        f32::from(alpha) / 255.
+        max_texel_alpha(mip.bytes, extent, lo, hi)
     }
 
     fn encloses(&self, eye: Vec3) -> bool {
