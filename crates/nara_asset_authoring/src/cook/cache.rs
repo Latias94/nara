@@ -3,22 +3,15 @@
 use std::{
     fs::{File, TryLockError},
     io,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    path::Path,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-use nara_core::{
-    ProjectWorkspaceLayout,
-    paths::{DEFAULT_SHARED_DDC_MAX_BYTES, active_shared_ddc, shared_ddc_max_bytes},
-    vfs::DirAssetSource,
-};
+use nara_core::{ProjectWorkspaceLayout, vfs::DirAssetSource};
 
 use crate::{
-    AssetSourcePath, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
+    ImportContext, ImportError, ImportedBundle, ImporterRegistry,
     importer::{AdmissionError, project_dependencies::DependencyManifest},
     source::{
         SourceDirectory,
@@ -26,358 +19,26 @@ use crate::{
     },
 };
 
-/// Read-only NIC1 evidence. Companion observations carry explicit hashes. For a primary
-/// source, rederive the key from the proposed bytes and the original sidecar and context.
-#[derive(Default)]
-pub struct RenameEvidence {
-    keys: std::collections::HashSet<ImportCacheKey>,
-    companions:
-        std::collections::HashSet<(crate::AssetId, AssetSourcePath, blake3::Hash, blake3::Hash)>,
-}
-impl RenameEvidence {
-    pub fn read(project: &Path, stop: &mut dyn FnMut() -> bool) -> io::Result<Self> {
-        let mut result = Self::default();
-        let root = SourceDirectory::open_root(project)?;
-        let Some(mut cache) =
-            missing_as_none(root.open_nested_dir(ProjectWorkspaceLayout::IMPORT_CACHE_COMPONENTS))?
-        else {
-            return Ok(result);
-        };
-        for entry in cache.read_dir()? {
-            if stop() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let Some(hex) = entry
-                .name
-                .to_str()
-                .and_then(|n| n.strip_prefix("bundle-"))
-                .and_then(|n| n.strip_suffix(".bin"))
-            else {
-                continue;
-            };
-            let Ok(hash) = blake3::Hash::from_hex(hex) else {
-                continue;
-            };
-            let key = ImportCacheKey(hash);
-            let start = std::time::Instant::now();
-            let mut cancel = || stop() || start.elapsed() > Duration::from_secs(2);
-            let mut options = ImportCacheOptions::unbounded(&mut cancel);
-            // read_cached verifies the complete envelope before visiting the manifest.
-            // Declining the bundle avoids product allocation, timestamp refresh and writes.
-            let read = read_cached(&cache, key, Duration::MAX, None, &mut options, |manifest| {
-                result.keys.insert(key);
-                for (path, f) in manifest.files() {
-                    if let Some(content) = f.content {
-                        result
-                            .companions
-                            .insert((f.id, path.clone(), f.meta, content.hash));
-                    }
-                }
-                Ok(false)
-            });
-            if let Err(e) = read
-                && e.kind() == io::ErrorKind::Interrupted
-            {
-                return Err(e);
-            }
-        }
-        Ok(result)
-    }
-    pub fn matches(
-        &self,
-        path: &AssetSourcePath,
-        bytes: &[u8],
-        digest: blake3::Hash,
-        context: &ImportContext<'_>,
-        registry: &ImporterRegistry,
-    ) -> bool {
-        self.matches_prefix(path, &Self::source_prefix(bytes), digest, context, registry)
-    }
-
-    /// Reuse the length-delimited NIC1 source field across possible former owners.
-    pub fn source_prefix(source: &[u8]) -> blake3::Hasher {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"nara.import-cache.key.v1\0");
-        for bytes in [NIC1_CODEC_VERSION, COOKED_PRODUCT_FORMAT_VERSION, source] {
-            hash_field(&mut hash, bytes);
-        }
-        hash
-    }
-
-    pub fn matches_prefix(
-        &self,
-        path: &AssetSourcePath,
-        prefix: &blake3::Hasher,
-        digest: blake3::Hash,
-        context: &ImportContext<'_>,
-        registry: &ImporterRegistry,
-    ) -> bool {
-        let meta = context.meta().as_ron().as_bytes();
-        if self.companions.contains(&(
-            context.source_id(),
-            path.clone(),
-            blake3::hash(meta),
-            digest,
-        )) {
-            return true;
-        }
-        if self.keys.is_empty() {
-            return false;
-        }
-        let Ok(importer) = registry.resolve(context.meta()) else {
-            return false;
-        };
-        let Ok(identity) = crate::importer::ImportIdentity::resolve(importer, context) else {
-            return false;
-        };
-        let base =
-            ImportCacheKey::from_prefix(prefix.clone(), meta, importer.version(), context.target());
-        self.keys.contains(&base) || self.keys.contains(&base.contextual(&identity, context))
-    }
-}
-
 mod bundle;
 mod disk;
 pub(super) mod gc;
+mod key;
 mod manifest;
+mod rename_evidence;
+mod shared_ddc;
+
+pub use key::ImportCacheKey;
+pub use rename_evidence::RenameEvidence;
+pub use shared_ddc::{CacheHitTier, ImportCacheStats, SharedDdcConfig};
+use shared_ddc::{ImportCacheCounters, Lookup, open_shared_ddc_dir};
 
 pub use gc::{DEFAULT_MAX_CACHE_BYTES, ImportCacheGcPolicy, ImportCacheGcReport, prune_shared_ddc};
 pub use nara_core::paths::SharedDdcMode;
 
 use disk::{PayloadReader, Staging, read_array, read_bytes, read_cached};
 
-const CHECKSUM_DOMAIN: &[u8] = b"nara.import-cache.bundle.v1\0";
-const NIC1_CODEC_VERSION: &[u8] = b"nara.import-cache.codec.v2";
-// Invalidate cached product bytes independently of the NIC1 envelope.
-const COOKED_PRODUCT_FORMAT_VERSION: &[u8] = b"nara.cooked-products.v1";
 const LOCK_FILE: &str = ProjectWorkspaceLayout::IMPORT_CACHE_GC_LOCK_FILE;
 const STAGING_PREFIX: &str = ".nara-cache-";
-
-/// Configuration for the OS-level L2 Shared Derived Data Cache (`NIC1 v1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SharedDdcConfig {
-    pub dir: PathBuf,
-    pub mode: SharedDdcMode,
-    pub max_bytes: u64,
-}
-
-impl SharedDdcConfig {
-    /// Creates an explicit L2 Shared DDC configuration.
-    #[must_use]
-    pub fn new(dir: PathBuf, mode: SharedDdcMode, max_bytes: u64) -> Self {
-        Self {
-            dir,
-            mode,
-            max_bytes,
-        }
-    }
-
-    /// Creates a read-write L2 Shared DDC configuration using the default 4 GiB size budget.
-    #[must_use]
-    pub fn read_write(dir: PathBuf) -> Self {
-        Self::new(dir, SharedDdcMode::ReadWrite, DEFAULT_SHARED_DDC_MAX_BYTES)
-    }
-
-    /// Creates a read-only L2 Shared DDC configuration using the default 4 GiB size budget.
-    #[must_use]
-    pub fn read_only(dir: PathBuf) -> Self {
-        Self::new(dir, SharedDdcMode::ReadOnly, DEFAULT_SHARED_DDC_MAX_BYTES)
-    }
-
-    /// Creates a disabled (`Off`) L2 Shared DDC configuration.
-    #[must_use]
-    pub fn off(dir: PathBuf) -> Self {
-        Self::new(dir, SharedDdcMode::Off, DEFAULT_SHARED_DDC_MAX_BYTES)
-    }
-
-    /// Overrides the bounded L2 disk budget used by [`Self::prune`].
-    #[must_use]
-    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_bytes = max_bytes;
-        self
-    }
-
-    /// Loads L2 Shared DDC configuration from `$NARA_SHARED_CACHE_DIR`,
-    /// `$NARA_SHARED_CACHE_MODE`, and `$NARA_SHARED_CACHE_MAX_BYTES`.
-    /// Returns `None` when disabled (`Off`) or when no user cache directory is available.
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        let (dir, mode) = active_shared_ddc()?;
-        Some(Self {
-            dir,
-            mode,
-            max_bytes: shared_ddc_max_bytes(),
-        })
-    }
-
-    /// Builds an [`ImportCacheGcPolicy`] bounded by `self.max_bytes`.
-    #[must_use]
-    pub fn gc_policy(&self) -> ImportCacheGcPolicy {
-        ImportCacheGcPolicy {
-            max_bytes: self.max_bytes,
-            ..ImportCacheGcPolicy::default()
-        }
-    }
-
-    /// Runs a bounded LRU GC sweep over this L2 Shared DDC directory using `.gc.lock`.
-    /// Returns an empty report when writes are disallowed, the directory is absent, or the
-    /// coordination lock is held by another operation.
-    pub fn prune(&self) -> io::Result<ImportCacheGcReport> {
-        self.prune_with_policy(self.gc_policy())
-    }
-
-    /// Runs a bounded LRU GC sweep over this L2 Shared DDC directory with an explicit policy.
-    pub fn prune_with_policy(
-        &self,
-        policy: ImportCacheGcPolicy,
-    ) -> io::Result<ImportCacheGcReport> {
-        if !self.mode.allows_write() {
-            return Ok(ImportCacheGcReport::default());
-        }
-        prune_shared_ddc(&self.dir, policy)
-    }
-}
-
-/// Which cache tier satisfied an import lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheHitTier {
-    /// Verified hit in the project-local L1 cache (`.nara/derived/import-cache`).
-    L1,
-    /// Verified hit in the OS-level L2 Shared DDC (promoted best-effort to L1).
-    L2,
-    /// Cache miss (or bypassed lookup); the importer ran fresh.
-    Miss,
-}
-
-impl CacheHitTier {
-    /// Returns `true` for either an L1 or L2 cache hit.
-    #[must_use]
-    pub const fn is_hit(self) -> bool {
-        !matches!(self, Self::Miss)
-    }
-}
-
-/// Cumulative L1/L2 cache telemetry observed by an [`ImportCache`] handle.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ImportCacheStats {
-    pub l1_hits: usize,
-    pub l2_hits: usize,
-    pub misses: usize,
-    pub l2_promotions: usize,
-    pub l2_writes: usize,
-}
-
-impl ImportCacheStats {
-    /// Total hits across L1 and L2.
-    #[must_use]
-    pub const fn total_hits(self) -> usize {
-        self.l1_hits + self.l2_hits
-    }
-}
-
-#[derive(Debug, Default)]
-struct ImportCacheCounters {
-    l1_hits: AtomicUsize,
-    l2_hits: AtomicUsize,
-    misses: AtomicUsize,
-    l2_promotions: AtomicUsize,
-    l2_writes: AtomicUsize,
-    publish_failures: AtomicUsize,
-}
-
-impl ImportCacheCounters {
-    fn snapshot(&self) -> ImportCacheStats {
-        ImportCacheStats {
-            l1_hits: self.l1_hits.load(Ordering::Relaxed),
-            l2_hits: self.l2_hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            l2_promotions: self.l2_promotions.load(Ordering::Relaxed),
-            l2_writes: self.l2_writes.load(Ordering::Relaxed),
-        }
-    }
-}
-
-/// An import key scoped to the NIC1 codec and product formats, source bytes, sidecar bytes,
-/// importer version, and target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ImportCacheKey(blake3::Hash);
-
-impl ImportCacheKey {
-    #[must_use]
-    pub fn new(source: &[u8], meta: &[u8], importer_version: &str, target: &str) -> Self {
-        Self::from_prefix(
-            RenameEvidence::source_prefix(source),
-            meta,
-            importer_version,
-            target,
-        )
-    }
-    fn from_prefix(
-        mut hash: blake3::Hasher,
-        meta: &[u8],
-        importer_version: &str,
-        target: &str,
-    ) -> Self {
-        for bytes in [meta, importer_version.as_bytes(), target.as_bytes()] {
-            hash_field(&mut hash, bytes);
-        }
-        Self(hash.finalize())
-    }
-
-    fn contextual(
-        self,
-        identity: &crate::importer::ImportIdentity,
-        context: &ImportContext<'_>,
-    ) -> Self {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"nara.import-cache.context-key.v1\0");
-        hash.update(self.0.as_bytes());
-        // Direct cache clients can reuse one platform string across texture targets.
-        if context.texture_profile() != nara_asset_core::TextureProfile::Default {
-            hash_field(&mut hash, b"texture-profile-v2");
-            hash_field(&mut hash, context.texture_profile().as_str().as_bytes());
-        }
-        if let Some(constraints) = context.texture_constraints() {
-            for product in &constraints.rgba8 {
-                hash_field(&mut hash, b"requires-rgba8");
-                hash_field(&mut hash, &product.to_bytes());
-            }
-            if let Some(cutoff) = constraints.alpha_cutoff() {
-                hash_field(&mut hash, b"alpha-coverage");
-                hash_field(&mut hash, &[cutoff]);
-            }
-        }
-        if identity.uses_source_path {
-            let path = context.source_path().map_or("", AssetSourcePath::as_str);
-            hash_field(&mut hash, path.as_bytes());
-            if let Some(project) = context.dependency_io() {
-                hash_field(&mut hash, project.scope_prefix().as_bytes());
-                hash_field(&mut hash, project.entry_path().as_bytes());
-            }
-        }
-        if let Some(fingerprint) = identity.settings {
-            hash_field(&mut hash, b"importer-settings");
-            hash_field(&mut hash, &fingerprint.to_le_bytes());
-        }
-        Self(hash.finalize())
-    }
-
-    fn filename(self) -> String {
-        format!("bundle-{}.bin", self.0.to_hex())
-    }
-
-    fn checksum(self) -> blake3::Hasher {
-        let mut hash = blake3::Hasher::new();
-        hash.update(CHECKSUM_DOMAIN);
-        hash.update(self.0.as_bytes());
-        hash
-    }
-}
-
-fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
-    hash.update(&(bytes.len() as u64).to_le_bytes());
-    crate::hash::update(hash, bytes);
-}
 
 /// Limits for decoded import products, cancellation callback, optional L2 Shared DDC
 /// override, and bypass flag for cache I/O.
@@ -522,42 +183,6 @@ fn retry_publish(error: &io::Error) -> bool {
         )
 }
 
-enum Lookup<T> {
-    Hit(T, bool), // Promote an L2 hit only if L1 was available.
-    Miss(PublishPlan),
-}
-
-#[derive(Clone, Copy)]
-struct PublishPlan {
-    local: bool,
-    shared: bool,
-}
-
-impl PublishPlan {
-    fn local_write<T>(
-        self,
-        cache: &ImportCache,
-        options: &mut ImportCacheOptions<'_>,
-        write: impl FnMut(&mut ImportCacheOptions<'_>) -> io::Result<T>,
-    ) -> io::Result<Option<T>> {
-        if !self.local {
-            return Ok(None);
-        }
-        if self.shared {
-            return cache.publish_with_recovery(options, write);
-        }
-        // The shared lookup already spent the lock budget. Try L1 once, even
-        // when an explicit-key winner needs a lock upgrade.
-        let timeout = options.lock_timeout.replace(Duration::ZERO);
-        let result = cache.publish_with_recovery(options, write);
-        options.lock_timeout = timeout;
-        match result {
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
-            result => result,
-        }
-    }
-}
-
 /// An import cache rooted at a trusted project directory handle. Cache directories and entries
 /// reject links. Explicit keys keep the first valid result, while contextual keys can be
 /// refreshed when dependencies change. Optionally layers an OS-level L2 Shared DDC beneath L1.
@@ -583,52 +208,6 @@ impl ImportCache {
         };
         cache.directory(true)?;
         Ok(cache)
-    }
-
-    /// Attaches an explicit L2 Shared DDC configuration to this cache handle.
-    #[must_use]
-    pub fn with_shared_ddc(mut self, config: SharedDdcConfig) -> Self {
-        self.shared_ddc = Some(config);
-        self
-    }
-
-    /// Attaches an optional L2 Shared DDC configuration to this cache handle.
-    #[must_use]
-    pub fn with_optional_shared_ddc(mut self, config: Option<SharedDdcConfig>) -> Self {
-        self.shared_ddc = config;
-        self
-    }
-
-    /// Attaches the environment-configured L2 Shared DDC (`SharedDdcConfig::from_env()`).
-    #[must_use]
-    pub fn with_env_shared_ddc(mut self) -> Self {
-        self.shared_ddc = SharedDdcConfig::from_env();
-        self
-    }
-
-    /// Returns the L2 Shared DDC configured on this cache handle, if any.
-    #[must_use]
-    pub fn shared_ddc(&self) -> Option<&SharedDdcConfig> {
-        self.shared_ddc.as_ref()
-    }
-
-    /// Returns a snapshot of L1/L2 hit, miss, promotion, and write counters for this handle.
-    #[must_use]
-    pub fn stats(&self) -> ImportCacheStats {
-        self.counters.snapshot()
-    }
-
-    /// Failed best-effort publications, counted once per tier after any recovery attempt.
-    pub fn publish_failures(&self) -> usize {
-        self.counters.publish_failures.load(Ordering::Relaxed)
-    }
-
-    /// Runs a bounded LRU GC sweep over this handle's configured L2 Shared DDC, if writable.
-    pub fn prune_shared_ddc(&self) -> io::Result<ImportCacheGcReport> {
-        self.shared_ddc.as_ref().map_or_else(
-            || Ok(ImportCacheGcReport::default()),
-            SharedDdcConfig::prune,
-        )
     }
 
     /// Configures the disk budget used by maintenance and publication retries.
@@ -906,13 +485,6 @@ impl ImportCache {
         Ok((bundle, dependencies, false))
     }
 
-    fn effective_shared_ddc(&self, options: &ImportCacheOptions<'_>) -> Option<SharedDdcConfig> {
-        options
-            .shared_ddc
-            .clone()
-            .or_else(|| self.shared_ddc.clone())
-    }
-
     fn read_explicit(
         &self,
         directory: &SourceDirectory,
@@ -939,52 +511,6 @@ impl ImportCache {
         .map(|entry| entry.map(|(bundle, _)| bundle))
     }
 
-    fn lookup_for_import<T>(
-        &self,
-        options: &mut ImportCacheOptions<'_>,
-        shared_ddc: Option<&SharedDdcConfig>,
-        read: impl Fn(&SourceDirectory, Duration, &mut ImportCacheOptions<'_>) -> io::Result<Option<T>>,
-    ) -> io::Result<Lookup<T>> {
-        let mut plan = PublishPlan {
-            local: true,
-            shared: true,
-        };
-        if options.bypass_cache {
-            return Ok(Lookup::Miss(plan));
-        }
-        match self.lookup(options, |directory, options| {
-            read(directory, self.gc_policy.min_touch_interval, options)
-        }) {
-            Ok(Some(value)) => {
-                self.counters.l1_hits.fetch_add(1, Ordering::Relaxed);
-                options.last_hit_tier = Some(CacheHitTier::L1);
-                return Ok(Lookup::Hit(value, false));
-            }
-            Ok(None) => {}
-            Err(error) if self.best_effort && error.kind() == io::ErrorKind::TimedOut => {
-                plan.local = false;
-            }
-            Err(error) if self.can_reimport(&error) => {}
-            Err(error) => return Err(error),
-        }
-        let Some(config) = shared_ddc.filter(|config| config.mode.allows_read()) else {
-            return Ok(Lookup::Miss(plan));
-        };
-        match self.lookup_l2(config, options, read) {
-            Ok(Some(value)) => {
-                self.counters.l2_hits.fetch_add(1, Ordering::Relaxed);
-                options.last_hit_tier = Some(CacheHitTier::L2);
-                Ok(Lookup::Hit(value, plan.local))
-            }
-            Err(error) if is_terminal(&error) => Err(error),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                plan.shared = false;
-                Ok(Lookup::Miss(plan))
-            }
-            Ok(None) | Err(_) => Ok(Lookup::Miss(plan)),
-        }
-    }
-
     fn lookup<T>(
         &self,
         options: &mut ImportCacheOptions<'_>,
@@ -995,106 +521,6 @@ impl ImportCache {
         };
         let _lock = shared_lock(&directory, options)?;
         read(&directory, options)
-    }
-
-    fn lookup_l2<T>(
-        &self,
-        config: &SharedDdcConfig,
-        options: &mut ImportCacheOptions<'_>,
-        read: impl FnOnce(
-            &SourceDirectory,
-            Duration,
-            &mut ImportCacheOptions<'_>,
-        ) -> io::Result<Option<T>>,
-    ) -> io::Result<Option<T>> {
-        let Some(directory) = open_shared_ddc_dir(&config.dir, false)? else {
-            return Ok(None);
-        };
-        let (touch_interval, _lock) = if config.mode.allows_write() {
-            let lock = match shared_lock(&directory, options) {
-                Ok(lock) => Some(lock),
-                Err(error) if is_terminal(&error) || error.kind() == io::ErrorKind::TimedOut => {
-                    return Err(error);
-                }
-                Err(_) => shared_lock_existing_readonly(&directory, options)?,
-            };
-            (self.gc_policy.min_touch_interval, lock)
-        } else {
-            // Read-only L2 must never create `.gc.lock` or touch file modification times.
-            let lock = shared_lock_existing_readonly(&directory, options)?;
-            (Duration::MAX, lock)
-        };
-        read(&directory, touch_interval, options)
-    }
-
-    fn promote_to_l1(
-        &self,
-        key: ImportCacheKey,
-        dependencies: &DependencyManifest,
-        bundle: &ImportedBundle,
-        options: &mut ImportCacheOptions<'_>,
-    ) -> io::Result<bool> {
-        let promoted = match self.publish_with_recovery(options, |options| {
-            let directory = self.directory(true)?;
-            let _lock = shared_lock(&directory, options)?;
-            Staging::write(&directory, key, dependencies, bundle)?.publish(&key.filename(), true)
-        }) {
-            Ok(Some(())) => true,
-            Err(error) if is_terminal(&error) => return Err(error),
-            Err(_) => {
-                self.counters
-                    .publish_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                false
-            }
-            Ok(None) => false,
-        };
-        if promoted {
-            self.counters.l2_promotions.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(promoted)
-    }
-
-    fn publish_to_l2(
-        &self,
-        config: &SharedDdcConfig,
-        key: ImportCacheKey,
-        dependencies: &DependencyManifest,
-        bundle: &ImportedBundle,
-        options: &mut ImportCacheOptions<'_>,
-    ) -> io::Result<()> {
-        let attempt = |options: &mut ImportCacheOptions<'_>| -> io::Result<()> {
-            let Some(directory) = open_shared_ddc_dir(&config.dir, true)? else {
-                return Ok(());
-            };
-            let _lock = shared_lock(&directory, options)?;
-            Staging::write(&directory, key, dependencies, bundle)?.publish(&key.filename(), true)
-        };
-        let result = match attempt(options) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-                ) =>
-            {
-                options.check_stop()?;
-                let _ = config.prune_with_policy(ImportCacheGcPolicy {
-                    max_bytes: 0,
-                    ..config.gc_policy()
-                });
-                attempt(options)
-            }
-            result => result,
-        };
-        match result {
-            Ok(()) => self.counters.l2_writes.fetch_add(1, Ordering::Relaxed),
-            Err(error) if is_cancelled(&error) => return Err(error),
-            Err(_) => self
-                .counters
-                .publish_failures
-                .fetch_add(1, Ordering::Relaxed),
-        };
-        Ok(())
     }
 
     fn publish_explicit(
@@ -1205,54 +631,6 @@ impl ImportCache {
             _ => error,
         })
     }
-}
-
-pub(super) fn open_shared_ddc_dir(dir: &Path, create: bool) -> io::Result<Option<SourceDirectory>> {
-    match SourceDirectory::open_root(dir) {
-        Ok(directory) => return Ok(Some(directory)),
-        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if !create => return Err(error),
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        Err(_) => {}
-    }
-    let mut missing = Vec::new();
-    let mut current = dir;
-    let mut parent = loop {
-        match SourceDirectory::open_root(current) {
-            Ok(directory) => break directory,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let Some((name, next)) = current
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .zip(current.parent())
-                else {
-                    return Err(error);
-                };
-                missing.push(name);
-                current = next;
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    for name in missing.into_iter().rev() {
-        parent = parent.ensure_dir(name)?;
-    }
-    Ok(Some(parent))
-}
-
-fn shared_lock_existing_readonly(
-    directory: &SourceDirectory,
-    options: &mut ImportCacheOptions<'_>,
-) -> io::Result<Option<File>> {
-    let Some(lock) = missing_as_none(directory.open_file_with(LOCK_FILE, CacheFileAccess::Read))?
-    else {
-        return Ok(None);
-    };
-    if !single_link(&lock)? {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    lock_with_stop(|| lock.try_lock_shared(), options)?;
-    Ok(Some(lock))
 }
 
 fn shared_lock(

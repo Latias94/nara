@@ -555,9 +555,8 @@ fn inventory(
             } else {
                 path.as_str()
             };
-            if ignores.matches(source_path, directory)
-                && !(directory && !sidecar && ignores.has_exceptions())
-            {
+            let ignored = ignores.matches(source_path, directory);
+            if ignored && !(directory && !sidecar && ignores.has_exceptions()) {
                 continue;
             }
             let path = match logical_path(path) {
@@ -589,12 +588,13 @@ fn inventory(
                 ))?;
                 continue;
             }
-            let failure = |error: io::Error| {
-                if error
+            let linked = |error: &io::Error| {
+                error
                     .get_ref()
                     .is_some_and(|e| e.is::<crate::source::LinkedSourceEntry>())
-                    || error.kind() == io::ErrorKind::InvalidInput
-                {
+            };
+            let failure = |error: io::Error| {
+                if linked(&error) || error.kind() == io::ErrorKind::InvalidInput {
                     invalid_entry(
                         path.as_str(),
                         "expected a regular file or directory without links",
@@ -614,12 +614,16 @@ fn inventory(
                             stack.push(ScanFrame::open(source, path, child)?);
                         }
                     }
+                    // Exceptions justify visiting real directories, never following a link.
+                    Err(error) if ignored && linked(&error) => continue,
                     Err(error) => report(failure(error))?,
                 }
                 continue;
             }
             let file = match parent.open_file(name) {
                 Ok(file) => file,
+                // Unix directory entries describe the link itself, without a directory bit.
+                Err(error) if linked(&error) && ignores.matches(path.as_str(), true) => continue,
                 Err(error) => {
                     report(failure(error))?;
                     continue;

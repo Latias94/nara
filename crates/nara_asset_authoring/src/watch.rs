@@ -17,7 +17,7 @@ use nara_ecs::Resource;
 pub use notify::Error as WatchError;
 use notify::{
     Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind},
+    event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode},
 };
 
 const QUIET_INTERVAL: Duration = Duration::from_millis(20);
@@ -121,9 +121,19 @@ impl AssetWatcher {
         let target = root.clone();
         let project = watch_ignore_files.then(|| anchor.clone());
         let ignored = Arc::new(Mutex::new(ignored));
-        let handle = move |event| {
+        let mut ignored_directories = BTreeSet::new();
+        let mut handle = move |event| {
             let ignored = ignored.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(change) = relevant_change(event, &target, project.as_deref(), &*ignored) {
+            if let Some(change) = relevant_change(
+                event,
+                &target,
+                project.as_deref(),
+                &mut ignored_directories,
+                &*ignored,
+            ) {
+                if change.kind == ChangeKind::Remount {
+                    ignored_directories.clear();
+                }
                 signal
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -158,22 +168,18 @@ impl AssetWatcher {
                 // Polling rounds directory mtimes to seconds. A rename followed by
                 // immediate replacement can appear as only a new sibling directory.
                 let directory = root.clone();
-                let created = move || {
-                    fs::symlink_metadata(&directory)
-                        .and_then(|metadata| metadata.created())
-                        .ok()
-                };
-                let mut previous = created();
+                let mut previous = directory_identity(&directory);
                 let poll = move |event: notify::Result<notify::Event>| {
                     if let Ok(event) = &event
                         && matches!(
                             event.kind,
-                            EventKind::Create(CreateKind::Folder)
-                                | EventKind::Remove(RemoveKind::Folder)
+                            EventKind::Create(_)
+                                | EventKind::Remove(_)
+                                | EventKind::Modify(ModifyKind::Name(_))
                                 | EventKind::Modify(ModifyKind::Metadata(_))
                         )
                     {
-                        let current = created();
+                        let current = directory_identity(&directory);
                         if previous != current {
                             previous = current;
                             return handle(Ok(notify::Event::new(EventKind::Any)
@@ -240,7 +246,7 @@ impl AssetWatcher {
     }
 
     pub fn take_change(&self) -> notify::Result<Option<AssetChange>> {
-        let mut watches = self.watches.lock()?;
+        let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
         let change = self
             .changes
             .lock()
@@ -350,13 +356,26 @@ impl PendingChange {
     }
 }
 
+#[cfg(unix)]
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn directory_identity(path: &Path) -> Option<std::time::SystemTime> {
+    fs::symlink_metadata(path).ok()?.created().ok()
+}
+
 fn relevant_change(
     event: notify::Result<notify::Event>,
     root: &Path,
     project: Option<&Path>,
+    ignored_directories: &mut BTreeSet<PathBuf>,
     ignored: impl Fn(&Path, bool) -> bool,
 ) -> Option<AssetChange> {
-    let (paths, topology, uncertain, folder) = match event {
+    let (paths, topology, uncertain, kind) = match event {
         Ok(event) if event.need_rescan() => return Some(ChangeKind::Remount.into()),
         Ok(event) => {
             if event.kind.is_access()
@@ -374,18 +393,26 @@ fn relevant_change(
                 event.kind,
                 EventKind::Any | EventKind::Other | EventKind::Modify(ModifyKind::Other)
             );
-            let folder = matches!(
-                event.kind,
-                EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
-            );
-            (event.paths, topology, uncertain, folder)
+            (event.paths, topology, uncertain, event.kind)
         }
         Err(error) if error.paths.is_empty() => return Some(ChangeKind::Remount.into()),
-        Err(error) => (error.paths, true, true, false),
+        Err(error) => (error.paths, true, true, EventKind::Other),
+    };
+    // A paired rename reports the old path first. The destination still has a type
+    // even when the source has disappeared or already been replaced.
+    let folder = match kind {
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => Some(true),
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if paths.len() == 2 => {
+            fs::symlink_metadata(&paths[1]).ok().map(|m| m.is_dir())
+        }
+        EventKind::Modify(ModifyKind::Name(_))
+        | EventKind::Create(CreateKind::Any)
+        | EventKind::Remove(RemoveKind::Any) => None,
+        _ => Some(false),
     };
     let mut change = AssetChange::from(ChangeKind::Content);
     let mut ignore_changed = false;
-    for path in paths {
+    for (index, path) in paths.into_iter().enumerate() {
         if topology && contains_path(&path, root) {
             return Some(ChangeKind::Remount.into());
         }
@@ -404,8 +431,23 @@ fn relevant_change(
             && relative
                 .components()
                 .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
-            && !ignored(&path, folder)
         {
+            // Some backends omit the type on removal. Only reuse a directory hint
+            // when the path has disappeared, so a same-named file stays visible.
+            let was_directory = topology && ignored_directories.remove(&path);
+            let directory = folder.or_else(|| fs::symlink_metadata(&path).ok().map(|m| m.is_dir()));
+            if ignored(&path, directory.unwrap_or(was_directory)) {
+                let removed = matches!(
+                    kind,
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                ) || (index == 0
+                    && kind == EventKind::Modify(ModifyKind::Name(RenameMode::Both)));
+                // A missed removal must not grow the hint set indefinitely.
+                if directory == Some(true) && !removed && ignored_directories.len() < 4096 {
+                    ignored_directories.insert(path);
+                }
+                continue;
+            }
             if topology
                 || uncertain
                 || path

@@ -300,7 +300,15 @@ pub fn write_glb_file(
     path: impl AsRef<std::path::Path>,
     bytes: &[u8],
 ) -> Result<(), GlbExportError> {
-    Ok(std::fs::write(path, bytes)?)
+    #[cfg(any(unix, windows))]
+    {
+        Ok(nara_core::vfs::write_atomic(path.as_ref(), bytes)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, bytes);
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    }
 }
 
 fn material_json(

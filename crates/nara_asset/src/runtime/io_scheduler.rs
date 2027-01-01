@@ -364,15 +364,24 @@ impl IoScheduler {
         let waiting = std::mem::take(&mut state.waiting);
         state.stats.cancelled_requests += (transfers.len() + waiting.len()) as u64;
         drop(state);
-        // Cancellation can call back into the transport. Never hold the budget lock here.
+        // The detached transfers own their charges now. Finish cancelling all of them
+        // and wake both generations before propagating a transport panic.
+        let mut panic = None;
         for (bytes, cancel) in transfers.into_values() {
-            cancel.cancel();
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cancel.cancel()))
+            {
+                panic.get_or_insert(payload);
+            }
             let mut state = self.lock();
             state.stats.in_flight_reads -= 1;
             state.stats.in_flight_bytes -= bytes;
         }
         Self::wake_all(waiting.into_values().map(|waiter| waiter.waker));
         self.notify();
+        if let Some(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     pub(super) fn promote(&self, order: Order, priority: IoPriority) {
@@ -464,6 +473,73 @@ mod tests {
         fn take(&self) -> bool {
             self.0.swap(false, std::sync::atomic::Ordering::AcqRel)
         }
+    }
+
+    #[cfg(feature = "cooked-portable")]
+    #[test]
+    fn remount_releases_all_charges_and_wakes_waiters_when_a_transport_panics() {
+        use crate::cooked::{AssetBuildManifest, AssetSegmentDescriptor, SegmentId};
+        use std::task::{Context, Poll};
+
+        struct CancelHandle;
+        impl Drop for CancelHandle {
+            fn drop(&mut self) {
+                panic!("transport failed to cancel");
+            }
+        }
+        struct Transport;
+        impl crate::SegmentTransport for Transport {
+            fn get(
+                &self,
+                _: crate::SegmentGet,
+                _: crate::SegmentSink,
+            ) -> Result<Box<dyn Send + Sync>, crate::SegmentError> {
+                Ok(Box::new(CancelHandle))
+            }
+        }
+        let boot = AssetSegmentDescriptor {
+            byte_len: 128,
+            digest: blake3::hash(&[0; 128]),
+            product_count: 0,
+            dependencies: vec![],
+        };
+        let manifest = AssetBuildManifest::new(boot, vec![], Default::default()).unwrap();
+        let backend = crate::SegmentedAssetBackend::new(manifest, Transport, Default::default());
+        let io = scheduler(2, 16 << 20);
+        let source = RuntimeAssetSource::from_memory(
+            crate::RuntimeAssetMode::Cooked,
+            crate::source::MemoryAssetSource::new(),
+        );
+        let first = crate::SegmentCancellation::default();
+        let second = crate::SegmentCancellation::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        let permits = [&first, &second].map(|token| {
+            let mut request =
+                std::pin::pin!(io.prefetch(key(), &source, io.order(Normal), false, token, 0));
+            let Poll::Ready(Ok(permit)) = request.as_mut().poll(&mut cx) else {
+                panic!("expected immediate admission");
+            };
+            permit
+        });
+        let mut transfer = std::pin::pin!(backend.request_segment(SegmentId::BOOT, &first));
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        let signal = Arc::new(Signal::default());
+        let order = io.order(Normal);
+        assert!(
+            io.try_acquire(key(), 1, Some(order), false, Some(&signal.clone().into()))
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(std::panic::catch_unwind(|| io.remount(1)).is_err());
+        assert!(second.is_cancelled());
+        assert!(signal.take());
+        assert_eq!(io.lock().stats.in_flight_reads, 0);
+        assert_eq!(io.lock().stats.in_flight_bytes, 0);
+        let next = io.admit(key(), 16 << 20, None).unwrap().unwrap();
+        drop(permits);
+        assert_eq!(io.lock().stats.in_flight_reads, 1);
+        drop(next);
     }
 
     #[test]
