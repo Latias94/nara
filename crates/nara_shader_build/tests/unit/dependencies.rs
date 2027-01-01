@@ -132,15 +132,38 @@ fn disjoint_namespaces_skip_both_missing_and_shadowing_candidates() {
     );
 }
 
+struct TempMount(PathBuf);
+
+impl TempMount {
+    fn new(prefix: &str) -> Self {
+        let id = nara_core::EntityUuid::try_random().unwrap();
+        let parent = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(env::temp_dir);
+        let dir = parent.join(format!("nara-shader-{prefix}-{id}"));
+        fs::create_dir(&dir).unwrap();
+        Self(dir.canonicalize().unwrap())
+    }
+}
+
+impl Drop for TempMount {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn wgsl_fallback_watches_for_a_preferred_wesl_sibling() {
-    let root = fixture("overlay/shared");
-    let resolver = MultiRootResolver::new([root.clone()]);
+    let mount = TempMount::new("wgsl-fallback");
+    let wgsl = mount.0.join("leaf.wgsl");
+    fs::write(&wgsl, "const X = 1u;").unwrap();
+    let resolver = MultiRootResolver::new([mount.0.clone()]);
     let file = resolver.fs_path(&"package::leaf".parse().unwrap()).unwrap();
-    assert_eq!(file, root.join("leaf.wgsl"));
+    assert_eq!(file, wgsl);
     assert_eq!(
         output(&resolver),
-        format!("{BUILD_SCRIPT}{}{}", line(&root), line(&file))
+        format!("{BUILD_SCRIPT}{}{}", line(&mount.0), line(&file))
     );
 }
 
@@ -164,16 +187,7 @@ fn linked_files_and_directories_inside_a_mount_are_rejected() {
     #[cfg(windows)]
     use std::os::windows::fs::{symlink_dir, symlink_file};
 
-    struct Mount(PathBuf);
-    impl Drop for Mount {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let id = nara_core::EntityUuid::try_random().unwrap();
-    let dir = env::temp_dir().join(format!("nara-shader-links-{id}"));
-    fs::create_dir(&dir).unwrap();
-    let mount = Mount(dir);
+    let mount = TempMount::new("links");
     let root = &mount.0;
     fs::create_dir(root.join("real")).unwrap();
     let file = root.join("real").join("value.wesl");

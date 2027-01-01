@@ -43,11 +43,11 @@ Run any showcase interactively. Add `-- --verify --output-dir ./shots` for headl
 
 ```text
 cargo run --locked --example ghibli_seasons --no-default-features --features dev-3d
-cargo run --locked --example archipelago_stress --no-default-features --features dev-3d
+cargo run --locked --example archipelago_stress --no-default-features --features dev-3d,serde
 cargo run --locked --example painterly_world --no-default-features --features dev-3d
 cargo run --locked --example render_foundry --no-default-features --features dev-3d
 cargo run --locked --example toon_shrine --no-default-features --features dev-3d
-cargo run --locked --example character_physics_showcase --no-default-features --features dev-3d
+cargo run --locked --example character_physics_showcase --no-default-features --features dev-3d,baryx-afterpose,render-diagnostics
 ```
 
 ## 2D showcase
@@ -349,7 +349,7 @@ The top row is dielectric and the bottom row is metallic. Roughness increases fr
 right (0.06, 0.32, 0.85). The spheres share a base color and use material factors directly.
 
 ```text
-cargo run --locked --example pbr_demo --no-default-features --features 3d,desktop-winit
+cargo run --locked --example pbr_demo --no-default-features --features 3d,desktop-winit,shader-reflect
 ```
 
 Add `-- --verify-materials` to read back the material comparison. Use `-- --verify` with
@@ -360,7 +360,7 @@ Cook the small skinned fixture to exercise the archive and animation paths in th
 
 ```text
 cargo run --locked -p nara_cook --example cook_pbr_fixture -- pbr.npak
-cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- --verify-cooked pbr.npak
+cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked,shader-reflect,gpu-resource-stats -- --verify-cooked pbr.npak
 ```
 
 Use the same fixture importer to export a standalone game into a new directory.
@@ -426,7 +426,7 @@ other UUID to view the sphere array. `--verify-model` checks either model offscr
 
 ```text
 cargo run --locked --release -p nara_cli --features baozi-importer --bin nara -- build -p target/pbr-khronos-samples
-cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-cooked -- --model c5190e73-3cda-41d2-9ea7-5e40c3b3d220 target/pbr-khronos-samples/.nara/derived/cook/game.npak
+cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-cooked,shader-reflect -- --model c5190e73-3cda-41d2-9ea7-5e40c3b3d220 target/pbr-khronos-samples/.nara/derived/cook/game.npak
 ```
 
 Attach an `EnvironmentMap` to a 3D camera for linear HDR image-based lighting from a panorama
@@ -437,7 +437,7 @@ or six cubemap faces. A resident `Skybox` image supplies the same lighting path.
 Run the release stress scene to measure mixed rendering and check steady GPU allocations.
 
 ```text
-cargo run --locked --release --example pbr_demo --features render-2d,render-3d,desktop-winit,gpu-timestamps -- --stress
+cargo run --locked --release --example pbr_demo --features render-2d,render-3d,desktop-winit,gpu-timestamps,shader-reflect -- --stress
 ```
 
 Verify the external UI contract in a native window.

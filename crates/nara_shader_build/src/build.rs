@@ -171,7 +171,7 @@ impl MultiRootResolver {
 
     /// Track a standalone fragment. Call `emit_dependencies` for reads after the last catalog.
     pub fn read_fragment(&self, path: &Path) -> io::Result<String> {
-        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        if nara_core::fs::is_link_at(path)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("symlinked shader fragment: {}", display_path(path)),
