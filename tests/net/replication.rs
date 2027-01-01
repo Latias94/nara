@@ -216,7 +216,7 @@ fn authenticated_udp_replication_uses_only_the_facade() {
     .unwrap();
     let start = Instant::now();
     let clock = std::iter::from_fn(|| {
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::yield_now();
         let elapsed = start.elapsed();
         (elapsed < Duration::from_secs(5))
             .then(|| Timestamp::from_micros(elapsed.as_micros() as u64))

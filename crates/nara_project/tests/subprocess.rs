@@ -56,7 +56,12 @@ fn game_child() {
     let mut app = App::new();
     if mode == "slow-step" {
         app.add_systems(CoreStage::FixedUpdate, || {
-            thread::sleep(Duration::from_millis(20))
+            // The parent arms the gate only after the runtime acknowledges Pause.
+            if std::path::Path::new("step.lock").try_exists().unwrap() {
+                let gate = std::fs::File::open("step.lock").unwrap();
+                std::fs::write("step.entered", []).unwrap();
+                gate.lock().unwrap();
+            }
         })
         .unwrap();
     }
@@ -266,13 +271,21 @@ fn fixed_batches_are_bounded_and_run_without_per_tick_delays() {
 
 #[test]
 fn step_timeout_retires_the_session_before_returning() {
-    let mut session = DevSession::spawn(spec("slow-step")).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut game = spec("slow-step");
+    game.working_dir = root.path().to_owned();
+    let mut session = DevSession::spawn(game).unwrap();
     session.acquire_mutation_lease("fixed").unwrap();
     session.pause().unwrap();
+    let gate = std::fs::File::create(root.path().join("step.lock")).unwrap();
+    gate.lock().unwrap();
+    // Stop runs on the blocked simulation thread. The independent process pump must reap it.
     assert!(matches!(
         session.step_fixed_with_timeout(MAX_STEP_FIXED_TICKS, Duration::from_millis(80)),
         Err(DevSessionError::ControlTimedOut)
     ));
+    drop(gate);
+    assert!(root.path().join("step.entered").is_file());
     assert_eq!(session.stop().unwrap(), DevSessionStop::AlreadyStopped);
 }
 

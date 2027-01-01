@@ -236,9 +236,20 @@ fn stop_and_poll_classify_late_shutdown_ack_disconnect_and_crash_consistently() 
 
 #[test]
 fn forced_stop_without_a_shutdown_ack_counts_as_requested() {
+    let locks = tempfile::tempdir().unwrap();
+    let gate_path = locks.path().join("supervisor.lock");
+    let gate = fs::File::create(&gate_path).unwrap();
+    gate.lock().unwrap();
     let (mut play, path) = launch_ready();
-    fs::write(path.with_file_name(IGNORE_CHANNEL_EOF), []).unwrap();
-    assert!(!play.stop(|_| {}).unwrap().success());
+    fs::write(
+        path.with_file_name(IGNORE_CHANNEL_EOF),
+        gate_path.to_str().unwrap(),
+    )
+    .unwrap();
+    let status = play.stop(|_| {}).unwrap();
+    drop(gate);
+    assert!(!status.success());
+    assert!(!path.parent().unwrap().try_exists().unwrap());
     assert!(!play.post_play_review().unwrap().ended_unexpectedly);
 }
 

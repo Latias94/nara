@@ -450,7 +450,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
     use nara_net::drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk, UdpServerKeypair};
     use std::time::Instant;
     let psk = || UdpPsk::new([7; 32]);
-    // Fast-lane ACKs do not measure RTT. Probe on the room's 1 ms poll cadence.
+    // Fast-lane ACKs do not measure RTT. Request a keepalive probe every millisecond.
     let udp = UdpConfig {
         keepalive_interval_us: 1_000,
         ..UdpConfig::default()
@@ -495,7 +495,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
             start.elapsed() < Duration::from_secs(10),
             "UDP handshake or verification timeout"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::yield_now();
         let now = clock();
         for peer in peers {
             peer.poll(now);
