@@ -32,6 +32,45 @@ fn player() -> SpinePlayer {
     )
 }
 #[test]
+fn every_step_publishes_rebound_pages_and_new_geometry_without_a_fixed_tick() {
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    let id = app
+        .world_mut()
+        .unwrap()
+        .spawn(player().with_source_handle(handle))
+        .id();
+    app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let tick = app.world().resource::<FixedTime>().tick();
+    let initial = app.world().get::<DynamicMesh2d>(id).unwrap().snapshot();
+    assert_eq!(initial.revision, 1);
+    let changed = EXPORT.replace(r#""x":6"#, r#""x":12"#);
+    for (json, reload) in [(EXPORT, false), (changed.as_str(), true)] {
+        let asset =
+            SpineAsset::from_json(json, ATLAS, LoadLimits::default(), |_| Some(texture())).unwrap();
+        let expected = asset
+            .page(asset.atlas().id(), 0)
+            .unwrap()
+            .textures
+            .texture
+            .clone();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<nara_asset::Assets<SpineAsset>>()
+            .insert(handle, asset);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<FixedTime>().tick(), tick);
+        let mesh = app.world().get::<DynamicMesh2d>(id).unwrap();
+        assert_eq!(mesh.draws[0].texture, expected);
+        assert_eq!(mesh.vertices != initial.vertices, reload);
+        let player = app.world().get::<SpinePlayer>(id).unwrap();
+        assert_eq!(player.pose_revision(), 1 + u64::from(reload));
+        assert_eq!(player.published_mesh_revision(), player.pose_revision());
+    }
+}
+
+#[test]
 fn budgets_precede_page_resolution() {
     for i in 0..7 {
         let mut l = LoadLimits::default();

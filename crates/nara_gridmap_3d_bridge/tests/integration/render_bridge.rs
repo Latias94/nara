@@ -682,6 +682,32 @@ fn failed_chunk_does_not_starve_frame_budget() {
 }
 
 #[test]
+fn replacing_hex_topology_repositions_the_kit_region_in_one_frame() {
+    let mut app = app();
+    let owner = app.world_mut().unwrap().spawn_empty().id();
+    let anchor = P::new(64, 0, 0);
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        let mut palette = GridCellPalette::for_topology(topology);
+        palette
+            .insert(map().palette().get(id(3)).unwrap().clone())
+            .unwrap();
+        let mut grid = GridMap3d::new(Vec3::ONE, topology, palette).unwrap();
+        put(&mut grid, anchor.x, 3, false);
+        app.world_mut().unwrap().entity_mut(owner).insert(grid);
+        let world = frame(&mut app);
+        let transform = world
+            .query_filtered::<&Transform, With<GridKitPickMap>>()
+            .single(world)
+            .unwrap();
+        let origin = topology.local_origin(anchor, Vec3::ONE).unwrap();
+        assert_eq!(
+            transform.translation,
+            Vec3::from_array(origin.map(|v| v as f32))
+        );
+    }
+}
+
+#[test]
 fn hex_kit_non_power_of_two_region_at_negative_coordinate_limit() {
     for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
         for edge in [3, 5, 1023] {

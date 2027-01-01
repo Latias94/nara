@@ -352,6 +352,7 @@ pub(crate) struct GridMapNavOwners3d {
 // without keeping a previous navigation world alive.
 #[derive(Clone)]
 struct GridStamp {
+    origin: [f64; 3],
     revision: u64,
     count: usize,
     product: std::sync::Weak<nara_nav::hodox::NavTile3d>,
@@ -359,7 +360,9 @@ struct GridStamp {
 impl GridStamp {
     fn read(grid: &TiledNavMesh3d) -> Self {
         let view = grid.view();
+        let origin = view.origin();
         Self {
+            origin: [origin.x, origin.y, origin.z],
             revision: view.topology_revision().0,
             count: grid.tile_count(),
             product: view
@@ -370,7 +373,7 @@ impl GridStamp {
                 .unwrap_or_default(),
         }
     }
-    fn matches(&self, other: &Self) -> bool {
+    fn same_topology(&self, other: &Self) -> bool {
         self.revision == other.revision
             && self.count == other.count
             && self.product.ptr_eq(&other.product)
@@ -406,10 +409,11 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
     world.resource_scope(|world, mut installed: nara_ecs::Mut<GridMapNavOwners3d>| {
         world.resource_scope(|world, mut grid: nara_ecs::Mut<TiledNavMesh3d>| {
             let stamp = GridStamp::read(&grid);
-            let stable = installed
-                .stamp
-                .as_ref()
-                .is_some_and(|old| old.matches(&stamp));
+            let stable = stamp.origin == origin.accumulated_offset
+                && installed
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|old| old.same_topology(&stamp));
             let mut maps = world.query::<(
                 Entity,
                 &mut GridMap3d,
@@ -422,8 +426,13 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
                 }
                 if let Some(&owner) = owners.values().next()
                     && grid
-                        .prepare_tile_replacement([], owner, owners.iter().map(|(&c, &o)| (c, o)))
-                        .and_then(|()| grid.decide_batch(true).map_err(NavTileError::Publication))
+                        .prepare_tile_replacement_at_origin(
+                            [],
+                            owner,
+                            owners.iter().map(|(&c, &o)| (c, o)),
+                            &origin,
+                        )
+                        .and_then(|replacement| replacement.decide_batch(true))
                         .is_err()
                 {
                     gate.rejected.insert(*entity);
@@ -483,4 +492,101 @@ pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGa
             installed.stamp = Some(GridStamp::read(&grid));
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_scene::spatial::Transform;
+
+    fn published_map() -> (World, Entity) {
+        let mut world = World::new();
+        let config = GridMapNavBridgeConfig::default();
+        world.init_resource::<GridMapNavOwners3d>();
+        world.insert_resource(config.create_grid().unwrap());
+        let mut map = GridMap3d::default();
+        let id = PaletteId::new(1).unwrap();
+        map.insert_palette_entry(GridPaletteEntry::new(id, "floor", GridBlockShape::Solid))
+            .unwrap();
+        GridMap3dPatch::new()
+            .set_cell(&map, GridCellCoord::default(), GridCellValue::new(id))
+            .unwrap()
+            .apply(&mut map)
+            .unwrap();
+        let entity = world.spawn((map, config, Transform::default())).id();
+        world.run_system_cached(publish).unwrap();
+        assert_eq!(world.resource::<TiledNavMesh3d>().tile_count(), 1);
+        world.clear_trackers();
+        (world, entity)
+    }
+
+    #[test]
+    fn idle_rebase_syncs_projection_without_rebuilding_tiles() {
+        let (mut world, entity) = published_map();
+        let origin = WorldOriginOffset3d {
+            accumulated_offset: [64., 32., -16.],
+            ..Default::default()
+        };
+        let before = world.resource::<TiledNavMesh3d>().view();
+        world.insert_resource(origin);
+        world.get_mut::<Transform>(entity).unwrap().translation =
+            origin.world_f64_to_local([0.; 3]);
+        world.run_system_cached(publish).unwrap();
+        let after = world.resource::<TiledNavMesh3d>().view();
+        let p = after.origin();
+        assert_eq!([p.x, p.y, p.z], origin.accumulated_offset);
+        assert_eq!(after.topology_revision(), before.topology_revision());
+        #[cfg(feature = "physics")]
+        checkpoint::NavCheckpoint::capture(&world, [entity].into_iter(), origin.accumulated_offset)
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_withdrawal_keeps_ownership_and_allows_retry() {
+        let (mut world, entity) = published_map();
+        let invalid = WorldOriginOffset3d {
+            accumulated_offset: [f64::NAN, 0., 0.],
+            ..Default::default()
+        };
+        // Change the projection after staging so the decision itself fails.
+        let (&coord, &owner) = world.resource::<GridMapNavOwners3d>().maps[&entity]
+            .first_key_value()
+            .unwrap();
+        let mut grid = world.resource_mut::<TiledNavMesh3d>();
+        let mut withdrawal = grid
+            .prepare_tile_replacement_at_origin(
+                [],
+                owner,
+                [(coord, owner)],
+                &WorldOriginOffset3d::default(),
+            )
+            .unwrap();
+        assert!(withdrawal.grid().provisional_view().is_some());
+        withdrawal.sync_world_origin(&invalid);
+        assert!(matches!(
+            withdrawal.decide_batch(true),
+            Err(NavTileError::InvalidConfig)
+        ));
+        assert!(grid.provisional_view().is_none());
+        assert_eq!(grid.tile_count(), 1);
+
+        world.despawn(entity);
+        world.insert_resource(invalid);
+        let mut gate = crate::GridMapSimCommitGate3d::default();
+        coordinate(&mut world, &mut gate);
+        assert!(gate.rejected(entity));
+        let grid = world.resource::<TiledNavMesh3d>();
+        assert_eq!(grid.tile_count(), 1);
+        assert!(grid.provisional_view().is_none());
+
+        let origin = WorldOriginOffset3d {
+            accumulated_offset: [16., 0., 0.],
+            ..Default::default()
+        };
+        world.insert_resource(origin);
+        world.run_system_cached(publish).unwrap();
+        let grid = world.resource::<TiledNavMesh3d>();
+        assert_eq!(grid.tile_count(), 0);
+        assert_eq!(grid.view().origin().x, 16.);
+    }
 }
