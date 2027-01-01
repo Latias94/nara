@@ -418,16 +418,6 @@ fn same_envelope(a: AgentProfile, b: AgentProfile) -> bool {
     a.radius() == b.radius() && a.height() == b.height()
 }
 impl TiledNavMesh3d {
-    pub(super) fn active_mesh(&self, coord: NavTileCoord) -> Option<&NavMesh3dAsset> {
-        let tile = self.tile(coord)?;
-        let variant = self.view().tile_variant(coord.into())?;
-        if variant.0 == 0 {
-            Some(&tile.mesh)
-        } else {
-            Some(&tile.variants.get(&variant)?.mesh)
-        }
-    }
-
     pub fn set_tile_variant(
         &mut self,
         coord: NavTileCoord,

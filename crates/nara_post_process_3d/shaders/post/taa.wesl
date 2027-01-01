@@ -167,12 +167,13 @@ fn rcas(center: vec4f, north: vec3f, west: vec3f, east: vec3f, south: vec3f, str
     let denoise = 1.0 - 0.5 * saturate(abs(dot(ring * 0.25 - c, y)) / max(y_max - y_min, 1e-5));
     let lobe = clamp(max(limit.r, max(limit.g, limit.b)), -0.1875, 0.0) * denoise * strength;
     // Evaluate the inverse as a delta from the linear center to preserve flat channels.
+    let base = max(center.rgb, vec3f(0.0));
     let delta = (ring - 4.0 * c) * (lobe / (1.0 + 4.0 * lobe));
-    let inv = 1.0 / (1.0 + center.rgb);
-    let linear = center.rgb + delta / (inv * max(inv - delta, vec3f(1.0 / POST_HALF_FLOAT_MAX)));
+    let inv = 1.0 / (1.0 + base);
+    let linear = base + delta / (inv * max(inv - delta, vec3f(1.0 / POST_HALF_FLOAT_MAX)));
     let peak = max(max(north, south), max(east, west));
     let floor_rgb = min(min(north, south), min(east, west));
-    let allowance = 0.5 * (max(peak, center.rgb) - min(floor_rgb, center.rgb));
-    let bounded = clamp(linear, center.rgb - allowance, center.rgb + allowance);
+    let allowance = 0.5 * (max(peak, base) - min(floor_rgb, base));
+    let bounded = clamp(linear, base - allowance, base + allowance);
     return sanitize_post_color(vec4f(bounded, center.a), 0.0);
 }

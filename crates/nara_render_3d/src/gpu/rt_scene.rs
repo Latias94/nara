@@ -131,10 +131,15 @@ impl RtSceneAnchor {
     }
 }
 
-fn rows(global: &GlobalTransform, anchor: RtSceneAnchor) -> [[f32; 4]; 3] {
+fn rows(global: &GlobalTransform, anchor: RtSceneAnchor) -> Option<[[f32; 4]; 3]> {
     let matrix = global.matrix();
     let translation = anchor.relative(global.translation());
-    std::array::from_fn(|i| matrix.row(i).truncate().extend(translation[i]).to_array())
+    if !translation.is_finite() {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        matrix.row(i).truncate().extend(translation[i]).to_array()
+    }))
 }
 
 // Static refers to the vertex stream. Rigid instances can move without rebuilding BLAS.
@@ -188,10 +193,11 @@ fn extract(
             {
                 return None;
             }
+            let transform = rows(global, anchor)?;
             Some(Item {
                 mask,
                 key: MeshKey(mesh),
-                transform: rows(global, anchor),
+                transform,
                 meta: material_meta(material),
             })
         },
@@ -957,7 +963,10 @@ mod tests {
             GlobalTransform::from_transform(Transform::from_translation(eye + Vec3::X * 0.125));
         let ray = anchor.relative(eye);
         assert_eq!(ray, Vec3::ZERO);
-        assert_eq!(rows(&global, anchor).map(|r| r[3]), [0.125, 0., 0.]);
+        assert_eq!(
+            rows(&global, anchor).unwrap().map(|r| r[3]),
+            [0.125, 0., 0.]
+        );
         assert_eq!(ray + Vec3::X * 0.001, Vec3::X * 0.001);
     }
 
@@ -971,6 +980,7 @@ mod tests {
         let global = GlobalTransform::from_transform(pose);
         let p = Vec3::new(2., 1., 3.);
         let result = rows(&global, RtSceneAnchor::default())
+            .unwrap()
             .map(|r| nara_core::Vec4::from_array(r).dot(p.extend(1.)));
         assert!(Vec3::from_array(result).abs_diff_eq(global.matrix().transform_point3(p), 1e-5));
     }
@@ -1065,5 +1075,14 @@ mod tests {
             .unwrap();
         assert!(!world.contains_resource::<ActiveRtScene>());
         assert_eq!(collector.blas.resident_blas_count(), 0);
+    }
+
+    #[test]
+    fn rows_skips_rebased_translation_that_overflows_f32() {
+        let anchor = RtSceneAnchor([2.0e38, 0.0, 0.0]);
+        let extreme = GlobalTransform::from(Transform::from_xyz(-2.0e38, 0.0, 0.0));
+        assert!(rows(&extreme, anchor).is_none());
+        let nearby = GlobalTransform::from(Transform::from_xyz(2.0e38, 1.0, -2.0));
+        assert!(rows(&nearby, anchor).is_some());
     }
 }

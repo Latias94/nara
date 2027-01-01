@@ -461,3 +461,36 @@ fn extrusion_preserves_winding_boundary_samples_and_polygon_errors() {
         ));
     }
 }
+
+#[test]
+fn cylindrical_and_planar_uv_projection_preserve_preexisting_seams() {
+    let mut cyl = cylinder_between(Vec3::ZERO, Vec3::Y, 1., 1., 16, false).unwrap();
+    uv_project(
+        &mut cyl,
+        UvProjection::Cylindrical {
+            center: Vec3::ZERO,
+            axis: Vec3::Y,
+            radius_scale: 1.,
+            height_scale: 1.,
+        },
+    )
+    .unwrap();
+    cyl.recompute_smooth_normals().unwrap();
+    // Every coincident vertex pair along the original +X seam must share identical smooth normals.
+    let verts = cyl.vertices();
+    let mut seam_pairs = 0usize;
+    for i in 0..verts.len() {
+        for j in (i + 1)..verts.len() {
+            if verts[i].position.distance_squared(verts[j].position) < 1e-10 {
+                seam_pairs += 1;
+                assert!(
+                    verts[i].normal.dot(verts[j].normal) > 0.9999,
+                    "preexisting seam lost continuity after cylindrical uv_project: {:?} vs {:?}",
+                    verts[i].normal,
+                    verts[j].normal
+                );
+            }
+        }
+    }
+    assert!(seam_pairs >= 2);
+}

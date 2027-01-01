@@ -671,3 +671,74 @@ fn carving_charges_staged_tiles_and_defers_a_failed_group_once() {
     assert_eq!(runtime.history.seq, before + 1);
     assert_eq!(query.view().dirty_tile_count(), 0);
 }
+
+#[test]
+fn deferred_carve_group_never_starves_higher_deferral_group_in_same_tick() {
+    use hodox::verim::DVec2 as Point;
+    let mesh = NavMesh2dAsset::new_tiled(
+        vec![
+            Vec2::ZERO,
+            Vec2::new(16., 0.),
+            Vec2::new(16., 4.),
+            Vec2::new(0., 4.),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+        Vec2::ZERO,
+        4.,
+    )
+    .unwrap();
+    let mut query = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    let runtime = &mut query.runtime;
+    // Dirty tile (3, 0) (Group B) and defer it twice so its deferral_count = 2.
+    let obs_b = hodox::DynamicObstacle::aabb(Point::new(13.5, 1.5), Point::new(14.5, 2.5));
+    runtime
+        .replace_obstacles(std::iter::once(obs_b.clone()))
+        .unwrap();
+    let zero_limits = hodox::CarveBudget {
+        max_output_faces: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        runtime
+            .carve_with_limits(1, zero_limits)
+            .unwrap()
+            .deferred
+            .len(),
+        1
+    );
+    assert_eq!(
+        runtime
+            .carve_with_limits(1, zero_limits)
+            .unwrap()
+            .deferred
+            .len(),
+        1
+    );
+    // Now dirty tile (0, 0) (Group A, deferral_count = 0) with 6 scattered boxes so Group A
+    // exceeds `max_output_faces: 12` while Group B (1 box) fits cleanly.
+    let mut all = vec![obs_b];
+    for i in 0..6 {
+        let x = 0.4 + i as f64 * 0.55;
+        let y = if i % 2 == 0 { 0.8 } else { 2.4 };
+        all.push(hodox::DynamicObstacle::aabb(
+            Point::new(x, y),
+            Point::new(x + 0.3, y + 0.3),
+        ));
+    }
+    runtime.replace_obstacles(all.into_iter()).unwrap();
+    let tight = hodox::CarveBudget {
+        max_output_faces: 32,
+        ..Default::default()
+    };
+    let report = runtime.carve_with_limits(8, tight).unwrap();
+    assert_eq!(
+        report.deferred.len(),
+        1,
+        "complex group A should defer under tight max_output_faces"
+    );
+    assert_eq!(
+        report.publications.len(),
+        1,
+        "group B (deferral_count = 2) must publish in the same tick instead of starving behind group A"
+    );
+}

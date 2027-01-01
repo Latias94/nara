@@ -66,7 +66,9 @@ impl Candidate {
             } else {
                 4. * std::f64::consts::PI / 3.
             };
-        let luminance = Vec3::from_slice(&parameters).dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let luminance = f64::from(parameters[0]) * 0.2126
+            + f64::from(parameters[1]) * 0.7152
+            + f64::from(parameters[2]) * 0.0722;
         let radius = if is_box {
             [x + y + z, x + y - z, x - y + z, x - y - z]
                 .map(|v| v.length())
@@ -90,7 +92,7 @@ impl Candidate {
             center,
             half_bounds,
             radius,
-            flux: f64::from(luminance) * area,
+            flux: luminance * area,
             volume: Volume {
                 center_box: [0.0, 0.0, 0.0, if is_box { 1.0 } else { 0.0 }],
                 inverse_axes: inverse

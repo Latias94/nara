@@ -62,7 +62,8 @@ fn hybrid(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     let bias = min(camera.parameters.y * 0.15, 0.025);
     let start = eye_pos + normal * bias;
     let origin = camera.tilt.xyz + to_world(start);
-    let t_min = max(0.02, bias);
+    let origin_mag = max(abs(origin.x), max(abs(origin.y), abs(origin.z)));
+    let t_min = max(max(0.02, bias), origin_mag * 1e-5);
     let valid_ray = package::post::finite::finite_vector(vec4f(origin, t_min))
         && package::post::finite::finite_vector(vec4f(direction, distance))
         && t_min < distance && dot(direction, direction) > 0.0;

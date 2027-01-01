@@ -217,4 +217,10 @@ fn invalid_queries_and_face_cracks_have_deterministic_fallbacks() {
         space.weights(Vec2::new(0.25, 0.125)),
         &[(0, 0.75), (1, 0.25)],
     );
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            super::weights_1d(&[0.0, 1.0, 2.0], bad),
+            [(0, 1.0), (0, 0.0)]
+        );
+    }
 }

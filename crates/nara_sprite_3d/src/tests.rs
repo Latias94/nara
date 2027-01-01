@@ -407,6 +407,7 @@ fn reflected_parents_preserve_fixed_front_and_transformed_pivot() {
 #[test]
 fn billboards_keep_camera_roll_through_both_poles_and_handle_invalid_directions() {
     for mode in [
+        Sprite3dFacingMode::CylindricalY,
         Sprite3dFacingMode::Spherical,
         Sprite3dFacingMode::TiltedCylindrical {
             pitch_compensation: 0.6,

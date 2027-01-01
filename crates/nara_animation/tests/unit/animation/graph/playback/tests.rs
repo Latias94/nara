@@ -283,3 +283,85 @@ fn check_rebased_cut(axis: bool) {
     let x = app.world().get::<Transform>(root).unwrap().translation.x;
     assert!((4.0..6.0).contains(&x), "first cut sample {x}");
 }
+
+#[test]
+fn graph_inertializer_recenters_origin_across_thousands_of_rebases() {
+    use crate::graph::{AnimationState, StateMachineNode, TransitionBlendMode};
+    use nara_scene::spatial::{FloatingOrigin3d, SpatialPlugin};
+    let mut app = app();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let first = once(
+        world,
+        10_000,
+        [crate::graph::fixtures::track::<Transform>(
+            None,
+            "translation.y",
+            [(0, crate::KeyframeValue::F32(1.125))],
+        )],
+    );
+    let next = once(
+        world,
+        10_000,
+        [crate::graph::fixtures::track::<Transform>(
+            None,
+            "translation.y",
+            [(0, crate::KeyframeValue::F32(3.125))],
+        )],
+    );
+    let machine = AnimationNode::StateMachine(StateMachineNode {
+        initial: 0,
+        states: vec![
+            AnimationState::new("a", first),
+            AnimationState::new("b", next),
+        ],
+        aliases: vec![],
+        transitions: vec![],
+    });
+    let handle = graph(world, machine, []);
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.clock = nara_app::SimClock::Virtual;
+    graph_player
+        .set_transition_blend_mode(TransitionBlendMode::Inertialize {
+            halflife_secs: 0.12,
+        })
+        .unwrap();
+    let root = world
+        .spawn((graph_player, Transform::from_xyz(4.125, 1.125, 0.)))
+        .id();
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform::from_xyz(0., 0., 0.)))
+        .id();
+    app.update_with_delta(ms(16)).unwrap();
+    // Simulate 5,000 floating-origin rebases of 4096m each (> 20,000,000m total travel,
+    // well past f32 1.0 ULP threshold at 16,777,216m) at a steady 4 m/s travel pace.
+    for _ in 0..5_000 {
+        let w = app.world_mut().unwrap();
+        w.get_mut::<Transform>(anchor).unwrap().translation.x = 4096.0;
+        w.get_mut::<Transform>(root).unwrap().translation.x = 4100.125;
+        app.update_with_delta(std::time::Duration::from_secs(1024))
+            .unwrap();
+        assert_eq!(
+            app.world().get::<Transform>(root).unwrap().translation.x,
+            4.125
+        );
+    }
+    // Settle for one 16ms stationary frame, then cut translation.y 1.125 -> 3.125.
+    app.update_with_delta(ms(16)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(root)
+        .unwrap()
+        .inertialize_state("root", "b", 0.12)
+        .unwrap();
+    app.update_with_delta(ms(16)).unwrap();
+    let t = app.world().get::<Transform>(root).unwrap().translation;
+    assert_eq!(
+        t.x, 4.125,
+        "x lost sub-unit precision after 5,000 rebases: {t:?}"
+    );
+    assert!(
+        (1.125..=3.125).contains(&t.y),
+        "y cut after 5,000 rebases spiked: {t:?}"
+    );
+}

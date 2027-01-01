@@ -159,13 +159,12 @@ fn axes(
             .unwrap_or_else(|| normal.any_orthonormal_vector());
         return [up.cross(normal) * scale.x, up * scale.y];
     }
-    let (right, pitch) = if let Sprite3dFacingMode::TiltedCylindrical { pitch_compensation } = mode
-    {
-        let right = pole_right(normal, camera_right.unwrap_or(Vec3::X));
+    let right = pole_right(normal, camera_right.unwrap_or(Vec3::X));
+    let pitch = if let Sprite3dFacingMode::TiltedCylindrical { pitch_compensation } = mode {
         let elevation = normal.y.atan2(normal.x.hypot(normal.z));
-        (right, elevation * pitch_compensation.clamp(0., 1.))
+        elevation * pitch_compensation.clamp(0., 1.)
     } else {
-        (Vec3::Y.cross(horizontal(toward).unwrap_or(Vec3::Z)), 0.)
+        0.
     };
     let (sin, cos) = pitch.sin_cos();
     [

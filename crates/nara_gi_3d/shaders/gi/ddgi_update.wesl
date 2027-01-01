@@ -233,16 +233,13 @@ fn adaptive_hysteresis(sample: vec3f, history: vec3f, base: f32) -> f32 {
 
 fn irradiance(texel: vec2u, oct: u32) -> vec4f {
     let normal = oct_direction(texel, oct);
-    var backfaces = 0u;
     var value = vec3f(0.0);
     var total = 0.0;
     for (var ray = 0u; ray < RAYS; ray += 1u) {
         let weight = max(dot(normal, ray_directions[ray].xyz), 0.0);
-        backfaces += u32(ray_results[ray].w < 0.0);
         value += ray_results[ray].rgb * weight;
         total += weight;
     }
-    if backfaces * 4u > RAYS { return vec4f(0.0); }
     return vec4f(radiance_rgb(value / max(total, 1e-6)), 1.0);
 }
 
@@ -266,6 +263,7 @@ const MAX_OCT_SIZE = 16u;
 const TILE_TEXELS = MAX_OCT_SIZE * MAX_OCT_SIZE;
 const_assert TILE_TEXELS == 256u;
 var<workgroup> probe_dirty: vec2f;
+var<workgroup> probe_backfaces: u32;
 var<workgroup> tile_scratch: array<vec4f, TILE_TEXELS>;
 
 fn border_mapping(b: u32, oct: u32) -> vec3u {
@@ -359,6 +357,17 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
         ray_results[lane] = closest_hit(ray.origin, ray.direction, hit);
     }
     workgroupBarrier();
+    if lane == 0u {
+        var backfaces = 0u;
+        if ray.refresh {
+            for (var r = 0u; r < RAYS; r += 1u) {
+                backfaces += u32(ray_results[r].w < 0.0);
+            }
+        }
+        probe_backfaces = backfaces;
+    }
+    workgroupBarrier();
+    let probe_invalid = probe_backfaces * 4u > RAYS;
     let lattice = view.lattice;
     let counts = lattice.counts.xyz;
     let ir_oct = lattice.oct_phase_valid.x;
@@ -373,7 +382,7 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
             value = atlas_texel(textureLoad(previous_irradiance, pixel, 0), 65504.0);
         }
         if ray.refresh {
-            let sample = irradiance(texel, ir_oct);
+            let sample = select(irradiance(texel, ir_oct), vec4f(0.0), probe_invalid);
             let adaptive = adaptive_hysteresis(sample.rgb, value.rgb, lattice.blending.x);
             value = atlas_texel(mix(sample, value, min(adaptive, ray.hysteresis) * value.a * sample.a), 65504.0);
         }
@@ -394,8 +403,8 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
             value = atlas_texel(textureLoad(previous_distance, pixel, 0), 1.0);
         }
         if ray.refresh {
-            let sample = distance_moments(texel, distance_oct);
-            value = atlas_texel(mix(sample, value, ray.hysteresis * value.a), 1.0);
+            let sample = select(distance_moments(texel, distance_oct), vec4f(0.0), probe_invalid);
+            value = atlas_texel(mix(sample, value, ray.hysteresis * value.a * sample.a), 1.0);
         }
         tile_scratch[index_in_tile] = value;
         textureStore(current_distance, pixel, value);

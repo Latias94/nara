@@ -15,7 +15,11 @@ impl ObbInverseAxes {
             return None;
         }
         let inverse = axes.inverse().as_mat3();
-        inverse.is_finite().then_some(Self(inverse))
+        let representable = inverse.is_finite()
+            && [inverse.x_axis, inverse.y_axis, inverse.z_axis]
+                .into_iter()
+                .all(|col| col.abs().max_element() >= f32::MIN_POSITIVE);
+        representable.then_some(Self(inverse))
     }
 }
 
@@ -25,7 +29,7 @@ fn inverse_survives_fp32_volume_overflow_and_rejects_unrepresentable_axes() {
     let extent = Vec3::new(1e15, 1e15, 1e10);
     let inverse = ObbInverseAxes::new(Mat3::from_diagonal(extent)).unwrap().0;
     assert!((inverse * extent).abs_diff_eq(Vec3::ONE, 1e-6));
-    for span in [0., f32::from_bits(1), f32::INFINITY] {
+    for span in [0., f32::from_bits(1), f32::MAX, f32::INFINITY] {
         assert!(ObbInverseAxes::new(Mat3::from_diagonal(Vec3::new(span, 1., 1.))).is_none());
     }
 }

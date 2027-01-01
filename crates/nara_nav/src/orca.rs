@@ -68,12 +68,18 @@ impl Crowd {
     }
 
     pub fn rebuild(&mut self) {
+        let mut max_coord = 0.0_f64;
         self.width = self.bodies.iter().fold(0.0_f64, |w, b| {
+            max_coord = max_coord.max(b.position.x.abs()).max(b.position.y.abs());
             w.max(2.0 * b.radius)
                 .max(b.intent.map_or(0., |i| i.neighbor_distance))
         });
         if self.width == 0. {
             self.width = 1.;
+        } else {
+            // Keep cell indices well within i64 range even for ultra-tiny radii or
+            // large coordinates; wider cells remain strictly conservative.
+            self.width = self.width.max(max_coord * 1e-12).max(1e-6);
         }
         // Leave room for rounding in both the distance subtraction and the cell
         // division. Otherwise -epsilon and +range can round to an accepted pair

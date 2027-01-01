@@ -105,8 +105,30 @@ impl Bucket {
         }
     }
 
+    fn is_descendant(world: &World, ancestor: Entity, mut node: Entity) -> bool {
+        let mut hops = 0usize;
+        while let Some(child_of) = world.get::<nara_ecs::ChildOf>(node) {
+            let parent = child_of.parent();
+            if parent == ancestor {
+                return true;
+            }
+            if world.get::<PooledEntity>(parent).is_some() || hops >= 1024 {
+                return false;
+            }
+            node = parent;
+            hops += 1;
+        }
+        false
+    }
+
     fn park(&mut self, world: &mut World, entity: Entity) {
         world.entity_mut(entity).insert(Disabled);
+        if !world
+            .get::<PooledEntity>(entity)
+            .is_some_and(|tag| tag.idle && Arc::ptr_eq(&tag.owner, &self.owner))
+        {
+            return;
+        }
         let mut pending = world
             .get::<Children>(entity)
             .map(|c| c.to_vec())
@@ -144,15 +166,30 @@ impl Bucket {
                 && Arc::ptr_eq(&tag.owner, &self.owner)
             {
                 tag.set_idle(false);
-                for child in std::mem::take(&mut tag.disabled_children) {
-                    if let Ok(mut entity) = world.get_entity_mut(child) {
-                        entity.remove::<Disabled>();
+                let children = std::mem::take(&mut tag.disabled_children);
+                for child in children {
+                    if Self::is_descendant(world, entity, child)
+                        && let Ok(mut child_mut) = world.get_entity_mut(child)
+                    {
+                        child_mut.remove::<Disabled>();
                     }
                 }
                 return Some(entity);
             }
         }
         None
+    }
+
+    fn evict_idle(&mut self, world: &mut World, count: usize) {
+        for entity in self.idle.drain(..count) {
+            if world
+                .get::<PooledEntity>(entity)
+                .is_some_and(|tag| tag.idle && Arc::ptr_eq(&tag.owner, &self.owner))
+                && evict(world, entity)
+            {
+                self.totals.total_evictions += 1;
+            }
+        }
     }
 }
 
@@ -204,15 +241,7 @@ impl EntityPool {
                 bucket.limit = idle_limit(level, bucket.max_idle, bucket.idle.len());
             }
             let excess = bucket.idle.len().saturating_sub(bucket.limit);
-            for entity in bucket.idle.drain(..excess) {
-                if world
-                    .get::<PooledEntity>(entity)
-                    .is_some_and(|tag| tag.idle && Arc::ptr_eq(&tag.owner, &bucket.owner))
-                    && evict(world, entity)
-                {
-                    bucket.totals.total_evictions += 1;
-                }
-            }
+            bucket.evict_idle(world, excess);
             if level == MemoryPressureLevel::Critical {
                 bucket.idle.shrink_to_fit();
             }
@@ -333,11 +362,8 @@ impl EntityPool {
     /// Evicts idle entities and retains the bucket configuration and counters.
     pub fn clear(&mut self, world: &mut World, key: &str) {
         if let Some(bucket) = self.buckets.get_mut(key) {
-            while let Some(entity) = bucket.pop(world) {
-                if evict(world, entity) {
-                    bucket.totals.total_evictions += 1;
-                }
-            }
+            let count = bucket.idle.len();
+            bucket.evict_idle(world, count);
         }
     }
 }

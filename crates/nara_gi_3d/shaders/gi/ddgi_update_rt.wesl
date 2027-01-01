@@ -1,7 +1,7 @@
 import package::gi::ddgi_update::{
     MISS, RAYS, begin_probe, depth_matches, finish_probe, incident_light, resolved_depth, scene_bounce, view,
 };
-import package::gi::numeric::{finite, finite_channels, radiance_rgb};
+import package::gi::numeric::{finite, finite_channels, radiance_rgb, ray_min_distance};
 import package::gi::screen::{depth_at, raster_position};
 
 enable wgpu_ray_query;
@@ -21,7 +21,7 @@ fn trace_rt(relative: vec3f, direction: vec3f) -> vec4f {
     // Probe and screen coordinates are raster-relative. The TLAS is shared by all views.
     let anchor = vec3f(view.sun_radiance.w, view.sky_horizon.w, view.sky_zenith.w);
     let origin = relative + anchor;
-    let t_min = 0.01f;
+    let t_min = ray_min_distance(origin, 0.01f);
     if !(t_min < max_distance) || !all(finite_channels(vec4f(origin, t_min))) {
         return MISS;
     }

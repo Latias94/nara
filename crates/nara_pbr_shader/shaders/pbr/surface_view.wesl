@@ -55,5 +55,5 @@ fn nara_surface_fog(input: Varyings) -> vec4f {
         view.world_to_clip[1].w - view.world_to_clip[1].z,
         view.world_to_clip[2].w - view.world_to_clip[2].z,
     ), view.forward.xyz);
-    return nara_surface_sample_fog(uv, dot(input.relative - view.fog.near_center.xyz, axis), range);
+    return nara_surface_sample_fog(uv, dot(input.relative, axis), range);
 }

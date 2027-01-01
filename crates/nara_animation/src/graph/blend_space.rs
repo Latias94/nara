@@ -11,10 +11,14 @@ mod bake;
 #[cfg(feature = "runtime")]
 const PADDING: (usize, f64) = (0, 0.0);
 
-/// Samples must be nonempty, finite, and strictly increasing. The query must be finite.
+/// Samples must be nonempty, finite, and strictly increasing. Non-finite queries fall back
+/// deterministically to the first sample.
 #[cfg(feature = "runtime")]
 pub(super) fn weights_1d(samples: &[f32], value: f32) -> [(usize, f64); 2] {
-    debug_assert!(!samples.is_empty() && value.is_finite());
+    debug_assert!(!samples.is_empty());
+    if !value.is_finite() {
+        return [(0, 1.0), PADDING];
+    }
     let upper = samples.partition_point(|&sample| sample < value);
     if upper == 0 || upper == samples.len() || samples[upper] == value {
         return [(upper.min(samples.len() - 1), 1.0), PADDING];

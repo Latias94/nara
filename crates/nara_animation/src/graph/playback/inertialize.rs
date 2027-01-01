@@ -39,13 +39,16 @@ struct Spring<T> {
     entities: T,
     config: InertializerConfig,
     state: InertializerState,
-    // Store solver history relative to a per-target reference position. Moving
-    // that reference preserves all internal velocities, clocks and residuals.
-    origins: Vec<Vec3>,
+    // Store solver history relative to a per-target f64 reference position. Moving
+    // that reference preserves all internal velocities, clocks and residuals, and
+    // recentering while inactive prevents unbounded drift across floating-origin rebases.
+    origins: Vec<[f64; 3]>,
+    rebased: bool,
     has_skipped: bool,
     unfastforwarded_dt: f32,
     last_input: Vec<afterpose::Transform>,
     last_output: Vec<afterpose::Transform>,
+    last_velocities: Vec<afterpose::JointVelocity>,
 }
 
 impl<T> Spring<T> {
@@ -55,11 +58,14 @@ impl<T> Spring<T> {
         skeleton: &afterpose::Skeleton,
         cut: Option<f32>,
     ) -> Self {
+        let len = last_output.len();
         Self {
             entities,
             origins: Vec::new(),
+            rebased: false,
             last_input: last_output.clone(),
             last_output,
+            last_velocities: vec![afterpose::JointVelocity::default(); len],
             state: InertializerState::new(skeleton, TransitionMode::Spring),
             config: InertializerConfig {
                 mode: TransitionMode::Spring,
@@ -69,6 +75,71 @@ impl<T> Spring<T> {
             },
             has_skipped: false,
             unfastforwarded_dt: 0.0,
+        }
+    }
+    fn recenter_inactive(&mut self, reference: &[afterpose::Transform]) {
+        if self.state.is_active() {
+            return;
+        }
+        let needs_recenter = self.rebased
+            || reference.iter().zip(&self.origins).any(|(pose, origin)| {
+                let dx = f64::from(pose.translation.x) - origin[0];
+                let dy = f64::from(pose.translation.y) - origin[1];
+                let dz = f64::from(pose.translation.z) - origin[2];
+                dx * dx + dy * dy + dz * dz > 256.0 * 256.0
+            });
+        if !needs_recenter {
+            return;
+        }
+        let mut relative = Vec::with_capacity(reference.len());
+        for (pose, origin) in reference.iter().zip(&mut self.origins) {
+            *origin = [
+                f64::from(pose.translation.x),
+                f64::from(pose.translation.y),
+                f64::from(pose.translation.z),
+            ];
+            relative.push(afterpose::Transform::new(
+                Vec3::ZERO,
+                pose.rotation,
+                pose.scale,
+            ));
+        }
+        let _ = self
+            .state
+            .try_seed_current_pose(&relative, Some(&self.last_velocities));
+        self.rebased = false;
+    }
+    fn update_tracked_velocities(
+        &mut self,
+        prev: &[afterpose::Transform],
+        curr: &[afterpose::Transform],
+        dt: f32,
+    ) {
+        if !(dt.is_finite() && dt > 1e-6) {
+            return;
+        }
+        let inv_dt = 1.0 / f64::from(dt);
+        for ((vel, prev_t), curr_t) in self.last_velocities.iter_mut().zip(prev).zip(curr) {
+            let linear = Vec3::new(
+                ((f64::from(curr_t.translation.x) - f64::from(prev_t.translation.x)) * inv_dt)
+                    as f32,
+                ((f64::from(curr_t.translation.y) - f64::from(prev_t.translation.y)) * inv_dt)
+                    as f32,
+                ((f64::from(curr_t.translation.z) - f64::from(prev_t.translation.z)) * inv_dt)
+                    as f32,
+            );
+            let mut delta_q = curr_t.rotation * prev_t.rotation.conjugate();
+            if delta_q.w < 0.0 {
+                delta_q = -delta_q;
+            }
+            let (axis, angle) = delta_q.normalize().to_axis_angle();
+            let angular = axis * (angle / dt);
+            if linear.is_finite() {
+                vel.linear = linear;
+            }
+            if angular.is_finite() {
+                vel.angular = angular;
+            }
         }
     }
     fn skip(&mut self, dt: f32) {
@@ -85,6 +156,12 @@ impl<T> Spring<T> {
     }
     fn advance(&mut self, locals: &mut [afterpose::Transform], dt: f32, cut: Option<f32>) -> bool {
         let was_active = self.state.is_active();
+        if !was_active {
+            // Recenter before evaluating a cut or tracking step so any accumulated
+            // floating-origin rebases never degrade f32 relative translation precision.
+            let anchor = self.last_output.clone();
+            self.recenter_inactive(&anchor);
+        }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let elapsed = std::mem::take(&mut self.unfastforwarded_dt);
         let step = if let Some(halflife) = cut {
@@ -92,7 +169,11 @@ impl<T> Spring<T> {
                 // Reuse the output buffer to decay the offset against the raw destination.
                 self.last_output.copy_from_slice(&self.last_input);
                 for (output, origin) in self.last_output.iter_mut().zip(&self.origins) {
-                    output.translation -= *origin;
+                    output.translation = Vec3::new(
+                        (f64::from(output.translation.x) - origin[0]) as f32,
+                        (f64::from(output.translation.y) - origin[1]) as f32,
+                        (f64::from(output.translation.z) - origin[2]) as f32,
+                    );
                 }
                 self.state
                     .update_locals(&self.config, &mut self.last_output, None, elapsed);
@@ -104,9 +185,14 @@ impl<T> Spring<T> {
             (dt + elapsed).min(f32::MAX)
         };
         self.has_skipped = false;
+        let prev_output = self.last_output.clone();
         self.last_input.copy_from_slice(locals);
         for (local, origin) in locals.iter_mut().zip(&self.origins) {
-            local.translation -= *origin;
+            local.translation = Vec3::new(
+                (f64::from(local.translation.x) - origin[0]) as f32,
+                (f64::from(local.translation.y) - origin[1]) as f32,
+                (f64::from(local.translation.z) - origin[2]) as f32,
+            );
         }
         if cut.is_some() {
             self.state
@@ -114,9 +200,17 @@ impl<T> Spring<T> {
         }
         self.state.update_locals(&self.config, locals, None, step);
         for (local, origin) in locals.iter_mut().zip(&self.origins) {
-            local.translation += *origin;
+            local.translation = Vec3::new(
+                (f64::from(local.translation.x) + origin[0]) as f32,
+                (f64::from(local.translation.y) + origin[1]) as f32,
+                (f64::from(local.translation.z) + origin[2]) as f32,
+            );
         }
+        self.update_tracked_velocities(&prev_output, locals, step);
         self.last_output.copy_from_slice(locals);
+        if !self.state.is_active() {
+            self.recenter_inactive(locals);
+        }
         was_active || cut.is_some() || self.state.is_active()
     }
 }
@@ -150,7 +244,10 @@ impl GraphInertializer {
             if roots.contains(target) {
                 prop.last_input[i].translation -= delta;
                 prop.last_output[i].translation -= delta;
-                prop.origins[i] -= delta;
+                prop.origins[i][0] -= f64::from(delta.x);
+                prop.origins[i][1] -= f64::from(delta.y);
+                prop.origins[i][2] -= f64::from(delta.z);
+                prop.rebased = true;
             }
         }
     }
@@ -381,7 +478,18 @@ impl GraphInertializer {
             }
             let entities = ordered.iter().map(|(entity, _)| *entity).collect();
             let mut spring = Spring::new(entities, seed_locals, &skeleton, cut_halflife);
-            spring.origins = spring.last_output.iter().map(|t| t.translation).collect();
+            spring.origins = spring
+                .last_output
+                .iter()
+                .map(|t| {
+                    [
+                        f64::from(t.translation.x),
+                        f64::from(t.translation.y),
+                        f64::from(t.translation.z),
+                    ]
+                })
+                .collect();
+            spring.last_velocities.clone_from(&seed_vels);
             if has_seed {
                 let mut relative = spring.last_output.clone();
                 for seed in &mut relative {

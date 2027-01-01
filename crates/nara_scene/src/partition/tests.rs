@@ -1614,29 +1614,75 @@ fn stationary_failed_activation_loses_critical_speculative_pin() {
 }
 
 #[test]
-fn invalid_boxes_never_match_streaming_sources() {
+fn invalid_volumes_never_match_streaming_sources() {
     use crate::spatial::Aabb3d;
+    use nara_reflect::{ComponentValue, Schema};
+
     let sources = [Source {
         entity: Entity::PLACEHOLDER,
         exempt: false,
         position: [0.; 3],
         radius: 1.,
     }];
-    let overlaps = |min, max| {
-        Aabb3d::new(min, max).is_some_and(|bounds| {
-            let volume = StreamingVolume3d {
-                shape: StreamingVolumeShape3d::Box { bounds },
-                ..Default::default()
-            };
-            overlaps_volume(&sources, &volume, &GlobalTransform::default(), [0.; 3], 10.)
-        })
+    let valid = StreamingVolume3d {
+        shape: StreamingVolumeShape3d::Box {
+            bounds: Aabb3d::new(Vec3::ZERO, Vec3::ONE).unwrap(),
+        },
+        ..Default::default()
     };
-    assert!(overlaps(Vec3::ZERO, Vec3::ONE));
+    assert!(overlaps_volume(
+        &sources,
+        &valid,
+        &GlobalTransform::default(),
+        [0.; 3],
+        10.
+    ));
+    // Directly exercise overlaps_volume on invalid public Sphere radii.
+    for radius in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let volume = StreamingVolume3d {
+            shape: StreamingVolumeShape3d::Sphere { radius },
+            ..Default::default()
+        };
+        assert!(!overlaps_volume(
+            &sources,
+            &volume,
+            &GlobalTransform::default(),
+            [0.; 3],
+            10.
+        ));
+    }
+    // Verify invalid box bounds are rejected at both Aabb3d::new and component decode boundaries.
     for (min, max) in [
         (Vec3::NAN, Vec3::ONE),
         (Vec3::ZERO, Vec3::splat(f32::INFINITY)),
         (Vec3::X * 2., Vec3::ONE),
     ] {
-        assert!(!overlaps(min, max));
+        assert!(Aabb3d::new(min, max).is_none());
     }
+    let inverted = StreamingVolume3d {
+        shape: StreamingVolumeShape3d::Box {
+            bounds: Aabb3d::new(Vec3::ZERO, Vec3::ONE).unwrap(),
+        },
+        ..Default::default()
+    };
+    let mut encoded = inverted.encode_component().unwrap();
+    if let ComponentValue::Map(ref mut root) = encoded
+        && let Some(ComponentValue::Map(shape)) = root.get_mut("shape")
+        && let Some(ComponentValue::Map(box_fields)) = shape.get_mut("Box")
+        && let Some(ComponentValue::Map(bounds)) = box_fields.get_mut("bounds")
+    {
+        bounds.insert(
+            "min".into(),
+            ComponentValue::Map(
+                [
+                    ("x".into(), ComponentValue::f64(2.0).unwrap()),
+                    ("y".into(), ComponentValue::f64(0.0).unwrap()),
+                    ("z".into(), ComponentValue::f64(0.0).unwrap()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        );
+    }
+    assert!(StreamingVolume3d::decode_component((&encoded).into()).is_err());
 }

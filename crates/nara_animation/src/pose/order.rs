@@ -236,7 +236,7 @@ pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
     candidates.sort_unstable_by_key(|candidate| {
         (
             candidate.depth,
-            candidate.entity,
+            crate::animation_order(world, candidate.entity),
             candidate.operation.kind_rank(),
         )
     });

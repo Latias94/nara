@@ -49,11 +49,14 @@ fn mtoon_outline_varyings(
         return v;
     }
     let width = max(mtoon.rim_outline_params.w * width_scale, 0.0);
-    if width <= 0.0 || v.position.w <= 0.0 {
+    if width <= 0.0 {
         return v;
     }
     let n = unit(v.normal, vec3f(0.0));
     if mode == MTOON_OUTLINE_SCREEN {
+        if v.position.w <= 0.0 {
+            return v;
+        }
         let cam_fwd = unit(view.forward.xyz, vec3f(0.0, 0.0, -1.0));
         let raw_right = vec3f(view.world_to_clip[0].x, view.world_to_clip[1].x, view.world_to_clip[2].x);
         let raw_up = vec3f(view.world_to_clip[0].y, view.world_to_clip[1].y, view.world_to_clip[2].y);

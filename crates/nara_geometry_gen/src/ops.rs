@@ -54,7 +54,6 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                 vert.uv = (glam::DVec2::new(p.dot(u), p.dot(v)) * f64::from(scale)).as_vec2();
             }
             mesh.replace_vertices(vertices)?;
-            mesh.seams.clear();
             Ok(())
         }
         UvProjection::BoxTriplanar { scale } => {
@@ -168,8 +167,21 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                     output.vertices.push(v);
                 }
             }
-            for chart in charts {
-                if let [Some(a), Some(b)] = chart {
+            for chart in &charts {
+                if let [Some(a), Some(b)] = *chart {
+                    output.seams.try_reserve(1)?;
+                    output.seams.push((a, b));
+                }
+            }
+            for &(old_a, old_b) in &mesh.seams {
+                let first_copy = |idx: u32| {
+                    charts
+                        .get(idx as usize)
+                        .and_then(|pair| pair[0].or(pair[1]))
+                };
+                if let (Some(a), Some(b)) = (first_copy(old_a), first_copy(old_b))
+                    && a != b
+                {
                     output.seams.try_reserve(1)?;
                     output.seams.push((a, b));
                 }

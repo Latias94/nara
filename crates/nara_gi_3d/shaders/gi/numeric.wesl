@@ -11,3 +11,9 @@ fn radiance_rgb(value: vec3f) -> vec3f {
     let clean = select(vec3f(0.0), value, finite_channels(vec4f(value, 0.0)).xyz);
     return clamp(clean, vec3f(0.0), vec3f(65504.0));
 }
+
+// Guard distant secondary views and external world-space TLAS rays against f32 self-intersection.
+fn ray_min_distance(origin: vec3f, bias: f32) -> f32 {
+    let mag = max(abs(origin.x), max(abs(origin.y), abs(origin.z)));
+    return max(bias, mag * 1e-5);
+}
