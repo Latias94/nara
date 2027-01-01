@@ -1,11 +1,5 @@
 //! Game-owned victory sequence across optional platform, media and profiler services.
-#![cfg(all(
-    any(
-        feature = "runtime-window",
-        all(feature = "platform-mock", feature = "runtime-core")
-    ),
-    any(windows, target_os = "linux", target_os = "macos")
-))]
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[path = "dw10_cross_track/cloud_conflict.rs"]
 mod cloud_conflict;
@@ -21,6 +15,6 @@ mod overlay_pause;
 mod rollback_achievement;
 #[path = "dw10_cross_track/telemetry.rs"]
 mod telemetry;
-#[cfg(feature = "runtime-window")]
+#[cfg(feature = "video-render")]
 #[path = "dw10_cross_track/video_gpu.rs"]
 mod video_gpu;

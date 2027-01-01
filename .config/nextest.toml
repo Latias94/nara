@@ -11,11 +11,31 @@ max-threads = 1
 [test-groups.heavy-compile]
 max-threads = 1
 
+[test-groups.memory-heavy]
+max-threads = 2
+
 [test-groups.subprocess-tools]
 max-threads = 4
 
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# Bound large mesh and terrain buffers and multi-million-frame audio loops.
+[[profile.default.overrides]]
+filter = '''
+  (binary_id(=nara_geometry_gen) & test(=builder::budget_tests::flat_expansion_rejected_before_mutation))
+  | (binary_id(=nara_geometry_gen) & test(=builder::budget_tests::mirrored_uv_splits_preserve_full_mesh_on_capacity_error))
+  | (binary_id(=nara_geometry_gen) & test(=builder::normals::tests::zero_blend_without_aux_needs_no_storage))
+  | (binary_id(=nara_geometry_gen) & test(=builder::normals::tests::excessive_proxy_triangle_count_is_rejected_before_expansion))
+  | (binary_id(=nara_geometry_gen) & test(=builder::spatial::distinct_signatures_still_pay_for_weld_storage))
+  | (binary_id(=nara_nav_bake) & test(=bake::three_d::tests::large_source_triangle_stream_is_bounded_before_allocation))
+  | (binary_id(=nara_nav_bake) & test(=bake::three_d::tests::static_physics_restores_the_input_when_a_later_collider_exceeds_the_limit))
+  | (binary_id(=nara_nav_bake::integration) & test(=heightfield_bake::heightfield_append_rejects_invalid_transforms_and_oversized_grids_atomically))
+  | (binary_id(=nara_audio) & test(=dsp::limiter::tests::release_reaches_unity_at_192_khz))
+  | (binary_id(=nara_audio::integration) & test(=music_director::thousand_prepared_transitions_have_no_accumulated_drift))
+  | (binary_id(=nara_video::playback) & test(=intra_checks_expanded_planes_even_when_chroma_is_shared))
+'''
+test-group = "memory-heavy"
 
 # Match nested Cargo tests before the broader CLI subprocess rule.
 # Keep the fast profile's exclusion in sync with the nested Cargo tests here.

@@ -12,16 +12,16 @@ $env:RUSTUP_TOOLCHAIN = '1.100.0'
 python ci/check_boundaries.py
 cargo +1.100.0 fmt --all -- --check
 cargo +1.100.0 nextest run --locked
-cargo +1.100.0 nextest run --locked --workspace
+cargo +1.100.0 nextest run --locked --workspace --features nara/platform-mock,nara_video/reference-codec
 cargo +1.100.0 nextest run --locked -p nara_project --features baozi-importer
 cargo +1.100.0 clippy --workspace --locked --all-features --all-targets -- -D warnings
 cargo +1.100.0 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-2d
 cargo +1.100.0 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-3d
 ```
 
-Bare `cargo +1.100.0 nextest run --locked` runs the default root `nara` facade smoke; pass
-`--workspace` or `-p <crate>` (plus optional features such as `baozi-importer` or `--all-features`)
-for owning crates. When workspace dependencies or features change, check the separately locked
+Bare `cargo +1.100.0 nextest run --locked` runs the slim root facade smoke. The workspace command
+above includes DW-10 and reference-codec playback. Use `-p <crate>` for individual crates.
+When workspace dependencies or features change, check the separately locked
 consumers against the same target directory:
 
 ```powershell
