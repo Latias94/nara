@@ -214,13 +214,10 @@ fn authenticated_udp_replication_uses_only_the_facade() {
         Default::default(),
     )
     .unwrap();
-    let start = Instant::now();
-    let clock = std::iter::from_fn(|| {
-        std::thread::sleep(Duration::from_millis(1));
-        let elapsed = start.elapsed();
-        (elapsed < Duration::from_secs(5))
-            .then(|| Timestamp::from_micros(elapsed.as_micros() as u64))
-    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let clock = (1..)
+        .map(Timestamp::from_millis)
+        .take_while(|_| Instant::now() < deadline);
     let id = client.session_id();
     verify_pose(server, SingleSessionClient::new(client, id), clock);
 }

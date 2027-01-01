@@ -1206,28 +1206,37 @@ fn mcp_inspect_asset_probes_hdr_and_exr_assets() {
 
 #[test]
 fn session_drop_waits_for_cancelled_background_ops_to_finish_cleanup() {
-    let dir = tempfile::tempdir().unwrap();
-    let options = McpOptions::default();
-    let (started_tx, started_rx) = mpsc::channel();
-    let cleaned_up = Arc::new(AtomicBool::new(false));
-    let cleaned_worker = Arc::clone(&cleaned_up);
-
-    {
+    let (cancelled_tx, cancelled_rx) = mpsc::sync_channel(0);
+    let (release_tx, release_rx) = mpsc::channel();
+    let owner = thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let options = McpOptions::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cleaned_worker = Arc::clone(&cleaned_up);
         let session = Session::new(dir.path(), &options, None);
         session.background("cleanup-test", EventChannel::Lifecycle, move |control| {
             started_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !control.stop() {
-                thread::sleep(Duration::from_millis(5));
+                assert!(Instant::now() < deadline, "session did not cancel worker");
+                thread::sleep(Duration::from_millis(2));
             }
-            thread::sleep(Duration::from_millis(25));
+            assert!(control.cancelled.load(Ordering::Acquire));
+            cancelled_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             cleaned_worker.store(true, Ordering::Release);
             ToolOutput::report(&json!({"cleaned": true}), &[])
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!cleaned_up.load(Ordering::Acquire));
-    }
-    // Session::drop must have signalled cancellation AND waited for worker teardown.
-    assert!(cleaned_up.load(Ordering::Acquire));
+        drop(session);
+        assert!(cleaned_up.load(Ordering::Acquire));
+    });
+    cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!owner.is_finished(), "drop returned before worker teardown");
+    release_tx.send(()).unwrap();
+    owner.join().unwrap();
 }
 
 #[test]
@@ -1293,10 +1302,10 @@ fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_
     let base_asset: AssetId = "a1000000-0000-4000-8000-000000000001".parse().unwrap();
 
     let mut transport = ControlTransport::bind(root, root, 42).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_worker = Arc::clone(&stop);
+    let (stop, stopped) = mpsc::channel();
     let worker = thread::spawn(move || {
-        while !stop_worker.load(Ordering::Acquire) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
             for (envelope, reply) in transport.drain() {
                 match envelope.request {
                     EditorControlRequest::QueryPrefabProvenance { query } => {
@@ -1342,7 +1351,12 @@ fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_
                     other => panic!("unexpected IPC request: {other:?}"),
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            // drain() also advances authentication and flushes queued replies.
+            assert!(Instant::now() < deadline, "editor IPC stalled");
+            match stopped.recv_timeout(Duration::from_millis(2)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
     });
 
@@ -1389,7 +1403,7 @@ fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_
         true
     );
 
-    stop.store(true, Ordering::Release);
+    stop.send(()).unwrap();
     worker.join().unwrap();
 }
 

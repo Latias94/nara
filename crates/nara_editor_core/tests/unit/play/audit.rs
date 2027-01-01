@@ -237,7 +237,8 @@ fn stop_and_poll_classify_late_shutdown_ack_disconnect_and_crash_consistently() 
 #[test]
 fn forced_stop_without_a_shutdown_ack_counts_as_requested() {
     let (mut play, path) = launch_ready();
-    fs::write(path.with_file_name(IGNORE_CHANNEL_EOF), []).unwrap();
+    let gate = fs::File::create(path.with_file_name(IGNORE_CHANNEL_EOF)).unwrap();
+    gate.lock().unwrap();
     assert!(!play.stop(|_| {}).unwrap().success());
     assert!(!play.post_play_review().unwrap().ended_unexpectedly);
 }

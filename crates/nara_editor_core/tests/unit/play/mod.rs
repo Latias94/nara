@@ -201,6 +201,8 @@ fn unsaved_3d_edits_survive_snapshot_undo_redo_and_reopen() {
 #[test]
 fn external_play_streams_output_without_waiting_for_a_handshake() {
     let project = tempfile::tempdir().unwrap();
+    let gate = fs::File::create(project.path().join(IGNORE_CHANNEL_EOF)).unwrap();
+    gate.lock().unwrap();
     let process = PlayProcess::launch(
         project.path(),
         &std::env::current_exe().unwrap(),
@@ -538,18 +540,23 @@ fn wait_for_disconnect(play: &mut PlayModeSession) {
     });
 }
 
-fn hold_for_supervisor(timeout: Duration) {
-    // Simulate an unresponsive game. The timer bounds its lifetime if teardown fails.
-    thread::sleep(timeout);
+fn hold_for_supervisor() {
+    // Stay unresponsive until killed. Parent exit also releases the lock on failure.
+    fs::File::open(IGNORE_CHANNEL_EOF).unwrap().lock().unwrap();
 }
 
 #[test]
 #[ignore = "launched as a contained subprocess by the editor Play test"]
 fn external_game_helper() {
+    if !Path::new(IGNORE_CHANNEL_EOF).exists() {
+        // A direct --run-ignored invocation has no supervisor to own the lock.
+        external_play_streams_output_without_waiting_for_a_handshake();
+        return;
+    }
     assert!(io::stdin().lock().lines().next().is_none());
     println!("NARA_EDITOR ready");
     io::stdout().flush().unwrap();
-    hold_for_supervisor(Duration::from_secs(30));
+    hold_for_supervisor();
 }
 
 #[test]
@@ -594,7 +601,7 @@ fn snapshot_game_helper() {
             }
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
                 if Path::new(IGNORE_CHANNEL_EOF).is_file() {
-                    hold_for_supervisor(Duration::from_secs(10));
+                    hold_for_supervisor();
                 }
                 break;
             }

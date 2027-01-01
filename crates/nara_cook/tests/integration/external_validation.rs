@@ -3,13 +3,7 @@ use nara_cook::{
     project::AuthoringSession,
     source::{Cancelled, InspectionMode, inspection_catalog},
 };
-use std::{
-    fs,
-    path::Path,
-    process::Command,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, process::Command, thread, time::Duration};
 
 fn session(root: &Path) -> AuthoringSession {
     let tool = format!("validation_tool{}", std::env::consts::EXE_SUFFIX);
@@ -95,18 +89,27 @@ fn cancelling_one_validation_does_not_stop_a_concurrent_session_peer() {
     };
     thread::scope(|scope| {
         // Both tools must be alive when the first operation observes cancellation.
-        let first = scope.spawn(|| validate(&mut || root.join("second").exists()));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !root.join("first").exists() {
-            assert!(
-                Instant::now() < deadline && !first.is_finished(),
-                "first tool did not start"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+        let release = fs::File::create(root.join("release")).unwrap();
+        release.lock().unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let first = scope.spawn(move || {
+            let mut started = Some(started);
+            validate(&mut || {
+                if root.join("first").exists()
+                    && let Some(signal) = started.take()
+                {
+                    signal.send(()).unwrap();
+                }
+                root.join("second").exists()
+            })
+        });
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first tool did not start");
+        assert!(!first.is_finished());
         let second = scope.spawn(|| validate(&mut || false));
         let cancelled = first.join().unwrap();
-        fs::write(root.join("release"), []).unwrap();
+        drop(release);
         assert!(matches!(cancelled, Err(Cancelled)));
         let report = second.join().unwrap().unwrap();
         assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);

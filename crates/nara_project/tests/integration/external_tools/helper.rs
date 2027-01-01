@@ -3,7 +3,7 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
@@ -62,9 +62,10 @@ fn main() -> io::Result<()> {
             io::stderr().write_all(&vec![b'w'; 128 * 1024])?;
         }
         "mutate_companion" => {
-            // Advance past coarse filesystem timestamp ticks so mtime > exec_started deterministically.
-            std::thread::sleep(Duration::from_millis(35));
-            fs::write(log.join("assets/words.bin"), b"mutated-during-import")?;
+            let mut companion = fs::File::create(log.join("assets/words.bin"))?;
+            companion.write_all(b"mutated-during-import")?;
+            // Cross even a two-second filesystem tick after the importer started.
+            companion.set_modified(SystemTime::now() + Duration::from_secs(3))?;
         }
         "mutate_companion_fast" => {
             // Zero sleep + identical byte length ("initial" -> "changed"): tests pre-spawn digest

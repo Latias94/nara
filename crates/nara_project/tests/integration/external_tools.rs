@@ -859,6 +859,8 @@ fn companion_escape_rejected_and_mid_run_mutation_prevents_nic1_caching() {
     );
     spec.args[1] = "mutate_companion".into();
     manifest(root, &spec);
+    let words = root.join("assets/words.bin");
+    let original_mtime = fs::metadata(&words).unwrap().modified().unwrap();
     let racy = cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();
     assert_eq!((racy.cache_hits, racy.cache_misses), (0, 1));
     assert!(
@@ -867,6 +869,13 @@ fn companion_escape_rejected_and_mid_run_mutation_prevents_nic1_caching() {
     );
 
     // Switching back to clean read-only execution misses (nothing cached from racy run), then hits!
+    // Undo the fixture's future timestamp so the mutated bytes now predate the clean run.
+    fs::File::options()
+        .write(true)
+        .open(words)
+        .unwrap()
+        .set_modified(original_mtime)
+        .unwrap();
     spec.args[1] = "ok".into();
     manifest(root, &spec);
     let clean = cook_project(root, ProjectTrust::Trusted, || false, |_| {}).unwrap();

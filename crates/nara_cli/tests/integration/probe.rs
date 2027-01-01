@@ -122,7 +122,7 @@ fn lock_key(directory: &Path) -> fs::File {
                     "cache key {:?} timed out locking {path:?} after {elapsed:?}",
                     directory.file_name().unwrap()
                 );
-                thread::sleep((TIMEOUT - elapsed).min(Duration::from_millis(25)));
+                thread::sleep((TIMEOUT - elapsed).min(Duration::from_millis(5)));
             }
             Err(error) => panic!("lock {path:?}: {error}"),
         }
@@ -130,6 +130,7 @@ fn lock_key(directory: &Path) -> fs::File {
 }
 
 fn retry_io<T>(from: &Path, to: &Path, mut op: impl FnMut() -> io::Result<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut attempts = 0;
     loop {
         attempts += 1;
@@ -138,9 +139,9 @@ fn retry_io<T>(from: &Path, to: &Path, mut op: impl FnMut() -> io::Result<T>) ->
             Err(error)
                 if cfg!(windows)
                     && matches!(error.raw_os_error(), Some(5 | 32))
-                    && attempts < 10 =>
+                    && Instant::now() < deadline =>
             {
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(5));
             }
             Err(error) => panic!("{from:?} -> {to:?} after {attempts} attempts: {error}"),
         }

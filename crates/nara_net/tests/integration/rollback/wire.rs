@@ -489,20 +489,20 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
         Peer::new(client, 1, config()),
     ];
     let start = Instant::now();
-    let clock = || Timestamp::from_micros(start.elapsed().as_micros() as u64);
-    let pump = |peers: &mut [Peer; 2]| {
+    let mut now = Timestamp(0);
+    let pump = |peers: &mut [Peer; 2], now: &mut Timestamp| {
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "UDP handshake or verification timeout"
         );
-        std::thread::sleep(Duration::from_millis(1));
-        let now = clock();
+        // Use the same 1 ms protocol clock as the simulated link, over real UDP sockets.
+        *now = now.saturating_add_micros(1_000);
         for peer in peers {
-            peer.poll(now);
+            peer.poll(*now);
         }
     };
     while peers.iter().any(|p| p.session_id.is_none()) {
-        pump(&mut peers);
+        pump(&mut peers, &mut now);
     }
     let mut reference = simulation();
     let mut expected = vec![];
@@ -514,7 +514,6 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
             Input::default()
         };
         expected.push(reference_step(&mut reference, frame, &input));
-        let now = clock();
         peers[0].advance(Input::default(), now);
         peers[1].advance(input, now);
         while peers.iter().any(|peer| {
@@ -527,7 +526,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
                         .iter()
                         .any(|(tick, _)| tick.0 == frame - 1)
         }) {
-            pump(&mut peers);
+            pump(&mut peers, &mut now);
         }
         if frame > 0 {
             for peer in &peers {

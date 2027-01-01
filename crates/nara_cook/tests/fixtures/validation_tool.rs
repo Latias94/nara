@@ -1,5 +1,5 @@
 //! Standalone importer used by the validation cancellation tests.
-use std::{env, fs, io, path::PathBuf, thread, time::Duration};
+use std::{env, fs, io, path::PathBuf, thread};
 
 fn main() -> io::Result<()> {
     let root = PathBuf::from(env::args_os().nth(1).unwrap());
@@ -12,9 +12,8 @@ fn main() -> io::Result<()> {
         Err(error) => return Err(error),
     }
     fs::write(root.join("second"), [])?;
-    while !root.join("release").exists() {
-        thread::sleep(Duration::from_millis(5));
-    }
+    // The concurrent test holds this lock until the first tool has been reaped.
+    fs::File::open(root.join("release"))?.lock()?;
     fs::write("out/result.bin", b"ok")?;
     println!(
         "{}",

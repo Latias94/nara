@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nara_asset::{
     AssetAppExt, AssetPlugin, RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
@@ -472,6 +472,21 @@ fn orientation_plane_hydrates_all_boundary_cells_and_can_be_removed() {
     );
 }
 
+fn drive_hydration_until(app: &mut App, target: &str, ready: impl Fn(&World) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if ready(app.world()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hydration stalled waiting for {target}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_and_cleanup() {
     use nara_asset::{AssetEvents, AssetProductRef, AssetServer, AssetStates, Assets};
@@ -634,13 +649,9 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
     }
 
     // Pump ticks until async loader commits mask_v1 and hydration publishes the complete visual tileset.
-    for _ in 0..20 {
-        if app.world().get::<Tilemap>(entity).is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-        app.update_with_delta(Duration::ZERO).unwrap();
-    }
+    drive_hydration_until(&mut app, "mask_v1 publication", |world| {
+        world.get::<Tilemap>(entity).is_some()
+    });
     let world = app.world();
     let map = world.get::<Tilemap>(entity).expect("hydrated tilemap");
     let visual = map.authored_tileset().expect("published visual tileset");
@@ -668,8 +679,29 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
     let mut broken = tileset_v1.clone();
     broken.maps.normal_map = Some(missing_map_id);
     publish_tileset(app.world_mut().unwrap(), ts1_handle, broken);
+    drive_hydration_until(&mut app, "missing normal map rejection", |world| {
+        let request = world
+            .get::<HydratedTilemap>(entity)
+            .unwrap()
+            .candidate
+            .as_ref()
+            .unwrap()
+            .normal_map
+            .as_ref()
+            .unwrap();
+        request.id == missing_map_id
+            && request.attempted
+            && request.handle.is_none_or(|handle| {
+                world
+                    .resource::<AssetStates>()
+                    .state(handle.id())
+                    .is_some_and(|state| {
+                        matches!(state.load_state(), nara_asset::LoadState::Failed { .. })
+                    })
+            })
+    });
+    // The previous publication must survive subsequent updates after rejection.
     for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(5));
         app.update_with_delta(Duration::ZERO).unwrap();
     }
     let map = app.world().get::<Tilemap>(entity).unwrap();
@@ -755,18 +787,12 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
             .maps(),
         tileset_v1.maps
     );
-    for _ in 0..20 {
-        if app
-            .world()
+    drive_hydration_until(&mut app, "tileset_v2 publication", |world| {
+        world
             .get::<Tilemap>(entity)
             .and_then(|m| m.authored_tileset())
             .is_some_and(|v| v.maps() == tileset_v2.maps)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-        app.update_with_delta(Duration::ZERO).unwrap();
-    }
+    });
     let world = app.world();
     let visual = world
         .get::<Tilemap>(entity)

@@ -56,7 +56,8 @@ fn game_child() {
     let mut app = App::new();
     if mode == "slow-step" {
         app.add_systems(CoreStage::FixedUpdate, || {
-            thread::sleep(Duration::from_millis(20))
+            // The 1,024-tick batch must exceed the real 80 ms control deadline while still servicing Stop.
+            thread::sleep(Duration::from_millis(1));
         })
         .unwrap();
     }
