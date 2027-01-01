@@ -122,6 +122,12 @@ pub(super) fn spawn_landscape(
         let tone = (242.0 + 13.0 * patches).round() as u8;
         [tone, tone, tone, 255]
     })?;
+    let cliff = ground_texture(ImageColorSpace::Srgb, |u, v| {
+        let strata = (2.0 * v + 0.6 * u.sin()).sin() * 0.6 + (3.0 * u - v).cos() * 0.4;
+        let grain = (5.0 * u + 4.0 * v).sin() * (6.0 * v - 3.0 * u).cos();
+        let tone = (234.0 + 12.0 * strata + 7.0 * grain).round() as u8;
+        [tone, tone, tone, 255]
+    })?;
     let relief = ground_texture(ImageColorSpace::Linear, |u, v| {
         let grain = 0.5 + 0.5 * (u * 5.0 + v * 3.0).sin() * (u * 2.0 - v * 3.0).cos();
         [
@@ -135,13 +141,14 @@ pub(super) fn spawn_landscape(
         (0xc9ac7d, 2.1, None),
         (0x4f982c, 1.1, Some(meadow.clone())),
         (0x659839, 1.5, Some(meadow)),
-        (0xa38161, 1.9, None),
+        (0xa38161, 1.9, Some(cliff)),
     ]
     .map(|(hex, uv_scale, albedo_texture)| TerrainLayer3d {
         base_color: Color::from_hex(hex),
         albedo_texture,
         ao_roughness_height_texture: Some(relief.clone()),
         uv_scale,
+        triplanar_cliff_weight: 0.0,
         ..Default::default()
     });
     let mut terrain = Terrain3d::new(field.clone()).with_material_set(TerrainMaterialSet3d {

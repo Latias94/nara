@@ -297,6 +297,7 @@ impl OffscreenRunner {
         mut output: RenderFrameOutput,
         elapsed: Duration,
         completion: Result<(), WgpuRenderError>,
+        allow_staged_incomplete: bool,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let index = self.frame_index;
         let context = self.renderer.context();
@@ -387,8 +388,22 @@ impl OffscreenRunner {
         if let Some(fault) = observation.post_operation_fault {
             return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
         }
-        let _primary = validated?;
         let steady = index > self.config.warmup_frames;
+        // Multi-frame staged texture uploads intentionally skip publishing targets while
+        // strips are still in flight across warmup/intermediate frames of `step_frames`.
+        if allow_staged_incomplete
+            && matches!(
+                validated,
+                Err(OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(
+                    _
+                )))
+            )
+            && self.renderer.has_deferred_image_uploads()
+            && !(steady && self.config.assert_zero_steady_allocations)
+        {
+            return Ok(output);
+        }
+        let _primary = validated?;
         if !cfg!(feature = "gpu-resource-stats")
             && steady
             && self.config.assert_zero_steady_allocations

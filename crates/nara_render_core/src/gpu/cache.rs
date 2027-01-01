@@ -96,6 +96,7 @@ pub struct GpuImageCache {
     staging_bytes_per_frame: usize,
     staging_frame: Option<u64>,
     pub(super) has_pending_queue_writes: bool,
+    pub(super) staging_budget_deferred: bool,
     remaining: usize,
     streaming: MipStreamingState,
 }
@@ -162,6 +163,7 @@ impl GpuImageCache {
             staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
             staging_frame: None,
             has_pending_queue_writes: false,
+            staging_budget_deferred: false,
             remaining: 0,
             streaming: MipStreamingState::default(),
         }
@@ -212,6 +214,7 @@ impl GpuImageCache {
         self.arrays.clear();
         self.white = None;
         self.pending.clear();
+        self.staging_budget_deferred = false;
         self.strip = bc::StripDecoder::default();
         self.streaming.blocking_image = None;
         self.streaming.pending_migrations.clear();
@@ -313,6 +316,7 @@ impl GpuImageCache {
         staged.used_at = frame;
         if !self.advance_strips(&mut staged, work)? {
             self.pending.insert(key, staged);
+            self.staging_budget_deferred = true;
             return Err(WgpuRenderError::TargetsBusy);
         }
         self.check_upload_epoch(context)?;
@@ -333,6 +337,7 @@ impl GpuImageCache {
         self.check_staging(cost)?;
         let reservation = self.reserve_image(cost, shrinking_copy)?;
         if self.remaining < cost.minimum_staging_bytes {
+            self.staging_budget_deferred = true;
             return Err(WgpuRenderError::TargetsBusy);
         }
         let mut decoded_prefix = HashMap::new();
@@ -453,6 +458,13 @@ impl GpuImageCache {
                 self.clear();
             }
         })
+    }
+
+    /// Returns whether the most recent frame deferred texture uploads across the
+    /// per-frame staging budget or still holds partially uploaded textures.
+    #[must_use]
+    pub fn has_deferred_uploads(&self) -> bool {
+        self.staging_budget_deferred || !self.pending.is_empty()
     }
 
     fn start_upload_frame(&mut self, frame: u64) {

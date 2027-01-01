@@ -293,10 +293,26 @@ fn add_and_ensure_asset_product_resolve_with_asset_states() {
     assert_eq!(AssetResolver::resolve(&world, Some(&slot)).value, Some(&11));
 
     let rev = world.resource::<Assets<u32>>().slot_revision(handle);
+    world.clear_trackers();
     let same = publish_product_if_missing(&mut world, first, || 99u32).unwrap();
     assert_eq!(same, handle);
     assert_eq!(world.resource::<Assets<u32>>().slot_revision(handle), rev);
+    assert!(!world.is_resource_changed::<AssetServer>());
     assert_eq!(AssetResolver::resolve(&world, Some(&slot)).value, Some(&11));
+
+    // A panic while building the missing value must not leak a product reservation.
+    let panicking =
+        crate::AssetProductRef::primary("0193a100-1111-7000-8000-000000000013".parse().unwrap());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = publish_product_if_missing::<u32>(&mut world, panicking, || panic!("boom"));
+    }));
+    assert!(caught.is_err());
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .get_product_handle::<u32>(panicking)
+            .is_none()
+    );
 
     // A bare store insert without AssetStates is invisible to AssetResolver until published.
     let bare = world

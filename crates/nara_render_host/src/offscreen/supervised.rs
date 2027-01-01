@@ -310,10 +310,13 @@ impl SupervisedOffscreenRunner {
             Err(error) => Err(error),
         };
         let pending = self.pending.take().expect("submission was pending");
-        match self
-            .runner
-            .complete(pending.frame, pending.output, pending.encode_time, complete)
-        {
+        match self.runner.complete(
+            pending.frame,
+            pending.output,
+            pending.encode_time,
+            complete,
+            false,
+        ) {
             Ok(output) => {
                 self.output.fallback.store(false, Ordering::Release);
                 // RPC renderer generations count distinct confirmed bindings in this

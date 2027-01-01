@@ -14,8 +14,6 @@ use std::sync::Arc;
 #[cfg(feature = "render")]
 use std::sync::OnceLock;
 
-#[cfg(feature = "render")]
-use nara_asset::AssetError;
 use nara_asset::{
     AddAssetError, Asset, AssetBatch, AssetEvents, AssetProductRef, AssetServer, AssetStates,
     Assets,
@@ -610,8 +608,6 @@ pub enum TreeSpawnError {
     #[error(transparent)]
     Generation(#[from] TreeGenerationError),
     #[error(transparent)]
-    Assets(#[from] AssetError),
-    #[error(transparent)]
     Publish(#[from] AddAssetError),
     #[error(transparent)]
     WindShader(#[from] MaterialBuildError),
@@ -990,15 +986,17 @@ fn color_vec(color: Color) -> Vec4 {
     Vec4::new(color.r, color.g, color.b, color.a)
 }
 
+type BareProductInsert = Box<dyn FnOnce(&mut World) -> Result<(), AddAssetError>>;
+
 /// Atomically publishes procedural tree products through [`AssetBatch`] when [`AssetStates`]
 /// is installed (all `AssetPlugin` apps), and falls back to direct store insertion in bare
-/// `AssetServer`-only unit-test worlds.
+/// `AssetServer`-only unit-test worlds without replacing `world`'s [`AssetServer`].
 pub(super) struct TreeProductBatch {
-    server: AssetServer,
-    managed: bool,
+    managed_server: Option<AssetServer>,
+    seen: std::collections::HashSet<AssetProductRef>,
     batch: AssetBatch,
     staged: usize,
-    bare_inserts: Vec<Box<dyn FnOnce(&mut World)>>,
+    bare_inserts: Vec<BareProductInsert>,
 }
 
 impl TreeProductBatch {
@@ -1006,9 +1004,10 @@ impl TreeProductBatch {
         let Some(server) = world.get_resource::<AssetServer>() else {
             return Err(AddAssetError::MissingAssetPlugin);
         };
+        let managed = world.contains_resource::<AssetStates>();
         Ok(Self {
-            server: server.clone(),
-            managed: world.contains_resource::<AssetStates>(),
+            managed_server: managed.then(|| server.clone()),
+            seen: std::collections::HashSet::new(),
             batch: AssetBatch::default(),
             staged: 0,
             bare_inserts: Vec::new(),
@@ -1021,9 +1020,12 @@ impl TreeProductBatch {
         product: AssetProductRef,
         make: impl FnOnce() -> T,
     ) -> Result<(), AddAssetError> {
-        self.server.validate_product_type::<T>(product)?;
-        let handle = self.server.reserve_product::<T>(product)?;
-        if self.managed {
+        if let Some(server) = self.managed_server.as_mut() {
+            server.validate_product_type::<T>(product)?;
+            if !self.seen.insert(product) {
+                return Ok(());
+            }
+            let handle = server.reserve_product::<T>(product)?;
             let already_published = world
                 .get_resource::<Assets<T>>()
                 .filter(|assets| assets.get(handle).is_some())
@@ -1040,14 +1042,30 @@ impl TreeProductBatch {
                 self.staged += 1;
             }
         } else {
-            let present = world
-                .get_resource::<Assets<T>>()
-                .is_some_and(|assets| assets.get(handle).is_some());
+            let server = world.resource::<AssetServer>();
+            server.validate_product_type::<T>(product)?;
+            if !self.seen.insert(product) {
+                return Ok(());
+            }
+            let present = server
+                .get_product_handle::<T>(product)
+                .is_some_and(|handle| {
+                    world
+                        .get_resource::<Assets<T>>()
+                        .is_some_and(|assets| assets.get(handle).is_some())
+                });
             if !present {
                 let value = make();
                 self.bare_inserts.push(Box::new(move |world| {
+                    let handle = world
+                        .resource_mut::<AssetServer>()
+                        .reserve_product::<T>(product)?;
                     world.init_resource::<Assets<T>>();
-                    world.resource_mut::<Assets<T>>().insert(handle, value);
+                    let mut assets = world.resource_mut::<Assets<T>>();
+                    if assets.get(handle).is_none() {
+                        assets.insert(handle, value);
+                    }
+                    Ok(())
                 }));
             }
         }
@@ -1055,15 +1073,14 @@ impl TreeProductBatch {
     }
 
     pub(super) fn commit(self, world: &mut World) -> Result<(), AddAssetError> {
-        if self.managed {
+        if self.managed_server.is_some() {
             if self.staged > 0 {
                 world.init_resource::<AssetEvents>();
                 self.batch.commit(world)?;
             }
         } else {
-            world.insert_resource(self.server);
             for apply in self.bare_inserts {
-                apply(world);
+                apply(world)?;
             }
         }
         Ok(())

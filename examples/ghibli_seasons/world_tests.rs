@@ -109,7 +109,7 @@ fn check_valley_terrain(world: &mut World) -> DemoResult<()> {
             max_z: inset,
         })
     );
-    // Check the actual heightfield samples along all four edges, including the corners.
+    // Check all shared 30 m vista grid vertices along all four valley edges, including corners.
     for i in -20..=20 {
         let t = edge * i as f32 / 20.0;
         for (x, z) in [(t, edge), (t, -edge), (edge, t), (-edge, t)] {

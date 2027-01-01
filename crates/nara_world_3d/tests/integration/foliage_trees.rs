@@ -656,6 +656,22 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
         revised.to_lod_groups([0.4, 0.15, 0.0]).unwrap().0.levels[0].mesh,
         bark.levels[0].mesh
     );
+
+    // Bare AssetServer-only world path must preserve pre-existing server-anonymous handles.
+    let mut bare = nara_ecs::World::new();
+    bare.init_resource::<AssetServer>();
+    bare.init_resource::<Assets<u32>>();
+    let anon = bare
+        .resource_mut::<AssetServer>()
+        .reserve_anonymous::<u32>()
+        .unwrap();
+    bare.resource_mut::<Assets<u32>>().insert(anon, 77);
+    tree.register_lod_assets(&mut bare).unwrap();
+    assert_eq!(bare.resource::<Assets<u32>>().get(anon), Some(&77));
+    assert_eq!(
+        bare.resource::<AssetServer>().get_handle::<u32>(anon.id()),
+        Some(anon)
+    );
 }
 
 #[test]

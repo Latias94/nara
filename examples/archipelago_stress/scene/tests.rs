@@ -45,7 +45,18 @@ fn groves_share_wind_records_and_replace_both_parts_at_96_metres() -> DemoResult
         let material = AssetResolver::resolve(world, terminal.material.as_ref())
             .value
             .expect("published impostor material");
-        assert!(material.custom_shader().is_some());
+        let shader = material
+            .custom_shader()
+            .expect("impostor custom shader product");
+        assert!(
+            AssetResolver::resolve(
+                world,
+                Some(&nara::asset::AssetSlot::<Shader3dAsset>::Product(shader))
+            )
+            .value
+            .is_some(),
+            "published impostor shader must resolve under AssetPlugin"
+        );
         assert_eq!(material.textures().count(), 2);
         for texture in material.textures() {
             let image = texture.resolve(world).expect("published impostor atlas");
@@ -111,10 +122,11 @@ fn island_material_and_aerial_perspective_survive_origin_shift() -> DemoResult {
         Vec3::ZERO
     );
     assert_eq!(world.get::<Terrain3d>(island).unwrap().settings, settings);
+    assert_eq!(world.query::<&Fog3d>().iter(world).count(), 0);
     let fog = world.query::<&VolumetricFog3d>().single(world).unwrap();
     assert!(fog.enabled && fog.aerial_perspective.enabled);
     assert_eq!(fog.base_density, 0.0);
-    assert_eq!(fog.max_distance, 280.0);
+    assert_eq!(fog.max_distance, 160.0);
     assert_eq!(fog.grid_dimensions.0, [64, 36, 32]);
     assert_eq!(fog.aerial_perspective.horizon_blend_start, 0.0);
     assert_eq!(fog.aerial_perspective.horizon_blend_end, 0.16);

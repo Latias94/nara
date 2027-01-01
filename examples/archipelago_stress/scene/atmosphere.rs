@@ -218,7 +218,7 @@ pub(super) fn spawn_atmosphere(
     world.spawn(godrays);
     world.spawn(VolumetricFog3d {
         base_density: 0.0,
-        max_distance: 280.0,
+        max_distance: 160.0,
         grid_dimensions: FogGridDimensions(if cfg!(target_arch = "wasm32") {
             [48, 28, 24]
         } else {
@@ -313,12 +313,6 @@ pub(super) fn spawn_atmosphere(
                 low_light_bias_ev: -2.6,
                 low_percentile: 0.16,
                 high_percentile: 0.87,
-                ..Default::default()
-            },
-            Fog3d {
-                mode: FogMode3d::Exponential { density: 0.00115 },
-                height_falloff: 0.038,
-                sun_scattering: Color::rgb(0.016, 0.010, 0.007),
                 ..Default::default()
             },
             if cfg!(target_arch = "wasm32") {

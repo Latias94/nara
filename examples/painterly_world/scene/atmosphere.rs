@@ -78,16 +78,9 @@ pub(super) fn spawn_atmosphere(
         Name::new("Valley atmosphere"),
         cycle,
         sky,
-        Fog3d {
-            mode: FogMode3d::Exponential { density: 0.0036 },
-            base_height: 1.5,
-            height_falloff: 0.23,
-            sun_scattering: Color::rgb(0.055, 0.032, 0.014),
-            ..Default::default()
-        },
         VolumetricFog3d {
             base_density: 0.0,
-            max_distance: 220.0,
+            max_distance: 68.0,
             grid_dimensions: FogGridDimensions(if cfg!(target_arch = "wasm32") {
                 [48, 28, 24]
             } else {

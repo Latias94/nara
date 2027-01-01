@@ -168,6 +168,13 @@ impl Renderer {
         self.resources.images.mip_residency_stats()
     }
 
+    /// Returns whether the most recent frame deferred texture uploads across the
+    /// per-frame staging budget or still holds partially uploaded textures.
+    #[must_use]
+    pub fn has_deferred_image_uploads(&self) -> bool {
+        self.resources.images.has_deferred_uploads()
+    }
+
     /// Submits an explicit mip residency demand to be applied on the next submission's pre-consumer
     /// migration step.
     pub fn submit_mip_demand(&mut self, demand: crate::gpu::ImageMipDemand) {

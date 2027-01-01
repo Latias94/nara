@@ -652,7 +652,8 @@ fn image_only_records_loss_without_window_or_lifecycle() {
                 frame,
                 output,
                 std::time::Duration::ZERO,
-                Err(WgpuRenderError::DeviceLost)
+                Err(WgpuRenderError::DeviceLost),
+                false,
             )
             .is_err()
     );
