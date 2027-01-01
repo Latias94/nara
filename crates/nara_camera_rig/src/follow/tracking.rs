@@ -57,6 +57,7 @@ pub(crate) fn ensure_rig_state(
 }
 
 pub(crate) fn rebase_tracking(
+    mut roots: SpatialRoots,
     mut tracking: Query<(Entity, &mut CameraTracking), nara_ecs::Allow<nara_ecs::Disabled>>,
     event: Res<WorldOriginRebaseEvent>,
     poses: Res<WorldOriginRebasePoses3d>,
@@ -68,7 +69,9 @@ pub(crate) fn rebase_tracking(
     };
     for (entity, mut state) in &mut tracking {
         if let Some(current) = &mut state.0 {
-            current.anchor = translate(entity, current.anchor);
+            if !roots.is_exempt(entity) {
+                current.anchor = translate(entity, current.anchor);
+            }
             current.center = current
                 .center_origin
                 .rebase_point(current.center.extend(0.0), &poses, -event.delta)

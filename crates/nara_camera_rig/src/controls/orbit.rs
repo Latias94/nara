@@ -92,7 +92,9 @@ impl OrbitCameraState3d {
     ) -> Option<OrbitShot> {
         let min = settings.min_distance;
         let max = settings.max_distance;
-        if !(min.is_finite()
+        if !(seconds.is_finite()
+            && seconds >= 0.
+            && min.is_finite()
             && max.is_finite()
             && 0.0 < min
             && min <= max
@@ -101,9 +103,9 @@ impl OrbitCameraState3d {
             && settings.pitch.is_finite()
             && settings.focus.is_finite()
             && settings.pitch_limit.is_finite()
-            && settings.zoom_damping.is_finite()
-            && settings.orbit_damping.is_finite()
-            && settings.pan_damping.is_finite())
+            && !settings.zoom_damping.is_nan()
+            && !settings.orbit_damping.is_nan()
+            && !settings.pan_damping.is_nan())
         {
             return None;
         }

@@ -86,7 +86,9 @@ pub(super) fn validate_camera_override(
             if eye == target {
                 return Err("--camera-3d eye and target must be different".into());
             }
-            if (target - eye).try_normalize().is_none() {
+            let delta = target - eye;
+            let separation = delta.length_squared();
+            if !separation.is_finite() || separation <= 1.0e-12 || delta.try_normalize().is_none() {
                 return Err("--camera-3d requires a representable view direction".into());
             }
             if !(1.0..=170.0).contains(&fov_deg) {

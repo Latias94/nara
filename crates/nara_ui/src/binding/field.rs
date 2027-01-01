@@ -8,10 +8,12 @@ use super::{UiBindable, UiValue};
 pub trait UiField {
     /// An empty child denotes a leaf only when there was no separator.
     fn split_path(path: &str) -> Option<(&str, &str)> {
-        if path
-            .split('.')
-            .any(|segment| segment.is_empty() || segment.chars().any(char::is_whitespace))
-        {
+        if path.split('.').any(|segment| {
+            segment.is_empty()
+                || segment
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+        }) {
             return None;
         }
         Some(path.split_once('.').unwrap_or((path, "")))

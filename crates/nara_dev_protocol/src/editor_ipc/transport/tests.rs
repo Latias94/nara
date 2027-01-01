@@ -350,6 +350,17 @@ fn client_reuses_connection_and_reply_port_echoes_id() {
             for (envelope, port) in server.drain() {
                 assert_eq!(envelope.request, EditorControlRequest::Ping);
                 seen.push(envelope.request_id);
+                let peer = server.peers.front_mut().unwrap();
+                let later = Instant::now() + FRAME_TIMEOUT;
+                peer.advance(&server.publication.info, true, later).unwrap();
+                assert!(matches!(peer.phase, PeerPhase::AwaitReply(_)));
+                assert!(peer.deadline > later);
+                assert!(
+                    peer.advance(&server.publication.info, true, peer.deadline)
+                        .map(drop)
+                        .unwrap_err()
+                        .is_timeout()
+                );
                 port.send(EditorControlResponse::Pong {
                     boot_epoch: server.record().boot_epoch,
                     protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
@@ -869,5 +880,19 @@ fn partial_request_expires_on_idle_or_total_deadline() {
         trickle
             .advance(&mut PartialNonblocking(&[b' '; 1]), true, now)
             .is_err()
+    );
+}
+
+#[test]
+fn explicit_epoch_survives_clean_shutdown() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    drop(bind(root, 5));
+    assert_eq!(
+        ControlTransport::bind_next(root, root)
+            .unwrap()
+            .record()
+            .boot_epoch,
+        6
     );
 }

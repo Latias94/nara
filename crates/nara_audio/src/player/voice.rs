@@ -117,7 +117,7 @@ impl AudioPlayback {
     pub(super) fn prepare(
         &mut self,
         player: &AudioPlayer,
-        settings: impl FnOnce(&AudioMixer) -> Result<VoiceSettings, AudioError>,
+        settings: impl FnOnce(&AudioMixer, bool) -> Result<VoiceSettings, AudioError>,
         clips: &Assets<AudioClip>,
         states: Option<&AssetStates>,
         mixer: &AudioMixer,
@@ -183,8 +183,10 @@ impl AudioPlayback {
                 return Some(PlaybackEnd::Natural);
             }
         }
+        let mut started = false;
         if let Some(track) = &mut self.transport {
-            let paused = self.state == PlaybackState::Paused
+            let paused = matches!(command, Some(PlaybackCommand::Pause))
+                || self.state == PlaybackState::Paused
                 || self.clock_paused
                 || (player.clock_mode == AudioClockMode::Realtime
                     && mixer.bus_paused(&track.bus).unwrap_or(false));
@@ -216,6 +218,7 @@ impl AudioPlayback {
             self.generation = self.generation.wrapping_add(1);
             self.transport = Some(Transport::new(clip, player));
             self.state = PlaybackState::Playing;
+            started = true;
         } else {
             return None;
         }
@@ -224,7 +227,7 @@ impl AudioPlayback {
             Some(PlaybackCommand::Resume) => PlaybackState::Playing,
             _ => self.state,
         };
-        let mut settings = match settings(mixer) {
+        let mut settings = match settings(mixer, started) {
             Ok(settings) => settings,
             Err(error) => {
                 self.fail(error);

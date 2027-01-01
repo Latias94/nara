@@ -152,26 +152,34 @@ impl Kernel {
         }
     }
 
-    fn ingest(&mut self) {
+    fn reload_shared_state(&mut self) {
         // Context replacement preserves active voices and queued PCM. Commands still
         // addressed to the retired sink fail the ordinary stamp check.
         self.epoch = self.shared.output_epoch();
         self.plan = self.shared.plan.load(Ordering::Acquire);
+    }
+
+    fn accepts_format(&self, command: &Command) -> bool {
+        // Static sounds and prepared stream readers resample using dt. Raw
+        // output-rate PCM and frame-addressed commands require a matching format.
+        let portable = command.immediate
+            && matches!(
+                command.op,
+                Op::Start(Resource {
+                    source: Source::Sound(_),
+                    ..
+                })
+            );
+        command.stamp.format_revision == self.revision || portable
+    }
+
+    fn ingest(&mut self) {
+        self.reload_shared_state();
         for _ in 0..COMMANDS_PER_BLOCK {
             let Ok(mut command) = self.commands.pop() else {
                 break;
             };
-            // Static sounds and prepared stream readers resample using dt. Raw
-            // output-rate PCM and frame-addressed commands require a matching format.
-            let portable = command.immediate
-                && matches!(
-                    command.op,
-                    Op::Start(Resource {
-                        source: Source::Sound(_),
-                        ..
-                    })
-                );
-            if command.stamp.format_revision != self.revision && !portable {
+            if !self.accepts_format(&command) {
                 self.reject(command);
                 continue;
             } else if command.immediate {
@@ -486,12 +494,17 @@ impl Effect for AudioRenderEffect {
         // A simulation-only reconciliation can replace hundreds of voices without
         // output. Adopt only immediate routes, never advance timed events or DSP.
         if kernel.shared.maintenance.swap(false, Ordering::Acquire) {
+            kernel.reload_shared_state();
             for _ in 0..COMMANDS_PER_BLOCK {
                 if !kernel.commands.peek().is_ok_and(|c| c.immediate) {
                     break;
                 }
                 if let Ok(command) = kernel.commands.pop() {
-                    kernel.execute(command);
+                    if kernel.accepts_format(&command) {
+                        kernel.execute(command);
+                    } else {
+                        kernel.reject(command);
+                    }
                 }
             }
             kernel.maintain(false);

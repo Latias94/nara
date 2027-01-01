@@ -201,12 +201,12 @@ fn endpoints_reject_invalid_bootstraps_and_frame_lengths() {
         matches!(DevChannelClient::connect(not_loopback, &[][..]), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
     );
     assert_eq!(
-        read_token(&[b'a'; 64][..]).unwrap_err().kind(),
+        read_token(&[b'a'; 64][..]).err().unwrap().kind(),
         io::ErrorKind::UnexpectedEof
     );
     let oversized_token = [b'a'; TOKEN_LINE_BYTES + 1];
     assert_eq!(
-        read_token(oversized_token.as_slice()).unwrap_err().kind(),
+        read_token(oversized_token.as_slice()).err().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
     for line_ending in ["\n", "\r\n"] {
@@ -219,7 +219,10 @@ fn endpoints_reject_invalid_bootstraps_and_frame_lengths() {
         let read_with_open_pipe = finished.recv_timeout(TEST_TIMEOUT);
         drop(write);
         worker.join().unwrap();
-        assert_eq!(read_with_open_pipe.unwrap().unwrap(), [0xab; TOKEN_BYTES]);
+        assert_eq!(
+            read_with_open_pipe.unwrap().unwrap().as_slice(),
+            &[0xab; TOKEN_BYTES]
+        );
     }
 
     let mut frame =
@@ -639,4 +642,36 @@ fn reader_panic_closes_link_and_publishes_broken_pipe() {
         client.try_recv().unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
+}
+
+#[test]
+fn uncredited_events_cannot_exhaust_request_slots() {
+    for topic in [TOPIC_BRIDGE, DETAIL_TOPIC, TOPIC_SESSION_RPC] {
+        let event = DevChannelFrame::event(topic, DevFrameEncoding::Binary, vec![]);
+        assert!(Lane::for_frame(&event) == Lane::Data);
+        let request = DevChannelFrame::request(topic, DevFrameEncoding::Binary, vec![]);
+        assert!(Lane::for_frame(&request) == Lane::Rpc);
+        let reply = DevChannelFrame::ack(1, topic, DevFrameEncoding::Json, vec![]);
+        assert!(Lane::for_frame(&reply) == Lane::Reply);
+    }
+}
+
+#[test]
+fn overflowing_events_leave_the_next_request_deliverable() {
+    let (client, mut peer) = connected_endpoint();
+    for sequence in 1..=64 {
+        let topic = if sequence % 2 == 0 {
+            DETAIL_TOPIC
+        } else {
+            TOPIC_BRIDGE
+        };
+        let mut event = DevChannelFrame::event(topic, DevFrameEncoding::Binary, vec![]);
+        event.sequence = sequence;
+        event.write(&mut peer).unwrap();
+    }
+    let mut request = DevChannelFrame::request(DETAIL_TOPIC, DevFrameEncoding::Binary, vec![]);
+    request.sequence = 65;
+    request.write(&mut peer).unwrap();
+    assert_eq!(wait_for_frame(|| client.try_recv_rpc()), request);
+    assert!(client.lane_drops().data_frames > 0);
 }

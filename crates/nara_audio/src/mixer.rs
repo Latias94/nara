@@ -393,7 +393,7 @@ pub struct AudioMixer {
     // Only the voice holds PCM. Control observes its retirement without pinning frames.
     static_pcm: Vec<(VoiceActivity, (usize, u64))>,
     pub(super) bgm: Option<crate::StreamPlayback>,
-    pub(super) preparing_bgm: Option<std::sync::Mutex<crate::stream::PreparingBgm>>,
+    pub(super) preparing_bgm: Option<crate::sync_cell::SyncCell<crate::stream::PreparingBgm>>,
     pub(super) bgm_error: Option<AudioError>,
     device_error: Option<String>,
     dsp_error: Option<String>,

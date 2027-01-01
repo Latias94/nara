@@ -293,19 +293,14 @@ impl FixedCheckpoint for AudioPlayer {
             for e in touched {
                 if let Ok(mut row) = world.get_entity_mut(e) {
                     let input = saved.get(&e).unwrap_or(&absent);
-                    if !fixed.contains(&e)
-                        && !extra.contains(&e)
-                        && (probes.contains(&e) || row.contains::<AudioOcclusion3d>())
-                    {
+                    let tracked =
+                        fixed.binary_search(&e).is_ok() || extra.binary_search(&e).is_ok();
+                    if !tracked && (probes.contains(&e) || row.contains::<AudioOcclusion3d>()) {
                         restore(&mut row, phase, &input.probe);
                         restore(&mut row, phase, &input.occlusion);
                         restore(&mut row, phase, &input.spatial3);
                     }
-                    input.restore(
-                        &mut row,
-                        phase,
-                        fixed.binary_search(&e).is_ok() || extra.binary_search(&e).is_ok(),
-                    );
+                    input.restore(&mut row, phase, tracked);
                 }
             }
             Ok(())

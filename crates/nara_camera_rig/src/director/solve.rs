@@ -40,12 +40,14 @@ pub(crate) fn rebase_brains(
     poses: Res<WorldOriginRebasePoses3d>,
 ) {
     for (camera, mut brain) in &mut brains {
+        let endpoint = brain.state.endpoint.map(|pose| pose.translation.into());
         let state = brain.blend_state_mut();
         state.end_manual_transition();
-        state.rebase_shots(
+        let shifted = state.rebase_shots(
             EntityOrigin::new(camera, &mut roots),
             &poses,
             -event.delta,
+            endpoint,
             |mut shot, translate| {
                 match &mut shot.pose {
                     ShotPose::Pbr(p) => p.translation = translate(p.translation.into()).into(),
@@ -56,6 +58,9 @@ pub(crate) fn rebase_brains(
                 shot
             },
         );
+        if let Some((pose, position)) = brain.state.endpoint.as_mut().zip(shifted) {
+            pose.translation = position.into();
+        }
     }
 }
 

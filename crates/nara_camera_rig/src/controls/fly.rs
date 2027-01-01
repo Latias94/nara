@@ -3,7 +3,7 @@ use nara_ecs::Component;
 use nara_reflect::Schema;
 #[cfg(feature = "runtime")]
 use {
-    super::runtime::{clamp_pitch, damping_weight, view_rotation},
+    super::runtime::{clamp_pitch, view_rotation},
     crate::input::{CameraInput, CameraInputTarget, RoutedInput},
     nara_core::Vec2,
     nara_scene::spatial::Transform,
@@ -235,7 +235,7 @@ impl FlyCamera3d {
         }
 
         let mut rotation = pose.orientation();
-        let look_damping = if self.look_damping.is_finite() && self.look_damping > 0.0 {
+        let look_damping = if self.look_damping > 0.0 {
             self.look_damping
         } else {
             0.0
@@ -259,7 +259,7 @@ impl FlyCamera3d {
                 self.target_angles = Some((target_yaw, target_pitch));
             }
             if look_damping > 0.0 {
-                let alpha = damping_weight(look_damping, delta_seconds);
+                let alpha = crate::exp_decay_weight(look_damping, delta_seconds);
                 let yaw_diff = (target_yaw - current_yaw + PI).rem_euclid(TAU) - PI;
                 current_yaw = (current_yaw + yaw_diff * alpha) % TAU;
                 current_pitch = clamp_pitch(
@@ -288,7 +288,7 @@ impl FlyCamera3d {
         } else {
             Vec3::ZERO
         };
-        let damping = if self.move_damping.is_finite() && self.move_damping > 0.0 {
+        let damping = if self.move_damping > 0.0 {
             self.move_damping
         } else {
             0.0

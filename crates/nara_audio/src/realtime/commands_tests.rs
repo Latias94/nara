@@ -309,3 +309,21 @@ fn invalidated_far_future_events_release_all_credits_without_waiting_for_their_t
     assert_eq!(control.remaining_credits(), 512);
     assert!(!control.fatal());
 }
+
+#[test]
+fn maintenance_adopts_the_new_epoch_and_rejects_old_rate_pcm() {
+    let (mut backend, mut control) = setup(MasteringProfile::Measurement);
+    control.publish_plan();
+    control
+        .epoch_counter()
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+    control.replace_pcm(0, pcm(0.5)).unwrap();
+    let renderer = backend.backend_mut().0.as_mut().unwrap();
+    renderer.on_change_sample_rate(44_100);
+    control.replace_pcm(1, pcm(0.25)).unwrap();
+    control.request_maintenance();
+    renderer.on_start_processing();
+    assert_eq!(control.stale_commands(), 1);
+    assert_eq!(control.reclaim(), 1);
+    assert_eq!(render(&mut backend, 4), [0.25; 4]);
+}

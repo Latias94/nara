@@ -105,23 +105,37 @@ impl GpuEpochs {
         }
         self.live.insert(key)
     }
-    /// Close one device, or all devices of a completed session.
+    /// Retire a single live device, including the largest possible device ID.
     pub fn retire(&mut self, key: Epoch) {
-        if self.retired(key) || (key.1 != u64::MAX && !self.live.contains(&key)) {
+        if self.live.remove(&key) {
+            self.close_interval(key, key);
+        }
+    }
+    /// Sessions can close even before their first submission.
+    pub fn retire_session(&mut self, session: u64) {
+        let start = (session, 0);
+        let end = (session, u64::MAX);
+        if self
+            .first_interval
+            .is_some_and(|(a, b)| a <= start && b >= end)
+            || self
+                .retired
+                .range(..=start)
+                .next_back()
+                .is_some_and(|(_, &b)| b >= end)
+        {
             return;
         }
-        // MAX is an explicit session close, even before its first submission.
-        if let Some((start, end)) = self.first_interval.take() {
-            self.retired.insert(start, end);
+        self.live.retain(|k| k.0 != session);
+        self.close_interval(start, end);
+    }
+    fn close_interval(&mut self, mut start: Epoch, mut end: Epoch) {
+        if let Some((a, b)) = self.first_interval.take() {
+            self.retired.insert(a, b);
         }
-        if key.1 == u64::MAX {
-            self.live.retain(|k| k.0 != key.0);
-            self.retired.retain(|k, _| k.0 != key.0);
-        } else if !self.live.remove(&key) {
-            return;
+        if start != end {
+            self.retired.retain(|k, _| k.0 != start.0);
         }
-        let mut start = if key.1 == u64::MAX { (key.0, 0) } else { key };
-        let mut end = key;
         if let Some((&a, &b)) = self.retired.range(..start).next_back()
             && ((b.0 == start.0 && b.1.checked_add(1) == Some(start.1))
                 || (start.1 == 0
@@ -248,11 +262,15 @@ impl SubmissionCorrelator {
         Some(frame)
     }
     pub fn retire_session(&mut self, session: u64) {
-        self.expire_epoch(session, u64::MAX);
+        self.epochs.retire_session(session);
+        self.expire_retired();
     }
     /// Retire only the specified device. Other live devices remain independent.
     pub fn expire_epoch(&mut self, session: u64, epoch: u64) {
         self.epochs.retire((session, epoch));
+        self.expire_retired();
+    }
+    fn expire_retired(&mut self) {
         self.registered
             .retain(|&stream, _| !self.epochs.retired(stream));
         let mut keys: Vec<_> = self
@@ -351,7 +369,7 @@ fn retirement_preserves_holes_and_complete_session_closure() {
     epochs.retire((1, 7));
     assert!(epochs.admit((1, 6), 4));
     epochs.retire((1, 6));
-    epochs.retire((1, u64::MAX));
+    epochs.retire_session(1);
     assert!(!epochs.admit((1, 8), 4));
     assert!(epochs.admit((2, 1), 4));
     assert!(epochs.admit((0, 7), 4));
@@ -363,7 +381,7 @@ fn empty_session_closure_is_permanent_but_device_gaps_remain_open() {
     epochs.retire((3, 7));
     assert!(epochs.admit((3, 7), 4));
     for session in 4..4096 {
-        epochs.retire((session, u64::MAX));
+        epochs.retire_session(session);
     }
     assert!(!epochs.admit((4, 1), 4));
     assert!(!epochs.admit((4095, 9), 4));

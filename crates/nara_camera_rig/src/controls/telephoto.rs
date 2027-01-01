@@ -165,7 +165,7 @@ impl TelephotoState {
             let d = basis.conjugate() * (goal - pivot);
             let half = (rig.deadzone * 0.5).extend(0.).as_dvec3();
             let weight = if rig.smooth_time > 0. {
-                -(-f64::from(seconds) / f64::from(rig.smooth_time)).exp_m1()
+                f64::from(crate::exp_decay_weight(rig.smooth_time.recip(), seconds))
             } else {
                 1.
             };

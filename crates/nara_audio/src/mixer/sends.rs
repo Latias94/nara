@@ -118,6 +118,8 @@ impl ReverbSendConfig {
     }
 }
 
+pub(super) struct SendPlan(BTreeMap<AudioSendId, usize>);
+
 pub(super) struct SendPool {
     slots: Vec<SendSlot>,
     names: BTreeMap<AudioSendId, usize>,
@@ -231,8 +233,57 @@ impl SendPool {
             .collect()
     }
 
-    pub(super) fn names(&self) -> impl Iterator<Item = &AudioSendId> {
-        self.names.keys()
+    /// Reserve surviving names first. Removed returns can lend their slots
+    /// to new names, but their revisions change only at commit.
+    pub(super) fn plan(&self, defs: &[crate::ReverbSendDef]) -> Result<SendPlan, AudioError> {
+        if defs.len() > self.capacity() || (!defs.is_empty() && self.routing.is_none()) {
+            return Err(AudioError::SendTrackCapacity);
+        }
+        let mut names = self.names.clone();
+        names.retain(|id, _| defs.iter().any(|d| d.name == id.as_str()));
+        for def in defs {
+            def.config.validate()?;
+            if !names.contains_key(def.name.as_str()) {
+                let slot = (0..self.capacity())
+                    .find(|i| !names.values().any(|v| v == i))
+                    .ok_or(AudioError::SendTrackCapacity)?;
+                names.insert(AudioSendId::new(def.name.clone()), slot);
+            }
+        }
+        Ok(SendPlan(names))
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        plan: SendPlan,
+        source: &crate::AudioMixSource,
+        buses: &mut BTreeMap<AudioBusId, super::AudioBus>,
+        format: DspFormat,
+    ) {
+        let old = std::mem::replace(&mut self.names, plan.0);
+        for (id, index) in old {
+            if !self.names.contains_key(&id) {
+                let revision = self.clear_slot(index, format);
+                for bus in buses.values_mut() {
+                    if let Some(routes) = &mut bus.send_routes {
+                        routes.set(index, revision, 0., tween(Duration::ZERO));
+                    }
+                }
+            }
+        }
+        for send in &source.reverb_sends {
+            let index = self.names[send.name.as_str()];
+            let revision = self.configure_slot(index, send.config, format);
+            for bus in &source.buses {
+                let level = bus.send_levels.get(&send.name).copied().unwrap_or_default();
+                if let Some(routes) = buses
+                    .get_mut(bus.name.as_str())
+                    .and_then(|b| b.send_routes.as_mut())
+                {
+                    routes.set(index, revision, level, tween(Duration::ZERO));
+                }
+            }
+        }
     }
 
     pub(super) fn replacement_bytes(
@@ -257,7 +308,9 @@ impl SendPool {
         config: ReverbSendConfig,
         format: DspFormat,
     ) -> Result<(), AudioError> {
-        let routing = self.routing.as_ref().ok_or(AudioError::SendTrackCapacity)?;
+        if self.routing.is_none() {
+            return Err(AudioError::SendTrackCapacity);
+        }
         let index = if let Some(&index) = self.names.get(&id) {
             index
         } else {
@@ -265,16 +318,23 @@ impl SendPool {
                 .find(|index| !self.names.values().any(|assigned| assigned == index))
                 .ok_or(AudioError::SendTrackCapacity)?
         };
+        self.configure_slot(index, config, format);
+        self.names.insert(id, index);
+        Ok(())
+    }
+
+    fn configure_slot(&mut self, index: usize, config: ReverbSendConfig, format: DspFormat) -> u64 {
         let slot = &mut self.slots[index];
         let (configs, start) = send_chain(config);
         let revision = slot.revision.load(Ordering::Relaxed);
         slot.effects.configure(&configs[start..], format, || {
-            send_input(routing, index, revision)
+            self.routing
+                .as_ref()
+                .and_then(|routing| send_input(routing, index, revision))
         });
         slot.config = config;
         slot.gain.store(config.gain.to_bits(), Ordering::Release);
-        self.names.insert(id, index);
-        Ok(())
+        revision
     }
 
     pub(super) fn remove(
@@ -286,13 +346,17 @@ impl SendPool {
             .names
             .remove(id)
             .ok_or_else(|| AudioError::UnknownSend(id.clone()))?;
+        Ok((index, self.clear_slot(index, format)))
+    }
+
+    fn clear_slot(&mut self, index: usize, format: DspFormat) -> u64 {
         let slot = &mut self.slots[index];
         // A new revision invalidates every level targeting the old name, including fades,
         // and prevents the old return from running before the renderer adopts its replacement.
         let revision = slot.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         slot.effects.configure(&[], format, || None);
         slot.gain.store(0, Ordering::Release);
-        Ok((index, revision))
+        revision
     }
 
     pub(super) fn route(&self, id: &AudioSendId) -> Result<(usize, u64), AudioError> {

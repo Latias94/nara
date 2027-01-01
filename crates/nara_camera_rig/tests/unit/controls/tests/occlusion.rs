@@ -106,6 +106,10 @@ fn paused_recovery_cannot_keep_invalid_occluders_or_inactive_cameras() {
     let hits = table(&app).camera_fades(camera).unwrap();
     assert_eq!(hits.len(), 2);
     assert!((hits[&wall] - 0.92).abs() < 1e-5);
+    for _ in 0..2 {
+        app.world_mut().unwrap().run_schedule(CoreStage::Extract);
+        assert!((table(&app).camera_fades(camera).unwrap()[&wall] - 0.92).abs() < 1e-5);
+    }
     app.world_mut().unwrap().despawn(tree);
     app.update_with_delta(Duration::ZERO).unwrap();
     let hits = table(&app).camera_fades(camera).unwrap();
@@ -154,7 +158,10 @@ fn rapier_ray_and_swept_sphere_collect_every_pillar_on_the_segment() {
             Camera::pbr_3d(),
             Transform::from_xyz(0.0, 0.9, 8.0),
             Collider3d::Sphere { radius: 0.1 },
-            settings.with_probe_radius(0.0),
+            CameraOcclusionFade3d {
+                probe_radius: f32::INFINITY,
+                ..settings
+            },
             CameraOcclusionTarget3d::new(target),
         ))
         .id();

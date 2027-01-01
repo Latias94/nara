@@ -241,11 +241,11 @@ impl CameraShakeNoise {
 
 fn lattice(phase: f64) -> (u32, f64) {
     let phase = if phase.is_finite() { phase } else { 0.0 };
-    let phase = phase.rem_euclid(4_294_967_296.0);
-    let t = phase.fract();
+    let cell = phase.floor();
+    let t = phase - cell;
     // Quintic interpolation keeps the first and second derivatives continuous.
     (
-        phase.floor() as u32,
+        (cell % 4_294_967_296.0) as i64 as u32,
         t * t * t * (t * (t * 6.0 - 15.0) + 10.0),
     )
 }
@@ -269,4 +269,11 @@ mod tests {
             assert_ne!(noise.sample_3d(near), sample);
         }
     }
+}
+
+#[test]
+fn negative_epsilon_joins_the_zero_lattice_point() {
+    let noise = CameraShakeNoise(17);
+    assert_eq!(noise.sample_1d(-1e-17), noise.sample_1d(0.));
+    assert_eq!(noise.sample_1d(-0.25), noise.sample_1d(4_294_967_295.75));
 }

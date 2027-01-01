@@ -280,7 +280,7 @@ impl Peer {
                 if let Some(envelope) = reader.advance(&mut self.stream, may_dispatch, now)? {
                     let (sender, receiver) = mpsc::sync_channel(1);
                     self.phase = PeerPhase::AwaitReply(receiver);
-                    self.deadline = now + FRAME_TIMEOUT;
+                    self.deadline = now + REQUEST_TIMEOUT;
                     let port = ReplyPort {
                         request_id: envelope.request_id,
                         sender,

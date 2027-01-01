@@ -21,17 +21,15 @@ pub(crate) fn remaining_io_time(deadline: Instant) -> io::Result<Duration> {
 /// Overwrites every byte in `bytes` with zero using volatile stores and a compiler fence.
 pub fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes {
-        // SAFETY: `byte` is a valid, aligned, exclusively borrowed element of `bytes`.
+        // SAFETY: `byte` is a valid, uniquely borrowed, aligned pointer to a live `u8`.
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Overwrites every byte of `secret` with ASCII NUL, preserving UTF-8 validity before drop.
-pub fn zeroize_str(secret: &mut str) {
-    // SAFETY: Overwriting every byte with 0x00 keeps the string valid UTF-8.
-    let bytes = unsafe { secret.as_bytes_mut() };
-    zeroize_bytes(bytes);
+/// Take ownership of the allocation so even spare capacity can be wiped safely.
+pub fn zeroize_str(secret: &mut String) {
+    drop(ZeroizingBytes::new(std::mem::take(secret).into_bytes()));
 }
 
 /// Owned byte buffer whose contents are zeroized on drop.
@@ -77,6 +75,7 @@ impl AsRef<[u8]> for ZeroizingBytes {
 
 impl Drop for ZeroizingBytes {
     fn drop(&mut self) {
+        self.0.resize(self.0.capacity(), 0);
         zeroize_bytes(&mut self.0);
     }
 }
@@ -139,4 +138,16 @@ pub const fn decode_hex_nibble(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+#[test]
+fn clearing_owned_text_consumes_the_allocation() {
+    let mut secret = String::with_capacity(64);
+    secret.push_str("sample-λ");
+    zeroize_str(&mut secret);
+    assert!(secret.is_empty());
+    assert_eq!(secret.capacity(), 0);
+    let mut bytes = [42; 32];
+    zeroize_bytes(&mut bytes);
+    assert_eq!(bytes, [0; 32]);
 }

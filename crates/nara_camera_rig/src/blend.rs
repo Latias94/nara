@@ -193,8 +193,9 @@ impl<T: Copy> CameraBlendState<T> {
         fallback: EntityOrigin,
         poses: &WorldOriginRebasePoses3d,
         shift: Vec3,
+        endpoint: Option<Vec3>,
         mut translate: impl FnMut(T, &dyn Fn(Vec3) -> Vec3) -> T,
-    ) {
+    ) -> Option<Vec3> {
         let to = self
             .shot_origin
             .as_mut()
@@ -231,6 +232,7 @@ impl<T: Copy> CameraBlendState<T> {
                 .current
                 .map(|shot| translate(shot, &|point| to.translate(point, poses, shift)));
         }
+        endpoint.map(|point| to.translate(point, poses, shift))
     }
 
     pub(crate) fn constrain(&mut self, apply: impl FnOnce(T) -> T) {

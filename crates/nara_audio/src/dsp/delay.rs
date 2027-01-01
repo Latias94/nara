@@ -29,6 +29,14 @@ impl DelayTap {
         }
     }
 
+    pub(super) fn longest_active_delay(&self) -> usize {
+        if self.remaining == 0 {
+            self.current
+        } else {
+            self.current.max(self.previous)
+        }
+    }
+
     pub(super) fn read(&mut self, target: Option<usize>, sample: impl Fn(usize) -> Frame) -> Frame {
         if let Some(target) = target
             && self.remaining == 0
@@ -131,6 +139,9 @@ impl EffectBuilder for RingDelayBuilder {
 
 impl RingDelay {
     fn update_delay_frames(&mut self) {
+        if self.buffer.is_empty() {
+            return;
+        }
         self.delay_frames = ((f64::from(self.seconds) * f64::from(self.sample_rate)).round()
             as usize)
             .clamp(1, self.buffer.len());
@@ -141,9 +152,16 @@ impl Effect for RingDelay {
     fn init(&mut self, sample_rate: u32, _: usize) {
         // Reserve the full range so a live delay-time change can keep the recorded history.
         self.buffer = vec![Frame::ZERO; capacity(sample_rate)].into_boxed_slice();
+        self.cursor = 0;
+        self.damped_tap = Frame::ZERO;
         self.sample_rate = sample_rate;
         self.update_delay_frames();
         self.tap = DelayTap::new(self.delay_frames);
+    }
+
+    fn on_change_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate;
+        self.update_delay_frames();
     }
 
     fn on_start_processing(&mut self) {
@@ -170,6 +188,9 @@ impl Effect for RingDelay {
     }
 
     fn process(&mut self, input: &mut [Frame], dt: f64, info: &Info) {
+        if self.buffer.is_empty() {
+            return;
+        }
         let len = input.len() as f64;
         self.mix.update(dt * len, info);
         self.feedback.update(dt * len, info);
@@ -191,11 +212,12 @@ impl Effect for RingDelay {
             let t = (index + 1) as f64 / len;
             let damping = self.damping.interpolated_value(t) as f32;
             let feedback = self.feedback.interpolated_value(t) as f32;
-            let mix = self.mix.interpolated_value(t) as f32;
+            let mix = self.mix.interpolated_value(t).clamp(0.0, 1.0) as f32;
             let dry = sanitize_frame(*frame);
-            self.damped_tap += (delayed - self.damped_tap) * damping_step;
+            self.damped_tap =
+                super::flush_frame(self.damped_tap + (delayed - self.damped_tap) * damping_step);
             let feedback_tap = delayed * (1.0 - damping) + self.damped_tap * damping;
-            self.buffer[cursor] = sanitize_frame(dry + feedback_tap * feedback);
+            self.buffer[cursor] = super::flush_frame(sanitize_frame(dry + feedback_tap * feedback));
             self.cursor = if cursor + 1 == capacity {
                 0
             } else {
@@ -211,6 +233,30 @@ mod tests {
     use kira::info::MockInfoBuilder;
 
     use super::*;
+
+    #[test]
+    fn queued_settings_before_init_and_new_rate_use_the_correct_tap() {
+        let mut settings = DelaySettings {
+            seconds: 0.1,
+            feedback: 0.,
+            damping_hz: None,
+        };
+        let (mut delay, mut control) = RingDelayBuilder(settings, 1.1).build();
+        settings.seconds = 0.002;
+        control.configure(settings, Tween::default());
+        delay.on_start_processing();
+        delay.init(48_000, 128);
+        let info = MockInfoBuilder::new().build();
+        for (rate, expected) in [(48_000, 96), (24_000, 48)] {
+            delay.on_change_sample_rate(rate);
+            let dt = 1.0 / f64::from(rate);
+            delay.process(&mut [Frame::ZERO; 128], dt, &info);
+            let mut frames = [Frame::ZERO; 128];
+            frames[0] = Frame::from_mono(0.5);
+            delay.process(&mut frames, dt, &info);
+            assert_eq!(frames[expected], Frame::from_mono(0.5));
+        }
+    }
 
     #[test]
     fn zero_feedback_produces_one_unfiltered_echo_at_the_exact_delay() {

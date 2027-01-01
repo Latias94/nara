@@ -70,7 +70,9 @@ impl Plugin for CameraRigPlugin {
         #[cfg(not(feature = "3d"))]
         let pbr = SpatialExtractSet::PbrViews;
         // Feature unification can enable 2D in a PBR-only app without FlatViewPlugin.
-        let flat = follow::prepare_flat.in_set(SpatialExtractSet::FlatViews);
+        let flat = follow::prepare_flat
+            .after(advance_unprepared_camera_frame)
+            .in_set(SpatialExtractSet::FlatViews);
         #[cfg(feature = "2d")]
         let flat = flat.in_set(nara_render_frame::FlatViewSet::PrepareOverrides);
         app.add_systems(CoreStage::First, clear_diagnostics)?

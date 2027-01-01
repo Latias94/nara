@@ -610,7 +610,7 @@ fn idle_and_finished_players_skip_zone_scans_and_send_updates() {
         direct: true,
     };
     let scans = Cell::new(0);
-    let settings = |mixer: &AudioMixer| {
+    let settings = |mixer: &AudioMixer, _started: bool| {
         let zone = std::iter::once((&zone, &pose, &InheritedVisibility::VISIBLE))
             .inspect(|_| scans.set(scans.get() + 1));
         let mut zones = Vec::new();
@@ -716,4 +716,46 @@ fn changed_playback_seeks_the_same_physical_voice_after_rollback() {
     let playback = app.world().get::<AudioPlayback>(entity).unwrap();
     assert!(!playback.resync);
     assert!(voice.ptr_eq(playback.voice.as_ref().unwrap()));
+}
+
+#[test]
+fn paused_stop_fade_holds_the_physical_transport_until_resume() {
+    let mut world = World::new();
+    setup_audio(&mut world, AudioMixer::mock().unwrap());
+    let clip = allocate_anonymous_handle().unwrap();
+    world
+        .resource_mut::<Assets<AudioClip>>()
+        .insert(clip, impulse());
+    let entity = world
+        .spawn(
+            AudioPlayer::new(clip)
+                .with_looping(true)
+                .with_virtualization(VoiceVirtualization::Kill),
+        )
+        .id();
+    let tick = |world: &mut World, ms| {
+        world.run_system_once(update_audio_players).unwrap();
+        world
+            .resource_mut::<AudioMixer>()
+            .advance_mock(Duration::from_millis(ms));
+    };
+    tick(&mut world, 1);
+    world
+        .get_mut::<AudioPlayback>(entity)
+        .unwrap()
+        .stop_with_fade(Duration::from_millis(20));
+    tick(&mut world, 4);
+    world.get_mut::<AudioPlayback>(entity).unwrap().pause();
+    tick(&mut world, 40);
+    tick(&mut world, 1);
+    let p = world.get::<AudioPlayback>(entity).unwrap();
+    assert!(p.is_paused());
+    assert!(p.live().unwrap().lock().unwrap().routed.is_paused());
+    world.get_mut::<AudioPlayback>(entity).unwrap().resume();
+    tick(&mut world, 24);
+    tick(&mut world, 1);
+    assert_eq!(
+        world.get::<AudioPlayback>(entity).unwrap().state(),
+        PlaybackState::Stopped
+    );
 }

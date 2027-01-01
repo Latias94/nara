@@ -128,14 +128,16 @@ impl<const OCCLUSION: bool> Effect for Filter<OCCLUSION> {
             let high = dry - self.integrator_two;
             let band = self.integrator_one * a1 as f32 + high * a2 as f32;
             let low = self.integrator_two + self.integrator_one * a2 as f32 + high * a3 as f32;
-            self.integrator_one = sanitize_frame(band * 2.0 - self.integrator_one);
-            self.integrator_two = sanitize_frame(low * 2.0 - self.integrator_two);
+            self.integrator_one =
+                super::flush_frame(sanitize_frame(band * 2.0 - self.integrator_one));
+            self.integrator_two =
+                super::flush_frame(sanitize_frame(low * 2.0 - self.integrator_two));
             let wet = match self.mode {
                 FilterMode::LowPass => low,
                 FilterMode::BandPass => band,
                 FilterMode::HighPass => dry - band * k as f32 - low,
             };
-            let mix = self.mix.interpolated_value(t) as f32;
+            let mix = self.mix.interpolated_value(t).clamp(0.0, 1.0) as f32;
             *frame = sanitize_frame(if OCCLUSION {
                 // The bypass and low-pass outputs are correlated, especially below cutoff.
                 wet * mix + dry * (1.0 - mix)
@@ -158,6 +160,23 @@ mod tests {
     use kira::info::MockInfoBuilder;
 
     use super::*;
+
+    #[test]
+    fn negative_mix_is_dry_and_tiny_feedback_is_flushed() {
+        let (mut filter, _) = FilterBuilder {
+            mode: FilterMode::LowPass,
+            cutoff: 1000.,
+            resonance: 0.,
+            mix: -0.1,
+        }
+        .build_filter::<false>();
+        let info = MockInfoBuilder::new().build();
+        let mut frame = [Frame::new(0.5, 1e-30)];
+        filter.process(&mut frame, 1. / 48000., &info);
+        assert_eq!(frame[0].left, 0.5);
+        assert_eq!(filter.integrator_one.right, 0.);
+        assert_eq!(filter.integrator_two.right, 0.);
+    }
 
     #[test]
     fn occlusion_filter_disengages_after_fading_and_reuses_its_handle() {

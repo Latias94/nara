@@ -242,7 +242,7 @@ pub struct MusicDeck {
     cues: Cues,
     transitions: CommandWriter<Cues>,
     changes: Vec<CommandWriter<Change>>,
-    readers: Option<std::sync::Mutex<Readers>>,
+    readers: Option<crate::sync_cell::SyncCell<Readers>>,
     voice: Option<RoutedVoice<()>>,
     error: Option<AudioError>,
 }
@@ -298,7 +298,7 @@ impl MusicDeck {
             cues: Cues::default(),
             transitions,
             changes,
-            readers: Some(std::sync::Mutex::new(Readers {
+            readers: Some(crate::sync_cell::SyncCell::new(Readers {
                 cues,
                 controls,
                 streams: None,
@@ -474,7 +474,7 @@ impl MusicDeck {
         let returned = Arc::new(std::sync::OnceLock::new());
         let result = bus.play_music(
             || {
-                let readers = self.readers.take().unwrap().into_inner().unwrap();
+                let readers = self.readers.take().unwrap().into_inner();
                 MusicSound::new(self, readers, clips, Arc::downgrade(&returned))
             },
             stems,

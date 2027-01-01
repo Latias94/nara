@@ -65,12 +65,7 @@ impl BudgetLimits {
                 return Err(ManifestError::InvalidBudgetLimit(name));
             }
         }
-        if matches!(
-            self.health.and_then(|h| h.min_drs_scale_bps),
-            Some(0 | 10001..)
-        ) {
-            return Err(ManifestError::InvalidBudgetLimit("min_drs_scale_bps"));
-        }
+        validate_drs_scale(self.health.and_then(|h| h.min_drs_scale_bps))?;
         self.min_gpu_coverage_bps
             .map(GpuCoverageBps::try_from)
             .transpose()?;
@@ -347,8 +342,23 @@ pub struct HealthBudget {
     pub max_storage_quota_failures: Option<u64>,
     pub max_io_queued: Option<u32>,
     pub max_saturated_frames: Option<u64>,
+    #[serde(deserialize_with = "drs_scale")]
     pub min_drs_scale_bps: Option<u16>,
 }
+
+fn validate_drs_scale(value: Option<u16>) -> Result<Option<u16>, ManifestError> {
+    if value.is_some_and(|n| !(1..=10_000).contains(&n)) {
+        return Err(ManifestError::InvalidDrsScale);
+    }
+    Ok(value)
+}
+
+fn drs_scale<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let value = Option::<u16>::deserialize(d)
+        .map_err(|_| D::Error::custom(ManifestError::InvalidDrsScale))?;
+    validate_drs_scale(value).map_err(D::Error::custom)
+}
+
 impl HealthBudget {
     fn merge(self, other: Self) -> Self {
         Self {
@@ -501,16 +511,29 @@ impl TryFrom<String> for TargetProfileId {
 pub struct ExportPreset {
     pub target: TargetProfileId,
     /// Replaces the base features, even when empty. Binary requirements still apply.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "export_features")]
     pub features: Vec<String>,
     #[serde(default, deserialize_with = "feature_tags")]
     pub feature_tags: Vec<String>,
     /// Texture storage policy shared by Cook and Export.
     pub texture_profile: Option<TextureProfile>,
+    #[serde(default, deserialize_with = "audio_profile")]
     pub audio_profile: Option<String>,
     /// Web pack cap in MiB for both uncompressed products and the encoded file.
     #[serde(default, deserialize_with = "segment_limit")]
     pub max_segment_mib: Option<u32>,
+}
+
+fn export_features<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let features = Vec::<String>::deserialize(d)?;
+    export::validate_features(&features).map_err(D::Error::custom)?;
+    Ok(features)
+}
+
+fn audio_profile<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let audio = Option::<String>::deserialize(d)?;
+    export::validate_audio(audio.as_deref()).map_err(D::Error::custom)?;
+    Ok(audio)
 }
 
 fn feature_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
@@ -577,6 +600,10 @@ impl<'de, A: Deserialize<'de>> Deserialize<'de> for ProjectDelivery<A> {
             presets: BTreeMap<String, ExportPreset>,
         }
         let value = Delivery::<A>::deserialize(d)?;
+        export::validate_features(&value.features).map_err(D::Error::custom)?;
+        if let Some(web) = &value.web_features {
+            export::validate_features(web).map_err(D::Error::custom)?;
+        }
         if value.presets.keys().any(|name| !valid_slug(name)) {
             return Err(D::Error::custom("invalid delivery preset name"));
         }

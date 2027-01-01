@@ -93,7 +93,12 @@ fn expand_fields(
         let name =
             rename.unwrap_or_else(|| LitStr::new(&member.unraw().to_string(), member.span()));
         let segment = name.value();
-        if segment.is_empty() || segment.contains('.') || segment.chars().any(char::is_whitespace) {
+        if segment.is_empty()
+            || segment.contains('.')
+            || segment
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
             return Err(Error::new(
                 name.span(),
                 "expected one nonempty UI path segment",
@@ -193,6 +198,22 @@ fn binding_path(span: Span) -> Result<Tokens> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_controls_in_renamed_fields() {
+        for name in ["a\0b", "a\x1fb", "a\x7fb"] {
+            let input = syn::parse_quote!(
+                struct Hud {
+                    #[ui(rename = #name)]
+                    field: i32,
+                }
+            );
+            assert_eq!(
+                expand(input).unwrap_err().to_string(),
+                "expected one nonempty UI path segment"
+            );
+        }
+    }
 
     #[test]
     fn rejects_container_attributes_before_resolving_the_runtime() {

@@ -131,7 +131,13 @@ impl CameraFraming {
                 "finite nonnegative padding on both axes",
             ));
         }
-        if self.max_zoom < self.min_zoom {
+        if !self.min_zoom.is_finite() || self.min_zoom <= 0. {
+            return Err(ComponentCodecError::invalid_field(
+                "min_zoom",
+                "a finite positive zoom",
+            ));
+        }
+        if !self.max_zoom.is_finite() || self.max_zoom <= 0. || self.max_zoom < self.min_zoom {
             return Err(ComponentCodecError::invalid_field(
                 "max_zoom",
                 "a zoom at least as large as min_zoom",
@@ -160,6 +166,28 @@ impl CameraFollow {
             pixel_snap: preset.pixel_snap.then_some(1.),
             ..Self::default()
         }
+    }
+}
+
+#[test]
+fn framing_requires_positive_finite_zoom_limits() {
+    for zoom in [0., -1., f32::INFINITY, f32::NAN] {
+        assert!(
+            CameraFraming {
+                min_zoom: zoom,
+                ..Default::default()
+            }
+            .validate_schema()
+            .is_err()
+        );
+        assert!(
+            CameraFraming {
+                max_zoom: zoom,
+                ..Default::default()
+            }
+            .validate_schema()
+            .is_err()
+        );
     }
 }
 

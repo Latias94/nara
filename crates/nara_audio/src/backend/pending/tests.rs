@@ -442,3 +442,19 @@ fn deferred_rollback_capacity_retries_until_ttl_then_stays_silent() {
         }
     }
 }
+
+#[test]
+fn deferred_requests_stay_sorted_across_updates_and_new_arrivals() {
+    let (mut mixer, clips, _) = setup();
+    let mut q = PendingAudioIntents::default();
+    for class in [Combat, Music, Loop, Ui] {
+        assert!(q.push(intent(class, class as u64)));
+    }
+    q.update(1, true, &mut mixer, &clips, None);
+    assert!(q.push(intent(Announcement, 10)));
+    q.update(2, true, &mut mixer, &clips, None);
+    assert_eq!(
+        q.queue.iter().map(Request::class).collect::<Vec<_>>(),
+        [Music, Loop, Announcement, Ui, Combat]
+    );
+}

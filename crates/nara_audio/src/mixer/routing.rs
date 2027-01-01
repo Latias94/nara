@@ -13,7 +13,7 @@ pub(super) struct DryRouting {
 }
 pub(super) struct DryControl {
     pub exchange: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    retired: std::sync::Mutex<rtrb::Consumer<Chains>>,
+    retired: crate::sync_cell::SyncCell<rtrb::Consumer<Chains>>,
     #[cfg(test)]
     pub delay_receipt: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -28,7 +28,7 @@ impl DryControl {
                 #[cfg(test)]
                 delay_receipt: delay_receipt.clone(),
                 exchange: exchange.clone(),
-                retired: std::sync::Mutex::new(retired),
+                retired: crate::sync_cell::SyncCell::new(retired),
             },
             DryRouting {
                 chains: Vec::with_capacity(super::MAX_AUDIO_BUSES + 1),
@@ -40,7 +40,7 @@ impl DryControl {
         )
     }
     pub fn reap(&mut self) {
-        let _ = self.retired.get_mut().unwrap().pop();
+        let _ = self.retired.get_mut().pop();
     }
 }
 #[derive(Default)]
@@ -231,6 +231,9 @@ impl ActiveGraph {
         info: &Info,
         current: bool,
     ) {
+        if out.is_empty() {
+            return;
+        }
         let len = out.len();
         for &i in &self.order {
             let master = i == *self.order.last().unwrap();

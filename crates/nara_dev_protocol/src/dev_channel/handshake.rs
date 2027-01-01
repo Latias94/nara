@@ -8,7 +8,6 @@ use std::{
 };
 
 use super::{POLL_INTERVAL, wire};
-pub(super) use crate::local_ipc::zeroize_bytes;
 use crate::local_ipc::{ZeroizingArray, decode_hex_nibble, remaining_io_time};
 
 pub(super) const MAGIC: &[u8; 4] = b"NDC1";
@@ -223,7 +222,7 @@ fn matches_proof(handshake: &[u8; HANDSHAKE_BYTES], expected: &[u8; PROOF_BYTES]
     blake3::Hash::from_bytes(*presented_padded) == blake3::Hash::from_bytes(*expected_padded)
 }
 
-pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> {
+pub(super) fn read_token(mut input: impl Read) -> io::Result<Box<ZeroizingArray<TOKEN_BYTES>>> {
     let invalid_token = || wire::invalid("invalid development channel bootstrap token");
     let mut line = ZeroizingArray::new([0; TOKEN_LINE_BYTES]);
     input.read_exact(&mut *line)?;
@@ -234,12 +233,12 @@ pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> 
     if ending != b'\n' {
         return Err(invalid_token());
     }
-    let mut token = ZeroizingArray::new([0; TOKEN_BYTES]);
+    let mut token = Box::new(ZeroizingArray::new([0; TOKEN_BYTES]));
     for (byte, pair) in token.iter_mut().zip(line.as_chunks::<2>().0.iter()) {
         *byte = decode_hex_nibble(pair[0]).ok_or_else(invalid_token)? << 4
             | decode_hex_nibble(pair[1]).ok_or_else(invalid_token)?;
     }
-    Ok(*token)
+    Ok(token)
 }
 
 #[test]

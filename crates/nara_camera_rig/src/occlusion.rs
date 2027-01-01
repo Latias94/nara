@@ -118,6 +118,7 @@ impl FadeScratch {
 #[derive(Default, Resource)]
 pub(crate) struct ManagedCameras {
     cameras: EntityHashSet,
+    last_step: Option<(u64, u64)>,
     scratch: FadeScratch,
 }
 
@@ -140,7 +141,7 @@ pub(crate) fn update_fades(
     cameras: ProbeCameras,
     transforms: Query<&GlobalTransform>,
     candidates: Query<Option<&RenderLayers>, Without<CameraOcclusionIgnore3d>>,
-    (clock, fixed): (Res<VirtualTime>, Res<FixedTime>),
+    (clock, fixed, now): (Res<VirtualTime>, Res<FixedTime>, Res<nara_app::RealTime>),
     (mut managed, mut fades): (ResMut<ManagedCameras>, ResMut<ViewOcclusionFades3d>),
     #[cfg(feature = "physics-3d")] poses: Res<nara_render_data::CameraPresentationPoses>,
     #[cfg(feature = "physics-3d")] physics: Option<Res<nara_physics3d::PhysicsWorld3d>>,
@@ -152,7 +153,11 @@ pub(crate) fn update_fades(
         fades.clear_camera(camera);
         false
     });
-    let dt = if fixed.is_exact_frame() {
+    // Resampling still retires invalid hits and cameras, without spending time twice.
+    let step = (now.frame, fixed.tick());
+    let dt = if managed.last_step.replace(step) == Some(step) {
+        0.
+    } else if fixed.is_exact_frame() {
         fixed.delta().as_secs_f32()
     } else {
         clock.delta_seconds()
@@ -230,7 +235,7 @@ fn probe(
         return Vec::new();
     }
     let filter = PhysicsQueryFilter3d::default();
-    if radius > 0.0 && length <= 1e-4 {
+    if radius.is_finite() && radius > 0.0 && length <= 1e-4 {
         return world
             .overlap_shape(
                 &Collider3d::Sphere { radius },
@@ -243,7 +248,7 @@ fn probe(
         return Vec::new();
     }
     let direction = offset / length;
-    if radius > 0.0 {
+    if radius.is_finite() && radius > 0.0 {
         // The swept volume of a sphere is exactly a capsule. Overlap returns all hits,
         // including colliders already intersecting the camera end of the sweep.
         let shape = Collider3d::CapsuleY {

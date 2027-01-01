@@ -305,3 +305,22 @@ fn immediate_prefetch_cannot_steal_the_next_bar_stream() {
     assert_eq!(d.last_transition_frame(), Some(4800));
     assert!(d.playing_stream().is_some());
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn downward_rate_change_does_not_report_missing_pcm_at_the_boundary() {
+    let (mut director, mut mixer) = setup(48000, 120);
+    let stream = super::mock_stream::opus();
+    let frames = stream.frame_count();
+    let mut prefetch = MusicPrefetch::from_stream(stream);
+    prefetch.prime(&mixer, 0..frames).unwrap();
+    let target = director.request_stream(1, prefetch).unwrap();
+    // Two output frames past the entry round back to the entry at 8 kHz.
+    mixer.render_mock_pcm(&mut vec![0.; (target as usize + 2) * 2]);
+    director.update().unwrap();
+    assert!(mixer.set_mock_sample_rate(8000));
+    mixer.render_mock_pcm(&mut [0.; 8]);
+    let playing = director.playing_stream().unwrap();
+    assert_eq!(playing.missing_frames(), 0);
+    assert_eq!(playing.resynchronizations(), 0);
+}
