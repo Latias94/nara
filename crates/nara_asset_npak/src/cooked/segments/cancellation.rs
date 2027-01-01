@@ -36,8 +36,17 @@ impl SegmentCancellation {
             let _ =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener.wake_by_ref()));
         }
+        let mut first_panic = None;
         for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
-            waiter.cancel();
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter.cancel()))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
     }
 
@@ -127,24 +136,24 @@ impl Waiter {
     }
 
     fn cancel(self: &Arc<Self>) {
-        if let Some(inner) = self.inner.upgrade() {
-            let abandoned = {
-                let mut storage = inner.storage();
-                if let Some(flight) = storage.inflight.get_mut(&self.segment) {
-                    flight.waiters.retain(|waiter| !Arc::ptr_eq(waiter, self));
-                    if flight.waiters.is_empty() {
-                        flight.generation.store(true, Ordering::Release);
-                        storage.inflight.remove(&self.segment)
-                    } else {
-                        None
-                    }
+        let abandoned = self.inner.upgrade().and_then(|inner| {
+            let mut storage = inner.storage();
+            if let Some(flight) = storage.inflight.get_mut(&self.segment) {
+                flight.waiters.retain(|waiter| !Arc::ptr_eq(waiter, self));
+                if flight.waiters.is_empty() {
+                    flight.generation.store(true, Ordering::Release);
+                    storage.inflight.remove(&self.segment)
                 } else {
                     None
                 }
-            };
-            drop(abandoned);
-        }
+            } else {
+                None
+            }
+        });
+        // Complete and wake the waiter before dropping any abandoned transport handle
+        // so a panicking transport drop cannot leave the future permanently pending.
         self.finish(Err(SegmentError::Cancelled));
+        drop(abandoned);
     }
 }
 

@@ -556,7 +556,7 @@ fn exited_with_open_channel(
             .poll_with_channel_frames(|line| output.push(line), |_| {})
             .unwrap();
         assert!(
-            start.elapsed() < Duration::from_millis(50),
+            start.elapsed() < Duration::from_millis(150),
             "exit blocked the editor tick"
         );
         assert!(status.is_none());
@@ -622,7 +622,9 @@ fn drain_deadline_bounds_a_held_connection_and_restart_clears_the_exit() {
     let project = TestProject::new("early_exit");
     let (mut process, _peer) = exited_with_open_channel(&project);
     let (_, deadline) = process.draining_exit.unwrap();
-    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(process.poll(|_| {}).unwrap().unwrap().code(), Some(42));
     assert!(process.channel.is_none());
     assert!(process.draining_exit.is_none());

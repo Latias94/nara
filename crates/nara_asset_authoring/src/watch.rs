@@ -360,12 +360,17 @@ impl PendingChange {
 fn directory_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path).ok()?;
-    Some((metadata.dev(), metadata.ino()))
+    (metadata.is_dir() && !nara_core::fs::is_link(&metadata))
+        .then_some((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(unix))]
 fn directory_identity(path: &Path) -> Option<std::time::SystemTime> {
-    fs::symlink_metadata(path).ok()?.created().ok()
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_dir() || nara_core::fs::is_link(&metadata) {
+        return None;
+    }
+    metadata.created().ok()
 }
 
 fn relevant_change(
@@ -400,15 +405,21 @@ fn relevant_change(
     };
     // A paired rename reports the old path first. The destination still has a type
     // even when the source has disappeared or already been replaced.
+    let is_real_dir = |p: &Path| {
+        fs::symlink_metadata(p)
+            .ok()
+            .map(|m| m.is_dir() && !nara_core::fs::is_link(&m))
+    };
     let folder = match kind {
         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => Some(true),
+        EventKind::Create(CreateKind::File)
+        | EventKind::Remove(RemoveKind::File)
+        | EventKind::Modify(ModifyKind::Data(_))
+        | EventKind::Access(_) => Some(false),
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if paths.len() == 2 => {
-            fs::symlink_metadata(&paths[1]).ok().map(|m| m.is_dir())
+            is_real_dir(&paths[1])
         }
-        EventKind::Modify(ModifyKind::Name(_))
-        | EventKind::Create(CreateKind::Any)
-        | EventKind::Remove(RemoveKind::Any) => None,
-        _ => Some(false),
+        _ => None,
     };
     let mut change = AssetChange::from(ChangeKind::Content);
     let mut ignore_changed = false;
@@ -435,7 +446,10 @@ fn relevant_change(
             // Some backends omit the type on removal. Only reuse a directory hint
             // when the path has disappeared, so a same-named file stays visible.
             let was_directory = topology && ignored_directories.remove(&path);
-            let directory = folder.or_else(|| fs::symlink_metadata(&path).ok().map(|m| m.is_dir()));
+            let directory = folder.or_else(|| is_real_dir(&path));
+            if directory == Some(false) {
+                ignored_directories.remove(&path);
+            }
             if ignored(&path, directory.unwrap_or(was_directory)) {
                 let removed = matches!(
                     kind,

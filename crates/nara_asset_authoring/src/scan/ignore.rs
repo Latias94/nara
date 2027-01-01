@@ -69,14 +69,18 @@ impl IgnoreRules {
         Ok(())
     }
 
-    pub fn matches(&self, path: &str, directory: bool) -> bool {
+    pub fn decision(&self, path: &str, directory: bool) -> Option<bool> {
         let mut decision = last_match(&self.project, path, directory);
         for (root, rules) in &self.roots {
             if let Some(relative) = relative_to(path, root.as_str()) {
                 decision = last_match(rules, relative, directory).or(decision);
             }
         }
-        decision.unwrap_or(false)
+        decision
+    }
+
+    pub fn matches(&self, path: &str, directory: bool) -> bool {
+        self.decision(path, directory).unwrap_or(false)
     }
 
     pub fn has_exceptions(&self) -> bool {

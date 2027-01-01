@@ -211,16 +211,22 @@ impl EditorControlServer {
                 let cleanup = match nara_core::fs::is_link_at(&discovery) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(error),
-                    Ok(false)
-                        if DiscoveredEndpoint::discover(
-                            &self.runtime_dir,
-                            &self.workspace_root,
-                        )
-                        .is_ok_and(|current| current.record() != &published) =>
-                    {
-                        Ok(())
+                    Ok(false) => {
+                        if DiscoveredEndpoint::discover(&self.runtime_dir, &self.workspace_root)
+                            .is_ok_and(|current| current.record() != &published)
+                        {
+                            Ok(())
+                        } else if matches!(
+                            nara_core::fs::is_link_at(&discovery),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound
+                        ) {
+                            // A successor exited and removed the discovery file during verification.
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("could not verify editor endpoint removal"))
+                        }
                     }
-                    Ok(_) => Err(io::Error::other("could not verify editor endpoint removal")),
+                    Ok(true) => Err(io::Error::other("could not verify editor endpoint removal")),
                 };
                 let _ = unpublished.send(cleanup.as_ref().err().map(ToString::to_string));
                 drop(worker);

@@ -180,6 +180,10 @@ impl PlayProcess {
         self.run.leader_exited()
     }
 
+    pub(crate) fn is_draining_exit(&self) -> bool {
+        self.draining_exit.is_some()
+    }
+
     /// Delivers a bounded batch of available development frames without waiting. A clean
     /// disconnect ends frame delivery. Use [`Self::poll`] to observe the process exit status.
     pub fn poll_channel_frames(&mut self, mut emit: impl FnMut(DevChannelFrame)) -> io::Result<()> {
@@ -187,7 +191,24 @@ impl PlayProcess {
             return Ok(());
         };
         if !channel.connected {
-            channel.connected = channel.host.is_connected()?;
+            match channel.host.is_connected() {
+                Ok(connected) => channel.connected = connected,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    self.channel = None;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.channel = None;
+                    return Err(error);
+                }
+            }
         }
         for _ in 0..16 {
             match channel.host.try_recv() {

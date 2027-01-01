@@ -406,10 +406,15 @@ impl SegmentedArchive {
                         _ => Some(handle),
                     }
                 };
+                // Startup only guards `transport.get()`; dropping a displaced or
+                // unattached handle must never abort a live flight or double-panic.
+                guard.armed = false;
                 drop(displaced);
             }
-            Err(error) => sink.finish_verification(&self.0, Err(error)),
+            Err(error) => {
+                guard.armed = false;
+                sink.finish_verification(&self.0, Err(error));
+            }
         }
-        guard.armed = false;
     }
 }

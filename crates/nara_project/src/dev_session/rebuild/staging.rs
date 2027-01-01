@@ -253,7 +253,7 @@ pub(super) fn stage(
     let lease = match lease {
         Ok(lease) => lease,
         Err(error) => {
-            drop(slot);
+            let _ = clear_generation(slot);
             let _ = remove_empty_directory(&parent, &slot_name, &slot_path);
             return Err(error.into());
         }
@@ -266,7 +266,8 @@ pub(super) fn stage(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let inputs = SafeDir::open_for_lookup(source_dir)?;
+        let source_dir = nara_core::fs::CanonicalPath::resolve_existing(source_dir)?;
+        let inputs = SafeDir::open_for_lookup(source_dir.as_path())?;
         let mut binary = Artifact::open(&inputs, name)?;
         let mut temp = slot.open_file_with(".binary.partial", FileAccess::Stage)?;
         let digest = binary.verified_copy(source, &mut temp, cancel)?;

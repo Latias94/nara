@@ -51,13 +51,13 @@ impl RenameEvidence {
             };
             let key = ImportCacheKey(hash);
             let start = Instant::now();
-            let mut timed_out = false;
+            let mut stopped = false;
             let mut cancel = || {
                 if stop() {
+                    stopped = true;
                     return true;
                 }
-                timed_out = expired(start);
-                timed_out
+                expired(start)
             };
             let mut options = ImportCacheOptions::unbounded(&mut cancel);
             // read_cached verifies the complete envelope before visiting the manifest.
@@ -73,12 +73,14 @@ impl RenameEvidence {
                 }
                 Ok(false)
             });
-            if let Err(e) = read
-                && e.kind() == io::ErrorKind::Interrupted
-                && !timed_out
-            {
-                return Err(e);
+            drop(options);
+            if stopped || stop() {
+                return Err(match read {
+                    Err(e) if super::is_cancelled(&e) => e,
+                    _ => io::ErrorKind::Interrupted.into(),
+                });
             }
+            let _ = read;
         }
         Ok(result)
     }

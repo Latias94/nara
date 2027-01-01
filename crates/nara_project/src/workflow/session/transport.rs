@@ -111,7 +111,10 @@ impl Inbox<'_> {
             .and_then(|mut file| nara_core::vfs::read_bounded(&mut file, CONTROL_LIMIT));
         if let Err(error) = fs::remove_file(claimed)
             && error.kind() != io::ErrorKind::NotFound
-            && bytes.is_ok()
+            && (bytes.is_ok()
+                || bytes
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge))
         {
             return Err(error);
         }

@@ -6,7 +6,7 @@ use std::{
 use nara_core::{
     ProjectWorkspaceLayout,
     fs::{CanonicalPath, SafeDir},
-    vfs::{read_bounded, strip_prefix_under, to_slash_path},
+    vfs::{join_native_path, read_bounded, strip_prefix_under, to_slash_path},
 };
 use nara_scene::authoring::document_digest;
 use serde::{Deserialize, Serialize};
@@ -285,7 +285,10 @@ impl EditorSession {
         self.durability_pending = true;
         if let Some(manager) = &self.autosave
             && self.document.path().is_some_and(|path| {
-                !disk::same_target_path(path, &manager.root.join(manager.relative.as_str()))
+                !disk::same_target_path(
+                    path,
+                    &join_native_path(&manager.root, manager.relative.as_str()),
+                )
             })
         {
             if manager.publication.state.load(Ordering::Acquire) == OWNED

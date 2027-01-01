@@ -147,6 +147,7 @@ fn sprite_paths(
     source: &Path,
     output: Option<&Path>,
     slice: bool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(PathBuf, Option<PathBuf>), SpriteToolError> {
     if [project, source]
         .into_iter()
@@ -220,9 +221,15 @@ fn sprite_paths(
         None => None,
     };
     if !slice {
+        if stop() {
+            return Err(SpriteToolError::Io(io::ErrorKind::Interrupted.into()));
+        }
         // The packer recursively enumerates the source. Check junctions before descent.
         let mut dirs = vec![source.clone()];
         while let Some(dir) = dirs.pop() {
+            if stop() {
+                return Err(SpriteToolError::Io(io::ErrorKind::Interrupted.into()));
+            }
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
                 let path = entry.path();
@@ -253,6 +260,19 @@ pub(super) fn sprite_controlled(
         SpriteAtlasRequest, SpriteSliceMode, SpriteSliceRequest, sprite_atlas,
         sprite_slice_interruptible,
     };
+    if stop() {
+        let error = SpriteToolError::Io(io::ErrorKind::Interrupted.into());
+        let code = if action == "sprite-slice" {
+            "nara.asset.sprite_slice"
+        } else {
+            "nara.asset.sprite_atlas"
+        };
+        return Ok(Report::error(
+            sprite_failure(&error),
+            code,
+            error.to_string(),
+        ));
+    }
     if options.paths.len() != 1 {
         return Ok(Report::error(
             FailureKind::Usage,
@@ -265,6 +285,7 @@ pub(super) fn sprite_controlled(
         &options.paths[0],
         options.output.as_deref(),
         action == "sprite-slice",
+        stop,
     ) {
         Ok(paths) => paths,
         Err(e) => {

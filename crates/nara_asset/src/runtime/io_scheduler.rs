@@ -145,8 +145,11 @@ impl IoScheduler {
 
     fn wake_all(waiters: impl IntoIterator<Item = Arc<Waker>>) {
         for waiter in waiters {
-            // Executor callbacks can panic, including during permit destruction.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waiter.wake_by_ref()));
+            // Executor callbacks can panic, including during waker destruction.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                waiter.wake_by_ref();
+                drop(waiter);
+            }));
         }
     }
     pub(super) fn epoch(&self) -> u64 {
