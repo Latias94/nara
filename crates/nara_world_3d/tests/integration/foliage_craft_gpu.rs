@@ -2117,3 +2117,183 @@ fn full_trail_budget_migrates_contacts_between_views_after_commit() {
 }
 
 mod temporal;
+
+mod gpu_native {
+    use super::*;
+
+    const EDGE: usize = 256;
+
+    fn meadow() -> FoliageSettings3d {
+        let green = Color::rgb(0.015, 0.65, 0.015);
+        FoliageSettings3d {
+            spacing: 0.085,
+            blade_width: 0.16,
+            blade_height_min: 0.55,
+            blade_height_max: 0.7,
+            min_elevation: -10.,
+            max_slope_cos: 0.,
+            use_world_wind: false,
+            wind_strength: 0.,
+            root_color: green,
+            tip_color: green,
+            dry_tip_color: green,
+            subsurface_color: green,
+            terrain_normal_blend: 1.,
+            cast_shadows: false,
+            ..Default::default()
+        }
+    }
+
+    fn overhead(capture: &Capture, world: &mut World) -> (RenderImagePacket, ExtractedView) {
+        let image = capture.image();
+        let camera = spawn_camera(world, MsaaSamples::Off);
+        let mut view = make_view(
+            image,
+            camera,
+            Vec3::new(0., 10., 1.),
+            Vec3::ZERO,
+            Color::rgb(0.03, 0.01, 0.03),
+        );
+        let pose = Transform::from_translation(Vec3::Y * 10.)
+            .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
+            .unwrap();
+        view.mapping = CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 16.,
+            near: 0.1,
+            far: 50.,
+        }
+        .view_mapping(pose.affine().into(), view.viewport)
+        .unwrap()
+        .into();
+        (image, view)
+    }
+
+    fn green(pixels: &[[u8; 4]], x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> usize {
+        y.flat_map(|row| &pixels[row * EDGE + x.start..row * EDGE + x.end])
+            .filter(|p| p[1] > p[0].max(p[2]).saturating_add(15))
+            .count()
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn near_and_far_strips_cover_the_transition_without_steady_gpu_allocations() {
+        let mut capture = Capture::new(EDGE as u32, EDGE as u32);
+        let mut world = base_world(false);
+        let (image, view) = overhead(&capture, &mut world);
+        let height = Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(16.), 0.).unwrap());
+        // Eye height 10 m, cutoff sqrt(10^2 + 4^2) places the transition at radius 64 px.
+        let field = FoliageField3d::new(height)
+            .with_settings(meadow())
+            .with_lod_distance(116_f32.sqrt());
+        world.spawn((
+            field,
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        for frame in 0..5 {
+            let (images, report) = capture.draw(&world, &[image], &[view]);
+            if frame >= 2 {
+                assert_eq!(
+                    report.work.created_buffer_calls + report.work.created_texture_calls,
+                    0
+                );
+            }
+            for x in [128, 168, 184, 200, 216] {
+                assert!(
+                    green(&images[0], x..x + 16, 112..144) > 60,
+                    "missing grass at x={x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn carved_cells_have_no_grass_and_refill_after_the_mask_is_removed() {
+        let mut capture = Capture::new(EDGE as u32, EDGE as u32);
+        let mut world = base_world(false);
+        let (image, view) = overhead(&capture, &mut world);
+        let hf = Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(16.), 0.).unwrap());
+        let entity = world
+            .spawn((
+                Terrain3d::new(hf.clone()),
+                GlobalTransform::IDENTITY,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        world.spawn((
+            FoliageField3d::new(hf)
+                .with_terrain(entity)
+                .with_settings(meadow()),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        for carved in [false, true, false] {
+            let mut mask = Vec::new();
+            if carved {
+                mask.resize(32, 0);
+                for z in 5..11 {
+                    for x in 5..11 {
+                        let cell = z * 16 + x;
+                        mask[cell / 8] |= 1 << (cell % 8);
+                    }
+                }
+            }
+            world.get_mut::<Terrain3d>(entity).unwrap().settings.holes = mask;
+            let (images, _) = capture.draw(&world, &[image], &[view]);
+            let pixels = &images[0];
+            // Inset by one cell so neighboring solid blades cannot overhang the probe.
+            let center = green(pixels, 96..160, 96..160);
+            if carved {
+                assert_eq!(center, 0);
+            } else {
+                assert!(center > 600);
+            }
+            assert!(green(pixels, 16..64, 96..160) > 450);
+            assert!(green(pixels, 192..240, 96..160) > 450);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn split_tile_root_lighting_matches_the_unsplit_heightfield() {
+        // Isolate blade lighting from terrain material and skirt pixels.
+        let mut capture = Capture::with_setup(EDGE as u32, EDGE as u32, |pass| {
+            FoliageFeature3d::default().register(pass)
+        });
+        let mut world = base_world(false);
+        let (image, view) = overhead(&capture, &mut world);
+        let spawn = |world: &mut World, center: f32, width: usize, offset: f32, scale: f32| {
+            let hf = Arc::new(
+                Heightfield3dAsset::from_fn(
+                    17,
+                    width + 1,
+                    Vec2::new(width as f32, 16.),
+                    scale,
+                    |x, z| (0.75 * (x + center).abs() + 0.125 * z - offset) / scale,
+                )
+                .unwrap(),
+            );
+            world
+                .spawn((
+                    Terrain3d::new(hf.clone()),
+                    FoliageField3d::new(hf).with_settings(meadow()),
+                    GlobalTransform::from_transform(Transform::from_xyz(center, offset, 0.)),
+                    InheritedVisibility::VISIBLE,
+                ))
+                .id()
+        };
+        let single = spawn(&mut world, 0., 16, 0., 1.);
+        let (reference, _) = capture.draw(&world, &[image], &[view]);
+        world.despawn(single);
+        spawn(&mut world, -4., 8, 0., 1.);
+        spawn(&mut world, 4., 8, 2., 2.);
+        let (split, _) = capture.draw(&world, &[image], &[view]);
+        for x in [120, 128] {
+            assert!(green(&split[0], x..x + 8, 32..224) > 200);
+            let error = mean_abs_diff_region(&reference[0], &split[0], EDGE, x, x + 8, 32, 224);
+            assert!(error < 2., "seam at x={x}, mean RGB delta {error}");
+        }
+    }
+}

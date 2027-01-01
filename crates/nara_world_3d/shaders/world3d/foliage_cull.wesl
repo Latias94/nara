@@ -1,6 +1,6 @@
 import package::core::math::{PI, unit};
 import package::world3d::foliage::{
-    Blade, CLUMP_LEAN_MAX, Foliage, pack_ground_species, pack_octahedral_normal,
+    Blade, CLUMP_LEAN_MAX, FAR_VERTEX_BASE, Foliage, pack_ground_species, pack_octahedral_normal,
 };
 
 struct DrawIndirectArgs {
@@ -11,23 +11,23 @@ struct DrawIndirectArgs {
 }
 
 struct GroupCount {
-    mask: vec2u,
-    count: u32,
-    offset: u32,
+    near_mask: vec2u,
+    far_mask: vec2u,
+    offset: vec2u,
 }
 
 @group(0) @binding(0) var<uniform> grass: Foliage;
-@group(0) @binding(1) var<storage, read> heights: array<f32>;
+@group(0) @binding(1) var<storage, read> heights: array<u32>;
 @group(0) @binding(2) var<storage, read> splats: array<u32>;
 @group(0) @binding(3) var<storage, read_write> visible: array<Blade>;
-@group(0) @binding(4) var<storage, read_write> draw: DrawIndirectArgs;
+@group(0) @binding(4) var<storage, read_write> draw: array<DrawIndirectArgs, 2>;
 @group(0) @binding(5) var<storage, read> terrain_splats: array<u32>;
 @group(1) @binding(0) var<storage, read_write> groups: array<GroupCount>;
 
 const CULL_LANES = 64u;
 const SCAN_LANES = 128u;
-var<workgroup> accepted: array<atomic<u32>, 2>;
-var<workgroup> totals: array<u32, SCAN_LANES>;
+var<workgroup> accepted: array<atomic<u32>, 4>;
+var<workgroup> totals: array<vec2u, SCAN_LANES>;
 
 fn hash(value: u32) -> u32 {
     var bits = value;
@@ -288,8 +288,19 @@ fn last_sample() -> vec2u {
     return grass.field.xy - 1u;
 }
 
-fn grid_height(p: vec2u) -> f32 {
-    return heights[p.x + p.y * grass.field.x] * grass.terrain.z;
+fn carved(p: vec2f) -> bool {
+    if grass.clipmap.w == 0u {
+        return false;
+    }
+    let cells = last_sample();
+    let cell = min(vec2u(p), cells - 1u);
+    let index = cell.y * cells.x + cell.x;
+    return (heights[grass.clipmap.w + (index >> 5u)] & (1u << (index & 31u))) != 0u;
+}
+
+fn sample_height(p: vec2u) -> f32 {
+    let stride = grass.field.x + 2u * grass.clipmap.z;
+    return bitcast<f32>(heights[p.x + p.y * stride]) * grass.terrain.z;
 }
 
 fn normal_from_slope(slope: vec2f) -> vec3f {
@@ -311,12 +322,76 @@ fn source_triangle(p: vec2f) -> Ground {
 }
 
 fn bilinear_height(p: vec2f) -> f32 {
-    let a = vec2u(p);
-    let b = min(a + 1u, last_sample());
+    let pad = grass.clipmap.z;
+    let a = vec2u(floor(p) + f32(pad));
+    let b = min(a + 1u, last_sample() + 2u * pad);
     let f = fract(p);
-    let north = mix(grid_height(a), grid_height(vec2u(b.x, a.y)), f.x);
-    let south = mix(grid_height(vec2u(a.x, b.y)), grid_height(b), f.x);
+    let north = mix(sample_height(a), sample_height(vec2u(b.x, a.y)), f.x);
+    let south = mix(sample_height(vec2u(a.x, b.y)), sample_height(b), f.x);
     return mix(north, south, f.y);
+}
+
+fn terrain_normal(p: vec2f) -> vec3f {
+    let lo = max(p - 1.0, select(vec2f(0.0), vec2f(-1.0), grass.edge_steps.xy > vec2f(0.0)));
+    let hi = min(p + 1.0, vec2f(last_sample()) + select(vec2f(0.0), vec2f(1.0), grass.edge_steps.zw > vec2f(0.0)));
+    let x = bilinear_height(vec2f(hi.x, p.y)) - bilinear_height(vec2f(lo.x, p.y));
+    let z = bilinear_height(vec2f(p.x, hi.y)) - bilinear_height(vec2f(p.x, lo.y));
+    let span = (hi - lo) * (grass.terrain.xy / vec2f(last_sample()));
+    return unit(vec3f(-x / span.x, 1.0, -z / span.y), vec3f(0.0, 1.0, 0.0));
+}
+
+fn edge_step_at(max_step: f32, min_half: f32, t: f32, last_t: f32, d_perp: f32, eye_t: f32) -> f32 {
+    if max_step <= 1.0 {
+        return 1.0;
+    }
+    let reach = max(min_half * 0.5 - 1.5, 1.0);
+    var s = 1.0;
+    for (var k = 0u; k < 10u; k += 1u) {
+        let next_s = s * 2.0;
+        if next_s > max_step {
+            break;
+        }
+        let a = floor(t / next_s) * next_s;
+        let b = min(a + next_s, last_t);
+        let d_far = max(d_perp, max(abs(a - eye_t), abs(b - eye_t)));
+        if d_far < reach * s {
+            break;
+        }
+        s = next_s;
+    }
+    return s;
+}
+
+// Match terrain's symmetric dyadic height lattice even when adjacent tiles use
+// different clipmap resolutions. Normals sample the original, unstitched apron.
+fn stitched_height(p: vec2f) -> f32 {
+    let last = vec2f(last_sample());
+    let west = p.x == 0.0 && grass.edge_steps.x > 0.0;
+    let north = p.y == 0.0 && grass.edge_steps.y > 0.0;
+    let on_x = west || (p.x == last.x && grass.edge_steps.z > 0.0);
+    let on_y = north || (p.y == last.y && grass.edge_steps.w > 0.0);
+    if on_x == on_y {
+        return bilinear_height(p);
+    }
+    let edge = select(select(3u, 1u, north), select(2u, 0u, west), on_x);
+    let axis = select(0u, 1u, on_x);
+    let t = p[axis];
+    let eye = grass.edge_camera.xy;
+    let step = edge_step_at(grass.edge_steps[edge], grass.edge_half[edge], t, last[axis],
+        abs(eye[1u - axis] - p[1u - axis]), eye[axis]);
+    if step <= 1.0 { return bilinear_height(p); }
+    var a = p;
+    var b = p;
+    a[axis] = floor(t / step) * step;
+    b[axis] = min(a[axis] + step, last[axis]);
+    return mix(bilinear_height(a), bilinear_height(b), (t - a[axis]) / max(b[axis] - a[axis], 1.0));
+}
+
+fn grid_height(p: vec2u) -> f32 {
+    if grass.clipmap.z != 0u && (any(p == vec2u(0u)) || any(p == last_sample())) {
+        return stitched_height(vec2f(p));
+    }
+    return sample_height(p + grass.clipmap.z);
 }
 
 // Match world3d::terrain's clipped coarse edge and its diagonal.
@@ -326,12 +401,12 @@ fn coarse_height(p: vec2f, ring: vec4f) -> f32 {
     let a = clamp(base, vec2f(0.0), vec2f(last_sample()));
     let b = clamp(base + step, vec2f(0.0), vec2f(last_sample()));
     let f = (p - a) / max(b - a, vec2f(1.0));
-    let ne = bilinear_height(vec2f(b.x, a.y));
-    let sw = bilinear_height(vec2f(a.x, b.y));
+    let ne = stitched_height(vec2f(b.x, a.y));
+    let sw = stitched_height(vec2f(a.x, b.y));
     if f.x + f.y <= 1.0 {
-        return bilinear_height(a) * (1.0 - f.x - f.y) + ne * f.x + sw * f.y;
+        return stitched_height(a) * (1.0 - f.x - f.y) + ne * f.x + sw * f.y;
     }
-    return bilinear_height(b) * (f.x + f.y - 1.0) + ne * (1.0 - f.y) + sw * (1.0 - f.x);
+    return stitched_height(b) * (f.x + f.y - 1.0) + ne * (1.0 - f.y) + sw * (1.0 - f.x);
 }
 
 // XY contain the raster vertex's displaced, clipped grid coordinates. Z retains its original
@@ -347,7 +422,7 @@ fn ring_vertex(centered: vec2f, level: u32, ring: vec4f, half_grid: f32) -> vec3
 }
 
 fn ring_height(vertex: vec3f, level: u32, ring: vec4f) -> f32 {
-    let h = bilinear_height(vertex.xy);
+    let h = stitched_height(vertex.xy);
     if level + 1u < grass.clipmap.y && vertex.z > grass.morph_bands.z {
         let morph = smoothstep(grass.morph_bands.z, grass.morph_bands.w, vertex.z);
         return mix(h, coarse_height(vertex.xy, ring), morph);
@@ -501,7 +576,14 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
         return Candidate();
     }
 
-    let ground = terrain_ground(uv * vec2f(last_sample()));
+    let p = uv * vec2f(last_sample());
+    if !skip_verified && carved(p) {
+        return Candidate();
+    }
+    var ground = terrain_ground(p);
+    if grass.clipmap.y != 0u && ground.normal.y > 0.0 {
+        ground.normal = terrain_normal(p);
+    }
     let normal = unit(grass.normal_from_local * ground.normal, vec3f(0.0));
     let height_from_eye = dot(grass.height_from_eye, vec4f(local.x, ground.height, local.y, 1.0));
     let root = grass.grid_axes * vec3f(from_eye.x, height_from_eye, from_eye.y);
@@ -545,19 +627,28 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
     @builtin(workgroup_id) group: vec3u,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    if lane < 2u {
+    if lane < 4u {
         atomicStore(&accepted[lane], 0u);
     }
     workgroupBarrier();
-    if invocation.x < priority_count() && candidate(invocation.x, false).height > 0.0 {
-        atomicOr(&accepted[lane / 32u], 1u << (lane % 32u));
+    if invocation.x < priority_count() {
+        let blade = candidate(invocation.x, false);
+        if blade.height > 0.0 {
+            let distant = grass.pixel_card_mode == 0u && length(blade.position_from_eye) >= grass.limits.w;
+            atomicOr(&accepted[select(0u, 2u, distant) + lane / 32u], 1u << (lane % 32u));
+        }
     }
     workgroupBarrier();
     if lane == 0u {
-        let mask = vec2u(atomicLoad(&accepted[0]), atomicLoad(&accepted[1]));
-        let count = countOneBits(mask);
-        groups[group.x] = GroupCount(mask, count.x + count.y, 0u);
+        let near_mask = vec2u(atomicLoad(&accepted[0]), atomicLoad(&accepted[1]));
+        let far_mask = vec2u(atomicLoad(&accepted[2]), atomicLoad(&accepted[3]));
+        groups[group.x] = GroupCount(near_mask, far_mask, vec2u(0u));
     }
+}
+
+fn mask_count(mask: vec2u) -> u32 {
+    let counts = countOneBits(mask);
+    return counts.x + counts.y;
 }
 
 // Scan contiguous blocks of groups in parallel, then scan the block totals in shared memory.
@@ -566,15 +657,15 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
     let block = (group_count + SCAN_LANES - 1u) / SCAN_LANES;
     let start = lane * block;
     let end = min(start + block, group_count);
-    var total = 0u;
+    var total = vec2u(0u);
     for (var i = start; i < end; i += 1u) {
         groups[i].offset = total;
-        total += groups[i].count;
+        total += vec2u(mask_count(groups[i].near_mask), mask_count(groups[i].far_mask));
     }
     totals[lane] = total;
     workgroupBarrier();
     for (var step = 1u; step < SCAN_LANES; step <<= 1u) {
-        var prefix = 0u;
+        var prefix = vec2u(0u);
         if lane >= step {
             prefix = totals[lane - step];
         }
@@ -587,10 +678,15 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
         groups[i].offset += base;
     }
     if lane == SCAN_LANES - 1u {
-        let strip_vertices = select(7u, 8u, grass.clump_cell_origin.z != 0u);
-        draw.vertex_count = select(strip_vertices, 20u, grass.pixel_card_mode != 0u);
-        draw.instance_count = min(totals[lane], u32(grass.blade.w));
+        let mixed = grass.clump_cell_origin.z != 0u;
+        let strip = select(select(7u, 8u, mixed), 20u, grass.pixel_card_mode != 0u);
+        draw[0] = DrawIndirectArgs(strip, totals[lane].x, 0u, 0u);
+        draw[1] = DrawIndirectArgs(select(3u, 4u, mixed), totals[lane].y, FAR_VERTEX_BASE, 0u);
     }
+}
+
+fn preceding(mask: vec2u, lane: u32, bit: u32) -> u32 {
+    return select(0u, countOneBits(mask.x), lane >= 32u) + countOneBits(mask[lane / 32u] & (bit - 1u));
 }
 
 @compute @workgroup_size(CULL_LANES) fn cs_main(
@@ -600,19 +696,24 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
 ) {
     let record = groups[group.x];
     let limit = u32(grass.blade.w);
-    if record.offset >= limit {
-        return;
-    }
-    let word = record.mask[lane / 32u];
     let bit = 1u << (lane % 32u);
-    if (word & bit) == 0u {
+    let word = lane / 32u;
+    if record.offset.x + record.offset.y >= limit || ((record.near_mask[word] | record.far_mask[word]) & bit) == 0u {
         return;
     }
-    let earlier = select(0u, countOneBits(record.mask.x), lane >= 32u);
-    let slot = record.offset + earlier + countOneBits(word & (bit - 1u));
-    if slot >= limit {
+    let distant = (record.far_mask[word] & bit) != 0u;
+    let ranks = record.offset + vec2u(preceding(record.near_mask, lane, bit), preceding(record.far_mask, lane, bit));
+    // Cap the combined Morton prefix, independent of bucket and dispatch order. Only
+    // the final admitted lane truncates the counts when the field fills its budget.
+    let priority_rank = ranks.x + ranks.y;
+    if priority_rank >= limit {
         return;
     }
+    if priority_rank + 1u == limit {
+        draw[0].instance_count = ranks.x + select(1u, 0u, distant);
+        draw[1].instance_count = ranks.y + select(0u, 1u, distant);
+    }
+    let slot = select(ranks.x, limit - 1u - ranks.y, distant);
     let blade = candidate(invocation.x, true);
     let angle = random(blade.seed ^ 0xa1e3592fu) * (2.0 * PI);
     let raw_lean = mix(-0.21, 0.31, random(blade.seed ^ 0x458de747u));

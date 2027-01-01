@@ -216,3 +216,251 @@ fn halo_tiles_are_local_and_conflicts_are_atomic() {
     grid.apply_stroke(stroke(RestoreFoliage)).unwrap();
     assert_eq!(grid, before);
 }
+
+mod spline_corridors {
+    use super::*;
+    use nara_core::{Affine3A, Quat, Vec2, Vec3, spline::Spline3d};
+    use nara_world_3d::{
+        Heightfield3dAsset, TerrainSplineCorridor, bake_spline_corridor_into_heightfield,
+    };
+
+    fn line(a: Vec3, b: Vec3) -> Spline3d {
+        Spline3d::try_catmull_rom([a, b], Default::default(), false).unwrap()
+    }
+
+    #[test]
+    fn one_patch_paints_sculpts_and_clears_across_seams() {
+        let mut grid = EditableTerrainGrid::new([3, 3], 8, 1.5, 42).unwrap();
+        let initial = grid.clone();
+        let road = line(Vec3::new(4., 3., 8.), Vec3::new(12., 11., 8.));
+        let config = TerrainSplineCorridor {
+            half_width: 1.,
+            shoulder_width: 2.,
+            elevation_offset: 1.,
+            road_layer: Some(2),
+            clear_foliage: true,
+            sample_spacing: 0.3,
+            ..Default::default()
+        };
+        let patch = grid.apply_spline_corridor(&road, config).unwrap();
+        assert!(
+            patch
+                .sample_deltas()
+                .windows(2)
+                .all(|pair| pair[0].index < pair[1].index)
+        );
+        assert_eq!(
+            grid.tile_sample([0, 0], [8, 8]),
+            grid.tile_sample([1, 1], [0, 0])
+        );
+        for (z, y, weight) in [(8, 8., 255), (7, 8., 255), (6, 4., 128), (5, 0., 0)] {
+            let sample = grid.tile_sample([0, 0], [8, z]).unwrap();
+            assert!((sample.height - y).abs() < 1e-5);
+            assert_eq!(sample.weights, [255 - weight, 0, weight, 0]);
+        }
+        let expected = initial
+            .foliage()
+            .filter(|tree| {
+                let [x, z] = tree.position;
+                (x - x.clamp(4., 12.)).hypot(z - 8.) < 3.
+            })
+            .map(|tree| tree.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(!expected.is_empty());
+        assert_eq!(&expected, grid.deleted_foliage_ids());
+        assert_eq!(expected.len(), patch.foliage_deltas().len());
+        assert_eq!(
+            patch.dirty.normal_rect,
+            Some(TerrainDirtyRect {
+                min: [1, 5],
+                max: [15, 11]
+            })
+        );
+        assert_eq!(
+            patch.dirty.physics_rect,
+            Some(TerrainDirtyRect {
+                min: [1, 5],
+                max: [14, 10]
+            })
+        );
+        assert_eq!(
+            patch.dirty.nav_rect,
+            Some(TerrainDirtyRect {
+                min: [0, 3],
+                max: [16, 12]
+            })
+        );
+        assert_eq!(
+            patch.dirty.affected_tiles,
+            [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]].into()
+        );
+        let after = grid.to_bytes();
+        grid.undo_patch(&patch).unwrap();
+        assert_eq!(grid.to_bytes(), initial.to_bytes());
+        grid.redo_patch(&patch).unwrap();
+        assert_eq!(grid.to_bytes(), after);
+        grid.reseed(99);
+        grid.apply_stroke(TerrainBrushStroke {
+            center: [8., 8.],
+            radius: 0.5,
+            ..stroke(Raise)
+        })
+        .unwrap();
+        let changed = grid.clone();
+        assert_eq!(grid.undo_patch(&patch), Err(TerrainBrushError::Conflict));
+        assert_eq!(grid, changed);
+    }
+
+    #[test]
+    fn curved_and_closed_paths_blend_each_sample_once_and_clip_the_halo() {
+        let mut grid = EditableTerrainGrid::new([4, 4], 8, 0., 7).unwrap();
+        let road = Spline3d::try_catmull_rom(
+            [
+                Vec3::new(0., 4., 0.),
+                Vec3::new(24., 4., 0.),
+                Vec3::new(24., 4., 24.),
+                Vec3::new(0., 4., 24.),
+            ],
+            Default::default(),
+            true,
+        )
+        .unwrap();
+        let config = TerrainSplineCorridor {
+            flatten_strength: 0.5,
+            road_layer: Some(1),
+            road_weight: 0.25,
+            sample_spacing: 0.25,
+            ..Default::default()
+        };
+        let patch = grid.apply_spline_corridor(&road, config).unwrap();
+        assert_eq!(
+            grid.tile_sample([0, 0], [0, 0]).unwrap(),
+            TerrainSample {
+                height: 2.,
+                weights: [191, 64, 0, 0]
+            }
+        );
+        assert_eq!(patch.dirty.normal_rect.unwrap().min, [0, 0]);
+        assert!(!patch.dirty.affected_tiles.contains(&[1, 1]));
+        assert!(patch.foliage_deltas().is_empty());
+        let outside = line(Vec3::splat(-50.), Vec3::splat(-40.));
+        assert!(
+            grid.apply_spline_corridor(&outside, config)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn invalid_corridors_leave_both_destinations_unchanged() {
+        let mut grid = EditableTerrainGrid::new([1, 1], 8, 0., 10).unwrap();
+        let mut field = Heightfield3dAsset::flat(3, 5, Vec2::splat(4.), 0.).unwrap();
+        let initial = (grid.clone(), field.clone());
+        let good = TerrainSplineCorridor::default();
+        let road = Spline3d::default();
+        for bad in [
+            TerrainSplineCorridor {
+                half_width: 0.,
+                ..good
+            },
+            TerrainSplineCorridor {
+                shoulder_width: -0.1,
+                ..good
+            },
+            TerrainSplineCorridor {
+                elevation_offset: f32::NAN,
+                ..good
+            },
+            TerrainSplineCorridor {
+                flatten_strength: 1.01,
+                ..good
+            },
+            TerrainSplineCorridor {
+                road_layer: Some(4),
+                ..good
+            },
+            TerrainSplineCorridor {
+                road_weight: f32::INFINITY,
+                ..good
+            },
+            TerrainSplineCorridor {
+                road_weight: -1.,
+                ..good
+            },
+            TerrainSplineCorridor {
+                sample_spacing: 0.,
+                ..good
+            },
+            TerrainSplineCorridor {
+                sample_spacing: f32::MIN_POSITIVE,
+                ..good
+            },
+        ] {
+            assert_eq!(
+                grid.apply_spline_corridor(&road, bad),
+                Err(TerrainBrushError::InvalidStroke)
+            );
+            assert_eq!(
+                bake_spline_corridor_into_heightfield(&mut field, Affine3A::IDENTITY, &road, bad),
+                Err(TerrainBrushError::InvalidStroke)
+            );
+        }
+        assert_eq!(
+            bake_spline_corridor_into_heightfield(
+                &mut field,
+                Affine3A::from_scale(Vec3::ZERO),
+                &road,
+                good
+            ),
+            Err(TerrainBrushError::InvalidGrid)
+        );
+        assert_eq!((grid, field), initial);
+    }
+
+    #[test]
+    fn procedural_bake_respects_world_width_elevation_and_rectangular_sample_pitch() {
+        let mut field =
+            Heightfield3dAsset::from_fn(9, 17, Vec2::new(8., 8.), 2., |_, _| 1.).unwrap();
+        let pose = Affine3A::from_scale_rotation_translation(
+            Vec3::new(2., 3., 1.),
+            Quat::IDENTITY,
+            Vec3::new(10., 5., -3.),
+        );
+        let path = line(Vec3::new(6., 16., -3.), Vec3::new(14., 16., -3.));
+        let config = TerrainSplineCorridor {
+            half_width: 1.,
+            shoulder_width: 2.,
+            elevation_offset: 1.,
+            road_layer: Some(3),
+            ..Default::default()
+        };
+        let dirty = bake_spline_corridor_into_heightfield(&mut field, pose, &path, config).unwrap();
+        assert_eq!(
+            dirty.physics_rect,
+            Some(TerrainDirtyRect {
+                min: [2, 2],
+                max: [14, 6]
+            })
+        );
+        assert_eq!(
+            dirty.normal_rect,
+            Some(TerrainDirtyRect {
+                min: [1, 1],
+                max: [15, 7]
+            })
+        );
+        assert_eq!(dirty.affected_tiles, [[0, 0]].into());
+        assert_eq!(field.sample_height(0., 0.), Some(4.));
+        assert_eq!(field.sample_height(0., 2.), Some(3.));
+        assert_eq!(field.sample_height(0., 3.), Some(2.));
+        assert_eq!(field.splat_weights().unwrap()[4 * 17 + 8], [0, 0, 0, 255]);
+        assert_eq!(field.splat_weights().unwrap()[0], [255, 0, 0, 0]);
+        let id = field.generation();
+        let outside = line(Vec3::splat(60.), Vec3::splat(80.));
+        assert_eq!(
+            bake_spline_corridor_into_heightfield(&mut field, pose, &outside, config).unwrap(),
+            TerrainDirtyPropagation::default()
+        );
+        assert_eq!(field.generation(), id);
+    }
+}

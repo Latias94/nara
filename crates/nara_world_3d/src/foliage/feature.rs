@@ -1,5 +1,6 @@
 mod gpu;
 mod interactions;
+mod terrain;
 mod trail;
 
 use std::{
@@ -28,6 +29,7 @@ use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 
 use crate::{
     GpuWorldInteractor3d, Heightfield3dAsset, MAX_WORLD_INTERACTORS, Terrain3d,
+    TerrainTileGeometry,
     clipmap::{effective_ring_count, ring_resolution},
     gpu::{Surface, finite, rgb, shadow_view},
     heightfield::SharedHeightfieldBuffers,
@@ -44,12 +46,6 @@ type FieldQuery = (
     &'static GlobalTransform,
     &'static InheritedVisibility,
 );
-type TerrainQuery = (
-    nara_ecs::Ref<'static, Terrain3d>,
-    &'static GlobalTransform,
-    &'static InheritedVisibility,
-);
-
 pub(super) struct TerrainMaterialInfo {
     pub(super) entity: Entity,
     pub(super) layer_colors: [[f32; 4]; TerrainMaterialSet3d::MAX_LAYERS],
@@ -95,6 +91,11 @@ impl TerrainMaterialInfo {
 pub(super) struct TerrainClipmap {
     surface: Surface<FoliageField3d>,
     pub(super) heightfield: Arc<Heightfield3dAsset>,
+    samples: Arc<[f32]>,
+    pad: u32,
+    holes: u32,
+    steps: [f32; 4],
+    half_grids: [f32; 4],
     pub(super) resolution: u32,
     pub(super) rings: usize,
     pub(super) layers: RenderLayers,
@@ -106,11 +107,17 @@ impl TerrainClipmap {
         surface: Surface<FoliageField3d>,
         terrain: &Terrain3d,
         material: Arc<TerrainMaterialInfo>,
+        geometry: &TerrainTileGeometry,
     ) -> Self {
         let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
         Self {
             surface,
             heightfield: Arc::clone(&terrain.heightfield),
+            samples: geometry.samples(terrain),
+            pad: u32::from(geometry.has_apron),
+            holes: geometry.coverage[2],
+            steps: geometry.steps,
+            half_grids: geometry.half_grids,
             resolution,
             rings: effective_ring_count(
                 &terrain.heightfield,
@@ -180,16 +187,8 @@ impl ResolvedField<'_> {
 pub struct FoliageFeature3d {
     compute_unavailable: bool,
     query: Option<(WorldId, QueryState<FieldQuery>)>,
-    terrains: Option<(WorldId, QueryState<TerrainQuery>)>,
+    terrains: terrain::TerrainInputs,
     heightfield_buffers: SharedHeightfieldBuffers,
-    materials: HashMap<
-        Entity,
-        (
-            Option<nara_ecs::bevy_ecs::change_detection::Tick>,
-            Arc<TerrainMaterialInfo>,
-        ),
-    >,
-    captured: HashSet<Entity>,
     field_trails: Vec<(usize, f32, bool, TrailSampleBinding)>,
     pending_trails: Vec<(bool, TrailSampleBinding)>,
     selection_ranges: Vec<Range<u64>>,
@@ -235,6 +234,10 @@ impl FoliageFeature3d {
 }
 
 impl RenderFeature3d for FoliageFeature3d {
+    fn name(&self) -> &'static str {
+        "world.foliage"
+    }
+
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
@@ -333,21 +336,6 @@ impl RenderFeature3d for FoliageFeature3d {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
         }
-        if self
-            .terrains
-            .as_ref()
-            .is_none_or(|(id, _)| *id != world.id())
-        {
-            self.materials.clear();
-        }
-        self.materials
-            .retain(|&entity, _| world.get::<Terrain3d>(entity).is_some());
-        let captured = &mut self.captured;
-        captured.clear();
-        match &mut self.terrains {
-            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
-            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
-        }
         if let Some((_, query)) = &self.query {
             self.fields.extend(query.iter_manual(world).filter_map(
                 |(entity, field, transform, visibility)| {
@@ -357,44 +345,6 @@ impl RenderFeature3d for FoliageFeature3d {
                     {
                         return None;
                     }
-                    let terrain_entity = field.terrain.unwrap_or(entity);
-                    let terrain = self.terrains.as_ref().and_then(|(_, query)| {
-                        let (terrain, pose, visibility) =
-                            query.get_manual(world, terrain_entity).ok()?;
-                        if !visibility.get() {
-                            return None;
-                        }
-                        let pose = world
-                            .get_resource::<nara_render_data::CameraPresentationPoses>()
-                            .map_or_else(
-                                || pose.affine(),
-                                |poses| poses.resolve(terrain_entity, pose),
-                            );
-                        let mut surface = Surface::new(entity, field.clone(), pose)?;
-                        surface.origin_exempt =
-                            nara_scene::spatial::is_origin_exempt(world, terrain_entity);
-                        let changed = terrain.last_changed();
-                        if captured.insert(terrain_entity)
-                            && self
-                                .materials
-                                .get(&terrain_entity)
-                                .is_none_or(|(tick, _)| *tick != Some(changed))
-                        {
-                            let revision = (world.read_change_tick() != changed).then_some(changed);
-                            self.materials.insert(
-                                terrain_entity,
-                                (
-                                    revision,
-                                    Arc::new(TerrainMaterialInfo::from_terrain(
-                                        terrain_entity,
-                                        &terrain,
-                                    )),
-                                ),
-                            );
-                        }
-                        let material = Arc::clone(&self.materials.get(&terrain_entity)?.1);
-                        Some(TerrainClipmap::from_terrain(surface, &terrain, material))
-                    });
                     let pose = world
                         .get_resource::<nara_render_data::CameraPresentationPoses>()
                         .map_or_else(
@@ -409,11 +359,12 @@ impl RenderFeature3d for FoliageFeature3d {
                             .get::<RenderLayers>(entity)
                             .copied()
                             .unwrap_or_default(),
-                        terrain,
+                        terrain: None,
                     })
                 },
             ));
         }
+        self.terrains.link(world, frames, &mut self.fields);
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
@@ -627,7 +578,7 @@ impl RenderFeature3d for FoliageFeature3d {
         {
             state.admit_draw(gpu.gpu_context(), view, BladePass::Velocity)?;
             self.pipeline = Some(state.pipeline(gpu.device(), view, BladePass::Velocity));
-            gpu.record_draw_calls(draws.len());
+            gpu.record_draw_calls(2 * draws.len());
         }
         Ok(())
     }
@@ -878,7 +829,7 @@ impl FoliageFeature3d {
             let splats = &field.surface.component.heightfield;
             let clipmap = field.terrain;
             let heights = clipmap.map_or(splats, |terrain| &terrain.heightfield);
-            let terrain_material = clipmap.map(|terrain| terrain.material.as_ref());
+
             let needs_coverage = uniform.has_non_grass_species();
             let motion = state.prepare_motion_binding(
                 gpu,
@@ -890,7 +841,7 @@ impl FoliageFeature3d {
                 gpu,
                 self.next_slot,
                 [heights, splats],
-                terrain_material,
+                clipmap,
                 needs_coverage,
                 motion,
                 uniform,
@@ -953,7 +904,7 @@ impl FoliageFeature3d {
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
             self.velocity_draws.insert(view.view.id, self.draws.clone());
         }
-        gpu.record_draw_calls(count);
+        gpu.record_draw_calls(2 * count);
         Ok(())
     }
 

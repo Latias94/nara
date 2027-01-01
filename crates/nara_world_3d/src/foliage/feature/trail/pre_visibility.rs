@@ -181,6 +181,10 @@ impl FoliageTrailPreVisibility {
 }
 
 impl RenderFeature3d for FoliageTrailPreVisibility {
+    fn name(&self) -> &'static str {
+        "world.foliage.trail"
+    }
+
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,

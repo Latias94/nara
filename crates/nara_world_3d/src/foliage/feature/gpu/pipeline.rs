@@ -70,6 +70,40 @@ fn webgpu_core_foliage_layouts() {
     crate::gpu::assert_visibility(FOLIAGE_3D(), 0, &e.render);
     crate::gpu::assert_visibility(FOLIAGE_3D(), 2, &e.motion);
     check(Compute, &[&e.compute, &e.scratch], (6, 0), "Native-6");
+    crate::gpu::assert_visibility(FOLIAGE_CULL_3D(), 0, &e.compute);
+    crate::gpu::assert_visibility(FOLIAGE_CULL_3D(), 1, &e.scratch);
+    let module = naga::front::wgsl::parse_str(FOLIAGE_CULL_3D()).unwrap();
+    let array = |group, binding| {
+        let (_, var) = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| var.binding == Some(naga::ResourceBinding { group, binding }))
+            .unwrap();
+        let naga::TypeInner::Array { base, size, stride } = module.types[var.ty].inner else {
+            panic!("expected a storage array");
+        };
+        (base, size, u64::from(stride))
+    };
+    assert_eq!(array(1, 0).2, GROUP_SCAN_SIZE);
+    let (args, count, stride) = array(0, 4);
+    assert_eq!(count, naga::ArraySize::Constant(2.try_into().unwrap()));
+    assert_eq!(stride, INDIRECT_STRIDE);
+    assert_eq!(std::mem::size_of_val(&INDIRECT_INITIAL), 32);
+    let naga::TypeInner::Struct { members, span } = &module.types[args].inner else {
+        panic!("expected DrawIndirectArgs");
+    };
+    assert_eq!(*span, 16);
+    assert!(
+        members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap(), m.offset))
+            .eq([
+                ("vertex_count", 0),
+                ("instance_count", 4),
+                ("first_vertex", 8),
+                ("first_instance", 12),
+            ])
+    );
     check(
         Compute,
         &[&trail_compute_layout_entries()],
@@ -248,7 +282,7 @@ impl FoliageGpu {
             (FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE, 16),
             (
                 FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE,
-                4 * FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0],
+                8 * FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0],
             ),
             (FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE, 16),
         ] {

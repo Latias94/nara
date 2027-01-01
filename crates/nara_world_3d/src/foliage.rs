@@ -21,10 +21,10 @@ pub use feature::FoliageFeature3d;
 
 // WGSL Blade packs three 16-byte vectors (position+height, facing+width+lean,
 // packed_normal+packed_ground_species+packed_variation+clump_bend_xy).
-// One GroupCount holds a 64-bit mask, count and offset. cs_scan stripes all groups
+// One GroupCount holds two 64-bit masks and two offsets. cs_scan stripes all groups
 // across its lanes in a loop.
 const BLADE_SIZE: u64 = 48;
-const GROUP_SCAN_SIZE: u64 = 16;
+const GROUP_SCAN_SIZE: u64 = 24;
 const CULL_LANES: u32 = 64;
 #[cfg(any(feature = "render", test))]
 pub(crate) const CLUMP_MAX_HEIGHT_GAIN: f32 = 1.24 * 1.28 - 1.0;
@@ -344,6 +344,8 @@ impl FoliageField3d {
         self
     }
 
+    /// World distance where curved blades finish morphing into triangles or species cards.
+    /// Zero forces distant geometry. Pixel-art cards retain their stepped silhouette.
     #[must_use]
     pub const fn with_lod_distance(mut self, distance: f32) -> Self {
         self.settings.lod_distance = distance;

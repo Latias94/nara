@@ -8,6 +8,8 @@ import package::world3d::lighting::{
     world_visibility,
 };
 
+// first_vertex selects topology without a second pipeline or a nonzero first_instance.
+const FAR_VERTEX_BASE = 20u;
 const CLUMP_LEAN_MAX: f32 = 0.65;
 const TRAIL_RES_F32: f32 = 256.0;
 
@@ -25,7 +27,10 @@ struct Foliage {
     field: vec4u, // Source columns, rows, seed, and splat channel (4+ disables filtering).
     terrain: vec4f, // Source XZ extent, height scale, and minimum world elevation.
     splat_grid: vec4f, // Splat columns, rows, and XZ extent.
-    clipmap: vec4u, // Ring resolution and effective count. Zero count uses source triangles.
+    clipmap: vec4u, // Ring resolution/count, apron width, hole bitset word offset (0 disables).
+    edge_steps: vec4f,
+    edge_half: vec4f,
+    edge_camera: vec4f,
     morph_bands: vec4f, // Anchor blend start/end, height blend start/end.
     rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
     limits: vec4f, // Minimum up cosine, minimum splat weight, view and LOD distances.
@@ -300,8 +305,10 @@ fn sample_trail(blade: Blade, terrain_normal: vec3f) -> vec4f {
     return vec4f(outward, final_crush);
 }
 
-fn blade_vertex(vertex: u32, instance: u32, projection: mat4x4f, globals: GlobalShaderParams, motion: vec4f, origin_delta: vec3f) -> BladeVertex {
-    let blade = blades[instance];
+fn blade_vertex(vertex_index: u32, instance: u32, projection: mat4x4f, globals: GlobalShaderParams, motion: vec4f, origin_delta: vec3f) -> BladeVertex {
+    let distant = vertex_index >= FAR_VERTEX_BASE;
+    let vertex = select(vertex_index, vertex_index - FAR_VERTEX_BASE, distant);
+    let blade = blades[select(instance, u32(grass.blade.w) - 1u - instance, distant)];
     let terrain_normal = unpack_octahedral_normal(blade.packed_normal);
     let variation = unpack4x8unorm(blade.packed_variation);
     let tint = variation.x;
@@ -309,7 +316,10 @@ fn blade_vertex(vertex: u32, instance: u32, projection: mat4x4f, globals: Global
     let species_slot = unpack_species_slot(blade.packed_ground_species);
     let kind = species_kind_for_slot(species_slot);
     let card = grass.pixel_card_mode != 0u;
-    var t = f32(vertex / 2u) / 3.0;
+    let distance_to_eye = length(blade.position_from_eye + origin_delta);
+    let cutoff = max(grass.limits.w, 0.0001);
+    let morph = select(smoothstep(0.8 * cutoff, cutoff, distance_to_eye), 1.0, distant);
+    var t = f32(vertex / 2u) / select(3.0, 1.0, distant);
     var side = select(-1.0, 1.0, vertex % 2u == 1u);
     if card {
         // Five adjoining columns in one strip. Duplicate edges make vertical steps
@@ -362,6 +372,9 @@ fn blade_vertex(vertex: u32, instance: u32, projection: mat4x4f, globals: Global
         bend_profile = t * t * t;
         bend_deriv = 3.0 * t * t;
     }
+    // Converge the strip and its tangent to the root-to-tip chord before switching.
+    bend_profile = mix(bend_profile, t, morph);
+    bend_deriv = mix(bend_deriv, 1.0, morph);
     let center = blade.position_from_eye + span * t + curve * bend_profile;
     let tangent = span + curve * bend_deriv;
     let normal = unit(cross(across, tangent), terrain_normal);
@@ -387,8 +400,8 @@ fn blade_vertex(vertex: u32, instance: u32, projection: mat4x4f, globals: Global
     var half_width = 0.0;
     var allow_edge_widening = false;
     var out_side = side;
+    let taper = (1.0 - t) * (1.0 + t * 0.62 * (1.0 - morph));
     if kind == 0u {
-        let taper = (1.0 - t) * (1.0 + t * 0.62);
         half_width = 0.5 * blade.width * taper;
         allow_edge_widening = t < 1.0;
         out_side = select(side, 0.0, t == 1.0);
@@ -406,16 +419,20 @@ fn blade_vertex(vertex: u32, instance: u32, projection: mat4x4f, globals: Global
         half_width = blade.width * mix(0.50, 0.85, smoothstep(0.55, 0.78, t));
     }
 
+    if kind != 0u {
+        // Constant-width cards keep the fragment silhouette coordinates affine.
+        let carrier = array(0.0, 1.15, 1.15, 1.25, 0.85);
+        half_width = mix(half_width, blade.width * carrier[kind], morph);
+    }
     let edge = across * half_width;
     let point = center + side * edge;
     let center_clip = projection * vec4f(center, 1.0);
     var clip = projection * vec4f(point, 1.0);
     if allow_edge_widening && center_clip.w > 0.0 {
-        let taper = (1.0 - t) * (1.0 + t * 0.62);
         let vertical = screen_direction(projection, center_clip, tangent);
         let lateral = unit(vec3f(vertical.y, -vertical.x, 0.0), vec3f(1.0, 0.0, 0.0)).xy;
         let half_px = dot(screen_direction(projection, center_clip, edge), lateral) / max(center_clip.w * center_clip.w, 1.0e-8);
-        let distance_fade = smoothstep(grass.limits.w, grass.limits.z, length(blade.position_from_eye + origin_delta));
+        let distance_fade = smoothstep(grass.limits.w, grass.limits.z, distance_to_eye);
         let minimum = mix(0.50, 0.18, distance_fade) * taper * min(blade.width / grass.blade.x, 1.0);
         let widening = clamp(minimum - abs(half_px), 0.0, mix(0.50, 0.10, distance_fade));
         let delta = lateral * grass.phases.zw * (select(-side, side, half_px >= 0.0) * widening * clip.w);
