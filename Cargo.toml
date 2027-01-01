@@ -346,17 +346,13 @@ nara_world_3d = { workspace = true, optional = true }
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
-nara_render_host = { workspace = true, features = ["gpu-resource-stats"] }
 blake3.workspace = true
 bytemuck.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
-# The stress example decodes trace events through runtime_wire.
-nara_reflect = { workspace = true, features = ["serde"] }
 nara_test_support = { path = "tests/support", default-features = false }
-nara_render_3d = { workspace = true, features = ["shader-reflect"] }
 tempfile.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
@@ -364,7 +360,11 @@ nara_dev_runtime = { workspace = true, optional = true }
 
 [features]
 default = ["runtime-core", "runtime-input", "runtime-window"]
-headless = ["runtime-core"]
+# Cargo required-features is conjunctive. Share markers across the alternative
+# profile and DW-9 entry points without enabling any extra runtime services.
+runtime-profile = ["runtime-core"]
+dw9-cross-track = []
+headless = ["runtime-profile"]
 net = ["dep:nara_net", "dep:nara_core", "dep:nara_reflect", "nara_net/rooms", "nara_dev_runtime?/net"]
 net-ecs = ["net", "runtime-core", "nara_net/ecs"]
 net-rollback = ["net-ecs", "runtime-input", "nara_net/rollback"]
@@ -378,8 +378,8 @@ net-browser = ["net", "dep:nara_net_web"]
 net-verim = ["net", "nara_net/verim"]
 net-baryx-2d = ["net-rollback", "physics-2d", "nara_net/baryx-2d"]
 net-baryx-3d = ["net-rollback", "physics-3d", "nara_net/baryx-3d"]
-2d = ["physics-2d", "render-2d", "camera-rig-2d", "picking-2d", "scene-cooked", "content"]
-3d = ["physics-3d", "render-3d", "camera-rig-3d", "picking-3d", "ragdoll", "scene-cooked", "content"]
+2d = ["runtime-profile", "physics-2d", "render-2d", "camera-rig-2d", "picking-2d", "scene-cooked", "content"]
+3d = ["runtime-profile", "physics-3d", "render-3d", "camera-rig-3d", "picking-3d", "ragdoll", "scene-cooked", "content"]
 full-2d = ["2d", "nav-2d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
 full-3d = ["3d", "world-3d", "gi-3d", "nav-3d", "audio-device", "audio-occlusion-3d", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
 dev-2d = ["full-2d", "nav-bake-2d", "asset-image-import", "asset-image-raster", "shader-wesl", "debug-hud", "ui-source", "texture-gen", "geometry-gen"]
@@ -402,7 +402,7 @@ profiling = ["telemetry", "nara_app/profiling"]
 dev-profiler = ["profiling", "gpu-timestamps", "nara_window/telemetry", "nara_telemetry/chrome"]
 video = ["dep:nara_video"]
 video-reference-codec = ["video", "nara_video/reference-codec", "nara_video_render?/reference-codec"]
-video-render = ["video", "render-wgpu", "dep:nara_video_render"]
+video-render = ["video", "render-wgpu", "dep:nara_video_render", "nara_test_support/video-gpu"]
 video-web = ["video-render", "dep:nara_video_web"]
 platform = ["dep:nara_platform"]
 platform-mock = ["platform", "nara_platform/mock", "nara_test_support/cross-track"]
@@ -412,7 +412,7 @@ debug-draw = ["render-wgpu", "nara_render_core/debug-draw", "nara_render_2d?/deb
 debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_render_host/render-diagnostics", "nara_ui/debug-hud", "nara_nav?/debug-draw", "nara_ai?/debug-draw"]
 replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input"]
-runtime-window = ["runtime-core", "dep:nara_window", "nara_test_support/desktop"]
+runtime-window = ["runtime-core", "dep:nara_window"]
 scene-authoring = ["runtime-core", "nara_scene/authoring", "nara_animation/authoring", "nara_content?/authoring"]
 scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_animation/runtime", "nara_sprite_anim?/scene", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_nav?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
 scene-3d = ["runtime-core", "nara_ui?/world-ui"]
@@ -426,7 +426,7 @@ ai-nav-3d = ["ai-spatial", "nav-3d", "nara_ai/nav-3d"]
 ai-spatial = ["ai", "nara_ai/spatial"]
 ai-htn = ["ai", "nara_ai/htn"]
 ai-crowd = ["ai", "nara_ai/crowd"]
-narrative = ["runtime-core", "dep:nara_narrative", "nara_narrative/runtime"]
+narrative = ["runtime-core", "dep:nara_narrative", "nara_narrative/runtime", "dw9-cross-track"]
 save = ["runtime-core", "dep:nara_save"]
 web-save = ["save", "nara_save/web-save"]
 sprite-anim = ["runtime-core", "nara_sprite_anim/runtime", "nara_dev_runtime?/sprite-anim"]
@@ -454,9 +454,9 @@ audio-occlusion-3d = ["audio", "physics-3d", "nara_audio/occlusion-3d"]
 world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_world_3d", "nara_dev_runtime?/render-data-3d"]
 sprite-3d-sim = ["scene-3d", "sprite-anim", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_sprite_3d", "nara_sprite_3d/runtime", "nara_dev_runtime?/render-data-3d"]
 gridmap-3d = ["scene-3d", "dep:nara_gridmap_3d_bridge", "nara_gridmap_3d_bridge?/render", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_gridmap_3d", "nara_gridmap_3d/runtime", "nara_dev_runtime?/render-data-3d"]
-render-3d = ["nara_gridmap_3d_bridge?/render", "sprite-anim", "animation-3d", "render-wgpu", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu", "nara_dev_runtime?/render-data-3d"]
+render-3d = ["nara_gridmap_3d_bridge?/render", "sprite-anim", "animation-3d", "render-wgpu", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu", "nara_dev_runtime?/render-data-3d", "nara_test_support/shader-3d"]
 sprite-3d = ["render-3d", "sprite-3d-sim", "nara_sprite_3d/wgpu"]
-world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
+world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render", "nara_test_support/trace"]
 gi-3d = ["render-3d", "dep:nara_gi_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui", "nara_dev_runtime?/ui-inspect"]
 presentation-ui = ["nara_test_support/ui-source", "runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
@@ -484,9 +484,9 @@ shader-reflect = [
 shader-wesl = ["shader-reflect", "nara_render_core/shader-wesl", "nara_post_process?/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material", "nara_render_2d?/material-authoring", "nara_pbr_shader?/authoring"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_host?/winit"]
-dev-agent = ["dep:nara_dev_runtime", "supervised-play", "render-wgpu", "nara_render_host/dev-runtime", "nara_ui?/ui-inspect", "nara_dev_runtime?/scene", "nara_dev_runtime?/render-data"]
+dev-agent = ["dep:nara_dev_runtime", "supervised-play", "render-wgpu", "nara_render_host/dev-runtime", "nara_ui?/ui-inspect", "nara_dev_runtime?/scene", "nara_dev_runtime?/render-data", "dw9-cross-track"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
-audio = ["runtime-core", "dep:nara_audio", "nara_ui?/audio", "nara_dev_runtime?/audio"]
+audio = ["runtime-core", "dep:nara_audio", "nara_ui?/audio", "nara_dev_runtime?/audio", "dw9-cross-track"]
 audio-authoring = ["audio", "nara_audio/authoring"]
 audio-device = ["audio", "nara_audio/device"]
 audio-pipewire = ["audio-device", "nara_audio/pipewire"]
@@ -499,7 +499,7 @@ nav-3d = ["nara_gridmap_3d_bridge?/nav", "scene-3d", "nara_nav/3d", "nara_net?/n
 nav-bake-2d = ["nav-2d", "nara_nav_bake/2d"]
 nav-bake-3d = ["nav-3d", "nara_nav_bake/3d", "nara_nav_bake/physics-3d"]
 gamepad = ["runtime-input", "nara_input/gamepad"]
-render-wgpu = ["runtime-window", "dep:nara_post_process", "dep:nara_render_core", "dep:nara_render_data", "dep:nara_render_host", "nara_render_core/wgpu", "nara_render_host/offscreen-runtime", "nara_render_2d?/wgpu"]
+render-wgpu = ["runtime-window", "dep:nara_post_process", "dep:nara_render_core", "dep:nara_render_data", "dep:nara_render_host", "nara_render_core/wgpu", "nara_render_host/offscreen-runtime", "nara_render_2d?/wgpu", "nara_test_support/desktop-gpu"]
 serde = [
     "nara_asset?/serde",
     "nara_core?/serde",
@@ -515,6 +515,34 @@ serde = [
     "nara_sprite_anim?/serde",
     "nara_window?/serde",
 ]
+
+[[test]]
+name = "ai_root_observe"
+required-features = ["ai", "dev-agent"]
+
+[[test]]
+name = "dw9_cross_track"
+required-features = ["dw9-cross-track", "runtime-core"]
+
+[[test]]
+name = "dw10_cross_track"
+required-features = ["platform-mock", "runtime-core"]
+
+[[test]]
+name = "gallery_first_game_capture"
+required-features = ["full-2d"]
+
+[[test]]
+name = "net"
+required-features = ["net"]
+
+[[test]]
+name = "partition_ledger_save"
+required-features = ["scene-cooked", "save"]
+
+[[test]]
+name = "runtime_profiles"
+required-features = ["runtime-profile"]
 
 [[test]]
 name = "hodox_gate_b"

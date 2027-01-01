@@ -383,7 +383,8 @@ jobs:
           cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --exclude nara_shot --lib --bins --tests
           --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_audio/occlusion-3d,nara_input/serde,nara_nav_bake/2d,nara_nav_bake/physics-3d,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
-          --features nara_texture_gen/render-data,nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
+          --features nara_texture_gen/render-data,nara/runtime-2d,nara/save,nara/platform-mock,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
+          --features nara_render_host/render-diagnostics,nara_render_3d/shader-wesl
           -E 'not (binary_id(=nara::integration) & test(/^ordered_hierarchy::/))' --no-tests fail --no-fail-fast
       - name: Test Wave 113 lifecycle models, input admission and causal MCP wire contracts
         if: matrix.suite == 'core' && runner.os == 'Linux'
@@ -535,7 +536,7 @@ jobs:
         if: matrix.suite == 'render'
         run: >-
           cargo nextest run --locked -p nara -p nara_render_core -p nara_render_host -p nara_post_process -p nara_render_2d -p nara_render_3d -p nara_vfx_3d -p nara_sprite_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
-          --features nara_render_host/winit,nara_render_host/offscreen,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_sprite_3d/wgpu,nara_ui/wgpu
+          --features nara_render_host/winit,nara_render_host/offscreen,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_sprite_3d/wgpu,nara_ui/wgpu,nara_ui/fret-authoring,nara/platform-mock
           --features nara/ui-source,nara/debug-hud,nara/nav-3d,nara/render-3d,nara/sprite-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
           -E 'package(nara_render_host) | package(nara_post_process) | package(nara_render_3d) | package(nara_vfx_3d) | package(nara_sprite_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail
       - name: Test disabled profiler on software Vulkan
@@ -555,7 +556,7 @@ jobs:
         run: >-
           cargo nextest run --locked --profile ci-sw-gpu -p nara -p nara_render_core -p nara_render_host -p nara_post_process -p nara_render_2d -p nara_render_3d -p nara_vfx_3d --lib --tests
           --features nara/ui-source,nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
-          --features nara/asset-cooked,nara/physics-2d,nara/scene-cook
+          --features nara/asset-cooked,nara/physics-2d,nara/scene-cook,nara/platform-mock,nara/video-render
           --features nara/debug-hud,nara_post_process/shader-wesl,nara_render_2d/material-authoring,nara_render_2d/shader-wesl
           --no-tests fail
       - name: Test temporal post-process on software Vulkan

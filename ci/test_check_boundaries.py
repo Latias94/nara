@@ -701,6 +701,26 @@ class PackagingEscapeTests(unittest.TestCase):
         check_boundaries.check_nextest_gpu_coverage(self.root)
 
 
+class NextestMemoryHeavyTests(unittest.TestCase):
+    def setUp(self):
+        self.data = check_boundaries.tomllib.loads(Path(".config/nextest.toml").read_text(encoding="utf-8"))
+
+    def test_stress_cases_match_rust_modules_and_exclude_light_tests(self):
+        check_boundaries.check_nextest_memory_heavy(self.data)
+        overrides = self.data["profile"]["default"]["overrides"]
+        rule = next(entry for entry in overrides if entry.get("test-group") == "memory-heavy")
+        original = rule["filter"]
+        for changed in (original.replace("budget_tests::", "renamed::"), original + " | binary_id(=nara_audio)"):
+            rule["filter"] = changed
+            with self.assertRaisesRegex(SystemExit, "memory-heavy"):
+                check_boundaries.check_nextest_memory_heavy(self.data)
+
+    def test_parallelism_cannot_drift(self):
+        self.data["test-groups"]["memory-heavy"]["max-threads"] = 32
+        with self.assertRaisesRegex(SystemExit, "max-threads"):
+            check_boundaries.check_nextest_memory_heavy(self.data)
+
+
 class FretLockfileTests(unittest.TestCase):
     def assert_rejects_source(self, path, source):
         load = check_boundaries.tomllib.load
@@ -2219,6 +2239,31 @@ class SourceSizeTests(unittest.TestCase):
 
 
 class ProfileFeatureTests(unittest.TestCase):
+    def test_root_smoke_and_narrow_ci_targets(self):
+        manifest = check_boundaries.tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+        gates = {target["name"]: set(target["required-features"]) for target in manifest["test"]}
+
+        def enabled(*features):
+            pending = list(features)
+            active = set()
+            while pending:
+                feature = pending.pop()
+                if feature not in active:
+                    active.add(feature)
+                    pending.extend(manifest["features"].get(feature, ()))
+            return {name for name, required in gates.items() if required <= active}
+
+        for path in Path("tests").glob("*.rs"):
+            self.assertIn(path.stem, gates)
+        self.assertEqual(enabled("default"), set())
+        for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
+            self.assertIn("runtime_profiles", enabled(profile))
+        self.assertIn("dw9_cross_track", enabled("net-rollback", "audio", "scene-cooked"))
+        self.assertIn("dw9_cross_track", enabled("presentation-ui", "ui-source", "dev-agent"))
+        self.assertIn("dw9_cross_track", enabled("runtime-ui", "narrative", "content"))
+        self.assertIn("dw10_cross_track", enabled("headless", "platform-mock"))
+        self.assertIn("dw10_cross_track", enabled("video-render", "platform-mock"))
+
     def test_manifest_declares_the_dev_aliases_outside_shipping_profiles(self):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]

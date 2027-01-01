@@ -1928,6 +1928,40 @@ def workspace_test_cases(root):
             yield from rust_test_cases(path, name + "::" + path.parent.name)
 
 
+MEMORY_HEAVY_TESTS = {
+    "nara_geometry_gen": {
+        "flat_expansion_rejected_before_mutation",
+        "mirrored_uv_splits_preserve_full_mesh_on_capacity_error",
+        "zero_blend_without_aux_needs_no_storage",
+        "distinct_signatures_still_pay_for_weld_storage",
+    },
+    "nara_nav_bake": {"large_source_triangle_stream_is_bounded_before_allocation"},
+    "nara_nav_bake::integration": {"heightfield_append_rejects_invalid_transforms_and_oversized_grids_atomically"},
+    "nara_audio": {"release_reaches_unity_at_192_khz"},
+    "nara_audio::integration": {"thousand_prepared_transitions_have_no_accumulated_drift"},
+}
+
+
+def check_nextest_memory_heavy(data, root=Path(".")):
+    if data.get("test-groups", {}).get("memory-heavy", {}).get("max-threads") != 2:
+        raise SystemExit("nextest memory-heavy must have max-threads = 2")
+    # Resolve module paths from Rust so a rename cannot silently disable a limit.
+    expected = set()
+    for binary, names in MEMORY_HEAVY_TESTS.items():
+        package, _, target = binary.partition("::")
+        source = f"tests/{target}/main.rs" if target else "src/lib.rs"
+        cases = rust_test_cases(root / "crates" / package / source, binary)
+        tests = {test for _, test, *_ in cases if test.split("::")[-1] in names}
+        missing = names - {test.split("::")[-1] for test in tests}
+        if missing:
+            raise SystemExit(f"{binary} missing memory-heavy tests: {sorted(missing)}")
+        expected.update(f"(binary_id(={binary}) & test(={test}))" for test in tests)
+    overrides = data["profile"]["default"]["overrides"]
+    filters = [entry["filter"] for entry in overrides if entry.get("test-group") == "memory-heavy"]
+    if len(filters) != 1 or set(map(str.strip, filters[0].split("|"))) != expected:
+        raise SystemExit("nextest memory-heavy must select exactly the designated stress tests")
+
+
 def check_nextest_gpu_coverage(root=Path(".")):
     """Ensure GPU-ignored tests stay bounded by .config/nextest.toml gpu/gpu-sw groups."""
     root = root.resolve()
@@ -2902,7 +2936,12 @@ def main(argv=None):
     check_workspace_dag_health()
     check_packaging_escapes()
     check_fault_registrations()
+    check_nextest_memory_heavy(tomllib.loads(Path(".config/nextest.toml").read_text(encoding="utf-8")))
     check_nextest_gpu_coverage()
+    check_dependencies(
+        "nara", re.compile(r"^(wgpu|nara_(render_host|render_3d|cook|editor_core|video_render|ui))$"),
+        edges="normal,build,dev",
+    )
     check_core_dependency_boundaries()
     check_asset_watch_boundaries()
     check_narrative_boundaries()

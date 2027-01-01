@@ -13,5 +13,5 @@ pub use {nara_app, nara_dev_runtime, nara_input, nara_net, nara_save};
 pub use {nara_asset, nara_core, nara_ecs, nara_gameplay, nara_reflect};
 #[cfg(feature = "cross-track")]
 pub use {nara_platform, nara_project, nara_telemetry, nara_video, nara_video_render, serde_json};
-#[cfg(feature = "desktop")]
-pub use {nara_render_core, nara_render_host, nara_ui, wgpu};
+#[cfg(feature = "video-gpu")]
+pub use {nara_render_core, nara_ui, wgpu};
