@@ -437,6 +437,12 @@ impl RenderViewPass for Gpu3dPass {
         let manual = |e| world.entities().contains(e) && world.get::<Identity>(e).is_none();
         self.csm
             .stage_retirements_retaining(|e| alive(e) || manual(e), frames, complete, retained);
+        self.wind_history.stage_retirements_retaining(
+            |e| alive(e) || manual(e),
+            frames,
+            complete,
+            retained,
+        );
         self.driven.config = world
             .get_resource::<GpuDrivenConfig>()
             .copied()
@@ -458,6 +464,7 @@ impl RenderViewPass for Gpu3dPass {
             } else {
                 self.driven.clear_views();
                 self.motion = Default::default();
+                self.wind_history = Default::default();
                 self.csm = Default::default();
                 self.gi = Default::default();
                 Default::default()
@@ -580,6 +587,7 @@ impl RenderViewPass for Gpu3dPass {
         self.extraction_started = false;
         self.view_jitters.lock().finish_retirements(submitted);
         self.motion.history.finish_retirements(submitted);
+        self.wind_history.finish_retirements(submitted);
         self.csm.finish_retirements(submitted);
         self.driven.finish_retirements(submitted);
         self.scene.instances.lods.finish_extraction(submitted);
@@ -600,6 +608,7 @@ impl RenderViewPass for Gpu3dPass {
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion.history = Default::default();
+        self.wind_history = Default::default();
         self.csm = Default::default();
     }
 
@@ -609,6 +618,7 @@ impl RenderViewPass for Gpu3dPass {
         self.gi.pending.clear();
         self.view_jitters.lock().abort();
         self.motion.history.abort();
+        self.wind_history.abort();
         self.csm.abort();
         for capture in self.target_captures.targets.values() {
             for view in capture.views.as_deref().unwrap_or_default() {

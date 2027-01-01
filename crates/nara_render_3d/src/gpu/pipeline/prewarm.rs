@@ -267,17 +267,14 @@ impl Pipelines {
         if key.digest().is_some() && shader.is_none() {
             return Err(Outcome::Unsupported);
         }
-        self.admit(pass, key, shader).map_err(|_| {
-            if pass
-                .targets()
-                .1
-                .into_iter()
-                .flatten()
-                .any(|t| t.format.is_depth_stencil_format())
-            {
-                Outcome::Failed
-            } else {
-                Outcome::Unsupported
+        self.check(pass, key, shader).map_err(|cause| {
+            let name = self.telemetry.name(pass, key.digest());
+            self.stats.skipped.insert(name, cause);
+            match cause {
+                super::PipelineSkip3d::Attachment(format) if format.is_depth_stencil_format() => {
+                    Outcome::Failed
+                }
+                _ => Outcome::Unsupported,
             }
         })
     }

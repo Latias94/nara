@@ -137,6 +137,7 @@ pub struct SpinePlayer {
     bindings_dirty: bool,
     pose_revision: u64,
     published_mesh_revision: u64,
+    publish_attempted: bool,
     publish_mode: SpinePublishMode,
     asset: SpineAsset,
     skeleton: Skeleton,
@@ -158,6 +159,7 @@ impl SpinePlayer {
             bindings_dirty: false,
             pose_revision: 0,
             published_mesh_revision: 0,
+            publish_attempted: false,
             publish_mode: SpinePublishMode::EveryStep,
             asset,
             skeleton,
@@ -188,12 +190,12 @@ impl SpinePlayer {
 
     fn reloaded_mix_data(&self, asset: &SpineAsset) -> Result<AnimationStateData, SpineError> {
         let mut data = AnimationStateData::new(asset.data().clone());
-        if !self.mix_data_edited {
-            return Ok(data);
-        }
         let old = self.state.data();
         let default = old.default_mix();
         data.set_default_mix(default)?;
+        if !self.mix_data_edited {
+            return Ok(data);
+        }
         // spine2d only exposes lookups with fallback. A different fallback on a copy
         // distinguishes explicit overrides equal to the old default from missing pairs.
         let mut probe = old.clone();
@@ -307,6 +309,12 @@ impl SpinePlayer {
             return Err(SpineError::InvalidTimeScale(scale));
         }
         self.state.set_time_scale(scale);
+        Ok(())
+    }
+    /// Sets the fallback mix duration between animation pairs without marking
+    /// per-pair mix overrides as edited (preserving $O(1)$ hot-reload).
+    pub fn set_default_mix(&mut self, duration: f32) -> Result<(), SpineError> {
+        self.state.data_mut().set_default_mix(duration)?;
         Ok(())
     }
     pub fn mix_data_mut(&mut self) -> spine2d::AnimationStateDataMut<'_> {
@@ -436,10 +444,13 @@ fn publish_dirty_meshes<const BEFORE_EXTRACT: bool>(
         return;
     }
     for (entity, mut player, mut mesh) in &mut players {
+        let attempted = std::mem::take(&mut player.publish_attempted);
         // Source changes can arrive on a frame without a fixed step, in either mode.
-        if (player.bindings_dirty || player.pose_revision != player.published_mesh_revision)
-            && let Err(error) = player.publish(&mut scratch, mesh.as_deref_mut())
-        {
+        // Skip re-publishing if `EveryStep` already attempted this pose in the same frame
+        // and no newer source rebind dirtied bindings afterwards.
+        let needs_publish = player.bindings_dirty
+            || (!attempted && player.pose_revision != player.published_mesh_revision);
+        if needs_publish && let Err(error) = player.publish(&mut scratch, mesh.as_deref_mut()) {
             failures.write(SpineFailure { entity, error });
         }
     }
@@ -538,12 +549,14 @@ fn sync_sources(
                 {
                     player.asset.rebind_pages(asset);
                     player.bindings_dirty = true;
+                    player.publish_attempted = false;
                 }
                 Ok(())
             } else {
-                player
-                    .replace_export(asset)
-                    .map(|()| player.pose_revision += 1)
+                player.replace_export(asset).map(|()| {
+                    player.pose_revision += 1;
+                    player.publish_attempted = false;
+                })
             }
         });
         if let Err(error) = result {
@@ -592,6 +605,7 @@ fn advance_players<const FIXED: bool>(
                 if FIXED && player.publish_mode == SpinePublishMode::Coalesced {
                     Ok(())
                 } else {
+                    player.publish_attempted = true;
                     player.publish(&mut scratch, mesh.as_deref_mut())
                 }
             });

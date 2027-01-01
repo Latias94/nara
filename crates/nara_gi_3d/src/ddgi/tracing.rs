@@ -13,14 +13,13 @@ pub enum DdgiTracingBackend {
 
 #[derive(Clone, Copy)]
 struct PublishedBackend {
-    target: super::RenderTarget,
     stamp: super::RenderPresentationStamp,
     ambient_only: bool,
     backend: DdgiTracingBackend,
 }
 
 /// Backend of the last submitted DDGI resolve. Probe updates take precedence over
-/// ambient diagnostics on the same target and submission. Clones share world-local status.
+/// ambient diagnostics within the same submission across targets. Clones share world-local status.
 #[derive(Clone, Default, nara_ecs::Resource)]
 pub struct DdgiRuntimeStatus(crate::tracing::Status<PublishedBackend>);
 
@@ -32,21 +31,17 @@ impl DdgiRuntimeStatus {
 
     pub(super) fn publish(
         &self,
-        target: super::RenderTarget,
         stamp: super::RenderPresentationStamp,
         ambient_only: bool,
         backend: DdgiTracingBackend,
     ) {
         let mut published = self.0.lock();
         if ambient_only
-            && published.is_some_and(|previous| {
-                previous.target == target && previous.stamp == stamp && !previous.ambient_only
-            })
+            && published.is_some_and(|previous| previous.stamp == stamp && !previous.ambient_only)
         {
             return;
         }
         *published = Some(PublishedBackend {
-            target,
             stamp,
             ambient_only,
             backend,

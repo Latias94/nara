@@ -301,7 +301,10 @@ fn check_occluded_cascade_and_backface_threshold(gpu: &GpuContext) {
     ray_directions[lane] = vec4f(0.,0.,1.,0.);
     ray_results[lane] = select(vec4f(1.), vec4f(0.,0.,0.,-0.2), back);
     workgroupBarrier();
-    if lane == 0u { samples[2u + group.x] = irradiance(vec2u(0u), 1u); }
+    if lane == 0u {
+        let invalid = probe_is_invalid(count_probe_backfaces());
+        samples[2u + group.x] = select(irradiance(vec2u(0u), 1u), vec4f(0.0), invalid);
+    }
 }"#
         ),
         "classify",

@@ -1,6 +1,9 @@
 use super::*;
 
 fn usable_fraction(resolution: u32, margin: f32) -> Option<f32> {
+    if resolution == 0 || !margin.is_finite() || margin < 0.0 {
+        return None;
+    }
     let fraction = 1.0 - 2.0 * margin / resolution as f32;
     (fraction.is_finite() && fraction > 0.0).then_some(fraction)
 }
@@ -471,6 +474,17 @@ pub(super) fn fit_static_cascade(
         origin,
         world_origin_offset,
     } = fit;
+    if !origin.is_finite()
+        || !light_from_world.is_finite()
+        || light_from_world.row(3) != Vec4::W
+        || !absolute_origin.into_iter().all(f64::is_finite)
+        || corners.iter().any(|p| !p.is_finite())
+        || caster_bounds
+            .iter()
+            .any(|b| !b.min().is_finite() || !b.max().is_finite())
+    {
+        return None;
+    }
     let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
     let radius = corners
         .iter()
@@ -496,14 +510,16 @@ pub(super) fn fit_static_cascade(
     let max_safe_snap = guard_snap_cap.min(resolution_snap_cap).clamp(1, 64);
     let effective_snap = snap_texels.clamp(1, max_safe_snap);
     let snap_denom = 1.0 - (2.0 * margin + effective_snap as f32) / res_f;
+    if !snap_denom.is_finite() || snap_denom <= 0.0 {
+        return None;
+    }
     let guarded_radius = base_radius * (1.0 + guard);
-    let radius = if snap_denom > 0.0 {
-        // Add 1 ULP headroom so exact half-step boundary snaps stay inside `filter_margin_world`.
-        guarded_radius.max((raw_radius_q / snap_denom).next_up())
-    } else {
-        guarded_radius
-    };
+    // Add 1 ULP headroom so exact half-step boundary snaps stay inside `filter_margin_world`.
+    let radius = guarded_radius.max((raw_radius_q / snap_denom).next_up());
     let texel = 2.0 * radius / res_f;
+    if !texel.is_finite() || texel <= 0.0 {
+        return None;
+    }
     let snap_step = f64::from(texel) * f64::from(effective_snap);
     let center = light_from_world.transform_point3(center);
     let [x, y, z] = absolute_origin;
@@ -551,6 +567,14 @@ pub(super) fn fit_static_cascade(
         ),
     );
     let matrix = clip_from_light * light_from_world;
+    if !matrix.is_finite()
+        || !inverse_depth.is_finite()
+        || inverse_depth <= 0.0
+        || !min_xy.is_finite()
+        || !max_xy.is_finite()
+    {
+        return None;
+    }
     Frustum::from_clip_matrix(matrix)?;
     Some(FrozenCascade {
         projection: ShadowProjection {

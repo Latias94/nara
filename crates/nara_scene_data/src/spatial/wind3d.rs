@@ -455,19 +455,27 @@ impl EnvironmentSnapshot3d {
 
     /// Without history, estimates the prior integrated sample using the active rates.
     pub fn previous(self, seconds: f64, delta: f64) -> EnvironmentFrame3d {
+        if !delta.is_finite() || delta <= 0.0 {
+            return self.current(seconds);
+        }
         if let Some(history) = self.history {
             return *history.previous();
         }
         if let Some(mut phase) = self.phase {
             let wind = self.wind.unwrap_or_default();
-            phase.integrate(&wind, -delta.clamp(0.0, phase.virtual_seconds().max(0.0)));
+            phase.integrate(&wind, -delta.min(phase.virtual_seconds().max(0.0)));
             return Self {
                 phase: Some(phase),
                 ..self
             }
             .current(seconds);
         }
-        self.current((seconds - delta).max(0.0))
+        let previous_seconds = if seconds >= 0.0 {
+            (seconds - delta).max(0.0)
+        } else {
+            seconds - delta
+        };
+        self.current(previous_seconds)
     }
 }
 

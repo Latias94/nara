@@ -3,23 +3,32 @@ use crate::{Field2d, TextureGenError};
 use nara_core::Vec2;
 use std::f64::consts::PI;
 
+fn sd_circle_f64(p: Vec2, radius: f32) -> f64 {
+    f64::from(p.x).hypot(f64::from(p.y)) - f64::from(radius)
+}
+
 pub fn sd_circle(p: Vec2, radius: f32) -> f32 {
-    (f64::from(p.x).hypot(f64::from(p.y)) - f64::from(radius)) as f32
+    sd_circle_f64(p, radius) as f32
+}
+
+fn sd_box_f64(p: Vec2, half_size: [f64; 2]) -> f64 {
+    let qx = f64::from(p.x).abs() - half_size[0];
+    let qy = f64::from(p.y).abs() - half_size[1];
+    qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.)
 }
 
 pub fn sd_box(p: Vec2, half_size: Vec2) -> f32 {
-    let q = p.as_dvec2().abs() - half_size.as_dvec2();
-    (q.x.max(0.).hypot(q.y.max(0.)) + q.max_element().min(0.)) as f32
+    sd_box_f64(p, [f64::from(half_size.x), f64::from(half_size.y)]) as f32
 }
 
 pub fn sd_rounded_box(p: Vec2, half_size: Vec2, radius: f32) -> f32 {
-    let r = radius.min(half_size.min_element()).max(0.);
-    sd_box(p, half_size - Vec2::splat(r)) - r
+    let r = f64::from(radius.min(half_size.min_element()).max(0.));
+    (sd_box_f64(p, [f64::from(half_size.x) - r, f64::from(half_size.y) - r]) - r) as f32
 }
 
 pub(crate) struct SegmentProjection {
     pub(crate) t: f32,
-    distance: f32,
+    distance: f64,
 }
 
 pub(crate) fn project_segment(p: Vec2, a: Vec2, b: Vec2) -> SegmentProjection {
@@ -43,13 +52,13 @@ pub(crate) fn project_segment(p: Vec2, a: Vec2, b: Vec2) -> SegmentProjection {
     if a == b || along <= 0. {
         return SegmentProjection {
             t: 0.,
-            distance: p.distance(a) as f32,
+            distance: p.distance(a),
         };
     }
     if projection(b.to_array(), a.to_array()) <= 0. {
         return SegmentProjection {
             t: 1.,
-            distance: p.distance(b) as f32,
+            distance: p.distance(b),
         };
     }
     // Evaluate the line equation at p directly. Reconstructing a + t * ab
@@ -65,21 +74,21 @@ pub(crate) fn project_segment(p: Vec2, a: Vec2, b: Vec2) -> SegmentProjection {
     let length_squared = ab.length_squared();
     SegmentProjection {
         t: (along / length_squared) as f32,
-        distance: (area.abs() / length_squared.sqrt()) as f32,
+        distance: area.abs() / length_squared.sqrt(),
     }
 }
 
 /// Unsigned distance to the finite segment, including coincident endpoints.
 pub fn sd_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    project_segment(p, a, b).distance
+    project_segment(p, a, b).distance as f32
 }
 
 pub fn sd_capsule(p: Vec2, a: Vec2, b: Vec2, radius: f32) -> f32 {
-    sd_segment(p, a, b) - radius
+    (project_segment(p, a, b).distance - f64::from(radius)) as f32
 }
 
 pub fn sd_ring(p: Vec2, radius: f32, half_width: f32) -> f32 {
-    op_onion(sd_circle(p, radius), half_width)
+    (sd_circle_f64(p, radius).abs() - f64::from(half_width)) as f32
 }
 
 /// Circumradius, with the first side facing +X. Fewer than three sides give a triangle.

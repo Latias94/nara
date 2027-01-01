@@ -199,6 +199,34 @@ impl PendingFixedInput {
         });
     }
 
+    fn look(
+        &mut self,
+        key: ActionKey,
+        control: crate::VirtualControlId,
+        touch: crate::TouchKey,
+        delta: Motion,
+    ) {
+        if let Some(PendingEvent::Look {
+            key: existing,
+            control: existing_control,
+            touch: existing_touch,
+            delta: total,
+        }) = self.events.last_mut()
+            && *existing == key
+            && *existing_control == control
+            && *existing_touch == touch
+        {
+            *total += delta;
+            return;
+        }
+        self.push(PendingEvent::Look {
+            key,
+            control,
+            touch,
+            delta,
+        });
+    }
+
     fn discard_paused(&mut self, maps: &ActionMaps) {
         self.events.retain(|event| {
             let (seat, context) = match event {
@@ -401,7 +429,7 @@ impl HeldAction {
         let mut totals = ActionTotals::default();
         for (source, contribution) in &self.contributions {
             if matches!(source, ActionSource::Virtual { .. }) && contribution.pulse {
-                totals.add_look(contribution.vector);
+                totals.replace_look(Motion::ZERO, contribution.vector);
             } else {
                 totals.add(contribution.value, contribution.progress);
             }
@@ -450,10 +478,11 @@ struct ActionTotals {
 }
 
 impl ActionTotals {
-    fn add_look(&mut self, delta: Motion) {
-        self.active += usize::from(delta != Motion::ZERO);
-        self.sum[0] += delta.x;
-        self.sum[1] += delta.y;
+    fn replace_look(&mut self, prior: Motion, next: Motion) {
+        self.active =
+            self.active + usize::from(next != Motion::ZERO) - usize::from(prior != Motion::ZERO);
+        self.sum[0] += next.x - prior.x;
+        self.sum[1] += next.y - prior.y;
     }
 
     fn add(&mut self, value: ActionValue, progress: f32) {

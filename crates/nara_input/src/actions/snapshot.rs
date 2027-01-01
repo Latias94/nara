@@ -145,6 +145,8 @@ impl ActionState {
             }
         }
         let mut relative = RelativeTotals::default();
+        let mut look: BTreeMap<(ActionKey, crate::VirtualControlId, crate::TouchKey), Motion> =
+            BTreeMap::new();
         for event in &events {
             let (key, value, binding) = match event {
                 #[cfg(feature = "replay")]
@@ -188,12 +190,23 @@ impl ActionState {
                     );
                     continue;
                 }
-                PendingEvent::Look { key, delta, .. } => {
+                PendingEvent::Look {
+                    key,
+                    control,
+                    touch,
+                    delta,
+                } => {
+                    let entry = look
+                        .entry((key.clone(), *control, *touch))
+                        .or_insert(Motion::ZERO);
+                    let prior = *entry;
+                    *entry += *delta;
+                    let next = *entry;
                     let (kind, totals, _) = actions.entry(key.clone()).or_insert_with(|| {
                         (ActionValueKind::Axis2d, ActionTotals::default(), false)
                     });
                     let before = totals.value(*kind);
-                    totals.add_look(*delta);
+                    totals.replace_look(prior, next);
                     record(&mut edges, key, before, totals.value(*kind), None);
                     continue;
                 }

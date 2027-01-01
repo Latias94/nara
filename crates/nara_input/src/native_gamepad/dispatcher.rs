@@ -165,6 +165,9 @@ impl Dispatcher {
             Change::Input(id, kind) => BackendEvent::Input(id, kind),
         })
     }
+    pub(super) fn discard(&mut self, id: DeviceId) {
+        self.devices.retain(|batch| batch.id != id);
+    }
 }
 
 #[cfg(test)]

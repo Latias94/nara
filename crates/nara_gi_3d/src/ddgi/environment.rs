@@ -176,13 +176,17 @@ impl Environment {
             let relative: [f64; 3] = std::array::from_fn(|axis| {
                 volume.center[axis] - basis[axis] - f64::from(origin[axis])
             });
+            if !relative.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             // Nonnegative squared distances have the same bit and numeric ordering.
             let distance = relative.iter().map(|v| v * v).sum::<f64>();
-            let key = (
-                (distance + 0.0).to_bits(),
-                volume.entity.to_bits(),
-                volume.kind,
-            );
+            let distance_bits = if distance.is_nan() {
+                u64::MAX
+            } else {
+                (distance + 0.0).to_bits()
+            };
+            let key = (distance_bits, volume.entity.to_bits(), volume.kind);
             let at = nearest[..count].partition_point(|entry| entry.0 < key);
             if at < CAPACITY {
                 count = (count + 1).min(CAPACITY);

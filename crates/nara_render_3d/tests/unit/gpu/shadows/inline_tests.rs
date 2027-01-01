@@ -226,9 +226,35 @@ fn exhausted_or_nonfinite_shadow_margins_cannot_fit() {
         )
     };
     assert!(fit(3.).is_some());
-    for margin in [16., 17., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(fit(margin).is_none());
+    for margin in [
+        -4.,
+        -0.01,
+        15.75,
+        16.,
+        17.,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        assert!(fit(margin).is_none(), "margin={margin:?}");
     }
+    assert!(
+        fit_static_cascade(
+            corners,
+            Mat4::IDENTITY,
+            &[],
+            StaticFit {
+                resolution: 32,
+                margin: 3.,
+                absolute_origin: [0.; 3],
+                guard_band: 0.15,
+                snap_texels: 1,
+                origin: Vec3::NAN,
+                world_origin_offset: [0; 3],
+            },
+        )
+        .is_none()
+    );
 }
 
 #[test]

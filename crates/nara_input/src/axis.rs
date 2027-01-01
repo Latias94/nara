@@ -28,10 +28,14 @@ impl Motion {
 
     pub fn finite(self) -> Vec2 {
         let limit = f64::from(f32::MAX);
-        Vec2::new(
-            self.x.clamp(-limit, limit) as f32,
-            self.y.clamp(-limit, limit) as f32,
-        )
+        let sanitize = |v: f64| {
+            if v.is_finite() {
+                (v.clamp(-limit, limit) as f32) + 0.0
+            } else {
+                0.0
+            }
+        };
+        Vec2::new(sanitize(self.x), sanitize(self.y))
     }
 }
 
@@ -52,8 +56,19 @@ impl std::ops::AddAssign for Motion {
 }
 
 pub(crate) fn clamp_unit_f64(x: f64, y: f64) -> Vec2 {
-    let radius = x.hypot(y).max(1.0);
-    Vec2::new((x / radius) as f32, (y / radius) as f32)
+    if !x.is_finite() || !y.is_finite() {
+        return Vec2::ZERO;
+    }
+    let radius = x.hypot(y);
+    if !radius.is_finite() {
+        let scale = x.abs().max(y.abs());
+        let sx = x / scale;
+        let sy = y / scale;
+        let denom = sx.hypot(sy).max(1.0);
+        return Vec2::new(((sx / denom) as f32) + 0.0, ((sy / denom) as f32) + 0.0);
+    }
+    let radius = radius.max(1.0);
+    Vec2::new(((x / radius) as f32) + 0.0, ((y / radius) as f32) + 0.0)
 }
 
 pub(crate) const GAMEPAD_NEUTRAL: f32 = 0.15;
@@ -121,6 +136,9 @@ impl RadialDeadZone {
     }
 
     pub(crate) fn apply_f64(self, x: f64, y: f64) -> Vec2 {
+        if !x.is_finite() || !y.is_finite() || !self.is_valid() {
+            return Vec2::ZERO;
+        }
         if self == Self::NONE {
             return clamp_unit_f64(x, y);
         }
@@ -133,21 +151,44 @@ impl RadialDeadZone {
         sensitivity: f32,
         shape: impl FnOnce([f64; 2]) -> [f64; 2],
     ) -> Vec2 {
+        if !x.is_finite() || !y.is_finite() {
+            return Vec2::ZERO;
+        }
         let radius = x.hypot(y);
         if radius <= f64::from(self.inner) {
             return Vec2::ZERO;
         }
         let [dx, dy] = shape([x, y]);
-        let unchanged = [dx, dy] == [x, y];
-        if unchanged && self == Self::NONE && sensitivity == 1.0 && radius <= 1.0 {
-            return Vec2::new(x as f32, y as f32);
-        }
-        let length = if unchanged { radius } else { dx.hypot(dy) };
-        if length == 0.0 {
+        if !dx.is_finite() || !dy.is_finite() {
             return Vec2::ZERO;
         }
-        let scale = self.response(radius, sensitivity) / length;
-        Vec2::new((dx * scale) as f32, (dy * scale) as f32)
+        let unchanged = [dx, dy] == [x, y];
+        if unchanged && self == Self::NONE && sensitivity == 1.0 && radius <= 1.0 {
+            return Vec2::new((x as f32) + 0.0, (y as f32) + 0.0);
+        }
+        let (nx, ny) = {
+            let length = if unchanged { radius } else { dx.hypot(dy) };
+            if length == 0.0 {
+                return Vec2::ZERO;
+            }
+            if length.is_finite() {
+                (dx / length, dy / length)
+            } else {
+                let s = dx.abs().max(dy.abs());
+                let sx = dx / s;
+                let sy = dy / s;
+                let sl = sx.hypot(sy);
+                if !sl.is_finite() || sl == 0.0 {
+                    return Vec2::ZERO;
+                }
+                (sx / sl, sy / sl)
+            }
+        };
+        let response = self.response(radius, sensitivity);
+        Vec2::new(
+            ((nx * response) as f32) + 0.0,
+            ((ny * response) as f32) + 0.0,
+        )
     }
 }
 

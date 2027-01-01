@@ -225,9 +225,10 @@ fn missing_mesh_keeps_simulating_and_recovers_on_reinsertion() {
                 .read(world.resource())
                 .map(|e| e.record.event.clone()),
         );
-        let failure = errors.read(world.resource()).next().unwrap();
-        assert_eq!(failure.entity, id);
-        assert!(matches!(failure.error, SpineError::MissingMesh));
+        let frame_errors: Vec<_> = errors.read(world.resource()).collect();
+        assert_eq!(frame_errors.len(), 1);
+        assert_eq!(frame_errors[0].entity, id);
+        assert!(matches!(frame_errors[0].error, SpineError::MissingMesh));
     }
     assert!(matches!(log.as_slice(), [Start, Event(hit)] if hit.data().name() == "hit"));
     let p = app.world().get::<SpinePlayer>(id).unwrap();

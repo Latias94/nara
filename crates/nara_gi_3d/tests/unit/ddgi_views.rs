@@ -468,4 +468,22 @@ fn ambient_diagnostics_yield_to_probes_only_on_the_same_submission() {
             })
         );
     }
+    // Multi-target single submission sharing one presentation stamp: ambient-only secondary target
+    // must not clobber active probe status from the primary target in the same submission.
+    let shared_stamp = RenderPresentationStamp {
+        source_generation: source,
+        frame_index: 99,
+        submission_id: std::num::NonZeroU64::new(7),
+    };
+    status.publish(shared_stamp, false, hardware);
+    status.publish(shared_stamp, true, disabled);
+    assert_eq!(status.backend(), Some(hardware));
+    // Subsequent submission with a new stamp and only ambient diagnostics must update cleanly.
+    let next_stamp = RenderPresentationStamp {
+        frame_index: 100,
+        submission_id: std::num::NonZeroU64::new(8),
+        ..shared_stamp
+    };
+    status.publish(next_stamp, true, disabled);
+    assert_eq!(status.backend(), Some(disabled));
 }

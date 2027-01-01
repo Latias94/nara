@@ -214,6 +214,7 @@ pub struct Gpu3dPass {
     force_bindful: bool,
     frame: u64,
     wind_noise: Option<crate::wind::WindNoise>,
+    wind_history: nara_render_core::gpu::ViewHistory<crate::wind::CommittedWind>,
     extraction_started: bool,
     lod_views: LodViews,
     lightmap_views: RefCell<LightmapViews>,
@@ -638,6 +639,7 @@ impl Gpu3dPass {
         self.scene.instances.last_good.clear();
         self.gpu = None;
         self.motion = Default::default();
+        self.wind_history = Default::default();
         self.csm = Default::default();
         self.pipeline_cache = None;
         if let Some(effects) = &mut self.effects {

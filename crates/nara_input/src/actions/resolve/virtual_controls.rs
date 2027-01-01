@@ -73,12 +73,7 @@ impl ActionState {
                     c.pulse = true;
                     c.last_frame = times.frame;
                     if let Some(pending) = &mut self.edges.pending {
-                        pending.push(PendingEvent::Look {
-                            key: key.clone(),
-                            control: s.control,
-                            touch: s.touch,
-                            delta,
-                        });
+                        pending.look(key.clone(), s.control, s.touch, delta);
                     }
                 }
             }

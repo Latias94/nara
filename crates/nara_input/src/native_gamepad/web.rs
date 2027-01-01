@@ -279,17 +279,37 @@ fn actuator(pad: &Gamepad) -> Result<JsValue, Capability> {
     }
     Ok(a)
 }
+type PromiseCallbacks =
+    Rc<RefCell<Option<(Closure<dyn FnMut(JsValue)>, Closure<dyn FnMut(JsValue)>)>>>;
+
 struct Effect {
     connection: u64,
     actuator: JsValue,
     status: Capability,
     motor: super::sampling::Motor,
     completion: Rc<Cell<Option<Result<(), Capability>>>>,
+    callbacks: Option<PromiseCallbacks>,
     retry: Retry,
 }
+impl Drop for Effect {
+    fn drop(&mut self) {
+        self.release_callbacks();
+    }
+}
 impl Effect {
+    fn release_callbacks(&mut self) {
+        if let Some(pair) = self.callbacks.take()
+            && let Some((resolve, reject)) = pair.take()
+        {
+            // Break the Rc self-cycle on supersede or drop while transferring JS
+            // ownership (mirroring `JsFuture::drop`) so a late settlement cannot trap.
+            let _ = resolve.into_js_value();
+            let _ = reject.into_js_value();
+        }
+    }
     fn send(&mut self, pulse: Option<Pulse>) {
         // Each command gets a new cell. A stale rejection can only reach its own generation.
+        self.release_callbacks();
         self.completion = Default::default();
         self.motor.submit(pulse.is_some());
         if let Err(error) = self.try_send(pulse) {
@@ -299,6 +319,7 @@ impl Effect {
     }
     fn settle(&mut self) {
         if let Some(result) = self.completion.take() {
+            self.callbacks = None;
             self.motor.settle(result.is_ok());
             self.status = match result {
                 Err(Capability::Failed) if self.motor.needs_reset() => {
@@ -315,7 +336,7 @@ impl Effect {
             self.send(None);
         }
     }
-    fn try_send(&self, pulse: Option<Pulse>) -> Result<(), Capability> {
+    fn try_send(&mut self, pulse: Option<Pulse>) -> Result<(), Capability> {
         let a = &self.actuator;
         let result = if pulse.is_none()
             && let Ok(reset) = method(a, "reset")
@@ -370,6 +391,9 @@ impl Effect {
                 callbacks.take();
                 return Err(failure(error));
             }
+            if callbacks.borrow().is_some() {
+                self.callbacks = Some(callbacks);
+            }
         } else {
             self.completion.set(Some(Ok(())));
         }
@@ -415,6 +439,7 @@ impl Backend {
                 status: Capability::Available,
                 motor: Default::default(),
                 completion: Default::default(),
+                callbacks: None,
                 retry: Retry::default(),
             },
         );

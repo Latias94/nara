@@ -73,6 +73,27 @@ fn extracted_globals_use_both_environment_samples_and_fall_back_to_virtual_time(
         extracted.previous_globals(0.5, origin),
         GlobalShaderParams::from_environment(history.previous(), origin)
     );
+    // Zero, negative, or non-finite deltas must hold the current environment rather than rewinding.
+    for delta in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            extracted.previous_globals(delta, origin),
+            extracted.globals(origin),
+            "delta={delta:?}"
+        );
+    }
+    let stateless = ExtractedWind3d::capture(&{
+        let mut w = World::new();
+        w.spawn(wind);
+        w
+    })
+    .at_time(4.0);
+    for delta in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(
+            stateless.previous_globals(delta, origin),
+            stateless.globals(origin),
+            "stateless delta={delta:?}"
+        );
+    }
 }
 
 #[test]
@@ -136,11 +157,37 @@ fn public_previous_globals_match_extracted_wind_bits() {
             noise: texture.create_view(&Default::default()),
             noise_residency: allocation.id(),
             wind,
+            previous_committed: None,
         };
         let origin = [50_000_000.125, 0., -50_000_000.25];
         assert_eq!(
             bytemuck::bytes_of(&field.previous_globals(0.125, origin)),
             bytemuck::bytes_of(&wind.previous_globals(0.125, origin))
+        );
+        // When the view has a committed previous environment, `previous_globals` and
+        // `previous_view_globals` reproduce it exactly even across zero-delta frames or edits.
+        let committed_env = EnvironmentFrame3d::from_cyclic_phase(1.75);
+        let committed_origin = [100_000.5, 0., -200_000.25];
+        let committed_field = WindField3d {
+            previous_committed: Some(CommittedWind {
+                environment: committed_env,
+                view_origin: committed_origin,
+            }),
+            ..field
+        };
+        assert_eq!(
+            bytemuck::bytes_of(&committed_field.previous_globals(0.0, origin)),
+            bytemuck::bytes_of(&GlobalShaderParams::from_environment(
+                &committed_env,
+                origin
+            ))
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&committed_field.previous_view_globals(0.0, origin)),
+            bytemuck::bytes_of(&GlobalShaderParams::from_environment(
+                &committed_env,
+                committed_origin
+            ))
         );
     }
 }

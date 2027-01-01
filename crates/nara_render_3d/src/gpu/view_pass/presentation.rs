@@ -14,6 +14,7 @@ impl Gpu3dPass {
         self.gi.retire(matches);
         self.view_jitters.lock().retire_target(target, stamp);
         self.motion.history.retire_target(target, stamp);
+        self.wind_history.retire_target(target, stamp);
         self.csm.retire_target(target, stamp);
         for feature in self.submission_features_mut() {
             feature.retire_targets(&matches);
@@ -42,6 +43,7 @@ impl Gpu3dPass {
             .finish_target(frame.target().logical_id(), publish);
         self.view_jitters.lock().finish(frame, publish);
         self.motion.history.finish(frame, publish);
+        self.wind_history.finish(frame, publish);
         self.csm.finish(frame, publish);
         if let Some(capture) = self
             .target_captures
@@ -156,6 +158,7 @@ impl RenderPresentationHook for Gpu3dPass {
         self.gi.retire(|target, _| window_target(target));
         self.view_jitters.lock().retire_windows();
         self.motion.history.retire_windows();
+        self.wind_history.retire_windows();
         self.csm.retire_windows();
         self.driven.retire_targets(window_target, None);
         self.scene.instances.lods.retire_targets(window_target);

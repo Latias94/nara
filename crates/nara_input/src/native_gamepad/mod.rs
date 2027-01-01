@@ -424,6 +424,7 @@ fn poll_native(
         update_route(&mut output, device, backend, &mut mixer);
     }
     backend.collect(pending, config.max_events_per_frame);
+    let mut promote_slots = 0usize;
     for _ in 0..config.max_events_per_frame {
         let event = pending.next();
         match event {
@@ -462,26 +463,7 @@ fn poll_native(
                         );
                     }
                     if devices.capacity_warned {
-                        let waiting = backend.connected().find(|info| {
-                            !devices
-                                .devices
-                                .iter()
-                                .any(|device| device.native == info.id)
-                        });
-                        if let Some(info) = waiting
-                            && let Some(index) =
-                                admit_device(&mut devices, config, next_id, info, |id| {
-                                    backend.snapshot(id)
-                                })
-                                .map_err(fault)?
-                        {
-                            update_route(
-                                &mut output,
-                                &mut devices.devices[index],
-                                backend,
-                                &mut mixer,
-                            );
-                        }
+                        promote_slots += 1;
                     }
                 }
             }
@@ -500,6 +482,31 @@ fn poll_native(
             #[cfg(any(windows, target_os = "linux"))]
             Some(BackendEvent::Skipped) => (),
             None => break,
+        }
+    }
+    // Defer waiting-device promotion until queued frame events are drained and drop any
+    // remaining queued batches for the promoted device so `backend.snapshot(id)` cannot
+    // be double-delivered or clobbered by stale pending events.
+    for _ in 0..promote_slots {
+        let waiting = backend.connected().find(|info| {
+            !devices
+                .devices
+                .iter()
+                .any(|device| device.native == info.id)
+        });
+        let Some(info) = waiting else { break };
+        pending.discard(info.id);
+        if let Some(index) = admit_device(&mut devices, config, next_id, info, |id| {
+            backend.snapshot(id)
+        })
+        .map_err(fault)?
+        {
+            update_route(
+                &mut output,
+                &mut devices.devices[index],
+                backend,
+                &mut mixer,
+            );
         }
     }
     #[cfg(not(target_arch = "wasm32"))]

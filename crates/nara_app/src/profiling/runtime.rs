@@ -485,6 +485,11 @@ impl Invocation {
             self.parent.store(0, Release);
             return None;
         };
+        let Some(&schedule_name) = self.schedule.get() else {
+            *binding = None;
+            self.parent.store(0, Release);
+            return None;
+        };
         let changed = binding.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &t.pool));
         if changed {
             *binding = Some(t.pool.clone());
@@ -501,7 +506,7 @@ impl Invocation {
         }
         self.context.store(t.current_step, Relaxed);
         self.frame.store(sequence, Release);
-        let guard = self.begin(*self.schedule.get()?, 0);
+        let guard = self.begin(schedule_name, 0);
         self.parent
             .store(guard.as_ref().map_or(0, SpanGuard::span_id), Release);
         guard

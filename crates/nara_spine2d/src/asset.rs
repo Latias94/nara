@@ -430,7 +430,10 @@ impl SpineAsset {
         resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
     ) -> Result<Self, SpineAssetError> {
         #[cfg(feature = "binary")]
-        let digest = parsed_exports().get(&data.id()).map(|(_, digest)| *digest);
+        let digest = parsed_exports()
+            .get(&data.id())
+            .filter(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&data)))
+            .map(|(_, digest)| *digest);
         #[cfg(not(feature = "binary"))]
         let digest = None;
         Self::bind_with_digest(data, digest, atlas, limits, resolve)
