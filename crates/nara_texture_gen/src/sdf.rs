@@ -4,7 +4,12 @@ use nara_core::Vec2;
 use std::f32::consts::PI;
 
 pub fn sd_circle(p: Vec2, radius: f32) -> f32 {
-    p.length() - radius
+    let distance = p.length();
+    if distance.is_infinite() {
+        (p.as_dvec2().length() - f64::from(radius)) as f32
+    } else {
+        distance - radius
+    }
 }
 
 pub fn sd_box(p: Vec2, half_size: Vec2) -> f32 {
@@ -155,7 +160,7 @@ impl Field2d {
     pub fn from_sdf(
         width: u32,
         height: u32,
-        sdf: impl Fn(Vec2) -> f32 + Sync,
+        sdf: impl Fn(Vec2) -> f32,
     ) -> Result<Self, TextureGenError> {
         let mut field = Self::new(width, height, 0.)?;
         for (i, value) in field.values_mut().iter_mut().enumerate() {
@@ -223,4 +228,15 @@ fn segment_distance_preserves_asymmetric_extreme_endpoint_offset() {
     }
     let a = Vec2::splat(m);
     assert_eq!(project_segment(a * 0.5, a, Vec2::Y).t, 0.5);
+}
+
+#[test]
+fn serial_sdf_can_use_local_state() {
+    let calls = std::cell::Cell::new(0);
+    Field2d::from_sdf(2, 3, |p| {
+        calls.set(calls.get() + 1);
+        p.x
+    })
+    .unwrap();
+    assert_eq!(calls.get(), 6);
 }

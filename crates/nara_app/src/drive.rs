@@ -12,7 +12,7 @@ impl App {
 
     /// Runs the selected platform runner or one frame when no runner is installed.
     pub fn run(&mut self) -> Result<AppExit, AppRunError> {
-        if self.in_hook {
+        if self.active_plugin_hook.is_some() {
             return Err(PluginError::ConfigurationInProgress.into());
         }
         if let Some(runner) = self.runner.take() {
@@ -173,7 +173,7 @@ impl App {
     }
 
     pub(super) fn start(&mut self) -> Result<RuntimeGeneration, AppRunError> {
-        if self.in_hook {
+        if self.active_plugin_hook.is_some() {
             return Err(PluginError::ConfigurationInProgress.into());
         }
         self.check_open()?;
@@ -197,8 +197,7 @@ impl App {
         {
             let _scope = self.reporter.scope();
             for observer in std::mem::take(&mut self.observers) {
-                self.world
-                    .spawn(observer.with_error_handler(runtime::handle_execution_error));
+                self.world.spawn(observer);
                 if self.reporter.fault_ref().is_some() {
                     break;
                 }

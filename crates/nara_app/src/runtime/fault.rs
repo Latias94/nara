@@ -1,6 +1,6 @@
 use std::{
-    cell::Cell,
-    sync::{Arc, OnceLock},
+    cell::{Cell, RefCell},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use nara_ecs::{
@@ -177,7 +177,29 @@ impl RuntimeFaultReporter {
     }
 
     pub(crate) fn scope(&self) -> ExecutionFaultScope {
-        ExecutionFaultScope(EXECUTION_REPORTER.replace(Some(self.clone())))
+        ExecutionFaultScope {
+            previous: EXECUTION_REPORTER.replace(Some(self.clone())),
+            observer: OBSERVER_OWNER.take(),
+        }
+    }
+
+    // Bevy erases a constructed observer's system and only accepts a function
+    // pointer as its handler. Its final condition and handler run synchronously
+    // on the triggering thread. Keep this binding separate from the enclosing
+    // schedule, even when a different app owns that schedule.
+    pub(crate) fn guard_observer(
+        self,
+        observer: nara_ecs::bevy_ecs::observer::Observer,
+    ) -> nara_ecs::bevy_ecs::observer::Observer {
+        observer
+            .run_if(move || {
+                if self.fault_ref().is_some() {
+                    return false;
+                }
+                OBSERVER_OWNER.set(Arc::downgrade(&self.0));
+                true
+            })
+            .with_error_handler(handle_observer_error)
     }
 
     pub(crate) fn record_error(&self, kind: RuntimeFaultKind, error: &BevyError) -> bool {
@@ -195,14 +217,30 @@ impl RuntimeFaultReporter {
 }
 
 thread_local! {
+    // Only the dedicated raw observer handler reads this weak reference. A
+    // successful trigger cannot retain a world or redirect system errors.
+    static OBSERVER_OWNER: RefCell<Weak<OnceLock<RuntimeFault>>> = const { RefCell::new(Weak::new()) };
     static EXECUTION_REPORTER: Cell<Option<RuntimeFaultReporter>> = const { Cell::new(None) };
 }
 
-pub(crate) struct ExecutionFaultScope(Option<RuntimeFaultReporter>);
+pub(crate) struct ExecutionFaultScope {
+    previous: Option<RuntimeFaultReporter>,
+    observer: Weak<OnceLock<RuntimeFault>>,
+}
 
 impl Drop for ExecutionFaultScope {
     fn drop(&mut self) {
-        EXECUTION_REPORTER.set(self.0.take());
+        EXECUTION_REPORTER.set(self.previous.take());
+        OBSERVER_OWNER.set(std::mem::take(&mut self.observer));
+    }
+}
+
+fn handle_observer_error(error: BevyError, context: ErrorContext) {
+    if let Some(owner) = OBSERVER_OWNER.with_borrow(Weak::upgrade) {
+        let _scope = RuntimeFaultReporter(owner).scope();
+        handle_execution_error(error, context);
+    } else {
+        match_severity(error, context);
     }
 }
 

@@ -148,6 +148,9 @@ impl RuntimeTimeContinuation {
         settings: &RuntimeTimeSettings,
         fixed: &FixedTime,
     ) -> Result<Self, RuntimeTimeContinuationRejection> {
+        if fixed.active_frame.is_some() {
+            return Err(RuntimeTimeContinuationRejection::FrameActive);
+        }
         let mut snapshot = Self::new(
             settings,
             fixed,
@@ -228,9 +231,6 @@ impl RuntimeTimeContinuation {
         let fixed = world
             .get_resource::<FixedTime>()
             .ok_or(RuntimeTimeContinuationRejection::MissingTimeResources)?;
-        if fixed.active_frame.is_some() {
-            return Err(RuntimeTimeContinuationRejection::FrameActive);
-        }
         Self::from_clocks(settings, fixed)
     }
 
@@ -324,4 +324,22 @@ impl RuntimeTimeContinuationError {
             Self::Rejected(_) => None,
         }
     }
+}
+
+#[test]
+fn continuation_normalizes_signed_zero_and_requires_a_completed_frame() {
+    let mut settings = RuntimeTimeSettings::default();
+    let mut fixed = FixedTime::default();
+    settings.set_time_scale(-0.0).unwrap();
+    assert_eq!(settings.time_scale().to_bits(), 0);
+    let snapshot = RuntimeTimeContinuation::from_clocks(&settings, &fixed).unwrap();
+    settings.set_time_scale(0.0).unwrap();
+    assert!(snapshot.matches_policy(&settings, &fixed));
+    fixed
+        .start_frame(FixedTime::DEFAULT_TIMESTEP, true)
+        .unwrap();
+    assert_eq!(
+        RuntimeTimeContinuation::from_clocks(&settings, &fixed),
+        Err(RuntimeTimeContinuationRejection::FrameActive)
+    );
 }
