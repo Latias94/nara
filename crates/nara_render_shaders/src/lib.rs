@@ -3,21 +3,23 @@
 //! Shared stock WESL shader sources and public helper catalog for Nara.
 
 /// Public `nara::` helper modules exposed to project WESL shaders.
+#[cfg(feature = "shader-wesl")]
 pub const PUBLIC_HELPERS: &[(&str, &str)] = &[
-    ("core/math", include_str!("../shaders/core/math.wesl")),
-    ("core/color", include_str!("../shaders/core/color.wesl")),
     (
-        "core/scattering",
-        include_str!("../shaders/core/scattering.wesl"),
+        "nara::core::color",
+        include_str!("../shaders/core/color.wesl"),
     ),
     (
-        "core/particle_math",
-        include_str!("../shaders/core/particle_math.wesl"),
+        "nara::core::math",
+        include_str!("../shaders/core/math.wesl"),
     ),
-    ("post", include_str!("../shaders/post.wesl")),
-    ("post/vignette", include_str!("../shaders/post/vignette.wesl")),
     (
-        "post/fullscreen",
+        "nara::core::global_shader_params",
+        include_str!("../shaders/core/global_shader_params.wesl"),
+    ),
+    ("nara::post", include_str!("../shaders/post.wesl")),
+    (
+        "nara::post::fullscreen",
         include_str!("../shaders/post/fullscreen.wesl"),
     ),
 ];
