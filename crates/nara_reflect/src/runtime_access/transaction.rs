@@ -1,6 +1,8 @@
 //! Field-only transactions. The world stays exclusively borrowed through the last setter.
 use super::*;
-use crate::{authoring::stage_component_field, same_representation, validate_component_value};
+use crate::{
+    authoring::stage_resolved_component_field, same_representation, validate_component_value,
+};
 use nara_ecs::bevy_ecs::world::WorldId;
 use std::collections::{HashSet, btree_map::Entry};
 
@@ -70,25 +72,26 @@ struct UndoWrite {
     entity: Entity,
     component: ComponentTypeId,
     native: TypeId,
-    // Keep the granted path for access and replay. Only overlap checks use staged indices.
+    // Access and replay use the granted path. Overlap also tracks the pre-write key.
     path: ComponentFieldPath,
-    resolved: Option<ComponentFieldPath>,
+    canonical: Option<ComponentFieldPath>,
     previous: ComponentValue,
     post: Option<ComponentValue>,
 }
 
 impl UndoWrite {
-    fn resolved_path(&self) -> &ComponentFieldPath {
-        self.resolved.as_ref().unwrap_or(&self.path)
+    fn guard_paths(&self) -> impl Iterator<Item = &ComponentFieldPath> {
+        std::iter::once(&self.path).chain(&self.canonical)
     }
 
     fn covered_by(&self, later: &Self) -> bool {
         self.entity == later.entity
             && self.component == later.component
-            && self
-                .resolved_path()
-                .segments()
-                .starts_with(later.resolved_path().segments())
+            && self.guard_paths().any(|path| {
+                later
+                    .guard_paths()
+                    .any(|prefix| path.segments().starts_with(prefix.segments()))
+            })
     }
 }
 
@@ -136,14 +139,14 @@ impl RuntimeUndo {
         let mut guards = HashSet::new();
         let mut retained = self.retained_bytes();
         for write in self.writes.iter_mut().rev() {
-            let segments = write.resolved_path().segments();
-            if (0..=segments.len())
-                .any(|len| guards.contains(&(write.entity, &write.component, &segments[..len])))
-            {
+            let covered = write.guard_paths().any(|path| {
+                let segments = path.segments();
+                (0..=segments.len())
+                    .any(|len| guards.contains(&(write.entity, &write.component, &segments[..len])))
+            });
+            if covered {
                 debug_assert!(write.post.is_none());
-                continue;
-            }
-            if write.post.is_none() {
+            } else if write.post.is_none() {
                 // Only native values after the last setter reflect narrowing and overlapping writes.
                 let Some(value) = caps
                     .components
@@ -165,11 +168,10 @@ impl RuntimeUndo {
                     return;
                 }
             }
-            guards.insert((
-                write.entity,
-                &write.component,
-                write.resolved_path().segments(),
-            ));
+            // A covered index replacement can still link an older key to that index.
+            for path in write.guard_paths() {
+                guards.insert((write.entity, &write.component, path.segments()));
+            }
         }
     }
 
@@ -414,9 +416,13 @@ impl RuntimeTransaction<'_> {
             self.setters.push(None);
             return Ok(false);
         }
-        let is_alias = self.undo.available && resolved != *path;
         let mut inverse = None;
         if self.undo.available {
+            // A replacement can change the key at this index before the next write.
+            let canonical = encoded
+                .canonicalize_path_with_schema(path, schema)
+                .map_err(|e| invalid(e.into()))?;
+            let canonical = (canonical != *path).then_some(canonical);
             let path_bytes = |path: &ComponentFieldPath| {
                 path.retained_bytes()
                     .saturating_sub(size_of::<ComponentFieldPath>())
@@ -426,7 +432,7 @@ impl RuntimeTransaction<'_> {
                 .saturating_sub(size_of::<ComponentValue>())
                 .saturating_add(component.as_str().len())
                 .saturating_add(path_bytes(path))
-                .saturating_add(if is_alias { path_bytes(&resolved) } else { 0 });
+                .saturating_add(canonical.as_ref().map_or(0, path_bytes));
             self.undo.payload = self.undo.payload.saturating_add(payload);
             if self
                 .undo
@@ -436,7 +442,7 @@ impl RuntimeTransaction<'_> {
             {
                 self.undo.discard();
             } else {
-                inverse = Some(previous.into_owned());
+                inverse = Some((previous.into_owned(), canonical));
             }
         }
         let setter = match entry.transaction {
@@ -450,18 +456,20 @@ impl RuntimeTransaction<'_> {
             )
             .map_err(invalid)?,
             Codec::Whole(_) => {
-                stage_component_field(encoded, schema, path, &resolved, value).map_err(invalid)?;
+                let field = declared_field(schema, path)?;
+                stage_resolved_component_field(encoded, field, &resolved, value)
+                    .map_err(invalid)?;
                 None
             }
         };
-        if let Some(previous) = inverse {
+        if let Some((previous, canonical)) = inverse {
             self.undo.writes.reserve_exact(1);
             self.undo.writes.push(UndoWrite {
                 entity,
                 component: component.clone(),
                 native: entry.type_id,
                 path: path.clone(),
-                resolved: is_alias.then_some(resolved),
+                canonical,
                 previous,
                 post: None,
             });

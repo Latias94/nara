@@ -266,10 +266,7 @@ impl<T: Component + Schema> PendingWrites for Writes<T> {
     ) -> Result<bool, ComponentCodecError> {
         if edit.deferred && !T::NATIVE_TRANSACTION_FIELDS {
             let encoded = staged.as_mut().expect("complete batch candidate");
-            let resolved = encoded.resolve_replace_path(edit.path, schema)?;
-            return crate::authoring::stage_component_field(
-                encoded, schema, edit.path, &resolved, edit.value,
-            );
+            return crate::authoring::stage_component_field(encoded, schema, edit.path, edit.value);
         }
         let component = (component as &dyn Any)
             .downcast_ref::<T>()

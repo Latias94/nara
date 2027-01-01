@@ -290,6 +290,61 @@ pub(super) fn loaded() -> Rack {
 }
 
 #[test]
+fn handwritten_writes_check_schema_and_editability_before_resolving_paths() {
+    #[derive(Component)]
+    struct ReadOnlyRack(ComponentValue);
+    impl Schema for ReadOnlyRack {
+        const COMPONENT_ID: &'static str = Rack::COMPONENT_ID;
+        fn type_schema() -> Result<TypeSchema, ComponentCodecError> {
+            Ok(slots_schema())
+        }
+        fn encode_component(&self) -> Result<ComponentValue, ComponentCodecError> {
+            Ok(self.0.clone())
+        }
+        fn decode_component(value: ComponentValueRef<'_>) -> Result<Self, ComponentCodecError> {
+            Ok(Self(value.to_owned()))
+        }
+    }
+
+    let mut world = World::new();
+    let entity = world.spawn(ReadOnlyRack(rack())).id();
+    let ops = SchemaPropertyOps::of::<ReadOnlyRack>();
+    for (name, expected) in [
+        ("unknown", ComponentCodecError::missing_field("unknown")),
+        // The index is absent, but the schema already forbids edits to this list.
+        (
+            "slots[1]",
+            ComponentCodecError::ReadOnlyField {
+                field: "slots[1]".into(),
+            },
+        ),
+    ] {
+        let path: FieldPath = name.parse().unwrap();
+        let values = ops.values(&world, entity).unwrap();
+        for deferred in [false, true] {
+            let mut staged = None;
+            assert_eq!(
+                values
+                    .stage_field(&path, slot(), &mut staged, deferred)
+                    .unwrap_err(),
+                expected
+            );
+            assert!(staged.is_none());
+        }
+        assert_eq!(values.validate_field(&path, slot()).unwrap_err(), expected);
+        for result in [
+            ops.write_field(&mut world, entity, &path, slot()),
+            ops.write_fields(&mut world, entity, &[(path, slot())]),
+        ] {
+            let SchemaPropertyError::Codec(error) = result.unwrap_err() else {
+                panic!("expected a codec error")
+            };
+            assert_eq!(error, expected);
+        }
+    }
+}
+
+#[test]
 fn rejected_keyed_writes_preserve_the_staged_candidate() {
     let rack = loaded();
     let path = r#"slots[key="A"].damage"#.parse().unwrap();

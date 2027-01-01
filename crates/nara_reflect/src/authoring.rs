@@ -124,10 +124,8 @@ pub trait Schema: Send + Sync + Sized + 'static {
         if Self::NATIVE_TRANSACTION_FIELDS {
             return self.prepare_field_write(path, value, schema, staged);
         }
-        let stage = |encoded: &mut ComponentValue| {
-            let resolved = encoded.resolve_replace_path(path, schema)?;
-            stage_component_field(encoded, schema, path, &resolved, value)
-        };
+        let stage =
+            |encoded: &mut ComponentValue| stage_component_field(encoded, schema, path, value);
         if let Some(encoded) = staged {
             stage(encoded)?;
         } else {
@@ -260,13 +258,22 @@ pub(crate) fn stage_component_field(
     encoded: &mut ComponentValue,
     schema: &TypeSchema,
     path: &ComponentFieldPath,
-    resolved: &ComponentFieldPath,
     value: ComponentValue,
 ) -> Result<bool, ComponentCodecError> {
     let field = schema
         .field_at_path(path)
         .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
     ensure_editable(field, path)?;
+    let resolved = encoded.resolve_replace_path(path, schema)?;
+    stage_resolved_component_field(encoded, field, &resolved, value)
+}
+
+pub(crate) fn stage_resolved_component_field(
+    encoded: &mut ComponentValue,
+    field: &ComponentFieldSchema,
+    resolved: &ComponentFieldPath,
+    value: ComponentValue,
+) -> Result<bool, ComponentCodecError> {
     if same_representation(encoded.path_value(resolved)?.as_ref(), &value) {
         return Ok(false);
     }

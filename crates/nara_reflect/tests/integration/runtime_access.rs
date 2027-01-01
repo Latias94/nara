@@ -532,6 +532,70 @@ fn ancestor_overwrite_guards_the_subtree_and_keeps_all_inverses() {
     }
 }
 
+fn rack_with_slots(slots: &[(&str, u32)]) -> super::contracts::Rack {
+    let slots = slots
+        .iter()
+        .map(|&(id, damage)| ComponentValue::map([("id", id.into()), ("damage", damage.into())]))
+        .collect();
+    let value = ComponentValue::map([("slots", ComponentValue::List(slots))]);
+    super::contracts::Rack::decode_component((&value).into()).unwrap()
+}
+
+#[test]
+fn appended_writes_detect_drift_when_another_key_takes_the_old_index() {
+    use super::contracts::Rack;
+    let id = ComponentTypeId::new(Rack::COMPONENT_ID);
+    let a = r#"slots[key="A"].damage"#.parse().unwrap();
+    let b = r#"slots[key="B"].damage"#.parse().unwrap();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Rack>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let mut world = World::new();
+    let entity = world.spawn(rack_with_slots(&[("A", 1), ("B", 2)])).id();
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &a, 10u32.into()).unwrap();
+    let mut undo = tx.commit().unwrap();
+
+    *world.get_mut::<Rack>(entity).unwrap() = rack_with_slots(&[("B", 2), ("A", 999)]);
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &b, 20u32.into()).unwrap();
+    undo.append(tx.commit().unwrap(), &caps, &world, usize::MAX);
+    assert_eq!(undo.matches_current(&caps, &world), Ok(false));
+    assert_eq!(caps.read_field(&world, entity, &id, &a), Ok(999u32.into()));
+}
+
+#[test]
+fn appended_writes_follow_the_same_key_after_prepend() {
+    use super::contracts::{Rack, loaded};
+    let id = ComponentTypeId::new(Rack::COMPONENT_ID);
+    let a = r#"slots[key="A"].damage"#.parse().unwrap();
+    let mut caps = RuntimeCapabilities::default();
+    caps.register::<Rack>(RuntimeComponentPermissions::read_write())
+        .unwrap();
+    let mut world = World::new();
+    let entity = world.spawn(loaded()).id();
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &a, 10u32.into()).unwrap();
+    let mut undo = tx.commit().unwrap();
+
+    *world.get_mut::<Rack>(entity).unwrap() = rack_with_slots(&[("C", 3), ("A", 10)]);
+    let mut tx = caps.begin_transaction(&mut world);
+    tx.write_field(entity, &id, &a, 20u32.into()).unwrap();
+    undo.append(tx.commit().unwrap(), &caps, &world, usize::MAX);
+    assert_eq!(undo.matches_current(&caps, &world), Ok(true));
+    undo.replay(&caps, &mut world).unwrap();
+    assert_eq!(
+        world
+            .get::<Rack>(entity)
+            .unwrap()
+            .encode_component()
+            .unwrap(),
+        rack_with_slots(&[("C", 3), ("A", 1)])
+            .encode_component()
+            .unwrap()
+    );
+}
+
 #[test]
 fn appended_index_and_key_writes_share_one_guard() {
     use super::contracts::{Rack, loaded};
@@ -621,7 +685,7 @@ fn indexed_replacement_covers_keyed_descendant_before_undo() {
 }
 
 #[test]
-fn keyed_undo_budget_includes_resolved_path_storage() {
+fn indexed_undo_budget_includes_canonical_key_path_storage() {
     use super::contracts::{Rack, loaded};
     let id = ComponentTypeId::new(Rack::COMPONENT_ID);
     let index: ComponentFieldPath = "slots[0].damage".parse().unwrap();
@@ -632,14 +696,14 @@ fn keyed_undo_budget_includes_resolved_path_storage() {
     let mut world = World::new();
     let entity = world.spawn(loaded()).id();
     let mut tx = caps.begin_transaction(&mut world);
-    tx.write_field(entity, &id, &index, 2u32.into()).unwrap();
-    let fixed = tx.undo_retained_bytes() - index.retained_bytes();
+    tx.write_field(entity, &id, &key, 2u32.into()).unwrap();
+    let fixed = tx.undo_retained_bytes() - key.retained_bytes();
     drop(tx);
-    let raw_only = fixed + key.retained_bytes();
+    let raw_only = fixed + index.retained_bytes();
     let mut tx = caps
         .begin_transaction(&mut world)
         .with_undo_budget(raw_only);
-    tx.write_field(entity, &id, &key, 2u32.into()).unwrap();
+    tx.write_field(entity, &id, &index, 2u32.into()).unwrap();
     assert!(!tx.undo_available());
     assert!(!tx.commit().unwrap().is_available());
     assert_eq!(caps.read_field(&world, entity, &id, &key), Ok(2u32.into()));
