@@ -1,11 +1,12 @@
-use std::{f32::consts::TAU, sync::Arc};
+use std::sync::Arc;
 
 use nara_asset_formats::model::MeshAsset;
 use nara_core::{Vec2, Vec3};
 
 use crate::{
-    GeometryGenError, MAX_PRIMITIVE_VERTICES,
+    GeometryGenError,
     stock::{MeshBuilder, validate_radius},
+    tessellation::{append_strip, bounded_vertices, pole_axis, section_axis, validate_segments},
 };
 
 /// A centered XY quad facing `+Z`, with full width and height and a top-left UV origin.
@@ -35,16 +36,16 @@ pub fn cylinder(
     let stride = sectors + 1;
     for (y, v) in [(half, 0.0), (-half, 1.0)] {
         for sector in 0..=sectors {
-            let radial = axis(sector, sectors);
+            let (radial, u) = section_axis(sector, sectors);
             mesh.vertex(
                 Vec3::new(radial.x * radius, y, radial.y * radius),
                 Vec3::new(radial.x, 0.0, radial.y),
                 Vec3::new(-radial.y, 0.0, radial.x),
-                Vec2::new(sector as f32 / sectors as f32, v),
+                Vec2::new(u, v),
             );
         }
     }
-    append_strip(&mut mesh, 0, stride, sectors);
+    append_strip(&mut mesh, [0, stride], sectors, [false; 2]);
     append_cap(&mut mesh, radius, half, sectors, true);
     append_cap(&mut mesh, radius, -half, sectors, false);
     mesh.finish()
@@ -61,18 +62,18 @@ pub fn cone(radius: f32, height: f32, sectors: u32) -> Result<Arc<MeshAsset>, Ge
         (f64::from(radius) / length) as f32,
     );
     for sector in 0..=sectors {
-        let radial = axis(sector, sectors);
+        let (radial, u) = section_axis(sector, sectors);
         mesh.vertex(
             Vec3::new(radial.x * radius, -half, radial.y * radius),
             Vec3::new(radial.x * slope, up, radial.y * slope),
             Vec3::new(-radial.y, 0.0, radial.x),
-            Vec2::new(sector as f32 / sectors as f32, 1.0),
+            Vec2::new(u, 1.0),
         );
     }
     for sector in 0..sectors {
         // Give each wedge a tip sample centered between its two base UVs.
-        let u = (sector as f32 + 0.5) / sectors as f32;
-        let (sin, cos) = (u * TAU).sin_cos();
+        let (axis, u) = pole_axis(sector, sectors);
+        let (cos, sin) = (axis.x, axis.y);
         let tip = mesh.positions.len() as u32;
         mesh.vertex(
             Vec3::Y * half,
@@ -99,8 +100,8 @@ pub fn torus(
     if major_radius <= tube_radius || !(major_radius + tube_radius).is_finite() {
         return Err(GeometryGenError::InvalidDimension("torus radii"));
     }
-    validate_segments(sectors, "sectors")?;
-    validate_segments(tube_segments, "tube segments")?;
+    validate_segments(sectors, "sectors", 3)?;
+    validate_segments(tube_segments, "tube segments", 3)?;
     let vertices = (u64::from(sectors) + 1)
         .checked_mul(u64::from(tube_segments) + 1)
         .ok_or(GeometryGenError::TessellationLimit)?;
@@ -110,24 +111,26 @@ pub fn torus(
     )?;
     let stride = sectors + 1;
     for row in 0..=tube_segments {
-        let tube = axis(row, tube_segments);
+        let (tube, v) = section_axis(row, tube_segments);
         let radial = major_radius + tube.x * tube_radius;
         let y = -tube.y * tube_radius;
         for sector in 0..=sectors {
-            let ring = axis(sector, sectors);
+            let (ring, u) = section_axis(sector, sectors);
             mesh.vertex(
                 Vec3::new(ring.x * radial, y, ring.y * radial),
                 Vec3::new(ring.x * tube.x, -tube.y, ring.y * tube.x),
                 Vec3::new(-ring.y, 0.0, ring.x),
-                Vec2::new(
-                    sector as f32 / sectors as f32,
-                    row as f32 / tube_segments as f32,
-                ),
+                Vec2::new(u, v),
             );
         }
     }
     for row in 0..tube_segments {
-        append_strip(&mut mesh, row * stride, (row + 1) * stride, sectors);
+        append_strip(
+            &mut mesh,
+            [row * stride, (row + 1) * stride],
+            sectors,
+            [false; 2],
+        );
     }
     mesh.finish()
 }
@@ -239,7 +242,7 @@ fn append_cap(mesh: &mut MeshBuilder, radius: f32, y: f32, sectors: u32, top: bo
     let normal = if top { Vec3::Y } else { Vec3::NEG_Y };
     mesh.vertex(Vec3::Y * y, normal, Vec3::X, Vec2::splat(0.5));
     for sector in 0..=sectors {
-        let radial = axis(sector, sectors);
+        let radial = section_axis(sector, sectors).0;
         let uv = Vec2::new(radial.x, -normal.y * radial.y) * 0.5 + Vec2::splat(0.5);
         mesh.vertex(
             Vec3::new(radial.x * radius, y, radial.y * radius),
@@ -259,42 +262,12 @@ fn append_cap(mesh: &mut MeshBuilder, radius: f32, y: f32, sectors: u32, top: bo
     }
 }
 
-fn append_strip(mesh: &mut MeshBuilder, start: u32, next: u32, sectors: u32) {
-    for col in 0..sectors {
-        let a = start + col;
-        let c = next + col;
-        mesh.indices.extend([a, a + 1, c, a + 1, c + 1, c]);
-    }
-}
-
-fn axis(segment: u32, count: u32) -> Vec2 {
-    if segment == count {
-        return Vec2::X;
-    }
-    let (sin, cos) = (TAU * (segment as f32 / count as f32)).sin_cos();
-    Vec2::new(cos, sin)
-}
-
 fn validate_revolution(radius: f32, height: f32, sectors: u32) -> Result<f32, GeometryGenError> {
     validate_radius(radius)?;
-    validate_segments(sectors, "sectors")?;
+    validate_segments(sectors, "sectors", 3)?;
     let half = height * 0.5;
     if !half.is_finite() || half <= 0.0 {
         return Err(GeometryGenError::InvalidDimension("height"));
     }
     Ok(half)
-}
-
-fn validate_segments(count: u32, name: &'static str) -> Result<(), GeometryGenError> {
-    if count < 3 {
-        return Err(GeometryGenError::TooFewSegments(name, 3));
-    }
-    Ok(())
-}
-
-fn bounded_vertices(count: u64) -> Result<usize, GeometryGenError> {
-    if count > MAX_PRIMITIVE_VERTICES {
-        return Err(GeometryGenError::TessellationLimit);
-    }
-    Ok(count as usize)
 }

@@ -16,7 +16,6 @@ pub(super) struct Uniform {
     normal_view: Matrix,
     eye: V,
     forward: V,
-    prev_depth_axis: V,
     sun: V,
     intensity: V,
     ambient: V,
@@ -49,7 +48,6 @@ impl Uniform {
             previous: view.temporal.prev_relative_world_to_clip.to_cols_array_2d(),
             eye: view.eye.to_array(),
             forward: v(view.forward),
-            prev_depth_axis: v(view.temporal.prev_forward),
             sun: v(-light.sun_direction),
             intensity: v(light.sun_radiance.to_vec3()),
             ambient: v(light.ambient_color.to_vec3()),
@@ -345,6 +343,23 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reverse_z_previous_clip_measures_depth_from_the_near_plane() {
+        // Reverse the projection endpoints so near maps to clip z = w.
+        let projection =
+            nara_core::camera::rh::proj::directx::orthographic(-2., 2., -2., 2., 24., -2.);
+        let mut uniform = Uniform::zeroed();
+        uniform.previous = projection.to_cols_array_2d();
+        let clip = Mat4::from_cols_array_2d(&uniform.previous);
+        let depth = |z| {
+            let p = clip * Vec3::new(0., 0., z).extend(1.);
+            p.w - p.z
+        };
+        assert!(depth(1.) > 0.);
+        assert!(depth(2.).abs() < 1e-6);
+        assert!(depth(3.) < 0.);
+    }
+
     #[test]
     fn lighting_uses_relative_eye_height_cloud_and_cascade_coordinates() {
         let large = 1048576.;

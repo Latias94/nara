@@ -337,3 +337,127 @@ fn cylindrical_poles_use_each_unwrapped_sector_midpoint() {
     assert!(uv_project(&mut m, mode).is_err());
     assert_eq!(m.vertices(), before);
 }
+
+#[test]
+fn cylindrical_split_stitches_tangent_frames() {
+    let mut m = MeshBuilder3d::new();
+    // Use a shared ring and oblique normals so opposing chord derivatives
+    // remain distinct after projection onto the tangent plane.
+    for i in 0..8 {
+        let (s, c) = ((i as f32 + 0.25) * TAU / 8.).sin_cos();
+        for h in [0., 1.] {
+            m.push_vertex(Vec3::new(c, h, s), Vec3::new(c, 0.4, s), Vec2::ZERO, None)
+                .unwrap();
+        }
+    }
+    for i in (0..16).step_by(2) {
+        let next = (i + 2) % 16;
+        m.push_quad(i, i + 1, next + 1, next).unwrap();
+    }
+    uv_project(
+        &mut m,
+        UvProjection::Cylindrical {
+            center: Vec3::ZERO,
+            axis: Vec3::Y,
+            radius_scale: 1.,
+            height_scale: 1.,
+        },
+    )
+    .unwrap();
+    m.recompute_tangents().unwrap();
+    let mesh = m.build().unwrap();
+    let t = mesh.attributes().tangents.as_ref().unwrap();
+    let uv = mesh.attributes().tex_coords_0.as_ref().unwrap();
+    let mut matches = 0;
+    for (i, p) in mesh.positions().iter().enumerate() {
+        for (j, q) in mesh.positions()[..i].iter().enumerate() {
+            if p == q {
+                matches += 1;
+                assert!(((uv[i].x - uv[j].x).abs() - 1.).abs() < 1e-6);
+                assert_eq!(t[i], t[j]);
+            }
+        }
+    }
+    assert_eq!(matches, 2);
+}
+
+#[test]
+fn planar_origin_and_segment_differences_use_wide_arithmetic() {
+    let mut m = MeshBuilder3d::new();
+    for p in [Vec3::X, Vec3::Y, Vec3::ZERO] {
+        m.push_vertex(p, Vec3::Z, Vec2::ZERO, None).unwrap();
+    }
+    m.push_triangle(0, 1, 2).unwrap();
+    uv_project(
+        &mut m,
+        UvProjection::Planar {
+            origin: Vec3::splat(33554432.),
+            axis_u: Vec3::X - Vec3::Y,
+            axis_v: Vec3::Z,
+            scale: 1.,
+        },
+    )
+    .unwrap();
+    assert!((m.vertices()[0].uv.x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    for length in [1e-25, 1e-19, 2e38] {
+        let p = Vec3::Z * length;
+        let beam = beam_between(-p, p, 1., 1., Vec3::Y).unwrap();
+        let ribbon = ribbon_along_points(&[-p, p], 0.5, None).unwrap();
+        for m in [beam, ribbon] {
+            assert!(m.vertices().iter().all(|v| v.normal.is_normalized()));
+        }
+    }
+}
+
+#[test]
+fn profiles_keep_tiny_edges_and_a_finite_hairpin_bisector() {
+    let line = Spline3d::try_catmull_rom(
+        [Vec3::ZERO, Vec3::Z, Vec3::Z * 2.],
+        Default::default(),
+        false,
+    )
+    .unwrap();
+    let hairpin = Profile2d::from_points([Vec2::ZERO, Vec2::X, Vec2::Y * 1e-19], false).unwrap();
+    let mesh = sweep_profile(&hairpin, &line, 3, false).unwrap();
+    assert_eq!(mesh.vertices()[1].normal, mesh.vertices()[0].normal);
+    let tiny = Profile2d::from_points([Vec2::X, Vec2::new(1., 1e-25), Vec2::ONE], false).unwrap();
+    for mesh in [
+        lathe_profile(&tiny, 8).unwrap(),
+        extrude_profile(&tiny, 1., false, false).unwrap(),
+    ] {
+        assert!(
+            mesh.vertices()
+                .iter()
+                .all(|v| v.normal.is_normalized() && v.uv.is_finite())
+        );
+    }
+}
+
+#[test]
+fn extrusion_preserves_winding_boundary_samples_and_polygon_errors() {
+    let mut outline = [
+        Vec2::ZERO,
+        Vec2::X,
+        Vec2::X * 2.,
+        Vec2::new(2., 2.),
+        Vec2::ONE,
+        Vec2::Y,
+    ];
+    let mesh = extrude(&outline, 1.).unwrap();
+    outline[1..].reverse();
+    assert_eq!(mesh, extrude(&outline, 1.).unwrap());
+    assert_eq!(mesh.indices().len(), (outline.len() - 1) * 12);
+    assert!(matches!(
+        extrude(&[Vec2::ZERO, Vec2::X, Vec2::X, Vec2::Y], 1.),
+        Err(GeometryGenError::InvalidPolygon(_))
+    ));
+    for invalid in [
+        [Vec2::ZERO, Vec2::ONE, Vec2::Y, Vec2::X],
+        [Vec2::ZERO, Vec2::X * 2., Vec2::X, Vec2::Y],
+    ] {
+        assert!(matches!(
+            extrude(&invalid, 1.),
+            Err(GeometryGenError::SelfIntersectingPolygon)
+        ));
+    }
+}

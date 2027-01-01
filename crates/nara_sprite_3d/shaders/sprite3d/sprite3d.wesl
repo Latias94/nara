@@ -9,7 +9,6 @@ struct SpriteView {
     normal_view: mat4x4f,
     eye: vec4f,
     forward: vec4f,
-    prev_depth_axis: vec4f,
     sun: vec4f,
     intensity: vec4f,
     ambient: vec4f,
@@ -59,7 +58,6 @@ struct Vertex {
     @location(2) current: vec4f,
     @location(3) previous: vec4f,
     @location(4) @interpolate(flat) index: u32,
-    @location(5) previous_depth: f32,
 }
 fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
     let p = array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(1,1),vec2f(-1,-1),vec2f(1,1),vec2f(-1,1))[vertex] * scale;
@@ -68,7 +66,7 @@ fn sprite_vertex(vertex: u32, index: u32, scale: vec2f) -> Vertex {
     let old = s.old_center.xyz + s.old_right.xyz * p.x + s.old_up.xyz * p.y;
     let uv = p * vec2f(0.5,-0.5) * s.logical_size_flip.zw + 0.5;
     return Vertex(camera.raster * vec4f(pos,1), mix(s.region.xy,s.region.zw,uv), pos,
-        camera.current * vec4f(pos,1), camera.previous * vec4f(old,1), index, dot(old,camera.prev_depth_axis.xyz));
+        camera.current * vec4f(pos,1), camera.previous * vec4f(old,1), index);
 }
 @vertex fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) index: u32) -> Vertex {
     return sprite_vertex(vertex,index,vec2f(1));
@@ -149,6 +147,11 @@ fn coverage(uv: vec2f, s: Instance, front: bool) -> vec4f {
     }
     discard;
 }
+// Missing visibility means unoccluded. Invalid radiance contributes no light.
+fn visibility_sample(value: f32) -> f32 {
+    let invalid = (bitcast<u32>(value) & 0x7f800000u) == 0x7f800000u;
+    return select(saturate(value), 1.0, invalid);
+}
 fn shading_normal(s: Instance, uv: vec2f, front: bool) -> vec3f {
     let t = unit(s.right.xyz,vec3f(1,0,0));
     let b = unit(s.up.xyz,vec3f(0,1,0));
@@ -180,7 +183,10 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
     let base = coverage(uv,s,front);
     let n = shading_normal(s,uv,front);
     let pixel = vec2i(v.position.xy);
-    let fill = textureLoad(indirect,min(pixel,vec2i(textureDimensions(indirect))-1),0);
+    let sample_fill = textureLoad(indirect,min(pixel,vec2i(textureDimensions(indirect))-1),0);
+    let invalid = (bitcast<vec3u>(sample_fill.rgb) & vec3u(0x7f800000u)) == vec3u(0x7f800000u);
+    let indirect_rgb = select(clamp(sample_fill.rgb,vec3f(0),vec3f(65504)),vec3f(0),invalid);
+    let fill = vec4f(indirect_rgb, visibility_sample(sample_fill.a));
     let sky = hemisphere_radiance(camera.horizon.rgb,camera.zenith.rgb,n);
     var lit = base.rgb*((camera.ambient.rgb+0.25*sky)*fill.a+fill.rgb);
     var visibility = 1.0;
@@ -192,7 +198,7 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
             let geometric = face*select(-1.0,1.0,dot(face,L)>=0.0);
             visibility = directional_visibility(cascades,comparison,camera.csm,receiver,geometric,camera.caster.xyz,
                 shadow_rotation(v.position.xy),dx,dy,16u);
-            visibility *= textureLoad(contact,min(pixel,vec2i(textureDimensions(contact))-1)).r;
+            visibility *= visibility_sample(textureLoad(contact,min(pixel,vec2i(textureDimensions(contact))-1)).r);
         }
     }
     let sun_cloud = select(1.0,cloud,dot(camera.cloud_light.xyz,camera.sun.xyz)>0.999);
@@ -222,8 +228,10 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
 @fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec2f {
     let s = sprites[v.index];
     _ = coverage(pixel_uv(v,s),s,front);
+    // Reverse-Z near plane is z = w, even when an orthographic near distance is negative.
+    let depth = v.previous.w - v.previous.z;
     if s.flags.z == 0.0 || v.previous.w <= 0.0 || v.current.w <= 0.0 ||
-        v.previous_depth <= 0.0 || (bitcast<u32>(v.previous_depth) & 0x7f800000u) == 0x7f800000u {
+        depth < 0.0 || (bitcast<u32>(depth) & 0x7f800000u) == 0x7f800000u {
         return vec2f(0);
     }
     let delta = (v.current.xy/v.current.w - v.previous.xy/v.previous.w)*vec2f(0.5,-0.5);
