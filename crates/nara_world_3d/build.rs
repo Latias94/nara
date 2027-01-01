@@ -95,9 +95,10 @@ const SHADERS: &[BuiltinShader] = &[
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(not(feature = "render"))]
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "render")]
-    if env::var_os("CARGO_FEATURE_RENDER").is_some() {
+    {
         compile_shaders()?;
         wind_sway::compile()?;
     }
@@ -162,10 +163,12 @@ fn compile_shaders() -> Result<(), Box<dyn Error>> {
     let shaders =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
             .join("shaders");
-    let render_3d_shaders = dependency_shaders_dir("DEP_NARA_RENDER_3D_SHADERS_SHADERS_DIR")?;
     let pbr_shaders = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
     let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders, render_3d_shaders, pbr_shaders, core_shaders]);
+    let resolver = MultiRootResolver::default()
+        .mount_namespaces(shaders, &["world3d"])
+        .mount_namespaces(pbr_shaders, &["pbr", "mtoon"])
+        .mount_namespaces(core_shaders, &["core", "post"]);
     write_builtins_dedup(&resolver, SHADERS)?;
     Ok(())
 }

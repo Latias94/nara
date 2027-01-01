@@ -2,11 +2,12 @@
 
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     env,
     error::Error,
     fmt::Write as _,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -25,13 +26,18 @@ use crate::{
 };
 
 /// Resolves package modules from mounted shader roots in search order.
+#[derive(Default)]
 pub struct MultiRootResolver {
     roots: Vec<ShaderRoot>,
+    build_script_emitted: Cell<bool>,
+    // A renderer can build multiple catalogs. Remember which inputs Cargo already knows.
+    dependencies: RefCell<BTreeMap<PathBuf, bool>>,
 }
 
 struct ShaderRoot {
     declared: PathBuf,
-    mount: std::io::Result<(PathBuf, FileResolver)>,
+    namespaces: Option<&'static [&'static str]>,
+    mount: io::Result<(PathBuf, FileResolver)>,
 }
 
 // Keep native paths for filesystem access. Cargo and compiler diagnostics use
@@ -43,12 +49,24 @@ fn display_path(path: &Path) -> String {
 }
 
 impl ShaderRoot {
-    fn new(declared: PathBuf) -> Self {
+    fn new(declared: PathBuf, namespaces: Option<&'static [&'static str]>) -> Self {
         let mount = declared.canonicalize().map(|root| {
             let resolver = FileResolver::new(&root);
             (root, resolver)
         });
-        Self { declared, mount }
+        Self {
+            declared,
+            namespaces,
+            mount,
+        }
+    }
+
+    fn participates(&self, path: &ModulePath) -> bool {
+        self.namespaces.is_none_or(|names| {
+            path.components
+                .first()
+                .is_some_and(|first| names.contains(&first.as_str()))
+        })
     }
 
     fn resolve(&self, path: &ModulePath) -> Result<PathBuf, ResolveError> {
@@ -65,7 +83,14 @@ impl ShaderRoot {
                 )
             }
         })?;
-        let candidate = resolver.fs_path(path)?;
+        let candidate = resolver.fs_path(path);
+        // Do not let a dangling link silently become a higher-priority input later.
+        #[cfg(any(unix, windows))]
+        if let Err(ResolveError::FileNotFound(file, _)) = &candidate {
+            Self::check_links(root, file, path)?;
+            Self::check_links(root, &file.with_extension("wgsl"), path)?;
+        }
+        let candidate = candidate?;
         let canonical = candidate.canonicalize().map_err(ResolveError::Io)?;
         if !nara_core::vfs::contains_path(root, &canonical) {
             return Err(ResolveError::ModuleNotFound(
@@ -76,15 +101,120 @@ impl ShaderRoot {
                 ),
             ));
         }
+        #[cfg(any(unix, windows))]
+        {
+            Self::check_links(root, &candidate, path)?;
+            if candidate.extension().is_some_and(|ext| ext == "wgsl") {
+                Self::check_links(root, &candidate.with_extension("wesl"), path)?;
+            }
+        }
         Ok(canonical)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn check_links(root: &Path, candidate: &Path, path: &ModulePath) -> Result<(), ResolveError> {
+        if let Err(error) = nara_core::vfs::reject_link_components_under(root, candidate) {
+            if error.kind() != io::ErrorKind::InvalidInput {
+                return Err(ResolveError::Io(error));
+            }
+            return Err(ResolveError::ModuleNotFound(
+                path.clone(),
+                format!(
+                    "symlinked shader inputs are not supported inside mounted root: {}",
+                    display_path(candidate)
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
+// Cargo cannot watch a missing file without rebuilding on every invocation. Watch the
+// closest directory where a new higher-priority candidate could appear instead.
+fn shadow_directory(candidate: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(candidate)?;
+    for ancestor in absolute.ancestors().skip(1) {
+        match ancestor.canonicalize() {
+            Ok(directory) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        display_path(candidate),
+    ))
+}
+
 impl MultiRootResolver {
+    /// Mount roots that can each supply any module.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
-            roots: roots.into_iter().map(ShaderRoot::new).collect(),
+            roots: roots
+                .into_iter()
+                .map(|root| ShaderRoot::new(root, None))
+                .collect(),
+            ..Self::default()
         }
+    }
+
+    /// Append a root that participates only for the listed first module components.
+    #[must_use]
+    pub fn mount_namespaces(
+        mut self,
+        root: impl Into<PathBuf>,
+        names: &'static [&'static str],
+    ) -> Self {
+        self.roots.push(ShaderRoot::new(root.into(), Some(names)));
+        self
+    }
+
+    /// Track a standalone fragment. Call `emit_dependencies` for reads after the last catalog.
+    pub fn read_fragment(&self, path: &Path) -> io::Result<String> {
+        if fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("symlinked shader fragment: {}", display_path(path)),
+            ));
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let absolute = std::path::absolute(path)?;
+            for root in &self.roots {
+                let Ok((canonical, _)) = &root.mount else {
+                    continue;
+                };
+                let declared = std::path::absolute(&root.declared)?;
+                if nara_core::vfs::contains_path(&declared, &absolute)
+                    || nara_core::vfs::contains_path(canonical, &absolute)
+                {
+                    nara_core::vfs::reject_link_components_under(&declared, &absolute)?;
+                }
+            }
+        }
+        let file = path.canonicalize()?;
+        let source = fs::read_to_string(&file)?;
+        self.dependencies.borrow_mut().entry(file).or_default();
+        Ok(source)
+    }
+
+    /// Emit only new Cargo inputs. Catalog writers call this automatically.
+    pub fn emit_dependencies(&self) -> io::Result<()> {
+        self.write_dependencies(&mut io::stdout().lock())
+    }
+
+    fn write_dependencies(&self, out: &mut impl io::Write) -> io::Result<()> {
+        if !self.build_script_emitted.get() {
+            writeln!(out, "cargo:rerun-if-changed=build.rs")?;
+            self.build_script_emitted.set(true);
+        }
+        for (file, emitted) in self.dependencies.borrow_mut().iter_mut() {
+            if !*emitted {
+                writeln!(out, "cargo:rerun-if-changed={}", display_path(file))?;
+                *emitted = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -112,10 +242,25 @@ impl Resolver for MultiRootResolver {
                 ));
             }
         }
-        for root in &self.roots {
+        let mut missed = Vec::<PathBuf>::new();
+        for root in self.roots.iter().filter(|root| root.participates(path)) {
             match root.resolve(path) {
-                Ok(file) => return Ok(file),
-                Err(ResolveError::FileNotFound(..)) => continue,
+                Ok(file) => {
+                    let mut dependencies = self.dependencies.borrow_mut();
+                    for candidate in missed {
+                        dependencies
+                            .entry(shadow_directory(&candidate).map_err(ResolveError::Io)?)
+                            .or_default();
+                    }
+                    if file.extension().is_some_and(|ext| ext == "wgsl")
+                        && let Some(parent) = file.parent()
+                    {
+                        dependencies.entry(parent.to_owned()).or_default();
+                    }
+                    dependencies.entry(file.clone()).or_default();
+                    return Ok(file);
+                }
+                Err(ResolveError::FileNotFound(candidate, _)) => missed.push(candidate),
                 Err(error) => return Err(error),
             }
         }
@@ -216,13 +361,43 @@ pub fn write_builtins<'a>(
     Ok(compiled.out)
 }
 
+/// The exact WGSL inputs to the verified pool, including any stripped material bases.
+pub struct PackedBuiltins {
+    pub out: PathBuf,
+    sources: Vec<(&'static str, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("missing packed shader {name}")]
+pub struct MissingPackedShader {
+    name: String,
+}
+
+impl MissingPackedShader {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PackedBuiltins {
+    pub fn source(&self, name: &str) -> Result<&str, MissingPackedShader> {
+        self.sources
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, source)| source.as_str())
+            .ok_or_else(|| MissingPackedShader {
+                name: name.to_owned(),
+            })
+    }
+}
+
 /// Writes validated WGSL packed into a deduplicated pool (`builtins.pool.wgsl`) and LEB128 span
 /// stream (`builtins.ops.bin`), exposing lazily reconstructed `&'static str` accessors and
 /// verifying byte-for-byte round-trip equality for every shader during the build.
 pub fn write_builtins_dedup<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     write_dedup(resolver, shaders, None, Vec::new())
 }
 
@@ -232,7 +407,7 @@ pub fn write_builtins_dedup_with_compute_reflections<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     type_prefix: &str,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     write_dedup(resolver, shaders, Some(type_prefix), Vec::new())
 }
 
@@ -242,7 +417,7 @@ pub fn write_builtins_dedup_with_fragments<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     fragments: Vec<(&'static str, String)>,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     write_dedup(resolver, shaders, None, fragments)
 }
 
@@ -251,7 +426,7 @@ fn write_dedup<'a>(
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     compute_types: Option<&str>,
     fragments: Vec<(&'static str, String)>,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     let mut catalog = String::from(
         "#[cfg(test)]\n#[allow(dead_code)]\npub fn all_builtins() -> Vec<(&'static str, &'static str)> {\n    vec![\n",
     );
@@ -344,7 +519,10 @@ fn write_dedup<'a>(
     fs::write(compiled.out.join("builtins.pool.wgsl"), &encoded.pool)?;
     fs::write(compiled.out.join("builtins.ops.bin"), &encoded.ops)?;
     fs::write(compiled.out.join("builtins.rs"), compiled.symbols.emit())?;
-    Ok(compiled.out)
+    Ok(PackedBuiltins {
+        out: compiled.out,
+        sources: compiled.sources,
+    })
 }
 
 struct CompiledBuiltins {
@@ -359,9 +537,6 @@ fn compile_builtins<'a>(
     compute_types: Option<&str>,
     mut declare_shader: impl FnMut(&mut GeneratedSymbols, usize, &str, &str) -> Result<(), String>,
 ) -> Result<CompiledBuiltins, Box<dyn Error>> {
-    for root in &resolver.roots {
-        println!("cargo:rerun-if-changed={}", display_path(&root.declared));
-    }
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
     let mut symbols = GeneratedSymbols::default();
     let mut sources = Vec::new();
@@ -445,6 +620,7 @@ fn compile_builtins<'a>(
             ),
         )?;
     }
+    resolver.emit_dependencies()?;
     Ok(CompiledBuiltins {
         out,
         symbols,
@@ -737,6 +913,7 @@ fn compiler_options() -> CompileOptions {
 }
 
 pub fn write_public_helpers(
+    inputs: &MultiRootResolver,
     shaders: &Path,
     out: &Path,
     helpers: &[&str],
@@ -751,7 +928,7 @@ pub fn write_public_helpers(
         let path: ModulePath = name.parse()?;
         resolver.add_module(
             path.clone(),
-            fs::read_to_string(shaders.join(&file))?.into(),
+            inputs.read_fragment(&shaders.join(&file))?.into(),
         );
         writeln!(
             catalog,
@@ -784,9 +961,14 @@ pub fn write_public_helpers(
 
     catalog.push_str("];\n");
     fs::write(out.join("nara_modules.rs"), catalog)?;
+    inputs.emit_dependencies()?;
     Ok(())
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/workgroup_reflection.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/dependencies.rs"]
+mod dependency_tests;

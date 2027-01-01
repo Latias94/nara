@@ -11,7 +11,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             .join("shaders");
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders, pbr, core]);
+    let resolver = MultiRootResolver::default()
+        .mount_namespaces(shaders, &["post"])
+        .mount_namespaces(pbr, &["pbr", "mtoon"])
+        .mount_namespaces(core, &["core", "post"]);
     let mut builtins = vec![
         BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
         BuiltinShader::stock("SSR", "post::ssr"),

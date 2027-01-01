@@ -115,6 +115,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
             .join("shaders");
     println!("cargo:shaders_dir={}", shaders.display());
+    #[cfg(not(feature = "wgpu"))]
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "wgpu")]
     compile_shaders(shaders)?;
     Ok(())
@@ -124,7 +126,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders.clone(), pbr.clone(), core]);
+    let resolver = MultiRootResolver::default()
+        .mount_namespaces(
+            shaders.clone(),
+            &["cull", "frustum", "pbr", "run_scan", "shadow_cull"],
+        )
+        .mount_namespaces(pbr.clone(), &["pbr", "mtoon"])
+        .mount_namespaces(core, &["core", "post"]);
     let mut fragments = Vec::new();
     let motion = [
         pbr.join("pbr/motion_view.wesl"),
@@ -132,6 +140,7 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
     ];
     for (name, per_sample) in [("motion_material", false), ("motion_material_msaa", true)] {
         add_replay(
+            &resolver,
             &mut fragments,
             name,
             &motion,
@@ -141,6 +150,7 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
     let fog = ["pbr/froxel_lut.wesl", "pbr/surface_view.wesl"].map(|path| pbr.join(path));
     let [lut, surface] = fog;
     add_replay(
+        &resolver,
         &mut fragments,
         "transparent_material",
         &[
@@ -151,6 +161,7 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         &[],
     )?;
     add_replay(
+        &resolver,
         &mut fragments,
         "normal_material",
         &[
@@ -182,6 +193,7 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         }
         modules.push(shaders.join("pbr/opaque_mrt.wesl"));
         add_replay(
+            &resolver,
             &mut fragments,
             name,
             &modules,
@@ -205,6 +217,7 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         ("reflectance_unlit", false, false),
     ] {
         add_replay(
+            &resolver,
             &mut fragments,
             name,
             &replay,
@@ -217,7 +230,8 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         &resolver,
         CULL_SHADERS,
         "::nara_render_core",
-    )?;
+    )?
+    .out;
     let culling = out.join("culling");
     fs::create_dir_all(&culling)?;
     for file in ["builtins.rs", "builtins.pool.wgsl", "builtins.ops.bin"] {
@@ -229,6 +243,7 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
 
 #[cfg(feature = "wgpu")]
 fn add_replay(
+    resolver: &MultiRootResolver,
     fragments: &mut Vec<(&'static str, String)>,
     name: &'static str,
     modules: &[PathBuf],
@@ -243,7 +258,7 @@ fn add_replay(
     }
     let mut wgsl = String::new();
     for path in modules {
-        let source = fs::read_to_string(path)?;
+        let source = resolver.read_fragment(path)?;
         let mut unit: TranslationUnit = source
             .parse()
             .map_err(|error| format!("{}: {error}", path.display()))?;

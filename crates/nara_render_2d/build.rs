@@ -5,6 +5,7 @@ fn main() {
     // `blake3`/`naga` non-optional here while WESL codegen stays gated behind `nara_shader_build`.
     use blake3 as _;
     use naga as _;
+    println!("cargo:rerun-if-changed=build.rs");
 }
 
 #[cfg(feature = "material")]
@@ -25,7 +26,7 @@ mod build_shaders {
     use std::fs;
 
     #[cfg(feature = "material")]
-    use nara_shader_build::build::write_builtins;
+    use nara_shader_build::build::PackedBuiltins;
     #[cfg(not(feature = "wgpu"))]
     use nara_shader_build::build::write_builtins_dedup;
     #[cfg(feature = "wgpu")]
@@ -355,31 +356,36 @@ mod build_shaders {
             PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
                 .join("shaders");
         let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
-        let resolver = MultiRootResolver::new([shaders, core_shaders]);
-        #[cfg(feature = "material")]
-        write_sprite_shader_metadata(&resolver)?;
+        let resolver = MultiRootResolver::default()
+            .mount_namespaces(shaders, &["render2d"])
+            .mount_namespaces(core_shaders, &["core", "post"]);
         #[cfg(feature = "wgpu")]
-        write_builtins_dedup_with_compute_reflections(&resolver, SHADERS, "::nara_render_core")?;
+        let builtins = write_builtins_dedup_with_compute_reflections(
+            &resolver,
+            SHADERS,
+            "::nara_render_core",
+        )?;
         #[cfg(not(feature = "wgpu"))]
-        write_builtins_dedup(&resolver, MATERIAL_SHADERS)?;
+        let builtins = write_builtins_dedup(&resolver, MATERIAL_SHADERS)?;
+        #[cfg(feature = "material")]
+        write_sprite_shader_metadata(&resolver, &builtins)?;
         Ok(())
     }
 
     #[cfg(feature = "material")]
-    fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<dyn Error>> {
+    fn write_sprite_shader_metadata(
+        resolver: &MultiRootResolver,
+        builtins: &PackedBuiltins,
+    ) -> Result<(), Box<dyn Error>> {
         const HOOK: &str = include_str!("tests/fixtures/sprite_hook.txt");
         println!("cargo:rerun-if-changed=tests/fixtures/sprite_hook.txt");
-        let variants = [FLAT_MATERIAL, NORMAL_MATERIAL, FORWARD_MATERIAL];
-        // Cooking needs the exact stripped WGSL for the program digests. The dedup writer
-        // only returns OUT_DIR and removes individual WGSL files, so cook before packing.
-        let out = write_builtins(resolver, &variants)?;
-        let bases =
-            variants.map(|shader| fs::read_to_string(out.join(format!("{}.wgsl", shader.name))));
-        let [flat, normal, forward] = bases;
-        let (flat, normal, forward) = (flat?, normal?, forward?);
-        let bases = [flat.as_str(), normal.as_str(), forward.as_str()];
+        let bases = [
+            builtins.source(FLAT_MATERIAL.name)?,
+            builtins.source(NORMAL_MATERIAL.name)?,
+            builtins.source(FORWARD_MATERIAL.name)?,
+        ];
         write_hook(
-            &out,
+            &builtins.out,
             bases,
             "sprite_shader_fixture",
             HOOK,
@@ -388,18 +394,24 @@ mod build_shaders {
         )?;
         println!("cargo:rerun-if-changed=tests/fixtures/dissolve_hook.txt");
         write_hook(
-            &out,
+            &builtins.out,
             bases,
             "dissolve_fixture",
             include_str!("tests/fixtures/dissolve_hook.txt"),
             &[("edge_color", "vec4<f32>"), ("progress", "f32")],
             &["noise"],
         )?;
-        write_stock_hooks(&out, bases)
+        write_stock_hooks(resolver, &builtins.out, bases)?;
+        resolver.emit_dependencies()?;
+        Ok(())
     }
 
     #[cfg(feature = "material")]
-    fn write_stock_hooks(out: &std::path::Path, bases: [&str; 3]) -> Result<(), Box<dyn Error>> {
+    fn write_stock_hooks(
+        resolver: &MultiRootResolver,
+        out: &std::path::Path,
+        bases: [&str; 3],
+    ) -> Result<(), Box<dyn Error>> {
         use nara_shader_build::wesl::{WeslSource, lower};
 
         // Match the field order of the typed MaterialParameters in the stock presets.
@@ -475,8 +487,7 @@ mod build_shaders {
             } else {
                 format!("shaders/render2d/combat/{name}.wesl")
             };
-            println!("cargo:rerun-if-changed={path}");
-            let source = fs::read_to_string(&path)?;
+            let source = resolver.read_fragment(std::path::Path::new(&path))?;
             let hook = lower(
                 WeslSource::new(&path, &source),
                 &[],

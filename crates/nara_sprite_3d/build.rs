@@ -9,6 +9,8 @@ use nara_shader_build::build::{
 const SHADERS: &[BuiltinShader] = &[BuiltinShader::stock("SPRITE_3D", "sprite3d::sprite3d")];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(not(feature = "wgpu"))]
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "wgpu")]
     {
         let shaders = std::path::PathBuf::from(
@@ -17,7 +19,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .join("shaders");
         let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
         let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
-        write_builtins_dedup(&MultiRootResolver::new([shaders, pbr, core]), SHADERS)?;
+        let resolver = MultiRootResolver::default()
+            .mount_namespaces(shaders, &["sprite3d"])
+            .mount_namespaces(pbr, &["pbr", "mtoon"])
+            .mount_namespaces(core, &["core", "post"]);
+        write_builtins_dedup(&resolver, SHADERS)?;
     }
     Ok(())
 }
