@@ -609,12 +609,8 @@ fn mesh_products(
             // Reuse the simplification and encoding for equal specifications, while retaining
             // every ordinal product key for authored LOD references.
             let key = (
-                spec.target_triangle_ratio.to_bits(),
-                if spec.max_quadric_error == 0.0 {
-                    0
-                } else {
-                    spec.max_quadric_error.to_bits()
-                },
+                (spec.target_triangle_ratio + 0.0).to_bits(),
+                (spec.max_quadric_error + 0.0).to_bits(),
             );
             let bytes = match lods.entry(key) {
                 Entry::Occupied(entry) => products[*entry.get()].bytes.clone(),

@@ -105,22 +105,23 @@ pub fn build_uncompressed_skeletal_clip(
     words
         .try_reserve(frames.len() * stride)
         .map_err(|_| CrowdEvalError::InvalidClipInput)?;
+    let canon_bits = |v: f32| (v + 0.0).to_bits();
     for frame in frames {
         words.extend(
             frame
                 .iter()
-                .flat_map(|t| t.orientation().normalize().to_array().map(f32::to_bits)),
+                .flat_map(|t| t.orientation().normalize().to_array().map(canon_bits)),
         );
         words.extend(
             frame
                 .iter()
-                .flat_map(|t| t.translation.to_array().map(f32::to_bits)),
+                .flat_map(|t| t.translation.to_array().map(canon_bits)),
         );
         if has_scale {
             words.extend(
                 frame
                     .iter()
-                    .flat_map(|t| t.scale.to_array().map(f32::to_bits)),
+                    .flat_map(|t| t.scale.to_array().map(canon_bits)),
             );
         }
     }

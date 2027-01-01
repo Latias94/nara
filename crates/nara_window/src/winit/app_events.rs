@@ -253,7 +253,7 @@ impl WinitApp {
         let initial_resolution = {
             let size = platform_window.outer_size();
             let resolution = WindowResolution::new(size.width, size.height)
-                .with_scale_factor(platform_window.scale_factor());
+                .with_scale_factor(crate::sanitize_scale_factor(platform_window.scale_factor()));
             self.mobile_geometry(window_id, resolution, None)
         };
         self.backend_windows

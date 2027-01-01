@@ -776,7 +776,7 @@ fn assert_all_primitives_finite(primitives: &[OverlayPrimitive3d]) {
                 assert!(
                     center.is_finite() && normal.is_finite() && radius.is_finite() && radius > 0.0
                 );
-                assert!(stroke.width_px.is_finite() && stroke.width_px > 0.0);
+                assert!(valid_stroke(stroke));
             }
             OverlayPrimitive3d::Arrow {
                 origin,
@@ -784,11 +784,19 @@ fn assert_all_primitives_finite(primitives: &[OverlayPrimitive3d]) {
                 length,
                 head_length,
                 head_radius,
+                shaft_width_px,
+                color,
                 ..
             } => {
                 assert!(origin.is_finite() && direction.is_finite());
                 assert!(length.is_finite() && length > 0.0);
-                assert!(head_length.is_finite() && head_radius.is_finite());
+                assert!(
+                    head_length.is_finite()
+                        && head_length > 0.0
+                        && head_radius.is_finite()
+                        && head_radius > 0.0
+                );
+                assert!(valid_stroke(OverlayStroke::new(color, shaft_width_px)));
             }
             OverlayPrimitive3d::BoxWire {
                 min,

@@ -171,17 +171,19 @@ impl RenderPassRegistry {
                 true
             }
         });
+        let is_evictable = |p: &ImagePresentation| match &p.lifetime {
+            ImagePresentationLifetime::External => true,
+            ImagePresentationLifetime::Leased(lease) => lease.strong_count() == 0,
+            ImagePresentationLifetime::Registered(_) => false,
+        };
         let mut excess = self
             .image_outputs
-            .len()
+            .iter()
+            .filter(|p| is_evictable(p))
+            .count()
             .saturating_sub(Self::MAX_RETAINED_IMAGE_OUTPUTS);
         self.image_outputs.retain(|p| {
-            let evictable = match &p.lifetime {
-                ImagePresentationLifetime::External => true,
-                ImagePresentationLifetime::Leased(lease) => lease.strong_count() == 0,
-                ImagePresentationLifetime::Registered(_) => false,
-            };
-            if excess > 0 && evictable {
+            if excess > 0 && is_evictable(p) {
                 excess -= 1;
                 retired.push((p.image, p.stamp));
                 false

@@ -79,7 +79,10 @@ fn push_ring(
     stroke: OverlayStroke,
     depth: DepthMode3d,
 ) {
-    if positive_finite(radius) && (center.abs() + Vec3::splat(radius)).is_finite() {
+    if positive_finite(radius)
+        && valid_stroke(stroke)
+        && (center.abs() + Vec3::splat(radius)).is_finite()
+    {
         output.push(OverlayPrimitive3d::Ring {
             center,
             normal,

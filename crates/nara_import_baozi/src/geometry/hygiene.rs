@@ -85,13 +85,21 @@ fn geometry_hash(mesh: &MeshAsset) -> [u8; 32] {
     for stream in [Some(mesh.positions()), a.normals.as_deref()] {
         bytes.push(u8::from(stream.is_some()));
         for v in stream.unwrap_or_default() {
-            bytes.extend(v.to_array().into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend(
+                v.to_array()
+                    .into_iter()
+                    .flat_map(|c| (c + 0.0).to_le_bytes()),
+            );
         }
     }
     for stream in [&a.tex_coords_0, &a.tex_coords_1] {
         bytes.push(u8::from(stream.is_some()));
         for v in stream.iter().flatten() {
-            bytes.extend(v.to_array().into_iter().flat_map(f32::to_le_bytes));
+            bytes.extend(
+                v.to_array()
+                    .into_iter()
+                    .flat_map(|c| (c + 0.0).to_le_bytes()),
+            );
         }
     }
     bytes.extend(mesh.indices().iter().flat_map(u32::to_le_bytes));

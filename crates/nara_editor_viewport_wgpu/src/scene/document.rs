@@ -376,6 +376,18 @@ impl PreviewScene {
             }
             return Ok(());
         }
+        let ready_unstaged_image = |key: AssetProductRef| {
+            if key.is_primary() {
+                let id = key.source_id();
+                !self.images.contains_key(&id) && assets.images.contains_key(&id)
+            } else {
+                self.world()
+                    .get_resource::<AssetServer>()
+                    .and_then(|server| server.get_product_handle::<ImageAsset>(key))
+                    .is_none()
+                    && assets.surfaces.images.contains_key(&key)
+            }
+        };
         let missing_image = |key: AssetProductRef| {
             if key.is_primary() {
                 let id = key.source_id();
@@ -428,7 +440,10 @@ impl PreviewScene {
                 tilemap_validity_updates.push((row.id, false));
             }
             let sprite = row.sprite.as_ref();
-            if row.sky.and_then(|sky| sky.image).is_some_and(missing_image)
+            if row
+                .sky
+                .and_then(|sky| sky.image)
+                .is_some_and(ready_unstaged_image)
                 || sprite.and_then(|s| s.image).is_some_and(missing_image)
                 || sprite.and_then(|s| s.normal_map).is_some_and(missing_image)
                 || sprite

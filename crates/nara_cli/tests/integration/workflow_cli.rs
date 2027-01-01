@@ -46,7 +46,10 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     assert_eq!(created["package"], "beacon-relay");
     assert_eq!(
         created["destination"],
-        root.join("Beacon Relay").to_string_lossy().as_ref()
+        crate::canonical_cwd(root)
+            .join("Beacon Relay")
+            .to_string_lossy()
+            .as_ref()
     );
     let project = root.join("Beacon Relay");
     let check: Value =

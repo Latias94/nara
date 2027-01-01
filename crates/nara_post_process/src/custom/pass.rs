@@ -46,7 +46,6 @@ impl MaterialPass {
             last_inputs: Cell::default(),
             prepared: HashMap::new(),
             bytes: Vec::new(),
-            last_uniform: HashMap::new(),
             frame: 0,
             access: Cell::new(0),
         }
@@ -149,18 +148,6 @@ impl MaterialPass {
             camera: Some(view.id),
             invocation,
         }
-    }
-
-    pub(super) fn restore_uniform(&mut self, key: ProgramKey, expected_size: usize) -> bool {
-        let Some(saved) = self
-            .last_uniform
-            .get(&key)
-            .filter(|bytes| bytes.len() == expected_size)
-        else {
-            return false;
-        };
-        self.bytes.extend_from_slice(saved);
-        true
     }
 
     fn plan_material(
@@ -305,11 +292,18 @@ impl MaterialPass {
                     .borrow_mut()
                     .get_or_insert_with(|| Arc::new(reflected.clone()));
             }
+            let parameter_layout = shader.parameter_layout().cloned();
+            let last_uniform = state
+                .active
+                .as_mut()
+                .filter(|active| active.key == key && active.parameter_layout == parameter_layout)
+                .and_then(|active| active.last_uniform.take());
             state.active = Some(ActiveEffect {
                 program,
                 key,
                 scene_inputs: inputs,
-                parameter_layout: shader.parameter_layout().cloned(),
+                parameter_layout,
+                last_uniform,
             });
             Ok(())
         })();
@@ -480,8 +474,6 @@ impl PostProcessPass for MaterialPass {
                     .as_ref()
                     .is_none_or(|a| !a.program.gpu.is_poisoned())
         });
-        self.last_uniform
-            .retain(|key, _| programs.contains_key(key));
     }
 
     fn prepare_view(
@@ -502,8 +494,8 @@ impl PostProcessPass for MaterialPass {
         let Some(active) = self
             .programs
             .get_mut()
-            .get(&key)
-            .and_then(|state| state.active.as_ref())
+            .get_mut(&key)
+            .and_then(|state| state.active.as_mut())
         else {
             return;
         };
@@ -517,17 +509,14 @@ impl PostProcessPass for MaterialPass {
                     {
                         self.bytes.extend_from_slice(&parameters.bytes);
                     }
-                    let saved = self.last_uniform.entry(key).or_default();
+                    let saved = active.last_uniform.get_or_insert_with(Vec::new);
                     saved.clear();
                     saved.extend_from_slice(&self.bytes);
                 }
             }
-        } else {
-            let expected_size = active.uniform_size();
-            if !self.restore_uniform(key, expected_size) {
-                // No compatible parameters for the retained shader. Skip this invocation only.
-                return;
-            }
+        } else if !active.restore_uniform(&mut self.bytes) {
+            // No compatible parameters for the retained shader. Skip this invocation only.
+            return;
         }
         self.prepared.insert(
             (frame.logical_target(), view.id, invocation.index),
@@ -614,7 +603,6 @@ impl PostProcessPass for MaterialPass {
         self.compiled.get_mut().clear();
         self.programs.get_mut().clear();
         self.errors.get_mut().clear();
-        self.last_uniform.clear();
         self.prepared.clear();
     }
 }

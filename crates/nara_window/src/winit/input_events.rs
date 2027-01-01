@@ -784,18 +784,19 @@ impl WinitApp {
             .platform_windows
             .get(&id)
             .map_or(1.0, |window| window.scale_factor());
+        let phase = touch_phase(touch.phase);
         let position = logical_position(touch.location, scale);
         let force = touch.force.map(|force| force.normalized() as f32);
-        if !position.is_finite() || force.is_some_and(|value| !value.is_finite()) {
-            return Ok(());
-        }
-        let phase = touch_phase(touch.phase);
+        let valid_force = force.is_none_or(f32::is_finite);
         let entry = self
             .window_input_state(id)
             .touches
             .entry((touch.device_id, touch.id));
         let edge = match (phase, token, entry) {
             (TouchPhase::Started, None, Entry::Vacant(entry)) => {
+                if !position.is_finite() || !valid_force {
+                    return Ok(());
+                }
                 let Some(token) = TouchCaptureToken::allocate(id, touch.id) else {
                     return Ok(());
                 };
@@ -807,16 +808,31 @@ impl WinitApp {
                     })
                     .edge(phase)
             }
-            (_, Some(token), Entry::Occupied(mut entry))
-                if phase != TouchPhase::Started && entry.get().token == token =>
+            (TouchPhase::Moved, Some(token), Entry::Occupied(mut entry))
+                if entry.get().token == token =>
             {
+                if !position.is_finite() || !valid_force {
+                    return Ok(());
+                }
                 let contact = entry.get_mut();
                 contact.position = position;
                 contact.force = force;
-                let edge = contact.edge(phase);
-                if phase != TouchPhase::Moved {
-                    entry.remove();
+                contact.edge(phase)
+            }
+            (
+                TouchPhase::Ended | TouchPhase::Cancelled,
+                Some(token),
+                Entry::Occupied(mut entry),
+            ) if entry.get().token == token => {
+                // Terminal touch phases must always release capture, even if OS/stylus
+                // reports non-finite coordinates or normalized force (e.g. 0-altitude pencil).
+                let contact = entry.get_mut();
+                if position.is_finite() {
+                    contact.position = position;
                 }
+                contact.force = force.filter(|value| value.is_finite());
+                let edge = contact.edge(phase);
+                entry.remove();
                 edge
             }
             _ => return Ok(()),

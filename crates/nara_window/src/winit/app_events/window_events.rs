@@ -295,8 +295,8 @@ impl WinitApp {
             .platform_windows
             .get(&window_id)
             .map_or(size, |window| window.outer_size());
-        let resolution =
-            WindowResolution::new(size.width, size.height).with_scale_factor(scale_factor);
+        let resolution = WindowResolution::new(size.width, size.height)
+            .with_scale_factor(crate::sanitize_scale_factor(scale_factor));
         let world = self.runtime.world();
         let window = match self.window_controls.as_ref().filter(|c| c.id == window_id) {
             Some(controls) => controls.window(world).map(|(_, window)| window),
@@ -354,7 +354,8 @@ impl WinitApp {
         resolution: WindowResolution,
         previous: Option<WindowResolution>,
     ) -> Result<(), AppRunError> {
-        let resolution = resolution.with_scale_factor(resolution.scale_factor);
+        let resolution =
+            resolution.with_scale_factor(crate::sanitize_scale_factor(resolution.scale_factor));
         let logical_size = nara_core::Vec2::new(
             (f64::from(resolution.physical_width) / resolution.scale_factor) as f32,
             (f64::from(resolution.physical_height) / resolution.scale_factor) as f32,

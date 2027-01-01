@@ -34,7 +34,7 @@ impl WinitApp {
                     physical_width: size.width,
                     physical_height: size.height,
                     refresh_rate_millihertz: monitor.refresh_rate_millihertz(),
-                    scale_factor: monitor.scale_factor(),
+                    scale_factor: crate::sanitize_scale_factor(monitor.scale_factor()),
                     is_primary: primary.as_ref() == Some(monitor),
                 }
             })

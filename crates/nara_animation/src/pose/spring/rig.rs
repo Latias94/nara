@@ -105,6 +105,7 @@ pub(super) fn prepare<'a>(
         || spring.joints.len() < 2
         || spring.joints.len() > crate::pose::chain::MAX_NODES
         || !spring.gravity.is_finite()
+        || !spring.gravity.length().is_finite()
         || !spring.max_angle.is_finite()
         || ![
             spring.stiffness,
@@ -157,6 +158,9 @@ pub(super) fn prepare<'a>(
         position[1] + origin_offset[1],
         position[2] + origin_offset[2],
     ];
+    if !absolute_position.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     parent.translation = Vec3::ZERO.as_dvec3();
     let parent_a = parent.as_affine3a();
     if !socket::invertible(parent_a) {

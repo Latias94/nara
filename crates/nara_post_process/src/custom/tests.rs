@@ -64,19 +64,14 @@ fn typed_uniform_size_matches_the_reflected_binding() {
 
 #[test]
 fn uniform_fallback_requires_saved_bytes_for_the_active_layout() {
-    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
-    let key = ProgramKey {
-        shader: ShaderSource::Asset(nara_asset::allocate_anonymous_handle().unwrap()),
-        camera: Some(RenderViewId::try_acquire().unwrap()),
-        invocation: 0,
-    };
-    assert!(!pass.restore_uniform(key, 16));
-    pass.last_uniform.insert(key, vec![1; 8]);
-    assert!(!pass.restore_uniform(key, 16));
-    assert!(pass.bytes.is_empty());
-    pass.last_uniform.insert(key, vec![2; 16]);
-    assert!(pass.restore_uniform(key, 16));
-    assert_eq!(pass.bytes, [2; 16]);
+    let mut out = Vec::new();
+    assert!(restore_saved_uniform(None, 0, &mut out));
+    assert!(out.is_empty());
+    assert!(!restore_saved_uniform(None, 16, &mut out));
+    assert!(!restore_saved_uniform(Some(&[1; 8]), 16, &mut out));
+    assert!(out.is_empty());
+    assert!(restore_saved_uniform(Some(&[2; 16]), 16, &mut out));
+    assert_eq!(out, [2; 16]);
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -172,10 +167,24 @@ fn incompatible_uniform_only_prepares_an_exact_size_fallback() {
     let key = pass.key(&view, ShaderSource::Asset(shader), 0);
     pass.prepare_view(&world, &frame, invocation());
     assert!(pass.prepared.is_empty());
-    pass.last_uniform.insert(key, vec![2; 8]);
+    pass.programs
+        .get_mut()
+        .get_mut(&key)
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .last_uniform = Some(vec![2; 8]);
     pass.prepare_view(&world, &frame, invocation());
     assert!(pass.prepared.is_empty());
-    pass.last_uniform.insert(key, vec![3; 16]);
+    pass.programs
+        .get_mut()
+        .get_mut(&key)
+        .unwrap()
+        .active
+        .as_mut()
+        .unwrap()
+        .last_uniform = Some(vec![3; 16]);
     pass.prepare_view(&world, &frame, invocation());
     assert_eq!(
         pass.prepared[&(frame.logical_target(), view.id, 0)].1,

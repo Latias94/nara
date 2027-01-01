@@ -399,49 +399,36 @@ impl PreviewAssets {
             if let Some(settings) = typed::<nara_render_data::ColorGradingSettings>(row)? {
                 image_products.extend(settings.lut_products().into_iter().flatten());
             }
-            if let Some(model) = typed::<ModelScene3dSource>(row)? {
-                let key = model.model;
-                overrides.extend(model.material);
-                if !assets.models.contains_key(&key) && !assets.errors.contains_key(&key) {
-                    let cached = previous.models.get(&key).filter(|_| same_root);
-                    match PreparedModel::load(key, source, database, &scope, cached) {
-                        Ok(prepared) => {
-                            assets.models.insert(key, prepared);
-                        }
-                        Err(source) => {
-                            assets
-                                .errors
-                                .insert(key, Arc::new(PreviewError::Model { model: key, source }));
-                            if let Some(previous) = cached {
-                                assets.models.insert(key, previous.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(mesh) = typed::<Mesh3d>(row)?
-                && let Some(key) = mesh.0.product_ref()
-            {
-                let primary = AssetProductRef::primary(key.source_id());
-                if !assets.models.contains_key(&primary)
-                    && !assets.errors.contains_key(&primary)
-                    && !assets.errors.contains_key(&key)
-                {
+            let mut load_model = |primary: AssetProductRef| {
+                if !assets.models.contains_key(&primary) && !assets.errors.contains_key(&primary) {
                     let cached = previous.models.get(&primary).filter(|_| same_root);
                     match PreparedModel::load(primary, source, database, &scope, cached) {
                         Ok(prepared) => {
                             assets.models.insert(primary, prepared);
                         }
                         Err(source) => {
-                            assets
-                                .errors
-                                .insert(key, Arc::new(PreviewError::Model { model: key, source }));
+                            assets.errors.insert(
+                                primary,
+                                Arc::new(PreviewError::Model {
+                                    model: primary,
+                                    source,
+                                }),
+                            );
                             if let Some(previous) = cached {
                                 assets.models.insert(primary, previous.clone());
                             }
                         }
                     }
                 }
+            };
+            if let Some(model) = typed::<ModelScene3dSource>(row)? {
+                overrides.extend(model.material);
+                load_model(model.model);
+            }
+            if let Some(mesh) = typed::<Mesh3d>(row)?
+                && let Some(key) = mesh.0.product_ref()
+            {
+                load_model(AssetProductRef::primary(key.source_id()));
             }
             if let Some(material) = typed::<StandardMaterial>(row)?
                 && let Some(key) = material.0.product_ref()

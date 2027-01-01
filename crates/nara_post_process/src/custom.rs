@@ -288,8 +288,6 @@ pub struct MaterialPass {
     // Planning can freeze multiple cameras and multiple entries of the same stack.
     prepared: HashMap<(RenderTarget, RenderViewId, usize), (ProgramKey, Vec<u8>)>,
     bytes: Vec<u8>,
-    // Only reflected, mutable parameters need a per-invocation fallback during a layout edit.
-    last_uniform: HashMap<ProgramKey, Vec<u8>>,
     frame: u64,
     access: Cell<u64>,
 }
@@ -319,6 +317,8 @@ struct ActiveEffect {
     key: PipelineKey,
     scene_inputs: PostProcessSceneInputs,
     parameter_layout: Option<MaterialParameterLayout>,
+    // Stored per active shader/layout so shader reloads and clear_shader() never leak stale bytes.
+    last_uniform: Option<Vec<u8>>,
 }
 
 impl ActiveEffect {
@@ -327,6 +327,25 @@ impl ActiveEffect {
             .as_ref()
             .map_or(0, |layout| layout.byte_size() as usize)
     }
+
+    fn restore_uniform(&self, out: &mut Vec<u8>) -> bool {
+        restore_saved_uniform(self.last_uniform.as_deref(), self.uniform_size(), out)
+    }
+}
+
+pub(super) fn restore_saved_uniform(
+    saved: Option<&[u8]>,
+    expected_size: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    if expected_size == 0 {
+        return true;
+    }
+    let Some(saved) = saved.filter(|bytes| bytes.len() == expected_size) else {
+        return false;
+    };
+    out.extend_from_slice(saved);
+    true
 }
 
 #[derive(Default)]
