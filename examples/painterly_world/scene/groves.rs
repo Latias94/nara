@@ -66,6 +66,12 @@ pub(super) fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> Dem
         }
         let tree = ProceduralTree3d::new(&params)?;
         let lods = tree.lods();
+        let atlas = lods.bake_impostor(OctahedralImpostorBakeConfig {
+            grid_size: 8,
+            cell_size: 64,
+            gutter_px: 2,
+            ..Default::default()
+        })?;
         let instances = sites
             .iter()
             .map(|&(x, z)| {
@@ -88,10 +94,11 @@ pub(super) fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> Dem
                 }
             })
             .collect::<Vec<_>>();
-        tree.prepare(world)?.spawn_grove(
+        tree.prepare(world)?.spawn_grove_with_atlas(
             world,
             MultiMesh3dInstances::new(instances)?,
-            [34.0, 68.0],
+            [28.0, 56.0, 84.0],
+            &atlas,
         )?;
     }
     Ok(())
