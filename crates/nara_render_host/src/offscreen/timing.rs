@@ -1,6 +1,8 @@
 //! Steady-state budgets and bounded CPU and GPU timing histories.
 
 use super::*;
+#[cfg(feature = "timestamp-support")]
+use nara_render_core::gpu::GpuPassTiming;
 
 /// Inclusive limits across all targets in one steady-state submission. The default is unbounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,8 +140,8 @@ pub struct OffscreenTimingSummary {
     /// Timings grouped by target and pass ID in order of first appearance in the compiled graph.
     #[cfg(feature = "timestamp-support")]
     pub passes: Vec<OffscreenPassSummary>,
-    /// Inclusive GPU subpass durations by label. Repeated occurrences in a
-    /// submission contribute one summed sample. Missing timestamps are skipped.
+    /// Inclusive GPU durations for subpasses and targetless submission passes, grouped by label.
+    /// Each submission contributes one sum per label. Missing timestamps are skipped.
     #[cfg(feature = "timestamp-support")]
     pub scope_timings: BTreeMap<String, OffscreenDurationSummary>,
 }
@@ -239,34 +241,47 @@ impl TimingSamples {
                     .scopes()
                     .flat()
                     .iter()
-                    .map(|scope| (scope.kind, scope.gpu_duration)),
+                    .map(|scope| (scope.kind, scope.target, scope.gpu_duration)),
             );
-            for pass in timings.passes.iter() {
-                if let Some(duration) = pass.duration {
-                    if let Some((_, _, samples)) = self
-                        .passes
-                        .iter_mut()
-                        .find(|(target, id, _)| *target == pass.target && *id == pass.id)
-                    {
-                        samples.0.push_back((index, duration));
-                    } else {
-                        self.passes.push((
-                            pass.target,
-                            pass.id,
-                            TimingSeries(VecDeque::from([(index, duration)])),
-                        ));
-                    }
+            self.record_passes(&timings.passes);
+        }
+    }
+
+    #[cfg(feature = "timestamp-support")]
+    fn record_passes(&mut self, passes: &[GpuPassTiming]) {
+        let index = self.current_index();
+        for pass in passes {
+            if let Some(duration) = pass.duration {
+                if let Some((_, _, samples)) = self
+                    .passes
+                    .iter_mut()
+                    .find(|(target, id, _)| *target == pass.target && *id == pass.id)
+                {
+                    samples.0.push_back((index, duration));
+                } else {
+                    self.passes.push((
+                        pass.target,
+                        pass.id,
+                        TimingSeries(VecDeque::from([(index, duration)])),
+                    ));
                 }
             }
         }
     }
 
     #[cfg(feature = "timestamp-support")]
-    fn record_scopes(&mut self, scopes: impl Iterator<Item = (GpuScopeKind, Option<Duration>)>) {
+    fn record_scopes(
+        &mut self,
+        scopes: impl Iterator<Item = (GpuScopeKind, Option<RenderTarget>, Option<Duration>)>,
+    ) {
         let mut frame = BTreeMap::<_, Duration>::new();
-        for (kind, duration) in scopes {
-            if let (GpuScopeKind::Subpass(label), Some(elapsed)) = (kind, duration) {
-                *frame.entry(label).or_default() += elapsed;
+        for scope in scopes {
+            match scope {
+                (GpuScopeKind::Subpass(label), _, Some(elapsed))
+                | (GpuScopeKind::Pass(PassId(label)), None, Some(elapsed)) => {
+                    *frame.entry(label).or_default() += elapsed;
+                }
+                _ => {}
             }
         }
         for (label, elapsed) in frame {
@@ -315,6 +330,40 @@ mod scope_tests {
     use super::*;
 
     #[test]
+    fn submission_passes_are_reported_once_without_duplicating_targeted_passes() {
+        let mut samples = TimingSamples::default();
+        let pass = GpuPassTiming {
+            target: RenderTarget::PrimaryWindow,
+            id: PassId("3d.decals"),
+            start_offset: None,
+            duration: Some(Duration::from_millis(3)),
+        };
+        let submission = GpuScopeKind::Pass(PassId("world.hydrology"));
+        let elapsed = Duration::from_millis(2);
+        samples.record_scopes(
+            [
+                (submission, None, Some(elapsed)),
+                (GpuScopeKind::Pass(PassId("world.missing")), None, None),
+                (
+                    GpuScopeKind::Pass(pass.id),
+                    Some(pass.target),
+                    pass.duration,
+                ),
+            ]
+            .into_iter(),
+        );
+        samples.record_passes(&[pass]);
+
+        let summary = samples.summarize();
+        assert_eq!(summary.scope_timings.len(), 1);
+        assert_eq!(summary.scope_timings["world.hydrology"].median, elapsed);
+        assert_eq!(summary.passes.len(), 1);
+        assert_eq!(summary.passes[0].target, pass.target);
+        assert_eq!(summary.passes[0].id, pass.id);
+        assert_eq!(Some(summary.passes[0].duration.median), pass.duration);
+    }
+
+    #[test]
     fn nested_scopes_count_once_per_measured_frame() {
         let mut samples = TimingSamples::default();
         let empty = samples.summarize().to_string();
@@ -323,10 +372,14 @@ mod scope_tests {
             let scope = GpuScopeKind::Subpass("nara.test.child");
             samples.record_scopes(
                 [
-                    (GpuScopeKind::Frame, Some(Duration::from_secs(1))),
-                    (scope, Some(Duration::from_millis(ms))),
-                    (scope, Some(Duration::from_millis(1))),
-                    (GpuScopeKind::Subpass("nara.test.missing"), None),
+                    (GpuScopeKind::Frame, None, Some(Duration::from_secs(1))),
+                    (
+                        scope,
+                        Some(RenderTarget::PrimaryWindow),
+                        Some(Duration::from_millis(ms)),
+                    ),
+                    (scope, None, Some(Duration::from_millis(1))),
+                    (GpuScopeKind::Subpass("nara.test.missing"), None, None),
                 ]
                 .into_iter(),
             );
@@ -354,6 +407,7 @@ fn steady_timings_slide_without_clearing_or_retaining_sparse_old_scopes() {
     #[cfg(feature = "timestamp-support")]
     samples.record_scopes(std::iter::once((
         GpuScopeKind::Subpass("old"),
+        None,
         Some(Duration::ZERO),
     )));
     for ns in 1..=100_001 {

@@ -3292,32 +3292,38 @@ mod noop_budget {
         }
     }
 
+    fn shared_collision_scene(harness: &mut Harness) -> (BounceScene, Entity, Entity) {
+        let mut scene = small_scene();
+        let emitter = scene.bounce;
+        // Simulate in the main view while sourcing depth from the auxiliary camera.
+        let camera = scene.views.as_slice()[1].camera_entity;
+        let world = scene.app.world_mut().unwrap();
+        world
+            .get_mut::<GpuParticleEmitter3d>(emitter)
+            .unwrap()
+            .collision_camera = Some(camera);
+        // Keep depth textures live when one emitter loses collision or changes layers.
+        let other = *world.get::<GpuParticleEmitter3d>(emitter).unwrap();
+        let sibling = world.spawn((other, Transform::from_xyz(0., 0., -1.))).id();
+        for _ in 0..3 {
+            harness.draw(&mut scene, 4 << 20);
+            harness.drain();
+        }
+        (scene, camera, sibling)
+    }
+
     #[test]
     fn camera_cut_reuses_collision_uniform_until_camera_or_layer_is_lost() {
         for remove_camera in [false, true] {
             let mut harness = Harness::noop();
-            let mut scene = small_scene();
+            let (mut scene, camera, sibling) = shared_collision_scene(&mut harness);
             let emitter = scene.bounce;
-            // Simulate in the main view while sourcing depth from the auxiliary camera.
-            let camera = scene.views.as_slice()[1].camera_entity;
-            let world = scene.app.world_mut().unwrap();
-            world
-                .get_mut::<GpuParticleEmitter3d>(emitter)
-                .unwrap()
-                .collision_camera = Some(camera);
-            // The camera stays in the shared table when only one emitter changes layers.
-            let other = *world.get::<GpuParticleEmitter3d>(emitter).unwrap();
-            let sibling = world.spawn((other, Transform::from_xyz(0., 0., -1.))).id();
             let uniform_id = |gpu: &DeviceParticles| {
                 gpu.emitters[&emitter]
                     .views
                     .values()
                     .find_map(|view| view.collision_uniform.as_ref()?.0.allocation_id())
             };
-            for _ in 0..3 {
-                harness.draw(&mut scene, 4 << 20);
-                harness.drain();
-            }
             let original = harness
                 .inspect(uniform_id)
                 .expect("collision depth is ready");
@@ -3335,6 +3341,11 @@ mod noop_budget {
             }
             let world = scene.app.world_mut().unwrap();
             if remove_camera {
+                // A paused emitter still prepares draws, but never claims a simulation step.
+                world
+                    .get_mut::<GpuParticlePlayback>(emitter)
+                    .unwrap()
+                    .pause();
                 world.entity_mut(camera).remove::<Camera>();
             } else {
                 world.entity_mut(emitter).insert(RenderLayers::layer(1));
@@ -3352,6 +3363,50 @@ mod noop_budget {
                 );
             });
         }
+    }
+
+    #[test]
+    fn paused_emitter_releases_collision_uniform_and_charge_when_collision_is_disabled() {
+        let mut harness = Harness::noop();
+        let (mut scene, camera, _) = shared_collision_scene(&mut harness);
+        let emitter = scene.bounce;
+        let world = scene.app.world_mut().unwrap();
+        world
+            .get_mut::<GpuParticlePlayback>(emitter)
+            .unwrap()
+            .pause();
+        world
+            .entity_mut(camera)
+            .insert(nara_render_3d::CameraCut3d::default());
+        harness.draw(&mut scene, 4 << 20);
+        harness.drain();
+        let before = harness.inspect(|gpu| {
+            assert!(
+                gpu.emitters[&emitter]
+                    .views
+                    .values()
+                    .any(|view| view.collision_uniform.is_some())
+            );
+            gpu.budget.used()
+        });
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GpuParticleEmitter3d>(emitter)
+            .unwrap()
+            .collision_camera = None;
+        harness.draw(&mut scene, 4 << 20);
+        harness.drain();
+        harness.inspect(|gpu| {
+            assert!(
+                gpu.emitters[&emitter]
+                    .views
+                    .values()
+                    .all(|view| view.collision_uniform.is_none())
+            );
+            assert_eq!(gpu.budget.used() + size_of::<Params>() as u64, before);
+        });
     }
 
     #[test]

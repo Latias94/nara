@@ -1640,7 +1640,7 @@ fn exercise_pipelined_frames(gpu: GpuContext, rasterizes: bool) {
 mod gpu_native {
     use super::*;
 
-    #[cfg(feature = "timestamp-support")]
+    #[cfg(feature = "gpu-timestamps")]
     #[test]
     #[ignore = "requires a native WGPU adapter with timestamp queries"]
     fn pass_boundary_timings_keep_distinct_subpasses_beyond_128_scopes() {

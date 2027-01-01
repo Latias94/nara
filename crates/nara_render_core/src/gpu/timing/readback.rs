@@ -412,11 +412,6 @@ pub(super) fn roll_up_passes(
         let index = scopes[idx].index;
         if scopes[idx].dropped_children != 0 {
             incomplete_scopes.insert(index);
-            // In PassBoundary mode, a dropped pass in a child means its rolled-up interval
-            // may omit work, so mark its parent incomplete too to protect exclusive_ns().
-            if let Some(parent) = scopes[idx].parent {
-                incomplete_scopes.insert(parent);
-            }
         }
         if let Some((start_off, end_off)) = bounds[idx] {
             let abs_pair = (
@@ -432,7 +427,7 @@ pub(super) fn roll_up_passes(
             if had_pass_mask.contains(index) {
                 had_pass_mask.insert(parent);
             }
-            if failed_pass_mask.contains(index) {
+            if incomplete_scopes.contains(index) {
                 incomplete_scopes.insert(parent);
             }
         }

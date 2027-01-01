@@ -196,17 +196,18 @@ impl CameraDraw<'_> {
             )
         };
         let [x, y, _] = workgroup;
-        context.insert_debug_marker("3d.ssr.trace");
-        let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("nara_ssr"),
-            timestamp_writes: None,
+        context.record_scope("3d.ssr.trace", |context| {
+            let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_ssr"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[self.uniform.dynamic_offset]);
+            if let Some(scene) = &scene_group {
+                pass.set_bind_group(1, scene, &[]);
+            }
+            pass.dispatch_workgroups(extent.width.div_ceil(x), extent.height.div_ceil(y), 1);
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[self.uniform.dynamic_offset]);
-        if let Some(scene) = &scene_group {
-            pass.set_bind_group(1, scene, &[]);
-        }
-        pass.dispatch_workgroups(extent.width.div_ceil(x), extent.height.div_ceil(y), 1);
         Ok(scene_group.is_some())
     }
 }
