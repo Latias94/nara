@@ -6,7 +6,7 @@ import package::pbr::fragment::{MaterialGradients, geometric_normal};
 import package::pbr::gi::lightmap_array;
 import package::pbr::hooks::SurfaceOverrideOutput;
 import package::pbr::reflections::ibl_sampler;
-import package::pbr::vertex::Varyings;
+import package::pbr::vertex::{Varyings, camera_eye_relative};
 
 const NO_DECAL_RECEIVER = 1u << 6u;
 
@@ -80,7 +80,8 @@ fn apply_clustered_decals(input: Varyings, g: MaterialGradients, surface: Surfac
         let edge = select(max(abs(local.x), abs(local.y)), length(local.xy), (mask & 1u) != 0u);
         if edge > 1.0 { continue; }
         let fade = decal_vec(base + 24u);
-        var weight = decal_fade(edge, vec2f(1.0 - center.w, 1.0)) * decal_fade(length(input.relative), fade.zw);
+        let anchor = select(view.fog.near_center.xyz, camera_eye_relative().xyz, view.eye.w != 0.0);
+        var weight = decal_fade(edge, vec2f(1.0 - center.w, 1.0)) * decal_fade(length(input.relative - anchor), fade.zw);
         if fade.y > fade.x { weight *= smoothstep(fade.x, fade.y, dot(n, unit(z.xyz, n))); }
         let frame = decal_vec(base + 20u);
         let uv = local.xy * vec2f(0.5, -0.5) + 0.5;

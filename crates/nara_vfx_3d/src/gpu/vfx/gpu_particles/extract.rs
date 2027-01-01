@@ -114,12 +114,6 @@ impl GpuParticles {
         self.degraded.clear();
         self.mesh_fallback.clear();
         self.cursors.prune();
-        let stats = self.interactions.capture(world);
-        self.diagnostics = world.get_resource::<crate::VfxBudgetDiagnostics>().cloned();
-        if let Some(diagnostics) = &self.diagnostics {
-            diagnostics.records().degraded_particle_pools = 0;
-            diagnostics.records().particle_interactions = stats;
-        }
         self.emitters.clear();
         self.live_streams.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
@@ -167,6 +161,20 @@ impl GpuParticles {
         ));
         self.emitters
             .sort_unstable_by_key(|emitter| (emitter.entity.index(), emitter.entity.to_bits()));
+        // One buffer per capture. Prefer the first non-OriginExempt emitter in entity order so
+        // an exempt background emitter near the world origin does not hijack a far-away scene.
+        let anchor = self
+            .emitters
+            .iter()
+            .find(|e| !e.origin.exempt)
+            .or_else(|| self.emitters.first())
+            .map_or(Vec3::ZERO, |e| e.transform.translation());
+        let stats = self.interactions.capture(world, anchor);
+        self.diagnostics = world.get_resource::<crate::VfxBudgetDiagnostics>().cloned();
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.records().degraded_particle_pools = 0;
+            diagnostics.records().particle_interactions = stats;
+        }
         self.demand.clear();
         self.demand.extend(
             self.emitters

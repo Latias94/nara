@@ -2,9 +2,7 @@ import package::pbr::bindings::{cluster_words, view};
 import package::pbr::cluster_grid::cluster_cell;
 
 fn cluster_index(pixel: vec2f, relative: vec3f) -> u32 {
-    var grid = view.cluster;
-    grid.near = vec4f(view.fog.near_center.xyz, grid.near.w);
-    return cluster_cell(pixel, relative, grid);
+    return cluster_cell(pixel, relative, view.cluster);
 }
 
 fn cluster_lights(pixel: vec2f, relative: vec3f) -> vec2u {

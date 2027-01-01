@@ -475,8 +475,3 @@ fn punctual_light_relative(light: Light, relative: vec3f) -> vec4f {
     }
     return vec4(l, attenuation);
 }
-
-@if(PBR_LIT)
-fn toward_light(light: Light, world: vec3<f32>) -> vec4<f32> {
-    return toward_light_relative(light, world - view.camera_world_origin.xyz);
-}

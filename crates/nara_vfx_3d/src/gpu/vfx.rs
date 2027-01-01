@@ -173,6 +173,7 @@ impl GpuVfx {
         let EffectView3d {
             view,
             visibility,
+            raster_origin,
             jitter,
             fog,
             frame,
@@ -182,7 +183,12 @@ impl GpuVfx {
         let per_sample = common::per_sample_shading(context.adapter);
         common::admit_samples(samples, per_sample)?;
         let epoch = Some(context.gpu_context().epoch());
-        let uniform = self.view.prepare(scene, (view, visibility, jitter), fog)?;
+        let uniform = self.view.prepare_with_origin(
+            scene,
+            (view, visibility, jitter),
+            Some(raster_origin),
+            fog,
+        )?;
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.records().views.insert(
                 (context.frame.target().logical_id(), view.id),

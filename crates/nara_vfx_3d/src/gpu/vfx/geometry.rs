@@ -101,7 +101,21 @@ pub(super) struct ViewInstances {
 }
 
 impl ViewInstances {
+    #[cfg(test)]
     pub(super) fn prepare(
+        &mut self,
+        scene: &VfxScene,
+        view_state: (
+            &ExtractedView,
+            &nara_render_3d::ViewVisibility,
+            ViewJitter3d,
+        ),
+        fog: ViewFog,
+    ) -> Result<ViewUniform, WgpuRenderError> {
+        self.prepare_with_origin(scene, view_state, None, fog)
+    }
+
+    pub(super) fn prepare_with_origin(
         &mut self,
         scene: &VfxScene,
         (view, visibility, jitter): (
@@ -109,6 +123,7 @@ impl ViewInstances {
             &nara_render_3d::ViewVisibility,
             ViewJitter3d,
         ),
+        raster_origin: Option<Vec3>,
         fog: ViewFog,
     ) -> Result<ViewUniform, WgpuRenderError> {
         const INVALID: WgpuRenderError =
@@ -118,10 +133,12 @@ impl ViewInstances {
         self.dropped = 0;
         let mapping = view.mapping_3d().ok_or(INVALID)?;
         let camera = Camera::new(mapping).ok_or(INVALID)?;
-        let origin = camera.relative_origin(None);
-        let sort_near = camera.near_center - origin;
+        let origin = raster_origin.unwrap_or_else(|| camera.relative_origin(None));
         let relative = ViewMapping3d::new(camera.relative_clip(origin)).ok_or(INVALID)?;
         let camera = Camera::new(relative).ok_or(INVALID)?;
+        let sort_near = camera.near_center;
+        let mut relative_fog = fog.relative_to(origin);
+        relative_fog.set_near_center(camera.near_center);
         let relative_to_clip = jitter.raster_clip(relative.world_to_clip_matrix());
         let clip_to_relative = jitter.raster_clip_inverse(relative.clip_to_world_matrix());
         let frustum = Frustum::from_clip_matrix(relative_to_clip).ok_or(INVALID)?;
@@ -179,7 +196,7 @@ impl ViewInstances {
                 viewport.physical_height as f32,
             ],
             depth_axis: camera.depth_axis.extend(0.0).to_array(),
-            fog_camera: FogCamera::new(camera, fog.relative_to(origin)),
+            fog_camera: FogCamera::new(camera, relative_fog),
         })
     }
 }

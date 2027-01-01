@@ -126,6 +126,7 @@ fn local_lights_with_unrepresentable_shadows_keep_their_radiance() {
     let shadows = LocalShadows::new(
         &lights,
         Vec3::ZERO,
+        Vec3::ZERO,
         &nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::from_scale(Vec3::splat(
             0.001,
         )))
@@ -168,6 +169,7 @@ fn shadow_atlas_admits_the_most_important_lights_within_the_tile_budget() {
     let plan = LocalShadows::new(
         &lights,
         Vec3::ZERO,
+        Vec3::ZERO,
         &nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::from_scale(Vec3::splat(
             0.001,
         )))
@@ -192,6 +194,7 @@ fn shadow_atlas_admits_the_most_important_lights_within_the_tile_budget() {
     let plan = LocalShadows::new(
         &lights,
         Vec3::X * 69.0,
+        Vec3::ZERO,
         &nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::from_scale(Vec3::splat(
             0.001,
         )))
@@ -276,7 +279,8 @@ fn offscreen_lights_cannot_displace_visible_shadow_tiles() {
     let lights = lights.for_layers(RenderLayers::DEFAULT);
     let frustum =
         nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::IDENTITY).unwrap();
-    let plan = LocalShadows::new(&lights, Vec3::X * 10., &frustum, config, 4096).unwrap();
+    let plan =
+        LocalShadows::new(&lights, Vec3::X * 10., Vec3::ZERO, &frustum, config, 4096).unwrap();
     assert_eq!(plan.matrices.len(), 7);
     assert!(
         plan.light_tiles
@@ -300,7 +304,9 @@ fn local_atlas_keeps_point_faces_across_quality_tiers_and_device_limits() {
         let mut lights = SceneLights::default();
         lights.capture(&world, ShadowConfig3d::default(), |_| {}, |_, _| [0; 4]);
         let lights = lights.for_layers(RenderLayers::DEFAULT);
-        let plan = |config, limit| LocalShadows::new(&lights, Vec3::ZERO, &frustum, config, limit);
+        let plan = |config, limit| {
+            LocalShadows::new(&lights, Vec3::ZERO, Vec3::ZERO, &frustum, config, limit)
+        };
         for limit in [4096, 8192] {
             assert!(
                 plan(
@@ -399,4 +405,43 @@ fn cookie_updates_skip_missing_upload_rows() {
     view.apply_cookies(&mut [], |_| {
         panic!("out-of-range rows must skip atlas lookup")
     });
+}
+
+#[test]
+fn local_shadows_admits_small_light_at_one_thousand_kilometers() {
+    let origin = Vec3::new(1_000_000.0, 250_000.0, -500_000.0);
+    let mut world = World::new();
+    world.spawn((
+        PointLight {
+            range: 2.0,
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        GlobalTransform::from_transform(Transform::from_translation(
+            origin + Vec3::new(0.0, 0.0, -3.0),
+        )),
+    ));
+    let mut lights = SceneLights::default();
+    lights.capture(&world, ShadowConfig3d::default(), |_| {}, |_, _| [0; 4]);
+    let view = lights.for_layers(RenderLayers::DEFAULT);
+    let viewport =
+        nara_core::ViewportRect::from_extent(nara_core::Extent2d::new(64, 64).unwrap()).unwrap();
+    let proj = nara_render_data::CameraProjection::Perspective {
+        fov_y: 60.0_f32.to_radians(),
+        near: 0.05,
+        far: None,
+    }
+    .projection_matrix(viewport)
+    .unwrap();
+    let relative_frustum = nara_scene::spatial::Frustum::from_clip_matrix(proj).unwrap();
+    let plan = LocalShadows::new(
+        &view,
+        origin,
+        origin,
+        &relative_frustum,
+        ShadowConfig3d::default(),
+        4096,
+    )
+    .unwrap();
+    assert_eq!(plan.light_tiles, [(0, 1)]);
 }

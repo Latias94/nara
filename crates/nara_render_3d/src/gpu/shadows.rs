@@ -406,10 +406,13 @@ impl Cascades {
         data.shadow_inverse_depth_spans[3] = self.pcss[1];
         // Freeze only light-space cascade projections; keep receiver depth selection
         // anchored to the current camera's near plane (`self.origin + self.near_center_relative`).
-        data.shadow_depth_axis = camera
-            .depth_axis
-            .extend((origin - self.origin - self.near_center_relative).dot(camera.depth_axis))
-            .to_array();
+        data.shadow_depth_axis = crate::render_feature::cascade_depth_axis(
+            camera.depth_axis,
+            self.origin,
+            self.near_center_relative,
+            origin,
+        )
+        .to_array();
         data.counts[2] = self.light as u32 + 1;
     }
 
@@ -441,9 +444,14 @@ impl Cascades {
             splits: Vec4::new(self.splits[0], self.splits[1], self.splits[2], self.overlap),
             texel_sizes: self.texel_sizes,
             inverse_depth_spans: self.inverse_depth_spans,
-            depth_axis: camera
-                .depth_axis
-                .extend(-camera.near_center.dot(camera.depth_axis)),
+            origin: self.origin,
+            near_center_relative: self.near_center_relative,
+            depth_axis: crate::render_feature::cascade_depth_axis(
+                camera.depth_axis,
+                self.origin,
+                self.near_center_relative,
+                Vec3::ZERO,
+            ),
         }
     }
 }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_ecs::World;
+use nara_render_3d::DecalFrustum3d;
 use nara_render_3d::{
     DecalTargets3d, EffectView3d, Gpu3dPass, RenderEffects3d, SortedTransparency3d,
 };
@@ -12,7 +13,6 @@ use nara_render_core::{
     },
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::Frustum;
 
 use crate::vfx::{VfxQueries, VfxScene};
 
@@ -227,7 +227,7 @@ impl RenderEffects3d for Effects {
             RenderLayers,
             Option<nara_core::BoundingSphere>,
         ) -> bool,
-        receivers: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
+        receivers: &mut dyn Iterator<Item = (RenderLayers, DecalFrustum3d)>,
     ) {
         let views = self.pending_targets.remove(&target);
         let capture = self.captures.entry(target).or_default();
@@ -324,15 +324,14 @@ impl RenderEffects3d for Effects {
         let fallback =
             nara_render_3d::ViewVisibility::from(RenderLayers::from_mask(view.view_layers));
         let visibility = capture.visibility.get(&view.id).unwrap_or(&fallback);
-        let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix());
+        let frustum = DecalFrustum3d::from_mapping(mapping, None);
         scene.items.iter().any(|item| {
             let style = &scene.styles[item.style];
             style.lit
-                && visibility.sees_sphere(
-                    style.entity,
-                    style.layers,
-                    frustum.as_ref().zip(item.bounds),
-                )
+                && visibility.sees(style.entity, style.layers)
+                && frustum
+                    .zip(item.bounds)
+                    .is_none_or(|(frustum, bounds)| frustum.intersects_sphere(bounds))
         })
     }
 
@@ -373,7 +372,11 @@ impl RenderEffects3d for Effects {
             scene.styles.iter().any(|s| s.lit)
         })
     }
-    fn has_decals(&self, visibility: &nara_render_3d::ViewVisibility, frustum: &Frustum) -> bool {
+    fn has_decals(
+        &self,
+        visibility: &nara_render_3d::ViewVisibility,
+        frustum: &DecalFrustum3d,
+    ) -> bool {
         self.active
             .and_then(|target| self.captures.get(&target))
             .is_some_and(|capture| capture.decals.has_for_view(visibility, frustum))
@@ -454,13 +457,18 @@ fn inspect_cpu_view(
         return false;
     };
     let visibility = nara_render_3d::ViewVisibility::capture(world, view);
-    let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix());
+    let frustum = DecalFrustum3d::from_mapping(mapping, None);
     scene.capture_eligible(
         world,
         visibility.layers(),
         queries,
         crate::MAX_VFX_INSTANCES_PER_FRAME,
-        &|e, layers, bounds| visibility.sees_sphere(e, layers, frustum.as_ref().zip(bounds)),
+        &|e, layers, bounds| {
+            visibility.sees(e, layers)
+                && frustum
+                    .zip(bounds)
+                    .is_none_or(|(frustum, bounds)| frustum.intersects_sphere(bounds))
+        },
     );
     scene
         .items

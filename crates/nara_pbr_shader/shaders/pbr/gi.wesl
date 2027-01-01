@@ -2,7 +2,8 @@ import package::pbr::bindings::{DrawData, view};
 import package::pbr::clusters::cluster_index;
 import package::pbr::ibl::{diffuse_environment, diffuse_environment_dc};
 import package::pbr::irradiance::irradiance_basis;
-import package::pbr::reflections::{ibl_sampler, probe_data, probe_center, IRRADIANCE_STRIDE};
+import package::pbr::reflections::{ibl_sampler, probe_data, probe_center};
+import package::pbr::reflection_probe::IRRADIANCE_STRIDE;
 
 @if(PBR_LIT)
 @group(0) @binding(15) var lightmap_array: texture_2d_array<f32>;

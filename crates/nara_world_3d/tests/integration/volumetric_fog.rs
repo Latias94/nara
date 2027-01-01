@@ -886,6 +886,117 @@ mod native {
 
     #[test]
     #[ignore = "requires a native Vulkan adapter"]
+    fn perspective_clustered_froxel_fog_matches_origin_at_large_world_coordinates() {
+        const WIDTH: u32 = 192;
+        const HEIGHT: u32 = 120;
+        let mut render = FogRenderTest::new(WIDTH, HEIGHT);
+        let mut draw = |shift: Vec3, far| {
+            let mut world = World::new();
+            world.spawn(VolumetricFog3d {
+                height_falloff: 0.0,
+                ..atmosphere()
+            });
+            world.insert_resource(ShadowConfig3d {
+                cascade_resolution: 512,
+                shadow_distance: 32.0,
+                local_shadow_resolution: 256,
+                local_shadow_budget: 8,
+                ..Default::default()
+            });
+            // Dyadic offsets survive the authored f32 transform even at 1,000 km.
+            let point = Transform::from_translation(shift + Vec3::new(-0.375, 0.0, -0.5625));
+            world.spawn((
+                PointLight {
+                    color: Color::rgb(1.0, 0.0, 0.0),
+                    intensity: 2.0,
+                    range: 0.75,
+                    shadows_enabled: false,
+                },
+                point,
+                GlobalTransform::from_transform(point),
+            ));
+            let spot =
+                Transform::from_looking_to(shift + Vec3::new(3.0, 2.0, -8.0), Vec3::NEG_Y, Vec3::Z)
+                    .unwrap();
+            world.spawn((
+                SpotLight {
+                    color: Color::rgb(0.0, 0.0, 1.0),
+                    intensity: 64.0,
+                    range: 6.0,
+                    inner_angle: 0.43,
+                    outer_angle: 0.68,
+                    shadows_enabled: true,
+                },
+                spot,
+                GlobalTransform::from_transform(spot),
+            ));
+            let sun = Transform::from_looking_to(shift, Vec3::NEG_Y, Vec3::Z).unwrap();
+            world.spawn((
+                DirectionalLight {
+                    color: Color::WHITE,
+                    intensity: 0.35,
+                    shadows_enabled: true,
+                },
+                sun,
+                GlobalTransform::from_transform(sun),
+            ));
+            cuboid(
+                &mut world,
+                shift + Vec3::new(3.5, 0.75, -8.0),
+                Vec3::new(0.5, 0.25, 2.0),
+            );
+            volume(
+                &mut world,
+                FogVolume3d {
+                    half_extents: Vec3::new(2.0, 1.5, 1.5),
+                    density: 0.12,
+                    edge_falloff: 0.2,
+                    ..Default::default()
+                },
+                Transform::from_translation(shift + Vec3::new(2.5, 0.0, -8.0)),
+                RenderLayers::DEFAULT,
+            );
+            let mut camera = TestView::new(
+                world.spawn(Camera::pbr_3d()).id(),
+                CameraProjection::Perspective {
+                    fov_y: 1.0,
+                    near: 0.05,
+                    far,
+                },
+            );
+            camera.pose = Transform::from_translation(shift);
+            render.draw_with_clear(&world, &[camera], Color::BLACK)
+        };
+        for far in [Some(64.0), None] {
+            let reference = draw(Vec3::ZERO, far);
+            let red = reference.channel(18..32, 54..66, 0);
+            let blue = reference.channel(125..134, 58..72, 2);
+            assert!(
+                red > reference.channel(18..32, 54..66, 2) + 25.0,
+                "point red={red}"
+            );
+            assert!(
+                blue > reference.channel(125..134, 58..72, 0) + 25.0,
+                "spot blue={blue}"
+            );
+            reference.save(if far.is_some() {
+                "froxel-finite"
+            } else {
+                "froxel-infinite"
+            });
+            for shift in [
+                Vec3::new(100_000.0, 250.25, -100_000.0),
+                Vec3::new(1_000_000.0, 0.0, 1_000_000.0),
+            ] {
+                let distant = draw(shift, far);
+                distant.save(&format!("froxel-{}-{}", shift.x, far.is_some()));
+                reference.assert_region_within_1lsb(&distant, 0..WIDTH, 0..HEIGHT);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
     fn clustered_point_and_spot_lights_cast_colored_fog() {
         let mut world = World::new();
         world.spawn(VolumetricFog3d {

@@ -112,9 +112,12 @@ fn cascade_uniform_preserves_pcss() {
         splits: Vec4::ZERO,
         texel_sizes: [0.01, 0.02, 0.04],
         inverse_depth_spans: [0.25, 0.125, 0.0625],
-        depth_axis: Vec4::Z,
+        origin: Vec3::splat(1_000_000.0),
+        near_center_relative: Vec3::Z * 0.0005,
+        depth_axis: Vec3::Z.extend(-1_000_000.0),
     };
-    let uniform = CascadeUniform::from(csm);
+    let uniform = CascadeUniform::relative_from(csm, csm.origin);
+    assert_eq!(uniform.depth_axis[3], -0.0005);
     assert_eq!(uniform.texel_sizes[3], csm.pcss[0]);
     assert_eq!(uniform.inverse_depth_spans[3], csm.pcss[1]);
 }
@@ -125,22 +128,35 @@ impl CascadeUniform {
         uniform.matrices = csm
             .matrices_relative_to(origin)
             .map(|m| m.to_cols_array_2d());
-        uniform.depth_axis[3] = (f64::from(uniform.depth_axis[3])
-            + Vec3::from_slice(&uniform.depth_axis)
-                .as_dvec3()
-                .dot(origin.as_dvec3())) as f32;
+        uniform.depth_axis = csm.depth_axis_relative_to(origin).to_array();
         uniform
     }
 }
-pub(super) fn relative_fog(view: &RenderFeature3dView<'_>) -> [[f32; 4]; 5] {
-    let mut fog = view.fog_uniform;
-    let origin = view.raster_origin();
-    fog[1][0] -= origin.y;
-    for (v, offset) in fog[4].iter_mut().zip(origin.to_array()) {
-        *v -= offset;
+
+/// Derive both ray anchors before any translation to absolute coordinates.
+pub(super) fn relative_fog(
+    view: &RenderFeature3dView<'_>,
+    inverse: Option<nara_core::Mat4>,
+) -> ([f32; 4], [[f32; 4]; 5]) {
+    let settings: nara_render_3d::view_fog::ViewFog = bytemuck::cast(view.fog_uniform);
+    let mut fog = settings.relative_to(view.raster_origin());
+    let mut eye = [0.0, 0.0, 0.0, view.eye.w];
+    if let Some(inverse) = inverse {
+        let near = inverse.project_point3(Vec3::Z);
+        if near.is_finite() {
+            fog.set_near_center(near);
+        }
+        let homogeneous = inverse.z_axis;
+        if view.eye.w != 0.0 && homogeneous.w != 0.0 {
+            let relative = homogeneous / homogeneous.w;
+            if relative.is_finite() {
+                eye = relative.to_array();
+            }
+        }
     }
-    fog
+    (eye, bytemuck::cast(fog))
 }
+
 impl ViewUniform {
     pub(crate) fn new(
         view: &RenderFeature3dView<'_>,
@@ -148,6 +164,7 @@ impl ViewUniform {
         light_mask: Option<ProjectedLightMask>,
     ) -> Self {
         let lighting = view.lighting;
+        let (eye, fog) = relative_fog(view, view.raster_relative_world_to_clip.try_inverse());
         let (csm, caster_direction, caster_radiance) = view.shadow_cascades.map_or(
             (
                 CascadeUniform::zeroed(),
@@ -166,22 +183,19 @@ impl ViewUniform {
         );
         Self {
             view_proj: projection.to_cols_array_2d(),
-            eye: (view.eye - view.raster_origin().extend(0.) * view.eye.w).to_array(),
+            eye,
             forward: view.forward.extend(0.0).to_array(),
             sun_direction: (-lighting.sun_direction).extend(0.0).to_array(),
             sun_radiance: lighting.sun_radiance.to_vec3().extend(0.0).to_array(),
             ambient: lighting.ambient_color.to_vec3().extend(0.0).to_array(),
             sky_horizon: lighting.sky_horizon.to_vec3().extend(0.0).to_array(),
             sky_zenith: lighting.sky_zenith.to_vec3().extend(0.0).to_array(),
-            fog: relative_fog(view),
+            fog,
             csm,
             caster_direction,
             caster_radiance,
             cloud_shadow_bounds: light_mask.map_or([0.0; 4], |mask| {
-                let mut bounds = mask.uniform();
-                bounds[0] -= view.raster_origin().x;
-                bounds[1] -= view.raster_origin().z;
-                bounds
+                mask.relative_to(view.raster_origin()).uniform()
             }),
             // PBR light data stores light travel, while WorldView stores directions toward lights.
             cloud_shadow_direction: light_mask.map_or([0.0; 4], |projection| {

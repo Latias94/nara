@@ -27,6 +27,7 @@ pub struct WaterSurfaceParams3d {
 /// }
 /// ```
 ///
+/// Use camera_relative for precise positions relative to the raster origin.
 /// world_pos is absolute (f32), normal and view_dir are world-space unit vectors.
 /// water_depth is perpendicular contact depth (1000 for open water), foam_mask
 /// combines shore, crest and wake coverage, and fresnel is scalar reflectance.

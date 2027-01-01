@@ -1,4 +1,5 @@
 import package::vfx3d::lighting::lit_vfx;
+import package::pbr::relative_space::relative_translation;
 import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
 import package::core::global_shader_params::GlobalShaderParams;
 import package::pbr::froxel_lut::{
@@ -54,7 +55,7 @@ struct Params {
     sdf_from_relative: mat4x4f,
     trail: vec4f,
     trail_counts: vec4u, // Slot count, samples per slot, workgroup count, unused.
-    scene_origin: vec4f,
+    emitter_minus_anchor: vec4f, // Simulation offset in xyz, contact radius in w.
     atlas: vec4u, // Columns, rows, random start, frame rate (f32 bits).
 }
 
@@ -284,11 +285,7 @@ fn spawn(index: u32) -> Particle {
 }
 
 fn birth_relative_to(particle: Particle, high: vec3f, low: vec3f) -> vec3f {
-    // Finish the large subtraction before adding sub-texel motion. Metal fast math
-    // can otherwise reassociate the offset with the absolute birth position.
-    let delta = particle.birth_high.xyz - high;
-    let coarse = select(delta, vec3f(0.0), particle.birth_high.xyz == high);
-    return coarse + (particle.birth_low.xyz - low);
+    return relative_translation(particle.birth_high.xyz, high, particle.birth_low.xyz - low);
 }
 
 fn center_relative_to(particle: Particle, high: vec3f, low: vec3f) -> vec3f {
@@ -467,13 +464,13 @@ fn curl_noise(relative: vec3f) -> vec3f {
 fn safe_direction(v: vec3f) -> vec3f {
     return select(vec3f(0.0, 1.0, 0.0), v * inverseSqrt(max(dot(v,v), 1e-16)), dot(v,v) > 1e-16);
 }
-fn attraction(pos: vec3f) -> vec3f {
+fn attraction(relative: vec3f) -> vec3f {
     var force = vec3f(0.0);
     for (var i = 0u; i < p.interaction.x; i++) {
         let item = interactors[i];
         if item.kind.x < 4u { continue; }
         if item.kind.x == 5u { force += item.a.xyz * item.b.w; continue; }
-        let delta = item.a.xyz - pos;
+        let delta = relative_translation(item.a.xyz, p.emitter_minus_anchor.xyz, -relative);
         let weight = max(0.0, 1.0 - length(delta) / max(item.a.w, 1e-6));
         let axis = select(delta, cross(item.b.xyz, -delta), item.kind.x == 6u);
         force += axis * inverseSqrt(max(dot(axis,axis), 1e-12)) * (weight * item.b.w);
@@ -482,21 +479,39 @@ fn attraction(pos: vec3f) -> vec3f {
 }
 fn sdf(uv: vec3f) -> f32 { return textureSampleLevel(sdf_volume, sdf_sampler, uv, 0.0).x; }
 fn analytic_contact(relative: vec3f, velocity: vec3f) -> Contact {
-    let pos = relative + p.scene_origin.xyz;
     var result = Contact();
-    var best = p.scene_origin.w;
+    var best = p.emitter_minus_anchor.w;
     if (p.interaction.w & 2u) != 0u { return result; }
     for (var i = 0u; i < p.interaction.x; i++) {
         let item = interactors[i];
         if item.kind.x >= 4u { continue; }
-        var delta = pos - item.a.xyz;
+        var delta = relative_translation(p.emitter_minus_anchor.xyz, item.a.xyz, relative);
         if item.kind.x == 3u {
             let line = item.b.xyz - item.a.xyz;
             delta -= line * clamp(dot(delta,line) / max(dot(line,line), 1e-12), 0.0, 1.0);
         }
         var d = length(delta) - item.a.w;
         var n = safe_direction(delta);
-        if item.kind.x == 1u { n = item.a.xyz; d = dot(n,pos) - item.a.w; }
+        if item.kind.x == 1u {
+            n = item.a.xyz;
+            let e = p.emitter_minus_anchor.xyz;
+            if all(abs(e) < vec3f(4194304.0)) && abs(item.a.w) < 4194304.0 {
+                let e_mod = modf(e);
+                let e_whole = vec3i(e_mod.whole);
+                let e_hi_k = e_whole / vec3i(1024);
+                let e_mid_i = e_whole - e_hi_k * vec3i(1024);
+                let n_hi_q = vec3i(round(item.b.xyz * 4096.0));
+                let s_hi_q = i32(round(item.a.w * 4.0));
+                let q_diff = n_hi_q.x * e_hi_k.x + n_hi_q.y * e_hi_k.y + n_hi_q.z * e_hi_k.z - s_hi_q;
+                let e_hi = vec3f(e_hi_k) * 1024.0;
+                let e_mid = vec3f(e_mid_i);
+                d = f32(q_diff) * 0.25
+                    + (dot(item.b.xyz, e_mid) + dot(item.c.xyz, e_hi) + dot(item.c.xyz, e_mid) + dot(n, e_mod.fract) - item.b.w)
+                    + dot(n, relative);
+            } else {
+                d = dot(n, relative) - (item.a.w + item.b.w - dot(n, e));
+            }
+        }
         if item.kind.x == 2u {
             let q = abs(delta) - item.b.xyz;
             let outside = max(q, vec3f(0.0));
@@ -508,7 +523,7 @@ fn analytic_contact(relative: vec3f, velocity: vec3f) -> Contact {
         }
         if d < best {
             best = d;
-            result = Contact(1u, 2u, n, relative + n * (p.scene_origin.w - d), max(0.0,-dot(velocity,n)));
+            result = Contact(1u, 2u, n, relative + n * (p.emitter_minus_anchor.w - d), max(0.0,-dot(velocity,n)));
         }
     }
     if (p.interaction.w & 1u) != 0u {
@@ -522,7 +537,7 @@ fn analytic_contact(relative: vec3f, velocity: vec3f) -> Contact {
             let d = sdf(uv) / max(length(world_gradient),1e-6);
             if d < best && length(world_gradient)>1e-6 {
                 let n = normalize(world_gradient);
-                result = Contact(1u,3u,n,relative+n*(p.scene_origin.w-d),max(0.0,-dot(velocity,n)));
+                result = Contact(1u,3u,n,relative+n*(p.emitter_minus_anchor.w-d),max(0.0,-dot(velocity,n)));
             }
         }
     }
@@ -535,7 +550,7 @@ fn advance_air(particle: ptr<function, Particle>, relative: vec3f, dt: f32) -> v
         (*particle).orientation = normalize(q + 0.5 * dt * quaternion_product(vec4f(spin, 0.0), q));
     }
     let wind = wind_at(relative);
-    var acceleration = p.gravity_drag.xyz + wind + attraction(relative + p.scene_origin.xyz);
+    var acceleration = p.gravity_drag.xyz + wind + attraction(relative);
     if p.aerodynamics.z > 0.0 && p.aerodynamics.w > 0.0 {
         acceleration += curl_noise(relative) * p.aerodynamics.z;
     }

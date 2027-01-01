@@ -3,7 +3,10 @@ import package::core::scattering::henyey_greenstein;
 import package::pbr::froxel_lut::{
     nara_surface_froxel_coords, nara_surface_froxel_combine, nara_surface_skip_froxel,
 };
-import package::pbr::reflection_probe::{box_project, decode_reflection_probe, reflection_probe_weight};
+import package::pbr::relative_space::{relative_eye, relative_translation};
+import package::pbr::reflection_probe::{
+    ProbeHeader, box_project, decode_reflection_probe, probe_center_word_index, reflection_probe_weight,
+};
 
 @group(0) @binding(0) var<storage, read_write> results: array<vec4u>;
 
@@ -25,11 +28,17 @@ fn main(@builtin(local_invocation_index) lane: u32) {
         bitcast<vec4u>(vec4f(16384.0, 64.0, -8192.0, 0.5)),
         vec4u(7u, 0u, 0u, 0u),
     );
-    let center = probe.center_blend.xyz;
-    let camera = vec3f(16380.0, 64.0, -8192.0);
-    let world = center + vec3f(f32(i32(lane) - 32i) * 0.125, 0.125, -0.25);
-    let pbr_local = (probe.world_to_box * (world - center)).xyz;
-    let water_offset = (world - camera) - (center - camera);
+    var header = ProbeHeader();
+    header.reflection_count = 2u;
+    header.irradiance_offset = 10u;
+    header.irradiance_count = 1u;
+    let word = probe_center_word_index(header, 1u, 1u);
+    var words: array<vec4u, 30>;
+    words[28] = bitcast<vec4u>(vec4f(0.00048828125, 0.0, 0.0, 0.0));
+    let center = bitcast<vec3f>(words[word].xyz);
+    let offset = vec3f(f32(i32(lane) - 32i) * 0.125, 0.125, -0.25);
+    let pbr_local = (probe.world_to_box * offset).xyz;
+    let water_offset = (vec3f(0.00048828125, 0.0, 0.0) + offset) - center;
     let water_local = (probe.world_to_box * water_offset).xyz;
     results[PARTICLE_GROUP_SIZE + lane] = vec4u(
         bitcast<u32>(reflection_probe_weight(pbr_local, probe.center_blend.w)),
@@ -57,6 +66,24 @@ fn main(@builtin(local_invocation_index) lane: u32) {
     if lane == 0u {
         let ray = vec3f(1.0, 0.0, 0.0);
         let projected = box_project(probe, vec3f(0.0), vec3f(0.0), ray);
-        results[2u * PARTICLE_GROUP_SIZE] = vec4u(bitcast<vec3u>(projected), 0u);
+        results[2u * PARTICLE_GROUP_SIZE] = vec4u(bitcast<vec3u>(projected), word);
+        // A perspective eye offset smaller than an absolute f32 ULP at 100 km.
+        let inverse = mat4x4f(vec4f(1,0,0,0), vec4f(0,1,0,0),
+            vec4f(0.01, 0.0, 0.0, 20.0), vec4f(0,0,-1,0));
+        results[2u * PARTICLE_GROUP_SIZE + 5u] = bitcast<vec4u>(relative_eye(inverse));
+        let delta = relative_translation(vec3f(1000000.0, -100000.125, 4294967296.0),
+            vec3f(999999.9375, -99999.875, 4294967296.0), vec3f(0.000244140625));
+        results[2u * PARTICLE_GROUP_SIZE + 6u] = bitcast<vec4u>(vec4f(delta, 0.0));
+        // Orthographic inverse projection has eye.w == 0.0 -> vec4f(0.0).
+        let ortho_inverse = mat4x4f(vec4f(1,0,0,0), vec4f(0,1,0,0),
+            vec4f(0.0, 0.0, -10.0, 0.0), vec4f(0,0,0,1));
+        results[2u * PARTICLE_GROUP_SIZE + 7u] = bitcast<vec4u>(relative_eye(ortho_inverse));
+        // Opposite-sign inputs at >= 2^30 must shift to prevent signed i32 cell overflow.
+        let wide = relative_translation(
+            vec3f(1073741824.0, -1073741824.0, 2147483648.0),
+            vec3f(-1073741824.0, 1073741824.0, -2147483648.0),
+            vec3f(0.0),
+        );
+        results[2u * PARTICLE_GROUP_SIZE + 8u] = bitcast<vec4u>(vec4f(wide, 0.0));
     }
 }

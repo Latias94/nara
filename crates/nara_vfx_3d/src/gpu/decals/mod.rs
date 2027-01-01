@@ -11,7 +11,7 @@ use nara_asset::{
     AssetResolver,
     image::{ImageAsset, ImageContentHash, SamplerDescriptor},
 };
-use nara_core::{BoundingSphere, Mat3, Mat4};
+use nara_core::{BoundingSphere, Mat3, Mat4, Vec3, ViewMapping3d};
 use nara_ecs::{CachedQuery, Entity, World};
 use nara_render_core::{
     ExtractedView,
@@ -27,7 +27,7 @@ use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 use crate::vfx::{Decal3d, DecalCoverage3d, DecalMaterial3d};
 
 use nara_render_3d::{
-    CameraGeometry3d as Camera, DecalTargets3d, EffectView3d, ViewJitter3d,
+    CameraGeometry3d as Camera, DecalFrustum3d, DecalTargets3d, EffectView3d, ViewJitter3d,
     clusters::{ClusterGrid, ClusterLists, ClusterView},
     view_fog::{FogCamera, ViewFog},
 };
@@ -50,7 +50,7 @@ pub(super) struct DecalScene {
     query: CachedQuery<DecalQuery>,
     pub(super) lit: crate::LitDecalSnapshot3d,
     items: Vec<Decal>,
-    frusta: Vec<(RenderLayers, Frustum)>,
+    frusta: Vec<(RenderLayers, DecalFrustum3d)>,
 }
 
 impl DecalScene {
@@ -60,7 +60,7 @@ impl DecalScene {
     pub(super) fn capture(
         &mut self,
         world: &World,
-        frusta: impl Iterator<Item = (RenderLayers, Frustum)>,
+        frusta: impl Iterator<Item = (RenderLayers, DecalFrustum3d)>,
     ) {
         self.items.clear();
         self.lit.items.clear();
@@ -136,10 +136,10 @@ impl DecalScene {
     pub(super) fn has_for_view(
         &self,
         visibility: &nara_render_3d::ViewVisibility,
-        frustum: &Frustum,
+        frustum: &DecalFrustum3d,
     ) -> bool {
         self.items.iter().any(|decal| {
-            visibility.sees_sphere(decal.entity, decal.layers, Some((frustum, decal.bounds)))
+            visibility.sees(decal.entity, decal.layers) && frustum.intersects_sphere(decal.bounds)
         })
     }
 }
@@ -173,7 +173,7 @@ struct Decal {
     entity: Entity,
     data: DecalData,
     bounds: BoundingSphere,
-    aabb: nara_core::Aabb3d,
+    half: Vec3,
     order: (i32, u64),
     layers: RenderLayers,
     image: Option<ImageAsset>,
@@ -221,7 +221,6 @@ impl Decal {
             .fold(0.0, f64::max) as f32;
         let bounds = BoundingSphere::new(center.truncate(), radius)?;
         let half = (x.abs() + y.abs() + z.abs()).as_vec3();
-        let aabb = nara_core::Aabb3d::new(center.truncate() - half, center.truncate() + half)?;
         let [r, g, b, a] = color;
         Some(Self {
             entity,
@@ -245,14 +244,14 @@ impl Decal {
                 distance_fade: decal.distance_fade.map_or([0.; 2], |f| [f.start, f.end]),
             },
             bounds,
-            aabb,
+            half,
             order: (decal.order, entity.to_bits()),
             layers,
             image: None,
         })
     }
 
-    fn in_view(&self, layers: RenderLayers, frustum: &Frustum) -> bool {
+    fn in_view(&self, layers: RenderLayers, frustum: &DecalFrustum3d) -> bool {
         layers.intersects(self.layers) && frustum.intersects_sphere(self.bounds)
     }
 
@@ -348,7 +347,7 @@ pub(super) struct GpuDecals {
     pub(super) diagnostics: Option<DecalDiagnostics>,
     pages: DecalPageCache,
     stats: DecalStats,
-    visible: Vec<(usize, nara_render_3d::clusters::ClusterSpan)>,
+    visible: Vec<(usize, Vec3, nara_render_3d::clusters::ClusterSpan)>,
     sources: Vec<usize>,
     gpu: Option<DeviceState<DecalPipelines>>,
     groups: ResidencyBindGroupCache<DecalGroupKey>,
@@ -417,6 +416,7 @@ impl GpuDecals {
         let EffectView3d {
             view,
             visibility,
+            raster_origin,
             jitter,
             fog,
             frame,
@@ -443,9 +443,9 @@ impl GpuDecals {
             self.clear_caches();
         }
         let target = context.frame.target().logical_id();
-        let layout = self.prepare(
+        let layout = self.prepare_with_origin(
             scene,
-            (view, visibility, jitter),
+            (view, Some(raster_origin), visibility, jitter),
             fog,
             excluded.is_some(),
             backend,
@@ -558,11 +558,36 @@ impl GpuDecals {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare(
         &mut self,
         scene: &DecalScene,
         (view, visibility, jitter): (
             &ExtractedView,
+            &nara_render_3d::ViewVisibility,
+            ViewJitter3d,
+        ),
+        fog: ViewFog,
+        has_excluded_depth: bool,
+        backend: wgpu::Backend,
+        limits: &wgpu::Limits,
+    ) -> Result<Option<UploadLayout>, WgpuRenderError> {
+        self.prepare_with_origin(
+            scene,
+            (view, None, visibility, jitter),
+            fog,
+            has_excluded_depth,
+            backend,
+            limits,
+        )
+    }
+
+    fn prepare_with_origin(
+        &mut self,
+        scene: &DecalScene,
+        (view, raster_origin, visibility, jitter): (
+            &ExtractedView,
+            Option<Vec3>,
             &nara_render_3d::ViewVisibility,
             ViewJitter3d,
         ),
@@ -589,25 +614,25 @@ impl GpuDecals {
                     "3D decals require a valid 3D camera",
                 ))?;
         let viewport = view.viewport;
-        let frustum =
-            Frustum::from_clip_matrix(jitter.raster_clip(camera.mapping.world_to_clip_matrix()))
-                .ok_or(WgpuRenderError::InvalidTarget(
-                    "3D decals require a valid frustum",
-                ))?;
-        let grid = ClusterGrid::new(camera, viewport, jitter);
-        // Capture sorts by blend order and entity. Each view spends its budget only on
-        // projectors that overlap its layers and frustum and can be assigned to its grid.
-        let visible = scene
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, decal)| {
-                visibility.sees_sphere(decal.entity, decal.layers, Some((&frustum, decal.bounds)))
-            })
-            .filter_map(|(index, decal)| {
-                let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
-                Some((index, span))
-            });
+        let origin = raster_origin.unwrap_or_else(|| camera.relative_origin(None));
+        const INVALID: WgpuRenderError =
+            WgpuRenderError::InvalidTarget("3D decals require a valid relative projection");
+        let relative_mapping = ViewMapping3d::new(camera.relative_clip(origin)).ok_or(INVALID)?;
+        let relative_camera = Camera::new(relative_mapping).ok_or(INVALID)?;
+        let relative_to_clip = jitter.raster_clip(relative_mapping.world_to_clip_matrix());
+        let clip_to_relative = jitter.raster_clip_inverse(relative_mapping.clip_to_world_matrix());
+        let frustum = Frustum::from_clip_matrix(relative_to_clip).ok_or(INVALID)?;
+        let grid = ClusterGrid::new(relative_camera, viewport, jitter);
+        // Capture order is blend order. Spend the per-view budget after culling.
+        let visible = scene.items.iter().enumerate().filter_map(|(index, decal)| {
+            let rel_center = (decal.bounds.center().as_dvec3() - origin.as_dvec3()).as_vec3();
+            let bounds = BoundingSphere::new(rel_center, decal.bounds.radius())?;
+            if !visibility.sees_sphere(decal.entity, decal.layers, Some((&frustum, bounds))) {
+                return None;
+            }
+            let span = grid.sphere(rel_center, bounds.radius())?;
+            Some((index, rel_center, span))
+        });
         self.visible.clear();
         self.visible
             .try_reserve(scene.items.len().min(Decal3d::MAX_PER_FRAME))
@@ -622,10 +647,9 @@ impl GpuDecals {
         if visible.peek().is_none() {
             return Ok(None);
         }
-        let fog_camera = FogCamera::new(camera, fog);
-        let clip_to_relative = jitter.raster_clip_inverse(
-            Mat4::from_translation(-fog_camera.origin()) * camera.mapping.clip_to_world_matrix(),
-        );
+        let mut relative_fog = fog.relative_to(origin);
+        relative_fog.set_near_center(relative_camera.near_center);
+        let fog_camera = FogCamera::new(relative_camera, relative_fog);
         let uniform = DecalView {
             clip_to_relative: clip_to_relative.to_cols_array_2d(),
             viewport: [
@@ -662,12 +686,10 @@ impl GpuDecals {
             let mut extent = [1u32; 2];
             boxes.clear();
             let entries = std::iter::from_fn(|| {
-                let &(i, _) = visible.peek()?;
+                let &(i, rel_center, _) = visible.peek()?;
                 let d = &scene.items[i];
                 let mut record = d.data;
-                let relative =
-                    (d.bounds.center().as_dvec3() - fog_camera.origin().as_dvec3()).as_vec3();
-                record.center = relative.extend(1.).to_array();
+                record.center = rel_center.extend(1.0).to_array();
                 if let Some(img) = &d.image
                     && page_fits(
                         backend,
@@ -697,8 +719,11 @@ impl GpuDecals {
                 } else if d.image.is_some() {
                     self.stats.oversized_textures += 1;
                 }
-                let (_, span) = visible.next()?;
-                boxes.push(d.aabb);
+                let (_, _, span) = visible.next()?;
+                boxes.push(nara_core::Aabb3d::new(
+                    rel_center - d.half,
+                    rel_center + d.half,
+                )?);
                 let index = data.len() as u32;
                 data.push(record);
                 Some((index, span))
@@ -754,7 +779,7 @@ impl GpuDecals {
                 }
             }
             let Some(scissor) = nara_render_core::gpu::projected_scissor(
-                jitter.raster_clip(camera.mapping.world_to_clip_matrix()),
+                relative_to_clip,
                 viewport,
                 boxes.iter().copied(),
             ) else {

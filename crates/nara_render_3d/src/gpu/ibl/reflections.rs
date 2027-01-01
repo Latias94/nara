@@ -292,8 +292,8 @@ impl ProbeBuffer {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size) as usize)
             .min(MAX_PROBE_BYTES);
-        // Preserve the world-space records consumed by water. Only the center
-        // varies per view, so share inverse axes, capture offsets and SH terms.
+        // Per-view relative probe centers are stored alongside shared inverse axes,
+        // capture offsets and SH terms for PBR, GI and water shaders.
         let center_bytes = origins.len() * WORD_SIZE;
         let reflection_bytes = reflection_count
             .checked_mul(REFLECTION_STRIDE + center_bytes)

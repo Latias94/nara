@@ -204,6 +204,7 @@ impl Gpu3dPass {
             scene_lighting_group: None,
             view,
             visibility: &batches.visibility,
+            raster_origin: batches.cull.origin,
             jitter,
             fog: capture.scene.view_fog(view.id, batches.camera),
             frame: self.frame,

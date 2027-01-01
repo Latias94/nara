@@ -587,7 +587,8 @@ impl ViewDraws {
                 LocalShadows::new(
                     scene.lighting(b.visibility.layers),
                     eye,
-                    &b.frustum,
+                    b.cull.origin,
+                    &b.cull.frustum,
                     scene.shadow_config,
                     limit,
                 )
