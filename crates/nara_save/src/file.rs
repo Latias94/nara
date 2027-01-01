@@ -278,7 +278,7 @@ impl FileSaveBackend {
             return Ok(());
         }
         for parent in absolute.ancestors().skip(1) {
-            self.sync_directory(parent, &open_directory(parent)?)?;
+            self.sync_verified_directory(parent, &open_directory(parent)?)?;
             if nara_core::vfs::same_path(parent, &root) {
                 break;
             }
@@ -286,10 +286,9 @@ impl FileSaveBackend {
         Ok(())
     }
 
-    #[cfg(unix)]
-    fn sync_directory(&self, path: &Path, directory: &SafeDir) -> Result<(), SaveError> {
+    fn sync_verified_directory(&self, path: &Path, directory: &SafeDir) -> Result<(), SaveError> {
         verify_opened(path, directory)?;
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(fault) = &self.sync_fault
             && fault.path == path
             && fault
@@ -408,10 +407,13 @@ impl FileSaveBackend {
         staged.file().sync_all().map_err(failure)?;
         let indeterminate = |source| {
             let operation_id = receipt.operation_id;
-            *self
+            // An IO error may own an arbitrary payload. Release it after unlocking.
+            let previous = self
                 .last_unconfirmed
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((operation_id, source));
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace((operation_id, source));
+            drop(previous);
             SaveError::Indeterminate { operation_id }
         };
         #[cfg(test)]
@@ -429,9 +431,7 @@ impl FileSaveBackend {
         })?;
         #[cfg(test)]
         fail_at(WriteFault::Directory).map_err(indeterminate)?;
-        verify_opened(parent, directory).map_err(indeterminate)?;
-        #[cfg(unix)]
-        self.sync_directory(parent, directory)
+        self.sync_verified_directory(parent, directory)
             .map_err(indeterminate)?;
         Ok(receipt)
     }
@@ -462,7 +462,7 @@ impl SaveBackend for FileSaveBackend {
     fn capabilities(&self) -> SaveCapabilities {
         SaveCapabilities {
             writable: true,
-            durability: if cfg!(unix) {
+            durability: if SafeDir::CAN_SYNC_ENTRIES {
                 SaveDurability::Strict
             } else {
                 SaveDurability::Unknown
@@ -578,15 +578,16 @@ impl FileSaveBackend {
             .and_then(|record| record.inspect_operation(operation_id));
         verify_opened(parent_directory(&path), &directory)?;
         if receipt.is_some_and(|receipt| receipt.durability == SaveDurability::Strict) {
+            if !SafeDir::CAN_SYNC_ENTRIES {
+                return Err(SaveError::ReceiptPresentButUnconfirmed { operation_id });
+            }
             #[cfg(unix)]
             {
                 let parent = parent_directory(&path);
                 self.sync_ancestors(parent)
-                    .and_then(|()| self.sync_directory(parent, &directory))
+                    .and_then(|()| self.sync_verified_directory(parent, &directory))
                     .map_err(|_| SaveError::ReceiptPresentButUnconfirmed { operation_id })?;
             }
-            #[cfg(windows)]
-            return Err(SaveError::ReceiptPresentButUnconfirmed { operation_id });
         }
         drop(directory);
         Ok(receipt)

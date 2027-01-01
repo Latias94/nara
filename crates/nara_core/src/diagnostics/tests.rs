@@ -65,3 +65,52 @@ fn crash_snapshot_skips_busy_locks_and_recovers_poison() {
     assert!(text.contains("#1 +7ms [load]"));
     assert!(text.contains("#2 +8ms [scene]"));
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn hook_worker_skips_busy_reports_recovers_from_panic_and_exits_on_disconnect() {
+    use std::time::Duration;
+    let (sent, seen) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let worker = callback_worker(Arc::new(move |report| {
+        sent.send(report.payload.clone()).unwrap();
+        match report.payload.as_str() {
+            "blocked" => wait
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            "panic" => panic!("callback failed"),
+            _ => (),
+        }
+    }))
+    .unwrap();
+    let notify = |payload: &str| {
+        worker.notify(PanicReport {
+            thread: String::new(),
+            location: None,
+            payload: payload.to_owned(),
+            breadcrumbs: vec![],
+        })
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| notify("blocked"));
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "blocked"
+        );
+        notify("skipped");
+        release.send(()).unwrap();
+    });
+    let start = std::time::Instant::now();
+    while worker.busy.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    notify("panic");
+    notify("recovered");
+    drop(worker.tx);
+    worker.handle.join().unwrap();
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["panic", "recovered"]);
+}

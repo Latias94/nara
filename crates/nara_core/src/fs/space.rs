@@ -59,7 +59,7 @@ fn destination(
 fn query(dir: &Path) -> io::Result<u64> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     // UNC shares require a trailing separator.
-    let mut absolute = std::fs::canonicalize(dir)?;
+    let mut absolute = super::CanonicalPath::resolve_existing(dir)?.into_path_buf();
     absolute.push("");
     let wide = crate::vfs::encode_wide_nul(absolute)?;
     let mut available = 0;

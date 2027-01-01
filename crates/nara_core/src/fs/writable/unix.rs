@@ -65,19 +65,21 @@ fn regular_entry(parent: &File, name: &str) -> io::Result<Stat> {
     Ok(stat)
 }
 
-#[allow(
-    clippy::unnecessary_cast,
-    reason = "stat time fields vary by Unix target"
-)]
 pub(in crate::fs) fn cache_entry(parent: &File, name: &str) -> io::Result<FileEntry> {
     let stat = regular_entry(parent, name)?;
     Ok(FileEntry {
-        bytes: stat.st_size as u64,
-        modified: modified_time(stat.st_mtime as i64, stat.st_mtime_nsec as u32)?,
+        bytes: u64::try_from(stat.st_size).map_err(|_| io::ErrorKind::InvalidData)?,
+        modified: modified_time(stat.st_mtime, stat.st_mtime_nsec)?,
     })
 }
 
-fn modified_time(seconds: i64, nanos: u32) -> io::Result<SystemTime> {
+// Stat timestamps use different integer widths across Unix targets.
+fn modified_time(seconds: impl TryInto<i64>, nanos: impl TryInto<u32>) -> io::Result<SystemTime> {
+    let seconds = seconds.try_into().map_err(|_| io::ErrorKind::InvalidData)?;
+    let nanos = nanos.try_into().map_err(|_| io::ErrorKind::InvalidData)?;
+    if nanos >= 1_000_000_000 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let epoch = SystemTime::UNIX_EPOCH;
     let seconds = if seconds < 0 {
         epoch.checked_sub(Duration::from_secs(seconds.unsigned_abs()))
@@ -167,4 +169,19 @@ pub(in crate::fs) fn verify_staging(parent: &File, file: &File, name: &str) -> i
 
 pub(in crate::fs) fn single_link(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.nlink() == 1)
+}
+
+#[test]
+fn stat_timestamps_reject_overflow_and_invalid_fractional_seconds() {
+    assert_eq!(
+        modified_time(-1_i32, 500_000_000_u64).unwrap(),
+        SystemTime::UNIX_EPOCH - Duration::from_millis(500)
+    );
+    for nanos in [-1, 1_000_000_000, i64::MAX] {
+        assert_eq!(
+            modified_time(0, nanos).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    assert!(modified_time(u64::MAX, 0).is_err());
 }

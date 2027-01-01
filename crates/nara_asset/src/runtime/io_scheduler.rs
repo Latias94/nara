@@ -66,7 +66,7 @@ impl Order {
 
 struct Waiter {
     order: Order,
-    waker: Waker,
+    waker: Option<Waker>,
     // An unpolled frame group must not indefinitely reserve capacity for a paused consumer.
     last_frame: Option<u64>,
 }
@@ -137,8 +137,8 @@ impl IoScheduler {
         let waiters: Vec<_> = self
             .lock()
             .waiting
-            .values()
-            .map(|waiter| waiter.waker.clone())
+            .values_mut()
+            .filter_map(|waiter| waiter.waker.take())
             .collect();
         for waiter in waiters {
             waiter.wake();
@@ -194,6 +194,11 @@ impl IoScheduler {
         frame_bound: bool,
         waker: Option<&Waker>,
     ) -> Result<Option<Permit>, AssetLoadError> {
+        // RawWaker clone and drop can run arbitrary executor code. Declare both
+        // registrations before the guard so every return path unlocks first.
+        let registration = waker.cloned();
+        let _replaced;
+        let _admitted;
         let mut state = self.lock();
         let limits = state.limits;
         if bytes > limits.max_in_flight_bytes || limits.max_in_flight_reads == 0 {
@@ -207,15 +212,15 @@ impl IoScheduler {
         let epoch = state.epoch;
         let mut order = order;
         if let Some(order) = &mut order {
-            if let Some(waker) = waker {
+            if let Some(waker) = registration {
                 if let Some(previous) = state.waiting.get(&order.sequence) {
                     order.merge(previous.order);
                 }
-                state.waiting.insert(
+                _replaced = state.waiting.insert(
                     order.sequence,
                     Waiter {
                         order: *order,
-                        waker: waker.clone(),
+                        waker: Some(waker),
                         last_frame: frame_bound.then_some(epoch),
                     },
                 );
@@ -255,7 +260,7 @@ impl IoScheduler {
             {
                 state.reserved = None;
             }
-            state.waiting.remove(&order.sequence);
+            _admitted = state.waiting.remove(&order.sequence);
             if order.rank(epoch).0.0 > order.priority as u64 {
                 state.stats.aged_promotions += 1;
             }
@@ -351,7 +356,9 @@ impl IoScheduler {
             state.stats.in_flight_bytes -= bytes;
         }
         for waiter in waiting.into_values() {
-            waiter.waker.wake();
+            if let Some(waker) = waiter.waker {
+                waker.wake();
+            }
         }
         self.notify();
     }
@@ -374,7 +381,8 @@ impl IoScheduler {
         struct Waiting<'a>(&'a IoScheduler, u64);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
-                if self.0.lock().waiting.remove(&self.1).is_some() {
+                let removed = self.0.lock().waiting.remove(&self.1);
+                if removed.is_some() {
                     self.0.cancel();
                     self.0.notify();
                 }
@@ -423,6 +431,34 @@ mod tests {
         };
         io
     }
+    #[test]
+    fn replacing_and_admitting_waiters_release_the_budget_before_waker_drop() {
+        struct Probe(IoScheduler);
+        impl std::task::Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                assert!(self.0.0.try_lock().is_ok());
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(self.0.0.try_lock().is_ok());
+            }
+        }
+        let io = scheduler(1, 40);
+        let active = io.admit(key(), 40, None).unwrap().unwrap();
+        let order = io.order(Normal);
+        let poll = || {
+            let waker = Waker::from(Arc::new(Probe(io.clone())));
+            io.try_acquire(key(), 40, Some(order), false, Some(&waker))
+                .unwrap()
+        };
+        assert!(poll().is_none());
+        assert!(poll().is_none());
+        drop(active);
+        assert!(poll().is_some());
+        assert!(io.lock().waiting.is_empty());
+    }
+
     #[test]
     fn bounded_dispatch_charges_bytes_until_drop_and_counts_finished_reads_this_epoch() {
         for (reads, bytes, expected) in [(3, 200, 3), (8, 80, 2)] {

@@ -26,6 +26,16 @@ pub use io_scheduler::{IoLimits, IoPriority, IoSchedulerStats};
 mod loader;
 mod managed;
 mod pending;
+
+/// Poll once per update. These tasks run on the pool and the frame loop drives retries.
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+pub(crate) fn poll_task<T>(task: &mut nara_app::tasks::Task<T>) -> Option<T> {
+    use std::task::{Context, Poll, Waker};
+    match std::pin::Pin::new(task).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
+}
 #[cfg(feature = "cooked-portable")]
 mod prefetch;
 pub use managed::*;
@@ -583,7 +593,8 @@ fn missing_plugin() -> PluginError {
 }
 
 /// Returns a typed asset with its value already published. A pending request for the same UUID
-/// shares its decode with the caller.
+/// shares its decode with the caller. This joins active work and must be called
+/// outside the IO pool. Use the queued asset API during frame updates.
 pub fn load_asset_sync<T: Asset>(
     world: &mut World,
     id: AssetId,
@@ -592,6 +603,7 @@ pub fn load_asset_sync<T: Asset>(
 }
 
 /// Publishes a typed product with the same identity used by asynchronous requests.
+/// Like [load_asset_sync], this may wait for an active IO worker.
 pub fn load_asset_product_sync<T: Asset>(
     world: &mut World,
     reference: AssetProductRef,

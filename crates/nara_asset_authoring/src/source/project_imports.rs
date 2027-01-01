@@ -159,7 +159,11 @@ impl ProjectImportCache {
                 .best_effort()
         })?;
         let mut slot = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(slot.get_or_insert(created).clone())
+        // A racing opener may already have installed its cache. Close the
+        // redundant directory handle only after releasing the slot lock.
+        let selected = slot.get_or_insert_with(|| created.clone()).clone();
+        drop(slot);
+        Some(selected)
     }
 }
 

@@ -527,6 +527,23 @@ fn streamable_image_descriptor_separates_identical_tails_and_materializes_bit_id
             layout: layout.clone(),
             calls: Arc::clone(&calls),
         });
+        assert!(matches!(
+            StreamableImageDescriptor::new(
+                layout.extent(),
+                layout.format(),
+                layout.color_space(),
+                layout.flags(),
+                layout.mip_level_count(),
+                u32::MAX,
+                stable_id,
+                Vec::new(),
+                provider.clone(),
+            ),
+            Err(crate::image::ImageAssetCreateError::InvalidMipCount {
+                count: u32::MAX,
+                ..
+            })
+        ));
         let desc = StreamableImageDescriptor::new(
             layout.extent(),
             layout.format(),

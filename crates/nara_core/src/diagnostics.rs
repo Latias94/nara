@@ -240,7 +240,7 @@ pub fn install_panic_hook(ring: Arc<BreadcrumbRing>, options: PanicHookOptions) 
             #[cfg(not(target_family = "wasm"))]
             if worker
                 .as_ref()
-                .is_some_and(|w| w.id == std::thread::current().id())
+                .is_some_and(|w| w.handle.thread().id() == std::thread::current().id())
             {
                 previous(info);
                 return;
@@ -269,17 +269,28 @@ use std::sync::mpsc;
 
 #[cfg(not(target_family = "wasm"))]
 struct CallbackWorker {
-    id: std::thread::ThreadId,
+    // The installed hook owns the sender. Removing it closes the channel without
+    // waiting for user code that may itself need the panic-hook lock.
     tx: mpsc::SyncSender<(PanicReport, mpsc::Sender<()>)>,
+    handle: std::thread::JoinHandle<()>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl CallbackWorker {
     fn notify(&self, report: PanicReport) {
+        use std::sync::atomic::Ordering;
+        // A timed-out callback is still running. Do not queue a stale second
+        // report or make a second panicking thread wait for the same callback.
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let (done, wait) = mpsc::channel();
         if self.tx.try_send((report, done)).is_ok() {
             // Never wait indefinitely on an application lock held by the panicking thread.
             let _ = wait.recv_timeout(std::time::Duration::from_millis(250));
+        } else {
+            self.busy.store(false, Ordering::Release);
         }
     }
 }
@@ -287,18 +298,22 @@ impl CallbackWorker {
 #[cfg(not(target_family = "wasm"))]
 fn callback_worker(callback: PanicCallback) -> Option<CallbackWorker> {
     let (tx, rx) = mpsc::sync_channel::<(PanicReport, mpsc::Sender<()>)>(1);
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let active = busy.clone();
     let worker = std::thread::Builder::new()
         .name("nara-crash-report".into())
         .spawn(move || {
             while let Ok((report, done)) = rx.recv() {
                 let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| callback(&report)));
+                active.store(false, std::sync::atomic::Ordering::Release);
                 let _ = done.send(());
             }
         })
         .ok()?;
     Some(CallbackWorker {
-        id: worker.thread().id(),
+        handle: worker,
         tx,
+        busy,
     })
 }
 

@@ -1,3 +1,4 @@
+use crate::fs::{CanonicalPath, is_link};
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::{
@@ -205,9 +206,7 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
                         "path traverses through a non-directory",
                     ));
                 }
-                if let Ok(canon) = resolved.canonicalize() {
-                    resolved = canon;
-                }
+                resolved = CanonicalPath::resolve_existing(&resolved)?.into_path_buf();
                 resolved.pop();
                 resolved_is_dir = true;
             }
@@ -277,7 +276,7 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Deepest existing ancestor is now free of intermediate links; canonicalize it
                 // once before appending the missing tail.
-                resolved = resolved.canonicalize()?;
+                resolved = CanonicalPath::resolve_existing(&resolved)?.into_path_buf();
                 resolved.push(part);
                 missing_depth = 1;
             }
@@ -286,7 +285,7 @@ pub fn canonical_path(path: &Path) -> io::Result<PathBuf> {
     }
 
     if missing_depth == 0 {
-        resolved = resolved.canonicalize()?;
+        resolved = CanonicalPath::resolve_existing(&resolved)?.into_path_buf();
     }
     Ok(resolved)
 }
@@ -393,7 +392,7 @@ fn strip_canonical_base_prefix(
     base: &Path,
     target: &Path,
 ) -> io::Result<Option<(PathBuf, PathBuf)>> {
-    let canonical_base = match fs::canonicalize(base) {
+    let canonical_base = match CanonicalPath::resolve_existing(base) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -403,7 +402,7 @@ fn strip_canonical_base_prefix(
     // so any interior link or self-looping link beneath `base` remains in `relative` and is rejected.
     let ancestors: Vec<&Path> = target.ancestors().collect();
     for &prefix in ancestors.iter().rev() {
-        let Ok(canonical_prefix) = fs::canonicalize(prefix) else {
+        let Ok(canonical_prefix) = CanonicalPath::resolve_existing(prefix) else {
             continue;
         };
         if same_path(&canonical_base, &canonical_prefix)
@@ -443,7 +442,8 @@ fn same_windows_prefix(left: &Path, right: &Path) -> bool {
     #[cfg(feature = "native-fs")]
     let identity = crate::fs::FileIdentity::at;
     #[cfg(not(feature = "native-fs"))]
-    let identity = |path: &Path| fs::canonicalize(path);
+    let identity =
+        |path: &Path| CanonicalPath::resolve_existing(path).map(CanonicalPath::into_path_buf);
     match_windows_ancestors(left, right, identity)
 }
 
@@ -546,20 +546,9 @@ pub fn is_verified_macos_system_symlink(path: &Path) -> bool {
         Some("/etc") => Path::new("/private/etc"),
         _ => return false,
     };
-    fs::canonicalize(path).is_ok_and(|canon| canon == expected)
-}
-
-/// Includes Windows reparse points.
-pub fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
+    CanonicalPath::resolve_existing(path)
+        .map(CanonicalPath::into_path_buf)
+        .is_ok_and(|canon| canon == expected)
 }
 
 #[cfg(all(test, windows))]

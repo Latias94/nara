@@ -5,7 +5,7 @@ use std::{
     mem::{offset_of, size_of},
     os::windows::{
         ffi::OsStringExt as _,
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
@@ -27,10 +27,10 @@ use windows_sys::{
             STATUS_NO_SUCH_FILE, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-            FileIdInfo, GetFileInformationByHandleEx, MoveFileW, SYNCHRONIZE,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileIdInfo,
+            GetFileInformationByHandleEx, MoveFileW, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -150,7 +150,7 @@ fn open_child_with(
 
 fn check_type(file: &File, directory: bool) -> io::Result<()> {
     let metadata = file.metadata()?;
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if super::is_link(&metadata) {
         return Err(link_error());
     }
     let disk_file = crate::vfs::is_disk_file(file);

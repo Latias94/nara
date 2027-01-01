@@ -6,7 +6,7 @@ use std::{
 };
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-use nara_app::tasks::{Task, block_on, io_pool};
+use nara_app::tasks::{Task, io_pool};
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
     PluginShutdownContext, RollbackCompatibility,
@@ -448,8 +448,11 @@ impl ProjectImportWatch {
             return Ok(());
         };
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-        let result = match refresh.task.take_if(|task| task.is_finished()) {
-            Some(task) => block_on(task),
+        let result = match refresh.task.as_mut().and_then(crate::runtime::poll_task) {
+            Some(result) => {
+                refresh.task = None;
+                result
+            }
             None => {
                 refresh.task.get_or_insert_with(|| {
                     let source = source.clone();
@@ -603,8 +606,9 @@ fn refresh_imports(world: &mut World) {
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     let finished = {
         let mut watch = world.resource_mut::<ProjectImportWatch>();
-        if let Some(reloads) = watch.reloads.take_if(|task| task.is_finished()) {
-            block_on(reloads)
+        if let Some(reloads) = watch.reloads.as_mut().and_then(crate::runtime::poll_task) {
+            watch.reloads = None;
+            reloads
         } else if watch.reloads.is_some() {
             return;
         } else {

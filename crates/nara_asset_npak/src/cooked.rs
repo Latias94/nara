@@ -924,16 +924,25 @@ mod positional_tests {
 
     #[test]
     fn concurrent_mixed_reads_on_single_file_npak_stay_bit_identical() {
-        let dir = std::env::temp_dir().join(format!(
-            "nara-npak-concurrent-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+        // Own just one exclusive file. Cleanup also runs if a reader assertion unwinds.
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if let Err(error) = std::fs::remove_file(&self.0)
+                    && !std::thread::panicking()
+                {
+                    panic!("failed to remove NPAK fixture: {error}");
+                }
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "nara-{}.npak",
+            nara_core::identity::try_uuid_v7().unwrap()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("mixed.npak");
+        let (fixture, mut file) = {
+            let file = std::fs::File::create_new(&path).unwrap();
+            (Fixture(path), file)
+        };
 
         let audio_a = pattern(0x11, 256 * 1024);
         let audio_b = pattern(0x57, 256 * 1024);
@@ -941,7 +950,6 @@ mod positional_tests {
         let raw_whole = pattern(0x3D, 64 * 1024);
         let lz4_whole: Vec<u8> = (0..64 * 1024).map(|i| ((i / 17) % 23) as u8).collect();
 
-        let mut file = std::fs::File::create(&path).unwrap();
         write_npak(
             &mut file,
             &[
@@ -980,7 +988,7 @@ mod positional_tests {
         .unwrap();
         drop(file);
 
-        let archive = Arc::new(NpakArchive::open(&path).unwrap());
+        let archive = Arc::new(NpakArchive::open(&fixture.0).unwrap());
 
         // Compressed entry must return Ok(None) for range/slice reads while uncompressed returns Some.
         assert_eq!(
@@ -1123,6 +1131,6 @@ mod positional_tests {
         drop(slice_a);
         drop(slice_b);
         drop(archive);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(fixture);
     }
 }

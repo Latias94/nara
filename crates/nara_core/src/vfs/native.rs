@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::{AssetSource, VfsPath, is_portable_component};
+use crate::fs::{CanonicalPath, sync_directory_path};
 
 /// A native byte source for a trusted development directory.
 ///
@@ -15,12 +16,12 @@ use super::{AssetSource, VfsPath, is_portable_component};
 /// The project must control the directory during lookups and reads.
 #[derive(Debug, Clone)]
 pub struct DirAssetSource {
-    root: PathBuf,
+    root: CanonicalPath,
 }
 
 impl DirAssetSource {
     pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
-        let root = fs::canonicalize(root)?;
+        let root = CanonicalPath::resolve_existing(root.as_ref())?;
         if !fs::metadata(&root)?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
@@ -39,14 +40,13 @@ impl DirAssetSource {
     }
 
     fn resolve(&self, path: &VfsPath) -> io::Result<(PathBuf, fs::FileType)> {
-        let mut candidate = self.root.clone();
-        candidate.extend(path.as_str().split_terminator('/'));
-        let resolved = fs::canonicalize(candidate)?;
-        if !super::contains_path(&self.root, &resolved) {
+        let candidate = self.root.join_portable(path.as_str());
+        let resolved = CanonicalPath::resolve_existing(&candidate)?;
+        if !self.root.contains(&resolved) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let kind = fs::metadata(&resolved)?.file_type();
-        Ok((resolved, kind))
+        Ok((resolved.into_path_buf(), kind))
     }
 
     fn resolve_file(&self, path: &VfsPath) -> io::Result<PathBuf> {
@@ -223,8 +223,8 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent = fs::canonicalize(parent)?;
-    sync_directory(&parent)
+    let parent = CanonicalPath::resolve_existing(parent)?;
+    sync_directory_path(&parent)
 }
 
 /// Waits for a non-blocking file lock while honoring `stop`, using short bounded backoff.
@@ -339,7 +339,13 @@ impl CommitPhase {
     }
 }
 fn write_atomic_inner(path: &Path, bytes: &[u8], sync_parent: bool) -> io::Result<()> {
-    write_with_sync(path, bytes, sync_parent, fs::File::sync_all, sync_directory)
+    write_with_sync(
+        path,
+        bytes,
+        sync_parent,
+        fs::File::sync_all,
+        sync_directory_path,
+    )
 }
 fn write_with_sync(
     path: &Path,
@@ -364,7 +370,7 @@ fn write_with_sync(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent = fs::canonicalize(parent)?;
+    let parent = CanonicalPath::resolve_existing(parent)?;
     let target = parent.join(name);
     let staging_suffix = if target
         .extension()
@@ -382,42 +388,6 @@ fn write_with_sync(
     if sync_parent {
         sync_dir(&parent).map_err(CommitPhase::published)?;
     }
-    Ok(())
-}
-
-#[cfg(any(unix, feature = "native-fs"))]
-pub(crate) fn sync_directory_handle(
-    directory: &fs::File,
-    allow_unsupported: bool,
-) -> io::Result<()> {
-    #[cfg(unix)]
-    match directory.sync_all() {
-        Ok(()) => Ok(()),
-        Err(error)
-            if allow_unsupported
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-                ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (directory, allow_unsupported);
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn sync_directory(directory: &Path) -> io::Result<()> {
-    sync_directory_handle(&fs::File::open(directory)?, true)
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_directory: &Path) -> io::Result<()> {
     Ok(())
 }
 

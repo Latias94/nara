@@ -3,7 +3,7 @@ use std::any::{TypeId, type_name};
 use std::collections::BTreeMap;
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-use nara_app::tasks::{Task, block_on, io_pool};
+use nara_app::tasks::{Task, io_pool};
 use nara_core::AssetId;
 use nara_ecs::World;
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
@@ -519,6 +519,8 @@ pub(super) fn load_sync<T>(
         return Ok(result);
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+    // Only the explicit synchronous API joins an existing worker. Take the job
+    // out of the World first so no resource borrow spans the wait.
     let completed = take_current(world, handle)
         .map(nara_app::tasks::block_on)
         .filter(|_outcome| {
@@ -666,7 +668,7 @@ pub(super) fn contains(world: &World, handle: AssetHandleId) -> bool {
 }
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-pub(super) fn take_current(world: &mut World, handle: AssetHandleId) -> Option<Job> {
+fn take_current(world: &mut World, handle: AssetHandleId) -> Option<Job> {
     let mut pending = world.get_resource_mut::<PendingLoads>()?;
     let load = pending.loads.remove(&handle)?;
     (load.is_current(world)
@@ -762,12 +764,19 @@ pub(super) fn publish_ready(world: &mut World) {
             })
             .collect::<Vec<_>>()
     });
-    for (_, load) in completed {
+    for (handle, mut load) in completed {
         world.flush();
         if !load.is_current(world) || !load.request.current_or_requeue(world) {
             continue;
         }
-        let outcome = block_on(load.task);
+        let Some(outcome) = super::poll_task(&mut load.task) else {
+            world
+                .resource_mut::<PendingLoads>()
+                .loads
+                .entry(handle)
+                .or_insert(load);
+            continue;
+        };
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if outcome
             .project

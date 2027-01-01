@@ -147,6 +147,17 @@ pub(super) fn payload_byte_len(
         let mip = extent.mip_extent(level).expect("validated mip count");
         total
             .checked_add(mip_byte_len(mip, format)?)
+            .filter(|&bytes| bytes <= isize::MAX as usize)
             .ok_or(ImageAssetCreateError::ByteLengthOverflow { extent })
     })
+}
+
+#[test]
+fn payload_must_fit_a_contiguous_byte_buffer() {
+    let side = 1 << (usize::BITS / 2 - 1);
+    let extent = ImageExtent::new(side, side / 2);
+    assert!(matches!(
+        payload_byte_len(extent, ImageFormat::Rgba8, ImageColorSpace::Linear, 1),
+        Err(ImageAssetCreateError::ByteLengthOverflow { .. })
+    ));
 }

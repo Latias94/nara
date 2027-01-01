@@ -460,12 +460,12 @@ impl ReloadSyncCoordinator {
         let mut receipt = active.receipt;
         receipt.renderer_generation = presentation.renderer_generation;
         receipt.output_frame_index = presentation.output_frame_index;
-        receipt
-            .consumers
-            .sort_by(|a, b| (a.consumer_id, &a.product_ref).cmp(&(b.consumer_id, &b.product_ref)));
-        receipt
-            .products
-            .sort_by(|a, b| a.product_ref.cmp(&b.product_ref));
+        receipt.consumers.sort_unstable_by(|a, b| {
+            (a.consumer_id, &a.product_ref).cmp(&(b.consumer_id, &b.product_ref))
+        });
+        receipt.products.sort_unstable_by(|a, b| {
+            (&a.product_ref, a.source_id).cmp(&(&b.product_ref, b.source_id))
+        });
         self.finish(receipt.clone());
         ReloadSyncPoll::Complete(receipt)
     }

@@ -218,7 +218,7 @@ impl StreamableImageDescriptor {
         if tail_base_mip >= mip_level_count {
             return Err(ImageAssetCreateError::InvalidMipCount {
                 extent,
-                count: tail_base_mip + 1,
+                count: tail_base_mip.saturating_add(1),
             });
         }
         let mut expected_tail_len = 0usize;
@@ -729,7 +729,13 @@ impl ImageAsset {
                     self.color_space,
                     self.mip_level_count,
                 )?;
-                let mut pixels = Vec::with_capacity(total);
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(total).map_err(|error| {
+                    ImageMipLoadError::Io(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        error,
+                    ))
+                })?;
                 for level in 0..desc.tail_base_mip {
                     pixels.extend_from_slice(&desc.load_mip(level)?);
                 }

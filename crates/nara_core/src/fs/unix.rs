@@ -28,7 +28,7 @@ pub(super) fn open_root(path: &Path, _list: bool) -> io::Result<File> {
     Ok(open(path, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
         .map_err(|error| {
             if error == Errno::NOTDIR
-                && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+                && fs::symlink_metadata(path).is_ok_and(|meta| super::is_link(&meta))
             {
                 return link_error();
             }

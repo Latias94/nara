@@ -462,7 +462,7 @@ impl ScanFrame {
                 error,
             )
         })?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(Self {
             relative,
             parent,
@@ -872,10 +872,6 @@ fn invalid_entry(path: impl Into<PathBuf>, reason: &'static str) -> AssetScanErr
         path: path.into(),
         reason,
     }
-}
-
-pub fn is_link(metadata: &fs::Metadata) -> bool {
-    nara_core::fs::is_link(metadata)
 }
 
 #[cfg(test)]

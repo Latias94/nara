@@ -32,6 +32,12 @@ pub use diagnostics::*;
 pub mod fs;
 #[cfg(not(all(feature = "native-fs", any(unix, windows))))]
 pub mod fs {
+    #[cfg(any(unix, windows))]
+    mod base;
+    #[cfg(any(unix, windows))]
+    pub(crate) use base::sync_directory_path;
+    #[cfg(any(unix, windows))]
+    pub use base::{CanonicalPath, is_link, is_link_at};
     mod space;
     pub use space::available_space;
 }

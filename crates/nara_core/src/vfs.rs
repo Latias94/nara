@@ -6,10 +6,10 @@ use std::{collections::BTreeMap, fmt, io, ops::Bound};
 mod native;
 #[cfg(any(unix, windows))]
 mod native_path;
+#[cfg(any(unix, windows))]
+pub use crate::fs::is_link;
 #[cfg(all(windows, feature = "native-fs"))]
 pub(crate) use native::is_disk_file;
-#[cfg(all(any(unix, windows), feature = "native-fs"))]
-pub(crate) use native::sync_directory_handle;
 #[cfg(windows)]
 pub use native::verify_filesystem_path;
 #[cfg(any(unix, windows))]
@@ -22,12 +22,12 @@ pub use native::{
 pub use native_path::encode_wide_nul;
 #[cfg(target_os = "macos")]
 pub use native_path::is_verified_macos_system_symlink;
-#[cfg(all(any(unix, windows), feature = "native-fs"))]
+#[cfg(any(unix, windows))]
 pub use native_path::strip_prefix_under;
 #[cfg(any(unix, windows))]
 pub use native_path::{
-    canonical_path, is_link, join_native_path, reject_link_components,
-    reject_link_components_under, same_path, strip_verbatim_prefix, to_slash_path,
+    canonical_path, join_native_path, reject_link_components, reject_link_components_under,
+    same_path, strip_verbatim_prefix, to_slash_path,
 };
 
 /// Checks canonical component boundaries, including the root itself.

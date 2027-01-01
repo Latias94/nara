@@ -126,7 +126,7 @@ fn direct_edits_win_over_in_flight_decodes() {
 }
 
 #[test]
-fn refresh_waits_for_old_worker_then_reads_current_bytes() {
+fn refresh_discards_completed_worker_then_reads_current_bytes() {
     use crate::{AssetAppExt, RuntimeAssetMode};
     use std::sync::{
         Arc,
@@ -189,5 +189,48 @@ fn refresh_waits_for_old_worker_then_reads_current_bytes() {
             .io_scheduler_stats()
             .in_flight_reads,
         0
+    );
+}
+
+#[test]
+fn publishing_never_waits_for_a_pending_worker() {
+    use crate::{AssetAppExt, RuntimeAssetMode};
+    let mut app = nara_app::App::new();
+    let id = "0193a100-1111-7000-8000-000000000009".parse().unwrap();
+    let mut bytes = crate::source::MemoryAssetSource::new();
+    bytes
+        .insert(&crate::source::asset_id_path(id), b"current")
+        .unwrap();
+    app.add_plugin(crate::AssetPlugin)
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::from_memory(
+            RuntimeAssetMode::Cooked,
+            bytes,
+        ))
+        .unwrap()
+        .register_asset_loader(Bytes)
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let key = AssetProductRef::primary(id);
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .load_product::<Vec<u8>>(key)
+        .unwrap();
+    super::super::publish_loads(world);
+    world
+        .resource_mut::<PendingLoads>()
+        .loads
+        .get_mut(&handle.id())
+        .unwrap()
+        .task = io_pool().spawn(std::future::pending());
+    publish_ready(world);
+    assert!(contains(world, handle.id()));
+    assert_eq!(
+        world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .load_state(),
+        &LoadState::Loading
     );
 }
