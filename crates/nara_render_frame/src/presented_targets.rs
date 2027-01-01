@@ -14,10 +14,19 @@ impl<T> Default for PresentedTargets<T> {
     }
 }
 impl<T> PresentedTargets<T> {
+    fn recover<G>(&self, poison: PoisonError<G>) -> G {
+        // The map only stores complete immutable snapshots. All callbacks and
+        // destructors run outside the write lock. An interrupted prune may have
+        // removed only some stale entries, so invalidate its batch marker.
+        self.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.0.clear_poison();
+        poison.into_inner()
+    }
+
     pub(super) fn get(&self, target: RenderTarget) -> Option<Arc<T>> {
         self.0
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(|error| self.recover(error))
             .get(&target)
             .cloned()
     }
@@ -37,7 +46,7 @@ impl<T> PresentedTargets<T> {
         let mut candidates: Vec<_> = if prune {
             self.0
                 .read()
-                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap_or_else(|error| self.recover(error))
                 .iter()
                 .filter(|(key, _)| **key != target)
                 .map(|(&key, value)| (key, Arc::clone(value)))
@@ -49,7 +58,7 @@ impl<T> PresentedTargets<T> {
         let mut removed = Vec::with_capacity(candidates.len() + 1);
         let value = value.map(Arc::new);
         {
-            let mut map = self.0.write().unwrap_or_else(PoisonError::into_inner);
+            let mut map = self.0.write().unwrap_or_else(|error| self.recover(error));
             for (key, stale) in &candidates {
                 // A callback may have already replaced this target.
                 if map
@@ -69,11 +78,25 @@ impl<T> PresentedTargets<T> {
         &self,
         target: RenderTarget,
         stamp: Option<RenderPresentationStamp>,
-        stamp_of: fn(&T) -> RenderPresentationStamp,
+        stamp_of: impl FnOnce(&T) -> RenderPresentationStamp,
     ) {
+        let candidate = if let Some(stamp) = stamp {
+            let Some(value) = self.get(target) else {
+                return;
+            };
+            if stamp_of(&value) != stamp {
+                return;
+            }
+            Some(value)
+        } else {
+            None
+        };
         let removed = {
-            let mut map = self.0.write().unwrap_or_else(PoisonError::into_inner);
-            if stamp.is_some_and(|stamp| map.get(&target).is_none_or(|v| stamp_of(v) != stamp)) {
+            let mut map = self.0.write().unwrap_or_else(|error| self.recover(error));
+            if candidate
+                .as_ref()
+                .is_some_and(|value| map.get(&target).is_none_or(|v| !Arc::ptr_eq(v, value)))
+            {
                 return;
             }
             map.remove(&target)
@@ -81,7 +104,8 @@ impl<T> PresentedTargets<T> {
         drop(removed);
     }
     pub(super) fn clear(&self) {
-        let removed = std::mem::take(&mut *self.0.write().unwrap_or_else(PoisonError::into_inner));
+        let removed =
+            std::mem::take(&mut *self.0.write().unwrap_or_else(|error| self.recover(error)));
         drop(removed);
     }
 }
@@ -102,6 +126,7 @@ fn reentrant_publication_preserves_replacement_after_poison() {
         false
     });
     assert_eq!(*table.get(a).unwrap(), 3);
+    assert!(!table.0.is_poisoned());
     table.clear();
     assert!(table.get(b).is_none());
 }
@@ -130,4 +155,21 @@ fn batch_prunes_once_and_keeps_each_target() {
     });
     assert_eq!(count.get(), 255);
     assert!(keys.iter().all(|&k| table.get(k).is_none()));
+}
+
+#[test]
+fn stamp_lookup_can_replace_the_target_during_invalidation() {
+    let table = PresentedTargets::default();
+    let key = RenderTarget::Image(crate::RenderImage2d::allocate_handle().unwrap());
+    let stamp = RenderPresentationStamp {
+        source_generation: crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    table.publish(None, key, Some(1), |_| true);
+    table.invalidate(key, Some(stamp), |_| {
+        table.publish(None, key, Some(2), |_| true);
+        stamp
+    });
+    assert_eq!(*table.get(key).unwrap(), 2);
 }

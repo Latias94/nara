@@ -31,13 +31,14 @@ impl Default for VideoLimits {
     }
 }
 pub struct VideoPlayer<D: VideoDecoder> {
-    decoder: D,
     config: Option<VideoStreamConfig>,
     limits: VideoLimits,
     state: VideoState,
     generation: StreamGeneration,
     packets: VecDeque<(EncodedVideoPacket, bool)>,
+    // Field order also releases queued leases before the decoder on implicit drop.
     frames: VecDeque<DecodedVideoFrame<D::Lease>>,
+    decoder: D,
     capacity: usize,
     playing: bool,
     eos: bool,
@@ -119,7 +120,11 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         }
         Ok(())
     }
-    fn flush(&mut self) -> Result<(), VideoError> {
+    fn retire_queues(&mut self) {
+        if self.capacity != 0 {
+            self.decoder.set_output_credit(0);
+            self.capacity = 0;
+        }
         self.frames.clear();
         self.packets.clear();
         self.eos = false;
@@ -128,14 +133,23 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         self.recovering = false;
         self.input_blocked = false;
         self.stalled_polls = 0;
+    }
+    fn flush(&mut self) -> Result<(), VideoError> {
+        self.retire_queues();
         self.generation = self.generation.next()?;
         self.decoder.reset(self.generation)
     }
     fn fail(&mut self, e: VideoError) -> VideoError {
+        if self.state == VideoState::Failed {
+            return e;
+        }
         self.state = VideoState::Failed;
-        self.frames.clear();
-        self.packets.clear();
+        // Invalidate outstanding callbacks even when the decoder itself failed.
+        self.retire_queues();
+        self.generation = self.generation.next().unwrap_or(self.generation);
         let _ = self.decoder.reset(self.generation);
+        self.preroll = None;
+        self.playing = false;
         self.poster = true;
         e
     }
@@ -156,16 +170,13 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             .iter()
             .map(|(w, h)| w * h)
             .sum();
-        self.capacity = self
+        let capacity = self
             .limits
             .max_decoded_frames
             .min(self.pressure.unwrap_or(usize::MAX))
             .min(caps.max_frames)
             .min(self.limits.decoded_bytes / bytes);
-        if self.capacity == 0
-            || self.limits.max_encoded_packets == 0
-            || self.limits.encoded_bytes == 0
-        {
+        if capacity == 0 || self.limits.max_encoded_packets == 0 || self.limits.encoded_bytes == 0 {
             return Err(VideoError::Budget);
         }
         let required = self.decoder.minimum_input_window();
@@ -173,11 +184,12 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             return Err(VideoError::InsufficientInputWindow { required });
         }
         let required = self.decoder.minimum_output_window();
-        if self.capacity < required {
+        if capacity < required {
             return Err(VideoError::InsufficientOutputWindow { required });
         }
         self.decoder.configure(cfg)?;
-        self.decoder.set_output_credit(self.capacity);
+        self.capacity = capacity;
+        self.decoder.set_output_credit(capacity);
         Ok(())
     }
     pub fn open(&mut self, cfg: VideoStreamConfig) -> Result<StreamGeneration, VideoError> {
@@ -202,6 +214,9 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         if self.state != VideoState::Closed {
             self.flush().map_err(|e| self.fail(e))?;
             self.config = None;
+            self.preroll = None;
+            self.poster = false;
+            self.playing = false;
             self.state = VideoState::Closed;
         }
         Ok(())
@@ -340,10 +355,10 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             self.decoder
                 .set_output_credit(self.capacity - self.frames.len());
             if let Some(f) = self.decoder.poll_frame()? {
-                progress = true;
                 if f.stream_generation != self.generation {
                     continue;
                 }
+                progress = true;
                 let c = self.config.as_ref().unwrap();
                 if f.pixel_format != c.format || f.coded_size != c.coded_size {
                     return Err(VideoError::InvalidFrame);

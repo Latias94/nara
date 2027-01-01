@@ -65,6 +65,30 @@ fn normal_map_presence_updates_a_resident_tile_basis() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+fn recovery_between_visual_sync_and_capture_rejects_cached_and_cold_geometry() {
+    let wall = crate::tilemap::TileCell::new(TileIndex(0));
+    let coord = TileCoord::new(0, 0);
+    let map = Tilemap::new(Vec2::ONE).with_cell(coord, wall);
+    let mut cache = TileChunkCache::default();
+    let capture = |cache: &mut TileChunkCache| {
+        cache.capture(Entity::PLACEHOLDER, &map, Affine2::IDENTITY, None, false)
+    };
+    let original = capture(&mut cache);
+    assert_eq!(original.cell_count, 1);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = map.mutation_log().snapshot();
+            panic!("interrupted after visual sync");
+        }))
+        .is_err()
+    );
+    assert!(capture(&mut cache).entries.is_empty());
+    assert!(cache.maps.is_empty());
+    assert!(capture(&mut TileChunkCache::default()).entries.is_empty());
+}
+
+#[test]
 fn breaking_a_wall_preserves_distant_geometry_and_opens_the_shadow_contour() {
     use crate::lighting::{PointLight2d, TilemapOccluder2d, capture_lighting_2d};
     use crate::tilemap::{TileCell, TileDefinition, TileRect};

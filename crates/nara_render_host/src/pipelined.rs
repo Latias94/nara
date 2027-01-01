@@ -37,22 +37,50 @@ pub(crate) fn publish_dispatch(world: &mut nara_ecs::World) {
         .threading_status = active_status();
 }
 
-type Task<T> = Box<dyn FnOnce() -> T + Send>;
-struct SingleFlight<T> {
-    sender: Option<SyncSender<Task<T>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flight {
+    Idle,
+    Pending,
+    Disconnected,
+}
+
+struct SingleFlight<J, T> {
+    sender: Option<SyncSender<J>>,
     replies: Receiver<T>,
     thread: Option<JoinHandle<()>>,
-    pending: bool,
+    state: Flight,
 }
-impl<T: Send + 'static> SingleFlight<T> {
-    fn new() -> Result<Self, WgpuRenderError> {
-        let (sender, jobs) = mpsc::sync_channel::<Task<T>>(1);
+impl<J, T> SingleFlight<J, T> {
+    fn join(&mut self) -> Result<(), WgpuRenderError> {
+        drop(self.sender.take());
+        // The one-slot channel always has room for the only outstanding reply.
+        if let Some(thread) = self.thread.take() {
+            thread
+                .join()
+                .map_err(|_| WgpuRenderError::DeviceUnavailable)?;
+        }
+        Ok(())
+    }
+}
+impl<J, T> Drop for SingleFlight<J, T> {
+    fn drop(&mut self) {
+        // Join before discarding the final reply on the host. Both a panic
+        // payload and a returned pass can have user-defined destructors.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = self.join();
+            drop(self.replies.try_recv());
+        }));
+    }
+}
+impl<J: Send + 'static, T: Send + 'static> SingleFlight<J, T> {
+    fn new(run: fn(J) -> T) -> Result<Self, WgpuRenderError> {
+        let (sender, jobs) = mpsc::sync_channel::<J>(1);
         let (completed, replies) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("nara-render-thread".into())
             .spawn(move || {
-                while let Ok(run) = jobs.recv() {
-                    if completed.send(run()).is_err() {
+                while let Ok(job) = jobs.recv() {
+                    if completed.send(run(job)).is_err() {
                         break;
                     }
                 }
@@ -62,48 +90,40 @@ impl<T: Send + 'static> SingleFlight<T> {
             sender: Some(sender),
             replies,
             thread: Some(thread),
-            pending: false,
+            state: Flight::Idle,
         })
     }
-    fn submit(&mut self, job: Task<T>) -> Result<Option<T>, WgpuRenderError> {
-        let prior = self.drain()?;
-        self.sender
-            .as_ref()
-            .ok_or(WgpuRenderError::DeviceUnavailable)?
-            .send(job)
-            .map_err(|_| WgpuRenderError::DeviceUnavailable)?;
-        self.pending = true;
-        Ok(prior)
+    fn send(&mut self, job: J) -> Result<(), J> {
+        debug_assert!(self.state == Flight::Idle);
+        if let Err(mpsc::SendError(job)) = self.sender.as_ref().expect("live worker").send(job) {
+            self.state = Flight::Disconnected;
+            return Err(job);
+        }
+        self.state = Flight::Pending;
+        Ok(())
     }
     fn drain(&mut self) -> Result<Option<T>, WgpuRenderError> {
-        if !std::mem::take(&mut self.pending) {
-            return Ok(None);
-        }
-        match self.replies.recv() {
-            Ok(reply) => Ok(Some(reply)),
-            Err(_) => {
-                self.join();
-                Err(WgpuRenderError::DeviceUnavailable)
-            }
-        }
-    }
-}
-impl<T> SingleFlight<T> {
-    fn stop(&mut self) -> thread::Result<()> {
-        self.sender.take();
-        self.thread.take().map_or(Ok(()), JoinHandle::join)
-    }
-    fn join(&mut self) {
-        if let Err(payload) = self.stop()
-            && !thread::panicking()
-        {
-            std::panic::resume_unwind(payload);
+        match self.state {
+            Flight::Idle => Ok(None),
+            Flight::Disconnected => Err(WgpuRenderError::DeviceUnavailable),
+            Flight::Pending => match self.replies.recv() {
+                Ok(reply) => {
+                    self.state = Flight::Idle;
+                    Ok(Some(reply))
+                }
+                Err(_) => {
+                    // Losing the renderer is terminal. A later flush must not
+                    // report success and expose the vacant handoff renderer.
+                    self.state = Flight::Disconnected;
+                    Err(WgpuRenderError::DeviceUnavailable)
+                }
+            },
         }
     }
-}
-impl<T> Drop for SingleFlight<T> {
-    fn drop(&mut self) {
-        self.join()
+
+    fn shutdown(mut self) -> Result<Option<T>, WgpuRenderError> {
+        self.join()?;
+        self.drain()
     }
 }
 
@@ -130,23 +150,46 @@ impl<T> Reply<T> {
     }
 }
 
+type Present<T> =
+    Box<dyn FnOnce(&Renderer, &Result<RenderFrameOutput, WgpuRenderError>) -> T + Send>;
+
+// Keep the renderer recoverable from SendError, outside the callback.
+struct Task<T> {
+    renderer: ThreadRenderer,
+    job: PipelinedRenderJob,
+    present: Present<T>,
+}
+impl<T> Task<T> {
+    fn run(self) -> Reply<T> {
+        let mut renderer = self.renderer.unpack();
+        let output = renderer.execute_extracted_frame(self.job);
+        let presentation = (self.present)(&renderer, &output);
+        Reply {
+            renderer: Box::new(renderer.into_thread_renderer()),
+            output,
+            presentation,
+        }
+    }
+}
+
+/// Dropping this worker joins the render thread and discards its final reply.
 pub struct PipelinedRenderWorker<T = ()> {
-    slot: SingleFlight<Reply<T>>,
+    slot: SingleFlight<Box<Task<T>>, Reply<T>>,
 }
 impl<T: Send + 'static> PipelinedRenderWorker<T> {
     pub fn new() -> Result<Self, WgpuRenderError> {
         Ok(Self {
-            slot: SingleFlight::new()?,
+            slot: SingleFlight::new(|task: Box<Task<T>>| task.run())?,
         })
     }
     pub fn in_flight_depth(&self) -> u32 {
-        u32::from(self.slot.pending)
+        u32::from(self.slot.state == Flight::Pending)
     }
     pub fn worker_thread_id(&self) -> ThreadId {
         self.slot
             .thread
             .as_ref()
-            .expect("worker terminated")
+            .expect("live worker")
             .thread()
             .id()
     }
@@ -156,17 +199,10 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
     ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
         Ok(self.slot.drain()?.map(Reply::unpack))
     }
-    /// One outstanding job and a one-slot reply channel guarantee that the
-    /// worker can exit before we receive its final reply. A panic during teardown
-    /// must not unwind past the owner's remaining surface releases.
-    #[cfg(feature = "winit")]
-    pub(crate) fn shutdown(
-        mut self,
-    ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
-        self.slot
-            .stop()
-            .map_err(|_| WgpuRenderError::DeviceUnavailable)?;
-        self.flush_and_sync()
+    /// Close the queue, join the thread and reclaim its final reply. A worker
+    /// panic returns [WgpuRenderError::DeviceUnavailable].
+    pub fn shutdown(self) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
+        Ok(self.slot.shutdown()?.map(Reply::unpack))
     }
 
     pub(crate) fn submit_with_present(
@@ -177,25 +213,44 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
         + Send
         + 'static,
     ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
-        // Execute validation inside the ownership transfer so every failure returns the renderer.
-        let renderer = Box::new(renderer.into_thread_renderer());
-        self.slot
-            .submit(Box::new(move || {
-                let mut renderer = renderer.unpack();
-                let output = renderer.execute_extracted_frame(job);
-                let presentation = present(&renderer, &output);
-                Reply {
-                    renderer: Box::new(renderer.into_thread_renderer()),
-                    output,
-                    presentation,
-                }
-            }))
-            .map(|prior| prior.map(Reply::unpack))
+        let prior = match self.slot.drain() {
+            Ok(prior) => prior,
+            Err(error) => return Ok(Some(rejected(renderer, present, error))),
+        };
+        let task = Box::new(Task {
+            renderer: renderer.into_thread_renderer(),
+            job,
+            present: Box::new(present),
+        });
+        if let Err(task) = self.slot.send(task) {
+            return Ok(Some(rejected(
+                task.renderer.unpack(),
+                task.present,
+                WgpuRenderError::DeviceUnavailable,
+            )));
+        }
+        Ok(prior.map(Reply::unpack))
+    }
+}
+
+fn rejected<T>(
+    mut renderer: Renderer,
+    present: impl FnOnce(&Renderer, &Result<RenderFrameOutput, WgpuRenderError>) -> T,
+    error: WgpuRenderError,
+) -> CompletedPipelinedFrame<T> {
+    renderer.cancel_extraction();
+    let output = Err(error);
+    let presentation = present(&renderer, &output);
+    CompletedPipelinedFrame {
+        renderer,
+        output,
+        presentation,
     }
 }
 impl PipelinedRenderWorker {
-    /// Invalid jobs are returned immediately as a failed completion. A foreign
-    /// extraction can be rolled back explicitly on its owner with cancel_extraction.
+    /// Invalid jobs and disconnected submissions return the unexecuted renderer
+    /// immediately in a failed completion. Use cancel_extraction on the owner
+    /// to roll back a foreign extraction.
     pub fn submit_extracted(
         &mut self,
         mut renderer: Renderer,
@@ -217,25 +272,18 @@ impl PipelinedRenderWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn invalid_job_returns_renderer_and_preserves_thread_affine_pass() {
-        use nara_render_core::{
-            gpu::{GpuContext, RenderPass, RenderPassContext},
-            graph::PassId,
-            *,
-        };
-        struct Local;
-        impl RenderPass for Local {
-            fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-                Ok(())
-            }
-        }
+    use nara_render_core::{
+        gpu::{GpuContext, RenderPass, RenderPassContext},
+        graph::PassId,
+        *,
+    };
+
+    fn fixture() -> (GpuContext, nara_ecs::World, RenderFrame) {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::NOOP;
         desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
         desc.backend_options.noop.features = Some(wgpu::Features::empty());
         let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
-        let mut worker = PipelinedRenderWorker::new().unwrap();
         let mut world = nara_ecs::World::new();
         world.insert_resource(nara_render_settings::RenderThreadingConfig {
             mode: nara_render_settings::RenderThreadingMode::Pipelined,
@@ -254,6 +302,19 @@ mod tests {
             .unwrap(),
         );
         let frame = builder.build().unwrap();
+        (gpu, world, frame)
+    }
+
+    #[test]
+    fn invalid_job_returns_renderer_and_preserves_thread_affine_pass() {
+        struct Local;
+        impl RenderPass for Local {
+            fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+                Ok(())
+            }
+        }
+        let (gpu, world, frame) = fixture();
+        let mut worker = PipelinedRenderWorker::new().unwrap();
         for foreign in [true, false] {
             let mut owner = Renderer::new(gpu.clone());
             let job = owner.extract_pipelined_frame(&world, &frame, &[]).unwrap();
@@ -292,61 +353,151 @@ mod tests {
     }
     #[test]
     fn capacity_one_overlaps_simulation_and_drains_in_order() {
-        let mut worker = SingleFlight::new().unwrap();
-        let main = thread::current().id();
+        let (gpu, world, frame) = fixture();
+        let mut worker = PipelinedRenderWorker::new().unwrap();
+        let mut a = Renderer::new(gpu.clone());
+        let mut b = Renderer::new(gpu);
+        let first = a.extract_pipelined_frame(&world, &frame, &[]).unwrap();
+        let second = b.extract_pipelined_frame(&world, &frame, &[]).unwrap();
         let (started, ready) = mpsc::channel();
         let (release, wait) = mpsc::channel();
-        assert_eq!(
+        assert!(
             worker
-                .submit(Box::new(move || {
+                .submit_with_present(a, first, move |_, _| {
                     assert_eq!(thread::current().name(), Some("nara-render-thread"));
                     started.send(thread::current().id()).unwrap();
                     wait.recv().unwrap()
-                }))
-                .unwrap(),
-            None
+                })
+                .unwrap()
+                .is_none()
         );
-        assert_ne!(main, ready.recv().unwrap());
-        assert!(worker.pending);
+        assert_eq!(worker.worker_thread_id(), ready.recv().unwrap());
+        assert_eq!(worker.in_flight_depth(), 1);
         let simulated = (1..=100).sum::<u32>();
-        thread::scope(|scope| {
-            let (enter, entered) = mpsc::sync_channel(0);
-            let worker = &mut worker;
-            let next = scope.spawn(move || {
-                enter.send(()).unwrap();
-                worker.submit(Box::new(|| 2)).unwrap()
-            });
-            entered.recv().unwrap();
-            assert!(!next.is_finished());
-            release.send(simulated).unwrap();
-            assert_eq!(next.join().unwrap(), Some(5050));
-        });
-        assert!(worker.pending);
-        assert_eq!(worker.drain().unwrap(), Some(2));
-        assert!(!worker.pending);
-        assert_eq!(worker.drain().unwrap(), None);
-    }
-    #[test]
-    fn drop_joins_and_forwards_worker_panics_once() {
-        let (done, received) = mpsc::channel();
-        let mut worker = SingleFlight::new().unwrap();
-        worker
-            .submit(Box::new(move || done.send(()).unwrap()))
+        release.send(simulated).unwrap();
+        let prior = worker
+            .submit_with_present(b, second, |_, _| 2)
+            .unwrap()
             .unwrap();
-        drop(worker);
-        assert_eq!(received.try_recv(), Ok(()));
+        assert_eq!(prior.presentation, 5050);
+        assert_eq!(worker.in_flight_depth(), 1);
+        assert_eq!(worker.shutdown().unwrap().unwrap().presentation, 2);
+    }
+
+    fn panicking_worker() -> PipelinedRenderWorker {
+        let (gpu, world, frame) = fixture();
+        let mut worker = PipelinedRenderWorker::new().unwrap();
+        let mut renderer = Renderer::new(gpu);
+        let job = renderer
+            .extract_pipelined_frame(&world, &frame, &[])
+            .unwrap();
+        assert!(
+            worker
+                .submit_with_present(renderer, job, |_, _| panic!("render failed"))
+                .unwrap()
+                .is_none()
+        );
+        worker
+    }
+
+    #[test]
+    fn submission_after_panic_returns_the_unexecuted_renderer_and_passes() {
+        assert_rejected_renderer(panicking_worker());
+    }
+
+    #[test]
+    fn send_failure_returns_the_unexecuted_renderer_and_passes() {
+        let mut worker = PipelinedRenderWorker::new().unwrap();
+        // Disconnect the input while the slot is still idle, after a successful drain.
+        let (sender, jobs) = mpsc::sync_channel(1);
+        drop(jobs);
+        worker.slot.sender = Some(sender);
+        assert_rejected_renderer(worker);
+    }
+
+    fn assert_rejected_renderer(mut worker: PipelinedRenderWorker) {
+        struct Overlay;
+        impl RenderPass for Overlay {
+            fn pipelined_transfer(
+                &self,
+            ) -> Option<nara_render_core::gpu::post_process::RenderPassTransfer> {
+                Some(|pass| {
+                    let pass: Box<dyn std::any::Any> = pass;
+                    pass.downcast::<Self>().unwrap()
+                })
+            }
+            fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+                panic!("rejected job must never run")
+            }
+        }
+        let (gpu, world, frame) = fixture();
+        let epoch = gpu.epoch();
+        let mut b = Renderer::new(gpu);
+        #[cfg(feature = "gpu-resource-stats")]
+        let identity = b.telemetry_owner();
+        b.passes_mut()
+            .register_overlay(PassId("B"), Overlay)
+            .unwrap();
+        // Exercise both the initial failure and the terminal disconnected state.
+        for _ in 0..2 {
+            let job = b.extract_pipelined_frame(&world, &frame, &[]).unwrap();
+            let reply = worker.submit_extracted(b, job).unwrap().unwrap();
+            assert!(matches!(
+                reply.output,
+                Err(WgpuRenderError::DeviceUnavailable)
+            ));
+            b = reply.renderer;
+            assert_eq!(b.context().epoch(), epoch);
+            #[cfg(feature = "gpu-resource-stats")]
+            assert_eq!(b.telemetry_owner(), identity);
+            assert!(b.passes().overlay_ids().eq([PassId("B")]));
+        }
+        assert_eq!(worker.in_flight_depth(), 0);
+        assert!(matches!(
+            worker.flush_and_sync(),
+            Err(WgpuRenderError::DeviceUnavailable)
+        ));
+    }
+
+    #[test]
+    fn shutdown_reports_worker_failure_before_and_after_drain() {
         for drain in [true, false] {
-            let failure = std::panic::catch_unwind(|| {
-                let mut worker = SingleFlight::<()>::new().unwrap();
-                worker.submit(Box::new(|| panic!("render failed"))).unwrap();
-                if drain {
-                    worker.drain().unwrap();
+            let mut worker = panicking_worker();
+            if drain {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        worker.flush_and_sync(),
+                        Err(WgpuRenderError::DeviceUnavailable)
+                    ));
                 }
+                assert_eq!(worker.in_flight_depth(), 0);
+            }
+            assert!(matches!(
+                worker.shutdown(),
+                Err(WgpuRenderError::DeviceUnavailable)
+            ));
+        }
+    }
+
+    #[test]
+    fn dropping_a_panicked_worker_preserves_the_owners_unwind() {
+        for unwind in [false, true] {
+            let outcome = std::panic::catch_unwind(|| {
+                let worker = panicking_worker();
+                assert!(worker.slot.replies.recv().is_err());
+                if unwind {
+                    panic!("owner failed");
+                }
+                drop(worker);
             });
-            assert_eq!(
-                failure.unwrap_err().downcast_ref::<&str>(),
-                Some(&"render failed")
-            );
+            if unwind {
+                assert_eq!(
+                    outcome.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"owner failed")
+                );
+            } else {
+                outcome.unwrap();
+            }
         }
     }
 }

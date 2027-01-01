@@ -199,7 +199,7 @@ fn bounded_backlog_preserves_the_initial_one_shot_burst() {
 
 #[test]
 fn discarded_target_releases_a_paused_reset_for_the_next_target() {
-    use std::{cell::RefCell, rc::Rc};
+    use std::sync::{Arc, Mutex};
 
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
@@ -236,15 +236,16 @@ fn discarded_target_releases_a_paused_reset_for_the_next_target() {
     simulation.uniforms.clear();
     live.enqueue((time(2), 0), &settings, Some(Affine2::IDENTITY), 7);
     live.restart();
-    let playback = Rc::new(RefCell::new(live));
+    let playback = Arc::new(Mutex::new(live));
     let reset = playback
-        .borrow()
+        .lock()
+        .unwrap()
         .plan(None, 0, &mut simulation.uniforms)
         .unwrap();
     assert!(reset.reset);
     assert!(simulation.uniforms.is_empty());
     simulation.target = Some(pick_key(first));
-    simulation.advanced.push((Rc::clone(&playback), reset));
+    simulation.advanced.push((Arc::clone(&playback), reset));
 
     simulation.discard_target(sibling);
     assert_eq!(simulation.target, Some(pick_key(first)));
@@ -253,14 +254,15 @@ fn discarded_target_releases_a_paused_reset_for_the_next_target() {
     assert!(simulation.advanced.is_empty());
 
     let retry = playback
-        .borrow()
+        .lock()
+        .unwrap()
         .plan(None, 0, &mut simulation.uniforms)
         .unwrap();
     assert!(retry.reset);
     simulation.target = Some(pick_key(sibling));
-    simulation.advanced.push((Rc::clone(&playback), retry));
+    simulation.advanced.push((Arc::clone(&playback), retry));
     simulation.finish(true);
-    let mut playback = playback.borrow_mut();
+    let mut playback = playback.lock().unwrap();
     assert!(
         playback
             .plan(Some(2), 0, &mut simulation.uniforms)
@@ -364,4 +366,162 @@ fn particle_limits_reject_missing_capabilities_before_gpu_creation() {
     limits.max_storage_buffer_binding_size += 1;
     limits.max_compute_workgroups_per_dimension = 1;
     assert!(check(true, flags, &limits).is_err());
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn poisoned_playback_retires_buffers_and_ignores_a_late_commit() {
+    use super::super::{Job, Resident, SimulationFrame, WgpuRenderError};
+    let mut resident = Resident {
+        ready: Some(Job::Ready(Err(WgpuRenderError::GpuBoundaryBusy))),
+        ..Default::default()
+    };
+    let old = resident.playback.clone();
+    let mut frame = SimulationFrame::default();
+    let recorded = {
+        let mut live = old.lock().unwrap();
+        live.restart();
+        live.plan(None, 0, &mut frame.uniforms).unwrap()
+    };
+    frame.advanced.push((old.clone(), recorded));
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _guard = old.lock().unwrap();
+            panic!("interrupted playback");
+        })
+        .is_err()
+    );
+    resident.recover_playback();
+    assert!(resident.ready.is_none());
+    assert!(!std::sync::Arc::ptr_eq(&old, &resident.playback));
+    resident.playback.lock().unwrap().restart();
+    frame.finish(true);
+    assert!(frame.advanced.is_empty());
+    assert!(
+        resident
+            .playback
+            .lock()
+            .unwrap()
+            .plan(None, 0, &mut frame.uniforms)
+            .unwrap()
+            .reset
+    );
+}
+
+#[cfg(all(not(target_family = "wasm"), panic = "unwind"))]
+impl super::super::ParticleDevice {
+    pub(in crate::gpu::sprite_tile) fn verify_capture_retirement(
+        &mut self,
+        runtime: &mut nara_app::RuntimeInstance,
+        gpu: &nara_render_core::gpu::GpuContext,
+        entity: nara_ecs::Entity,
+    ) {
+        use super::super::SimulationFrame;
+        use std::{
+            panic::{AssertUnwindSafe, catch_unwind},
+            sync::Arc,
+        };
+        enum Invalidation {
+            Playback,
+            Device,
+            Removal,
+        }
+        let capture = |device: &Self, runtime: &mut nara_app::RuntimeInstance| {
+            for _ in 0..64 {
+                runtime
+                    .drive(nara_app::FixedTime::DEFAULT_TIMESTEP)
+                    .unwrap();
+                let state = device.prepared().unwrap();
+                assert!(
+                    state.error.is_none() && state.skip.is_none(),
+                    "{:?} {:?}",
+                    state.error,
+                    state.skip
+                );
+                if let Some(emitter) = state.emitters.iter().find(|e| e.entity == entity) {
+                    return emitter.clone();
+                }
+                gpu.device().poll(wgpu::PollType::Poll).unwrap();
+            }
+            panic!("particle GPU preparation did not finish");
+        };
+        self.attach(runtime.world(), gpu);
+        for invalidation in [
+            Invalidation::Playback,
+            Invalidation::Device,
+            Invalidation::Removal,
+        ] {
+            let old = capture(self, runtime);
+            let buffers = Arc::downgrade(&old.gpu);
+            let timeline = Arc::downgrade(&old.playback);
+            let mut frame = SimulationFrame::default();
+            let recorded = {
+                let mut playback = old.playback.lock().unwrap();
+                playback.restart();
+                playback
+                    .plan(None, old.origin, &mut frame.uniforms)
+                    .unwrap()
+            };
+            frame.advanced.push((old.playback.clone(), recorded));
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
+            old.gpu.record_reset(&mut encoder);
+            match invalidation {
+                Invalidation::Playback => assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = old.playback.lock().unwrap();
+                        panic!("interrupted playback");
+                    }))
+                    .is_err()
+                ),
+                Invalidation::Device => {
+                    assert!(
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let _guard = self.prepared().unwrap();
+                            panic!("interrupted device");
+                        }))
+                        .is_err()
+                    );
+                    assert!(self.prepared().is_none());
+                }
+                Invalidation::Removal => {
+                    let removed = runtime
+                        .with_driver_scope(|scope| {
+                            scope.with_world_mut(|world| {
+                                world.entity_mut(entity).remove::<GpuParticleEmitter2d>();
+                            })
+                        })
+                        .unwrap();
+                    assert!(removed.post_operation_fault.is_none());
+                    runtime.drive(Duration::ZERO).unwrap();
+                    assert!(!self.prepared().unwrap().residents.contains_key(&entity));
+                    let added = runtime
+                        .with_driver_scope(|scope| {
+                            scope.with_world_mut(|world| {
+                                world.entity_mut(entity).insert(old.settings.clone());
+                            })
+                        })
+                        .unwrap();
+                    assert!(added.post_operation_fault.is_none());
+                }
+            }
+            self.attach(runtime.world(), gpu);
+            let fresh = capture(self, runtime);
+            assert!(!Arc::ptr_eq(&fresh.gpu, &buffers.upgrade().unwrap()));
+            assert!(!Arc::ptr_eq(&fresh.playback, &timeline.upgrade().unwrap()));
+            fresh.playback.lock().unwrap().restart();
+            drop(old);
+            assert!(timeline.upgrade().is_some());
+            let submission = gpu.queue().submit([encoder.finish()]);
+            frame.finish(true);
+            gpu.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(10)),
+                })
+                .unwrap();
+            assert!(fresh.playback.lock().unwrap().pending_reset);
+            assert!(buffers.upgrade().is_none());
+            assert!(timeline.upgrade().is_none());
+        }
+    }
 }

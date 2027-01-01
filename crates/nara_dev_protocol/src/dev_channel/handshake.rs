@@ -66,37 +66,39 @@ fn advance(
     let host_proof: &[u8; PROOF_BYTES] = token[PROOF_BYTES..]
         .try_into()
         .expect("token suffix matches proof length");
-    match peer.read() {
-        Ok(true) if matches_proof(&peer.bytes, client_proof) => {
-            peer.stream.set_nonblocking(false).ok()?;
-            send_proof(&mut peer.stream, host_proof).ok()?;
-            Some(peer.stream)
-        }
-        Ok(false) => {
-            if pending.len() == PENDING_CAPACITY {
-                let evict_index = pending
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, existing)| {
-                        existing.received < peer.received
-                            || (existing.received == 0 && peer.received == 0)
-                    })
-                    .min_by_key(|(_, existing)| existing.received)
-                    .map(|(index, _)| index);
-                let index = evict_index?;
-                pending.remove(index);
-            }
-            pending.push_back(peer);
-            None
-        }
-        _ => None,
+    if Instant::now() >= peer.deadline {
+        return None;
     }
+    if peer.read().ok()? {
+        if !matches_proof(&peer.bytes, client_proof) {
+            return None;
+        }
+        if advance_reply(&mut peer.stream, host_proof, &mut peer.sent).ok()? {
+            peer.stream.set_nonblocking(false).ok()?;
+            return Some(peer.stream);
+        }
+    }
+    if pending.len() == PENDING_CAPACITY {
+        let evict_index = pending
+            .iter()
+            .enumerate()
+            .filter(|(_, existing)| {
+                existing.received < peer.received || (existing.received == 0 && peer.received == 0)
+            })
+            .min_by_key(|(_, existing)| existing.received)
+            .map(|(index, _)| index);
+        let index = evict_index?;
+        pending.remove(index);
+    }
+    pending.push_back(peer);
+    None
 }
 
 struct PendingProof {
     stream: TcpStream,
     deadline: Instant,
-    bytes: [u8; HANDSHAKE_BYTES],
+    bytes: ZeroizingArray<HANDSHAKE_BYTES>,
+    sent: usize,
     received: usize,
 }
 
@@ -105,7 +107,8 @@ impl PendingProof {
         Self {
             stream,
             deadline: Instant::now() + AUTH_TIMEOUT,
-            bytes: [0; HANDSHAKE_BYTES],
+            bytes: ZeroizingArray::new([0; HANDSHAKE_BYTES]),
+            sent: 0,
             received: 0,
         }
     }
@@ -125,7 +128,7 @@ impl PendingProof {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
                 Err(error) => return Err(error),
             }
         }
@@ -175,12 +178,41 @@ pub(super) fn authenticate_host(
     Ok(())
 }
 
-fn send_proof(stream: &mut TcpStream, proof: &[u8; PROOF_BYTES]) -> io::Result<()> {
+fn proof_bytes(proof: &[u8; PROOF_BYTES]) -> ZeroizingArray<HANDSHAKE_BYTES> {
     let mut bytes = ZeroizingArray::new([0; HANDSHAKE_BYTES]);
     bytes[..MAGIC.len()].copy_from_slice(MAGIC);
     bytes[MAGIC.len()..].copy_from_slice(proof);
+    bytes
+}
+
+// Keep the accept loop nonblocking through partial writes, under the original deadline.
+fn advance_reply(
+    output: &mut impl Write,
+    proof: &[u8; PROOF_BYTES],
+    sent: &mut usize,
+) -> io::Result<bool> {
+    let bytes = proof_bytes(proof);
+    match output.write(&bytes[*sent..]) {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Ok(n) => {
+            *sent += n;
+            Ok(*sent == HANDSHAKE_BYTES)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn send_proof(stream: &mut TcpStream, proof: &[u8; PROOF_BYTES]) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    stream.write_all(&*bytes)
+    stream.write_all(&*proof_bytes(proof))
 }
 
 fn matches_proof(handshake: &[u8; HANDSHAKE_BYTES], expected: &[u8; PROOF_BYTES]) -> bool {
@@ -209,4 +241,25 @@ pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> 
             | decode_hex_nibble(pair[1]).ok_or_else(invalid_token)?;
     }
     Ok(*token)
+}
+
+#[test]
+fn partial_host_reply_resumes_at_first_unwritten_byte() {
+    struct Blocked;
+    impl Write for Blocked {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let proof = [7; PROOF_BYTES];
+    let mut wire = [0; HANDSHAKE_BYTES];
+    let mut sent = 0;
+    assert!(!advance_reply(&mut &mut wire[..3], &proof, &mut sent).unwrap());
+    assert!(!advance_reply(&mut Blocked, &proof, &mut sent).unwrap());
+    assert_eq!(sent, 3);
+    assert!(advance_reply(&mut &mut wire[3..], &proof, &mut sent).unwrap());
+    assert!(matches_proof(&wire, &proof));
 }

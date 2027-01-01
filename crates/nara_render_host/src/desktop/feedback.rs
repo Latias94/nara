@@ -644,9 +644,15 @@ mod tests {
                 load: ViewLoadOp::Clear(nara_core::Color::BLACK),
             });
             world.insert_resource(views);
-            let frame = capture_desktop_frame(&world, runtime.generation(), 1, [&window], None)
-                .unwrap()
-                .unwrap();
+            let frame = crate::desktop::draw::capture_desktop_frame(
+                &world,
+                runtime.generation(),
+                1,
+                [&window],
+                None,
+            )
+            .unwrap()
+            .unwrap();
             let packet = frame.packet(RenderTarget::Window(window.id)).unwrap();
             let mut feedback = Feedback::default();
             feedback.extract(&mut world, &frame, true);

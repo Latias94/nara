@@ -828,6 +828,42 @@ fn directional_budget_keeps_peak_radiance_then_lowest_entity_ids() {
 }
 
 #[test]
+fn directional_budget_is_independent_of_spawn_and_insertion_order() {
+    let count = MAX_DIRECTIONAL_LIGHTS_2D + 5;
+    let capture = |reverse: bool| {
+        let mut world = World::new();
+        for i in 1..=count {
+            let strength = if reverse { count + 1 - i } else { i } as f32;
+            let sun = DirectionalLight2d::default().with_intensity(strength);
+            if reverse {
+                world.spawn_empty().insert(sun);
+            } else {
+                world.spawn(sun);
+            }
+        }
+        world.spawn(
+            DirectionalLight2d::default()
+                .with_intensity(100.)
+                .with_render_layers(RenderLayers::layer(2)),
+        );
+        spatial_schedule(&mut world).run(&mut world);
+        let snapshot = capture_lighting_2d(&world).unwrap();
+        let stats = snapshot.stats().directional_lights;
+        assert_eq!(stats.submitted, count);
+        assert_eq!(stats.applied, MAX_DIRECTIONAL_LIGHTS_2D);
+        assert_eq!(stats.dropped(), 5);
+        snapshot.directional_lights().to_vec()
+    };
+    let selected = capture(false);
+    assert_eq!(selected, capture(true));
+    assert!(
+        selected
+            .windows(2)
+            .all(|pair| pair[0].radiance.x > pair[1].radiance.x)
+    );
+}
+
+#[test]
 fn empty_light_layers_skip_occluder_extraction() {
     let mut world = World::new();
     world.spawn((

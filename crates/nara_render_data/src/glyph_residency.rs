@@ -169,6 +169,13 @@ struct Page {
     invalid: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PageCharge {
+    bytes: u64,
+    lane: usize,
+    dynamic: bool,
+}
+
 /// Tracks immutable, single-instance pages in the owner's backing store.
 /// Registration counts one upload per page. The dynamic limit excludes cooked
 /// pages, but both contribute to resident bytes until their final lease retires.
@@ -189,7 +196,16 @@ impl GlyphResidencyCache {
     }
     /// Keep lookup, admission and pinning atomic with respect to GPU completions.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, GlyphPageStore> {
-        self.0.lock().expect("glyph residency lock poisoned")
+        loop {
+            let mut store = match self.0.lock() {
+                Ok(store) => return store,
+                Err(error) => error.into_inner(),
+            };
+            let retired = store.recover_poison();
+            self.0.clear_poison();
+            drop(store);
+            drop(retired);
+        }
     }
     pub fn same_store(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
@@ -232,7 +248,10 @@ pub struct GlyphPageStore {
     glyphs: BTreeMap<GlyphCacheKey, u64>,
     // Only unleased dynamic pages appear here.
     lru: BTreeSet<(u64, u64)>,
-    submissions: BTreeMap<GlyphSubmissionId, BTreeSet<u64>>,
+    // A single insert publishes the lease and all metadata needed for retirement.
+    submissions: BTreeMap<GlyphSubmissionId, BTreeMap<u64, PageCharge>>,
+    quarantined: BTreeMap<u64, usize>,
+    admission_blocked: bool,
 }
 
 impl GlyphPageStore {
@@ -248,7 +267,53 @@ impl GlyphPageStore {
             glyphs: Default::default(),
             lru: Default::default(),
             submissions: Default::default(),
+            quarantined: Default::default(),
+            admission_blocked: false,
         }
+    }
+    fn recover_poison(&mut self) -> Self {
+        let old = self.quarantine_submissions();
+        // Missing leases cannot be released by a known callback. Keep conservative
+        // byte bounds until device invalidation, even across repeated recovery.
+        if old.admission_blocked
+            || old.metrics.active_submissions > self.metrics.active_submissions
+            || old.metrics.pinned_bytes > self.metrics.pinned_bytes
+        {
+            self.admission_blocked = true;
+            self.metrics.pinned_bytes = self.metrics.pinned_bytes.max(old.metrics.pinned_bytes);
+            self.metrics.resident_bytes = self.metrics.pinned_bytes;
+            self.dynamic_bytes = self.dynamic_bytes.max(old.dynamic_bytes);
+        }
+        old
+    }
+    // Discard the entire index. Only submissions can prove that a page is still live.
+    fn quarantine_submissions(&mut self) -> Self {
+        let mut recovered = Self::new(self.budget);
+        recovered.limit = self.limit;
+        recovered.device_epoch = self.device_epoch;
+        recovered.clock = self.clock;
+        recovered.metrics = self.metrics.clone();
+        let m = &mut recovered.metrics;
+        m.generation = m.generation.wrapping_add(1);
+        m.active_submissions = self.submissions.len();
+        m.pinned_bytes = 0;
+        for lane in &mut m.lanes {
+            lane.resident_bytes = 0;
+        }
+        for (&id, charge) in self.submissions.values().flatten() {
+            let leases = recovered.quarantined.entry(id).or_default();
+            *leases += 1;
+            if *leases == 1 {
+                m.pinned_bytes += charge.bytes;
+                m.lanes[charge.lane].resident_bytes += charge.bytes;
+                if charge.dynamic {
+                    recovered.dynamic_bytes += charge.bytes;
+                }
+            }
+        }
+        m.resident_bytes = m.pinned_bytes;
+        recovered.submissions = std::mem::take(&mut self.submissions);
+        std::mem::replace(self, recovered)
     }
     pub fn metrics(&self) -> &GlyphResidencyMetrics {
         &self.metrics
@@ -319,7 +384,7 @@ impl GlyphPageStore {
         if bytes == 0 {
             return Err(Error::InvalidPage);
         }
-        if digest.is_none() && bytes > self.limit {
+        if digest.is_none() && (self.admission_blocked || bytes > self.limit) {
             return Err(Error::Budget);
         }
         first.lane.validate()?;
@@ -399,7 +464,15 @@ impl GlyphPageStore {
             .submissions
             .entry(submission_seq)
             .or_default()
-            .insert(page_id)
+            .insert(
+                page_id,
+                PageCharge {
+                    bytes: page.bytes,
+                    lane: page.keys.first().unwrap().lane.index(),
+                    dynamic: page.digest.is_none(),
+                },
+            )
+            .is_none()
         {
             self.lru.remove(&(page.last_use, page_id));
             if page.leases == 0 {
@@ -419,7 +492,20 @@ impl GlyphPageStore {
         if let Some(ids) = self.submissions.remove(&submission_seq) {
             self.metrics.retired_submissions += 1;
             self.metrics.active_submissions = self.submissions.len();
-            for id in ids {
+            for (id, charge) in ids {
+                if let Some(leases) = self.quarantined.get_mut(&id) {
+                    *leases -= 1;
+                    if *leases == 0 {
+                        self.quarantined.remove(&id);
+                        self.metrics.pinned_bytes -= charge.bytes;
+                        self.metrics.resident_bytes -= charge.bytes;
+                        self.metrics.lanes[charge.lane].resident_bytes -= charge.bytes;
+                        if charge.dynamic {
+                            self.dynamic_bytes -= charge.bytes;
+                        }
+                    }
+                    continue;
+                }
                 let p = self.pages.get_mut(&id).unwrap();
                 p.leases -= 1;
                 if p.leases == 0 {
@@ -475,6 +561,10 @@ impl GlyphPageStore {
         self.invalidate(None);
     }
     fn invalidate(&mut self, instance: Option<GlyphFontInstanceKey>) {
+        if instance.is_none() && self.admission_blocked {
+            self.quarantine_submissions();
+            return;
+        }
         self.metrics.generation += 1;
         let mut free = Vec::new();
         for (&id, p) in &mut self.pages {
@@ -524,6 +614,107 @@ mod tests {
     fn ticket(serial: u64) -> GlyphSubmissionId {
         GlyphSubmissionId { epoch: 1, serial }
     }
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn poison_quarantines_in_flight_pages_until_retirement() {
+        let cache = GlyphResidencyCache::new(100);
+        let glyph = key(1, PixelCrisp);
+        let page = cache.lock().insert_dynamic_page(&[glyph], 80).unwrap();
+        cache.pin_page_for_submission(page, ticket(1)).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut store = cache.lock();
+                store.pages.clear();
+                panic!("interrupted retirement");
+            })
+            .is_err()
+        );
+        let mut store = cache.lock();
+        assert!(!cache.0.is_poisoned());
+        assert_ne!(store.generation(), page.generation);
+        assert!(!store.validate(page));
+        assert!(store.reference(&glyph).is_none());
+        assert_eq!(store.metrics().active_submissions, 1);
+        assert_eq!(store.metrics().pinned_bytes, 80);
+        assert_eq!(store.dynamic_bytes, 80);
+        assert_eq!(
+            store.insert_dynamic_page(&[glyph], 80),
+            Err(GlyphResidencyError::Budget)
+        );
+        store.retire_submission(ticket(1));
+        assert_eq!(store.metrics().resident_bytes, 0);
+        let fresh = store.insert_dynamic_page(&[glyph], 80).unwrap();
+        store.pin_page_for_submission(fresh, ticket(2)).unwrap();
+        store.retire_submission(ticket(1));
+        assert_eq!(store.metrics().pinned_bytes, 80);
+        assert!(store.validate(fresh));
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn repeated_poison_counts_shared_cooked_and_dynamic_pages_once() {
+        let cache = GlyphResidencyCache::new(100);
+        let dynamic = cache
+            .lock()
+            .insert_dynamic_page(&[key(1, PixelCrisp)], 80)
+            .unwrap();
+        let cooked = cache
+            .lock()
+            .register_static_page(&[key(2, BitmapFont)], 60, [0; 32])
+            .unwrap();
+        for id in [ticket(1), ticket(2)] {
+            cache.pin_page_for_submission(dynamic, id).unwrap();
+            cache.pin_page_for_submission(cooked, id).unwrap();
+        }
+        for id in [ticket(2), ticket(1)] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let _store = cache.lock();
+                    panic!("interrupted lookup");
+                })
+                .is_err()
+            );
+            let mut store = cache.lock();
+            assert_eq!(store.metrics().pinned_bytes, 140);
+            assert_eq!(store.metrics().resident_bytes, 140);
+            assert_eq!(store.metrics().lane(BitmapFont).resident_bytes, 60);
+            assert_eq!(store.dynamic_bytes, 80);
+            store.retire_submission(id);
+        }
+        assert_eq!(cache.metrics().resident_bytes, 0);
+        assert_eq!(cache.metrics().pinned_bytes, 0);
+        assert_eq!(cache.lock().dynamic_bytes, 0);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn missing_submission_blocks_admission_until_device_invalidation() {
+        let cache = GlyphResidencyCache::new(100);
+        let glyph = key(1, PixelCrisp);
+        cache.apply_memory_pressure(Elevated);
+        let page = cache.lock().insert_dynamic_page(&[glyph], 40).unwrap();
+        cache.pin_page_for_submission(page, ticket(1)).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut store = cache.lock();
+                store.submissions.clear();
+                panic!("lost lease");
+            })
+            .is_err()
+        );
+        let mut store = cache.lock();
+        assert_eq!(
+            store.insert_dynamic_page(&[glyph], 1),
+            Err(GlyphResidencyError::Budget)
+        );
+        store.invalidate_for_device_recovery();
+        assert_eq!(
+            store.insert_dynamic_page(&[glyph], 51),
+            Err(GlyphResidencyError::Budget)
+        );
+        store.insert_dynamic_page(&[glyph], 50).unwrap();
+    }
+
     #[test]
     fn late_device_drop_cannot_invalidate_a_new_renderer() {
         let cache = GlyphResidencyCache::new(100);

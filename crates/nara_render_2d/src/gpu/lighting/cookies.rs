@@ -139,14 +139,18 @@ impl CookiePlan {
         let mut unique = HashSet::new();
         let mut images: Vec<_> = images
             .filter(|image| unique.insert(image.content_hash()))
+            .enumerate()
             .collect();
-        images.sort_by_key(|image| std::cmp::Reverse(image.extent().height));
+        // Preserve light priority for equal-height tiles when the atlas fills.
+        images.sort_unstable_by_key(|&(rank, image)| {
+            (std::cmp::Reverse(image.extent().height), rank)
+        });
         let mut plan = Self {
             submitted: images.len(),
             ..Self::default()
         };
         let (mut x, mut y, mut row_height) = (0, 0, 0);
-        for image in images {
+        for (_, image) in images {
             let extent = image.extent();
             let Some(source) = CookieSource::select(image, max_axis) else {
                 continue;

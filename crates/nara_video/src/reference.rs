@@ -102,7 +102,12 @@ impl VideoDecoder for MockVideoDecoder {
         if self.fail_decode {
             return Err(VideoError::Decoder);
         }
-        if !self.draining && self.pending.len() < self.input_window {
+        if self.credit == 0
+            || self
+                .lease_limit
+                .is_some_and(|limit| self.live.get() >= limit)
+            || (!self.draining && self.pending.len() < self.input_window)
+        {
             return Ok(None);
         }
         if self.delay > 0 {
@@ -117,6 +122,7 @@ impl VideoDecoder for MockVideoDecoder {
             return Ok(None);
         };
         let c = self.config.as_ref().ok_or(VideoError::InvalidState)?;
+        self.credit -= 1;
         self.live.set(self.live.get() + 1);
         Ok(Some(DecodedVideoFrame {
             stream_generation: if std::mem::take(&mut self.stale_once) {
@@ -140,6 +146,7 @@ impl VideoDecoder for MockVideoDecoder {
         Ok(self.pending.is_empty())
     }
     fn reset(&mut self, _: StreamGeneration) -> Result<(), VideoError> {
+        self.credit = 0;
         self.draining = false;
         self.pending.clear();
         self.config = None;

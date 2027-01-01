@@ -284,6 +284,7 @@ fn paused_and_step_retry_after_the_telemetry_lane_drains() {
     let link = Arc::new(Link {
         stream,
         closed: AtomicBool::new(false),
+        before_enqueue: Mutex::default(),
     });
     let (queue, incoming) = lanes::channels();
     let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);

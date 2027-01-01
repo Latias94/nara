@@ -1,8 +1,10 @@
 use super::*;
+const HEADER: &[u8; 6] = b"NVI0\x01\x00";
 const MAX: usize = 96 << 20;
 #[derive(Default)]
 pub struct IntraVideoDecoder {
     config: Option<VideoStreamConfig>,
+    generation: Option<StreamGeneration>,
     credit: usize,
     frames: VecDeque<DecodedVideoFrame>,
 }
@@ -17,7 +19,7 @@ impl IntraVideoDecoder {
         let FrameStorage::Cpu(p) = &f.storage else {
             return Err(VideoError::InvalidFrame);
         };
-        let mut out = b"NVI0\x02\x00".to_vec();
+        let mut out = HEADER.to_vec();
         out.extend([f.pixel_format as u8, p.0.len() as u8]);
         for d in f.coded_size {
             out.extend(d.to_le_bytes())
@@ -76,7 +78,7 @@ impl IntraVideoDecoder {
             || c.format == PixelFormat::P010
             || b.len() > 8 << 20
             || b.len() < 56
-            || &b[..6] != b"NVI0\x02\x00"
+            || &b[..6] != HEADER
             || b[6] != c.format as u8
             || b[7] as usize != layout.len()
             || b[8..12] != c.coded_size[0].to_le_bytes()
@@ -168,6 +170,7 @@ impl VideoDecoder for IntraVideoDecoder {
         if c.codec != VideoCodec::Intra || c.format == PixelFormat::P010 {
             return Err(VideoError::UnsupportedCodec);
         }
+        self.frames.clear();
         self.config = Some(c.clone());
         self.credit = 3;
         Ok(())
@@ -176,23 +179,33 @@ impl VideoDecoder for IntraVideoDecoder {
         self.credit = n.min(3)
     }
     fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
+        let config = self.config.as_ref().ok_or(VideoError::InvalidState)?;
+        if self.generation.is_some_and(|g| g != p.generation) {
+            return Err(VideoError::StaleGeneration);
+        }
         if self.frames.len() >= self.credit {
             return Ok(EnqueueResult::Backpressure(p));
         }
-        self.frames.push_back(Self::decode(
-            self.config.as_ref().ok_or(VideoError::InvalidState)?,
-            p.generation,
-            &p.data,
-        )?);
+        self.frames
+            .push_back(Self::decode(config, p.generation, &p.data)?);
         Ok(EnqueueResult::Accepted)
     }
     fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame>, VideoError> {
-        Ok(self.frames.pop_front())
+        if self.credit == 0 {
+            return Ok(None);
+        }
+        let frame = self.frames.pop_front();
+        if frame.is_some() {
+            self.credit -= 1;
+        }
+        Ok(frame)
     }
     fn drain_eos(&mut self) -> Result<bool, VideoError> {
         Ok(self.frames.is_empty())
     }
-    fn reset(&mut self, _: StreamGeneration) -> Result<(), VideoError> {
+    fn reset(&mut self, generation: StreamGeneration) -> Result<(), VideoError> {
+        self.generation = Some(generation);
+        self.credit = 0;
         self.frames.clear();
         self.config = None;
         Ok(())

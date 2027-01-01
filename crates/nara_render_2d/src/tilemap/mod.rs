@@ -460,6 +460,7 @@ pub struct Tilemap {
     planes: Vec<VisualPlane>,
     chunks: BTreeMap<TileChunkCoord, TileChunkState>,
     next_dirty_revision: u64,
+    visual_epoch: u64,
     mutations: TilemapMutationLog,
     #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
     instance: Arc<()>,
@@ -481,6 +482,7 @@ impl Clone for Tilemap {
             planes: self.planes.clone(),
             chunks: self.chunks.clone(),
             next_dirty_revision: self.next_dirty_revision,
+            visual_epoch: self.visual_epoch,
             mutations: self.mutations.fork(),
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
             instance: Arc::new(()),
@@ -535,6 +537,7 @@ impl Tilemap {
             planes: Vec::new(),
             chunks: BTreeMap::new(),
             next_dirty_revision: 1,
+            visual_epoch: 0,
             mutations: TilemapMutationLog::new(tile_size)
                 .with_restore_handler(Self::restore_visuals),
             #[cfg(any(feature = "sprite-render", feature = "tilemap-source-hydration"))]
@@ -617,6 +620,9 @@ impl Tilemap {
     }
 
     pub fn set_projection(&mut self, projection: TileGridProjection2d) {
+        if self.needs_visual_sync() {
+            self.sync_visual_layers();
+        }
         if self.projection != projection {
             self.projection = projection;
             for chunk in self
@@ -702,7 +708,9 @@ impl Tilemap {
 
     /// Bind collision metadata for code-first maps, or refresh after a tileset reload.
     pub fn set_tile_definitions(&mut self, definitions: &[TileDefinition]) {
-        let mut state = self.mutations.snapshot();
+        let log = self.mutations.clone();
+        let mut state = log.snapshot();
+        self.reconcile_visuals(&mut state);
         state.set_tile_size(self.tile_size);
         if &*state.definitions == definitions {
             return;
@@ -733,9 +741,10 @@ impl Tilemap {
     }
 
     fn edit_manual(&mut self, coord: TileCoord, cell: Option<TileCell>) -> Option<TileCell> {
-        let previous = self.get_cell(coord).copied();
         let log = self.mutations.clone();
         let mut state = log.snapshot();
+        self.reconcile_visuals(&mut state);
+        let previous = self.get_cell(coord).copied();
         let painted = state.terrain_at(coord.point()).is_some();
         Self::write_manual(&mut state, coord, cell);
         self.update_visual(&mut state, None, coord, cell);

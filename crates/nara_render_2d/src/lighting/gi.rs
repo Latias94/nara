@@ -6,7 +6,7 @@ use crate::{Gi2dFallbackReason, Gi2dSettings, Gi2dSolver, Gi2dStatus, Gi2dViewSt
 use nara_ecs::{Res, ResMut, Resource};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 /// Maximum combined field, seed, probe and radiance working set for one GI view.
@@ -52,7 +52,7 @@ type Views = HashMap<(RenderTarget, RenderViewId), Gi2dViewDiagnostics>;
 pub struct Gi2dDiagnostics(Arc<Mutex<Views>>);
 impl Gi2dDiagnostics {
     fn lock(&self) -> std::sync::MutexGuard<'_, Views> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock_or_reset(&self.0)
     }
     pub fn view(&self, target: RenderTarget, view: RenderViewId) -> Option<Gi2dViewDiagnostics> {
         self.lock().get(&(target, view)).copied()

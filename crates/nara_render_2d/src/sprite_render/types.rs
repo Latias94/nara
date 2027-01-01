@@ -627,9 +627,10 @@ impl QueuedSpriteItems {
             }
             compare_queued_sprite_items(a, b)
         };
-        // Preserve extraction order for exact ties, including repeated draws from one owner.
-        // Placement and surface maps are lookup-only. Tile chunks iterate in BTreeMap order.
-        self.items.sort_by(compare);
+        // Each extracted quad gets a distinct source_order, including repeated draws
+        // from one owner. Tilemaps reserve a contiguous range for their cells. The
+        // view index distinguishes projections of the same source across cameras.
+        self.items.sort_unstable_by(compare);
     }
 
     #[must_use]

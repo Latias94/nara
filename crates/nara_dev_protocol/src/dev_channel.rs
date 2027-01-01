@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
-    thread::{self, JoinHandle},
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 
@@ -42,6 +42,45 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const READ_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
 
+// The worker owns its socket and queues. Wait for their release on normal exit,
+// but never block Drop on a stalled worker or thread-local destructor.
+const STOP_TIMEOUT: Duration = Duration::from_millis(100);
+struct Worker {
+    thread: Thread,
+    finished: Receiver<()>,
+    #[cfg(test)]
+    join: Option<thread::JoinHandle<()>>,
+}
+impl Worker {
+    fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<Self> {
+        let (exit, finished) = mpsc::sync_channel(0);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
+            let _exit = exit;
+            run();
+        })?;
+        Ok(Self {
+            thread: handle.thread().clone(),
+            finished,
+            #[cfg(test)]
+            join: Some(handle),
+        })
+    }
+
+    fn stop<const N: usize>(workers: [Option<Self>; N]) {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        for worker in workers.iter().flatten() {
+            worker.thread.unpark();
+        }
+        for worker in workers.into_iter().flatten() {
+            if worker.thread.id() != thread::current().id() {
+                let _ = worker
+                    .finished
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+    }
+}
+
 /// Generates a nonzero native Play epoch independent of the authentication token.
 pub fn new_session_epoch() -> io::Result<u64> {
     loop {
@@ -59,7 +98,7 @@ pub struct DevChannelHost {
     address: SocketAddr,
     token: Option<[u8; TOKEN_BYTES]>,
     accepted: Receiver<io::Result<DevChannelClient>>,
-    accept_worker: Option<JoinHandle<()>>,
+    accept_worker: Option<Worker>,
     cancel_accept: Arc<AtomicBool>,
     peer: Option<DevChannelClient>,
     refusal: Option<DevChannelFrame>,
@@ -76,15 +115,13 @@ impl DevChannelHost {
         let (notify, accepted) = mpsc::sync_channel(1);
         let cancel_accept = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel_accept);
-        let mut accept_token = token;
-        let accept_worker = thread::Builder::new()
-            .name("nara-dev-accept".into())
-            .spawn(move || {
-                let result = accept_peer(listener, &accept_token, &cancelled)
-                    .and_then(DevChannelClient::from_stream);
-                zeroize_bytes(&mut accept_token);
-                let _ = notify.send(result);
-            })?;
+        let accept_token = crate::local_ipc::ZeroizingArray::new(token);
+        let accept_worker = Worker::spawn("nara-dev-accept", move || {
+            let result = accept_peer(listener, &accept_token, &cancelled)
+                .and_then(DevChannelClient::from_stream);
+            drop(accept_token);
+            let _ = notify.send(result);
+        })?;
         Ok(Self {
             address,
             token: Some(token),
@@ -127,10 +164,7 @@ impl DevChannelHost {
         match sender.try_send_owned(frame)? {
             Ok(seq) => Ok(seq),
             Err(_) if can_refuse => {
-                let mut queue = sender
-                    .outgoing
-                    .lock()
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let mut queue = sender.lock_queue()?;
                 let seq = queue.next_sequence()?;
                 let reply = crate::session_rpc::wire::encode_response(
                     seq,
@@ -198,10 +232,7 @@ impl Drop for DevChannelHost {
             zeroize_bytes(&mut token);
         }
         self.cancel_accept.store(true, Ordering::Release);
-        if let Some(worker) = self.accept_worker.take() {
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
+        Worker::stop([self.accept_worker.take()]);
     }
 }
 
@@ -243,8 +274,8 @@ pub struct DevChannelClient {
     incoming: Lanes<Receiver<DevChannelFrame>>,
     dropped_non_control: Arc<DropMeters>,
     read_error: Arc<Mutex<Option<io::Error>>>,
-    reader: Option<JoinHandle<()>>,
-    writer: Option<JoinHandle<()>>,
+    reader: Option<Worker>,
+    writer: Option<Worker>,
 }
 
 impl DevChannelClient {
@@ -320,27 +351,35 @@ impl DevChannelClient {
             }
             self.incoming.get(lane).try_recv().ok()
         };
+        self.poll_incoming(receive)
+    }
+
+    fn poll_incoming(
+        &self,
+        receive: impl Fn() -> Option<DevChannelFrame>,
+    ) -> io::Result<Option<DevChannelFrame>> {
         if let Some(frame) = receive() {
             return self.consume(frame).map(Some);
         }
-        let mut error = self
-            .read_error
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match (receive(), error.as_mut()) {
-            (Some(frame), _) => self.consume(frame).map(Some),
-            (None, Some(error)) => Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into())),
-            (None, None) => Ok(None),
+        let mut terminal = self.read_error.lock().map_err(|_| {
+            self.link.close();
+            io::Error::other("development channel receive state poisoned")
+        })?;
+        // Link cancellation can race a completed read. Only the reader publishes
+        // termination, after its last enqueue. Recheck all requested lanes then.
+        let Some(error) = terminal.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(frame) = receive() {
+            drop(terminal);
+            return self.consume(frame).map(Some);
         }
+        Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into()))
     }
 
     fn consume(&self, frame: DevChannelFrame) -> io::Result<DevChannelFrame> {
         if Lane::for_frame(&frame) == Lane::Reply {
-            let mut queue = self
-                .sender
-                .outgoing
-                .lock()
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            let mut queue = self.sender.lock_queue()?;
             queue.credits.sent.remove(&frame.sequence);
         }
         Ok(frame)
@@ -348,18 +387,7 @@ impl DevChannelClient {
     /// Gives controls priority over telemetry and plugin frames. Reports disconnect after the
     /// queued frames have been read.
     pub fn try_recv(&self) -> io::Result<Option<DevChannelFrame>> {
-        if let Some(frame) = self.incoming.try_recv() {
-            return self.consume(frame).map(Some);
-        }
-        let mut error = self
-            .read_error
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match (self.incoming.try_recv(), error.as_mut()) {
-            (Some(frame), _) => self.consume(frame).map(Some),
-            (None, Some(error)) => Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into())),
-            (None, None) => Ok(None),
-        }
+        self.poll_incoming(|| self.incoming.try_recv())
     }
 
     /// Waits at most `timeout` for earlier queued frames to be written to the socket.
@@ -368,12 +396,7 @@ impl DevChannelClient {
         let (notify, flushed) = mpsc::sync_channel(1);
         let mut message = Outgoing::Flush(notify);
         loop {
-            let result = self
-                .sender
-                .outgoing
-                .lock()
-                .map_err(|_| io::Error::other("development channel send queue poisoned"))?
-                .enqueue(Lane::Control, message);
+            let result = self.sender.lock_queue()?.enqueue(Lane::Control, message);
             match result {
                 Ok(()) => break,
                 Err(QueueError::Full(returned)) if start.elapsed() < timeout => {
@@ -404,6 +427,8 @@ impl DevChannelClient {
         let link = Arc::new(Link {
             stream,
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            before_enqueue: Mutex::default(),
         });
         let (send, send_queue) = lanes::channels();
         let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
@@ -411,12 +436,10 @@ impl DevChannelClient {
         let read_error = Arc::new(Mutex::new(None));
         let dropped_non_control = Arc::new(DropMeters::default());
         let writer_link = Arc::clone(&link);
-        let writer = thread::Builder::new()
-            .name("nara-dev-write".into())
-            .spawn(move || {
-                write_outgoing(&mut output, &send_queue, ordered, &writer_link);
-                writer_link.close();
-            })?;
+        let writer = Worker::spawn("nara-dev-write", move || {
+            let _close = CloseOnExit(&writer_link);
+            write_outgoing(&mut output, &send_queue, ordered, &writer_link);
+        })?;
         let mut client = Self {
             sender: DevChannelSender {
                 outgoing: Arc::new(Mutex::new(SendQueue {
@@ -435,21 +458,21 @@ impl DevChannelClient {
             writer: Some(writer),
         };
         let reader_sender = client.sender.clone();
-        client.reader = Some(thread::Builder::new().name("nara-dev-read".into()).spawn(
-            move || {
-                let error = read_incoming(
-                    &mut input,
-                    &recv_queue,
-                    &link,
-                    &dropped_non_control,
-                    &reader_sender,
-                )
-                .err()
-                .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into());
-                *read_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
-                link.close();
-            },
-        )?);
+        client.reader = Some(Worker::spawn("nara-dev-read", move || {
+            let _close = CloseOnExit(&link);
+            let mut exit = ReaderExit {
+                terminal: &read_error,
+                error: None,
+            };
+            exit.error = read_incoming(
+                &mut input,
+                &recv_queue,
+                &link,
+                &dropped_non_control,
+                &reader_sender,
+            )
+            .err();
+        })?);
         Ok(client)
     }
 }
@@ -457,12 +480,7 @@ impl DevChannelClient {
 impl Drop for DevChannelClient {
     fn drop(&mut self) {
         self.link.close();
-        for worker in [self.reader.take(), self.writer.take()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = worker.join();
-        }
+        Worker::stop([self.reader.take(), self.writer.take()]);
     }
 }
 
@@ -484,6 +502,15 @@ pub struct DevChannelSender {
 }
 
 impl DevChannelSender {
+    fn lock_queue(&self) -> io::Result<std::sync::MutexGuard<'_, SendQueue>> {
+        self.outgoing.lock().map_err(|_| {
+            if let Some(link) = self.link.upgrade() {
+                link.close();
+            }
+            io::Error::other("development channel send queue poisoned")
+        })
+    }
+
     /// Queues a validated frame without waiting for socket I/O. Events and requests receive
     /// increasing local sequences. Acknowledgments echo the peer's request sequence.
     pub fn send_frame(&self, frame: DevChannelFrame) -> io::Result<u64> {
@@ -503,10 +530,7 @@ impl DevChannelSender {
         {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let mut outgoing = self
-            .outgoing
-            .lock()
-            .map_err(|_| io::Error::other("development channel send queue poisoned"))?;
+        let mut outgoing = self.lock_queue()?;
         let originates_here = frame.kind != DevFrameKind::Ack;
         if originates_here {
             frame.sequence = outgoing.next_sequence()?;
@@ -541,9 +565,35 @@ impl DevChannelSender {
     }
 }
 
+struct ReaderExit<'a> {
+    terminal: &'a Mutex<Option<io::Error>>,
+    error: Option<io::Error>,
+}
+
+impl Drop for ReaderExit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut terminal) = self.terminal.lock() {
+            *terminal = Some(
+                self.error
+                    .take()
+                    .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()),
+            );
+        }
+    }
+}
+
+struct CloseOnExit<'a>(&'a Link);
+impl Drop for CloseOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 struct Link {
     stream: TcpStream,
     closed: AtomicBool,
+    #[cfg(test)]
+    before_enqueue: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Link {
@@ -647,10 +697,7 @@ fn read_incoming(
         if lane == Lane::Reply {
             // Late, duplicate and unrelated replies own no slot. Check before
             // enqueueing so they cannot evict a legitimate execution receipt.
-            let mut queue = outbound
-                .outgoing
-                .lock()
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            let mut queue = outbound.lock_queue()?;
             let Some(slot) = queue.credits.sent.get_mut(&frame.sequence) else {
                 continue;
             };
@@ -660,10 +707,7 @@ fn read_incoming(
             *slot = PendingReply::Queued;
         }
         if lane == Lane::Rpc && frame.kind == DevFrameKind::Request {
-            let mut q = outbound
-                .outgoing
-                .lock()
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            let mut q = outbound.lock_queue()?;
             if q.credits.accepted.len() >= lanes::RPC_CAPACITY {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
@@ -673,6 +717,13 @@ fn read_incoming(
             q.credits
                 .accepted
                 .insert(frame.sequence, frame.topic.clone());
+        }
+        #[cfg(test)]
+        {
+            let hook = link.before_enqueue.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         loop {
             match incoming.get(lane).try_send(frame) {
@@ -697,7 +748,7 @@ fn read_incoming(
                         return Ok(());
                     }
                     frame = returned;
-                    thread::sleep(POLL_INTERVAL);
+                    thread::park_timeout(POLL_INTERVAL);
                 }
             }
         }

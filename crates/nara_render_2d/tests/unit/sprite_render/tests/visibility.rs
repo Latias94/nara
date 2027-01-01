@@ -140,6 +140,89 @@ fn affine_camera_and_offset_viewport_cull_the_projected_quad() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+fn recovered_walls_disappear_from_render_collision_and_lighting_together() {
+    use crate::lighting::{PointLight2d, TilemapOccluder2d, capture_lighting_2d};
+    use crate::tilemap::TileDefinition;
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Camera {
+            viewport: Some(clip_view().viewport),
+            ..Default::default()
+        },
+        Transform::default(),
+    ));
+    world.spawn((
+        PointLight2d {
+            radius: 128.,
+            ..Default::default()
+        },
+        Transform::default(),
+    ));
+    let coord = TileCoord::new(0, 0);
+    let wall = TileCell::new(TileIndex(0));
+    let (map, log) = Tilemap::new(Vec2::ONE)
+        .with_cell(coord, wall)
+        .into_synced_bundle(&[TileDefinition {
+            solid: true,
+            ..Default::default()
+        }]);
+    let id = world
+        .spawn((map, log.clone(), TilemapOccluder2d::default()))
+        .id();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    let check = |world: &World, walls: usize| {
+        let extracted = world.resource::<ExtractedSprites>();
+        let chunks = extracted
+            .tilemaps()
+            .iter()
+            .flat_map(|map| map.chunks.entries.values());
+        assert_eq!(chunks.map(|c| c.data.geometry.len()).sum::<usize>(), walls);
+        assert_eq!(world.resource::<SpriteBatches>().total_instances(), walls);
+        assert_eq!(world.get::<Tilemap>(id).unwrap().cell_count(), walls);
+        assert_eq!(log.snapshot().solid_count(), walls);
+        assert_eq!(
+            capture_lighting_2d(world).unwrap().occluders().is_empty(),
+            walls == 0
+        );
+    };
+    let poison = || {
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _state = log.snapshot();
+                panic!("interrupted wall edit");
+            }))
+            .is_err()
+        );
+    };
+    runtime.drive(Duration::ZERO).unwrap();
+    check(runtime.world(), 1);
+    poison();
+    runtime.drive(Duration::ZERO).unwrap();
+    check(runtime.world(), 0);
+    assert!(log.snapshot().nav_rebuild_required());
+    // A manual edit may also be the first observer of a recovered epoch.
+    for _ in 0..2 {
+        let result = runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut map = world.get_mut::<Tilemap>(id).unwrap();
+                    assert_eq!(map.set_cell(coord, wall), None);
+                })
+            })
+            .unwrap();
+        assert!(result.post_operation_fault.is_none());
+        runtime.drive(Duration::ZERO).unwrap();
+        check(runtime.world(), 1);
+        poison();
+    }
+    runtime.drive(Duration::ZERO).unwrap();
+    check(runtime.world(), 0);
+    runtime.finish().unwrap();
+}
+
+#[test]
 fn direct_tile_changes_are_reobserved_even_after_dirty_chunks_are_cleared() {
     let mut app = sprite_app();
     let world = app.world_mut().unwrap();

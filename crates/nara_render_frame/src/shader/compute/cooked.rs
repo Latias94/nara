@@ -1,4 +1,4 @@
-//! NCSP v3 (little-endian). Magic, u16 version, u32 entry count, u32 module group slots, WGSL, entries,
+//! NCSP v1 (little-endian). Magic, u16 version, u32 entry count, u32 module group slots, WGSL, entries,
 //! then BLAKE3 over all preceding bytes. Strings and binding lists have u32 lengths.
 //! Binding tags are stable wire values independent of Rust enum order.
 
@@ -12,7 +12,7 @@ use super::{
 use crate::shader::MAX_SHADER_SOURCE_BYTES;
 
 const MAGIC: &[u8; 4] = b"NCSP";
-const VERSION: u16 = 3;
+const VERSION: u16 = 1;
 pub(super) const MAX_ENTRIES: usize = 1024;
 const MAX_BINDINGS: usize = 1024;
 const MAX_BYTES: usize = 4 * MAX_SHADER_SOURCE_BYTES;
