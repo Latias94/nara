@@ -67,13 +67,25 @@ fn only_visible_lights_with_valid_nonzero_radiance_count() {
             ..Default::default()
         })
         .unwrap();
-    scene.entities[0]
-        .set(&SpotLight {
-            inner_angle: 1.5,
-            outer_angle: 1.,
-            ..Default::default()
-        })
+    // Typed setters reject inverted cones. Exercise an invalid authored record directly.
+    let schema = SpotLight::type_schema().unwrap();
+    let mut value = SpotLight {
+        outer_angle: 1.,
+        ..Default::default()
+    }
+    .encode_component()
+    .unwrap();
+    value
+        .replace_path(
+            &"inner_angle".parse().unwrap(),
+            nara_reflect::ComponentValue::f64(1.5).unwrap(),
+        )
         .unwrap();
+    scene.entities[0].components.insert(
+        schema.id().clone(),
+        nara_scene::authoring::SceneComponent::known(schema.version(), value),
+    );
+    assert!(scene.entities[0].typed::<SpotLight>().is_err());
     assert!(!lit(&scene));
     scene.entities[0].set(&SpotLight::default()).unwrap();
     assert!(lit(&scene));

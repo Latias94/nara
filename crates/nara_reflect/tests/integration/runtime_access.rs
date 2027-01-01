@@ -146,6 +146,27 @@ struct Local {
 }
 
 #[test]
+fn rejected_field_write_preserves_the_previous_staged_candidate() {
+    let component = Interval(Bounds { min: 1, max: 5 }, Default::default());
+    let schema = Interval::type_schema().unwrap();
+    let mut staged = None;
+    let mut prepare = |name: &str, value| {
+        component.prepare_field_write(
+            &name.parse().unwrap(),
+            ComponentValue::U64(value),
+            &schema,
+            &mut staged,
+        )
+    };
+    assert!(prepare("max", 10).unwrap().is_some());
+    assert!(prepare("min", 11).is_err());
+    assert!(prepare("min", 9).unwrap().is_some());
+    let candidate = staged.unwrap();
+    assert_eq!(candidate.field("max").unwrap().as_u64(), Some(10));
+    assert_eq!(candidate.field("min").unwrap().as_u64(), Some(9));
+}
+
+#[test]
 fn transaction_validates_final_handwritten_candidate_and_preserves_native_fields() {
     let mut world = World::new();
     let entity = world

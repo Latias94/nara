@@ -445,6 +445,33 @@ fn equal_fixed_timelines_have_equal_digests_despite_display_debt_and_rounding() 
 struct UnhandledSolver;
 
 #[test]
+fn failed_checkpoint_admission_does_not_publish_fixed_messages_before_retry() {
+    let mut app = app_with_input();
+    app.add_rollback_message::<Move>().unwrap();
+    let mut session = session(app);
+    let sim = &mut session.sim;
+    sim.register_message::<Move>(1, "move").unwrap();
+    sim.queue_fixed_message(Move(7)).unwrap();
+    let inputs = [sim.local_frame(Default::default()).unwrap()];
+    let frame = reelback_core::BeforeFrame(0);
+    sim.runner_mut()
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .insert_resource(UnhandledSolver);
+    assert!(matches!(
+        sim.step_standalone(frame, &inputs),
+        Err(NetError::UnsupportedRollbackResource(_))
+    ));
+    let world = sim.runner_mut().app_mut().world_mut().unwrap();
+    assert!(world.resource::<nara_ecs::Messages<Move>>().is_empty());
+    world.remove_resource::<UnhandledSolver>();
+    sim.step_standalone(frame, &inputs).unwrap();
+    let log = sim.runner().app().world().resource::<FixedEventLog<Move>>();
+    assert!(matches!(log.at(1), [Move(7)]));
+}
+
+#[test]
 fn runner_refuses_an_installed_solver_without_a_checkpoint_hook() {
     let mut app = app_with_input();
     let world = app.world_mut().unwrap();

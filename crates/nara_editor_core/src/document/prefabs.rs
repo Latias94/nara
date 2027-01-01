@@ -480,7 +480,7 @@ pub(super) fn expand_resolving_for_asset<'a>(
             .cloned()
             .ok_or(EditorError::MissingPrefab(asset))
     };
-    let catalog = registry.catalog();
+    let catalog = registry.draft_catalog();
     let expanded = if scene.variant.is_some() {
         let asset = self_asset
             .or_else(|| AssetId::try_from_uuid(scene.id.as_uuid()).ok())

@@ -21,8 +21,6 @@ use super::{
     decode::{ComponentValueDecodeBudget, TextSeed},
 };
 
-const GENERIC_DEPTH_LIMIT: usize = 64;
-
 #[derive(Serialize)]
 enum BinaryValue<'a> {
     Null,
@@ -95,19 +93,6 @@ pub(super) fn serialize<S: Serializer>(
         ComponentValue::Bytes(value) => BinaryValue::Bytes(value),
     };
     binary.serialize(serializer)
-}
-
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<ComponentValue, D::Error> {
-    ValueSeed {
-        depth: 0,
-        elements: None,
-        budget: &mut ComponentValueDecodeBudget::unbounded(),
-        native: false,
-        map_root: false,
-    }
-    .deserialize(deserializer)
 }
 
 pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
@@ -225,9 +210,6 @@ impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
             && let Some(budget) = &mut self.elements
         {
             budget.reserve(1).map_err(de::Error::custom)?;
-        }
-        if !self.native && self.depth >= GENERIC_DEPTH_LIMIT {
-            return Err(de::Error::custom("component value exceeds maximum depth"));
         }
         self.budget.begin_node(self.depth, 0)?;
         deserializer.deserialize_enum("BinaryValue", &[], self)

@@ -197,6 +197,15 @@ fn loaded_override_that_matches_current_defaults_survives_future_default_changes
         .compile_overrides(&overrides, InputLimits::default())
         .unwrap();
     assert_eq!(current.rebind_overrides().unwrap(), overrides);
+    let current = current
+        .rebind(
+            0,
+            &current.bindings()[0],
+            InputBinding::Key(KeyCode::Space),
+            nara_input::RebindPolicy::Replace,
+        )
+        .unwrap();
+    assert_eq!(current.rebind_overrides().unwrap(), overrides);
     let next = defaults(&[("jump", KeyCode::KeyJ)])
         .compile_overrides(&current.rebind_overrides().unwrap(), InputLimits::default())
         .unwrap();

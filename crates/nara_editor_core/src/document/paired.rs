@@ -340,7 +340,6 @@ impl DocumentWorkspace {
                 Err(error) => return Err(error),
             }
         };
-        let mut saved_changes = BTreeSet::new();
         for (id, disk) in disks {
             let local = self.session(id)?;
             let next = if let Some(path) = disk.path().filter(|path| conflicts.contains(*path)) {
@@ -352,9 +351,6 @@ impl DocumentWorkspace {
                 local.stage_disk_source(disk, &locks)?
             };
             if let Some(next) = next {
-                if next.document.saved_scene != local.document.saved_scene {
-                    saved_changes.insert(id);
-                }
                 staged.insert(id, next);
             }
         }
@@ -371,20 +367,26 @@ impl DocumentWorkspace {
                     .extend(prefabs.clone());
             }
         }
-        self.publish_reloads(staged, &saved_changes)
+        self.publish_reloads(staged)
     }
 
     #[cfg(any(unix, windows))]
     fn publish_reloads(
         &mut self,
         staged: BTreeMap<DocumentId, EditorSession>,
-        saved_changes: &BTreeSet<DocumentId>,
     ) -> Result<bool, EditorError> {
         if staged.is_empty() {
             return Ok(false);
         }
         let replacements: Vec<_> = staged.iter().map(|(&id, session)| (id, session)).collect();
-        self.validate_saved_reloads(&replacements, saved_changes)?;
+        // Journal recovery and ordinary reloads must validate the same changed baselines.
+        let saved_changes = replacements
+            .iter()
+            .filter_map(|&(id, next)| {
+                (next.document.saved_scene != self.sessions[&id].document.saved_scene).then_some(id)
+            })
+            .collect();
+        self.validate_saved_reloads(&replacements, &saved_changes)?;
         let projections = self.validate(&self.sources, &replacements, None, true)?;
         self.publish(staged, projections);
         self.prune_records();

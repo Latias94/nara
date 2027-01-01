@@ -98,6 +98,10 @@ impl ShapeBudget {
         bytes: usize,
     ) -> Result<(), ComponentShapeErrorKind> {
         Self::check_depth(depth)?;
+        self.charge_node(bytes)
+    }
+
+    pub(crate) fn charge_node(&mut self, bytes: usize) -> Result<(), ComponentShapeErrorKind> {
         self.check_nodes(1)?;
         self.add_bytes(bytes)?;
         self.nodes += 1;

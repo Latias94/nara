@@ -88,7 +88,6 @@ impl DocumentWorkspace {
                 };
                 let mut updates = Vec::new();
                 let mut staged = BTreeMap::new();
-                let mut saved_changes = BTreeSet::new();
                 for path in paths {
                     let Some((&id, session)) = self.sessions.iter().find(|(_, s)| {
                         s.document.path().is_some_and(|p| same_target_path(p, path))
@@ -120,13 +119,10 @@ impl DocumentWorkspace {
                         .stage_reload(reload, conflict)
                         .map_err(std::io::Error::other)?
                     {
-                        if next.document.saved_scene != session.document.saved_scene {
-                            saved_changes.insert(id);
-                        }
                         staged.insert(id, next);
                     }
                 }
-                self.publish_reloads(staged, &saved_changes)
+                self.publish_reloads(staged)
                     .map_err(std::io::Error::other)?;
                 for (id, disk) in updates {
                     let session = self.sessions.get_mut(&id).expect("open document");

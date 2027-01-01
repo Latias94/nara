@@ -87,19 +87,22 @@ pub trait Schema: Send + Sync + Sized + 'static {
             .field_at_path(path)
             .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
         ensure_editable(field, path)?;
-        let mut encoded = match staged.take() {
-            Some(value) => value,
-            None => self.encode_component()?,
+        // Keep earlier writes intact until both validation and native decoding succeed.
+        let mut encoded = match staged.as_ref() {
+            Some(value) => Cow::Borrowed(value),
+            None => Cow::Owned(self.encode_component()?),
         };
         let changed = stage_path(&mut encoded, path, value)?;
-        validate_component_value(schema, &encoded)?;
+        validate_component_value(schema, encoded.as_ref())?;
         let write = if changed {
-            let decoded = Self::decode_component((&encoded).into())?;
+            let decoded = Self::decode_component(encoded.as_ref().into())?;
             Some(Box::new(move |component: &mut Self| *component = decoded) as _)
         } else {
             None
         };
-        *staged = Some(encoded);
+        if let Cow::Owned(candidate) = encoded {
+            *staged = Some(candidate);
+        }
         Ok(write)
     }
 
@@ -125,8 +128,14 @@ pub trait Schema: Send + Sync + Sized + 'static {
         field: &ComponentFieldSchema,
         staged: &mut Option<ComponentValue>,
     ) -> Result<PreparedFieldWrite<T>, ComponentCodecError> {
-        let Some(encoded) =
-            stage_native_field(native, T::HAS_NESTED_OPTION, path, value, field, staged)?
+        let Some(encoded) = stage_native_field(
+            native,
+            T::HAS_NESTED_OPTION,
+            path,
+            value,
+            field,
+            staged.as_ref(),
+        )?
         else {
             return Ok(None);
         };
@@ -135,7 +144,9 @@ pub trait Schema: Send + Sync + Sized + 'static {
         if field.path().is_empty() {
             // Transparent records and top-level enums encode the field as the root value.
             *staged = Some(encoded);
-        } else if let Some(ComponentValue::Map(fields)) = staged {
+        } else if let ComponentValue::Map(fields) =
+            staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
+        {
             fields.insert(id.to_owned(), encoded);
         }
         Ok(Some(prepared))
@@ -199,43 +210,45 @@ fn stage_native_field(
     path: &ComponentFieldPath,
     value: ComponentValue,
     field: &ComponentFieldSchema,
-    staged: &mut Option<ComponentValue>,
+    staged: Option<&ComponentValue>,
 ) -> Result<Option<ComponentValue>, ComponentCodecError> {
     ensure_editable(field, field.path())?;
     check_optional_nesting(nested)?;
     field.shape().path_kind(path.segments())?;
-    let previous = if field.path().is_empty() {
-        staged.as_ref()
-    } else {
-        let ComponentValue::Map(fields) =
-            staged.get_or_insert_with(|| ComponentValue::Map(BTreeMap::new()))
-        else {
+    let previous = match staged {
+        None => None,
+        Some(root) if field.path().is_empty() => Some(root),
+        Some(ComponentValue::Map(fields)) => fields.get(field.id().as_str()),
+        Some(_) => {
             return Err(ComponentCodecError::Message(
                 "invalid staged field values".into(),
             ));
-        };
-        fields.get(field.id().as_str())
+        }
     };
     let mut encoded = match previous {
-        Some(value) => value.clone(),
-        None => native.encode_field()?,
+        Some(value) => Cow::Borrowed(value),
+        None => Cow::Owned(native.encode_field()?),
     };
     if !stage_path(&mut encoded, path, value)? {
         return Ok(None);
     }
     validate_field_value(field, &encoded)?;
-    Ok(Some(encoded))
+    Ok(Some(encoded.into_owned()))
 }
 
 fn stage_path(
-    encoded: &mut ComponentValue,
+    encoded: &mut Cow<'_, ComponentValue>,
     path: &ComponentFieldPath,
     value: ComponentValue,
 ) -> Result<bool, ComponentCodecError> {
     if same_representation(encoded.path_value(path)?.as_ref(), &value) {
         return Ok(false);
     }
-    encoded.replace_path(path, value)?;
+    if path.is_empty() {
+        *encoded = Cow::Owned(value);
+    } else {
+        encoded.to_mut().replace_path(path, value)?;
+    }
     Ok(true)
 }
 

@@ -146,20 +146,7 @@ impl serde::Serialize for ComponentValue {
 #[cfg(any(feature = "serde", feature = "postcard"))]
 impl<'de> serde::Deserialize<'de> for ComponentValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            #[cfg(feature = "serde")]
-            return wire::deserialize(deserializer);
-            #[cfg(not(feature = "serde"))]
-            return Err(serde::de::Error::custom(
-                "enable the serde feature for human-readable component values",
-            ));
-        }
-        #[cfg(feature = "postcard")]
-        return binary_wire::deserialize(deserializer);
-        #[cfg(not(feature = "postcard"))]
-        Err(serde::de::Error::custom(
-            "enable the postcard feature for binary component values",
-        ))
+        ComponentValueDecodeBudget::standalone().deserialize_tagged(deserializer, 0)
     }
 }
 

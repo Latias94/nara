@@ -760,7 +760,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
         }
         let actions = RecordedActions::merge_seats(seats)
             .inspect_err(|_| self.input_conflict = self.arena)?;
-        let w = self.runner.app_mut().world_mut()?;
+        let w = self.runner.app().world();
         let mut writes = Vec::new();
         for msg in inputs.iter().flat_map(NetworkInput::host_messages) {
             let codec = self
@@ -769,13 +769,15 @@ impl<I: NetworkInput> NaraSimulation<I> {
                 .ok_or(NetError::Malformed("unknown host message tag"))?;
             writes.push((codec.decode)(w, &msg.payload)?);
         }
-        w.insert_resource(StagedEffects::default());
-        for write in writes {
-            write(w);
-        }
         let result = self
             .runner
-            .step_with_replay_buffer_clear(self.dt, actions, Some(false));
+            .step_with_inputs(self.dt, actions, false, |world| {
+                world.insert_resource(StagedEffects::default());
+                for write in writes {
+                    write(world);
+                }
+            });
+        // Discard scratch even when a system or the post-step resource check fails.
         let staged = std::mem::take(
             &mut *self
                 .runner

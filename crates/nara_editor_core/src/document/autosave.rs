@@ -214,16 +214,23 @@ fn read(root: &Path, relative: &VfsPath) -> io::Result<(AutosaveRecovery, String
         .split_once('\n')
         .filter(|(line, _)| line.len() < MAX_HEADER)
         .ok_or_else(|| invalid("missing autosave header"))?;
+    // Count the entire terminator against the header limit. Only the header may
+    // lose a CR, and only the one immediately preceding LF.
+    let offset = line.len() + 1;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.contains('\r') || body.len() as u64 > disk::DOCUMENT_BYTE_LIMIT {
+        return Err(invalid("invalid autosave framing"));
+    }
     let header = line
         .strip_prefix(HEADER)
         .ok_or_else(|| invalid("unknown autosave version"))?;
-    let metadata: AutosaveRecovery = ron::from_str(header).map_err(io::Error::other)?;
+    let metadata: AutosaveRecovery =
+        ron::from_str(header).map_err(|_| invalid("invalid autosave metadata"))?;
     if metadata.scene_path != relative.as_str()
         || metadata.body_hash != document_digest(body.as_bytes())
     {
         return Err(invalid("autosave path or checksum mismatch"));
     }
-    let offset = line.len() + 1;
     text.replace_range(..offset, "");
     Ok((metadata, text))
 }

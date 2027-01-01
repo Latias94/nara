@@ -77,6 +77,22 @@ fn postcard_rejects_component_values_deeper_than_64_levels() {
 
 #[cfg(feature = "postcard")]
 #[test]
+fn standalone_postcard_shares_a_node_budget_across_sibling_lists() {
+    for (extra, accepted) in [(0, true), (1, false)] {
+        let value = ComponentValue::List(vec![
+            ComponentValue::List(vec![ComponentValue::Null; 8_190]),
+            ComponentValue::List(vec![ComponentValue::Null; 8_191 + extra]),
+        ]);
+        let bytes = postcard::to_stdvec(&value).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<ComponentValue>(&bytes).is_ok(),
+            accepted
+        );
+    }
+}
+
+#[cfg(feature = "postcard")]
+#[test]
 fn postcard_rejects_non_finite_scalar_and_packed_floats() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut bytes = vec![4]; // F64

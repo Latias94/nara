@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
@@ -91,7 +91,8 @@ impl InspectorPatch {
 /// Owns the engine and last successfully discovered project schemas.
 #[derive(Clone, Default)]
 pub struct EditorRegistry {
-    catalog: ComponentSchemaCatalog,
+    catalog: Arc<ComponentSchemaCatalog>,
+    drafts: Arc<ComponentSchemaCatalog>,
 }
 
 impl EditorRegistry {
@@ -135,9 +136,17 @@ impl EditorRegistry {
                 }
             }
         }
-        Ok(Self {
-            catalog: ComponentSchemaCatalog::from_components(schemas.into_values())?,
-        })
+        let catalog = Arc::new(ComponentSchemaCatalog::from_components(
+            schemas.into_values(),
+        )?);
+        let drafts = crate::collider::draft_catalog(&catalog)?
+            .map_or_else(|| Arc::clone(&catalog), Arc::new);
+        Ok(Self { catalog, drafts })
+    }
+
+    /// Only field editing and prefab preview may see incomplete geometry.
+    pub(crate) fn draft_catalog(&self) -> &ComponentSchemaCatalog {
+        &self.drafts
     }
 
     pub fn schema(&self, id: &ComponentTypeId) -> Option<&ComponentSchema> {
@@ -154,10 +163,25 @@ impl EditorRegistry {
 
     /// Returns the schema for a component that admits scene authoring edits.
     pub fn editable(&self, id: &ComponentTypeId) -> Result<&ComponentSchema, EditorError> {
-        self.schema(id)
-            .filter(|schema| schema.has_capability(ComponentCapability::Edit))
-            .ok_or_else(|| EditorError::ReadOnlyComponent(id.clone()))
+        editable_schema(&self.catalog, id)
     }
+
+    pub(crate) fn editable_draft(
+        &self,
+        id: &ComponentTypeId,
+    ) -> Result<&ComponentSchema, EditorError> {
+        editable_schema(&self.drafts, id)
+    }
+}
+
+fn editable_schema<'a>(
+    catalog: &'a ComponentSchemaCatalog,
+    id: &ComponentTypeId,
+) -> Result<&'a ComponentSchema, EditorError> {
+    catalog
+        .get(id.as_str())
+        .filter(|schema| schema.has_capability(ComponentCapability::Edit))
+        .ok_or_else(|| EditorError::ReadOnlyComponent(id.clone()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1056,6 +1080,7 @@ fn same_compact_value(
     left == right
         || match (shape, left, right) {
             (Shape::Optional { value }, _, _) => same_compact_value(value, left, right),
+            (Shape::Set { item }, _, _) => same_set_members(item, left, right),
             (
                 Shape::Scalar {
                     numeric_domain: Some(ComponentNumericDomain::F32),
@@ -1143,6 +1168,19 @@ fn summarize_by<'a, T: ?Sized + 'a>(
     } else {
         InspectorValue::Missing
     }
+}
+
+#[test]
+fn reordered_set_matches_both_default_and_sample_baseline() {
+    let shape = ComponentValueShape::Set {
+        item: Box::new(ComponentValueShape::scalar(
+            nara_reflect::ComponentValueKind::I64,
+        )),
+    };
+    let left = ComponentValue::List(vec![ComponentValue::I64(1), ComponentValue::I64(2)]);
+    let right = ComponentValue::List(vec![ComponentValue::I64(2), ComponentValue::I64(1)]);
+    assert!(same_compact_value(&shape, &left, &right));
+    assert!(same_field_value(&shape, Some(&left), Some(&right)));
 }
 
 #[test]

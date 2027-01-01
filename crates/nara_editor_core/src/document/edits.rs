@@ -186,7 +186,7 @@ fn apply_command(
             path,
             value,
         } => {
-            let schema = registry.editable(&component)?;
+            let schema = registry.editable_draft(&component)?;
             prefabs::check_editable_field(schema, &path)?;
             let mut requirement: Option<crate::ColliderProduct> = None;
             for entity in entities {

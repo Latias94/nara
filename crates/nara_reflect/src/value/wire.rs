@@ -78,16 +78,6 @@ impl<'de> Visitor<'de> for FieldVisitor {
     }
 }
 
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<ComponentValue, D::Error> {
-    deserialize_bounded(
-        deserializer,
-        0,
-        &mut ComponentValueDecodeBudget::unbounded(),
-    )
-}
-
 pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
     deserializer: D,
     depth: usize,

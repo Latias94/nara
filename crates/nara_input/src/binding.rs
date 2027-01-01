@@ -306,19 +306,19 @@ impl ActionBinding {
             .chain(self.trigger().modifiers().iter().copied())
     }
 
-    pub(crate) fn is_transform_valid(&self) -> bool {
+    pub(crate) fn is_transform_valid_for(&self, input: InputBinding) -> bool {
         match self.base_transform() {
             ActionTransform::Button
             | ActionTransform::AxisButton { .. }
-            | ActionTransform::Axis2dButton { .. } => self.input.is_button(),
+            | ActionTransform::Axis2dButton { .. } => input.is_button(),
             ActionTransform::Axis { .. } => {
-                matches!(self.input, InputBinding::GamepadAxis(_)) || self.input.is_relative()
+                matches!(input, InputBinding::GamepadAxis(_)) || input.is_relative()
             }
             ActionTransform::Axis2d { y, dead_zone } => {
-                *y != self.input
+                *y != input
                     && dead_zone.is_valid()
                     && matches!(
-                        (self.input, *y),
+                        (input, *y),
                         (InputBinding::GamepadAxis(_), InputBinding::GamepadAxis(_))
                             | (
                                 InputBinding::MouseMotionAxis(_),

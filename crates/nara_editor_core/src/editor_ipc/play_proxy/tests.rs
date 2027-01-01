@@ -314,10 +314,23 @@ fn buffered_capabilities_after_exit_only_confirm_the_snapshot() {
         let mut proxy = PlayProxy::default();
         let mut fixture = PlayFixture::ready();
         fixture.reply_to_describe(&capabilities_reply(STAMP));
-        fixture.exit_after_reply();
         start(&mut proxy, &mut fixture.play, request);
 
+        // Buffer the reply in the session before allowing the helper to exit. The
+        // proxy must only consume it after observing the process exit below.
         let deadline = Instant::now() + TEST_TIMEOUT;
+        let mut buffered = false;
+        while !buffered {
+            fixture
+                .play
+                .poll_channel_frames(|frame| {
+                    buffered |= frame.topic == nara_dev_protocol::dev_channel::TOPIC_BRIDGE;
+                })
+                .unwrap();
+            assert!(Instant::now() < deadline);
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        fixture.exit_after_reply();
         loop {
             match fixture.play.poll(|_| {}) {
                 Ok(PlayState::Exited(status)) => {
@@ -343,7 +356,8 @@ fn buffered_capabilities_after_exit_only_confirm_the_snapshot() {
         } else {
             assert!(
                 matches!(response, EditorControlResponse::LiveSnapshot { fence, .. }
-                if fence.fixed_tick == STAMP.fixed_tick)
+                if fence.fixed_tick == STAMP.fixed_tick),
+                "{response:?}"
             );
         }
         assert!(proxy.poll(Some(&mut fixture.play)).is_none());
@@ -429,6 +443,84 @@ fn dropped_proxy_releases_its_slot_for_the_same_session() {
     let fence = active_fence(read(&mut proxy, &mut fixture.play, PlayRead::Status));
     assert_eq!(fence.fixed_tick, STAMP.fixed_tick);
     fixture.play.stop(|_| {}).unwrap();
+}
+
+#[test]
+fn dropping_play_service_finishes_a_pending_read_with_the_client_still_connected() {
+    let root = tempfile::tempdir().unwrap();
+    let server = EditorControlServer::bind(root.path(), root.path(), 1).unwrap();
+    let discovery = server.discovery_path().to_owned();
+    let (wake, ready) = mpsc::channel();
+    let inbox = server
+        .into_background(move || wake.send(()).unwrap())
+        .unwrap();
+    let mut fixture = PlayFixture::ready();
+    fixture.silence_bridge();
+    let mut service = crate::editor_ipc::EditorPlayService::default();
+    let mut workspace = ProposalWorkspace::new();
+    thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut client = EditorControlClient::connect(root.path(), root.path()).unwrap();
+            let reply = client
+                .request(EditorControlEnvelope {
+                    request_id: 1,
+                    request: EditorControlRequest::GetPlayStatus,
+                })
+                .unwrap();
+            assert_error(reply.response, EditorIpcErrorCode::UnknownOutcome);
+            client
+        });
+        ready.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(inbox.poll(&mut workspace, |request| {
+            service.start(Some(&mut fixture.play), request)
+        }));
+        drop(service);
+        let _connected = client.join().unwrap();
+        drop(inbox);
+        assert!(!discovery.try_exists().unwrap());
+    });
+    fixture.play.stop(|_| {}).unwrap();
+}
+
+#[test]
+fn dropping_inbox_does_not_wait_for_a_stalled_or_panicking_wake() {
+    for panic in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let server = EditorControlServer::bind(root.path(), root.path(), 1).unwrap();
+        let discovery = server.discovery_path().to_owned();
+        let (wake, ready) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let inbox = server
+            .into_background(move || {
+                wake.send(()).unwrap();
+                assert!(!panic, "test wake panic");
+                let _ = blocked.recv_timeout(TEST_TIMEOUT);
+            })
+            .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut client = EditorControlClient::connect(root.path(), root.path()).unwrap();
+                let _ = client.request(EditorControlEnvelope {
+                    request_id: 1,
+                    request: EditorControlRequest::Ping,
+                });
+            });
+            ready.recv_timeout(TEST_TIMEOUT).unwrap();
+            let (done, dropped) = mpsc::channel();
+            scope.spawn(move || {
+                drop(inbox);
+                let _ = done.send(());
+            });
+            let result = dropped.recv_timeout(Duration::from_secs(2));
+            drop(release);
+            result.expect("drop waited for the wake callback");
+        });
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while discovery.try_exists().unwrap() {
+            assert!(Instant::now() < deadline, "worker did not unpublish");
+            thread::yield_now();
+        }
+    }
 }
 
 #[test]

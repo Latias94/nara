@@ -112,7 +112,8 @@ impl EditorControlServer {
         let (tx, rx) = mpsc::sync_channel(8);
         let (stop, shutdown) = mpsc::channel::<()>();
         let mut transport = self.transport;
-        let worker = std::thread::Builder::new()
+        let (released, stopped) = mpsc::channel();
+        std::thread::Builder::new()
             .name("nara-editor-ipc".into())
             .spawn(move || {
                 // The transport exposes a nonblocking drain but no readiness handle.
@@ -152,6 +153,9 @@ impl EditorControlServer {
                         break;
                     }
                 }
+                // Acknowledge endpoint cleanup before running arbitrary callback destructors.
+                drop(transport);
+                let _ = released.send(());
             })?;
         Ok(EditorControlInbox {
             endpoint,
@@ -159,7 +163,7 @@ impl EditorControlServer {
             rx,
             pending: RefCell::default(),
             stop,
-            worker: Some(worker),
+            stopped,
             authoring_leases: RefCell::new(self.authoring_leases),
         })
     }
@@ -173,15 +177,17 @@ pub struct EditorControlInbox {
     rx: mpsc::Receiver<Batch>,
     pending: RefCell<Option<Batch>>,
     stop: mpsc::Sender<()>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    stopped: mpsc::Receiver<()>,
     authoring_leases: RefCell<AuthoringLeaseStore>,
 }
 impl Drop for EditorControlInbox {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Wait for normal unpublication, never for a blocked wake callback, socket or
+        // thread-local destructor. A panicking worker disconnects the channel instead.
+        let _ = self
+            .stopped
+            .recv_timeout(std::time::Duration::from_millis(100));
     }
 }
 impl EditorControlInbox {
@@ -287,6 +293,8 @@ impl EditorPlayService {
 }
 impl Drop for EditorPlayService {
     fn drop(&mut self) {
+        // No session poll or socket I/O here. ReplyPort only tries to enqueue the
+        // terminal UnknownOutcome frame, even when the client has disconnected.
         self.poll(None);
     }
 }

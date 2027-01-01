@@ -519,11 +519,19 @@ fn collider_geometry_is_the_intersection_of_applicable_fields() {
     for (index, &(shape, fields)) in cases.iter().enumerate() {
         let id = entity(index as u64 + 1);
         let mut row = SceneEntity::new(id, shape);
-        row.set(&Collider3dSource {
-            shape: shape.into(),
-            ..Default::default()
-        })
-        .unwrap();
+        // Incomplete geometry can be present in an authored record before cook.
+        let schema = Collider3dSource::type_schema().unwrap();
+        let mut value = Collider3dSource::default().encode_component().unwrap();
+        value
+            .set_path(
+                &"shape".parse().unwrap(),
+                ComponentValue::String(shape.into()),
+            )
+            .unwrap();
+        row.components.insert(
+            schema.id().clone(),
+            SceneComponent::known(schema.version(), value),
+        );
         scene.entities.push(row);
         let model = InspectorModel::new(&scene, &[id], &registry);
         let visible: Vec<_> = model.components[0]
@@ -575,6 +583,41 @@ fn collider_geometry_is_the_intersection_of_applicable_fields() {
     );
     assert_eq!(*session.document().scene(), before);
     assert!(!session.can_undo());
+}
+
+#[test]
+fn pending_mesh_is_a_field_draft_only_and_can_be_cancelled() {
+    use nara_editor_core::EditorCommand;
+    use nara_reflect::Schema;
+    use nara_scene::components::Collider3dSource;
+
+    let schema = Collider3dSource::type_schema().unwrap();
+    let component = schema.id().clone();
+    let registry = EditorRegistry::new([schema], Default::default()).unwrap();
+    let mut scene = document(34);
+    let mut row = SceneEntity::new(entity(1), "Collider");
+    row.set(&Collider3dSource::default()).unwrap();
+    scene.entities.push(row);
+    let mut session = EditorSession::new(EditorDocument::new(scene.clone()).unwrap(), registry);
+    let shape = |name: &str| EditorCommand::SetField {
+        component: component.clone(),
+        entities: vec![entity(1)],
+        path: ComponentFieldPath::from_fields(["shape"]),
+        value: ComponentValue::String(name.into()),
+    };
+    assert!(session.apply(shape("mesh_bounds")).unwrap());
+    let draft = session.preview_scene().entities[0].components[&component].clone();
+    assert!(
+        session
+            .apply(EditorCommand::SetComponent {
+                component: component.clone(),
+                entities: vec![entity(1)],
+                value: draft,
+            })
+            .is_err()
+    );
+    assert!(session.apply(shape("cuboid")).unwrap());
+    assert_eq!(*session.document().scene(), scene);
 }
 
 #[test]
@@ -805,11 +848,23 @@ fn degenerate_colliders_are_diagnosed_before_cook() {
     let mut scene = document(39);
     for (i, radius) in [Some(0.), None].into_iter().enumerate() {
         let mut row = SceneEntity::new(entity(i as u64 + 1), "Invalid");
-        row.set(&ColliderSource {
-            radius,
-            half_extents: Vec2::ZERO,
-        })
-        .unwrap();
+        use nara_reflect::SchemaValue;
+        let schema = ColliderSource::type_schema().unwrap();
+        let mut value = ColliderSource::default().encode_component().unwrap();
+        value
+            .set_path(&"radius".parse().unwrap(), radius.encode().unwrap())
+            .unwrap();
+        value
+            .set_path(
+                &"half_extents".parse().unwrap(),
+                Vec2::ZERO.encode().unwrap(),
+            )
+            .unwrap();
+        row.components.insert(
+            schema.id().clone(),
+            SceneComponent::known(schema.version(), value),
+        );
+        assert!(row.typed::<ColliderSource>().is_err());
         row.set(&Collider3dSource {
             shape: if i == 0 { "convex_hull" } else { "trimesh" }.into(),
             vertices: vec![Vec3::ZERO; 4],
