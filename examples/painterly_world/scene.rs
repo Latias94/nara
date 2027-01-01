@@ -103,3 +103,69 @@ fn painterly_world_schedules_have_no_ambiguities() {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn valley_uses_impostor_groves_and_distant_terrain_effects() -> DemoResult<()> {
+    use nara::{asset::AssetResolver, render3d::MultiMeshDistanceLink};
+
+    let mut app = App::new();
+    let world = app.world_mut()?;
+    world.init_resource::<AssetServer>();
+    world.init_non_send::<RenderPassRegistry>();
+    setup_world(
+        &mut app,
+        RenderTarget::PrimaryWindow,
+        PainterlySettings::default(),
+        TimePreset::Afternoon,
+        SceneMotion::Still,
+    )?;
+
+    let world = app.world_mut()?;
+    let mut grove_sizes = Vec::new();
+    for (bark, link) in world
+        .query::<(&MultiMesh3d, &MultiMeshDistanceLink)>()
+        .iter(world)
+    {
+        let canopy = world.get::<MultiMesh3d>(link.0).expect("linked canopy");
+        assert_eq!(bark.instances, canopy.instances);
+        grove_sizes.push(bark.instances.as_slice().len());
+        assert_eq!(bark.max_distance, Some(84.0));
+        assert_eq!(bark.lods.len(), 2);
+        assert_eq!(canopy.lods.len(), 3);
+        for (lod, distance) in canopy.lods.iter().zip([28.0, 56.0, 84.0]) {
+            assert_eq!(lod.min_distance, distance);
+        }
+        let impostor = &canopy.lods[2];
+        let quad = AssetResolver::resolve(world, Some(&impostor.mesh))
+            .value
+            .expect("impostor quad");
+        assert_eq!(quad.indices().len(), 6);
+        let material = AssetResolver::resolve(world, impostor.material.as_ref())
+            .value
+            .expect("impostor material");
+        assert!(material.descriptor().custom_shader.is_some());
+        assert_eq!(material.textures().count(), 2);
+    }
+    grove_sizes.sort_unstable();
+    assert_eq!(grove_sizes, [10, 18, 27]);
+
+    let terrain = &world.query::<&Terrain3d>().single(world)?.settings;
+    assert_eq!(terrain.steep_triplanar_start, 0.18);
+    assert_eq!(terrain.steep_triplanar_end, 0.48);
+    assert_eq!(terrain.macro_uv_scale, 0.015);
+    assert_eq!(terrain.macro_blend_strength, 0.20);
+    assert!(
+        terrain.layers[1..=2]
+            .iter()
+            .all(|layer| layer.albedo_texture.is_some())
+    );
+    assert_eq!(terrain.far_shadow_steps, 12);
+    assert_eq!(terrain.far_shadow_max_distance, 220.0);
+
+    let fog = world.query::<&VolumetricFog3d>().single(world)?;
+    assert!(fog.enabled && fog.aerial_perspective.enabled);
+    assert_eq!(fog.base_density, 0.0);
+    assert_eq!(fog.max_distance, 220.0);
+    Ok(())
+}
