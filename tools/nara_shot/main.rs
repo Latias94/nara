@@ -174,6 +174,7 @@ fn write_json(
     if let Err(error) = encoded
         .map_err(io::Error::other)
         .and_then(|()| writeln!(stdout))
+        .and_then(|()| stdout.flush())
     {
         eprintln!("Could not write capture report: {error}");
         return std::process::ExitCode::from(3);

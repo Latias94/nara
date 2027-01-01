@@ -16,12 +16,15 @@ export async function roundTrip() {
         },
         error(error) { throw error; },
     });
-    encoder.configure({codec, width:64, height:64, bitrate:100000, framerate:30});
-    const input = new VideoFrame(canvas, {timestamp:33333});
-    encoder.encode(input, {keyFrame:true});
-    input.close();
-    await encoder.flush();
-    encoder.close();
+    try {
+        encoder.configure({codec, width:64, height:64, bitrate:100000, framerate:30});
+        const input = new VideoFrame(canvas, {timestamp:33333});
+        try { encoder.encode(input, {keyFrame:true}); }
+        finally { input.close(); }
+        await encoder.flush();
+    } finally {
+        if (encoder.state !== 'closed') encoder.close();
+    }
     const state = bridge.create(codec, 64, 64);
     try {
         if (!bridge.send(state, true, 33333, 33333, packet)) throw Error('unexpected backpressure');

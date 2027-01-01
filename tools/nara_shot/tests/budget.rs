@@ -184,3 +184,53 @@ fn usage_errors_keep_machine_format() {
         );
     }
 }
+
+#[test]
+fn invalid_outputs_and_selectors_are_classified_before_gpu_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("scene.npak");
+    std::fs::write(&archive, b"archive").unwrap();
+    std::fs::hard_link(&archive, dir.path().join("profile.json")).unwrap();
+    for (args, code, kind) in [
+        (
+            &[
+                "budget",
+                "--archive",
+                "scene.npak",
+                "--profile-out",
+                "profile.json",
+            ][..],
+            2,
+            "usage",
+        ),
+        (&["budget", "--scene", "  "], 2, "usage"),
+        (
+            &[
+                "scene",
+                "--archive",
+                "scene.npak",
+                "--out",
+                "missing/view.png",
+            ],
+            3,
+            "tool",
+        ),
+    ] {
+        for format in ["json", "json-lines"] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_nara-shot"))
+                .current_dir(dir.path())
+                .args(args)
+                .args(["--format", format])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            let lines = String::from_utf8(output.stdout).unwrap();
+            let summary: serde_json::Value =
+                serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+            assert_eq!(summary["exit_code"], code);
+            assert_eq!(summary["failure_kind"], kind);
+        }
+    }
+    assert_eq!(std::fs::read(&archive).unwrap(), b"archive");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}

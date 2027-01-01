@@ -147,3 +147,22 @@ fn decoder_errors_still_retire_the_previous_texture_generation() {
         t.submit_external(player.generation(), frame()).unwrap();
     }
 }
+
+#[test]
+fn invalid_cutscene_dimensions_produce_empty_coverage() {
+    for fit in [
+        VideoFit::Fit,
+        VideoFit::Fill,
+        VideoFit::Letterbox,
+        VideoFit::Stretch,
+    ] {
+        for x in [0., -1., f32::NAN, f32::INFINITY] {
+            assert_eq!(fit.rect([x, 1.], [1., 1.]), [0.; 4]);
+            assert_eq!(fit.rect([1., 1.], [1., x]), [0.; 4]);
+        }
+    }
+    assert_eq!(
+        VideoFit::Fill.rect([f32::MIN_POSITIVE, 1.], [f32::MAX, 1.]),
+        [0.; 4]
+    );
+}

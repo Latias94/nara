@@ -5,7 +5,7 @@ const source = readFileSync(new URL('../src/browser.rs',import.meta.url),'utf8')
 const js = source.split('inline_js = r#"')[1].split('"#)]')[0];
 const bridge = await import('data:text/javascript,'+encodeURIComponent(js));
 let closed = 0;
-function frame(timestamp){let disposed=false;return { timestamp, close(){assert.equal(disposed,false);disposed=true;closed++} }}
+function frame(timestamp){let disposed=false;return { timestamp, codedWidth:16, codedHeight:16, displayWidth:16, displayHeight:16, close(){assert.equal(disposed,false);disposed=true;closed++} }}
 globalThis.VideoDecoder = class {
   constructor(callbacks){this.callbacks=callbacks;this.decodeQueueSize=0}
   configure(){this.state='configured'}
@@ -228,4 +228,73 @@ bridge.release(held,key);
 bridge.release(held,lease);
 bridge.revoke(held);
 assert.equal(closed,41);
-console.log('41 frames closed exactly once. Timestamp order, backpressure, revoke, late output, failure, reset, invisible pictures, keyframe recovery and drain passed.');
+
+
+for (const n of [0,-1,1.5,NaN,Infinity,2**32+16,16385]) {
+  assert.equal(await bridge.probe('av01',n,16),false);
+  assert.throws(()=>bridge.create('av01',16,n), RangeError);
+}
+for (const invalid of [{timestamp:NaN},{timestamp:2**53},{duration:-1},{duration:Infinity},
+                       {codedWidth:2**32+16},{codedHeight:-1},{displayWidth:NaN},{displayHeight:0}]) {
+  const s=bridge.create('av01',16,16);
+  const before=closed;
+  assert(bridge.send(s,true,-1,1,bytes));
+  s.decoder.callbacks.output(Object.assign(frame(-1),invalid));
+  assert.equal(s.decoder.state,'closed');
+  assert.throws(()=>bridge.receive(s));
+  assert.equal(closed,before+1);
+}
+const stale=bridge.create('av01',16,16);
+for(const [pts,duration] of [[NaN,0],[0,-1],[1.5,0],[-(2**53),0],[0,2**53]]) {
+  assert.throws(()=>bridge.send(stale,true,pts,duration,bytes),RangeError);
+}
+assert.equal(stale.reorder,0);
+const late=stale.decoder.ondequeue;
+bridge.drain(stale);
+bridge.revoke(stale);
+const last=stale.lastProgress;
+late();
+await Promise.resolve();
+assert.equal(stale.lastProgress,last);
+assert.equal(stale.done,false);
+assert.throws(()=>bridge.drain(stale));
+for(const op of ['decode','flush']) {
+  const s=bridge.create('av01',16,16);
+  s.decoder[op]=()=>{throw Error('sync failure')};
+  assert.throws(()=>op==='decode'?bridge.send(s,true,1,1,bytes):bridge.drain(s),/sync failure/);
+  assert.equal(s.decoder.state,'closed');
+  assert.equal(bridge.pending(s),0);
+}
+assert.equal(closed,49);
+
+const padded=bridge.create('av01',16,16);
+for (const x of [0,17]) {
+  assert(bridge.send(padded,true,-1,0,bytes));
+  padded.decoder.callbacks.output(Object.assign(frame(-1),{
+    codedWidth:32,visibleRect:{x,y:0,width:16,height:16}
+  }));
+  if (x===0) {
+    const f=bridge.receive(padded);
+    assert.equal(f.timestamp,-1);
+    bridge.release(padded,f);
+  } else assert.throws(()=>bridge.receive(padded));
+}
+assert.equal(closed,51);
+// A live flush rejection retires both frames in the queue and leases in Rust.
+const rejected=bridge.create('av01',16,16);
+for (const pts of [0,1]) {
+  assert(bridge.send(rejected,true,pts,1,bytes));
+  rejected.decoder.callbacks.output(frame(pts));
+}
+const borrowed=bridge.receive(rejected);
+rejected.decoder.flush=()=>Promise.reject(Error('decoder failure'));
+assert.equal(bridge.drain(rejected),false);
+await Promise.resolve();
+assert(rejected.failed);
+assert.equal(rejected.decoder.state,'closed');
+assert.equal(bridge.pending(rejected),0);
+assert.throws(()=>bridge.drain(rejected));
+bridge.release(rejected,borrowed);
+bridge.revoke(rejected);
+assert.equal(closed,53);
+console.log('53 frames closed exactly once, including malformed, padded and late outputs.');

@@ -135,7 +135,11 @@ impl CaptureError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::InvalidRequest(_) => 2,
-            Self::ProfileOutput(_) | Self::ArchiveIo(_) | Self::Gpu(_) | Self::MissingOutput => 3,
+            Self::Output(_)
+            | Self::ProfileOutput(_)
+            | Self::ArchiveIo(_)
+            | Self::Gpu(_)
+            | Self::MissingOutput => 3,
             _ => 1,
         }
     }

@@ -75,20 +75,39 @@ pub fn run(options: &Options) -> Result<BudgetCapture, CaptureError> {
     run_with_profile(options, None)
 }
 
+fn validate_profile_output(path: &Path, archive: &Path) -> Result<(), CaptureError> {
+    use super::wire::CaptureValidationError::Bounds;
+    use nara_core::{
+        fs::{is_link, same_file},
+        vfs::open_regular,
+    };
+    let alias = || Bounds("profile path aliases the input archive");
+    if path == archive {
+        return Err(alias().into());
+    }
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(CaptureError::ProfileOutput(e)),
+    };
+    if is_link(&metadata) || !metadata.is_file() {
+        return Err(Bounds("profile output must be a regular file without a symlink").into());
+    }
+    let output = open_regular(path).map_err(CaptureError::ProfileOutput)?;
+    if same_file(&output, &open_regular(archive)?).map_err(CaptureError::ProfileOutput)? {
+        return Err(alias().into());
+    }
+    Ok(())
+}
+
 /// Optionally publish one ticket-aligned profile without changing the budget wire format.
 pub fn run_with_profile(
     options: &Options,
     profile_path: Option<&Path>,
 ) -> Result<BudgetCapture, CaptureError> {
     options.validate_request(None, None, true)?;
-    if let Some(path) = profile_path
-        && (path == options.archive
-            || (path.exists() && path.canonicalize()? == options.archive.canonicalize()?))
-    {
-        return Err(CaptureError::ProfileOutput(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "profile path aliases the input archive",
-        )));
+    if let Some(path) = profile_path {
+        validate_profile_output(path, &options.archive)?;
     }
     let (archive, archive_blake3) = capture::open_hashed_archive(&options.archive)?;
     let scene = capture::select_scene(&archive, options.scene.as_deref())?;

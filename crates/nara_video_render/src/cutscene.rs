@@ -9,6 +9,13 @@ pub enum VideoFit {
 }
 impl VideoFit {
     pub fn rect(self, source: [f32; 2], target: [f32; 2]) -> [f32; 4] {
+        if source
+            .into_iter()
+            .chain(target)
+            .any(|x| !x.is_finite() || x <= 0.)
+        {
+            return [0.; 4];
+        }
         let [w, h] = target;
         let [x, y] = source;
         let scale = match self {
@@ -16,6 +23,12 @@ impl VideoFit {
             Self::Fill => (w / x).max(h / y),
             Self::Stretch => return [0., 0., w, h],
         };
+        if ![x * scale, y * scale]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+        {
+            return [0.; 4];
+        }
         [
             (w - x * scale) * 0.5,
             (h - y * scale) * 0.5,
@@ -95,6 +108,10 @@ impl RenderPass for VideoCutscenePass {
         self.cache.clear()
     }
     fn execute(&mut self, c: &mut RenderPassContext<'_>) -> Result<()> {
+        self.cache.retain_mut(|p| {
+            p.groups.retain(|b| b.allocation.is_live());
+            p.epoch == c.epoch
+        });
         if !matches_destination(self.target, c.frame) {
             return Ok(());
         }
@@ -108,7 +125,6 @@ impl RenderPass for VideoCutscenePass {
             [dst.width as f32, dst.height as f32],
         );
         let format = c.target.format;
-        self.cache.retain(|p| p.epoch == c.epoch);
         let mut stats = self.stats.snapshot();
         let idx = if let Some(i) = self.cache.iter().position(|p| p.format == format) {
             i
@@ -129,7 +145,6 @@ impl RenderPass for VideoCutscenePass {
         };
         let p = &mut self.cache[idx];
         let key = out.allocation_id();
-        p.groups.retain(|b| b.allocation.is_live());
         let index = if let Some(i) = p.groups.iter().position(|b| b.allocation == key) {
             i
         } else {

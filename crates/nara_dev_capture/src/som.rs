@@ -94,18 +94,20 @@ impl Raster {
             .iter()
             .enumerate()
             .filter(|(_, d)| lens.submitted(d))
+            .map(|(index, d)| {
+                let depth = (!lens.flat && d.surface.alpha.is_blended()).then(|| lens.depth(d));
+                (index, d, depth)
+            })
             .collect();
         // Flat views have one constant depth and interleave all materials in painter order.
         // 3D uses a stable solid phase followed by back-to-front transparency.
         if !lens.flat {
-            visible.sort_by(|(_, a), (_, b)| {
-                match (a.surface.alpha.is_blended(), b.surface.alpha.is_blended()) {
-                    (true, true) => lens.depth(b).total_cmp(&lens.depth(a)),
-                    (left, right) => left.cmp(&right),
-                }
+            visible.sort_by(|(_, _, a), (_, _, b)| match (a, b) {
+                (Some(a), Some(b)) => b.total_cmp(a),
+                _ => a.is_some().cmp(&b.is_some()),
             });
         }
-        let count = visible.iter().try_fold(0u64, |total, (_, d)| {
+        let count = visible.iter().try_fold(0u64, |total, (_, d, _)| {
             total.checked_add(d.geometry.vertex_count() as u64)
         });
         let Some(count) =
@@ -147,7 +149,7 @@ impl Raster {
         let mut stats = snapshot.coverage(lens.flat, lens.mask);
         let mut submitted_multi = std::collections::HashSet::new();
         let mut previous_multi = None;
-        for (index, d) in visible {
+        for (index, d, _) in visible {
             let multi = (d.kind == SomDrawKind::MultiMesh3d).then_some(d.entity);
             let first = multi.is_none_or(|entity| submitted_multi.insert(entity));
             let extend = multi.is_some() && multi == previous_multi;
