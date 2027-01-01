@@ -265,6 +265,29 @@ pub struct Terrain3dSource {
     pub settings: TerrainSettings3d,
 }
 
+/// Absolute XZ footprint with inclusive minima and exclusive maxima.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct WorldRectXz3d {
+    pub min_x: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_z: f64,
+}
+
+impl WorldRectXz3d {
+    pub fn is_valid(self) -> bool {
+        [self.min_x, self.min_z, self.max_x, self.max_z]
+            .into_iter()
+            .all(f64::is_finite)
+            && self.min_x < self.max_x
+            && self.min_z < self.max_z
+    }
+
+    pub fn contains(self, [x, z]: [f64; 2]) -> bool {
+        (self.min_x..self.max_x).contains(&x) && (self.min_z..self.max_z).contains(&z)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, SchemaValue)]
 pub struct TerrainSettings3d {
     /// One to 16 layers. The first four map to the heightfield's RGBA splat channels.
@@ -284,6 +307,29 @@ pub struct TerrainSettings3d {
     pub ring_grid_resolution: u32,
     /// Depth of each rim's vertical skirt in local units.
     pub skirt_depth: f32,
+    /// Steep projection blend in 1 - normal.y. Equal endpoints at one disable it.
+    #[schema(default = 1.0)]
+    pub steep_triplanar_start: f32,
+    #[schema(default = 1.0)]
+    pub steep_triplanar_end: f32,
+    /// Repeats per metre.
+    #[schema(default = 0.01)]
+    pub macro_uv_scale: f32,
+    #[schema(default)]
+    pub macro_blend_strength: f32,
+    /// Zero disables distant heightfield shadow tracing.
+    #[schema(default)]
+    pub far_shadow_steps: u32,
+    #[schema(default = 500.0)]
+    pub far_shadow_max_distance: f32,
+    #[schema(default = true)]
+    pub cast_shadows: bool,
+    /// Visual only. Exclude from collision, navigation, scatter and surface accumulation.
+    #[schema(default)]
+    pub is_vista: bool,
+    /// Omit this area of a vista where the foreground terrain is drawn.
+    #[schema(default)]
+    pub vista_cutout_rect: Option<WorldRectXz3d>,
     pub render_layers: RenderLayers,
 }
 
@@ -307,6 +353,24 @@ impl TerrainSettings3d {
             &self.layers,
             self.height_blend_sharpness,
             self.material_splat.as_ref(),
+        )?;
+        crate::validation::unit("steep_triplanar_start", self.steep_triplanar_start)?;
+        crate::validation::unit("steep_triplanar_end", self.steep_triplanar_end)?;
+        crate::validation::require(
+            "steep_triplanar_end",
+            self.steep_triplanar_start <= self.steep_triplanar_end,
+            "a slope at or above steep_triplanar_start",
+        )?;
+        crate::validation::positive("macro_uv_scale", self.macro_uv_scale)?;
+        crate::validation::unit("macro_blend_strength", self.macro_blend_strength)?;
+        crate::validation::nonnegative_field(
+            "far_shadow_max_distance",
+            self.far_shadow_max_distance,
+        )?;
+        crate::validation::require(
+            "vista_cutout_rect",
+            self.vista_cutout_rect.is_none_or(WorldRectXz3d::is_valid),
+            "a finite nonempty rectangle",
         )?;
         crate::validation::unit("slope_start", self.slope_start)?;
         crate::validation::unit("slope_end", self.slope_end)?;
@@ -341,6 +405,15 @@ impl Default for TerrainSettings3d {
             lod_rings: 4,
             ring_grid_resolution: 32,
             skirt_depth: 1.0,
+            steep_triplanar_start: 1.0,
+            steep_triplanar_end: 1.0,
+            macro_uv_scale: 0.01,
+            macro_blend_strength: 0.0,
+            far_shadow_steps: 0,
+            far_shadow_max_distance: 500.0,
+            cast_shadows: true,
+            is_vista: false,
+            vista_cutout_rect: None,
             render_layers: RenderLayers::DEFAULT,
         }
     }

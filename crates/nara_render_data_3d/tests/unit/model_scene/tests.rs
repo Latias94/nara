@@ -1811,3 +1811,47 @@ fn resident_mesh_swap_with_an_unrelated_transform_edit_preserves_override() {
         &meshes[0]
     );
 }
+
+#[test]
+fn failed_publication_retains_generation_until_request_changes() {
+    let (reference, source) = test_model();
+    let mut app = model_app(source);
+    let world = app.world_mut().unwrap();
+    let handle = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let request = ModelScene3d::new(handle);
+    let root = world.spawn(request.clone()).id();
+    let mut assets = AssetSnapshot::new(world);
+    assets
+        .resolve(world, &request, LoadMode::Immediate)
+        .unwrap();
+    let model = PreparedModel::prepare(world, &request).unwrap();
+    let mut plan = plan_update(world, root, &model, &request, &assets).unwrap();
+    // Force a stale socket mapping after planning, exercising actual spawn and rollback.
+    plan.sockets.push((root, SOURCE.parse().unwrap()));
+    let assets = Arc::new(assets);
+    publish_deferred(
+        world,
+        root,
+        model,
+        plan,
+        Attempt {
+            request,
+            assets: assets.clone(),
+            failure: None,
+        },
+    );
+    for _ in 0..3 {
+        refresh(world);
+        assert!(world.get::<ModelSceneFailure>(root).is_some());
+        assert!(Arc::ptr_eq(
+            &world.get::<Attempt>(root).unwrap().assets,
+            &assets
+        ));
+        assert_eq!(world.query::<&ModelNode3d>().iter(world).count(), 0);
+    }
+    let mut request = world.get_mut::<ModelScene3d>(root).unwrap();
+    request.overrides.enable_shadows = !request.overrides.enable_shadows;
+    refresh(world);
+    assert!(world.get::<ModelInstance3d>(root).is_some());
+    assert!(world.get::<ModelSceneFailure>(root).is_none());
+}
