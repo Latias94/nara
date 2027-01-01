@@ -27,6 +27,8 @@ const SHADERS: &[BuiltinShader] = &[
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(not(feature = "wgpu"))]
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "wgpu")]
     {
         let shaders = std::path::PathBuf::from(

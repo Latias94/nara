@@ -5,6 +5,7 @@ fn main() {
     // `blake3`/`naga` non-optional here while WESL codegen stays gated behind `nara_shader_build`.
     use blake3 as _;
     use naga as _;
+    println!("cargo:rerun-if-changed=build.rs");
 }
 
 #[cfg(feature = "material")]
@@ -25,7 +26,7 @@ mod build_shaders {
     use std::fs;
 
     #[cfg(feature = "material")]
-    use nara_shader_build::build::write_builtins;
+    use nara_shader_build::build::PackedBuiltins;
     #[cfg(not(feature = "wgpu"))]
     use nara_shader_build::build::write_builtins_dedup;
     #[cfg(feature = "wgpu")]
@@ -356,30 +357,30 @@ mod build_shaders {
                 .join("shaders");
         let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
         let resolver = MultiRootResolver::new([shaders, core_shaders]);
-        #[cfg(feature = "material")]
-        write_sprite_shader_metadata(&resolver)?;
         #[cfg(feature = "wgpu")]
-        write_builtins_dedup_with_compute_reflections(&resolver, SHADERS, "::nara_render_core")?;
+        let builtins = write_builtins_dedup_with_compute_reflections(
+            &resolver,
+            SHADERS,
+            "::nara_render_core",
+        )?;
         #[cfg(not(feature = "wgpu"))]
-        write_builtins_dedup(&resolver, MATERIAL_SHADERS)?;
+        let builtins = write_builtins_dedup(&resolver, MATERIAL_SHADERS)?;
+        #[cfg(feature = "material")]
+        write_sprite_shader_metadata(&builtins)?;
         Ok(())
     }
 
     #[cfg(feature = "material")]
-    fn write_sprite_shader_metadata(resolver: &MultiRootResolver) -> Result<(), Box<dyn Error>> {
+    fn write_sprite_shader_metadata(builtins: &PackedBuiltins) -> Result<(), Box<dyn Error>> {
         const HOOK: &str = include_str!("tests/fixtures/sprite_hook.txt");
         println!("cargo:rerun-if-changed=tests/fixtures/sprite_hook.txt");
-        let variants = [FLAT_MATERIAL, NORMAL_MATERIAL, FORWARD_MATERIAL];
-        // Cooking needs the exact stripped WGSL for the program digests. The dedup writer
-        // only returns OUT_DIR and removes individual WGSL files, so cook before packing.
-        let out = write_builtins(resolver, &variants)?;
-        let bases =
-            variants.map(|shader| fs::read_to_string(out.join(format!("{}.wgsl", shader.name))));
-        let [flat, normal, forward] = bases;
-        let (flat, normal, forward) = (flat?, normal?, forward?);
-        let bases = [flat.as_str(), normal.as_str(), forward.as_str()];
+        let bases = [
+            builtins.source(FLAT_MATERIAL.name)?,
+            builtins.source(NORMAL_MATERIAL.name)?,
+            builtins.source(FORWARD_MATERIAL.name)?,
+        ];
         write_hook(
-            &out,
+            &builtins.out,
             bases,
             "sprite_shader_fixture",
             HOOK,
@@ -388,14 +389,14 @@ mod build_shaders {
         )?;
         println!("cargo:rerun-if-changed=tests/fixtures/dissolve_hook.txt");
         write_hook(
-            &out,
+            &builtins.out,
             bases,
             "dissolve_fixture",
             include_str!("tests/fixtures/dissolve_hook.txt"),
             &[("edge_color", "vec4<f32>"), ("progress", "f32")],
             &["noise"],
         )?;
-        write_stock_hooks(&out, bases)
+        write_stock_hooks(&builtins.out, bases)
     }
 
     #[cfg(feature = "material")]

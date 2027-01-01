@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
             .join("shaders");
     println!("cargo:shaders_dir={}", shaders.display());
-    println!("cargo:rerun-if-changed=build_shaders");
+    println!("cargo:rerun-if-changed=build_shaders/material_3d.rs");
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), core]);
     let emit_hook_metadata = env::var_os("CARGO_FEATURE_SHADER_REFLECT").is_some();
@@ -41,13 +41,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut oit = String::new();
     for module in ["froxel_lut", "surface_view", "oit_accum"] {
         let path = shaders.join("pbr").join(format!("{module}.wesl"));
-        let unit = std::fs::read_to_string(&path)?
+        let unit = resolver
+            .read_fragment(&path)?
             .parse()
             .map_err(|error| format!("{}: {error}", path.display()))?;
         oit.push_str(&nara_shader_build::lowering::emit(&unit, |_, _, _| {}));
     }
-    let out =
+    let builtins =
         write_builtins_dedup_with_fragments(&resolver, specs.iter(), vec![("oit_material", oit)])?;
-    material_3d::write_view_selector(&out, &specs)?;
+    material_3d::write_view_selector(&builtins.out, &specs)?;
     Ok(())
 }

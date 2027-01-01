@@ -697,7 +697,7 @@ impl<V: SurfacePoint> Runtime<V> {
                 self.history
                     .record_publication(publication.clone(), before.clone(), &self.world);
             }
-            return Ok(report);
+            Ok(report)
         }
         #[cfg(feature = "rollback")]
         {

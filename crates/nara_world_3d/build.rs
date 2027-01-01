@@ -95,9 +95,10 @@ const SHADERS: &[BuiltinShader] = &[
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(not(feature = "render"))]
     println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "render")]
-    if env::var_os("CARGO_FEATURE_RENDER").is_some() {
+    {
         compile_shaders()?;
         wind_sway::compile()?;
     }

@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if cfg!(feature = "shader-wesl") {
         // Keep build-time isolation validation for the helpers embedded by nara_render_shaders.
         write_public_helpers(
+            &resolver,
             &shaders,
             &out,
             &[

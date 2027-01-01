@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     env,
     error::Error,
@@ -27,6 +28,8 @@ use crate::{
 /// Resolves package modules from mounted shader roots in search order.
 pub struct MultiRootResolver {
     roots: Vec<ShaderRoot>,
+    // A renderer can build multiple catalogs. Remember which inputs Cargo already knows.
+    files: RefCell<BTreeMap<PathBuf, bool>>,
 }
 
 struct ShaderRoot {
@@ -84,6 +87,28 @@ impl MultiRootResolver {
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             roots: roots.into_iter().map(ShaderRoot::new).collect(),
+            files: RefCell::default(),
+        }
+    }
+
+    /// Read a standalone shader fragment before writing the catalog that uses it.
+    pub fn read_fragment(&self, path: &Path) -> std::io::Result<String> {
+        let file = path.canonicalize()?;
+        let source = fs::read_to_string(&file)?;
+        self.files.borrow_mut().entry(file).or_default();
+        Ok(source)
+    }
+
+    fn emit_dependencies(&self) {
+        let mut files = self.files.borrow_mut();
+        if !files.values().any(|&emitted| emitted) {
+            println!("cargo:rerun-if-changed=build.rs");
+        }
+        for (file, emitted) in files.iter_mut() {
+            if !*emitted {
+                println!("cargo:rerun-if-changed={}", display_path(file));
+                *emitted = true;
+            }
         }
     }
 }
@@ -114,7 +139,10 @@ impl Resolver for MultiRootResolver {
         }
         for root in &self.roots {
             match root.resolve(path) {
-                Ok(file) => return Ok(file),
+                Ok(file) => {
+                    self.files.borrow_mut().entry(file.clone()).or_default();
+                    return Ok(file);
+                }
                 Err(ResolveError::FileNotFound(..)) => continue,
                 Err(error) => return Err(error),
             }
@@ -216,13 +244,29 @@ pub fn write_builtins<'a>(
     Ok(compiled.out)
 }
 
+/// The exact WGSL inputs to the verified pool, including any stripped material bases.
+pub struct PackedBuiltins {
+    pub out: PathBuf,
+    sources: Vec<(&'static str, String)>,
+}
+
+impl PackedBuiltins {
+    pub fn source(&self, name: &str) -> Result<&str, String> {
+        self.sources
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, source)| source.as_str())
+            .ok_or_else(|| format!("missing packed shader {name}"))
+    }
+}
+
 /// Writes validated WGSL packed into a deduplicated pool (`builtins.pool.wgsl`) and LEB128 span
 /// stream (`builtins.ops.bin`), exposing lazily reconstructed `&'static str` accessors and
 /// verifying byte-for-byte round-trip equality for every shader during the build.
 pub fn write_builtins_dedup<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     write_dedup(resolver, shaders, None, Vec::new())
 }
 
@@ -232,7 +276,7 @@ pub fn write_builtins_dedup_with_compute_reflections<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     type_prefix: &str,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     write_dedup(resolver, shaders, Some(type_prefix), Vec::new())
 }
 
@@ -242,7 +286,7 @@ pub fn write_builtins_dedup_with_fragments<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     fragments: Vec<(&'static str, String)>,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     write_dedup(resolver, shaders, None, fragments)
 }
 
@@ -251,7 +295,7 @@ fn write_dedup<'a>(
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
     compute_types: Option<&str>,
     fragments: Vec<(&'static str, String)>,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<PackedBuiltins, Box<dyn Error>> {
     let mut catalog = String::from(
         "#[cfg(test)]\n#[allow(dead_code)]\npub fn all_builtins() -> Vec<(&'static str, &'static str)> {\n    vec![\n",
     );
@@ -344,7 +388,10 @@ fn write_dedup<'a>(
     fs::write(compiled.out.join("builtins.pool.wgsl"), &encoded.pool)?;
     fs::write(compiled.out.join("builtins.ops.bin"), &encoded.ops)?;
     fs::write(compiled.out.join("builtins.rs"), compiled.symbols.emit())?;
-    Ok(compiled.out)
+    Ok(PackedBuiltins {
+        out: compiled.out,
+        sources: compiled.sources,
+    })
 }
 
 struct CompiledBuiltins {
@@ -359,9 +406,6 @@ fn compile_builtins<'a>(
     compute_types: Option<&str>,
     mut declare_shader: impl FnMut(&mut GeneratedSymbols, usize, &str, &str) -> Result<(), String>,
 ) -> Result<CompiledBuiltins, Box<dyn Error>> {
-    for root in &resolver.roots {
-        println!("cargo:rerun-if-changed={}", display_path(&root.declared));
-    }
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
     let mut symbols = GeneratedSymbols::default();
     let mut sources = Vec::new();
@@ -445,6 +489,7 @@ fn compile_builtins<'a>(
             ),
         )?;
     }
+    resolver.emit_dependencies();
     Ok(CompiledBuiltins {
         out,
         symbols,
@@ -737,6 +782,7 @@ fn compiler_options() -> CompileOptions {
 }
 
 pub fn write_public_helpers(
+    inputs: &MultiRootResolver,
     shaders: &Path,
     out: &Path,
     helpers: &[&str],
@@ -751,7 +797,7 @@ pub fn write_public_helpers(
         let path: ModulePath = name.parse()?;
         resolver.add_module(
             path.clone(),
-            fs::read_to_string(shaders.join(&file))?.into(),
+            inputs.read_fragment(&shaders.join(&file))?.into(),
         );
         writeln!(
             catalog,
@@ -784,9 +830,80 @@ pub fn write_public_helpers(
 
     catalog.push_str("];\n");
     fs::write(out.join("nara_modules.rs"), catalog)?;
+    inputs.emit_dependencies();
     Ok(())
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/workgroup_reflection.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dependency_tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_fragment_also_resolved_by_a_second_catalog_is_tracked_once() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/unit");
+        let file = root.join("ray_query.wesl");
+        let resolver = MultiRootResolver::new([root]);
+        resolver.read_fragment(&file).unwrap();
+        resolver.emit_dependencies();
+        let resolved = resolver
+            .fs_path(&"package::ray_query".parse().unwrap())
+            .unwrap();
+        assert_eq!(resolver.files.borrow().len(), 1);
+        assert!(resolver.files.borrow()[&resolved]);
+    }
+
+    #[test]
+    fn tracks_only_resolved_files_across_conditional_and_transitive_imports() {
+        let id = nara_core::EntityUuid::try_random().unwrap();
+        let dir = env::temp_dir().join(format!("nara-shader-inputs-{id}"));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let root = fixture.0.canonicalize().unwrap();
+        let shared = root.join("shared");
+        fs::create_dir(&shared).unwrap();
+        let entry = root.join("main.wesl");
+        let leaf = shared.join("leaf.wesl");
+        let middle = shared.join("middle.wesl");
+        fs::write(
+            &entry,
+            "@if(ENABLED) import package::middle::value;
+             @compute @workgroup_size(1) fn run() { @if(ENABLED) let x = value(); }",
+        )
+        .unwrap();
+        fs::write(
+            &middle,
+            "import package::leaf::X; fn value() -> u32 { return X; }",
+        )
+        .unwrap();
+        fs::write(&leaf, "const X = 1u;").unwrap();
+        fs::write(shared.join("unused.wesl"), "const UNUSED = 0u;").unwrap();
+
+        let resolver = MultiRootResolver::new([root, shared]);
+        let module = "package::main".parse().unwrap();
+        let mut options = compiler_options();
+        options.features.set("ENABLED", false);
+        wesl::compile(&module, &options, &resolver).unwrap();
+        assert_eq!(resolver.files.borrow().len(), 1);
+        assert!(resolver.files.borrow().contains_key(&entry));
+
+        options.features.set("ENABLED", true);
+        wesl::compile(&module, &options, &resolver).unwrap();
+        resolver.fs_path(&module).unwrap();
+        assert_eq!(
+            resolver.files.borrow().keys().collect::<Vec<_>>(),
+            [&entry, &leaf, &middle]
+        );
+    }
+}

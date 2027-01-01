@@ -9,6 +9,8 @@ use nara_shader_build::build::{
 const SHADERS: &[BuiltinShader] = &[BuiltinShader::stock("SPRITE_3D", "sprite3d::sprite3d")];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(not(feature = "wgpu"))]
+    println!("cargo:rerun-if-changed=build.rs");
     #[cfg(feature = "wgpu")]
     {
         let shaders = std::path::PathBuf::from(
