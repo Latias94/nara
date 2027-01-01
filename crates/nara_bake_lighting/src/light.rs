@@ -136,7 +136,7 @@ impl Light {
         shadows_enabled: bool,
     ) -> Self {
         Self {
-            rgb,
+            rgb: finite_non_neg_clamped(rgb),
             kind: LightKind::Directional(-forward),
             layers,
             shadows_enabled,
@@ -152,7 +152,10 @@ impl Light {
         cone: Option<(Vec3, f32, f32)>,
         layers: RenderLayers,
         shadows_enabled: bool,
-    ) -> Self {
+    ) -> Option<Self> {
+        if !range.is_finite() || range <= 0.0 {
+            return None;
+        }
         let cone = cone.map(|(forward, inner, outer)| {
             let (sin, cos) = outer.sin_cos();
             Cone {
@@ -162,8 +165,8 @@ impl Light {
                 uv_scale: 0.5 * cos.max(0.0) / sin.max(1.0e-6),
             }
         });
-        Self {
-            rgb,
+        Some(Self {
+            rgb: finite_non_neg_clamped(rgb),
             kind: LightKind::Local {
                 position,
                 range,
@@ -173,10 +176,13 @@ impl Light {
             shadows_enabled,
             cookie: None,
             uuid: None,
-        }
+        })
     }
 
     pub(super) fn area(light: AreaLight3d, world: Affine3A, layers: RenderLayers) -> Option<Self> {
+        if !light.range.is_finite() || light.range <= 0.0 {
+            return None;
+        }
         // Use the full affine to construct the same parallelogram and normal as world_rect.
         let right = world.transform_vector3(Vec3::X) * (light.width * 0.5);
         let up = world.transform_vector3(Vec3::Y) * (light.height * 0.5);
@@ -197,7 +203,7 @@ impl Light {
             right * x + up * y
         });
         Some(Self {
-            rgb: limit(rgb(light.color) * light.intensity),
+            rgb: scaled_radiance(rgb(light.color), light.intensity),
             kind: LightKind::Area {
                 center: world.translation.into(),
                 offsets,
@@ -231,6 +237,10 @@ impl Light {
                 ..
             } => (center, offsets, range),
         };
+        // Unbounded glTF lights still use local attenuation, but need global lookup.
+        if range >= f32::MAX * 0.5 {
+            return None;
+        }
         // Invert the two rounded operations in (center - origin) + offset.
         // Enclose the intermediate difference before adding the center in f64.
         let mut min = Vec3::splat(f32::INFINITY);
@@ -246,7 +256,7 @@ impl Light {
                 max[i] = max[i].max(((x + f64::from(hi)) as f32).next_up());
             }
         }
-        Some((min, max))
+        (min.is_finite() && max.is_finite()).then_some((min, max))
     }
     pub(super) fn samples_at(&self, origin: Vec3) -> impl Iterator<Item = LightSample> + '_ {
         let count = if matches!(self.kind, LightKind::Area { .. }) {
@@ -317,7 +327,7 @@ impl Light {
         Some(LightSample {
             direction,
             distance,
-            radiance: limit(self.rgb * filter * attenuation),
+            radiance: finite_non_neg_clamped(self.rgb * filter * attenuation),
         })
     }
 }
@@ -374,9 +384,78 @@ impl ShadowIndex {
 }
 
 fn range_window(ratio: f32) -> Option<f32> {
-    (ratio < 1.0).then(|| (1.0 - ratio.powi(4)).powi(2))
+    (0.0..1.0)
+        .contains(&ratio)
+        .then(|| (1.0 - ratio.powi(4)).powi(2))
 }
 
-pub(super) fn limit(color: Vec3) -> Vec3 {
-    color.clamp(Vec3::ZERO, Vec3::splat(MAX_RADIANCE))
+pub(super) fn scaled_radiance(color: Vec3, intensity: f32) -> Vec3 {
+    if intensity.is_finite() && intensity > 0.0 {
+        finite_non_neg_clamped(color * intensity)
+    } else {
+        Vec3::ZERO
+    }
+}
+
+// Repair each lane before clamping so NaN never becomes a negative SH extremum.
+pub(super) fn finite_signed_clamped(value: Vec3) -> Vec3 {
+    value.map(|v| {
+        if v.is_finite() {
+            v.clamp(-MAX_RADIANCE, MAX_RADIANCE)
+        } else {
+            0.0
+        }
+    })
+}
+
+pub(super) fn finite_non_neg_clamped(value: Vec3) -> Vec3 {
+    finite_signed_clamped(value).max(Vec3::ZERO)
+}
+
+#[test]
+fn invalid_ranges_cannot_create_light_samples() {
+    let layers = RenderLayers::DEFAULT;
+    assert_eq!(range_window(-0.25), None);
+    for range in [-1., 0., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for cone in [None, Some((Vec3::Z, 0.2, 0.4))] {
+            assert!(Light::local(Vec3::ZERO, range, Vec3::ONE, cone, layers, true).is_none());
+        }
+        assert!(
+            Light::area(
+                AreaLight3d {
+                    range,
+                    ..Default::default()
+                },
+                Affine3A::IDENTITY,
+                layers
+            )
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn invalid_light_lanes_do_not_erase_valid_channels() {
+    let layers = RenderLayers::DEFAULT;
+    let color = Vec3::new(f32::NAN, f32::INFINITY, 2.);
+    let directional = Light::directional(Vec3::Z, color, layers, false);
+    let local = Light::local(Vec3::ZERO, 3., color, None, layers, false).unwrap();
+    for light in [directional, local] {
+        assert_eq!(light.rgb, Vec3::Z * 2.);
+        let sample = light.samples_at(Vec3::X).next().unwrap();
+        assert!(sample.radiance.is_finite() && sample.radiance.z > 0.);
+    }
+    for intensity in [f32::NAN, f32::INFINITY, -1.] {
+        assert_eq!(scaled_radiance(Vec3::X, intensity), Vec3::ZERO);
+        let light = Light::area(
+            AreaLight3d {
+                intensity,
+                ..Default::default()
+            },
+            Affine3A::IDENTITY,
+            layers,
+        )
+        .unwrap();
+        assert_eq!(light.rgb, Vec3::ZERO);
+    }
 }

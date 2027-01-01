@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::{
     BakeError,
     input::Products,
+    light::scaled_radiance,
     texture::{rgb, sample},
 };
 
@@ -82,7 +83,7 @@ impl Views {
             let settings = row.typed::<EnvironmentSettings3d>()?.unwrap_or_default();
             Source::Gradient(
                 [sky.ground, sky.horizon, sky.zenith]
-                    .map(|color| rgb(color) * settings.intensity.max(0.0)),
+                    .map(|color| scaled_radiance(rgb(color), settings.intensity)),
             )
         } else {
             Source::None
@@ -203,7 +204,7 @@ impl Environment {
                     address_mode_u: AddressMode::Repeat,
                     ..SamplerDescriptor::LINEAR_CLAMP
                 };
-                sample(image, uv, sampler).truncate() * settings.intensity.max(0.0)
+                scaled_radiance(sample(image, uv, sampler).truncate(), settings.intensity)
             }
         }
     }
@@ -252,4 +253,28 @@ fn only_enabled_pbr_views_contribute_and_explicit_masks_win() {
     assert!(sky.sample(Vec3::Y).length_squared() > 0.0);
     assert!(sky.replaces_diffuse_ibl());
     assert!(warnings.is_empty());
+}
+
+#[test]
+fn nonfinite_panorama_intensity_cannot_poison_black_channels() {
+    use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
+    let image = Arc::new(
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 0, 0, 255],
+        )
+        .unwrap(),
+    );
+    for intensity in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let sky = Environment::Panorama(
+            image.clone(),
+            EnvironmentSettings3d {
+                intensity,
+                ..Default::default()
+            },
+        );
+        assert_eq!(sky.sample(Vec3::Y), Vec3::ZERO);
+    }
 }

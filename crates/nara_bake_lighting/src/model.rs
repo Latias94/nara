@@ -271,6 +271,10 @@ fn attach_camera(
     Ok(())
 }
 
+// glTF omits the cutoff for unbounded point and spot lights. Light::extent
+// keeps this finite scene representation out of the local light BVH.
+const UNBOUNDED_RANGE: f32 = f32::MAX;
+
 fn attach_light(row: &mut SceneEntity, light: &ModelLight, shadows: bool) -> Result<(), BakeError> {
     attachment_pose(row, light.local_axes)?;
     let [r, g, b] = light.color.to_array();
@@ -284,7 +288,7 @@ fn attach_light(row: &mut SceneEntity, light: &ModelLight, shadows: bool) -> Res
         ModelLightKind::Point { range } => row.set(&PointLight {
             color,
             intensity,
-            range: range.unwrap_or(f32::MAX),
+            range: range.unwrap_or(UNBOUNDED_RANGE),
             shadows_enabled: shadows && range.is_some(),
         })?,
         ModelLightKind::Spot {
@@ -294,7 +298,7 @@ fn attach_light(row: &mut SceneEntity, light: &ModelLight, shadows: bool) -> Res
         } => row.set(&SpotLight {
             color,
             intensity,
-            range: range.unwrap_or(f32::MAX),
+            range: range.unwrap_or(UNBOUNDED_RANGE),
             inner_angle,
             outer_angle,
             shadows_enabled: shadows && range.is_some(),
@@ -368,5 +372,43 @@ fn embedded_cameras_keep_axes_frustum_and_enable_gate() {
             row.typed::<Transform>().unwrap().unwrap().rotation,
             axes.try_decompose_trs().unwrap().1
         );
+    }
+}
+
+#[test]
+fn unbounded_model_lights_keep_the_max_range_sentinel() {
+    use nara_core::{LinearRgb, Vec3};
+    for kind in [
+        ModelLightKind::Point { range: None },
+        ModelLightKind::Spot {
+            range: None,
+            inner_angle: 0.2,
+            outer_angle: 0.4,
+        },
+    ] {
+        let mut row = SceneEntity::new(
+            "0513a100-1111-7000-8000-000000000006".parse().unwrap(),
+            "Light",
+        );
+        let source = ModelLight {
+            name: None,
+            local_axes: ModelLocalAxes {
+                right: Vec3::X,
+                up: Vec3::Y,
+                forward: Vec3::NEG_Z,
+            },
+            color: LinearRgb::splat(1.),
+            intensity: 1.,
+            kind,
+        };
+        attach_light(&mut row, &source, true).unwrap();
+        let (range, shadows) = if let Some(light) = row.typed::<PointLight>().unwrap() {
+            (light.range, light.shadows_enabled)
+        } else {
+            let light = row.typed::<SpotLight>().unwrap().unwrap();
+            (light.range, light.shadows_enabled)
+        };
+        assert_eq!(range, f32::MAX);
+        assert!(!shadows);
     }
 }

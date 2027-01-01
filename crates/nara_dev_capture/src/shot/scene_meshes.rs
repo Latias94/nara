@@ -105,6 +105,7 @@ impl SceneMeshes {
                 let uuid = std::iter::successors(Some(entity.id()), |&child| {
                     world.get::<ChildOf>(child).map(ChildOf::parent)
                 })
+                .take(world.entities().len() as usize)
                 .find_map(|ancestor| {
                     manager
                         .address_of(world, ancestor)
@@ -563,6 +564,22 @@ mod tests {
         assert_eq!(report.unresolved_meshes, 2);
         assert_eq!(report.total_findings(), MAX_MATERIAL_FINDINGS as u64 + 5);
         assert_eq!(report.omitted_findings(), 5);
+    }
+
+    #[test]
+    fn cyclic_parents_leave_unmanaged_mesh_without_a_scene_address() {
+        let mut world = World::new();
+        world.init_resource::<SceneManager>();
+        world.init_resource::<Assets<ModelAsset>>();
+        let mesh = nara_render_3d::geometry::quad(nara_core::Vec2::ONE).unwrap();
+        let a = world
+            .spawn((GlobalTransform::IDENTITY, Mesh3d::from_mesh(mesh)))
+            .id();
+        let b = world.spawn(ChildOf(a)).id();
+        world.entity_mut(a).insert(ChildOf(b));
+        let snapshot = SceneMeshes::freeze(&mut world);
+        assert_eq!(snapshot.meshes.len(), 1);
+        assert_eq!(snapshot.meshes[0].uuid, None);
     }
 
     #[test]

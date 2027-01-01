@@ -1,5 +1,5 @@
 use nara_asset::image::{
-    AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageFormat, SamplerDescriptor,
+    AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageFormat, ImageMip, SamplerDescriptor,
     f16_to_f32,
 };
 use nara_core::{Color, Vec2, Vec3, Vec4};
@@ -9,7 +9,23 @@ pub(super) fn rgb(color: Color) -> Vec3 {
 }
 
 pub(super) fn sample(image: &ImageAsset, uv: Vec2, sampler: SamplerDescriptor) -> Vec4 {
-    let mip = image.resident_base_mip();
+    let uv = uv.map(|v| if v.is_finite() { v } else { 0.0 });
+    sample_mip(
+        image.resident_base_mip(),
+        image.format(),
+        image.color_space(),
+        uv,
+        sampler,
+    )
+}
+
+fn sample_mip(
+    mip: ImageMip<'_>,
+    format: ImageFormat,
+    color_space: ImageColorSpace,
+    uv: Vec2,
+    sampler: SamplerDescriptor,
+) -> Vec4 {
     let extent = mip.extent;
     let bytes = mip.bytes;
     let wrap = |value: f32, mode| match mode {
@@ -27,7 +43,7 @@ pub(super) fn sample(image: &ImageAsset, uv: Vec2, sampler: SamplerDescriptor) -
             i.clamp(0, size - 1) as usize
         }
     };
-    let is_hdr = image.format() == ImageFormat::Rgba16Float;
+    let is_hdr = format == ImageFormat::Rgba16Float;
     let texel = |x: i32, y: i32| {
         let x = address(x, extent.width, sampler.address_mode_u);
         let y = address(y, extent.height, sampler.address_mode_v);
@@ -37,10 +53,15 @@ pub(super) fn sample(image: &ImageAsset, uv: Vec2, sampler: SamplerDescriptor) -
             let g = f16_to_f32(u16::from_le_bytes([bytes[index + 2], bytes[index + 3]]));
             let b = f16_to_f32(u16::from_le_bytes([bytes[index + 4], bytes[index + 5]]));
             let a = f16_to_f32(u16::from_le_bytes([bytes[index + 6], bytes[index + 7]]));
-            return Vec4::new(r, g, b, a);
+            let alpha = if a.is_finite() {
+                a.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            return super::light::finite_non_neg_clamped(Vec3::new(r, g, b)).extend(alpha);
         }
         let index = (y * extent.width as usize + x) * 4;
-        if image.color_space() == ImageColorSpace::Srgb {
+        if color_space == ImageColorSpace::Srgb {
             let color = Color::from_srgb_u8(
                 bytes[index],
                 bytes[index + 1],
@@ -80,6 +101,57 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn invalid_hdr_lanes_are_repaired_before_interpolation() {
+        let bytes = [f32::NAN, f32::INFINITY, -1., f32::NAN, 4., 2., 1., 2.]
+            .into_iter()
+            .flat_map(|v| f32_to_f16(v).to_le_bytes())
+            .collect::<Vec<_>>();
+        // ImageAsset::new validates HDR values. Exercise the sampler at its raw mip boundary.
+        let mip = ImageMip {
+            extent: ImageExtent::new(2, 1),
+            bytes: &bytes,
+        };
+        let read = |u| {
+            sample_mip(
+                mip,
+                ImageFormat::Rgba16Float,
+                ImageColorSpace::Linear,
+                Vec2::new(u, 0.5),
+                SamplerDescriptor::LINEAR_CLAMP,
+            )
+        };
+        assert_eq!(read(0.25), Vec4::W);
+        assert_eq!(read(0.5), Vec4::new(2., 1., 0.5, 1.));
+        assert_eq!(read(0.75), Vec4::new(4., 2., 1., 1.));
+    }
+
+    #[test]
+    fn invalid_uv_axes_fall_back_to_zero_before_filtering() {
+        let image = ImageAsset::new(
+            ImageExtent::new(1, 2),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![255, 0, 0, 255, 0, 255, 0, 255],
+        )
+        .unwrap();
+        for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            for sampler in [
+                SamplerDescriptor::LINEAR_CLAMP,
+                SamplerDescriptor::NEAREST_CLAMP,
+            ] {
+                assert_eq!(
+                    sample(&image, Vec2::new(bad, 1.), sampler),
+                    Vec4::new(0., 1., 0., 1.)
+                );
+                assert_eq!(
+                    sample(&image, Vec2::new(0., bad), sampler),
+                    Vec4::new(1., 0., 0., 1.)
+                );
+            }
+        }
+    }
 
     struct CountingProvider(AtomicUsize);
     impl ImageMipProvider for CountingProvider {

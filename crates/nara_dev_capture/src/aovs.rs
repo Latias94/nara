@@ -52,6 +52,21 @@ pub struct CapturedView {
     pub coverage: SomCoverageStats,
 }
 
+fn perspective_depth(near: f32, far: f32, z: f32) -> f32 {
+    let z = z.clamp(0.0, 1.0);
+    let numerator = near * z;
+    numerator / (far * (1.0 - z) + numerator)
+}
+
+#[test]
+fn perspective_depth_preserves_endpoints_at_extreme_far_near_ratios() {
+    let depth = |z| perspective_depth(0.01, 1e6, z);
+    assert_eq!(depth(1.0), 1.0);
+    assert_eq!(depth(1.01), 1.0);
+    assert_eq!(depth(-0.01), 0.0);
+    assert!((depth(0.5) - 1e-8).abs() < 1e-14);
+}
+
 fn check(cancel: &AtomicBool) -> Result<(), CaptureError> {
     if cancel.load(Ordering::Acquire) {
         Err(CaptureError::Cancelled)
@@ -237,7 +252,7 @@ pub fn capture_with_progress(
                                     let linear = match camera.projection {
                                         DiagnosticProjection::Perspective3d {
                                             near, far, ..
-                                        } => near * z / (far - z * (far - near)),
+                                        } => perspective_depth(near, far, z),
                                         _ => z,
                                     };
                                     let v = ((1. - linear) * 255.).round() as u8;
