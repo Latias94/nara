@@ -268,7 +268,7 @@ impl ActionMapDefinition {
 }
 
 /// Keeps the original reservation alive for a definition or an admitted seat.
-pub(crate) type RetentionOwner<T = dyn Any + Send + Sync> = Arc<T>;
+pub(crate) type RetentionOwner = Arc<dyn Any + Send + Sync>;
 
 /// A cheap shared handle that captures one immutable definition and its actual owner together.
 ///
@@ -301,7 +301,7 @@ impl fmt::Debug for ActionMapBindings {
 
 impl ActionMapBindings {
     #[must_use]
-    pub fn from_owner<T>(owner: RetentionOwner<T>) -> Self
+    pub fn from_owner<T>(owner: Arc<T>) -> Self
     where
         T: AsRef<ActionMapDefinition> + Send + Sync + 'static,
     {

@@ -404,6 +404,20 @@ fn blend_modes_handle_overlap_and_unassociated_alpha() {
 }
 
 #[test]
+fn circle_distance_preserves_small_offsets_and_large_radii() {
+    assert!(sd_circle(Vec2::new(1e-23, 0.), 1e-24) > 0.);
+    assert_eq!(sd_circle(Vec2::new(f32::MAX, 0.), f32::MAX), 0.);
+}
+
+#[test]
+fn distant_disc_preserves_full_coverage_at_the_last_interior_pixel() {
+    let mut canvas = Canvas2d::new(11, 1).unwrap();
+    canvas.draw_disc(Vec2::new(-16_777_216., 0.5), 16_777_226., Color::WHITE);
+    assert_eq!(canvas.pixels()[9].a, 1.);
+    assert_eq!(canvas.pixels()[10].a, 0.);
+}
+
+#[test]
 fn raster_shapes_clip_and_match_coverage_masks() {
     let mut canvas = Canvas2d::new(5, 5).unwrap();
     let center = Vec2::splat(2.5);

@@ -186,7 +186,9 @@ impl RuntimeFaultReporter {
     // Bevy erases a constructed observer's system and only accepts a function
     // pointer as its handler. Its final condition and handler run synchronously
     // on the triggering thread. Keep this binding separate from the enclosing
-    // schedule, even when a different app owns that schedule.
+    // schedule, even when a different app owns that schedule. Nested direct
+    // world.trigger calls across apps can overwrite this single slot. Use a
+    // typed observer system with App::add_observer for such calls.
     pub(crate) fn guard_observer(
         self,
         observer: nara_ecs::bevy_ecs::observer::Observer,
@@ -236,7 +238,7 @@ impl Drop for ExecutionFaultScope {
 }
 
 fn handle_observer_error(error: BevyError, context: ErrorContext) {
-    if let Some(owner) = OBSERVER_OWNER.with_borrow(Weak::upgrade) {
+    if let Some(owner) = OBSERVER_OWNER.take().upgrade() {
         let _scope = RuntimeFaultReporter(owner).scope();
         handle_execution_error(error, context);
     } else {
@@ -299,4 +301,23 @@ impl RuntimeCommandsExt for Commands<'_, '_> {
             }
         });
     }
+}
+
+#[test]
+fn raw_observer_error_consumes_the_thread_local_owner() {
+    use nara_ecs::bevy_ecs::prelude::{Event, Observer, On};
+
+    #[derive(Event)]
+    struct Trigger;
+
+    let mut app = crate::App::new();
+    app.add_observer(Observer::new(|_: On<Trigger>| -> Result<(), BevyError> {
+        Err(BevyError::error(std::io::Error::other("observer failed")))
+    }))
+    .unwrap();
+    app.initialize_simulation().unwrap();
+    app.world_mut().unwrap().trigger(Trigger);
+    let reporter = app.world().resource::<RuntimeFaultReporter>();
+    assert_eq!(reporter.fault().unwrap().kind(), RuntimeFaultKind::Observer);
+    assert!(OBSERVER_OWNER.take().upgrade().is_none());
 }

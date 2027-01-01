@@ -34,7 +34,7 @@ impl App {
             .flat_map(|schedules| {
                 schedules
                     .iter()
-                    .filter(|(_, schedule)| schedule.is_changed())
+                    .filter(|(_, schedule)| !execution::ScheduleExecution::is_prepared(schedule))
                     .map(|(_, schedule)| schedule.label())
             })
             .collect();
@@ -161,6 +161,8 @@ impl App {
         Ok(self)
     }
 
+    /// Registers an [`IntoAppObserver`]. Use a typed observer system for nested direct
+    /// `world.trigger` calls across apps. Raw `Observer` values do not support this nesting.
     pub fn add_observer<M>(
         &mut self,
         observer: impl IntoAppObserver<M>,

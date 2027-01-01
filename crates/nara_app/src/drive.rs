@@ -251,7 +251,10 @@ impl App {
     ) -> Result<(), RuntimeFault> {
         self.check_health()?;
         let label = schedule.intern();
-        if self.get_schedule(label).is_some_and(Schedule::is_changed) {
+        if self
+            .get_schedule(label)
+            .is_some_and(|schedule| !execution::ScheduleExecution::is_prepared(schedule))
+        {
             self.prepare_schedule(label);
         }
         let lifecycle = self

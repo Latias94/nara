@@ -539,6 +539,71 @@ fn parallel_errors_from_preinitialized_graphs_and_compiled_schedules_are_managed
     }
 }
 
+const EXECUTION_PROFILES: &[ExecutionProfile] = &[
+    ExecutionProfile::Serial,
+    #[cfg(all(feature = "parallel-executor", not(target_arch = "wasm32")))]
+    ExecutionProfile::Parallel,
+];
+
+#[test]
+fn compiled_replacement_after_startup_stops_at_the_first_fault() {
+    use nara_ecs::bevy_ecs::schedule::{Schedule, Schedules};
+    for &profile in EXECUTION_PROFILES {
+        let mut app = App::new();
+        app.set_execution_profile(profile).unwrap();
+        app.init_resource::<Calls>().unwrap();
+        app.initialize_simulation().unwrap();
+        let mut runtime = RuntimeInstance::start(app).unwrap();
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut schedule = Schedule::new(CoreStage::Update);
+                    schedule.add_systems((|_: Res<Calls>| fail(), mark("after error")).chain());
+                    schedule.initialize(world).unwrap();
+                    assert!(!schedule.is_changed());
+                    world.resource_mut::<Schedules>().insert(schedule);
+                });
+            })
+            .unwrap();
+        let error = runtime.drive(Duration::ZERO).unwrap_err();
+        assert_eq!(error.fault().kind(), RuntimeFaultKind::System);
+        assert_eq!(error.fault().detail(), Some(detail()));
+        assert!(runtime.world().resource::<Calls>().0.is_empty());
+        runtime.finish().unwrap();
+    }
+}
+
+#[test]
+fn compiled_lifecycle_replacement_requires_a_driver_permit_after_startup() {
+    use nara_ecs::bevy_ecs::schedule::{Schedule, Schedules};
+    for &profile in EXECUTION_PROFILES {
+        for inspect in [false, true] {
+            let mut app = App::new();
+            app.set_execution_profile(profile).unwrap();
+            app.init_resource::<Calls>().unwrap();
+            app.add_systems(CoreStage::PreUpdate, |world: &mut World| {
+                world.run_schedule(CoreStage::Update);
+                assert!(world.resource::<Calls>().0.is_empty());
+            })
+            .unwrap();
+            app.initialize_simulation().unwrap();
+            let world = app.world_mut().unwrap();
+            let mut schedule = Schedule::new(CoreStage::Update);
+            schedule.add_systems(mark("update"));
+            schedule.initialize(world).unwrap();
+            assert!(!schedule.is_changed());
+            world.resource_mut::<Schedules>().insert(schedule);
+            if inspect {
+                app.inspect_schedule(CoreStage::Update).unwrap();
+            } else {
+                app.world_mut().unwrap().run_schedule(CoreStage::Update);
+            }
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(app.world().resource::<Calls>().0, ["update"]);
+        }
+    }
+}
+
 #[test]
 fn raw_observer_binds_its_owner_even_outside_a_schedule() {
     use nara_ecs::bevy_ecs::observer::Observer;

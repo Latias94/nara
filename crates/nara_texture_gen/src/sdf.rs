@@ -4,12 +4,7 @@ use nara_core::Vec2;
 use std::f32::consts::PI;
 
 pub fn sd_circle(p: Vec2, radius: f32) -> f32 {
-    let distance = p.length();
-    if distance.is_infinite() {
-        (p.as_dvec2().length() - f64::from(radius)) as f32
-    } else {
-        distance - radius
-    }
+    (f64::from(p.x).hypot(f64::from(p.y)) - f64::from(radius)) as f32
 }
 
 pub fn sd_box(p: Vec2, half_size: Vec2) -> f32 {

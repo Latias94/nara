@@ -124,11 +124,16 @@ impl ScheduleExecution {
         self.enabled.load(Ordering::Relaxed) && self.reporter.fault_ref().is_none()
     }
 
+    /// Bevy's change flag tracks pending builds, including on unmanaged schedules.
+    pub(crate) fn is_prepared(schedule: &Schedule) -> bool {
+        schedule.graph().system_sets.contains(ManagedSchedule)
+    }
+
     /// A build pass sees both new systems and previously compiled systems returned
     /// to the graph by Bevy. A private set marks this schedule instance and makes
     /// a prebuilt schedule dirty exactly once, without changing any dependencies.
     pub(crate) fn prepare(&self, schedule: &mut Schedule) {
-        if schedule.graph().system_sets.contains(ManagedSchedule) {
+        if Self::is_prepared(schedule) {
             return;
         }
         #[cfg(feature = "profiling")]
@@ -422,6 +427,8 @@ unsafe impl ReadOnlySystem for GuardedCondition {}
 
 /// An observer that can be registered with [`crate::App::add_observer`].
 /// Typed observer systems bind their fault handling and deferred buffers to the app.
+/// Pass a typed system when nesting direct `world.trigger` calls across apps.
+/// A prebuilt raw `Observer` cannot preserve the outer app's error handler in that case.
 pub trait IntoAppObserver<M>: Send + 'static {
     fn into_app_observer(
         self,

@@ -2,7 +2,7 @@
 //! are in pixels, with the top-left pixel centered at (0.5, 0.5).
 use crate::{Field2d, TextureGenError as Error, TileDomain, WrapMode, pack::image, sdf};
 use nara_asset_formats::image::{ImageAsset, ImageColorSpace};
-use nara_core::{Color, Vec2};
+use nara_core::{Color, UVec2, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlendMode2d {
@@ -172,10 +172,10 @@ impl Canvas2d {
         Ok(())
     }
 
-    fn draw(&mut self, min: Vec2, max: Vec2, color: Color, distance: impl Fn(Vec2) -> f32) {
+    fn draw(&mut self, min: UVec2, max: UVec2, color: Color, distance: impl Fn(Vec2) -> f32) {
         let w = self.width();
-        for y in min.y.floor() as u32..(max.y.ceil() as u32).min(self.height()) {
-            for x in min.x.floor() as u32..(max.x.ceil() as u32).min(w) {
+        for y in min.y..max.y.min(self.height()) {
+            for x in min.x..max.x.min(w) {
                 let p = &mut self.pixels[(y * w + x) as usize];
                 *p = BlendMode2d::Normal.blend(*p, covered(color, distance(center(x, y))));
             }
@@ -191,7 +191,7 @@ impl Canvas2d {
         {
             return;
         }
-        self.draw(min, max, color, |p| {
+        self.draw(min.floor().as_uvec2(), max.ceil().as_uvec2(), color, |p| {
             let q = (min - p).max(p - max);
             q.max(Vec2::ZERO).length() + q.max_element().min(0.)
         });
@@ -201,9 +201,13 @@ impl Canvas2d {
         if !origin.is_finite() || !radius.is_finite() || radius <= 0. || !finite_color(color) {
             return;
         }
-        let r = Vec2::splat(radius);
-        self.draw(origin - r, origin + r, color, |p| {
-            sdf::sd_circle(p - origin, radius)
+        let origin = origin.as_dvec2();
+        let radius = f64::from(radius);
+        let min = (origin - radius).floor().as_uvec2();
+        let max = (origin + radius).ceil().as_uvec2();
+        self.draw(min, max, color, |p| {
+            let delta = p.as_dvec2() - origin;
+            (delta.x.hypot(delta.y) - radius) as f32
         });
     }
 
@@ -286,9 +290,9 @@ fn scanlines_match_capsule_and_scale_with_length() {
             let mut expected = Canvas2d::new(32, 32).unwrap();
             actual.draw_line_aa(a, b, width, Color::WHITE);
             let r = Vec2::splat(width * 0.5);
-            expected.draw(a.min(b) - r, a.max(b) + r, Color::WHITE, |p| {
-                sdf::sd_capsule(p, a, b, r.x)
-            });
+            let min = (a.min(b) - r).floor().as_uvec2();
+            let max = (a.max(b) + r).ceil().as_uvec2();
+            expected.draw(min, max, Color::WHITE, |p| sdf::sd_capsule(p, a, b, r.x));
             assert_eq!(actual.pixels, expected.pixels);
         }
     }

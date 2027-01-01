@@ -1,7 +1,10 @@
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nara_core::ByteLimit;
@@ -266,7 +269,7 @@ impl ActionMap {
     pub fn new_with_retention_owner<T: Any + Send + Sync>(
         bindings: ActionMapBindings,
         state_limit: ByteLimit,
-        owner: RetentionOwner<T>,
+        owner: Arc<T>,
     ) -> Result<Self, ActionMapError> {
         Self::create(bindings, state_limit, Some(owner))
     }
