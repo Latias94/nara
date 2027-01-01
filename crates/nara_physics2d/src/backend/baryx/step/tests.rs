@@ -342,9 +342,24 @@ fn overflowing_kinematic_difference_does_not_feed_platform_carry() {
         p: BxVec2::X * 10.,
         ..before
     };
-    assert_eq!(kinematic_velocity(before, after, 0.5), (Vec2::X * 20., 0.));
     assert_eq!(
-        kinematic_velocity(before, after, f32::MIN_POSITIVE),
+        kinematic_velocity(before, after, 0.5, 1.0),
+        (Vec2::X * 20., 0.)
+    );
+    assert_eq!(
+        kinematic_velocity(before, after, f32::MIN_POSITIVE, 1.0),
+        (Vec2::ZERO, 0.)
+    );
+    assert_eq!(
+        kinematic_velocity(
+            before,
+            Transform2 {
+                p: BxVec2::X * 1.0e35,
+                ..before
+            },
+            1.0e-3,
+            100.0
+        ),
         (Vec2::ZERO, 0.)
     );
 }

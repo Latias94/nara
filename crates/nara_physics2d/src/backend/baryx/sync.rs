@@ -762,6 +762,7 @@ impl BaryxWorld2d {
             entry.user_force = Vec2::ZERO;
             entry.user_torque = 0.0;
             entry.last_velocity = None;
+            entry.kinematic_vel = (Vec2::ZERO, 0.0);
             if entry.motion != RigidBodyMode::Static
                 && self.storage.world().is_body_enabled(entry.body_id) == Some(true)
             {

@@ -46,6 +46,9 @@ use nara::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) struct AdvanceRun;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub(crate) struct ResolveSensors;
+
 type GameResult<T> = Result<T, Box<dyn Error>>;
 
 pub(crate) const VAULT_SCENE: &str = "0193f300-657f-7000-8000-000000000101";
@@ -304,7 +307,9 @@ pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            resolve_sensor_overlaps.in_set(FixedUpdateSet::Finalize),
+            resolve_sensor_overlaps
+                .in_set(ResolveSensors)
+                .in_set(FixedUpdateSet::Finalize),
         )?;
     Ok(())
 }

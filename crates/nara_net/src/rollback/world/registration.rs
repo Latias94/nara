@@ -391,11 +391,13 @@ impl RollbackWorldRunner {
         let mut declared = HashSet::new();
         if id.is_empty()
             || id.len() > 255
+            || id == super::super::transfer::BUILTIN_PORTABLE_SECTION
             || self.portable.contains_key(id)
             || self.portable_covered_keys.contains(id)
             || extra.iter().any(|key| {
                 key.is_empty()
                     || *key == id
+                    || *key == super::super::transfer::BUILTIN_PORTABLE_SECTION
                     || !declared.insert(*key)
                     || self.portable.contains_key(key)
                     || self.portable_covered_keys.contains(key)

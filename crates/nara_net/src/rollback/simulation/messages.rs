@@ -1,19 +1,21 @@
 use super::{NaraSimulation, NetError, NetworkInput, QuantizedHostMessage, RollbackWorldRunner};
 use nara_app::FixedEventLog;
-use nara_ecs::{Message, Messages, World};
+use nara_ecs::{DetectChangesMut, Message, Messages, World};
 use std::{
     any::{TypeId, type_name},
     collections::BTreeMap,
     marker::PhantomData,
 };
 type StagedMessage = Box<dyn FnOnce(&mut World)>;
-type Decode = fn(&World, &[u8]) -> Result<StagedMessage, NetError>;
+type StagedWrite = Box<dyn Fn(&mut World)>;
+type Decode = fn(&World, &[u8]) -> Result<StagedWrite, NetError>;
 pub(in crate::rollback) struct MessageCodec {
     id: TypeId,
     pub(in crate::rollback) key: &'static str,
     pub(in crate::rollback) install:
         fn(&mut RollbackWorldRunner, u32, &'static str) -> Result<(), NetError>,
     decode: Decode,
+    stage_scratch: fn(&mut World) -> StagedMessage,
     stage_buffer: fn(&mut World) -> StagedMessage,
 }
 struct MessageSection<M>(&'static str, PhantomData<M>);
@@ -95,6 +97,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
         tag: u32,
         key: &'static str,
     ) -> Result<(), NetError> {
+        self.ensure_mutable_registration()?;
         let id = TypeId::of::<M>();
         if self.codecs.contains_key(&tag) || self.codecs.values().any(|codec| codec.id == id) {
             return Err(NetError::InvalidConfig("duplicate fixed message codec"));
@@ -106,9 +109,31 @@ impl<I: NetworkInput> NaraSimulation<I> {
                 id,
                 key,
                 install: install_message::<M>,
+                stage_scratch: |world| {
+                    let mut scratch = Messages::<M>::default();
+                    let mut live = world.resource_mut::<Messages<M>>();
+                    let current = live
+                        .iter_current_update_messages()
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let previous = live
+                        .get_cursor()
+                        .read(&live)
+                        .take(live.len() - current.len())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    scratch.write_batch(previous);
+                    scratch.update();
+                    scratch.write_batch(current);
+                    std::mem::swap(live.bypass_change_detection(), &mut scratch);
+                    Box::new(move |world| {
+                        if let Some(mut live) = world.get_resource_mut::<Messages<M>>() {
+                            std::mem::swap(live.bypass_change_detection(), &mut scratch);
+                        }
+                    })
+                },
                 stage_buffer: |world| {
-                    // Preserve the live sequence numbers for readers across successful steps.
-                    // On abort, republish the two generations with fresh, monotonic IDs.
+                    // Fallback rollback if a mid-tick runtime failure aborts after admission.
                     let messages = world.resource::<Messages<M>>();
                     let current = messages
                         .iter_current_update_messages()
@@ -121,11 +146,12 @@ impl<I: NetworkInput> NaraSimulation<I> {
                         .cloned()
                         .collect::<Vec<_>>();
                     Box::new(move |world| {
-                        let mut messages = world.resource_mut::<Messages<M>>();
-                        messages.clear();
-                        messages.write_batch(previous);
-                        messages.update();
-                        messages.write_batch(current);
+                        if let Some(mut messages) = world.get_resource_mut::<Messages<M>>() {
+                            messages.clear();
+                            messages.write_batch(previous);
+                            messages.update();
+                            messages.write_batch(current);
+                        }
                     })
                 },
                 decode: |world, b| {
@@ -137,7 +163,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
                         .get_resource::<Messages<M>>()
                         .ok_or_else(unregistered::<M>)?;
                     Ok(Box::new(move |w| {
-                        w.resource_mut::<Messages<M>>().write(m);
+                        w.resource_mut::<Messages<M>>().write(m.clone());
                     }))
                 },
             },
@@ -170,31 +196,48 @@ impl<I: NetworkInput> NaraSimulation<I> {
     pub(super) fn prepare_messages(&self, inputs: &[I]) -> Result<PreparedMessages, NetError> {
         let w = self.runner.app().world();
         let mut writes = Vec::new();
+        let mut scratch = BTreeMap::new();
         let mut buffers = BTreeMap::new();
         for msg in inputs.iter().flat_map(NetworkInput::host_messages) {
             let codec = self
                 .codecs
                 .get(&msg.type_tag)
                 .ok_or(NetError::Malformed("unknown host message tag"))?;
+            scratch.insert(msg.type_tag, codec.stage_scratch);
             buffers.insert(msg.type_tag, codec.stage_buffer);
             writes.push((codec.decode)(w, &msg.payload)?);
         }
-        Ok(PreparedMessages { writes, buffers })
+        Ok(PreparedMessages {
+            writes,
+            scratch,
+            buffers,
+        })
     }
 }
 
 pub(super) struct PreparedMessages {
-    writes: Vec<StagedMessage>,
+    writes: Vec<StagedWrite>,
+    scratch: BTreeMap<u32, fn(&mut World) -> StagedMessage>,
     buffers: BTreeMap<u32, fn(&mut World) -> StagedMessage>,
 }
 impl PreparedMessages {
-    pub(super) fn publish(self, world: &mut World) -> impl FnOnce(&mut World) + use<> {
-        let restore: Vec<_> = self
-            .buffers
-            .into_values()
-            .map(|stage| stage(world))
-            .collect();
-        for write in self.writes {
+    /// Temporarily replaces live `Messages<M>` with scratch clones containing the staged
+    /// writes so fixed-tick gates inspect the exact candidate state without mutating live IDs.
+    pub(super) fn preflight(&self, world: &mut World) -> impl FnOnce(&mut World) + use<> {
+        let restore: Vec<_> = self.scratch.values().map(|stage| stage(world)).collect();
+        for write in &self.writes {
+            write(world);
+        }
+        move |world| {
+            for swap_back in restore {
+                swap_back(world);
+            }
+        }
+    }
+
+    pub(super) fn publish(&self, world: &mut World) -> impl FnOnce(&mut World) + use<> {
+        let restore: Vec<_> = self.buffers.values().map(|stage| stage(world)).collect();
+        for write in &self.writes {
             write(world);
         }
         move |world| {

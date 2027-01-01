@@ -138,6 +138,8 @@ pub(super) fn install_systems(app: &mut App) -> Result<(), Box<dyn Error>> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Status {
+    hud: Option<UiId>,
+    terminal: UiId,
     phase: Phase,
     paused: bool,
     pulse_in_flight: bool,
@@ -150,6 +152,8 @@ fn update_status(
     mut ui: NonSendMut<Ui>,
 ) {
     let status = Status {
+        hud: surfaces.hud,
+        terminal: surfaces.terminal,
         phase: run.phase,
         paused: run.paused,
         pulse_in_flight: !pulses.is_empty(),

@@ -588,6 +588,27 @@ pub(crate) struct MotorTarget {
     pub(crate) written: Transform,
 }
 
+impl MotorTarget {
+    pub(crate) fn chain(previous: Option<Self>, next: Self) -> Self {
+        let Some(prev) = previous.filter(|prev| same_planar_pose(&next.before, &prev.written))
+        else {
+            return next;
+        };
+        // Preserve an uncommitted posture baseline if a failed step rolled the native body
+        // back to `prev.before` before a retry tick moved from `prev.written`.
+        let posture = next.posture.or_else(|| {
+            prev.posture
+                .map(|p| PhysicsPose2d::new(p.translation, next.target.rotation))
+        });
+        Self {
+            before: prev.before,
+            posture,
+            target: next.target,
+            written: next.written,
+        }
+    }
+}
+
 pub(crate) fn reserves_pose_3d(body: Option<&RigidBody3d>) -> bool {
     body.is_some_and(|body| body.mode != RigidBodyMode::Static)
 }

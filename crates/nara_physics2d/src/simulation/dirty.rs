@@ -97,7 +97,12 @@ pub(crate) fn refresh_membership<const BEFORE_MOTORS: bool>(
     world: &mut World,
     mut state: Local<Option<UnfilteredMembership>>,
 ) {
-    if !BEFORE_MOTORS && world.resource::<Membership>().pending.is_empty() {
+    let disabling_changed = world
+        .get_resource::<DefaultQueryFilters>()
+        .is_some_and(|filters| {
+            filters.disabling_ids().count() != world.resource::<Membership>().known.len()
+        });
+    if !BEFORE_MOTORS && !disabling_changed && world.resource::<Membership>().pending.is_empty() {
         return;
     }
     let state = state.get_or_insert_with(|| {

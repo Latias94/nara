@@ -643,7 +643,8 @@ impl BaryxWorld2d {
 
     pub(crate) fn record_character_target(&mut self, entity: Entity, target: MotorTarget) {
         if let Some(entry) = self.state.bodies.get_mut(&entity) {
-            entry.pose.character_target = Some(target);
+            entry.pose.character_target =
+                Some(MotorTarget::chain(entry.pose.character_target, target));
         }
     }
 

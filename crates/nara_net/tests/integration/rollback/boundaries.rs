@@ -537,8 +537,8 @@ fn rejected_override_restores_both_generations_with_monotonic_ids() {
         Err(NetError::FixedTickBlocked)
     ));
     let messages = sim.runner().app().world().resource::<Messages<Move>>();
-    // Neither the original IDs (1..=3) nor the aborted writes (4..=5) may be reused.
-    assert_eq!(messages.oldest_message_count(), 6);
+    // Gate rejection runs against scratch buffers, leaving live message IDs and cursors untouched.
+    assert_eq!(messages.oldest_message_count(), 1);
     assert_eq!(
         messages
             .get_cursor()
@@ -554,10 +554,7 @@ fn rejected_override_restores_both_generations_with_monotonic_ids() {
             .collect::<Vec<_>>(),
         [2, 3]
     );
-    assert_eq!(
-        cursor.read(messages).map(|m| m.0).collect::<Vec<_>>(),
-        [1, 2, 3]
-    );
+    assert_eq!(cursor.missed_messages(messages), 0);
     assert_eq!(cursor.read(messages).count(), 0);
     let messages = &mut *sim
         .runner_mut()

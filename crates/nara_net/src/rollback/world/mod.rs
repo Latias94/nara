@@ -222,14 +222,14 @@ impl RollbackWorldRunner {
         actions: RecordedActions,
     ) -> Result<AppFrameOutcome, NetError> {
         let clear = self.replay_buffer_clear_pending();
-        let result = self.step_with_inputs(delta, actions, clear, |_| |_| {})?;
+        let result = self.step_with_inputs(delta, actions, clear, |_| |_| {}, |_| |_| {})?;
         if clear {
             self.commit_buffer_clear()?;
         }
         Ok(result)
     }
 
-    pub(super) fn commit_buffer_clear(&mut self) -> Result<(), NetError> {
+    fn commit_buffer_clear(&mut self) -> Result<(), NetError> {
         if let Some(mut replay) = self.app.world_mut()?.get_resource_mut::<FixedInputReplay>() {
             replay.commit_buffer_clear();
         }
@@ -248,18 +248,19 @@ impl RollbackWorldRunner {
         }
         Ok(())
     }
-    pub(super) fn replay_buffer_clear_pending(&self) -> bool {
+    fn replay_buffer_clear_pending(&self) -> bool {
         self.app
             .world()
             .get_resource::<FixedInputReplay>()
             .is_some_and(FixedInputReplay::buffer_clear_pending)
     }
 
-    pub(super) fn step_with_inputs<R: FnOnce(&mut World)>(
+    pub(super) fn step_with_inputs<P: FnOnce(&mut World), R: FnOnce(&mut World)>(
         &mut self,
         delta: Duration,
         actions: RecordedActions,
         replay_buffer_clear: bool,
+        preflight: impl FnOnce(&mut World) -> P,
         publish: impl FnOnce(&mut World) -> R,
     ) -> Result<AppFrameOutcome, NetError> {
         self.validate_checkpoint_resources()?;
@@ -274,7 +275,18 @@ impl RollbackWorldRunner {
             .world_mut()?
             .remove_resource::<FixedInputOverride>();
         self.app.insert_resource(input)?;
-        // The app rechecks admission with the override and host messages visible.
+        // Evaluate fixed-tick gates against scratch buffers before mutating live Messages<M>.
+        let restore_preflight = preflight(self.app.world_mut()?);
+        let admitted = self.app.fixed_tick_admitted();
+        restore_preflight(self.app.world_mut()?);
+        if !admitted {
+            let world = self.app.world_mut()?;
+            world.remove_resource::<FixedInputOverride>();
+            if let Some(previous) = previous {
+                world.insert_resource(previous);
+            }
+            return Err(NetError::FixedTickBlocked);
+        }
         let rollback = publish(self.app.world_mut()?);
         let result = self.app.step_fixed_simulation(delta);
         let world = self.app.world_mut()?;

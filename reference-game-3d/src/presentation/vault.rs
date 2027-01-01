@@ -658,6 +658,7 @@ fn sync_pulse_playback(
     mut restarts: MessageReader<RunRestarted>,
     mut sparks: Query<&mut ParticleEmitter3d, With<PulseSparks>>,
     effects: Query<&VfxEffect3dInstance, With<PulseGpuVfx>>,
+    mut gpu_emitters: Query<&mut nara::render_data_3d::GpuParticleEmitter3d>,
     mut playback: Query<&mut GpuParticlePlayback>,
 ) {
     let restarted = !restarts.is_empty();
@@ -675,6 +676,11 @@ fn sync_pulse_playback(
     }
     for effect in &effects {
         for &child in effect.emitters() {
+            if restarted && let Ok(mut emitter) = gpu_emitters.get_mut(child) {
+                // Keep the boot showcase burst on initial mount, but clear it on run restart so
+                // `restart()` wipes live GPU particles without re-emitting at the previous pulse.
+                emitter.initial_burst = 0;
+            }
             let Ok(mut stream) = playback.get_mut(child) else {
                 continue;
             };
@@ -787,6 +793,14 @@ fn test_pulse_effect(app: &mut App) -> Entity {
                     .map(|name| VfxEmitterDef3d {
                         name: name.into(),
                         spawn_rate: 0.,
+                        bursts: if name == "sparks" {
+                            vec![nara::asset::vfx::VfxBurst3d {
+                                time: 0.0,
+                                count: 16,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
                         ..Default::default()
                     })
                     .into(),
@@ -883,6 +897,11 @@ fn pulse_effects_freeze_on_pause_and_win_and_clear_on_restart() -> crate::GameRe
     assert!(!cpu.is_paused());
     assert_eq!(cpu.particle_count(), 0);
     for child in children {
+        let clock_current = app
+            .world()
+            .get::<nara::render_data_3d::gpu_particles3d::GpuParticleSpawnClock>(child)
+            .map_or(0, |clock| clock.current);
+        assert_eq!(clock_current, 0);
         let mut gpu = app
             .world_mut()?
             .get_mut::<GpuParticlePlayback>(child)

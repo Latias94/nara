@@ -163,7 +163,7 @@ pub(super) fn update(
         status: round.status(),
         cells: round.collected(),
         shields: round.shields(),
-        shield_capacity: round.shield_capacity,
+        shield_capacity: round.shield_capacity(),
         seconds: remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
     };
     if state.round == Some(readout) {
@@ -237,7 +237,9 @@ pub(super) fn update(
     );
     set(
         "hud.shield_fraction",
-        UiValue::F64((f64::from(readout.shields) / f64::from(readout.shield_capacity)).min(1.0)),
+        UiValue::F64(
+            (f64::from(readout.shields) / f64::from(readout.shield_capacity.max(1))).min(1.0),
+        ),
     );
 }
 
@@ -274,7 +276,7 @@ mod tests {
             .single_mut(world)?
             .shield_charges = 5;
         app.update_with_delta(STEP)?;
-        assert_eq!(app.world().resource::<Round>().shield_capacity, 3);
+        assert_eq!(app.world().resource::<Round>().shield_capacity(), 3);
         app.world_mut()?.resource_mut::<PilotInput>().restart = true;
         app.update_with_delta(STEP * 2)?;
         assert_eq!(app.world().resource::<Round>().elapsed, STEP);

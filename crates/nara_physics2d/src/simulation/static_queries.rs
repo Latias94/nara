@@ -3,6 +3,7 @@ use super::*;
 /// Publish static edits before motors run. A separate change cursor leaves the
 /// body step responsible for consuming inputs, reporting errors and events.
 pub(crate) fn sync_static_queries(
+    time: Res<nara_app::FixedTime>,
     mut physics: ResMut<PhysicsWorld2d>,
     mut edits: dirty::BodyEdits,
     bodies: Query<BodyInput, BodyFilter>,
@@ -10,6 +11,18 @@ pub(crate) fn sync_static_queries(
     motors: Query<(), With<CharacterMotor2d>>,
     mut active: Local<bool>,
 ) -> Result<(), nara_ecs::BevyError> {
+    // Mirror `step_physics`'s tick-admission guard so invalid/zero-dt ticks do not mutate
+    // the live physics world outside the step transaction boundary.
+    let dt = time.delta().as_secs_f32();
+    if !positive_finite(dt) {
+        return Ok(());
+    }
+    #[cfg(feature = "baryx")]
+    if matches!(&physics.inner, WorldInner2d::Baryx(world) if world.is_standalone())
+        && !(1.0e-8..=1.0e3).contains(&dt)
+    {
+        return Ok(());
+    }
     // Networked Baryx admits edits only inside the clock-validated transaction.
     #[cfg(feature = "reelback")]
     if physics.is_networked_baryx() {

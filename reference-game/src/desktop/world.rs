@@ -711,6 +711,13 @@ fn retry_with_fewer_shields_clears_live_and_queued_effects_without_damage()
         InputSeatId::PRIMARY,
         HapticCapability::Available,
     );
+    play_flight_haptics(
+        world.resource_mut::<HapticsMixer>().into_inner(),
+        true,
+        false,
+        false,
+    );
+    assert!(world.resource::<HapticsMixer>().active_sources(1) > 0);
     world
         .query::<&mut RunRules>()
         .single_mut(world)?
@@ -747,6 +754,13 @@ fn world_clocks_freeze_while_suspended_and_after_escape_but_retry_still_works()
     let world = app.world_mut()?;
     let owner = SceneMember(world.resource::<ArenaInstance>().0);
     let sparks = spawn_cell_sparks(world, owner, Transform::default(), 0).unwrap();
+    let tween_entity = world
+        .spawn((
+            Transform::default(),
+            Tween2d::new(Duration::from_millis(300), Easing::CubicOut)
+                .with_scale(Vec2::ONE, Vec2::splat(2.0)),
+        ))
+        .id();
     app.step_fixed(STEP)?;
     let count = |app: &App| {
         app.world()
@@ -754,19 +768,23 @@ fn world_clocks_freeze_while_suspended_and_after_escape_but_retry_still_works()
             .unwrap()
             .particle_count()
     };
+    let tween_scale = |app: &App| app.world().get::<Transform>(tween_entity).unwrap().scale;
     let queue = |world: &mut World| {
         world
             .get_mut::<ParticleEmitterState2d>(sparks)
             .unwrap()
             .emit(1)
     };
+    let frozen_scale = tween_scale(&app);
     queue(app.world_mut()?);
     app.insert_resource(GameplayActive(false))?;
     app.step_fixed(STEP)?;
     assert_eq!(count(&app), 0);
+    assert_eq!(tween_scale(&app), frozen_scale);
     app.insert_resource(GameplayActive(true))?;
     app.step_fixed(STEP)?;
     assert_eq!(count(&app), 1);
+    assert_ne!(tween_scale(&app), frozen_scale);
     route::follow_points(
         &mut app,
         route::ESCAPE_ROUTE.map(|(x, y)| route::at(x, y)),

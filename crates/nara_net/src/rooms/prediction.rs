@@ -122,6 +122,9 @@ impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
         if required.is_empty() || required.len() > MAX_SCOPES {
             return Err(invalid("scope count"));
         }
+        if simulation.is_checkpoint_tainted() {
+            return Err(invalid("tainted simulation"));
+        }
         let mut prediction = AuthoritativeSession::new(cfg, default.clone())
             .map_err(|_| invalid("prediction config"))?;
         if let Err(e) = prediction.initialize(&mut simulation, match_seed) {
@@ -187,6 +190,9 @@ impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
             && committed.is_none_or(|t| t == self.settlement.delivered_through()))
     }
     fn sync_session(&mut self) -> Result<(), NetError> {
+        if self.prediction_state() == PredictionState::Unrecoverable {
+            return Err(invalid("unrecoverable prediction session"));
+        }
         let current = self.room.is_connected();
         if self.connection_changed() {
             if self.connected {
@@ -313,7 +319,11 @@ impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
             self.state = PredictionState::NeedsBaseline;
             return Err(invalid("outside history, resync required"));
         }
-        self.queue.insert(c)
+        let inserted = self.queue.insert(c);
+        if self.queue.needs_resync() {
+            self.state = PredictionState::NeedsBaseline;
+        }
+        inserted
     }
     pub fn receive_remote(
         &mut self,
@@ -334,6 +344,12 @@ impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
         manifest: &crate::schema::HostManifest,
     ) -> Result<(), NetError> {
         self.sync_session()?;
+        if !matches!(
+            self.prediction_state(),
+            PredictionState::Normal | PredictionState::Readmitting
+        ) {
+            return Err(invalid("fresh baseline required"));
+        }
         self.check_manifest(manifest)?;
         self.room
             .inner
@@ -723,6 +739,7 @@ mod tests {
         assert_eq!(host.prediction_state(), PredictionState::Readmitting);
         host.simulation.tainted = true;
         assert_eq!(host.prediction_state(), PredictionState::Unrecoverable);
+        assert!(host.send_manifest(&manifest).is_err());
         assert!(
             host.receive_control(&manifest, &manifest.encode().unwrap())
                 .is_err()

@@ -6,7 +6,6 @@ pub(super) struct Sample<I> {
     frame: BeforeFrame,
     live: Option<RecordedActions>,
     reset: Option<u64>,
-    messages_claimed: bool,
     frozen: BTreeMap<(BeforeFrame, Vec<InputSeatId>), I>,
 }
 
@@ -21,7 +20,6 @@ impl NaraSimulation<QuantizedInputFrame> {
         if self.sample.as_ref().is_none_or(|s| s.frame != frame) {
             self.sample = Some(Sample {
                 frame,
-                messages_claimed: false,
                 frozen: Default::default(),
                 live: Some(self.runner.capture_live_input(self.dt)?),
                 reset: self.runner.reset_sequence(),
@@ -65,7 +63,6 @@ impl NaraSimulation<QuantizedInputFrame> {
                 frame,
                 live: None,
                 reset: self.runner.reset_sequence(),
-                messages_claimed: false,
                 frozen: Default::default(),
             });
         }
@@ -91,16 +88,20 @@ impl NaraSimulation<QuantizedInputFrame> {
         } else {
             actions
         };
-        // The first eligible bundle owns this boundary's queue prefix, independent of
-        // commit order. A later enqueue waits for the next sample once claimed.
-        let messages = if !sample.messages_claimed && !key.1.is_empty() {
+        // The first eligible uncommitted bundle owns this boundary's queue prefix,
+        // independent of commit order. Once that owning bundle commits and drains its
+        // prefix, subsequent bundles on the same frame may claim newly queued messages.
+        let messages_claimed = sample
+            .frozen
+            .values()
+            .any(|bundle| !bundle.host_messages().is_empty());
+        let messages = if !messages_claimed && !key.1.is_empty() {
             self.pending.clone()
         } else {
             Vec::new()
         };
         let mut input = QuantizedInputFrame::from_recorded_actions(&actions, clear, messages)?;
         if !input.host_messages.is_empty() {
-            sample.messages_claimed = true;
             // Each freeze identifies one queue prefix even if the same bytes are queued
             // again at the same frame, target and seat after confirmation.
             input.receipt = Some(crate::input::LocalMessageReceipt(std::sync::Arc::new(())));

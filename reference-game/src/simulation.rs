@@ -185,7 +185,7 @@ pub struct Round {
     remaining: Duration,
     shields: u32,
     /// Capacity fixed at launch, even when the next round's rules change.
-    pub shield_capacity: u32,
+    shield_capacity: u32,
     wall_contacts: u32,
     pub(crate) elapsed: Duration,
     pub(crate) cooldown: Duration,
@@ -255,6 +255,10 @@ impl Round {
 
     pub fn shields(&self) -> u32 {
         self.shields
+    }
+
+    pub fn shield_capacity(&self) -> u32 {
+        self.shield_capacity
     }
 
     pub fn wall_contacts(&self) -> u32 {

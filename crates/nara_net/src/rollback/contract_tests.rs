@@ -610,7 +610,7 @@ fn live_snapshots_lock_every_registration_path_until_recycled() {
 }
 
 #[test]
-fn failed_host_registration_retains_unprocessed_hooks() {
+fn failed_host_registration_is_atomic_and_preserves_all_hooks() {
     use crate::rooms::{ArenaBackend, SettlementCoordinator};
     let mut sim = portable();
     let mut coordinator = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
@@ -622,10 +622,37 @@ fn failed_host_registration_retains_unprocessed_hooks() {
     assert!(sim.register_host(&manifest, &mut coordinator).is_err());
     assert_eq!(
         sim.runner().hooks.keys().copied().collect::<Vec<_>>(),
-        ["c"]
+        ["a", "b", "c"]
     );
-    sim.register_host(&manifest, &mut coordinator).unwrap();
-    assert!(coordinator.register(Box::new(Hook("c"))).is_err());
+    // Retrying against the conflicting coordinator must still fail atomically.
+    assert!(sim.register_host(&manifest, &mut coordinator).is_err());
+    // A clean coordinator receives all three hooks atomically.
+    let mut clean = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
+    sim.register_host(&manifest, &mut clean).unwrap();
+    assert!(sim.runner().hooks.is_empty());
+    for id in ["a", "b", "c"] {
+        assert!(clean.register(Box::new(Hook(id))).is_err());
+    }
+}
+
+#[test]
+fn partial_multi_seat_commit_allows_later_message_claim_on_same_frame() {
+    use nara_input::InputSeatId;
+    let mut sim = portable();
+    sim.queue_fixed_message(Command(7)).unwrap();
+    let seat0 = sim.sample_local(0, &[InputSeatId::new(0)]).unwrap();
+    let seat1 = sim.sample_local(0, &[InputSeatId::new(1)]).unwrap();
+    assert_eq!(seat0.host_messages.len(), 1);
+    assert!(seat1.host_messages.is_empty());
+    sim.commit_local_at(&seat0, InputSeatId::new(0), BeforeFrame(0))
+        .unwrap();
+    sim.queue_fixed_message(Command(8)).unwrap();
+    let seat2 = sim.sample_local(0, &[InputSeatId::new(2)]).unwrap();
+    assert_eq!(seat2.host_messages.len(), 1);
+    sim.commit_local_at(&seat2, InputSeatId::new(2), BeforeFrame(0))
+        .unwrap();
+    sim.commit_local_at(&seat1, InputSeatId::new(1), BeforeFrame(0))
+        .unwrap();
 }
 
 #[cfg(target_pointer_width = "64")]

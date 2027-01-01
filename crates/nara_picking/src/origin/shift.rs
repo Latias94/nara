@@ -34,17 +34,24 @@ impl OriginHistory {
     }
 
     #[cfg(feature = "2d")]
+    pub(crate) fn has_rebased(&self) -> bool {
+        self.cursor() != 0
+    }
+
+    #[cfg(feature = "2d")]
     pub(crate) fn flat_shift(
         &self,
         target: nara_render_frame::RenderTarget,
         stamp: super::Stamp,
         view: nara_render_frame::RenderViewId,
         current: [f64; 3],
-    ) -> Option<PresentationShift<'_>> {
+    ) -> Result<Option<PresentationShift<'_>>, PickUnavailable> {
         // Sprite geometry validates its own submission, including before receipt reconciliation.
-        let capture = self.capture(target, stamp, view)?;
+        let Some(capture) = self.capture(target, stamp, view) else {
+            return Ok(None);
+        };
         self.since(capture.lease.epoch(), subtract(capture.offset, current))
-            .ok()
+            .map(Some)
     }
 
     #[cfg(feature = "3d")]

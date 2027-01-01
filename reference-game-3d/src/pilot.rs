@@ -466,9 +466,12 @@ mod tests {
             .write_message(key_edge(KeyCode::Space, Pressed))
             .unwrap();
         app.step_fixed(step)?;
+        app.world_mut()?
+            .write_message(key_edge(KeyCode::Space, Released))
+            .unwrap();
         let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
         assert_eq!(player.current_state(), Some("Jump"));
-        let elapsed = player.state_elapsed();
+        let mut elapsed = player.state_elapsed();
         for (paused, phase) in [
             (true, simulation::Phase::FindCell),
             (false, simulation::Phase::Won),
@@ -480,6 +483,31 @@ mod tests {
             let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
             assert!(!player.is_playing());
             assert_eq!(player.state_elapsed(), elapsed);
+            // Pressing R while paused or on the win screen must still reset and resume Idle.
+            app.world_mut()?
+                .write_message(key_edge(KeyCode::KeyR, Pressed))
+                .unwrap();
+            app.update_with_delta(step)?;
+            let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+            assert!(player.is_playing());
+            assert_eq!(player.current_state(), Some("Idle"));
+            assert_eq!(player.parameter(GROUNDED), Some(AnimParam::Bool(true)));
+            assert_eq!(player.parameter(RUNNING), Some(AnimParam::Bool(false)));
+            // Jump again for the next iteration.
+            app.world_mut()?
+                .write_message(key_edge(KeyCode::KeyR, Released))
+                .unwrap();
+            app.step_fixed(step)?;
+            app.world_mut()?
+                .write_message(key_edge(KeyCode::Space, Pressed))
+                .unwrap();
+            app.step_fixed(step)?;
+            app.world_mut()?
+                .write_message(key_edge(KeyCode::Space, Released))
+                .unwrap();
+            let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+            assert_eq!(player.current_state(), Some("Jump"));
+            elapsed = player.state_elapsed();
         }
         Ok(())
     }

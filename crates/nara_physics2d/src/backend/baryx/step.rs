@@ -42,6 +42,9 @@ impl BaryxWorld2d {
             {
                 continue;
             }
+            if !changed && self.scratch.static_sync_backup.is_none() {
+                self.scratch.static_sync_backup = self.capture_standalone_backup();
+            }
             changed = true;
             self.state.errors.remove(&entity);
             if !present {
@@ -61,8 +64,10 @@ impl BaryxWorld2d {
                 }
             }
         }
-        if changed {
-            self.sync_native_queries()?;
+        if changed && let Err(error) = self.sync_native_queries() {
+            let backup = self.scratch.static_sync_backup.take();
+            self.restore_standalone_backup(backup, true);
+            return Err(error);
         }
         Ok(())
     }
@@ -108,7 +113,11 @@ impl BaryxWorld2d {
                 ));
             }
         }
-        let standalone_backup = self.capture_standalone_backup();
+        let standalone_backup = self
+            .scratch
+            .static_sync_backup
+            .take()
+            .or_else(|| self.capture_standalone_backup());
 
         self.state
             .one_way_passages
@@ -351,13 +360,22 @@ impl BaryxWorld2d {
                 );
                 entry.active_gravity_scale = target_grav;
             }
-            // Track the dt actually applied to this body. A skipped sleeper must not
-            // wake one tick later just because the world clock has stabilized.
-            let dt_changed = standalone && entry.damping_dt != dt;
+            // Defer only when the mismatch is purely clock-induced (a sleeping body whose
+            // active damping already matches the target under its recorded `damping_dt`).
+            // Area exits and explicit `Damping2d` edits mismatch under `entry.damping_dt`
+            // as well and must apply immediately.
+            let clock_only_change = standalone
+                && entry.damping_dt > 0.0
+                && entry.damping_dt != dt
+                && entry.active_damping
+                    == (
+                        baryx_equivalent_damping(target_lin, entry.damping_dt, substeps),
+                        baryx_equivalent_damping(target_ang, entry.damping_dt, substeps),
+                    );
             if entry.active_damping != (target_eq_lin, target_eq_ang)
                 && (area_overrides.contains_key(&entity)
                     || self.storage.world().is_body_awake(entry.body_id) == Some(true)
-                    || !dt_changed)
+                    || !clock_only_change)
             {
                 checked_native!(
                     self,
@@ -560,11 +578,12 @@ impl BaryxWorld2d {
         // and project closing normal velocity for dynamic riders carried by rotating kinematic supports
         // (baryx-2d's post-substep `limit_carried_pairs` corrects position without updating velocity).
 
+        let ppm = self.state.pixels_per_meter;
         for (ent, body_id, pre_tf) in poses.kinematics.drain(..) {
             if let Some(post_tf) = self.storage.world().body_transform(body_id)
                 && let Some(entry) = self.state.bodies.get_mut(&ent)
             {
-                entry.kinematic_vel = kinematic_velocity(pre_tf, post_tf, dt);
+                entry.kinematic_vel = kinematic_velocity(pre_tf, post_tf, dt, ppm);
                 if entry.kinematic_vel.1.abs() > 1.0e-4 {
                     poses.rotated.push((ent, body_id, post_tf));
                 }
@@ -804,10 +823,10 @@ impl BaryxWorld2d {
 
 #[cfg(test)]
 mod tests;
-fn kinematic_velocity(before: Transform2, after: Transform2, dt: f32) -> (Vec2, f32) {
+fn kinematic_velocity(before: Transform2, after: Transform2, dt: f32, ppm: f32) -> (Vec2, f32) {
     let linear = from_bx_vec2(after.p - before.p) / dt;
     let angular = shortest_angle_diff(before.q, after.q) / dt;
-    if linear.is_finite() && angular.is_finite() {
+    if linear.is_finite() && (linear * ppm).is_finite() && angular.is_finite() {
         (linear, angular)
     } else {
         (Vec2::ZERO, 0.0)

@@ -157,11 +157,16 @@ impl RayPickQuery2d {
         let current = world
             .get_resource::<nara_scene::WorldOriginOffset3d>()
             .map_or([0.0; 3], |origin| origin.accumulated_offset);
-        let shift = match history.and_then(|h| h.flat_shift(target, stamp, view, current)) {
-            Some(shift) => shift,
-            // Without a capture, only an unshifted sprite packet has a known coordinate space.
-            None if current == [0.0; 3] => Default::default(),
-            None => return None,
+        let shift = match history.map(|h| h.flat_shift(target, stamp, view, current)) {
+            Some(Ok(Some(shift))) => shift,
+            Some(Err(_)) => return None,
+            // Without a capture, only a world that has never rebased has a known zero shift.
+            Some(Ok(None)) | None
+                if current == [0.0; 3] && history.is_none_or(|h| !h.has_rebased()) =>
+            {
+                Default::default()
+            }
+            Some(Ok(None)) | None => return None,
         };
         hit.world_position = shift_point(hit.world_position, shift.for_entity(hit.entity, world));
         hit.world_position.is_finite().then_some(hit)

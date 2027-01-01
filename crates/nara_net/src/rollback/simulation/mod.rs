@@ -182,12 +182,16 @@ impl<I: NetworkInput> NaraSimulation<I> {
         let actions = RecordedActions::merge_seats(seats)
             .inspect_err(|_| self.input_conflict = self.arena)?;
         let messages = self.prepare_messages(inputs)?;
-        let result = self
-            .runner
-            .step_with_inputs(self.dt, actions, false, |world| {
+        let result = self.runner.step_with_inputs(
+            self.dt,
+            actions,
+            false,
+            |world| messages.preflight(world),
+            |world| {
                 world.insert_resource(StagedEffects::default());
                 messages.publish(world)
-            });
+            },
+        );
         // Discard scratch even when a system or the post-step resource check fails.
         let staged = std::mem::take(
             &mut *self
@@ -206,6 +210,15 @@ impl<I: NetworkInput> NaraSimulation<I> {
             context.map_or(SimulationPass::Live, |c| c.pass()),
         );
         Ok(())
+    }
+    pub(super) fn ensure_mutable_registration(&mut self) -> Result<(), NetError> {
+        self.release_retired();
+        if self.retiring.is_some() {
+            return Err(NetError::InvalidConfig(
+                "registration while checkpoints are retained",
+            ));
+        }
+        self.runner.ensure_mutable_registration()
     }
 }
 impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
@@ -283,7 +296,7 @@ impl<I: NetworkInput> crate::rooms::ArenaBackend for NaraSimulation<I> {
         manifest: &crate::schema::HostManifest,
         settlement: &mut crate::rooms::SettlementCoordinator,
     ) -> Result<(), NetError> {
-        self.runner.ensure_mutable_registration()?;
+        self.ensure_mutable_registration()?;
         self.validate_manifest(manifest)?;
         if self.is_tainted() {
             return Err(nara_app::FixedCheckpointError::TaintedWorld.into());
@@ -293,14 +306,7 @@ impl<I: NetworkInput> crate::rooms::ArenaBackend for NaraSimulation<I> {
         if let Some(setup) = &self.setup {
             setup.manifest.verify_compatible(manifest)?;
         }
-        if !self.runner.hooks.is_empty() && settlement.has_pending() {
-            return Err(NetError::InvalidConfig("pending settlement"));
-        }
-        // The coordinator takes ownership one hook at a time. Keep the unprocessed
-        // suffix in the runner if the coordinator rejects a conflicting source.
-        while let Some((_, hook)) = self.runner.hooks.pop_first() {
-            settlement.register(hook)?;
-        }
+        settlement.register_all(&mut self.runner.hooks)?;
         if let Some(setup) = &mut self.setup {
             setup.state.anchor.basis = ChecksumBasis::new(manifest.seed, tick);
         }

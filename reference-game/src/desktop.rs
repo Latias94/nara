@@ -384,11 +384,18 @@ fn install_world_clocks(app: &mut App) -> Result<(), Box<dyn Error>> {
     app.configure_sets(
         FixedUpdate,
         (
+            nara::animation::AnimationSet::Fixed.run_if(simulation_active),
             SpriteAnimationUpdateSet.run_if(simulation_active),
             ParticleUpdateSet.run_if(simulation_active),
         ),
     )?
-    .configure_sets(Update, SpriteAnimationUpdateSet.run_if(simulation_active))?
+    .configure_sets(
+        Update,
+        (
+            nara::animation::AnimationSet::Frame.run_if(simulation_active),
+            SpriteAnimationUpdateSet.run_if(simulation_active),
+        ),
+    )?
     .configure_sets(PostUpdate, ParticleUpdateSet.run_if(simulation_active))?
     .add_systems(Update, world::update_fade)?;
     Ok(())

@@ -311,6 +311,7 @@ pub(crate) fn install_systems(app: &mut App) -> GameResult<()> {
         CoreStage::FixedUpdate,
         sync_courier_and_occupancy
             .in_set(FixedUpdateSet::Finalize)
+            .before(crate::simulation::ResolveSensors)
             .run_if(simulation_active),
     )?;
     Ok(())

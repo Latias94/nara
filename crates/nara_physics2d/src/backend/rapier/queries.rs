@@ -71,14 +71,21 @@ impl RapierWorld2d {
                 query
                     .intersect_ray(ray, max_distance.next_up(), true)
                     .filter(|(_, _, hit)| hit.time_of_impact <= max_distance)
-                    .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
+                    .filter_map(|(handle, collider, hit)| {
+                        self.ray_hit_for_collider(&ray, max_distance, handle, collider, hit)
+                    })
                     .collect()
             },
         );
-        hits.sort_unstable_by(nara_physics::HitRank::by(|h: &RayHit2d| {
-            nara_physics::HitRank::query(h.distance, (self.body_order_key(h.entity), h.entity))
-        }));
-        Ok(hits)
+        hits.sort_unstable_by(nara_physics::HitRank::by(
+            |&(ref h, part): &(RayHit2d, u32)| nara_physics::HitRank {
+                distance: h.distance,
+                quality: 0.0,
+                order: (self.body_order_key(h.entity), h.entity),
+                part,
+            },
+        ));
+        Ok(hits.into_iter().map(|(hit, _)| hit).collect())
     }
 
     pub(crate) fn colliders_at_point(
@@ -131,10 +138,18 @@ impl RapierWorld2d {
         query
             .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
             .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
-            .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
-            .min_by(nara_physics::HitRank::by(|h: &RayHit2d| {
-                nara_physics::HitRank::query(h.distance, (self.body_order_key(h.entity), h.entity))
-            }))
+            .filter_map(|(handle, collider, hit)| {
+                self.ray_hit_for_collider(&ray, nearest.time_of_impact, handle, collider, hit)
+            })
+            .min_by(nara_physics::HitRank::by(
+                |&(ref h, part): &(RayHit2d, u32)| nara_physics::HitRank {
+                    distance: h.distance,
+                    quality: 0.0,
+                    order: (self.body_order_key(h.entity), h.entity),
+                    part,
+                },
+            ))
+            .map(|(hit, _)| hit)
     }
 
     fn point_projection(
@@ -145,43 +160,128 @@ impl RapierWorld2d {
     ) -> Option<PointProjection2d> {
         let origin = native_vector(point);
         let (handle, projection) = query.project_point(origin, f32::MAX, solid)?;
-        let make_hit = |handle, projection: rapier2d::parry::query::PointProjection| {
+        let make_hit = |entity: Entity, projection: rapier2d::parry::query::PointProjection| {
             let projected = scene_vector(projection.point);
             Some(PointProjection2d {
-                entity: self.collider_entity(handle)?,
+                entity,
                 point: projected,
                 distance: query_distance(point, projected)?,
                 is_inside: projection.is_inside,
             })
         };
-        let nearest = make_hit(handle, projection)?;
-        let margin = Vector::splat(nearest.distance.next_up());
+        let initial_entity = self.collider_entity(handle)?;
+        let initial_hit = make_hit(initial_entity, projection)?;
+        let margin = Vector::splat(initial_hit.distance.next_up());
+        let project_collider = |candidate: ColliderHandle, collider: &Collider| {
+            let entity = self.collider_entity(candidate)?;
+            if let Some(compound) = collider.shape().as_compound() {
+                let mut best: Option<(PointProjection2d, u32)> = None;
+                for (index, (local_pose, part)) in compound.shapes().iter().enumerate() {
+                    let pose = *collider.position() * *local_pose;
+                    let Some(hit) = make_hit(entity, part.project_point(&pose, origin, solid))
+                    else {
+                        continue;
+                    };
+                    let part_index = index as u32;
+                    if best.as_ref().is_none_or(|(prev, prev_part)| {
+                        nara_physics::HitRank::query(hit.distance, part_index)
+                            .compare(&nara_physics::HitRank::query(prev.distance, *prev_part))
+                            .is_lt()
+                    }) {
+                        best = Some((hit, part_index));
+                    }
+                }
+                best
+            } else {
+                Some((
+                    make_hit(
+                        entity,
+                        collider
+                            .shape()
+                            .project_point(collider.position(), origin, solid),
+                    )?,
+                    0,
+                ))
+            }
+        };
+        let nearest = query
+            .colliders
+            .get(handle)
+            .and_then(|collider| project_collider(handle, collider))
+            .unwrap_or((initial_hit, 0));
         let candidates = query
             .intersect_aabb_conservative(Aabb::new(
                 (origin - margin).max(Vector::splat(f32::MIN)),
                 (origin + margin).min(Vector::splat(f32::MAX)),
             ))
             .filter(|(candidate, _)| *candidate != handle)
-            .filter_map(|(candidate, collider)| {
-                make_hit(
-                    candidate,
-                    collider
-                        .shape()
-                        .project_point(collider.position(), origin, solid),
-                )
-            });
-        Some(nara_physics::nearest_hit(nearest, candidates, |h| {
-            nara_physics::HitRank::query(h.distance, (self.body_order_key(h.entity), h.entity))
-        }))
+            .filter_map(|(candidate, collider)| project_collider(candidate, collider));
+        Some(
+            nara_physics::nearest_hit(nearest, candidates, |&(ref h, part)| {
+                nara_physics::HitRank {
+                    distance: h.distance,
+                    quality: 0.0,
+                    order: (self.body_order_key(h.entity), h.entity),
+                    part,
+                }
+            })
+            .0,
+        )
     }
 
-    fn ray_hit(&self, ray: &Ray, handle: ColliderHandle, hit: RayIntersection) -> Option<RayHit2d> {
-        Some(RayHit2d {
-            entity: self.collider_entity(handle)?,
-            distance: hit.time_of_impact,
-            point: scene_vector(ray.point_at(hit.time_of_impact)),
-            normal: scene_vector(hit.normal),
-        })
+    fn ray_hit_for_collider(
+        &self,
+        ray: &Ray,
+        max_distance: f32,
+        handle: ColliderHandle,
+        collider: &Collider,
+        hit: RayIntersection,
+    ) -> Option<(RayHit2d, u32)> {
+        let entity = self.collider_entity(handle)?;
+        if let Some(compound) = collider.shape().as_compound() {
+            let mut best: Option<(RayIntersection, u32)> = None;
+            for (index, (local_pose, part)) in compound.shapes().iter().enumerate() {
+                let pose = *collider.position() * *local_pose;
+                let Some(part_hit) = part.cast_ray_and_get_normal(&pose, ray, max_distance, true)
+                else {
+                    continue;
+                };
+                if part_hit.time_of_impact > max_distance {
+                    continue;
+                }
+                let part_index = index as u32;
+                if best.as_ref().is_none_or(|(prev, prev_part)| {
+                    nara_physics::HitRank::query(part_hit.time_of_impact, part_index)
+                        .compare(&nara_physics::HitRank::query(
+                            prev.time_of_impact,
+                            *prev_part,
+                        ))
+                        .is_lt()
+                }) {
+                    best = Some((part_hit, part_index));
+                }
+            }
+            if let Some((part_hit, part)) = best {
+                return Some((
+                    RayHit2d {
+                        entity,
+                        distance: part_hit.time_of_impact,
+                        point: scene_vector(ray.point_at(part_hit.time_of_impact)),
+                        normal: scene_vector(part_hit.normal),
+                    },
+                    part,
+                ));
+            }
+        }
+        Some((
+            RayHit2d {
+                entity,
+                distance: hit.time_of_impact,
+                point: scene_vector(ray.point_at(hit.time_of_impact)),
+                normal: scene_vector(hit.normal),
+            },
+            0,
+        ))
     }
 
     pub(crate) fn cast_prepared(
@@ -243,7 +343,7 @@ impl RapierWorld2d {
         let rank = |entity, hit: &ShapeCastHit| nara_physics::HitRank {
             distance: hit.time_of_impact,
             quality: hit.normal1.dot(up),
-            order: self.body_order_key(entity),
+            order: (self.body_order_key(entity), entity),
             part: hit.subshape1,
         };
         let mut best = (handle, first);
