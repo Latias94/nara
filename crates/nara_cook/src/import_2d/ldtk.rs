@@ -99,9 +99,12 @@ pub enum LdtkLayerKind {
     Entities,
 }
 
+// LDtk 1.x instance fields computed by the editor carry the double underscore.
+// Definition fields and local pxOffsetX/Y are distinct from these resolved values.
+// https://ldtk.io/files/JSON_SCHEMA.json
 #[derive(Debug, Deserialize)]
 pub struct LdtkLayer {
-    #[serde(rename = "__identifier", alias = "identifier")]
+    #[serde(rename = "__identifier")]
     pub identifier: String,
     #[serde(default)]
     pub iid: Option<String>,
@@ -119,15 +122,15 @@ pub struct LdtkLayer {
     pub tileset_uid: Option<u32>,
     #[serde(default = "default_true")]
     pub visible: bool,
-    #[serde(default = "default_opacity", rename = "__opacity", alias = "opacity")]
+    #[serde(default = "default_opacity", rename = "__opacity")]
     pub opacity: f32,
     #[serde(default, rename = "pxOffsetX")]
     pub px_offset_x: i32,
     #[serde(default, rename = "pxOffsetY")]
     pub px_offset_y: i32,
-    #[serde(default, rename = "__pxTotalOffsetX", alias = "pxTotalOffsetX")]
+    #[serde(default, rename = "__pxTotalOffsetX")]
     pub px_total_offset_x: Option<i32>,
-    #[serde(default, rename = "__pxTotalOffsetY", alias = "pxTotalOffsetY")]
+    #[serde(default, rename = "__pxTotalOffsetY")]
     pub px_total_offset_y: Option<i32>,
     #[serde(default, rename = "gridTiles")]
     pub grid_tiles: Vec<LdtkTile>,
@@ -210,7 +213,7 @@ impl TryFrom<RawTile> for LdtkTile {
 
 #[derive(Debug, Deserialize)]
 pub struct LdtkEntity {
-    #[serde(rename = "__identifier", alias = "identifier")]
+    #[serde(rename = "__identifier")]
     pub identifier: String,
     #[serde(default)]
     pub iid: Option<String>,
@@ -219,9 +222,9 @@ pub struct LdtkEntity {
     pub width: u32,
     #[serde(default)]
     pub height: u32,
-    #[serde(default, rename = "__pivot", alias = "pivot")]
+    #[serde(default, rename = "__pivot")]
     pub pivot: Option<[f32; 2]>,
-    #[serde(default, rename = "__tags", alias = "tags")]
+    #[serde(default, rename = "__tags")]
     pub tags: Vec<String>,
     #[serde(default, rename = "fieldInstances")]
     pub fields: Vec<LdtkField>,
@@ -229,7 +232,7 @@ pub struct LdtkEntity {
 
 #[derive(Debug, Deserialize)]
 pub struct LdtkField {
-    #[serde(rename = "__identifier", alias = "identifier")]
+    #[serde(rename = "__identifier")]
     pub identifier: String,
     #[serde(rename = "__type")]
     pub field_type: Option<String>,

@@ -588,11 +588,17 @@ fn hide_ignored_transform(
     Ok(())
 }
 
-fn project_bin<'a>(
-    root: Json<'_>,
-    bin: &'a [u8],
-    edits: &mut JsonEdits<'_>,
-) -> Result<Option<(String, &'a [u8])>, ReadError> {
+// A GLB BIN chunk can include up to three bytes outside the addressable buffer.
+struct GlbBuffer<'j, 'b> {
+    buffer: Json<'j>,
+    byte_length: Json<'j>,
+    data: &'b [u8],
+}
+
+fn declared_bin<'j, 'b>(
+    root: Json<'j>,
+    bin: &'b [u8],
+) -> Result<Option<GlbBuffer<'j, 'b>>, ReadError> {
     let Some(buffer) = root
         .member(b"buffers")
         .and_then(|buffers| buffers.elements().next())
@@ -612,6 +618,28 @@ fn project_bin<'a>(
     if bin.len() - declared > 3 {
         return Err(invalid("GLB BIN chunk has more than three padding bytes"));
     }
+    Ok(Some(GlbBuffer {
+        buffer,
+        byte_length,
+        data,
+    }))
+}
+
+fn project_bin<'a>(
+    root: Json<'_>,
+    bin: &'a [u8],
+    edits: &mut JsonEdits<'_>,
+) -> Result<Option<(String, &'a [u8])>, ReadError> {
+    let Some(GlbBuffer {
+        buffer,
+        byte_length,
+        data,
+    }) = declared_bin(root, bin)?
+    else {
+        return Ok(None);
+    };
+    let declared = data.len();
+    let uri = buffer.member(b"uri");
     // Baozi owns external buffer bytes when it opens them. Retain only the used prefix
     // when core buffer views describe all byte ranges. Extensions can add their own ranges.
     let data = if buffer.member(b"extensions").is_none()
@@ -764,6 +792,7 @@ fn project_images(
             edits.insert_at_start(texture, format!(r#""source":{index},"#).into_bytes());
         }
     }
+    let mut image_buffer = None;
     let mut remaining = ImportDependencyIo::MAX_FILE_BYTES;
     for (index, image) in root
         .member(b"images")
@@ -818,7 +847,14 @@ fn project_images(
                     .and_then(Json::index)
                     .filter(|&len| len <= remaining)
                     .ok_or_else(|| invalid("invalid image byteLength"))?;
-                bin.get(start..)
+                if image_buffer.is_none() {
+                    image_buffer = declared_bin(root, bin)?;
+                }
+                image_buffer
+                    .as_ref()
+                    .ok_or_else(|| invalid("KTX2 buffer view requires a GLB buffer"))?
+                    .data
+                    .get(start..)
                     .and_then(|b| b.get(..len))
                     .ok_or_else(|| invalid("truncated KTX2 buffer view"))?
                     .to_vec()

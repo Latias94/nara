@@ -77,7 +77,11 @@ fn indexed_replays_palette_on_link_and_grayscale_retains_alpha() {
                 chunk(4, vec![1, 0, 0, 2, 255, 255, 255, 40, 50, 60]),
                 cel(0, 0, 255, 0, &[1]),
             ],
-            vec![cel(0, 0, 255, 1, &[0, 0]), chunk(0x2019, palette)],
+            vec![
+                cel(0, 0, 255, 1, &[0, 0]),
+                chunk(0x2019, palette),
+                chunk(0x0004, vec![1, 0, 1, 1, 1, 2, 3]),
+            ],
             vec![cel(0, 1, 255, 2, &[0])],
         ],
     );
@@ -187,4 +191,21 @@ fn cumulative_link_work_and_truncated_zlib_are_rejected() {
     frames.extend((0..31).map(|_| vec![cel(0, 0, 255, 1, &[0, 0])]));
     let err = import_aseprite_binary(&file(8, frames)).unwrap_err();
     assert!(err.to_string().contains("budget"));
+}
+
+#[test]
+fn six_bit_palette_expands_channels_and_rejects_out_of_range_values() {
+    let indexed = |red| {
+        file(
+            8,
+            vec![vec![
+                layer("base", 0, 0, 0),
+                chunk(0x0011, vec![1, 0, 1, 1, red, 32, 0]),
+                cel(0, 0, 255, 0, &[1]),
+            ]],
+        )
+    };
+    let sprite = import_aseprite_binary(&indexed(63)).unwrap();
+    assert_eq!(&sprite.frames[0].images[&Albedo][..4], &[255, 130, 0, 255]);
+    assert!(import_aseprite_binary(&indexed(64)).is_err());
 }

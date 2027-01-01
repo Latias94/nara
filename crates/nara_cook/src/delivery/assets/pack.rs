@@ -125,8 +125,10 @@ impl DependencyWalk {
 
     fn chain(&self, reference: AssetProductRef) -> Vec<AssetProductRef> {
         let mut chain = vec![reference];
-        while let Some(Some(parent)) = self.parents.get(chain.last().unwrap()) {
-            chain.push(*parent);
+        let mut current = reference;
+        while let Some(&Some(parent)) = self.parents.get(&current) {
+            chain.push(parent);
+            current = parent;
         }
         chain.reverse();
         chain
@@ -596,6 +598,7 @@ impl Cooker {
                         pack.insert(reference, payload);
                     }
                 }
+                Err(DeliveryError::Interrupted) => return Err(DeliveryError::Interrupted),
                 Err(error) => {
                     let error = walk.locate(error, reference);
                     if let Some(diagnostics) = diagnostics.as_deref_mut() {
@@ -843,6 +846,13 @@ impl Pack {
         Ok(())
     }
 
+    fn product_bytes(&self, key: AssetProductRef) -> Result<usize, NpakError> {
+        self.products
+            .get(&key)
+            .map(|product| product.bytes.len())
+            .ok_or(NpakError::NotFound(key))
+    }
+
     pub(in crate::delivery) fn check_segment<'a>(
         &self,
         products: impl ExactSizeIterator<Item = &'a AssetProductRef>,
@@ -855,16 +865,17 @@ impl Pack {
                 "cooked pack entry budget exceeded",
             ));
         }
+        let over_budget = NpakError::InvalidHeader("cooked pack payload byte budget exceeded");
         let mut remaining = self.limits.max_pack_bytes;
-        for bytes in products
-            .map(|key| self.products[key].bytes.len())
-            .chain(index.map(<[u8]>::len))
-        {
-            remaining = remaining
-                .checked_sub(bytes)
-                .ok_or(NpakError::InvalidHeader(
-                    "cooked pack payload byte budget exceeded",
-                ))?;
+        for &key in products {
+            let bytes = self.product_bytes(key)?;
+            if bytes > remaining {
+                return Err(over_budget);
+            }
+            remaining -= bytes;
+        }
+        if index.is_some_and(|bytes| bytes.len() > remaining) {
+            return Err(over_budget);
         }
         Ok(())
     }
@@ -885,14 +896,13 @@ impl Pack {
                 "ordinary assets may not use the reserved scene boot index UUID",
             ));
         }
-        let boot_bytes: u64 = boot
-            .iter()
-            .map(|key| self.products[key].bytes.len() as u64)
-            .sum();
-        if boot_bytes > MAX_BOOT_PRODUCT_BYTES {
-            return Err(NpakError::InvalidHeader(
-                "scene boot products exceed the residency budget",
-            ));
+        let mut remaining = MAX_BOOT_PRODUCT_BYTES;
+        for &key in boot {
+            remaining = remaining
+                .checked_sub(self.product_bytes(key)? as u64)
+                .ok_or(NpakError::InvalidHeader(
+                    "scene boot products exceed the residency budget",
+                ))?;
         }
         let index = (entry_scene.is_some() || !boot.is_empty())
             .then(|| encode_boot_index(entry_scene, boot))

@@ -1,6 +1,6 @@
 use std::{
     ffi::{OsStr, OsString},
-    io::{self, PipeReader, PipeWriter, Read},
+    io::{self, PipeReader, Read},
     mem::MaybeUninit,
     os::{
         fd::AsRawFd,
@@ -184,11 +184,18 @@ impl Drop for Process {
             }
         }
         // SIGKILL can remain pending during uninterruptible kernel I/O.
+        // If spawning fails the closure is dropped on this thread, so the
+        // waitable child still has an owner even under thread exhaustion.
+        struct Reap(Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.wait();
+            }
+        }
+        let reaper = Reap(child);
         let _ = thread::Builder::new()
             .name("nara-child-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
+            .spawn(move || drop(reaper));
     }
 }
 
@@ -197,33 +204,14 @@ pub(super) fn spawn(
     executable: &Path,
     arguments: &[OsString],
     environment: &[(&str, &OsStr)],
-    stdin: PipeReader,
-    stdout: PipeWriter,
-    stderr: PipeWriter,
+    pipes: super::ChildPipes,
+    limits: Option<&super::ProcessLimits>,
 ) -> io::Result<Process> {
-    spawn_with_limits(
-        directory,
-        executable,
-        arguments,
-        environment,
+    let super::ChildPipes {
         stdin,
         stdout,
         stderr,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_with_limits(
-    directory: &Path,
-    executable: &Path,
-    arguments: &[OsString],
-    environment: &[(&str, &OsStr)],
-    stdin: PipeReader,
-    stdout: PipeWriter,
-    stderr: PipeWriter,
-    limits: Option<&super::ProcessLimits>,
-) -> io::Result<Process> {
+    } = pipes;
     let cpu_secs = limits.and_then(|l| l.cpu_time_secs);
     let mem_bytes = limits.and_then(|l| l.memory_bytes);
     let read_only_fs = limits.is_some_and(|l| l.read_only_fs);
@@ -259,7 +247,9 @@ pub(super) fn spawn_with_limits(
                 let resource = libc::RLIMIT_AS;
                 #[cfg(not(target_os = "linux"))]
                 let resource = libc::RLIMIT_DATA;
-                let _ = libc::setrlimit(resource, &lim);
+                if libc::setrlimit(resource, &lim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             if read_only_fs {
                 let lim = libc::rlimit {
@@ -281,9 +271,9 @@ pub(super) fn spawn_with_limits(
     })
 }
 
-pub(super) fn set_nonblocking(reader: &PipeReader) -> io::Result<()> {
-    let descriptor = reader.as_raw_fd();
-    // SAFETY: The reader owns a valid descriptor, and F_GETFL takes no third argument.
+pub(super) fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+    let descriptor = pipe.as_raw_fd();
+    // SAFETY: The pipe owns a valid descriptor, and F_GETFL takes no third argument.
     let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
     if flags == -1 {
         return Err(io::Error::last_os_error());

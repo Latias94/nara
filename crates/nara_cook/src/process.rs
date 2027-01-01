@@ -1,5 +1,6 @@
 //! Bounded output and native process containment for project tools and Play.
 
+mod input;
 #[cfg(unix)]
 #[path = "process/unix.rs"]
 mod native;
@@ -17,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use input::RequestPipe;
 use output::LinePipe;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -77,7 +79,7 @@ pub fn capture_stdout(
             Ok(())
         });
         let stderr = run.stderr.drain(run.exit, &mut emit_stderr);
-        stdout.and(stderr)
+        stdout.and(stderr).map(|()| POLL_INTERVAL)
     })?;
     Ok((status, bytes))
 }
@@ -91,8 +93,14 @@ pub fn capture_stdout_with_timeout(
     mut stop: impl FnMut() -> bool,
     emit_stderr: impl FnMut(OutputLine),
 ) -> io::Result<(ExitStatus, Vec<u8>)> {
+    if stop() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if timeout.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let start = Instant::now();
-    let mut expired = false;
+    let mut interruption = None;
     let result = capture_stdout(
         directory,
         executable,
@@ -100,21 +108,18 @@ pub fn capture_stdout_with_timeout(
         limit,
         || {
             if stop() {
-                return true;
+                interruption = Some(io::Error::from(io::ErrorKind::Interrupted));
+            } else if start.elapsed() >= timeout {
+                interruption = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper exceeded its time limit",
+                ));
             }
-            expired |= start.elapsed() >= timeout;
-            expired
+            interruption.is_some()
         },
         emit_stderr,
-    );
-    if expired {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "helper exceeded its time limit",
-        ))
-    } else {
-        result
-    }
+    )?;
+    interruption.map_or(Ok(result), Err)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -150,18 +155,16 @@ pub fn run_tool_with_env(
         })?
         .wait(
             || {
-                if interruption.is_none() {
-                    if stop() {
-                        interruption = Some(ToolWaitError::Cancelled);
-                    } else if started.elapsed() >= timeout {
-                        interruption = Some(ToolWaitError::TimedOut);
-                    }
+                if stop() {
+                    interruption = Some(ToolWaitError::Cancelled);
+                } else if started.elapsed() >= timeout {
+                    interruption = Some(ToolWaitError::TimedOut);
                 }
                 interruption.is_some()
             },
             &mut emit,
-        );
-    interruption.map_or_else(|| result.map_err(ToolWaitError::Io), Err)
+        )?;
+    interruption.map_or(Ok(result), Err)
 }
 
 pub fn run_tool(
@@ -212,12 +215,19 @@ enum Shutdown {
     Killing(Instant),
 }
 
+struct ChildPipes {
+    stdin: io::PipeReader,
+    stdout: io::PipeWriter,
+    stderr: io::PipeWriter,
+}
+
 impl SupervisedProcess {
     pub fn spawn(directory: &Path, executable: &Path, arguments: &[OsString]) -> io::Result<Self> {
         Self::spawn_with_stdin(directory, executable, arguments, &[], |_| Ok(()))
     }
 
-    /// Launches a contained child and writes its bootstrap input before closing stdin.
+    /// Launches a contained child and passes its stdin to the callback synchronously.
+    /// Keep bootstrap writes small because output polling starts after the callback returns.
     pub fn spawn_with_stdin(
         directory: &Path,
         executable: &Path,
@@ -225,6 +235,18 @@ impl SupervisedProcess {
         environment: &[(&str, &OsStr)],
         write_stdin: impl FnOnce(io::PipeWriter) -> io::Result<()>,
     ) -> io::Result<Self> {
+        let (run, writer) = Self::spawn_piped(directory, executable, arguments, environment, None)?;
+        write_stdin(writer)?;
+        Ok(run)
+    }
+
+    fn spawn_piped(
+        directory: &Path,
+        executable: &Path,
+        arguments: &[OsString],
+        environment: &[(&str, &OsStr)],
+        limits: Option<&ProcessLimits>,
+    ) -> io::Result<(Self, io::PipeWriter)> {
         let (stdin, stdin_writer) = io::pipe()?;
         let (stdout, stdout_writer) = LinePipe::new(OutputStream::Stdout)?;
         let (stderr, stderr_writer) = LinePipe::new(OutputStream::Stderr)?;
@@ -233,9 +255,12 @@ impl SupervisedProcess {
             &nara_core::vfs::strip_verbatim_prefix(executable),
             arguments,
             environment,
-            stdin,
-            stdout_writer,
-            stderr_writer,
+            ChildPipes {
+                stdin,
+                stdout: stdout_writer,
+                stderr: stderr_writer,
+            },
+            limits,
         )?;
         let run = Self {
             child: Some(child),
@@ -245,8 +270,7 @@ impl SupervisedProcess {
             exit: None,
             resource_usage: ProcessResourceUsage::default(),
         };
-        write_stdin(stdin_writer)?;
-        Ok(run)
+        Ok((run, stdin_writer))
     }
 
     pub fn poll(&mut self, emit: &mut impl FnMut(OutputLine)) -> io::Result<Option<ExitStatus>> {
@@ -281,28 +305,33 @@ impl SupervisedProcess {
         stop: impl FnMut() -> bool,
         emit: &mut impl FnMut(OutputLine),
     ) -> io::Result<ExitStatus> {
-        self.wait_with(stop, |run| run.drain(emit))
+        self.wait_with(stop, |run| run.drain(emit).map(|()| POLL_INTERVAL))
     }
 
     fn wait_with(
         &mut self,
         mut stop: impl FnMut() -> bool,
-        mut drain: impl FnMut(&mut Self) -> io::Result<()>,
+        mut drain: impl FnMut(&mut Self) -> io::Result<Duration>,
     ) -> io::Result<ExitStatus> {
         let mut output_error = None;
+        let mut stopping = false;
         loop {
             // Once draining fails, stop polling the caller's deadline. The shutdown
             // state in advance owns the independent termination and kill deadlines.
-            if let Err(error) = self.advance(output_error.is_some() || stop()) {
+            stopping = stopping || output_error.is_some() || stop();
+            if let Err(error) = self.advance(stopping) {
                 return Err(output_error.unwrap_or(error));
             }
-            if let Err(error) = drain(self) {
+            let delay = drain(self).unwrap_or_else(|error| {
                 output_error.get_or_insert(error);
-            }
+                POLL_INTERVAL
+            });
             if let Some(status) = self.finished() {
                 return output_error.map_or(Ok(status), Err);
             }
-            thread::sleep(POLL_INTERVAL);
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
         }
     }
 
@@ -446,109 +475,87 @@ fn exchange_worker(
     limits: &ProcessLimits,
     stop: &mut dyn FnMut() -> bool,
 ) -> io::Result<IsolatedRun> {
-    use std::io::Write;
-    if stop() {
+    let started = Instant::now();
+    let mut breach = if stop() {
+        Some(IsolatedBreach::Cancelled)
+    } else if limits.wall_time.is_zero() {
+        Some(IsolatedBreach::WallTime)
+    } else {
+        None
+    };
+    if breach.is_some() {
         return Ok(IsolatedRun {
             status: None,
             stdout: Vec::new(),
             stderr: Vec::new(),
-            breach: Some(IsolatedBreach::Cancelled),
+            breach,
             peak_memory_bytes: None,
             cpu_time_ms: None,
         });
     }
-    let started = Instant::now();
-    thread::scope(|scope| {
-        let (stdin, mut stdin_writer) = io::pipe()?;
-        let (stdout_pipe, stdout_writer) = LinePipe::new(OutputStream::Stdout)?;
-        let (stderr_pipe, stderr_writer) = LinePipe::new(OutputStream::Stderr)?;
-        let child = native::spawn_with_limits(
-            &nara_core::vfs::strip_verbatim_prefix(directory),
-            &nara_core::vfs::strip_verbatim_prefix(executable),
-            arguments,
-            environment,
-            stdin,
-            stdout_writer,
-            stderr_writer,
-            Some(limits),
-        )?;
-        let mut process = SupervisedProcess {
-            child: Some(child),
-            stdout: stdout_pipe,
-            stderr: stderr_pipe,
-            shutdown: None,
-            exit: None,
-            resource_usage: ProcessResourceUsage::default(),
-        };
-        let writer = thread::Builder::new()
-            .name("nara-isolated-stdin".into())
-            .spawn_scoped(scope, move || stdin_writer.write_all(input))?;
-        let mut breach = None;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
-            if chunk.len() > cap.saturating_sub(output.len()) {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            output.extend_from_slice(chunk);
-            Ok(())
-        };
-        let wait_result = process.wait_with(
-            || {
-                if breach.is_none() {
-                    if stop() {
-                        breach = Some(IsolatedBreach::Cancelled);
-                    } else if started.elapsed() >= limits.wall_time {
-                        breach = Some(IsolatedBreach::WallTime);
-                    }
-                }
-                breach.is_some()
-            },
-            |run| {
-                run.sample_resource_usage();
-                let out = run.stdout.drain_raw(run.exit, |chunk| {
-                    append(&mut stdout, limits.max_stdout_bytes, chunk)
-                });
-                let err = run.stderr.drain_raw(run.exit, |chunk| {
-                    append(&mut stderr, limits.max_stderr_bytes, chunk)
-                });
-                out.and(err)
-            },
-        );
-        process.sample_resource_usage();
-        let usage = process.resource_usage();
-        drop(process);
-        let written = writer
-            .join()
-            .map_err(|_| io::Error::other("isolated stdin writer panicked"))?;
-        let status = match wait_result {
-            Ok(status) => Some(status),
-            Err(_) if breach.is_some() => None,
-            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-                breach = Some(IsolatedBreach::OutputCap);
-                None
-            }
-            Err(error) => return Err(error),
-        };
-        if breach.is_none()
-            && let Some(status) = status
-        {
-            if status.success() {
-                // A worker that exits early can otherwise appear to have accepted a
-                // truncated request. Preserve failure and cancellation diagnostics.
-                written?;
-            } else {
-                breach = classify_exit_breach(status, limits, usage);
-            }
+    let (mut process, writer) = SupervisedProcess::spawn_piped(
+        directory,
+        executable,
+        arguments,
+        environment,
+        Some(limits),
+    )?;
+    let mut request = RequestPipe::new(writer, input)?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
+        if chunk.len() > cap.saturating_sub(output.len()) {
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
-        Ok(IsolatedRun {
-            status,
-            stdout,
-            stderr,
-            breach,
-            peak_memory_bytes: usage.peak_memory_bytes,
-            cpu_time_ms: usage.cpu_time_ms,
-        })
+        output.extend_from_slice(chunk);
+        Ok(())
+    };
+    let wait_result = process.wait_with(
+        || {
+            if stop() {
+                breach = Some(IsolatedBreach::Cancelled);
+            } else if started.elapsed() >= limits.wall_time {
+                breach = Some(IsolatedBreach::WallTime);
+            }
+            breach.is_some()
+        },
+        |run| {
+            run.sample_resource_usage();
+            let out = run.stdout.drain_raw(run.exit, |chunk| {
+                append(&mut stdout, limits.max_stdout_bytes, chunk)
+            });
+            let err = run.stderr.drain_raw(run.exit, |chunk| {
+                append(&mut stderr, limits.max_stderr_bytes, chunk)
+            });
+            out.and(err)?;
+            request.pump(run.shutdown.is_some() || run.exit.is_some())
+        },
+    );
+    let usage = process.resource_usage();
+    let status = match wait_result {
+        Ok(status) => Some(status),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            breach.get_or_insert(IsolatedBreach::OutputCap);
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    if breach.is_none()
+        && let Some(status) = status
+    {
+        if status.success() {
+            request.finish()?;
+        } else {
+            breach = classify_exit_breach(status, limits, usage);
+        }
+    }
+    Ok(IsolatedRun {
+        status,
+        stdout,
+        stderr,
+        breach,
+        peak_memory_bytes: usage.peak_memory_bytes,
+        cpu_time_ms: usage.cpu_time_ms,
     })
 }
 
@@ -599,8 +606,7 @@ fn classify_exit_breach(
     None
 }
 
-/// Write the request independently of both nonblocking readers. In particular, a tool
-/// may fill stderr before consuming even the first byte of a large request.
+/// Use the same bounded duplex exchange as isolated workers, without OS resource caps.
 #[cfg(feature = "delivery")]
 pub(crate) fn exchange_tool_frame(
     directory: &Path,
@@ -609,277 +615,31 @@ pub(crate) fn exchange_tool_frame(
     input: &[u8],
     caps: [usize; 2],
     timeout: Duration,
-    mut stop: impl FnMut() -> bool,
+    stop: impl FnMut() -> bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), ToolWaitError> {
-    use std::io::Write;
-    if stop() {
-        return Err(ToolWaitError::Cancelled);
+    let limits = ProcessLimits {
+        memory_bytes: None,
+        cpu_time_secs: None,
+        wall_time: timeout,
+        max_active_processes: None,
+        read_only_fs: false,
+        max_stdout_bytes: caps[0],
+        max_stderr_bytes: caps[1],
+    };
+    let run = exchange_isolated(directory, executable, arguments, &[], input, &limits, stop)?;
+    match run.breach {
+        Some(IsolatedBreach::Cancelled) => return Err(ToolWaitError::Cancelled),
+        Some(IsolatedBreach::WallTime) => return Err(ToolWaitError::TimedOut),
+        Some(IsolatedBreach::OutputCap) => {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge).into());
+        }
+        _ => {}
     }
-    let started = Instant::now();
-    thread::scope(|scope| {
-        let mut writer = None;
-        let mut process = SupervisedProcess::spawn_with_stdin(
-            directory,
-            executable,
-            arguments,
-            &[],
-            |mut pipe| {
-                writer = Some(
-                    thread::Builder::new().spawn_scoped(scope, move || pipe.write_all(input))?,
-                );
-                Ok(())
-            },
-        )?;
-        let mut interruption = None;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
-            if chunk.len() > cap - output.len() {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            output.extend_from_slice(chunk);
-            Ok(())
-        };
-        let result = process.wait_with(
-            || {
-                if interruption.is_none() {
-                    if stop() {
-                        interruption = Some(ToolWaitError::Cancelled);
-                    } else if started.elapsed() >= timeout {
-                        interruption = Some(ToolWaitError::TimedOut);
-                    }
-                }
-                interruption.is_some()
-            },
-            |run| {
-                let out = run
-                    .stdout
-                    .drain_raw(run.exit, |chunk| append(&mut stdout, caps[0], chunk));
-                let err = run
-                    .stderr
-                    .drain_raw(run.exit, |chunk| append(&mut stderr, caps[1], chunk));
-                out.and(err)
-            },
-        );
-        // Release all child handles before joining a possibly blocked writer, also on I/O failure.
-        drop(process);
-        let written = writer
-            .expect("spawn invoked stdin callback")
-            .join()
-            .map_err(|_| io::Error::other("tool stdin writer failed"))?;
-        if let Some(error) = interruption {
-            return Err(error);
-        }
-        let status = result?;
-        if status.success() {
-            written?;
-        }
-        Ok((status, stdout, stderr))
-    })
+    let status = run
+        .status
+        .ok_or_else(|| io::Error::other("tool exited without a status"))?;
+    Ok((status, run.stdout, run.stderr))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    fn test_limits() -> ProcessLimits {
-        ProcessLimits {
-            memory_bytes: Some(512 << 20),
-            cpu_time_secs: None,
-            wall_time: Duration::from_millis(500),
-            max_active_processes: None,
-            read_only_fs: false,
-            max_stdout_bytes: 1,
-            max_stderr_bytes: 1024,
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn abort_requires_memory_pressure() {
-        use std::os::unix::process::ExitStatusExt;
-        let limits = test_limits();
-        let classify = |peak_memory_bytes| {
-            classify_exit_breach(
-                ExitStatus::from_raw(libc::SIGABRT),
-                &limits,
-                ProcessResourceUsage {
-                    peak_memory_bytes,
-                    cpu_time_ms: None,
-                },
-            )
-        };
-        assert_eq!(classify(None), None);
-        assert_eq!(classify(Some(4 << 20)), None);
-        assert_eq!(classify(Some(500 << 20)), Some(IsolatedBreach::Memory));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_cap_survives_wall_deadline_during_termination_grace() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = Path::new("/bin/sh");
-        let args = [
-            "-c".into(),
-            "trap '' TERM; printf overflow; exec sleep 5".into(),
-        ];
-        let limits = test_limits();
-        let run = exchange_isolated(dir.path(), exe, &args, &[], b"", &limits, || false).unwrap();
-        assert_eq!(run.breach, Some(IsolatedBreach::OutputCap));
-
-        #[cfg(feature = "delivery")]
-        {
-            let result = exchange_tool_frame(
-                dir.path(),
-                exe,
-                &args,
-                b"",
-                [1, 1024],
-                limits.wall_time,
-                || false,
-            );
-            assert!(
-                matches!(result, Err(ToolWaitError::Io(error)) if error.kind() == io::ErrorKind::FileTooLarge)
-            );
-        }
-    }
-
-    #[test]
-    fn process_resource_usage_distinguishes_unavailable_from_measured_zero() {
-        let mut usage = ProcessResourceUsage::default();
-        assert_eq!(usage.peak_memory_bytes, None);
-        assert_eq!(usage.cpu_time_ms, None);
-
-        // Merging an unavailable sample keeps fields as `None`.
-        usage.merge_max(ProcessResourceUsage::default());
-        assert_eq!(usage.peak_memory_bytes, None);
-        assert_eq!(usage.cpu_time_ms, None);
-
-        // Merging a measured zero transitions from `None` to `Some(0)` and retains peaks.
-        usage.merge_max(ProcessResourceUsage {
-            peak_memory_bytes: Some(4096),
-            cpu_time_ms: Some(0),
-        });
-        assert_eq!(usage.peak_memory_bytes, Some(4096));
-        assert_eq!(usage.cpu_time_ms, Some(0));
-
-        usage.merge_max(ProcessResourceUsage {
-            peak_memory_bytes: Some(2048),
-            cpu_time_ms: Some(15),
-        });
-        assert_eq!(usage.peak_memory_bytes, Some(4096));
-        assert_eq!(usage.cpu_time_ms, Some(15));
-    }
-
-    #[test]
-    fn supervised_process_samples_resource_usage_before_dropping_reaped_child() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = std::env::current_exe().unwrap();
-        // Produce minimal stdout so the child exits immediately without blocking on a full pipe.
-        let args = vec![
-            OsString::from("--list"),
-            OsString::from("--exact"),
-            OsString::from("__nonexistent_nara_process_probe__"),
-        ];
-
-        let mut process = SupervisedProcess::spawn(dir.path(), &exe, &args).unwrap();
-        // Wait for the child to exit before calling `wait()` so `advance()` reaps and drops
-        // `self.child` on its very first poll before any caller drain callback runs.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !process.leader_exited().unwrap() {
-            assert!(
-                Instant::now() < deadline,
-                "test helper did not exit in time"
-            );
-            thread::sleep(POLL_INTERVAL);
-        }
-        let status = process.wait(|| false, &mut |_| {}).unwrap();
-        assert!(status.success());
-
-        let usage = process.resource_usage();
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        {
-            assert!(
-                usage.peak_memory_bytes.is_some_and(|bytes| bytes > 0),
-                "reaped child must report positive peak memory on Windows/Linux/macOS, got {usage:?}"
-            );
-            assert!(
-                usage.cpu_time_ms.is_some(),
-                "reaped child must report explicit CPU measurement on Windows/Linux/macOS, got {usage:?}"
-            );
-        }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        assert_eq!(usage.peak_memory_bytes, None);
-    }
-
-    #[test]
-    fn successful_worker_cannot_discard_an_unwritten_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let limits = ProcessLimits {
-            memory_bytes: None,
-            cpu_time_secs: None,
-            wall_time: Duration::from_secs(10),
-            max_active_processes: None,
-            read_only_fs: false,
-            max_stdout_bytes: 256 * 1024,
-            max_stderr_bytes: 64 * 1024,
-        };
-        // The test harness exits successfully without reading stdin. Use a request
-        // larger than the pipe so the writer observes the closed reader.
-        let args = ["--list".into(), "--exact".into(), "__no_test__".into()];
-        let error = exchange_isolated(
-            dir.path(),
-            &exe,
-            &args,
-            &[],
-            &vec![0; 4 << 20],
-            &limits,
-            || false,
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-    }
-
-    #[test]
-    fn exchange_isolated_preserves_resource_usage_for_fast_exiting_worker() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let args = vec![
-            OsString::from("--list"),
-            OsString::from("--exact"),
-            OsString::from("__nonexistent_nara_process_probe__"),
-        ];
-        let limits = ProcessLimits {
-            memory_bytes: Some(512 * 1024 * 1024),
-            cpu_time_secs: Some(5),
-            wall_time: Duration::from_secs(10),
-            max_active_processes: Some(4),
-            read_only_fs: false,
-            max_stdout_bytes: 256 * 1024,
-            max_stderr_bytes: 64 * 1024,
-        };
-        let cancelled =
-            exchange_isolated(dir.path(), &exe, &args, &[], b"", &limits, || true).unwrap();
-        assert_eq!(cancelled.breach, Some(IsolatedBreach::Cancelled));
-        assert_eq!(cancelled.peak_memory_bytes, None);
-        assert_eq!(cancelled.cpu_time_ms, None);
-
-        let run = exchange_isolated(dir.path(), &exe, &args, &[], b"", &limits, || false).unwrap();
-        assert!(run.status.is_some_and(|status| status.success()));
-        assert_eq!(run.breach, None);
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        {
-            assert!(
-                run.peak_memory_bytes.is_some_and(|bytes| bytes > 0),
-                "exchange_isolated must report positive peak memory after child exit, got {:?}",
-                run.peak_memory_bytes
-            );
-            assert!(
-                run.cpu_time_ms.is_some(),
-                "exchange_isolated must report explicit CPU measurement after child exit"
-            );
-        }
-    }
-}
+mod tests;

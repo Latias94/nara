@@ -886,3 +886,24 @@ fn rejects_self_ref_cycles_budgets_and_validates_on_nic1_cache_hits() {
         "expected per-pack dependency edge budget error, got {err}"
     );
 }
+
+#[test]
+fn missing_segment_and_boot_products_fail_before_writing() {
+    let pack = Pack {
+        policy: Default::default(),
+        limits: CookPackLimits::default(),
+        products: BTreeMap::new(),
+        paths: BTreeMap::new(),
+        pso_manifest: None,
+        pso_manifest_cooked: None,
+    };
+    let key = AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+    let mut output = std::io::Cursor::new(Vec::new());
+    for result in [
+        pack.check_segment([key].iter(), None),
+        pack.write(&mut output, None, &[key], ArchiveKind::Standalone),
+    ] {
+        assert!(matches!(result,Err(NpakError::NotFound(missing)) if missing==key));
+    }
+    assert!(output.into_inner().is_empty());
+}

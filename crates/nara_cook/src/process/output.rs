@@ -52,7 +52,7 @@ impl LinePipe {
         if self.reader.is_none() && !pending.is_empty() {
             emit_line(stream, pending, emit);
         }
-        result.map(|_| ())
+        result
     }
 
     pub(super) fn drain_raw(
@@ -60,13 +60,7 @@ impl LinePipe {
         exit: Option<(ExitStatus, Instant)>,
         consume: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        match drain_pipe(&mut self.reader, exit, consume)? {
-            Drain::Pending | Drain::Eof => Ok(()),
-            Drain::TimedOut => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "producer stdout did not close before the drain deadline",
-            )),
-        }
+        drain_pipe(&mut self.reader, exit, consume)
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -77,22 +71,21 @@ impl LinePipe {
 enum Drain {
     Pending,
     Eof,
-    TimedOut,
 }
 
 fn drain_pipe(
     reader: &mut Option<PipeReader>,
     exit: Option<(ExitStatus, Instant)>,
     mut consume: impl FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<Drain> {
+) -> io::Result<()> {
     let Some(pipe) = reader.as_mut() else {
-        return Ok(Drain::Eof);
+        return Ok(());
     };
     let mut remaining = READ_BUDGET;
     let mut buffer = [0_u8; READ_CHUNK];
     let result = loop {
         if remaining == 0 {
-            break Ok(pending_or_timed_out(exit));
+            break pending_or_timed_out(exit);
         }
         let limit = remaining.min(buffer.len());
         match native::read_pipe(pipe, &mut buffer[..limit]) {
@@ -105,7 +98,7 @@ fn drain_pipe(
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                break Ok(pending_or_timed_out(exit));
+                break pending_or_timed_out(exit);
             }
             Err(error) => break Err(error),
         }
@@ -113,14 +106,17 @@ fn drain_pipe(
     if !matches!(result, Ok(Drain::Pending)) {
         *reader = None;
     }
-    result
+    result.map(|_| ())
 }
 
-fn pending_or_timed_out(exit: Option<(ExitStatus, Instant)>) -> Drain {
+fn pending_or_timed_out(exit: Option<(ExitStatus, Instant)>) -> io::Result<Drain> {
     if exit.is_some_and(|(_, time)| time.elapsed() >= DRAIN_TIMEOUT) {
-        Drain::TimedOut
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "producer output did not close before the drain deadline",
+        ))
     } else {
-        Drain::Pending
+        Ok(Drain::Pending)
     }
 }
 
@@ -142,6 +138,20 @@ mod tests {
     use std::{io::Write as _, thread, time::Duration};
 
     use super::*;
+
+    #[test]
+    fn incomplete_line_at_drain_deadline_is_reported_as_an_error() {
+        let (mut pipe, mut writer) = LinePipe::new(OutputStream::Stderr).unwrap();
+        writer.write_all(b"tail").unwrap();
+        let mut lines = Vec::new();
+        let exit = Some((ExitStatus::default(), Instant::now() - DRAIN_TIMEOUT));
+        let error = pipe
+            .drain(exit, &mut |line| lines.push(line.text))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(lines, ["tail"]);
+        assert!(pipe.is_closed());
+    }
 
     #[test]
     fn raw_stdout_keeps_line_endings_and_invalid_utf8() {

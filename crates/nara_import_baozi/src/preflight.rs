@@ -2,7 +2,7 @@
 use crate::{
     BaoziImportSettings, ImportCompatibilityPolicy,
     appearance::{self, images},
-    io, name_counts,
+    io,
 };
 use baozi::{
     Scene,
@@ -218,11 +218,7 @@ pub(crate) fn inspect_mode(
         });
     }
     let gltf = report.format.id == "gltf";
-    let names = name_counts(
-        scene
-            .materials_iter()
-            .filter_map(|(id, m)| material_source_index(scene, id).and(m.name.as_deref())),
-    );
+    let names = appearance::material_name_counts(scene, report.format.id);
     let mut checks = std::collections::HashMap::new();
     let image_keys = images::Images::new(scene, report.format.id);
     let mut meshes = std::collections::HashSet::new();

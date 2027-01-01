@@ -382,7 +382,10 @@ impl Sprite {
         }
         Ok(())
     }
-    fn legacy_palette(&mut self, r: &mut Input<'_>, six_bit: bool) -> Parsed<()> {
+    // Aseprite still writes 0x0004 (8-bit RGB) for small opaque palettes. 0x0011
+    // uses six-bit RGB. The frame's 0x2019 palette takes precedence over both.
+    // https://github.com/aseprite/aseprite/blob/main/docs/ase-file-specs.md
+    fn packet_palette(&mut self, r: &mut Input<'_>, six_bit: bool) -> Parsed<()> {
         let mut cursor = 0;
         for _ in 0..r.word()? {
             cursor += usize::from(r.byte()?);
@@ -497,7 +500,7 @@ impl Sprite {
         let mut target = None;
         let mut tag_targets = 0..0;
         let mut modern_palette = false;
-        let mut legacy = Vec::new();
+        let mut packet_palettes = Vec::new();
         for _ in 0..count {
             let mut chunk = r.block()?;
             let kind = chunk.word()?;
@@ -519,7 +522,7 @@ impl Sprite {
                     None
                 }
                 0x0004 | 0x0011 => {
-                    legacy.push((chunk, kind == 0x0011));
+                    packet_palettes.push((chunk, kind == 0x0011));
                     None
                 }
                 0x2018 => {
@@ -549,8 +552,8 @@ impl Sprite {
         }
         r.end()?;
         if !modern_palette {
-            for (mut data, six_bit) in legacy {
-                self.legacy_palette(&mut data, six_bit)?;
+            for (mut data, six_bit) in packet_palettes {
+                self.packet_palette(&mut data, six_bit)?;
             }
         }
         let ms = if duration == 0 { speed } else { duration };

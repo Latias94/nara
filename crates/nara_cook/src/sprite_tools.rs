@@ -635,6 +635,48 @@ fn scan_counts_distinct_sprites_before_any_file_is_opened() {
     assert_eq!(sources.len(), MAX_SPRITES);
 }
 
+impl SpriteAtlasRequest {
+    fn page_side(&self) -> u32 {
+        self.max_page_size.min(MAX_ATLAS_PAGE_SIDE)
+    }
+
+    fn check_fit(
+        &self,
+        name: &str,
+        size: nara_asset::image::ImageExtent,
+    ) -> Result<(), SpriteToolError> {
+        let border = u64::from(self.padding) + u64::from(self.extrude);
+        if u64::from(size.width.max(size.height)) + 2 * border > u64::from(self.page_side()) {
+            return Err(oversized(
+                name,
+                "oversized_page",
+                "sprite including border exceeds the effective page size",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn atlas_fit_uses_the_packer_limit_even_if_the_request_is_larger() {
+    use nara_asset::image::ImageExtent;
+    let request = SpriteAtlasRequest {
+        max_page_size: u32::MAX,
+        padding: 2,
+        extrude: 1,
+        ..Default::default()
+    };
+    assert!(
+        request
+            .check_fit("edge", ImageExtent::new(MAX_ATLAS_PAGE_SIDE - 6, 1))
+            .is_ok()
+    );
+    assert!(matches!(
+        request.check_fit("edge", ImageExtent::new(1, MAX_ATLAS_PAGE_SIDE - 5)),
+        Err(SpriteToolError::Oversized(_))
+    ));
+}
+
 fn inputs(
     root: &SafeDir,
     sources: BTreeMap<String, Sources>,
@@ -643,16 +685,22 @@ fn inputs(
 ) -> Result<Vec<PbrSpriteAtlasInput>, SpriteToolError> {
     // Reject an over-budget set before allocating even the first pixel buffer.
     let mut preflight = SpriteDecodeBudget::default();
+    let mut page_fit = Ok(());
     for (name, group) in &sources {
         if let Some(source) = &group.albedo {
             for path in std::iter::once(source).chain(group.maps.values()) {
                 let extent = inspect_png_dimensions(&png_bytes(root, path)?)?;
+                if path == source && page_fit.is_ok() {
+                    page_fit = request.check_fit(name, extent);
+                }
                 preflight
                     .reserve(extent)
                     .map_err(|e| decode_error(name, e))?;
             }
         }
     }
+    // Aggregate decode limits take precedence over individual page limits.
+    page_fit?;
     // Files can change between passes. The decoder rechecks its own byte buffer.
     let mut budget = SpriteDecodeBudget::default();
     let mut inputs = Vec::new();
@@ -672,16 +720,7 @@ fn inputs(
             .decode(&png_bytes(root, &source)?)
             .map_err(|e| decode_error(&name, e))?;
         let size = image.extent();
-        if u64::from(size.width.max(size.height))
-            + 2 * (u64::from(request.padding) + u64::from(request.extrude))
-            > u64::from(request.max_page_size)
-        {
-            return Err(oversized(
-                &name,
-                "oversized_page",
-                "sprite including border exceeds the requested page size",
-            ));
-        }
+        request.check_fit(&name, size)?;
         let mut item = PbrSpriteAtlasInput::new(SpriteAtlasInput::new(
             &name,
             size.width,
@@ -771,7 +810,7 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
     };
     let sources = scan(&mut root, output.as_ref(), same_dir.then_some(&prior.pages))?;
     let inputs = inputs(&root, sources, request, &mut hygiene)?;
-    let side = request.max_page_size.min(MAX_ATLAS_PAGE_SIDE);
+    let side = request.page_side();
     let atlas = pack_source_pages(
         &inputs,
         SpriteAtlasPackConfig {

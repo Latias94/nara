@@ -94,13 +94,7 @@ pub(crate) fn image_plan<'a>(
             }
         }
     }
-    let name_counts = if format == "gltf" {
-        super::name_counts(scene.materials_iter().filter_map(|(id, material)| {
-            material_source_index(scene, id).and(material.name.as_deref())
-        }))
-    } else {
-        HashMap::new()
-    };
+    let name_counts = material_name_counts(scene, format);
     for (id, material) in scene.materials_iter() {
         let source = material_source_index(scene, id);
         let key = material_key(format, source, material.name.as_deref(), &name_counts);
@@ -444,6 +438,15 @@ pub(super) fn encode_with_ordinals(
         material_slots,
         texture_slots,
     })
+}
+
+pub(super) fn material_name_counts<'a>(scene: &'a Scene, format: &str) -> HashMap<&'a str, usize> {
+    if format != "gltf" {
+        return HashMap::new();
+    }
+    super::name_counts(scene.materials_iter().filter_map(|(id, material)| {
+        material_source_index(scene, id).and(material.name.as_deref())
+    }))
 }
 
 pub(crate) fn material_key(

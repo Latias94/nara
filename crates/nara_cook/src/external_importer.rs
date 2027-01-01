@@ -142,7 +142,18 @@ impl ToolDiagnostics {
     }
 
     fn snapshot(&self) -> Vec<Diagnostic> {
-        let mut messages = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // A panic may have left a partial batch. Keep the session poisoned so that
+        // later writes fail and every reader sees the same explicit failure.
+        let mut messages = match self.0.lock() {
+            Ok(messages) => messages.clone(),
+            Err(_) => {
+                return vec![Diagnostic::error(
+                    "external_importer.diagnostics_poisoned",
+                    "import",
+                    "tool diagnostics lock poisoned, discarded incomplete diagnostics",
+                )];
+            }
+        };
         // Cloned bridges can finish in any order. Sort only the returned snapshot.
         messages.sort_unstable();
         messages

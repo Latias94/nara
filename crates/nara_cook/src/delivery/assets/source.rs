@@ -1,5 +1,13 @@
 use crate::delivery::product_validation::{Inspection, spec};
-use std::io;
+use std::{
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
 use nara_asset::cook::hash;
 use nara_asset::{
@@ -19,6 +27,69 @@ use nara_scene::{
 
 use super::{Cooker, DeliveryError};
 use crate::delivery::freshness::CookInputs;
+
+fn run_external_import<T: Send>(
+    cancel: &AtomicBool,
+    options: &mut ImportCacheOptions<'_>,
+    import: impl FnOnce(&mut ImportCacheOptions<'_>) -> Result<T, DeliveryError> + Send,
+) -> Result<T, DeliveryError> {
+    // Only the calling thread may poll the borrowed stop callback. Check both
+    // sides of the exchange, including workers that finish before the first poll.
+    let mut cancelled = || {
+        if !cancel.load(Ordering::Acquire) && (options.stop)() {
+            cancel.store(true, Ordering::Release);
+        }
+        cancel.load(Ordering::Acquire)
+    };
+    if cancelled() {
+        return Err(DeliveryError::Interrupted);
+    }
+    let shared_ddc = options.shared_ddc.clone();
+    thread::scope(|scope| {
+        let (done, completion) = mpsc::channel::<()>();
+        let worker = thread::Builder::new().spawn_scoped(scope, || {
+            let _done = done;
+            let mut stop = || cancel.load(Ordering::Acquire);
+            let mut worker_options = ImportCacheOptions {
+                stop: &mut stop,
+                shared_ddc,
+                last_hit_tier: None,
+                ..*options
+            };
+            let result = import(&mut worker_options);
+            (result, worker_options.last_hit_tier)
+        })?;
+        // Signal cancellation before scope teardown joins the worker if the caller's
+        // callback unwinds while the worker is waiting on a tool or a cache lock.
+        struct CancelOnPanic<'a>(&'a AtomicBool);
+        impl Drop for CancelOnPanic<'_> {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+        let _guard = CancelOnPanic(cancel);
+        // Dropping the sender wakes the caller on either completion or panic.
+        while matches!(
+            completion.recv_timeout(Duration::from_millis(5)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            if cancelled() {
+                break;
+            }
+        }
+        let (result, tier) = worker
+            .join()
+            .map_err(|_| io::Error::other("external importer worker failed"))?;
+        options.last_hit_tier = tier;
+        if cancelled() {
+            Err(DeliveryError::Interrupted)
+        } else {
+            result
+        }
+    })
+}
 
 impl Cooker {
     /// Stock single-product binary leaves cannot introduce any dependency edges.
@@ -181,41 +252,7 @@ impl Cooker {
         // AssetImporter is 'static. Keep the caller's borrowed cancellation callback
         // on this thread while an external import (including its cache lookup) runs.
         let (bundle, dependencies, hit) = if self.tools.ids.contains(importer) {
-            use std::{sync::atomic::Ordering, thread, time::Duration};
-            let cancel = &self.tools.cancel;
-            let max_bytes = options.max_bytes;
-            let max_entries = options.max_entries;
-            let product_byte_limit = options.product_byte_limit;
-            let lock_timeout = options.lock_timeout;
-            let shared_ddc = options.shared_ddc.clone();
-            let bypass_cache = options.bypass_cache;
-            thread::scope(|scope| {
-                let worker = thread::Builder::new().spawn_scoped(scope, || {
-                    let mut stop_worker = || cancel.load(Ordering::Acquire);
-                    let mut worker_options =
-                        ImportCacheOptions::bounded(max_bytes, max_entries, &mut stop_worker)
-                            .with_optional_shared_ddc(shared_ddc)
-                            .with_bypass_cache(bypass_cache);
-                    worker_options.product_byte_limit = product_byte_limit;
-                    worker_options.lock_timeout = lock_timeout;
-                    import(&mut worker_options)
-                })?;
-                while !worker.is_finished() {
-                    if (options.stop)() {
-                        cancel.store(true, Ordering::Release);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                let result = worker
-                    .join()
-                    .map_err(|_| io::Error::other("external importer worker failed"))?;
-                if cancel.load(Ordering::Acquire) {
-                    Err(DeliveryError::Interrupted)
-                } else {
-                    result
-                }
-            })?
+            run_external_import(&self.tools.cancel, options, import)?
         } else {
             import(options)?
         };
@@ -488,4 +525,26 @@ impl Source<'_> {
         }
         error.into()
     }
+}
+
+#[test]
+fn external_import_cancellation_covers_both_sides_of_the_worker() {
+    let cancel = AtomicBool::new(false);
+    let mut stop = || true;
+    let result =
+        run_external_import::<()>(&cancel, &mut ImportCacheOptions::new(&mut stop), |_| {
+            panic!("cancelled before launch")
+        });
+    assert!(matches!(result, Err(DeliveryError::Interrupted)));
+    assert!(cancel.load(Ordering::Acquire));
+
+    let cancel = AtomicBool::new(false);
+    let completed = AtomicBool::new(false);
+    let mut stop = || completed.load(Ordering::Acquire);
+    let result = run_external_import(&cancel, &mut ImportCacheOptions::new(&mut stop), |_| {
+        completed.store(true, Ordering::Release);
+        Ok(())
+    });
+    assert!(matches!(result, Err(DeliveryError::Interrupted)));
+    assert!(cancel.load(Ordering::Acquire));
 }
