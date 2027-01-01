@@ -26,11 +26,14 @@ fn declare_test_composite(
             scene,
             extent,
             after,
-            BloomSettings {
-                mode,
-                radius,
-                ..Default::default()
-            },
+            (
+                BloomSettings {
+                    mode,
+                    radius,
+                    ..Default::default()
+                },
+                false,
+            ),
             None,
             None,
         ));

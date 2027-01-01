@@ -101,6 +101,7 @@ struct RecordedSurface {
 }
 
 struct SurfaceGpu {
+    residency: Vec<nara_render_core::gpu::ResidentBytes>,
     epoch: GpuEpoch,
     device: wgpu::Device,
     renderer: WgpuUiRenderer,
@@ -186,6 +187,17 @@ impl Ui {
     }
 }
 impl RenderPass for FretOverlay {
+    fn reactive_alpha_layer(&self) -> bool {
+        matches!(self.kind, OverlayKind::World)
+    }
+    fn writes_reactive_mask(&self, plan: &nara_render_core::gpu::ResolvedViewPlan) -> bool {
+        use nara_render_core::gpu::ReconstructionMode::*;
+        matches!(self.kind, OverlayKind::World)
+            && matches!(
+                plan.reconstruction,
+                BuiltinTier0 | BuiltinTier1 | External(_)
+            )
+    }
     #[cfg(not(target_family = "wasm"))]
     fn pipelined_transfer(
         &self,
@@ -400,6 +412,7 @@ impl FretOverlay {
 #[derive(PartialEq)]
 struct WorldProjectionKey {
     mode: UiSurfaceMode,
+    raster: (ViewportRect, Vec2),
     view: ExtractedView,
     #[cfg(feature = "world-ui")]
     billboard: crate::WorldUiBillboard,
@@ -485,6 +498,36 @@ impl OverlayKind {
         )
     }
 
+    #[cfg(all(test, any(feature = "fret-source", feature = "fret-authoring")))]
+    pub(crate) fn assert_raster_alignment(context: &RenderPassContext<'_>, view: &ExtractedView) {
+        let metadata = context.view_frame_context_3d(view.id).unwrap();
+        let (viewport, pixels) = Self::raster(context, view);
+        assert_eq!(viewport, metadata.viewport);
+        assert_eq!(pixels, metadata.jitter_pixels);
+        let projection = Self::projection(
+            view.mapping_3d().unwrap().world_to_clip_matrix(),
+            viewport,
+            pixels,
+        );
+        assert_eq!(projection, metadata.view_proj);
+    }
+    fn projection(stable: Mat4, viewport: ViewportRect, pixels: Vec2) -> Mat4 {
+        let jitter = pixels * Vec2::new(2., -2.) / viewport.extent().as_vec2();
+        Mat4::from_translation(jitter.extend(0.)) * stable
+    }
+    fn raster(
+        context: &RenderPassContext<'_>,
+        view: &nara_render_core::ExtractedView,
+    ) -> (ViewportRect, Vec2) {
+        let plan = context.resolved_view_plan();
+        let viewport = plan.map_or(view.viewport, |p| p.resolution.render_rect);
+        let jitter = context
+            .view_frame_context_3d(view.id)
+            .map(|c| c.jitter_pixels)
+            .or_else(|| plan.map(|p| p.sampling.current.jitter_pixels))
+            .unwrap_or_default();
+        (viewport, jitter)
+    }
     fn project(
         self,
         mode: UiSurfaceMode,
@@ -512,7 +555,8 @@ impl OverlayKind {
             let Some(camera) = view.mapping_3d() else {
                 return Ok(None);
             };
-            let world_to_clip = camera.world_to_clip_matrix();
+            let (viewport, pixels) = Self::raster(context, view);
+            let world_to_clip = Self::projection(camera.world_to_clip_matrix(), viewport, pixels);
             if !panel_visible(world_to_clip * transform, size_meters)
                 || (!double_sided && !front_facing(world_to_clip, transform))
             {
@@ -526,7 +570,7 @@ impl OverlayKind {
             return Ok(Some(DrawSurface {
                 surface,
                 safe_area: WindowSafeAreaInsets::default(),
-                view: Some((view.viewport, world_to_clip.to_cols_array_2d())),
+                view: Some((viewport, world_to_clip.to_cols_array_2d())),
                 depth: depth_test,
             }));
         }

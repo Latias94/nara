@@ -326,6 +326,7 @@ pub(super) fn estimated_allocation_bytes(
 
 #[derive(Debug)]
 struct GpuTextureHandle {
+    _resident: super::ResidentBytes,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -345,7 +346,6 @@ struct TexturePool<H = GpuTextureHandle> {
     textures: VecDeque<CachedTexture<H>>,
     max_active: usize,
     active: usize,
-    #[cfg(feature = "gpu-resource-stats")]
     active_bytes: u64,
     frame: u64,
     created: u64,
@@ -359,7 +359,6 @@ impl<H> Default for TexturePool<H> {
             textures: VecDeque::new(),
             max_active: 0,
             active: 0,
-            #[cfg(feature = "gpu-resource-stats")]
             active_bytes: 0,
             frame: 0,
             created: 0,
@@ -665,19 +664,21 @@ impl TextureCache {
                 aspect: descriptor.view_aspect,
                 ..Default::default()
             });
+            let estimated_bytes =
+                estimated_allocation_bytes(&allocation, context.memoryless_attachments());
             let cached = CachedTexture {
-                handle: GpuTextureHandle { texture, view },
+                handle: GpuTextureHandle {
+                    texture,
+                    view,
+                    _resident: context.callbacks().track_residency(estimated_bytes),
+                },
                 allocation: OnceLock::new(),
                 descriptor,
-                estimated_bytes: estimated_allocation_bytes(
-                    &allocation,
-                    context.memoryless_attachments(),
-                ),
+                estimated_bytes,
                 last_used_frame: frame,
             };
             (cached, reservation)
         };
-        #[cfg(feature = "gpu-resource-stats")]
         {
             let mut pools = lock_pool(&self.0);
             let pool = pools.pool(self.1);
@@ -819,7 +820,6 @@ impl Drop for TextureLease {
             };
             let idle = pools.pool(self.kind);
             idle.active = idle.active.saturating_sub(1);
-            #[cfg(feature = "gpu-resource-stats")]
             {
                 idle.active_bytes = idle
                     .active_bytes

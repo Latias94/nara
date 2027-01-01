@@ -329,6 +329,7 @@ impl ViewGraph<'_> {
         reads.extend(self.depth);
         append_overlay_scratch(self.graph, &mut writes, scratch);
         let mask = if reactive {
+            self.final_reactive_mask()?;
             let write = self.reactive_mask_write()?;
             reads.extend(write.previous().map(|p| p.texture.resource));
             writes.push(write.output().texture.resource);

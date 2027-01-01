@@ -111,6 +111,36 @@ pub enum FallbackReason {
     ByteBudget,
 }
 
+/// One ordered change made by admission, including changes outside the frozen outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdmissionStep {
+    pub reason: FallbackReason,
+    pub change: AdmissionChange,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AdmissionChange {
+    Reconstruction {
+        from: ReconstructionMode,
+        to: ReconstructionMode,
+    },
+    Samples {
+        from: u32,
+        to: u32,
+    },
+    InFlight {
+        from: u8,
+        to: u8,
+    },
+    BloomRadius {
+        from: f32,
+        to: f32,
+    },
+    MaximumScale {
+        from: f32,
+        to: f32,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedAdmissionReport {
     pub view_id: RenderViewId,

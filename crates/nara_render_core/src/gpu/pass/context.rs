@@ -491,6 +491,10 @@ impl<'a> RenderPassContext<'a> {
     pub fn resolved_view_plan(&self) -> Option<crate::gpu::ResolvedViewPlan> {
         self.view_plan(self.active_view_id()?)
     }
+    /// The scene behind a view overlay, including when its color is isolated for coverage.
+    pub fn overlay_backdrop(&self) -> Option<RenderTargetView<'a>> {
+        self.overlay?.read(0).ok().map(|t| t.target)
+    }
     pub fn overlay_reactive_mask(
         &self,
     ) -> Option<(crate::gpu::ReactiveMaskWrite, RenderTargetView<'a>)> {
@@ -572,6 +576,11 @@ impl<'a> RenderPassContext<'a> {
         cuts: super::ViewTemporalCuts,
     ) -> ViewTemporalContext {
         let clock = self.frame.virtual_time();
+        let mut camera = camera;
+        if let Some(plan) = self.view_plan(view.id) {
+            camera.extent = plan.resolution.display_allocation;
+            camera.viewport = plan.resolution.display_rect;
+        }
         self.resources.prepare_temporal(
             view.id,
             TemporalSample {

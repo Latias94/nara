@@ -14,6 +14,13 @@ use crate::{
 pub(super) struct ViewExtras {
     pub(super) overlays: Vec<ReactiveMaskWrite>,
     nodes: Vec<ReconstructNode>,
+    pub(super) exposures: Vec<(usize, RegionTexture)>,
+    pub(super) histories: Vec<(
+        ResourceId,
+        PersistentTextureKey,
+        PooledTextureDescriptor,
+        bool,
+    )>,
 }
 #[derive(Hash, PartialEq, Eq)]
 struct ReconstructNode {
@@ -95,23 +102,35 @@ impl ViewGraph<'_> {
                 "duplicate reconstruction inputs",
             ));
         }
+        if let Some(exposure) = sources.exposure.display_exposure {
+            self.extras.exposures.push((self.view, exposure));
+        }
         self.reconstruction = Some(sources);
         Ok(())
     }
     pub(super) fn finish_reconstruction(
         &mut self,
         passes: &RenderPassRegistry,
+        needs_seed: bool,
     ) -> Result<(), WgpuRenderError> {
         let mode = self.plan.reconstruction;
         if mode == Mode::Identity {
             return Ok(());
         }
-        let req = passes
-            .reconstruction()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "missing reconstruction pass",
-            ))?
-            .requirements(&self.plan)?;
+        let req = if matches!(mode, Mode::External(_)) {
+            crate::gpu::ReconstructionRequirements {
+                output: wgpu::TextureFormat::Rgba16Float,
+                history: None,
+                usage: wgpu::TextureUsages::empty(),
+            }
+        } else {
+            passes
+                .reconstruction()
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "missing reconstruction pass",
+                ))?
+                .requirements(&self.plan)?
+        };
         let r = self.plan.resolution;
         let color = RegionTexture {
             texture: self.scene_color(),
@@ -121,17 +140,9 @@ impl ViewGraph<'_> {
             active: r.display_rect,
             allocation: r.display_allocation,
         };
-        let mut attachment = |name, format| {
-            let mut desc = PooledTextureDescriptor::target(region.allocation, format);
-            desc.usage |= req.usage;
-            RegionTexture {
-                region,
-                texture: self.transient(GraphResourceKey::new("nara.reconstruct", name), desc),
-            }
-        };
-        let output = attachment("reconstructed", req.output);
         let mut reads = vec![color.texture.resource];
-        let mut writes = vec![output.texture.resource];
+        let mut writes = Vec::new();
+        let mut prior = None;
         let candidate = if let Some(formats) = req.history {
             if formats.color != req.output
                 || !matches!(mode, Mode::BuiltinTier0 | Mode::BuiltinTier1)
@@ -141,26 +152,90 @@ impl ViewGraph<'_> {
                     "incompatible reconstruction history",
                 ));
             }
-            let depth = attachment("history.depth", formats.depth);
-            let statistics = formats
-                .statistics
-                .map(|f| attachment("history.statistics", f));
-            writes.push(depth.texture.resource);
-            writes.extend(statistics.map(|s| s.texture.resource));
-            Some(History {
-                color: output,
-                depth,
-                statistics,
-            })
+            let view = self.packet.views()[self.view].id;
+            let target = self.packet.temporal_target();
+            let mut history = |previous: bool| {
+                let mut texture = |slot, format| {
+                    let mut desc = PooledTextureDescriptor::target(region.allocation, format);
+                    desc.usage |= req.usage;
+                    let key = PersistentTextureKey { view, slot, target };
+                    let resource = if previous {
+                        self.graph.import_read_only(slot)
+                    } else {
+                        self.history.push(HistoryGroup {
+                            requests: vec![(key, desc)],
+                            optional: false,
+                        });
+                        let output = self.graph.import_write_once(slot);
+                        writes.push(output);
+                        output
+                    };
+                    self.extras.histories.push((resource, key, desc, previous));
+                    RegionTexture {
+                        region,
+                        texture: GraphTextureHandle {
+                            resource,
+                            key: GraphResourceKey::new("nara.reconstruct", slot),
+                        },
+                    }
+                };
+                History {
+                    color: texture("reconstruction.hdr", formats.color),
+                    depth: texture("reconstruction.depth", formats.depth),
+                    statistics: formats
+                        .statistics
+                        .map(|f| texture("reconstruction.statistics", f)),
+                }
+            };
+            let candidate = history(false);
+            if !self.plan.reset.upscaler
+                && self.plan.sampling.previous.is_some()
+                && self
+                    .reconstruction
+                    .is_some_and(|src| src.previous.is_none())
+            {
+                prior = Some(history(true));
+            }
+            Some(candidate)
         } else {
             None
+        };
+        // A stored, unsharpened HDR version can be sampled directly by the D chain.
+        let direct = self
+            .packet
+            .view_override::<nara_render_settings::TemporalCameraRequest>(
+                self.packet.views()[self.view].id,
+            )
+            // An explicit plan without camera quality metadata owns its output contract.
+            // A downstream scope seed copies from this read-only version into a new texture.
+            .is_none_or(|c| {
+                c.sharpen_strength == 0.
+                    && !needs_seed
+                    && !matches!(self.packet.views()[self.view].load, ViewLoadOp::Load)
+            });
+        let output = if let Some(h) = candidate.filter(|_| direct) {
+            h.color
+        } else {
+            let mut desc = PooledTextureDescriptor::target(region.allocation, req.output);
+            desc.usage |= req.usage;
+            let texture = self.transient(
+                GraphResourceKey::new("nara.reconstruct", "reconstructed"),
+                desc,
+            );
+            writes.push(texture.resource);
+            RegionTexture { region, texture }
         };
         let temporal = if mode == Mode::Spatial {
             None
         } else {
-            let src = self
+            let mut src = self
                 .reconstruction
                 .ok_or(WgpuRenderError::InvalidTarget("missing temporal inputs"))?;
+            if self.plan.reset.upscaler {
+                src.previous = None;
+            } else {
+                src.previous = src.previous.or(prior);
+            }
             let e = src.exposure;
             if self.plan.transaction.is_none()
                 || ![e.scene_pre_exposure, e.previous_pre_exposure]
@@ -232,6 +307,49 @@ impl ViewGraph<'_> {
         Ok(())
     }
 }
+#[cfg(not(target_family = "wasm"))]
+impl FramePlan {
+    pub(in crate::gpu) fn adapter_resources(
+        &self,
+        view: usize,
+    ) -> Option<
+        crate::gpu::external_upscaler::UpscalerResources<
+            crate::gpu::external_upscaler::UpscalerTextureSpec,
+        >,
+    > {
+        use crate::gpu::external_upscaler::{UpscalerResources, UpscalerTextureSpec};
+        let index = self
+            .graph
+            .passes()
+            .iter()
+            .find_map(|pass| match pass.node {
+                FrameNode::Reconstruct { view: v, index } if v == view => Some(index),
+                _ => None,
+            })?;
+        let node = &self.declaration.extras.nodes[index];
+        let t = node.temporal.as_ref()?;
+        let spec = |r: RegionTexture| {
+            let slot = self.graph.slot(r.texture.resource)?;
+            let d = self.graph.slot_descriptors()[slot];
+            let allocation = r.region.allocation;
+            (d.size.width == allocation.width
+                && d.size.height == allocation.height
+                && RegionUniform::try_from(r.region).is_ok())
+            .then_some(UpscalerTextureSpec {
+                format: d.format,
+                usage: d.usage,
+            })
+        };
+        Some(UpscalerResources {
+            color: spec(node.color)?,
+            depth: spec(t.depth)?,
+            motion: spec(t.motion)?,
+            reactive: spec(t.reactive)?,
+            exposure: spec(t.display?)?,
+            output: spec(node.output)?,
+        })
+    }
+}
 impl<'a> GraphBindings<'a> {
     pub(in crate::gpu) fn mask(self, index: usize) -> ReactiveMaskWrite {
         self.plan.declaration.extras.overlays[index]
@@ -279,7 +397,15 @@ impl<'a> GraphBindings<'a> {
                     previous,
                     candidate,
                 } => Owner::Builtin {
-                    previous: previous.map(history).transpose()?,
+                    previous: previous
+                        .filter(|prev| {
+                            [Some(prev.color), Some(prev.depth), prev.statistics]
+                                .into_iter()
+                                .flatten()
+                                .all(|t| self.bind(t.texture.resource).is_ok())
+                        })
+                        .map(history)
+                        .transpose()?,
                     candidate: history(candidate)?,
                 },
             };

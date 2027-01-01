@@ -352,16 +352,64 @@ impl RenderPassRegistry {
         .ok_or(WgpuRenderError::InvalidTarget(
             "unregistered overlay in the frame plan",
         ))?;
-        pass.execute(context)
+        let Some((write, mask)) = context
+            .overlay_reactive_mask()
+            .filter(|_| pass.reactive_alpha_layer())
+        else {
+            return pass.execute(context);
+        };
+        // Preserve premultiplied coverage even when foreground and background colors match.
+        let layer = context.scratch_texture(0)?.target;
+        let scene = std::mem::replace(&mut context.target, layer);
+        context.clear(crate::Color::TRANSPARENT);
+        let result = pass.execute(context);
+        context.target = scene;
+        result?;
+        let rect = write.output().region.active;
+        let (pipeline, groups) = self
+            .overlay_mask
+            .get_or_insert_with(|| (coverage_pipeline(context.device), Default::default()));
+        let key = layer.view.clone();
+        let frame = context.frame.frame_index();
+        groups.prune(frame);
+        let group = groups.get_or_create(&key, frame, || {
+            crate::gpu::bind_group(
+                context.device,
+                "nara_overlay_coverage",
+                &pipeline.get_bind_group_layout(0),
+                &[crate::gpu::texture_binding(0, layer.view)],
+            )
+        });
+        let mut draw = crate::gpu::begin_raster_pass(
+            context,
+            "nara_overlay_reactive",
+            &[
+                crate::gpu::color_attachment(scene.view, wgpu::LoadOp::Load, None),
+                crate::gpu::color_attachment(mask.view, write.load(), None),
+            ],
+            None,
+        );
+        crate::gpu::set_viewport(&mut draw, rect);
+        draw.set_pipeline(pipeline);
+        draw.set_bind_group(0, group, &[]);
+        draw.draw(0..3, 0..1);
+        drop(draw);
+        context.record_draw_calls(1);
+        Ok(())
     }
 
     pub fn clear_caches(&mut self, epoch: crate::gpu::GpuEpoch) {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(dispatcher) = self.native_reconstruction_mut() {
+        if self.adapters.has_pending() {
+            self.adapters.reset_pending = Some(epoch);
+            self.retire_native(|_| true);
+        } else if let Some(dispatcher) = self.native_reconstruction_mut() {
             dispatcher.reset_device(epoch);
+            self.adapters = Default::default();
         }
         #[cfg(target_family = "wasm")]
         let _ = epoch;
+        self.overlay_mask = None;
         self.windows.clear();
         // Published images remain tracked until the owner can withdraw their snapshots from World.
         for entry in self.producers.values_mut() {
@@ -406,4 +454,38 @@ impl crate::gpu::HistoryHook for RenderPassRegistry {
     fn retire(&mut self, id: crate::gpu::HistoryTransactionId) {
         self.visit_histories(|hook| hook.retire(id));
     }
+}
+
+fn coverage_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nara_overlay_coverage"),
+        source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::OVERLAY_COVERAGE.into()),
+    });
+    let max = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Max,
+    };
+    let color = wgpu::ColorTargetState {
+        format: crate::gpu::REACTIVE_MASK_FORMAT,
+        blend: Some(wgpu::BlendState {
+            color: max,
+            alpha: max,
+        }),
+        write_mask: wgpu::ColorWrites::RED,
+    };
+    crate::gpu::RasterPipeline::fullscreen(
+        "nara_overlay_coverage",
+        &shader,
+        "fs_coverage",
+        &[
+            Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            Some(color),
+        ],
+    )
+    .create(device)
 }

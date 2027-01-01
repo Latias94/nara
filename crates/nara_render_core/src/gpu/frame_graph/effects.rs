@@ -108,6 +108,17 @@ pub(super) fn plan_effects(
         for view in resolve_post_process_invocations(world, packet, extent, stage, pipeline, &scope)
         {
             let extracted = view.map(|index| &packet.views()[index]);
+            let output = if stage == PostProcessStage::BeforeTransparent
+                || pass.render_domain() == Some(crate::gpu::RenderDomain::Render)
+            {
+                extracted
+                    .and_then(|v| frame.view_plan(v.id))
+                    .map_or(output, |p| {
+                        PooledTextureDescriptor::target(p.resolution.render_allocation, format)
+                    })
+            } else {
+                output
+            };
             for invocation in 0..pass.invocation_count(world, extracted) {
                 let scratch = pass
                     .plan_resolved_view(
@@ -124,8 +135,21 @@ pub(super) fn plan_effects(
                     .transpose();
                 if let Some(scratch) = scratch {
                     effects.push(EffectCandidate {
+                        domain: pass.render_domain(),
                         seed: extracted.is_some_and(|v| {
-                            needs_scope_seed(v.viewport, extent, pass.overwrites_viewport())
+                            if stage == PostProcessStage::BeforeTransparent
+                                || pass.render_domain() == Some(crate::gpu::RenderDomain::Render)
+                            {
+                                frame.view_plan(v.id).is_some_and(|p| {
+                                    needs_scope_seed(
+                                        p.resolution.render_rect,
+                                        p.resolution.render_allocation,
+                                        pass.overwrites_viewport(),
+                                    )
+                                })
+                            } else {
+                                needs_scope_seed(v.viewport, extent, pass.overwrites_viewport())
+                            }
                         }),
                         index,
                         invocation,
@@ -191,14 +215,24 @@ impl PostChain<'_> {
                 views::color_target(self.extent, self.format, last && self.copy_output),
             )
         });
-        let reads = [self.color, extra.unwrap_or(self.color)];
+        let exposure = self.exposure.filter(|_| {
+            matches!(
+                step,
+                PostProcessStep::Composite { .. } | PostProcessStep::Graded { .. }
+            )
+        });
+        let reads = [
+            self.color,
+            extra.or(exposure).unwrap_or(self.color),
+            exposure.unwrap_or(self.color),
+        ];
         self.last = Some(self.graph.add_pass(
             PassId(id),
             FrameNode::PostProcess {
                 step,
                 view: self.view,
             },
-            &reads[..1 + usize::from(extra.is_some())],
+            &reads[..1 + usize::from(extra.is_some()) + usize::from(exposure.is_some())],
             &[target],
             self.last.as_slice(),
         ));
@@ -209,6 +243,7 @@ impl PostChain<'_> {
         &mut self,
         settings: CameraPostProcess,
         effects: &mut [PlannedEffect],
+        grading: Option<&crate::gpu::CompositeInvocation>,
         viewport_extent: Extent2d,
         velocity: Option<ResourceId>,
         output: Option<ResourceId>,
@@ -221,7 +256,7 @@ impl PostChain<'_> {
                 self.color,
                 viewport_extent,
                 self.last.as_slice(),
-                bloom,
+                (bloom, self.compact_bloom),
                 self.view,
                 velocity,
             );
@@ -246,12 +281,32 @@ impl PostChain<'_> {
             .iter_mut()
             .filter(|effect| effect.stage == AfterToneMapping)
             .peekable();
+        let fused = grading.is_some_and(|inv| {
+            after.peek().is_some_and(|e| {
+                e.index == inv.effect_index
+                    && e.invocation == inv.invocation_index
+                    && e.id == COLOR_GRADING_PASS
+                    && !e.seed
+                    && e.scratch.is_empty()
+                    && e.view_reads.is_empty()
+            })
+        });
+        if fused {
+            after.next();
+        }
         let finish = after.peek().is_none();
         self.pass(
             "nara.composite",
-            PostProcessStep::Composite {
-                bloom: mode,
-                finish,
+            if fused {
+                PostProcessStep::Graded {
+                    bloom: mode,
+                    finish,
+                }
+            } else {
+                PostProcessStep::Composite {
+                    bloom: mode,
+                    finish,
+                }
             },
             texture,
             output,
@@ -273,6 +328,16 @@ impl PostChain<'_> {
                 effect.output.usage |= wgpu::TextureUsages::COPY_DST;
             }
             self.append(effect);
+        }
+        if settings.vignette.is_some() && settings.fade.is_some() && after.peek().is_none() {
+            self.pass(
+                "nara.post.finish",
+                PostProcessStep::Finish,
+                None,
+                output,
+                true,
+            );
+            return;
         }
         if settings.vignette.is_some() {
             let direct = after.peek().is_none() && settings.fade.is_none();

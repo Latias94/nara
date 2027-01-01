@@ -7,6 +7,9 @@ use nara_shader_build::build::{
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("PRESENT_SRGB", "present"),
     BuiltinShader::stock("CANVAS", "post::canvas"),
+    BuiltinShader::stock("OVERLAY_COVERAGE", "core::overlay_coverage"),
+    BuiltinShader::stock("FUSED_COMPOSITE", "core::fused_composite"),
+    BuiltinShader::stock("BLOOM_HISTORY", "core::bloom_history"),
     BuiltinShader::stock("POST_PROCESS", "post::composite"),
     BuiltinShader::stock("DEBUG_LINES", "core::debug_lines"),
     BuiltinShader::stock("DEPTH_PYRAMID", "core::depth_pyramid"),

@@ -192,6 +192,7 @@ impl OffscreenRunner {
             readback: RefCell::new(FrameReadback::default()),
             primary,
             config,
+            resolution: Default::default(),
             frame_index: 0,
             samples: TimingSamples::default(),
             window: None,

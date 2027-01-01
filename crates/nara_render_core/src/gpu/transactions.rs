@@ -80,6 +80,14 @@ impl HistoryTransactions {
             },
         )
     }
+    pub(super) fn saturated(&self, view: TemporalViewId, config: HistoryVersionPoolConfig) -> bool {
+        let chain = self.live.iter().filter(|t| t.view == view);
+        chain.clone().count() >= usize::from(config.version_count())
+            || chain
+                .filter(|t| !matches!(t.state, State::Committed(_)))
+                .count()
+                >= usize::from(config.max_in_flight)
+    }
     pub fn reserve(
         &mut self,
         view: TemporalViewId,
@@ -96,16 +104,10 @@ impl HistoryTransactions {
                 "invalid history publication dependency",
             ));
         }
-        let chain = self.live.iter().filter(|t| t.view == view);
-        if chain.clone().count() >= usize::from(config.version_count())
-            || chain
-                .clone()
-                .filter(|t| !matches!(t.state, State::Committed(_)))
-                .count()
-                >= usize::from(config.max_in_flight)
-        {
+        if self.saturated(view, config) {
             return Err(WgpuRenderError::TargetsBusy);
         }
+        let chain = self.live.iter().filter(|t| t.view == view);
         let speculative_parent = chain
             .rev()
             .find(|t| {
@@ -227,7 +229,7 @@ mod tests {
     use super::*;
     use crate::{RenderFrameSourceGeneration, RenderImage2d, RenderTarget, RenderViewId};
     #[test]
-    fn late_failure_closes_only_the_dependent_subgraph() {
+    fn e18_e20_late_failure_closes_only_the_dependent_subgraph() {
         let epoch = GpuEpoch::next().unwrap();
         let mut tx = HistoryTransactions::new(epoch);
         let view = TemporalViewId {
@@ -293,6 +295,73 @@ mod tests {
             .unwrap();
         assert_eq!(a.serial, current.serial);
         assert!(!next.abort(a, &mut producer));
-        assert_eq!(next.get(current).unwrap().state, State::Reserved);
+        assert!(next.record(current));
+        assert!(!next.submit(
+            current,
+            SubmissionTicket {
+                epoch: a.epoch,
+                serial: current.serial
+            }
+        ));
+        assert!(!next.commit(a, &mut producer));
+        assert!(!next.retire(a, &mut producer));
+        assert_eq!(next.get(current).unwrap().state, State::Recorded);
+    }
+}
+
+#[test]
+fn e18_reserve_encode_submit_and_cancel_failures_do_not_publish_or_free_pending_slots() {
+    use crate::{RenderFrameSourceGeneration, RenderTarget, RenderViewId};
+    let epoch = GpuEpoch::next().unwrap();
+    let view = TemporalViewId {
+        epoch,
+        source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        target: RenderTarget::PrimaryWindow,
+        registration_generation: 1,
+        view_id: RenderViewId::try_acquire().unwrap(),
+    };
+    let mut tx = HistoryTransactions::new(epoch);
+    let cfg = HistoryVersionPoolConfig { max_in_flight: 1 };
+    let mut values = HistoryCandidates::default();
+    let first = tx.reserve(view, cfg, vec![]).unwrap();
+    values.stage(first, 1).unwrap();
+    assert!(
+        tx.record(first)
+            && tx.submit(first, SubmissionTicket { epoch, serial: 1 })
+            && tx.commit(first, &mut values)
+            && tx.retire(first, &mut values)
+    );
+    for phase in 0..4 {
+        let id = tx.reserve(view, cfg, vec![]).unwrap();
+        values.stage(id, 2).unwrap();
+        if phase >= 1 {
+            assert!(tx.record(id));
+        }
+        if phase == 2 {
+            assert!(!tx.submit(
+                id,
+                SubmissionTicket {
+                    epoch: GpuEpoch::next().unwrap(),
+                    serial: 2
+                }
+            ));
+        }
+        if phase == 3 {
+            assert!(tx.submit(id, SubmissionTicket { epoch, serial: 3 }));
+        }
+        assert!(tx.abort(id, &mut values));
+        assert!(!tx.commit(id, &mut values));
+        assert_eq!(values.committed(), Some(&1));
+        assert_eq!(values.candidate(id), Some(&2));
+        assert!(tx.saturated(view, cfg));
+        assert!(!tx.saturated(
+            TemporalViewId {
+                registration_generation: 2,
+                ..view
+            },
+            cfg
+        ));
+        assert!(tx.retire(id, &mut values));
+        assert!(!tx.saturated(view, cfg));
     }
 }

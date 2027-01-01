@@ -100,43 +100,7 @@ impl CameraGeometry3d {
     }
 }
 
-/// Zero-based Halton(2, 3) sample in `[-0.5, 0.5]` pixels, with +Y pointing down.
-/// Each cycle starts at Halton index one and repeats after `sample_count.max(1)` samples.
-#[must_use]
-pub fn halton_2_3(frame_index: u32, sample_count: u32) -> Vec2 {
-    fn radical_inverse(mut index: u32, base: u32) -> f32 {
-        let mut fraction = 1.0;
-        let mut value = 0.0;
-        while index != 0 {
-            fraction /= base as f32;
-            value += (index % base) as f32 * fraction;
-            index /= base;
-        }
-        value
-    }
-
-    let index = frame_index % sample_count.max(1) + 1;
-    Vec2::new(radical_inverse(index, 2), radical_inverse(index, 3)) - 0.5
-}
-
-/// Automatic reconstruction uses the accepted history ordinal, independent of update ticks.
-pub fn temporal_sampling_point(
-    resolution: nara_render_frame::ViewResolution,
-    accepted_ordinal: u64,
-) -> nara_render_frame::SamplingPoint {
-    use nara_render_frame::{SamplingPoint, temporal_mip_lod_bias, temporal_phase_count};
-    let r = resolution.render_rect.physical_width;
-    let d = resolution.display_rect.physical_width;
-    let phase_count = temporal_phase_count(r, d);
-    let phase_index = (accepted_ordinal % u64::from(phase_count)) as u32;
-    SamplingPoint {
-        resolution,
-        phase_index,
-        phase_count,
-        jitter_pixels: halton_2_3(phase_index, phase_count),
-        mip_lod_bias: temporal_mip_lod_bias(r, d),
-    }
-}
+pub use nara_render_frame::{halton_2_3, temporal_sampling_point};
 
 #[test]
 fn halton_extended_cycle_matches_quantized_view() {

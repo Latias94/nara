@@ -1276,7 +1276,7 @@ fn partial_desktop_targets_publish_only_after_retry() {
         let source = RenderFrameSourceGeneration::try_acquire().unwrap();
         let windows: Vec<_> = (0..window_count)
             .map(|index| {
-                let mut w = Window::new("target", WindowResolution::new(20, 20));
+                let mut w = Window::new("target", WindowResolution::new(16, 16));
                 w.id = WindowId::new(index + 1);
                 w
             })
@@ -1285,7 +1285,7 @@ fn partial_desktop_targets_publish_only_after_retry() {
             .map(|_| {
                 RenderImagePacket::new(
                     RenderImage2d::allocate_handle().unwrap(),
-                    Extent2d::new(20, 20).unwrap(),
+                    Extent2d::new(16, 16).unwrap(),
                 )
                 .unwrap()
             })
@@ -1305,23 +1305,41 @@ fn partial_desktop_targets_publish_only_after_retry() {
         let success = first.packets()[0].target().logical_id();
         let epoch = DeviceLifecycle::default().begin_request().unwrap();
         let previous = DeviceLifecycle::default().begin_request().unwrap();
-        publication.observe(&mut world, previous, first.packets(), [success]);
-        publication.observe(&mut world, epoch, first.packets(), []);
+        assert!(!publication.track(previous, first.packets(), [success]));
+        assert!(!publication.track(epoch, first.packets(), []));
         assert!(publication.submitted.is_empty());
-        publication.observe(&mut world, epoch, first.packets(), [success]);
+        assert!(!publication.track(epoch, first.packets(), [success]));
         publication.revoke();
         assert!(publication.epoch.is_none() && publication.submitted.is_empty());
-        publication.observe(&mut world, epoch, first.packets(), [success]);
-        assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&1));
-        assert!(!first.packets()[1].finish_submission(&mut world, true));
-        let retry = frame();
-        publication.observe(
-            &mut world,
-            epoch,
-            retry.packets(),
-            [retry.packets()[1].target().logical_id()],
-        );
-        assert!(!retry.packets()[0].finish_submission(&mut world, false));
+        let mut renderer = test_renderer();
+        let textures: Vec<_> = windows.iter().map(|_| test_attachment(&renderer)).collect();
+        let attachments: Vec<_> = windows
+            .iter()
+            .zip(&textures)
+            .map(|(w, v)| (w.id, attachment(v)))
+            .collect();
+        for (index, attempt) in [first, frame()].into_iter().enumerate() {
+            let mut output = renderer
+                .render_frame(&world, &attempt, &attachments)
+                .unwrap();
+            let target = attempt.packets()[index].target();
+            if matches!(target, RenderFrameTarget::Window(_)) {
+                renderer
+                    .present_window(&mut world, &mut output.report, target)
+                    .unwrap();
+            }
+            publication.observe(
+                &mut world,
+                &output.report,
+                attempt.packets(),
+                [target.logical_id()],
+            );
+            renderer.poll_gpu().unwrap();
+            publication.settle(&mut world);
+            if index == 0 {
+                assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&1));
+            }
+        }
         assert_eq!(world.resource::<ViewOverrides<u32>>().get(id), Some(&2));
     }
 }
@@ -1724,7 +1742,7 @@ fn expired_dependency_between_worker_recording_and_return_never_presents() {
     let mut publication = TargetPublication::default();
     publication.observe(
         &mut world,
-        report.ticket.ticket().epoch,
+        &report,
         frame.packets(),
         frame
             .packets()
