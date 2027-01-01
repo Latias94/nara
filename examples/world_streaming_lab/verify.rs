@@ -143,6 +143,25 @@ fn round_trip(lab: &mut Lab) -> DemoResult {
     );
     Ok(())
 }
+#[cfg(feature = "world-3d")]
+fn check_streaming(sim: &Session, detail: usize, edges: usize, cutouts: usize, retired: bool) {
+    let d = sim.world().resource::<WorldStreamingDiagnostics>();
+    assert_eq!(
+        (d.mounted_chunks, d.pending_chunks, d.hlod_active_chunks),
+        (9, 0, 9 - detail)
+    );
+    assert_eq!(
+        (
+            d.active_terrain_tiles,
+            d.stitched_apron_edges,
+            d.active_vista_cutouts
+        ),
+        (detail, edges, cutouts)
+    );
+    assert_eq!(d.approximated_vista_cutouts, 0);
+    assert_eq!(d.retired_chunks > 0, retired);
+}
+
 pub fn run(dir: Option<&Path>) -> DemoResult {
     let dir = prepare_output_dir(dir)?;
     let (gpu, config) = showcase_verify::request_offscreen()?;
@@ -181,9 +200,25 @@ pub fn run(dir: Option<&Path>) -> DemoResult {
                 1 => migrate(&mut lab).unwrap(),
                 _ => round_trip(&mut lab).unwrap(),
             }
+            #[cfg(feature = "world-3d")]
+            match camera {
+                0 => check_streaming(&lab.sim, 5, 4, 3, false),
+                1 => check_streaming(&lab.sim, 3, 2, 1, true),
+                _ => check_streaming(&lab.sim, 4, 3, 2, false),
+            }
         })?;
         let rgba = capture_shot(&mut runner, EXTENT, 3, Duration::ZERO, dir.as_deref(), name)?;
         let repeat = capture_shot(&mut runner, EXTENT, 0, Duration::ZERO, None, name)?;
+        #[cfg(feature = "world-3d")]
+        for _ in 0..3 {
+            let frame = runner.step(Duration::ZERO)?;
+            let work = &frame.report.work;
+            assert_eq!(
+                (work.created_buffer_calls, work.created_texture_calls),
+                (0, 0),
+                "steady GPU allocations in {name}"
+            );
+        }
         assert!(rgba == repeat, "unstable pixels in {name}");
         let mut diffs = Vec::new();
         for prior in &images {
@@ -217,4 +252,16 @@ pub fn run(dir: Option<&Path>) -> DemoResult {
     })?;
     runner.finish()?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "world-3d"))]
+#[test]
+fn headless_streaming_trip_and_save_restore() {
+    let mut lab = Lab::new().unwrap();
+    assert!(settle(&mut lab.sim, &[1, 3, HOME, EAST, 7]).unwrap());
+    check_streaming(&lab.sim, 5, 4, 3, false);
+    migrate(&mut lab).unwrap();
+    check_streaming(&lab.sim, 3, 2, 1, true);
+    round_trip(&mut lab).unwrap();
+    check_streaming(&lab.sim, 4, 3, 2, false);
 }

@@ -96,6 +96,25 @@ fn shadow_coverage(input: ShadowCoverageInput) -> f32 {
     return input.base_color_alpha;
 }
 
+@if(MATERIAL_HOOKS && PBR_LIT)
+struct ShadowReceiverInput {
+    camera_relative: vec3f,
+    world_normal: vec3f,
+    local_view_direction: vec3f,
+    light_direction: vec3f,
+    uv0: vec2f,
+    uv1: vec2f,
+    uv0_dx: vec2f,
+    uv0_dy: vec2f,
+    world_from_local: mat3x3f,
+};
+
+// World-axis displacement in metres. Only the shadow lookup moves.
+@if(MATERIAL_HOOKS && PBR_LIT)
+fn shadow_receiver_offset(input: ShadowReceiverInput) -> vec3f {
+    return vec3f(0.0);
+}
+
 struct SurfaceOverrideOutput {
     base_color: vec4f,
     world_normal: vec3f,

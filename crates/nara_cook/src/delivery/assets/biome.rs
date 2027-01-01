@@ -11,8 +11,7 @@ use nara_core::{Affine3A, EntityUuid, Quat, Vec3};
 use nara_reflect::Schema;
 use nara_render_data_3d::{
     BiomePlacement3d, BiomeScatter3d, BiomeSpeciesRule3d, HydrologyField3d, HydrologyWaterBody3d,
-    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, River3d,
-    Terrain3dSource, Water3d, WorldRectXz3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, River3d, Terrain3dSource, Water3d, WorldRectXz3d,
 };
 use nara_scene::{
     WorldPartitionGridSource,
@@ -23,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use terrain::{Terrain, Tile};
 
 /// Bump for changes to the solver, sampling, chunk layout or lowering policy.
-pub(in crate::delivery) const SOLVER_VERSION: u32 = 1;
+pub(in crate::delivery) const SOLVER_VERSION: u32 = 2;
 const DEFAULT_CHUNK_SIZE: f64 = 64.;
 
 pub(super) struct Biome {
@@ -171,11 +170,21 @@ impl Cooker {
                     );
                 }
                 let world = world_transform(asset, &rows, row)?;
+                let field = &fields[&key];
+                let settings = terrain.settings;
+                if !settings.valid_holes(field.rows(), field.columns()) {
+                    return Err(asset.error("terrain hole mask does not match heightfield cells"));
+                }
+                digest.update(&(settings.holes.len() as u64).to_le_bytes());
+                digest.update(&settings.holes);
                 tiles.push(
-                    Tile::new(fields[&key].clone(), terrain.settings.material_splat, world)
-                        .ok_or_else(|| {
-                            asset.error("scatter requires upright, invertible terrain")
-                        })?,
+                    Tile::new(
+                        field.clone(),
+                        settings.material_splat,
+                        settings.holes,
+                        world,
+                    )
+                    .ok_or_else(|| asset.error("scatter requires upright, invertible terrain"))?,
                 );
             }
         }
@@ -399,24 +408,6 @@ fn emit(
         })
         .collect::<Vec<_>>();
     let instances = MultiMesh3dInstances::new(records).map_err(|e| asset.error(e))?;
-    let mut batch = MultiMesh3d::new(rule.mesh.expect("validated mesh"), instances);
-    batch.material = rule.material.map(Into::into);
-    batch.displacement_margin = (rule.wind.sway + rule.wind.flutter).max(0.0);
-    // Species v1 supplies products only. Use fixed world-metre cutoffs across all 4 rigid LODs,
-    // binding the impostor billboard and its per-LOD material directly on `MultiMesh3d.lods`.
-    for (mesh, material, min_distance) in [
-        (rule.lod1, None, 32.),
-        (rule.lod2, None, 64.),
-        (rule.impostor, rule.impostor_material, 128.),
-    ] {
-        if let Some(mesh) = mesh {
-            batch.lods.push(MultiMeshLod3d {
-                mesh: mesh.into(),
-                material: material.map(Into::into),
-                min_distance,
-                max_screen_fraction: None,
-            });
-        }
-    }
+    let batch = rule.build_multi_mesh(instances).expect("validated mesh");
     row.set(&batch).map_err(|e| asset.error(e))
 }

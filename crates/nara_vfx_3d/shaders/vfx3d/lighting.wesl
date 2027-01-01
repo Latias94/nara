@@ -2,7 +2,8 @@ import package::pbr::cluster_grid::{ClusterView,cluster_cell};
 import package::core::math::unit;
 import package::pbr::froxel_lut::{
     nara_surface_froxel_bilerp,
-    nara_surface_froxel_combine,
+    nara_surface_Atmosphere, nara_surface_Medium, nara_surface_vacuum,
+    nara_surface_grid, nara_surface_aerial_extend,
     nara_surface_froxel_coords,
     nara_surface_skip_froxel,
 };
@@ -40,20 +41,14 @@ fn toward_light_relative(light: Light, relative: vec3f) -> vec4f {
     return vec4f(direction,weight);
 }
 // Stock scene group, with a single read of the post-composite froxel LUT.
-struct SurfaceView { normal: mat3x3f, fog_range: vec4f, viewport: vec4f }
+struct SurfaceView { normal: mat3x3f, atmosphere: nara_surface_Atmosphere, viewport: vec4f }
 @group(0) @binding(0) var<uniform> scene: ViewData;
 @group(0) @binding(1) var<storage,read> lights: array<Light>;
 @group(0) @binding(13) var<storage,read> words: array<u32>;
 @group(0) @binding(21) var scene_froxels: texture_storage_3d<rgba16float,read>;
 @group(0) @binding(22) var<uniform> surface: SurfaceView;
 
-fn volumetric_fog_enabled() -> bool { return surface.fog_range.w > 0.; }
-
-// Match the froxel producer even when an off-axis projection skews the center ray.
-fn vfx_fog_depth(clip: mat4x4f, relative: vec3f) -> f32 {
-    let axis = normalize(vec3f(clip[0].w - clip[0].z, clip[1].w - clip[1].z, clip[2].w - clip[2].z));
-    return dot(relative,axis);
-}
+fn volumetric_fog_enabled() -> bool { return surface.atmosphere.range.w > 0.; }
 
 fn vfx_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
     return nara_surface_froxel_bilerp(
@@ -65,20 +60,22 @@ fn vfx_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
     );
 }
 
-fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
-    if nara_surface_skip_froxel(range, depth) {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
-    }
-    let coords = nara_surface_froxel_coords(textureDimensions(scene_froxels), uv, depth, range);
+fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, medium: nara_surface_Atmosphere) -> nara_surface_Medium {
+    let range = medium.range;
+    if nara_surface_skip_froxel(range, depth) { return nara_surface_vacuum(); }
+    let size = nara_surface_grid(textureDimensions(scene_froxels), medium);
+    if size.z == 0u { return nara_surface_vacuum(); }
+    let coords = nara_surface_froxel_coords(size, uv, depth, range);
     let back = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice);
-    if coords.distance >= range.y {
-        return vec4f(back.rgb, exp(-back.a));
+    var source = vec4f(0.0);
+    if medium.horizon.w > 0.0 {
+        source = vfx_froxel_boundary(coords.low, coords.high, coords.frac, i32(size.z));
     }
     var front = vec4f(0.0);
-    if coords.slice > 0 {
+    if coords.slice > 0 && depth < range.y {
         front = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
     }
-    return nara_surface_froxel_combine(front, back, coords, range);
+    return nara_surface_aerial_extend(medium, depth, coords, front, back, source, false);
 }
 
 fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: bool) -> vec3f {
@@ -97,6 +94,6 @@ fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: b
         }
     }
     let uv = (pixel-surface.viewport.xy)/surface.viewport.zw;
-    let fog = vfx_sample_froxel_fog(uv,vfx_fog_depth(scene.transforms[0],relative),surface.fog_range);
-    return rgb * irradiance * fog.a + select(fog.rgb,vec3f(0.),additive);
+    let fog = vfx_sample_froxel_fog(uv,-(surface.normal * relative).z,surface.atmosphere);
+    return rgb * irradiance * fog.transmission + select(fog.scatter,vec3f(0.),additive);
 }

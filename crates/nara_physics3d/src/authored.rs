@@ -453,6 +453,7 @@ impl Collider3d {
                 }
             }
             "heightfield" => Self::Heightfield {
+                holes: None,
                 rows: source.heightfield_rows as usize,
                 columns: source.heightfield_columns as usize,
                 heights: source.heights.0.as_slice().into(),

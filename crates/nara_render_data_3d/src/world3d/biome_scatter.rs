@@ -1,5 +1,7 @@
 //! World-anchored jittered candidates with bounded, non-cascading priority thinning.
-use crate::{HydrologyField3d, WorldRectXz3d, validation};
+use crate::{
+    HydrologyField3d, MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d, WorldRectXz3d, validation,
+};
 use nara_asset::{AssetProductRef, Heightfield3dAsset, source::content_digest};
 use nara_core::{Vec3, Vec4};
 use nara_ecs::Component;
@@ -41,53 +43,107 @@ impl Default for SpeciesWind3d {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, SchemaValue)]
-pub struct BiomeSpeciesRule3d {
-    pub species_id: String,
-    #[schema(default)]
-    pub mesh: Option<AssetProductRef>,
-    #[schema(default)]
-    pub lod1: Option<AssetProductRef>,
-    #[schema(default)]
-    pub lod2: Option<AssetProductRef>,
-    #[schema(default)]
-    pub material: Option<AssetProductRef>,
-    /// Billboard mesh and its two-texture material.
-    #[schema(default)]
-    pub impostor: Option<AssetProductRef>,
-    #[schema(default)]
-    pub impostor_manifest: Option<crate::OctahedralImpostorManifest>,
-    #[schema(default)]
-    pub impostor_material: Option<AssetProductRef>,
-    #[schema(default)]
-    pub priority: i32,
-    /// Side of the world-space jitter grid in metres.
-    #[schema(default = 1.0)]
-    pub cell_size: f32,
-    #[schema(default = 1.0)]
-    pub min_spacing: f32,
-    #[schema(default)]
-    pub cross_species_exclusion: f32,
-    /// Probability of admitting a cell before ecological filtering.
-    #[schema(default = 1.0)]
-    pub density: f32,
-    pub scale: ScalarRange3d,
-    #[schema(default)]
-    pub elevation: Option<ScalarRange3d>,
-    /// Geometric slope in 1 - normal.y.
-    #[schema(default)]
-    pub slope: Option<ScalarRange3d>,
-    #[schema(default)]
-    pub splat: Option<SplatRule3d>,
-    #[schema(default)]
-    pub bank_distance: Option<ScalarRange3d>,
-    #[schema(default)]
-    pub submersion: Option<ScalarRange3d>,
-    #[schema(default)]
-    pub inside_water: Option<bool>,
-    #[schema(default)]
-    pub wind: SpeciesWind3d,
+// Reflection provides a fixed three-float codec for Vec3. Keep a single field list for
+// the native record and the derived wire record so defaults and asset links cannot drift.
+macro_rules! species_rule {
+    ($($(#[doc = $doc:literal])* pub $field:ident: $ty:ty $(=> $schema:meta)?,)*) => {
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct BiomeSpeciesRule3d {
+            $($(#[doc = $doc])* pub $field: $ty,)*
+            /// World metres for LOD1, LOD2 and the impostor, including absent levels.
+            pub lod_distances: Option<[f32; 3]>,
+            /// Dither band in metres. Zero disables fading. Defaults to four metres with LODs.
+            pub lod_transition_width: Option<f32>,
+        }
+
+        #[derive(SchemaValue)]
+        struct SpeciesRecord {
+            $($(#[$schema])? $field: $ty,)*
+            #[schema(default)]
+            lod_distances: Option<Vec3>,
+            #[schema(default)]
+            lod_transition_width: Option<f32>,
+        }
+
+        impl From<BiomeSpeciesRule3d> for SpeciesRecord {
+            fn from(value: BiomeSpeciesRule3d) -> Self {
+                Self { $($field: value.$field,)* lod_distances: value.lod_distances.map(Vec3::from_array),
+                    lod_transition_width: value.lod_transition_width }
+            }
+        }
+        impl From<SpeciesRecord> for BiomeSpeciesRule3d {
+            fn from(value: SpeciesRecord) -> Self {
+                Self { $($field: value.$field,)* lod_distances: value.lod_distances.map(|v| v.to_array()),
+                    lod_transition_width: value.lod_transition_width }
+            }
+        }
+    };
 }
+
+species_rule! {
+    pub species_id: String,
+    pub mesh: Option<AssetProductRef> => schema(default),
+    pub lod1: Option<AssetProductRef> => schema(default),
+    pub lod2: Option<AssetProductRef> => schema(default),
+    pub material: Option<AssetProductRef> => schema(default),
+    /// Billboard mesh and its two-texture material.
+    pub impostor: Option<AssetProductRef> => schema(default),
+    pub impostor_manifest: Option<crate::OctahedralImpostorManifest> => schema(default),
+    pub impostor_material: Option<AssetProductRef> => schema(default),
+    pub priority: i32 => schema(default),
+    /// Side of the world-space jitter grid in metres.
+    pub cell_size: f32 => schema(default = 1.0),
+    pub min_spacing: f32 => schema(default = 1.0),
+    pub cross_species_exclusion: f32 => schema(default),
+    /// Probability of admitting a cell before ecological filtering.
+    pub density: f32 => schema(default = 1.0),
+    pub scale: ScalarRange3d,
+    pub elevation: Option<ScalarRange3d> => schema(default),
+    /// Geometric slope in 1 - normal.y.
+    pub slope: Option<ScalarRange3d> => schema(default),
+    pub splat: Option<SplatRule3d> => schema(default),
+    pub bank_distance: Option<ScalarRange3d> => schema(default),
+    pub submersion: Option<ScalarRange3d> => schema(default),
+    pub inside_water: Option<bool> => schema(default),
+    pub wind: SpeciesWind3d => schema(default),
+}
+
+impl SchemaValue for BiomeSpeciesRule3d {
+    const HAS_ASSET_REFERENCES: bool = SpeciesRecord::HAS_ASSET_REFERENCES;
+
+    fn value_shape() -> Result<nara_reflect::ComponentValueShape, ComponentCodecError> {
+        SpeciesRecord::value_shape()
+    }
+    fn encode(&self) -> Result<nara_reflect::ComponentValue, ComponentCodecError> {
+        SpeciesRecord::from(self.clone()).encode()
+    }
+    fn decode(
+        value: nara_reflect::ComponentValueRef<'_>,
+        field: &str,
+    ) -> Result<Self, ComponentCodecError> {
+        SpeciesRecord::decode(value, field).map(Into::into)
+    }
+}
+
+nara_reflect::__schema_postcard_methods! {
+    impl nara_reflect::PostcardField for BiomeSpeciesRule3d {
+        const HAS_REFERENCES: bool = SpeciesRecord::HAS_REFERENCES;
+        fn write<S: nara_reflect::__macro_support::postcard_serde::Serializer>(
+            &self, serializer: S, depth: usize, budget: &mut nara_reflect::PostcardElementBudget,
+        ) -> Result<S::Ok, S::Error> {
+            SpeciesRecord::from(self.clone()).write(serializer, depth, budget)
+        }
+        fn read<'de, D: nara_reflect::__macro_support::postcard_serde::Deserializer<'de>>(
+            deserializer: D, depth: usize, budget: &mut nara_reflect::PostcardElementBudget,
+        ) -> Result<Self, D::Error> {
+            SpeciesRecord::read(deserializer, depth, budget).map(Into::into)
+        }
+        fn visit_references(&self, visit: &mut dyn FnMut(nara_reflect::PostcardReference)) -> Result<(), ComponentCodecError> {
+            SpeciesRecord::from(self.clone()).visit_references(visit)
+        }
+    }
+}
+
 impl Default for BiomeSpeciesRule3d {
     fn default() -> Self {
         Self {
@@ -112,10 +168,56 @@ impl Default for BiomeSpeciesRule3d {
             submersion: None,
             inside_water: None,
             wind: SpeciesWind3d::default(),
+            lod_distances: None,
+            lod_transition_width: None,
         }
     }
 }
 impl BiomeSpeciesRule3d {
+    /// Default world-meter LOD cutoffs used when `lod_distances` is omitted.
+    pub const DEFAULT_LOD_DISTANCES: [f32; 3] = [32.0, 64.0, 128.0];
+    /// Default LOD cross-fade band upper bound in world meters when `lod_transition_width` is omitted.
+    pub const DEFAULT_LOD_TRANSITION_WIDTH: f32 = 4.0;
+
+    /// Lowers this species rule and its solved instances into a configured `MultiMesh3d` batch.
+    ///
+    /// Returns `None` when `mesh` is unset. Shared by both offline Cook and runtime streaming so
+    /// LOD cutoffs, clamped transition widths, and wind culling margins cannot drift.
+    #[must_use]
+    pub fn build_multi_mesh(&self, instances: MultiMesh3dInstances) -> Option<MultiMesh3d> {
+        let mut batch = MultiMesh3d::new(self.mesh?, instances);
+        batch.material = self.material.map(Into::into);
+        batch.displacement_margin = (self.wind.sway + self.wind.flutter).max(0.0);
+        let [middle, far, terminal] = self.lod_distances.unwrap_or(Self::DEFAULT_LOD_DISTANCES);
+        for (mesh, material, min_distance) in [
+            (self.lod1, None, middle),
+            (self.lod2, None, far),
+            (self.impostor, self.impostor_material, terminal),
+        ] {
+            if let Some(mesh) = mesh {
+                batch.lods.push(MultiMeshLod3d {
+                    mesh: mesh.into(),
+                    material: material.map(Into::into),
+                    min_distance,
+                    max_screen_fraction: None,
+                });
+            }
+        }
+        if !batch.lods.is_empty() {
+            batch.lod_transition_width = self.lod_transition_width.unwrap_or_else(|| {
+                // Include the base band at zero and skip thresholds without a mesh.
+                let mut start = 0.0;
+                let mut width = Self::DEFAULT_LOD_TRANSITION_WIDTH;
+                for level in &batch.lods {
+                    width = width.min((level.min_distance - start) * 0.5);
+                    start = level.min_distance;
+                }
+                width
+            });
+        }
+        Some(batch)
+    }
+
     pub fn stable_hash(&self) -> u64 {
         let hash = content_digest(self.species_id.as_bytes());
         u64::from_le_bytes(hash[..8].try_into().expect("BLAKE3 prefix"))
@@ -135,6 +237,16 @@ impl BiomeSpeciesRule3d {
             self.impostor_manifest.is_none_or(|m| m.validate().is_ok()),
             "a supported impostor layout and finite positive sphere",
         )?;
+        if let Some([a, b, c]) = self.lod_distances {
+            validation::require(
+                "lod_distances",
+                a > 0. && b > a && c > b && c.is_finite(),
+                "three finite, positive, strictly increasing LOD distances",
+            )?;
+        }
+        if let Some(width) = self.lod_transition_width {
+            validation::nonnegative_field("lod_transition_width", width)?;
+        }
         validation::positive("cell_size", self.cell_size)?;
         validation::nonnegative_field("min_spacing", self.min_spacing)?;
         validation::nonnegative_field("cross_species_exclusion", self.cross_species_exclusion)?;

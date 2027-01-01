@@ -11,7 +11,6 @@ pub(super) struct FogParameters {
     pub(super) view_depth_axis: [f32; 4],
     pub(super) prev_depth_axis: [f32; 4],
     pub(super) origin_exposure: [f32; 4],
-    pub(super) distance: [f32; 4],
     pub(super) density: [f32; 4],
     pub(super) albedo_phase: [f32; 4],
     pub(super) ambient_sky: [f32; 4],
@@ -22,7 +21,7 @@ pub(super) struct FogParameters {
     pub(super) cloud_bounds: [f32; 4],
     pub(super) cloud_direction: [f32; 4],
     atmosphere: AtmosphereParams,
-    aerial: crate::clouds::AerialMedium,
+    pub(super) medium: AtmosphereLut,
     sky_flags: [f32; 4],
 }
 
@@ -106,7 +105,6 @@ impl FogParameters {
                 .extend(prev_axis.as_dvec3().dot(origin_delta) as f32)
                 .to_array(),
             origin_exposure: [0.0, 0.0, 0.0, view.fog_uniform[4][3]],
-            distance: fog.range(),
             density: [
                 settings.base_density,
                 settings.height_falloff,
@@ -136,13 +134,8 @@ impl FogParameters {
                 atlas_columns(width, slices) as f32,
             ],
             atmosphere: fog.sky.unwrap_or_else(AtmosphereParams::zeroed),
-            aerial: settings.into(),
-            sky_flags: [
-                f32::from(fog.sky.is_some()),
-                f32::from(settings.aerial_perspective.enabled),
-                sky_intensity,
-                0.,
-            ],
+            medium: fog.medium,
+            sky_flags: [f32::from(fog.sky.is_some()), sky_intensity, 0., 0.],
             cloud_bounds,
             cloud_direction: projection
                 .map_or(Vec4::ZERO, |cloud| cloud.light_direction.extend(0.0))
@@ -153,6 +146,7 @@ impl FogParameters {
 
 #[derive(Clone, Copy)]
 pub(super) struct HistorySample {
+    pub(super) submerged: bool,
     pub(super) noise_revision: Option<u64>,
     pub(super) settings: VolumetricFog3d,
     pub(super) layers: RenderLayers,
@@ -165,10 +159,10 @@ fn fog_parameters_match_all_shader_stages() {
     use std::mem::{align_of, offset_of};
     assert_eq!(size_of::<AtmosphereParams>(), 160);
     assert_eq!(align_of::<FogParameters>(), 16);
-    assert_eq!(size_of::<FogParameters>(), 576);
-    assert_eq!(offset_of!(FogParameters, atmosphere), 368);
-    assert_eq!(offset_of!(FogParameters, aerial), 528);
-    assert_eq!(offset_of!(FogParameters, sky_flags), 560);
+    assert_eq!(size_of::<FogParameters>(), 592);
+    assert_eq!(offset_of!(FogParameters, atmosphere), 352);
+    assert_eq!(offset_of!(FogParameters, medium), 512);
+    assert_eq!(offset_of!(FogParameters, sky_flags), 576);
     for shader in [
         FROXEL_INJECT(),
         FROXEL_LIGHT(),
@@ -183,7 +177,7 @@ fn fog_parameters_match_all_shader_stages() {
         let naga::TypeInner::Struct { members, span } = &module.types[fog.ty].inner else {
             unreachable!()
         };
-        assert_eq!(*span, 576);
+        assert_eq!(*span, 592);
         assert_eq!(
             members
                 .iter()
@@ -191,13 +185,13 @@ fn fog_parameters_match_all_shader_stages() {
                 .take(3)
                 .map(|m| m.offset)
                 .collect::<Vec<_>>(),
-            [560, 528, 368]
+            [576, 512, 352]
         );
         let naga::TypeInner::Struct { members, span } =
             &module.types[members[members.len() - 2].ty].inner
         else {
             unreachable!()
         };
-        assert_eq!((*span, members[1].offset), (32, 16));
+        assert_eq!((*span, members[1].offset), (64, 16));
     }
 }

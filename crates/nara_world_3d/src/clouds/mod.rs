@@ -67,6 +67,8 @@ const SHADOW_EXTENT: Extent2d = Extent2d {
 };
 
 const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.clouds");
+pub(crate) const REFLECTION_OWNER: EffectPsoOwnerId =
+    EffectPsoOwnerId("nara.world.clouds.reflection");
 const SHADOW: u64 = 0;
 const RAYMARCH: u64 = 1;
 const RESOLVE: u64 = 2;
@@ -78,28 +80,6 @@ const COMPOSITE: u64 = 3;
 pub(crate) struct AerialMedium {
     extinction: [f32; 4],
     horizon: [f32; 4],
-}
-
-impl From<crate::VolumetricFog3d> for AerialMedium {
-    fn from(fog: crate::VolumetricFog3d) -> Self {
-        let a = fog.aerial_perspective;
-        if !a.enabled {
-            return Self::default();
-        }
-        Self {
-            extinction: a
-                .rayleigh_extinction_per_meter
-                .to_vec3()
-                .extend(a.mie_extinction_per_meter)
-                .to_array(),
-            horizon: [
-                a.horizon_blend_start,
-                a.horizon_blend_end,
-                a.horizon_blend_strength,
-                fog.max_distance,
-            ],
-        }
-    }
 }
 
 struct CloudSample {
@@ -122,6 +102,7 @@ impl CloudSample {
 /// Raymarches and composites [`VolumetricClouds3d`] after transparent draws.
 #[derive(Default)]
 pub struct VolumetricCloudsFeature3d {
+    shadow_only: bool,
     compute_unavailable: bool,
     query: ComponentQuery<VolumetricClouds3d>,
     config: Option<VolumetricClouds3d>,
@@ -141,6 +122,24 @@ pub struct VolumetricCloudsFeature3d {
 }
 
 impl VolumetricCloudsFeature3d {
+    fn owner(&self) -> EffectPsoOwnerId {
+        if self.shadow_only {
+            REFLECTION_OWNER
+        } else {
+            OWNER
+        }
+    }
+    pub(crate) fn reflection_projector(shared: WorldVolumeNoise) -> Self {
+        Self {
+            shadow_only: true,
+            ..Self::with_noise(shared)
+        }
+    }
+    pub(crate) fn clear_reflection_views(&mut self) {
+        self.reflections.clear();
+        self.shadows.views.clear();
+        self.config = None;
+    }
     fn recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>, shadow: bool) {
         if self.compute_unavailable {
             return;
@@ -152,7 +151,8 @@ impl VolumetricCloudsFeature3d {
             sample_count: 1,
         };
         for variant in [SHADOW, RAYMARCH, RESOLVE, COMPOSITE] {
-            if (variant == SHADOW && !shadow)
+            if (self.shadow_only && variant != SHADOW)
+                || (variant == SHADOW && !shadow)
                 || (variant == COMPOSITE && view.depth_format.is_none())
             {
                 continue;
@@ -163,7 +163,7 @@ impl VolumetricCloudsFeature3d {
                 (EffectPsoPassKind::Compute, fixed)
             };
             let key = EffectPsoRecipeKey3d {
-                owner: OWNER,
+                owner: self.owner(),
                 pass,
                 variant,
                 view,
@@ -211,7 +211,7 @@ impl VolumetricCloudsFeature3d {
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
     fn collect_pso_recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
-        if self.config.is_some() {
+        if self.config.is_some() && (!self.shadow_only || !self.shadows.views.is_empty()) {
             self.recipes(view, out, !self.shadows.views.is_empty());
         }
     }
@@ -221,8 +221,11 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         key: &EffectPsoRecipeKey3d,
     ) -> PsoPrewarmOutcome {
         use PsoPrewarmOutcome::*;
-        if key.owner != OWNER {
+        if key.owner != self.owner() {
             return self.shared.prewarm(ctx, key);
+        }
+        if self.shadow_only && key.variant != SHADOW {
+            return Unsupported;
         }
         let stage = match (key.pass, key.variant) {
             (EffectPsoPassKind::Compute, SHADOW) => None,
@@ -246,9 +249,9 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let resident = match &stage {
             None => self.pipelines.as_ref().is_some_and(|p| p.shadow.is_some()),
             Some(stage) => {
-                if let Some(gpu) = &mut self.gpu {
+                if let Some(pass) = self.gpu.as_mut().and_then(|gpu| gpu.pass.as_mut()) {
                     match stage {
-                        VolumeStage::Composite(k) => gpu.pass.composite().resident(*k),
+                        VolumeStage::Composite(k) => pass.composite().resident(*k),
                         _ => true,
                     }
                 } else {
@@ -276,12 +279,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 pipelines.shadow(ctx.pipeline_cache);
             }
             Some(VolumeStage::Composite(k)) if self.gpu.is_some() => {
-                self.gpu
-                    .as_mut()
-                    .unwrap()
-                    .pass
-                    .composite()
-                    .pipeline(ctx.device, CLOUD_LABEL, k);
+                let Some(pass) = self.gpu.as_mut().and_then(|state| state.pass.as_mut()) else {
+                    return Unsupported;
+                };
+                pass.composite().pipeline(ctx.device, CLOUD_LABEL, k);
             }
             Some(stage) => {
                 pipelines
@@ -292,7 +293,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         Resident { cache_hit: false }
     }
     fn pso_shader_fingerprint(&self) -> [u8; 32] {
-        OWNER.shader_fingerprint(&[CLOUDS_3D(), crate::shader::builtin::CLOUDS_NOISE_3D()])
+        self.owner()
+            .shader_fingerprint(&[CLOUDS_3D(), crate::shader::builtin::CLOUDS_NOISE_3D()])
     }
 
     fn prepare_device(
@@ -300,7 +302,11 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
         _backend: wgpu::Backend,
     ) {
-        self.compute_unavailable = !VolumePass::supported(capabilities);
+        self.compute_unavailable = if self.shadow_only {
+            !capabilities.supports_compute_storage_textures_count(1)
+        } else {
+            !VolumePass::supported(capabilities)
+        };
     }
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
@@ -475,14 +481,19 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 .pipelines
                 .get_or_insert_with(|| CloudPipelines::new(gpu.device()));
             if self.gpu.is_none() {
-                admit_cloud_pass(gpu)?;
+                admit_cloud_pass(gpu, self.shadow_only)?;
             }
             if pipelines.shadow.is_none() {
                 admit_cloud(gpu.gpu_context().into(), None)?;
             }
             let noise = self.shared.read(gpu)?;
             if self.gpu.is_none() {
-                self.gpu = Some(CloudGpu::new(gpu, &self.shared, noise, pipelines)?);
+                self.gpu = Some(CloudGpu::new(
+                    gpu,
+                    &self.shared,
+                    noise,
+                    (!self.shadow_only).then_some(&mut *pipelines),
+                )?);
             }
             let state = self.gpu.as_mut().unwrap();
             state.select_weather(gpu, self.authored.weather.as_ref())?;
@@ -528,8 +539,14 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         self.config = self
             .config
             .filter(|clouds| clouds.density > 0.0 || self.authored.has_heroes());
-        self.atmospheres
-            .capture(world, frames, |_| self.config.is_some());
+        if self.shadow_only {
+            self.shadows
+                .views
+                .retain(|id, _| self.reflections.contains(id));
+        } else {
+            self.atmospheres
+                .capture(world, frames, |_| self.config.is_some());
+        }
         if self.config.is_some() {
             self.elapsed = virtual_elapsed(world, frames);
         }
@@ -546,8 +563,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let view = board.attachments();
         let wind_field = crate::gpu::required_wind(board.get::<WindField3d>())?;
         let light_mask = board.get::<ProjectedLightMask>().copied();
-        if let Some(state) = &mut self.gpu {
-            state.pass.clear_draw();
+        if let Some(pass) = self.gpu.as_mut().and_then(|state| state.pass.as_mut()) {
+            pass.clear_draw();
         }
         let (Some(clouds), Some(depth)) = (self.config, view.opaque_depth) else {
             return Ok(());
@@ -586,17 +603,26 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .pipelines
             .get_or_insert_with(|| CloudPipelines::new(gpu.device()));
         if self.gpu.is_none() {
-            admit_cloud_pass(gpu)?;
+            admit_cloud_pass(gpu, self.shadow_only)?;
         }
         let noise = self.shared.read(gpu)?;
         if self.gpu.is_none() {
-            self.gpu = Some(CloudGpu::new(gpu, &self.shared, noise, pipelines)?);
+            self.gpu = Some(CloudGpu::new(
+                gpu,
+                &self.shared,
+                noise,
+                (!self.shadow_only).then_some(&mut *pipelines),
+            )?);
         }
         let state = self.gpu.as_mut().unwrap();
         state.select_weather(gpu, self.authored.weather.as_ref())?;
         state.generate_weather(gpu);
         gpu.insert_debug_marker("world.clouds.raymarch");
-        state.pass.prepare(
+        let pass = state
+            .pass
+            .as_mut()
+            .ok_or(WgpuRenderError::InvalidTarget("missing cloud volume pass"))?;
+        pass.prepare(
             view,
             gpu,
             VolumeInputs {
@@ -619,7 +645,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 uniform
             },
         )?;
-        if state.pass.history_written() {
+        if pass.history_written() {
             self.history.stage(frame, view.view, view.temporal, sample);
         }
         Ok(())
@@ -630,8 +656,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        if let Some(state) = &self.gpu {
-            state.pass.record(pass);
+        if let Some(volume) = self.gpu.as_ref().and_then(|state| state.pass.as_ref()) {
+            volume.record(pass);
         }
         Ok(())
     }

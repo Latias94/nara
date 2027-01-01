@@ -311,6 +311,7 @@ impl BaryxShape3d {
                 (Shape3d::TriMesh(Arc::new(mesh)), Transform3::IDENTITY)
             }
             Collider3d::Heightfield {
+                holes,
                 rows,
                 columns,
                 heights,
@@ -325,7 +326,14 @@ impl BaryxShape3d {
                 {
                     return Err(PhysicsError3d::InvalidCollider);
                 }
-                let triangles = ((rows - 1) * (columns - 1)).checked_mul(2);
+                let cells = (rows - 1) * (columns - 1);
+                if holes
+                    .as_ref()
+                    .is_some_and(|mask| mask.len() != cells.div_ceil(8))
+                {
+                    return Err(PhysicsError3d::InvalidCollider);
+                }
+                let triangles = cells.checked_mul(2);
                 if triangles.is_none_or(|count| u32::try_from(count).is_err()) {
                     return Err(PhysicsError3d::InvalidCollider);
                 }
@@ -341,7 +349,12 @@ impl BaryxShape3d {
                     *columns as u32,
                     cell_scale,
                     heights.to_vec(),
-                    None,
+                    holes
+                        .as_deref()
+                        .and_then(|mask| {
+                            Collider3d::canonical_heightfield_holes(*rows, *columns, mask)
+                        })
+                        .map(std::borrow::Cow::into_owned),
                     None,
                 )
                 .map_err(|_| PhysicsError3d::InvalidCollider)?
@@ -731,6 +744,7 @@ impl Collider3d {
                 }
             }
             Self::Heightfield {
+                holes,
                 rows,
                 columns,
                 heights,
@@ -740,6 +754,15 @@ impl Collider3d {
                 out.u64(*rows as u64);
                 out.u64(*columns as u64);
                 out.floats(scale.to_array());
+                out.option(
+                    holes
+                        .as_deref()
+                        .and_then(|mask| {
+                            Collider3d::canonical_heightfield_holes(*rows, *columns, mask)
+                        })
+                        .as_deref(),
+                    |o, bytes| o.bytes(bytes),
+                );
                 out.len_prefix(heights.len());
                 for &v in heights.iter() {
                     out.f32(v);

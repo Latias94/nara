@@ -4,7 +4,8 @@ import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, 
 import package::core::global_shader_params::GlobalShaderParams;
 import package::pbr::froxel_lut::{
     nara_surface_froxel_bilerp,
-    nara_surface_froxel_combine,
+    nara_surface_Atmosphere, nara_surface_Medium, nara_surface_vacuum,
+    nara_surface_grid, nara_surface_aerial_extend,
     nara_surface_froxel_coords,
     nara_surface_skip_froxel,
 };
@@ -28,7 +29,7 @@ struct Params {
     time_wind: vec4f, // Simulation step, wrapped wind phase, wind influence, camera exposure.
     counts: vec4u, // Capacity, total emissions, committed baseline, virtual frame.
     control: vec4u, // Shape, seed, group count, additive blend.
-    froxel_range: vec4f,
+    atmosphere: nara_surface_Atmosphere,
     depth_axis: vec4f,
     camera_high: vec4f,
     camera_low: vec4f,
@@ -941,29 +942,31 @@ fn particle_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> ve
     );
 }
 
-fn particle_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
-    if nara_surface_skip_froxel(range, depth) {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
-    }
-    let coords = nara_surface_froxel_coords(textureDimensions(froxel_lut), uv, depth, range);
+fn particle_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> nara_surface_Medium {
+    if nara_surface_skip_froxel(range, depth) { return nara_surface_vacuum(); }
+    let medium = raster.atmosphere;
+    let size = nara_surface_grid(textureDimensions(froxel_lut), medium);
+    if size.z == 0u { return nara_surface_vacuum(); }
+    let coords = nara_surface_froxel_coords(size, uv, depth, range);
     let back = particle_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice);
-    if coords.distance >= range.y {
-        return vec4f(back.rgb, exp(-back.a));
+    var source = vec4f(0.0);
+    if medium.horizon.w > 0.0 {
+        source = particle_froxel_boundary(coords.low, coords.high, coords.frac, i32(size.z));
     }
     var front = vec4f(0.0);
-    if coords.slice > 0 {
+    if coords.slice > 0 && depth < range.y {
         front = particle_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
     }
-    return nara_surface_froxel_combine(front, back, coords, range);
+    return nara_surface_aerial_extend(medium, depth, coords, front, back, source, false);
 }
 
 fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
     let uv = (input.position.xy - raster.viewport.xy) / raster.viewport.zw;
     let distance = dot(input.relative, raster.depth_axis.xyz);
-    let fog = particle_sample_froxel_fog(uv, distance, raster.froxel_range);
+    let fog = particle_sample_froxel_fog(uv, distance, raster.atmosphere.range);
     // Additive particles contribute only light attenuated along their own path.
-    let scatter = select(fog.rgb, vec3f(0.0), raster.control.w != 0u);
-    return vec4f((rgb * fog.a + scatter) * (alpha * raster.time_wind.w), alpha);
+    let scatter = select(fog.scatter, vec3f(0.0), raster.control.w != 0u);
+    return vec4f((rgb * fog.transmission + scatter) * (alpha * raster.time_wind.w), alpha);
 }
 
 @vertex fn vs_ribbon(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Vertex {

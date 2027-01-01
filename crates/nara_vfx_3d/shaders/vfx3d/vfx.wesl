@@ -1,4 +1,5 @@
-import package::vfx3d::lighting::{lit_vfx, volumetric_fog_enabled};
+import package::vfx3d::lighting::{lit_vfx, volumetric_fog_enabled, vfx_sample_froxel_fog};
+import package::pbr::froxel_lut::nara_surface_Atmosphere;
 import package::pbr::fog_profile::{FogCamera, apply_fog_with, fog_path};
 import package::vfx3d::vfx_depth::vfx_depth_coverage;
 
@@ -8,6 +9,7 @@ struct VfxView {
     viewport: vec4<f32>,
     depth_axis: vec4<f32>,
     fog_camera: FogCamera,
+    atmosphere: nara_surface_Atmosphere,
 }
 
 @group(0) @binding(0) var<uniform> vfx_view: VfxView;
@@ -108,15 +110,24 @@ fn vfx_mesh(matrix: mat4x4f, vertex: VfxMeshVertex, instance: VfxInstance) -> Vf
 }
 
 @fragment fn fs_vfx(fragment: VfxFragment) -> @location(0) vec4f {
-    return shade_vfx(fragment, textureLoad(vfx_scene_depth, vec2i(fragment.position.xy), 0));
+    return shade_vfx(fragment, false, textureLoad(vfx_scene_depth, vec2i(fragment.position.xy), 0));
 }
 
 @if(MSAA) @fragment fn fs_vfx_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
     let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
-    return shade_vfx(fragment, textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), sample));
+    return shade_vfx(fragment, false, textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), sample));
 }
 
-fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
+@fragment fn fs_vfx_additive(fragment: VfxFragment) -> @location(0) vec4f {
+    return shade_vfx(fragment, true, textureLoad(vfx_scene_depth, vec2i(fragment.position.xy), 0));
+}
+
+@if(MSAA) @fragment fn fs_vfx_additive_msaa(v: VfxSample, @builtin(sample_index) sample: u32) -> @location(0) vec4f {
+    let fragment = VfxFragment(v.position, v.uv, v.color, v.relative, v.softness);
+    return shade_vfx(fragment, true, textureLoad(vfx_scene_depth_msaa, vec2i(v.position.xy), sample));
+}
+
+fn shade_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec4f {
     let color = textureSample(vfx_image, vfx_sampler, fragment.uv) * fragment.color;
     let coverage = vfx_depth_coverage(
         scene_depth, fragment.position.xyz, fragment.relative, fragment.softness,
@@ -127,10 +138,20 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
         discard;
     }
     let fog_camera = vfx_view.fog_camera;
-    let fog = fog_camera.settings;
-    let shaded = apply_fog_with(color.rgb, fragment.relative, fog,
-        fog_camera.eye, fog_camera.forward.xyz);
-    return vec4<f32>(shaded * alpha, alpha);
+    let settings = fog_camera.settings;
+    if vfx_view.atmosphere.range.w > 0.0 {
+        let uv = (fragment.position.xy - vfx_view.viewport.xy) / vfx_view.viewport.zw;
+        let depth = dot(fragment.relative, vfx_view.depth_axis.xyz);
+        let fog = vfx_sample_froxel_fog(uv, depth, vfx_view.atmosphere);
+        let scatter = select(fog.scatter, vec3f(0.0), additive);
+        return vec4f((color.rgb * fog.transmission + scatter) * (settings.near_center.w * alpha), alpha);
+    }
+    if additive {
+        let path = fog_path(fragment.relative, settings, fog_camera.eye, fog_camera.forward.xyz);
+        return vec4f(color.rgb * (settings.near_center.w * path.w * alpha), alpha);
+    }
+    let shaded = apply_fog_with(color.rgb, fragment.relative, settings, fog_camera.eye, fog_camera.forward.xyz);
+    return vec4f(shaded * alpha, alpha);
 }
 
 @group(1) @binding(2) var<uniform> lit_view: VfxView;
@@ -192,7 +213,9 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
 }
 
 @fragment fn fs_vfx_mask(v: VfxFragment) -> @location(0) f32 {
-    return shade_vfx(v, textureLoad(vfx_scene_depth, vec2i(v.position.xy), 0)).a;
+    let coverage = vfx_depth_coverage(textureLoad(vfx_scene_depth, vec2i(v.position.xy), 0),
+        v.position.xyz, v.relative, v.softness, vfx_view.viewport, vfx_view.clip_to_relative, vfx_view.depth_axis.xyz);
+    return textureSample(vfx_image, vfx_sampler, v.uv).a * v.color.a * coverage;
 }
 
 // The mask is single-sampled even when its source color pass uses MSAA.

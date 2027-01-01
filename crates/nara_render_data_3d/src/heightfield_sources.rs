@@ -330,6 +330,12 @@ pub struct TerrainSettings3d {
     /// Omit this area of a vista where the foreground terrain is drawn.
     #[schema(default)]
     pub vista_cutout_rect: Option<WorldRectXz3d>,
+    /// Additional half-open absolute footprints. The single rectangle counts toward the limit.
+    #[schema(default)]
+    pub vista_cutout_rects: Vec<WorldRectXz3d>,
+    /// Row-major cell bits, least significant first. Empty means solid terrain.
+    #[schema(default)]
+    pub holes: Vec<u8>,
     pub render_layers: RenderLayers,
 }
 
@@ -340,6 +346,55 @@ impl Terrain3dSource {
 }
 
 impl TerrainSettings3d {
+    pub const MAX_CUTOUTS: usize = 16;
+
+    pub fn cutouts(&self) -> impl Iterator<Item = WorldRectXz3d> + '_ {
+        self.vista_cutout_rect
+            .into_iter()
+            .chain(self.vista_cutout_rects.iter().copied())
+    }
+
+    pub fn needs_coverage(&self) -> bool {
+        !self.holes.is_empty() || self.cutouts().next().is_some()
+    }
+
+    /// Canonical row-major cell bits. Invalid lengths and empty masks mean solid ground.
+    #[must_use]
+    pub fn canonical_holes(
+        &self,
+        rows: usize,
+        columns: usize,
+    ) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if !self.valid_holes(rows, columns) {
+            return None;
+        }
+        let mask = self.holes.as_slice();
+        let (&last, prefix) = mask.split_last()?;
+        let tail = ((rows - 1) * (columns - 1)) % 8;
+        let clean = if tail == 0 {
+            last
+        } else {
+            last & ((1u8 << tail) - 1)
+        };
+        if clean == 0 && prefix.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let mut bytes = std::borrow::Cow::Borrowed(mask);
+        if clean != last {
+            bytes.to_mut()[prefix.len()] = clean;
+        }
+        Some(bytes)
+    }
+
+    pub fn valid_holes(&self, rows: usize, columns: usize) -> bool {
+        self.holes.is_empty()
+            || (rows > 1
+                && columns > 1
+                && (rows - 1)
+                    .checked_mul(columns - 1)
+                    .is_some_and(|n| n.div_ceil(8) == self.holes.len()))
+    }
+
     #[must_use]
     pub fn with_material_set(mut self, set: TerrainMaterialSet3d) -> Self {
         self.layers = set.layers;
@@ -369,8 +424,9 @@ impl TerrainSettings3d {
         )?;
         crate::validation::require(
             "vista_cutout_rect",
-            self.vista_cutout_rect.is_none_or(WorldRectXz3d::is_valid),
-            "a finite nonempty rectangle",
+            self.cutouts().count() <= Self::MAX_CUTOUTS
+                && self.cutouts().all(WorldRectXz3d::is_valid),
+            "up to 16 finite nonempty rectangles",
         )?;
         crate::validation::unit("slope_start", self.slope_start)?;
         crate::validation::unit("slope_end", self.slope_end)?;
@@ -414,6 +470,8 @@ impl Default for TerrainSettings3d {
             cast_shadows: true,
             is_vista: false,
             vista_cutout_rect: None,
+            vista_cutout_rects: Vec::new(),
+            holes: Vec::new(),
             render_layers: RenderLayers::DEFAULT,
         }
     }

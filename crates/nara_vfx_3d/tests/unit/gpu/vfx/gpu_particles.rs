@@ -164,7 +164,7 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
         ("time_wind", offset_of!(Params, time_wind)),
         ("counts", offset_of!(Params, counts)),
         ("control", offset_of!(Params, control)),
-        ("froxel_range", offset_of!(Params, froxel_range)),
+        ("atmosphere", offset_of!(Params, atmosphere)),
         ("depth_axis", offset_of!(Params, depth_axis)),
         ("camera_high", offset_of!(Params, camera_high)),
         ("camera_low", offset_of!(Params, camera_low)),

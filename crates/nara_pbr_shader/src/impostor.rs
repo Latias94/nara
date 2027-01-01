@@ -44,16 +44,40 @@ impl OctahedralImpostorParameters {
     }
 
     pub fn parameters(self) -> std::collections::BTreeMap<String, CustomShaderParamValue3d> {
+        self.parameters_with_foliage([Vec4::ONE; 4], [Vec4::ONE; 4], Vec4::ZERO)
+    }
+
+    /// Fragment-only seasonal linear tints, densities and snow weights.
+    pub fn parameters_with_foliage(
+        self,
+        leaves: [Vec4; 4],
+        blossoms: [Vec4; 4],
+        snow: Vec4,
+    ) -> std::collections::BTreeMap<String, CustomShaderParamValue3d> {
         let layout = Vec4::new(
             self.grid_size as f32,
             self.cell_size as f32,
             self.gutter_px as f32,
             f32::from(self.full_sphere),
         );
-        [(
-            "impostor_layout".into(),
-            CustomShaderParamValue3d::Vec4(layout.to_array()),
-        )]
+        [
+            ("impostor_layout", layout),
+            ("leaf_spring", leaves[0]),
+            ("leaf_summer", leaves[1]),
+            ("leaf_autumn", leaves[2]),
+            ("leaf_winter", leaves[3]),
+            ("blossom_spring", blossoms[0]),
+            ("blossom_summer", blossoms[1]),
+            ("blossom_autumn", blossoms[2]),
+            ("blossom_winter", blossoms[3]),
+            ("snow", snow),
+        ]
+        .map(|(name, value)| {
+            (
+                name.to_owned(),
+                CustomShaderParamValue3d::Vec4(value.to_array()),
+            )
+        })
         .into()
     }
 }
@@ -75,7 +99,10 @@ fn builtin_impostor_matches_cook_and_core_budget() {
         },
     )
     .unwrap();
-    assert!(shader.previous_parameters_binding().is_none());
+    assert_eq!(shader.previous_parameters_binding(), None);
+    assert!(shader.view_resources().wind_field);
+    assert!(shader.hooks().shadow_receiver_offset);
+    assert!(shader.hooks().direct_light_custom);
     assert!(shader.hooks().shadow_coverage);
     assert!(!shader.view_resources().cloud_slot_occupied);
     for cloud in [false, true] {
@@ -86,4 +113,18 @@ fn builtin_impostor_matches_cook_and_core_budget() {
         .unwrap();
     assert_eq!(bytes, include_bytes!("impostor.nm3s"));
     builtin_octahedral_impostor_material().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn cooked_impostor_motion_needs_no_parameter_replay() {
+    let asset = builtin_octahedral_impostor_material().unwrap();
+    let shader = asset.compiled();
+    assert_eq!(shader.previous_parameters_binding(), None);
+    assert!(shader.hooks().vertex_displace);
+    for cloud in [false, true] {
+        let source = shader.gpu_source(cloud);
+        assert!(source.contains("fn vertex_displace("));
+        assert!(source.contains("fn blended_color("));
+    }
 }

@@ -1,5 +1,7 @@
 import package::core::scattering::henyey_greenstein;
 import package::pbr::bindings::{DIRECTIONAL, lights, view};
+import package::pbr::ibl::diffuse_environment;
+import package::core::math::PI;
 import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::cookie_projection::cookie_modulation;
 import package::pbr::fragment::toward_light_relative;
@@ -9,7 +11,7 @@ import package::pbr::shadows::{directional_shadow_single, local_shadow_single};
 import package::pbr::view_lighting::{cloud_shadow_visibility, hemisphere_radiance};
 import package::post::fullscreen::fullscreen_position;
 import package::world3d::froxel_grid::{
-    FogParameters, HALF_FLOAT_MAX, fog_ray, froxel_from_atlas, froxel_position, froxel_uv, slice_depth,
+    FogParameters, HALF_FLOAT_MAX, water_source_texel, fog_ray, froxel_from_atlas, froxel_position, froxel_uv, slice_depth,
 };
 
 @group(1) @binding(0) var<uniform> fog: FogParameters;
@@ -21,7 +23,36 @@ import package::world3d::froxel_grid::{
     return vec4f(fullscreen_position(index), 0.0, 1.0);
 }
 
+// Evaluate once at the point directly above the camera. Baked SH already
+// includes cosine convolution / PI. Match water_diffuse(up) for procedural skies.
+fn water_equilibrium() -> vec3f {
+    let up = vec3f(0.0, 1.0, 0.0);
+    let surface = up * fog.medium.water.w;
+    var sky = fog.sky_zenith.rgb * 0.35;
+    if view.counts.y != 0u {
+        sky = diffuse_environment(up) * select(1.0, 0.35, view.counts.y == 2u);
+    }
+    var incident = view.ambient.rgb + sky;
+    for (var i = 0u; i < view.counts.w; i++) {
+        let light = lights[i];
+        let toward = -light.direction_outer.xyz;
+        var visibility = 1.0;
+        if view.counts.z == i + 1u {
+            visibility = directional_shadow_single(surface, toward, light.shadow_filter.xyz);
+        }
+        if all(abs(light.direction_outer.xyz - fog.cloud_direction.xyz) <= vec3f(1e-5)) {
+            visibility *= cloud_shadow_visibility(cloud_map, cloud_sampler, fog.cloud_bounds, surface.xz);
+        }
+        let cookie = cookie_modulation(light, surface, mat3x3f(), lightmap_array, ibl_sampler);
+        incident += light.radiance * cookie * (visibility * max(toward.y, 0.0) / PI);
+    }
+    return clamp(fog.medium.water.rgb * incident, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
+}
+
 @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    if fog.medium.water.w > 0.0 && all(vec2u(position.xy) == water_source_texel(fog)) {
+        return vec4f(water_equilibrium(), 1.0);
+    }
     let cell = froxel_from_atlas(fog, vec2u(position.xy));
     if cell.z >= fog.grid.z {
         return vec4f(0.0);

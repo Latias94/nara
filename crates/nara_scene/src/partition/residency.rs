@@ -41,7 +41,10 @@ impl PartitionResidencySnapshot {
     ) -> Result<Self, PartitionResidencyError> {
         let mut rows = Vec::new();
         for (cell, activation, pinned) in cells {
-            if activation.is_some_and(|key| key.region.scene != cell.scene || key.generation == 0) {
+            if activation.is_some_and(|key| {
+                (key.region.scene != cell.scene && Some(key.region.scene) != cell.hlod_scene)
+                    || key.generation == 0
+            }) {
                 return Err(PartitionResidencyError::InvalidActivation);
             }
             let bounds = if let Some(bounds) = cell.bounds {
@@ -65,6 +68,7 @@ impl PartitionResidencySnapshot {
             (
                 row.cell.coord,
                 row.cell.scene,
+                row.cell.hlod_scene,
                 row.cell.priority,
                 row.cell.bounds.is_some(),
                 row.bounds.min().map(f64::to_bits),
@@ -126,6 +130,44 @@ impl PartitionResidencySnapshot {
 }
 
 impl WorldPartitionState {
+    /// Current activation attempts with immutable owner coordinates and layer identity.
+    /// Preloads without an instance are counted separately by pending_chunks.
+    pub fn streaming_visits<'a>(
+        &'a self,
+        manager: &'a SceneManager,
+    ) -> impl Iterator<Item = (SceneActivationKey, bool, bool)> + 'a {
+        self.resident_regions().filter_map(|(region, instance)| {
+            let key = SceneActivationKey::new(region, instance, manager.generation(instance)?);
+            Some((
+                key,
+                manager.ready_region_activation(instance) == Some(key),
+                self.index.proxy_children.contains_key(&region.scene),
+            ))
+        })
+    }
+
+    pub fn pending_chunks(&self, manager: &SceneManager) -> usize {
+        self.demand
+            .desired
+            .keys()
+            .filter(|&&region| {
+                self.instance_for_region(region)
+                    .and_then(|id| manager.ready_region_activation(id))
+                    .is_none()
+            })
+            .count()
+    }
+
+    /// Absolute bounds of a layer's owning cell, including authored grid overrides.
+    pub fn streaming_bounds(&self, scene: nara_core::AssetId) -> Option<WorldPartitionBounds3d> {
+        let (size, cells) = self.index.geometry();
+        let cell = &cells[*self.index.scene_rows.get(&scene)?];
+        cell.bounds.or_else(|| {
+            let (min, max) = regular_bounds(cell.coord, size.into());
+            WorldPartitionBounds3d::new(min, max)
+        })
+    }
+
     /// Sample after streaming updates, using the effective grid (including authored overrides).
     pub fn residency_snapshot(
         &self,
@@ -140,8 +182,12 @@ impl WorldPartitionState {
             size,
             cells.iter().map(|&cell| {
                 let region = self.index.owner(cell.scene);
-                let activation = ready.get(&region).copied();
-                let pinned = manager.is_region_retiring(region)
+                let proxy = cell.hlod_scene.map(|scene| self.index.owner(scene));
+                let activation = ready.get(&region).or_else(|| ready.get(&proxy?)).copied();
+                let pinned = proxy.is_some_and(|r| {
+                    manager.is_region_retiring(r)
+                        || self.demand.desired.get(&r).is_some_and(|d| d.pinned)
+                }) || manager.is_region_retiring(region)
                     || self
                         .demand
                         .desired

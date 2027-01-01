@@ -66,8 +66,8 @@ pub(in crate::water) struct WaterReactiveViewUniform {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::water) struct WaterReactiveBindingKey {
-    pub(in crate::water) textures: [wgpu::TextureView; 4],
-    pub(in crate::water) residency: [Option<GpuAllocationId>; 3],
+    pub(in crate::water) textures: [wgpu::TextureView; 5],
+    pub(in crate::water) residency: [Option<GpuAllocationId>; 4],
 }
 
 #[derive(Clone)]
@@ -78,8 +78,8 @@ pub(in crate::water) struct WaterReactiveBinding {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::water) struct WaterBindingKey {
-    pub(in crate::water) textures: [wgpu::TextureView; 8],
-    pub(in crate::water) residency: [Option<GpuAllocationId>; 7],
+    pub(in crate::water) textures: [wgpu::TextureView; 9],
+    pub(in crate::water) residency: [Option<GpuAllocationId>; 8],
 }
 impl WaterGpu {
     pub(in crate::water) fn begin_bindings(&mut self) {
@@ -108,7 +108,7 @@ impl WaterGpu {
         {
             self.reactive_bindings.remove(&old);
         }
-        let [displacement, normal, foam, hydrology] = &key.textures;
+        let [displacement, normal, foam, hydrology, wind] = &key.textures;
         let entries = [
             uniform_entry::<WaterUniform>(parameters, 0),
             wgpu::BindGroupEntry {
@@ -122,6 +122,7 @@ impl WaterGpu {
             texture_entry(8, foam),
             wake_entry(9, parameters),
             texture_entry(10, hydrology),
+            texture_entry(11, wind),
         ];
         let group = bind_group(
             device,
@@ -174,7 +175,7 @@ impl WaterBindings {
         device: &wgpu::Device,
         state: &WaterGpu,
         parameters: &wgpu::Buffer,
-        textures: &[wgpu::TextureView; 8],
+        textures: &[wgpu::TextureView; 9],
     ) -> Self {
         let [
             color,
@@ -185,6 +186,7 @@ impl WaterBindings {
             foam,
             previous,
             hydrology,
+            wind,
         ] = textures;
         let entries = [
             uniform_entry::<WaterUniform>(parameters, 0),
@@ -198,6 +200,7 @@ impl WaterBindings {
             texture_entry(8, foam),
             wake_entry(9, parameters),
             texture_entry(10, hydrology),
+            texture_entry(11, wind),
         ];
         let group = bind_group(device, WATER_LABEL, &state.cache.surface_layout, &entries);
         let compute = bind_group(

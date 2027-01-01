@@ -428,6 +428,7 @@ fn baryx_3d_spatial_queries_and_centered_heightfield() {
         .spawn((
             RigidBody3d::Static,
             Collider3d::Heightfield {
+                holes: None,
                 rows: 5,
                 columns: 5,
                 heights: heights.into(),
@@ -3034,6 +3035,7 @@ fn baryx_3d_debug_draw_honors_custom_colors_and_heightfield_budget() {
     world.spawn((
         RigidBody3d::Static,
         Collider3d::Heightfield {
+            holes: None,
             rows: 5,
             columns: 5,
             heights: vec![0.0; 25].into(),

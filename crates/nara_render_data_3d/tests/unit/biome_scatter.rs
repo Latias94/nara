@@ -208,6 +208,8 @@ fn world_schema_round_trips_nested_products_ranges_and_settings() {
         center: Vec3::Y,
         radius: 2.0,
     });
+    b.species[0].lod_distances = Some([8., 16., 48.]);
+    b.species[0].lod_transition_width = Some(0.);
     value(b.species[0].clone());
     assert_eq!(
         BiomeScatter3d::decode_postcard(&b.encode_postcard().unwrap()).unwrap(),
@@ -459,6 +461,14 @@ fn biome_scatter_extreme_coords_and_decimal_cell_size_stay_chunk_invariant() {
 #[test]
 fn omitted_v1_schema_fields_decode_with_defaults() {
     use nara_reflect::{ComponentValue, ComponentValueRef, Schema};
+    let mut species = BiomeSpeciesRule3d::default().encode().unwrap();
+    if let ComponentValue::Map(ref mut entries) = species {
+        entries.remove("lod_distances");
+        entries.remove("lod_transition_width");
+    }
+    let decoded = BiomeSpeciesRule3d::decode((&species).into(), "species").unwrap();
+    assert_eq!(decoded, BiomeSpeciesRule3d::default());
+
     let mut terrain_val = TerrainSettings3d::default().encode().unwrap();
     if let ComponentValue::Map(ref mut entries) = terrain_val {
         for added in [
@@ -485,4 +495,24 @@ fn omitted_v1_schema_fields_decode_with_defaults() {
         fog.aerial_perspective,
         AerialPerspectiveSettings3d::default()
     );
+}
+
+#[test]
+fn invalid_biome_lod_bands_are_rejected_before_cooking() {
+    let mut b = biome();
+    for distances in [
+        [0., 1., 2.],
+        [2., 1., 3.],
+        [1., 2., 2.],
+        [1., f32::NAN, 3.],
+        [1., 2., f32::INFINITY],
+    ] {
+        b.species[0].lod_distances = Some(distances);
+        assert!(b.validate().is_err());
+    }
+    b.species[0].lod_distances = None;
+    for width in [-1., f32::NAN, f32::INFINITY] {
+        b.species[0].lod_transition_width = Some(width);
+        assert!(b.validate().is_err());
+    }
 }

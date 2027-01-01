@@ -70,12 +70,42 @@ pub enum Collider3d {
         columns: usize,
         /// Heights ordered by Z row, then X column, with exactly `rows * columns` samples.
         heights: Arc<[f32]>,
+        /// Packed row-major cell mask. Bit zero removes the first XZ cell.
+        holes: Option<Arc<[u8]>>,
         /// Full width along X, height multiplier along Y, and full depth along Z.
         scale: Vec3,
     },
 }
 
 impl Collider3d {
+    /// Canonical row-major cell bits. Invalid lengths and empty masks mean solid ground.
+    #[must_use]
+    pub fn canonical_heightfield_holes(
+        rows: usize,
+        columns: usize,
+        mask: &[u8],
+    ) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let cells = rows.checked_sub(1)?.checked_mul(columns.checked_sub(1)?)?;
+        if mask.len() != cells.div_ceil(8) {
+            return None;
+        }
+        let (&last, prefix) = mask.split_last()?;
+        let tail = cells % 8;
+        let clean = if tail == 0 {
+            last
+        } else {
+            last & ((1u8 << tail) - 1)
+        };
+        if clean == 0 && prefix.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let mut bytes = std::borrow::Cow::Borrowed(mask);
+        if clean != last {
+            bytes.to_mut()[prefix.len()] = clean;
+        }
+        Some(bytes)
+    }
+
     /// Creates a cuboid from its full size along each axis.
     #[must_use]
     pub fn cuboid(full_size: Vec3) -> Self {
@@ -157,11 +187,12 @@ impl Collider3d {
             }
             Self::TriMesh { vertices, indices } => trimesh(vertices, indices)?,
             Self::Heightfield {
+                holes,
                 rows,
                 columns,
                 heights,
                 scale,
-            } => heightfield(*rows, *columns, heights, *scale)?,
+            } => heightfield(*rows, *columns, heights, holes.as_deref(), *scale)?,
             _ => return Err(PhysicsError3d::InvalidCollider),
         };
         validate_shape_pose(&shape, &Pose::IDENTITY)?;
@@ -435,6 +466,7 @@ fn heightfield(
     rows: usize,
     columns: usize,
     heights: &[f32],
+    holes: Option<&[u8]>,
     scale: Vec3,
 ) -> Result<SharedShape, PhysicsError3d> {
     if rows < 2
@@ -451,7 +483,24 @@ fn heightfield(
         return Err(PhysicsError3d::InvalidCollider);
     }
     let samples = Array2::from_fn(rows, columns, |z, x| heights[z * columns + x]);
-    Ok(SharedShape::heightfield(samples, native_vector(scale)))
+    use rapier3d::parry::shape::{HeightField, HeightFieldCellStatus};
+    let mut field = HeightField::new(samples, native_vector(scale));
+    if let Some(mask) = holes {
+        let cells = (rows - 1) * (columns - 1);
+        if mask.len() != cells.div_ceil(8) {
+            return Err(PhysicsError3d::InvalidCollider);
+        }
+        for i in 0..cells {
+            if mask[i / 8] & (1 << (i % 8)) != 0 {
+                field.set_cell_status(
+                    i / (columns - 1),
+                    i % (columns - 1),
+                    HeightFieldCellStatus::CELL_REMOVED,
+                );
+            }
+        }
+    }
+    Ok(SharedShape::new(field))
 }
 
 #[cfg(feature = "rapier")]

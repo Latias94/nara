@@ -33,6 +33,8 @@ impl WaterFeature3d {
             return Ok(());
         };
         let origin = view.raster_origin();
+        let wind_field = crate::gpu::required_wind(board.get::<nara_render_3d::WindField3d>())?;
+        let globals = wind_field.globals(view.wind_origin(origin));
         let field = board.submission_field(WorldFieldShared::HYDROLOGY)?;
         let absolute_origin = crate::gpu::effective_temporal(view)
             .world_position_f64(origin)
@@ -205,6 +207,13 @@ impl WaterFeature3d {
             };
             let hook = self.hooks.get(&surface.entity);
             let mut uniform = WaterUniform {
+                wind_tile: if water.use_world_wind && wind_field.authored {
+                    let mut tile = globals.wind_tile;
+                    tile[3] *= (globals.wind[2] / 6.0).min(1.0);
+                    tile
+                } else {
+                    [0.; 4]
+                },
                 relative_from_local,
                 normal_from_local: padded_mat3(normal_from_local),
                 world_normal_to_view,
@@ -492,11 +501,13 @@ impl WaterFeature3d {
                     normal.clone(),
                     foam.clone(),
                     hydrology_view.clone(),
+                    wind_field.noise.clone(),
                 ],
                 residency: [
                     ocean_id,
                     use_foam.then_some(targets.current_residency),
                     hydrology_residency,
+                    Some(wind_field.noise_residency),
                 ],
             };
             let (reflection, reflection_residency) = draw
@@ -511,6 +522,7 @@ impl WaterFeature3d {
                 foam.clone(),
                 targets.previous.clone(),
                 hydrology_view,
+                wind_field.noise.clone(),
             ];
             let residency = [
                 view.opaque_scene_color_residency,
@@ -520,6 +532,7 @@ impl WaterFeature3d {
                 use_foam.then_some(targets.current_residency),
                 targets.previous_residency,
                 hydrology_residency,
+                Some(wind_field.noise_residency),
             ];
             let binding = state.bind(
                 gpu.device(),

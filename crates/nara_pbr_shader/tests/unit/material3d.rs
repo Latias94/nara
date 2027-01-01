@@ -1253,3 +1253,48 @@ fn custom_shadow_hooks_keep_the_displaced_camera_baseline() {
         }
     }
 }
+
+#[test]
+fn impostor_receiver_keeps_blend_live_and_seasons_fragment_only() {
+    let product = crate::builtin_octahedral_impostor_material().unwrap();
+    for cloud in [false, true] {
+        let source = product.compiled().gpu_source(cloud);
+        let module = parse_wgsl(&source).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let (parameters, _) = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| {
+                var.binding
+                    == Some(naga::ResourceBinding {
+                        group: 3,
+                        binding: 0,
+                    })
+            })
+            .unwrap();
+        for name in ["vs_mesh", "vs_shadow", "fs_opaque", "fs_blend"] {
+            let (index, entry) = module
+                .entry_points
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.name == name)
+                .unwrap();
+            let stage = info.get_entry_point(index);
+            let calls = reachable_functions(&module, entry);
+            if entry.stage == naga::ShaderStage::Vertex {
+                assert!(calls.contains("impostor_wind"));
+                assert!(stage[parameters].is_empty());
+            } else {
+                assert!(!stage.may_kill);
+                assert!(!stage[parameters].is_empty());
+                assert!(calls.contains("shadow_receiver_offset"));
+                assert_eq!(calls.contains("blended_color"), name == "fs_blend");
+            }
+        }
+    }
+}

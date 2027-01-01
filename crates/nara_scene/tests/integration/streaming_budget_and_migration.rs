@@ -951,12 +951,14 @@ fn durable_migration_matrix_multi_hop_return_unload_order_persistent_world_and_t
             max_activations_per_frame: 4,
             cells: vec![
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, 0, 0],
                     scene: scene_a,
                     bounds: None,
                     priority: 0,
                 },
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [1, 0, 0],
                     scene: scene_b,
                     bounds: None,
@@ -1100,12 +1102,14 @@ fn b_p0_1_retiring_source_migration_rejected_and_persistent_world_survives_retir
             max_activations_per_frame: 4,
             cells: vec![
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, 0, 0],
                     scene: scene_a,
                     bounds: None,
                     priority: 0,
                 },
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [1, 0, 0],
                     scene: scene_b,
                     bounds: None,
@@ -2959,6 +2963,7 @@ fn b_p2_7_prefab_targets_inbound_budget_pending_publish_refresh_and_live_grid_pr
                 max_activations_per_frame: 4,
                 cells: vec![
                     WorldPartitionCellSource {
+                        hlod_scene: None,
                         coord: IVec3::new(0, 0, 0),
                         scene: scene_a,
                         bounds: None,
@@ -2966,6 +2971,7 @@ fn b_p2_7_prefab_targets_inbound_budget_pending_publish_refresh_and_live_grid_pr
                     },
                     // Lower-priority cell intentionally placed FIRST in `cells`!
                     WorldPartitionCellSource {
+                        hlod_scene: None,
                         coord: IVec3::new(1, 0, 0),
                         scene: scene_low,
                         bounds: Some(overlap),
@@ -2973,6 +2979,7 @@ fn b_p2_7_prefab_targets_inbound_budget_pending_publish_refresh_and_live_grid_pr
                     },
                     // Higher-priority overlapping cell placed SECOND!
                     WorldPartitionCellSource {
+                        hlod_scene: None,
                         coord: IVec3::new(1, 0, 0),
                         scene: scene_high,
                         bounds: Some(overlap),
@@ -3048,18 +3055,21 @@ fn b_p2_7_prefab_targets_inbound_budget_pending_publish_refresh_and_live_grid_pr
                 max_activations_per_frame: 4,
                 cells: vec![
                     WorldPartitionCellSource {
+                        hlod_scene: None,
                         coord: IVec3::new(0, 0, 0),
                         scene: scene_a,
                         bounds: None,
                         priority: 0,
                     },
                     WorldPartitionCellSource {
+                        hlod_scene: None,
                         coord: IVec3::new(1, 0, 0),
                         scene: scene_low,
                         bounds: Some(overlap),
                         priority: 50,
                     },
                     WorldPartitionCellSource {
+                        hlod_scene: None,
                         coord: IVec3::new(1, 0, 0),
                         scene: scene_high,
                         bounds: Some(overlap),
@@ -3529,6 +3539,7 @@ fn streaming_grid(scene: AssetId) -> WorldPartitionGrid {
         load_radius: 10.,
         unload_radius: 12.,
         cells: vec![WorldPartitionCell {
+            hlod_scene: None,
             coord: [5, 0, 0],
             scene,
             bounds: None,
@@ -3661,6 +3672,7 @@ fn dynamic_shared_cells_keep_the_live_owner_and_ledger_through_reload() {
     let mut grid = streaming_grid(scene);
     let original = grid.cells[0];
     let lower = WorldPartitionCell {
+        hlod_scene: None,
         coord: [-2, 0, 0],
         ..original
     };

@@ -78,6 +78,30 @@ fn sample(texture: &ImageAsset, uv: Vec2) -> Vec4 {
     }
 }
 
+// Match seasonal.3d.wesl, including WGSL fract for negative noise coordinates.
+fn tree_noise(cell: Vec2) -> f32 {
+    let v = cell.dot(Vec2::new(0.06711056, 0.00583715));
+    (52.982_918 * (v - v.floor())).fract()
+}
+
+fn blossom_coverage(uv: Vec2, seed: f32) -> f32 {
+    let tile = uv * Vec2::new(5., 7.);
+    let cell = tile.floor();
+    let offset = Vec2::new(
+        tree_noise(cell + seed),
+        tree_noise(Vec2::new(cell.y, cell.x) - seed),
+    ) - 0.5;
+    let p = tile - cell - 0.5 - offset * 0.38;
+    let angle = p.y.atan2(p.x) + seed * std::f32::consts::TAU;
+    let radius = 0.27 + 0.076 * (5. * angle).cos();
+    let outline = ((uv - 0.5) * Vec2::new(1.7, 1.95)).length();
+    let falloff = |low: f32, high: f32, x: f32| {
+        let t = ((x - low) / (high - low)).clamp(0., 1.);
+        1. - t * t * (3. - 2. * t)
+    };
+    falloff(radius - 0.025, radius + 0.025, p.length()) * falloff(0.72, 0.97, outline)
+}
+
 fn shade(
     m: &ImpostorSubMesh<'_>,
     [i, j, k]: [usize; 3],
@@ -91,18 +115,33 @@ fn shade(
         .tex_coords_0
         .as_ref()
         .map_or(Vec2::ZERO, |v| v[i] * w.x + v[j] * w.y + v[k] * w.z);
-    let mut color = m.base_color;
-    if let Some(v) = &attrs.colors {
-        color *= v[i] * w.x + v[j] * w.y + v[k] * w.z;
-    }
-    if let Some(tex) = m.base_color_map {
-        color *= sample(tex, uv);
-    }
-    if let AlphaMode::Mask { cutoff } = m.alpha_mode
-        && color.w < cutoff
-    {
-        return None;
-    }
+    let color = if let Some(aux) = m.mesh.aux().filter(|a| a[i].part_flags & BLOSSOM != 0) {
+        // Flower cards replace the leaf texture, including its alpha mask.
+        let seed = (aux[i].cluster_id >> 20) as f32 / 4096.;
+        let cutoff = match m.alpha_mode {
+            AlphaMode::Mask { cutoff } => cutoff,
+            _ => 0.5,
+        };
+        if blossom_coverage(uv, seed) < cutoff {
+            return None;
+        }
+        let micro = tree_noise((uv * 88.).floor() + seed * 29.);
+        Vec4::splat(0.68 + 0.32 * micro)
+    } else {
+        let mut color = m.base_color;
+        if let Some(v) = &attrs.colors {
+            color *= v[i] * w.x + v[j] * w.y + v[k] * w.z;
+        }
+        if let Some(tex) = m.base_color_map {
+            color *= sample(tex, uv);
+        }
+        if let AlphaMode::Mask { cutoff } = m.alpha_mode
+            && color.w < cutoff
+        {
+            return None;
+        }
+        color
+    };
     // Match `pbr/fragment.wesl` (`facing_normal` & `tangent_frame`): flip vertex normal,
     // geometric fallback, and tangent handedness on back faces of double-sided geometry.
     let sign = if front_facing { 1.0 } else { -1.0 };
@@ -123,12 +162,32 @@ fn shade(
                 .unwrap_or(n);
         }
     }
+    let mut lighting = [255, 0, 0, 0];
+    if let Some(aux) = m.mesh.aux() {
+        let vertices = [i, j, k].map(|index| aux[index]);
+        let mut mask = 0.;
+        let mut transmission = 0.;
+        let mut snow = 0.;
+        let mut canopy_normal = Vec3::ZERO;
+        for (vertex, weight) in vertices.into_iter().zip(w.to_array()) {
+            snow += vertex.accumulation_weight * weight;
+            if vertex.part_flags & IMPOSTOR_CANOPY_PARTS != 0 {
+                mask += weight;
+                transmission += (1. - vertex.thickness) * weight;
+                canopy_normal += Vec3::from_array(vertex.geo_normal) * weight;
+            }
+        }
+        // Seasonal cards use the same outward crown normal on both faces.
+        n = canopy_normal.try_normalize().unwrap_or(n);
+        lighting = [255, unorm(mask), unorm(transmission), unorm(snow)];
+    }
     let rough = m.roughness * m.roughness_map.map_or(1.0, |tex| sample(tex, uv).y);
     let [r, g, b, _] = Color::rgb(color.x, color.y, color.z).to_srgb_u8();
     let [u, v] = encode_impostor_normal(n);
     Some(Pixel {
         rgb: [r, g, b],
         data: [u, v, unorm(depth), unorm(rough)],
+        lighting,
         coverage: 1.0,
     })
 }
@@ -148,6 +207,7 @@ pub(super) fn draw(
     m: &OctahedralImpostorManifest,
     basis: ImpostorViewBasis,
     meshes: &[ImpostorSubMesh<'_>],
+    blossom_layer: Option<bool>,
 ) -> Vec<Pixel> {
     let size = m.config.cell_size as usize;
     let g = m.config.gutter_px as usize;
@@ -165,6 +225,16 @@ pub(super) fn draw(
         .flat_map(|src| src.mesh.draw_triangles().map(move |tri| (src, tri)));
     for (primitive, (src, tri)) in tris.enumerate() {
         let mut ids = tri.map(|i| i as usize);
+        // Part and cluster are constant over a card. Sky depth includes both layers.
+        if let Some(flowers) = blossom_layer
+            && flowers
+                != src
+                    .mesh
+                    .aux()
+                    .is_some_and(|a| a[ids[0]].part_flags & BLOSSOM != 0)
+        {
+            continue;
+        }
         let v = ids.map(|i| (src.mesh.positions()[i].as_dvec3() - center_f64) / radius_f64);
         let Some(face) = (v[1] - v[0]).cross(v[2] - v[0]).as_vec3().try_normalize() else {
             continue;
@@ -229,4 +299,78 @@ pub(super) fn draw(
         }
     }
     pixels
+}
+
+// Fixed upper-hemisphere depth maps share the exact mask, top-left and tie rules
+// with atlas rasterization. Independent of the authored grid and frame order.
+const SKY_SIZE: usize = 128;
+pub(super) struct SkyDepth {
+    basis: ImpostorViewBasis,
+    depth: Vec<u8>,
+}
+
+pub(super) fn sky_depths(
+    mut manifest: OctahedralImpostorManifest,
+    meshes: &[ImpostorSubMesh<'_>],
+) -> [SkyDepth; 9] {
+    manifest.config.cell_size = SKY_SIZE as u32;
+    manifest.config.gutter_px = 0;
+    [
+        (0, 2, 0),
+        (1, 1, 0),
+        (-1, 1, 0),
+        (0, 1, 1),
+        (0, 1, -1),
+        (2, 1, 2),
+        (-2, 1, 2),
+        (2, 1, -2),
+        (-2, 1, -2),
+    ]
+    .map(|(x, y, z)| {
+        let view = Vec3::new(x as f32, y as f32, z as f32).normalize();
+        let right = Vec3::Y.cross(view).try_normalize().unwrap_or(Vec3::X);
+        let basis = ImpostorViewBasis {
+            view,
+            right,
+            up: view.cross(right),
+        };
+        let depth = draw(&manifest, basis, meshes, None)
+            .into_iter()
+            .map(|p| if p.coverage > 0. { p.data[2] } else { 255 })
+            .collect();
+        SkyDepth { basis, depth }
+    })
+}
+
+pub(super) fn ambient_visibility(
+    pixels: &mut [Pixel],
+    c: OctahedralImpostorBakeConfig,
+    basis: ImpostorViewBasis,
+    sky: &[SkyDepth; 9],
+) {
+    let size = c.cell_size as usize;
+    let coord =
+        |i: usize| (2. * i as f64 + 1. - size as f64) / f64::from(c.cell_size - 2 * c.gutter_px);
+    let texel = |v: f64| (((v + 1.) * (SKY_SIZE as f64 * 0.5)) as usize).min(SKY_SIZE - 1);
+    for (i, p) in pixels.iter_mut().enumerate() {
+        if p.coverage == 0. {
+            continue;
+        }
+        let point = basis.right.as_dvec3() * coord(i % size)
+            - basis.up.as_dvec3() * coord(i / size)
+            + basis.view.as_dvec3() * (1. - 2. * f64::from(p.data[2]) / 255.);
+        let mut blocked = 0;
+        for map in sky {
+            let x = texel(point.dot(map.basis.right.as_dvec3()));
+            let y = texel(-point.dot(map.basis.up.as_dvec3()));
+            let z = ((1. - point.dot(map.basis.view.as_dvec3())) * 127.5).round() as u8;
+            // Skip the quantized surface itself and one sky texel of reprojection error.
+            if z.saturating_sub(map.depth[y * SKY_SIZE + x]) > 4 {
+                blocked += 1;
+            }
+        }
+        // Retain indirect bounce in fully enclosed foliage. Integer accumulation
+        // keeps the visibility byte independent of SIMD reduction order.
+        p.lighting[0] = 255 - 18 * blocked;
+    }
 }

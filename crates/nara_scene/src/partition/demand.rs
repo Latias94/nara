@@ -53,6 +53,9 @@ pub(super) struct CachedDemand {
     pub(super) desired: BTreeMap<RegionId, Demand>,
     pub(super) ordered: Vec<(RegionId, Demand)>,
     residency_changed: bool,
+    // A handoff retains the published layer while the other region prepares off-world.
+    waiting: BTreeSet<(RegionId, RegionId)>,
+    paired: BTreeSet<RegionId>,
     pub(super) pressure: MemoryPressureLevel,
     #[cfg(test)]
     pub(super) visited_cells: usize,
@@ -66,6 +69,7 @@ impl CachedDemand {
         chunks: &BTreeMap<RegionId, Chunk>,
         volumes: &Volumes<'_, '_>,
         roots: &mut SpatialRoots,
+        manager: &SceneManager,
     ) {
         self.desired.clear();
         #[cfg(test)]
@@ -130,6 +134,51 @@ impl CachedDemand {
             }
         }
         self.pinned_volumes = pinned_volumes;
+        self.waiting.clear();
+        self.paired.clear();
+        for (&scene, children) in &index.proxy_children {
+            let proxy = index.owner(scene);
+            let details = children.iter().map(|&child| index.owner(child));
+            self.paired.insert(proxy);
+            self.paired.extend(details.clone());
+            let coverage = Demand {
+                pinned: false,
+                priority: i32::MIN,
+                distance2: 0.0,
+            };
+            // Decide once for the cluster so a distant sibling cannot request its proxy.
+            let wanted = details.clone().filter(|r| self.desired.contains_key(r));
+            if wanted.clone().next().is_some() {
+                if ready(chunks, manager, proxy)
+                    && !wanted.clone().any(|r| ready(chunks, manager, r))
+                {
+                    self.waiting.extend(wanted.map(|r| (r, proxy)));
+                    self.desired.entry(proxy).or_insert(coverage);
+                } else {
+                    self.desired.remove(&proxy);
+                }
+            } else if !self.sources.is_empty() && grid.has_valid_distances() {
+                let mut replacement = false;
+                if self.pressure != MemoryPressureLevel::Critical && !ready(chunks, manager, proxy)
+                {
+                    for old in details.filter(|&r| ready(chunks, manager, r)) {
+                        self.waiting.insert((proxy, old));
+                        self.desired.insert(old, coverage);
+                        replacement = true;
+                    }
+                }
+                // Required coverage passes byte admission while the outgoing layer
+                // still consumes its full reservation.
+                self.desired.entry(proxy).or_insert(if replacement {
+                    coverage
+                } else {
+                    Demand {
+                        distance2: f64::INFINITY,
+                        ..coverage
+                    }
+                });
+            }
+        }
         self.ordered.clear();
         self.ordered
             .extend(self.desired.iter().map(|(&scene, &demand)| (scene, demand)));
@@ -214,6 +263,50 @@ impl CachedDemand {
     }
 }
 
+// Finish committed swaps on every display frame without advancing the preload budget.
+pub(super) fn retire_superseded(
+    world_id: WorldId,
+    mut manager: ResMut<SceneManager>,
+    mut state: ResMut<WorldPartitionState>,
+    mut commands: nara_ecs::Commands,
+) {
+    let state = &mut *state;
+    if state.world_id != Some(world_id) {
+        return;
+    }
+    for &(target, old) in &state.demand.waiting {
+        if ready(&state.chunks, &manager, target)
+            && let Some(chunk) = state.chunks.remove(&old)
+        {
+            disable(&chunk, &manager, &mut commands);
+            chunk.release(&mut manager);
+            state
+                .cache
+                .revisions
+                .entry(old.scene)
+                .or_default()
+                .last_request = state.frame;
+            state
+                .cache
+                .tracker
+                .set_pinned(AssetProductRef::primary(old.scene), false);
+            state.demand.desired.remove(&old);
+            state.demand.residency_changed = true;
+            state.accounting.dirty = true;
+        }
+    }
+}
+
+fn disable(chunk: &Chunk, manager: &SceneManager, commands: &mut nara_ecs::Commands) {
+    if let ChunkPhase::Activating(instance) = chunk.phase
+        && let Some(entities) = manager.entities(instance)
+    {
+        for &entity in entities.values() {
+            commands.entity(entity).try_insert(nara_ecs::Disabled);
+        }
+    }
+}
+
 pub(super) fn release_while_paused(
     world_id: WorldId,
     ledger: Option<Res<nara_asset::MemoryLedgerResource>>,
@@ -243,6 +336,10 @@ pub(super) fn release_while_paused(
     );
 }
 
+fn ready(chunks: &BTreeMap<RegionId, Chunk>, manager: &SceneManager, region: RegionId) -> bool {
+    matches!(chunks.get(&region).map(|c| &c.phase), Some(ChunkPhase::Activating(id)) if manager.ready_region_activation(*id).is_some())
+}
+
 pub(super) fn stream_chunks(
     (world_id, grid, authored, budget, ledger): GridInputs,
     (origin, mut roots): (Res<WorldOriginOffset3d>, SpatialRoots),
@@ -250,7 +347,11 @@ pub(super) fn stream_chunks(
     volumes: Volumes,
     mut manager: ResMut<SceneManager>,
     mut state: ResMut<WorldPartitionState>,
-    (server, asset_states): (Res<AssetServer>, Res<AssetStates>),
+    (server, asset_states, mut commands): (
+        Res<AssetServer>,
+        Res<AssetStates>,
+        nara_ecs::prelude::Commands,
+    ),
 ) {
     if state.world_id != Some(world_id) {
         if state.world_id.is_some() {
@@ -345,6 +446,10 @@ pub(super) fn stream_chunks(
     let pressure = crate::runtime::cpu_pressure(ledger.as_deref());
     if geometry_changed
         || pressure != demand.pressure
+        || demand
+            .waiting
+            .iter()
+            .any(|&(region, _)| ready(chunks, &manager, region))
         || demand.residency_changed
         || demand.origin != *origin
         || demand.radii != radii
@@ -355,7 +460,7 @@ pub(super) fn stream_chunks(
         demand.origin = *origin;
         demand.radii = radii;
         std::mem::swap(&mut demand.sources, &mut demand.source_scratch);
-        demand.evaluate(grid, index, chunks, &volumes, &mut roots);
+        demand.evaluate(grid, index, chunks, &volumes, &mut roots, &manager);
         demand.residency_changed = false;
         if pressure == MemoryPressureLevel::Critical {
             demand.prune_speculation(chunks);
@@ -363,6 +468,16 @@ pub(super) fn stream_chunks(
     }
 
     accounting.dirty |= !chunks.is_empty() && (server.is_changed() || asset_states.is_changed());
+    // SceneManager queues budgeted teardown. Remove the outgoing representation
+    // from ordinary ECS queries before extraction, including a completion that
+    // arrived on the very update in which the source reversed direction.
+    for region in &demand.paired {
+        if !demand.desired.contains_key(region)
+            && let Some(chunk) = chunks.get(region)
+        {
+            disable(chunk, &manager, &mut commands);
+        }
+    }
     let mut preloads = demand.settle_chunks(chunks, &mut manager, accounting, cache, frame);
     let retry = |chunk: &Chunk| {
         let ChunkPhase::Backoff { retry_at, inputs } = &chunk.phase else {

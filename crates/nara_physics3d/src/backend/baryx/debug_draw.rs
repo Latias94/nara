@@ -179,7 +179,13 @@ impl ShapeLines<'_> {
                         row as f32 * scale.z,
                     )
                 };
-                self.heightfield(rows, columns, heightfield_remaining, point);
+                self.heightfield(
+                    rows,
+                    columns,
+                    heightfield_remaining,
+                    |row, col| !hf.is_hole(col as u32, row as u32),
+                    point,
+                );
             }
             _ => {}
         }

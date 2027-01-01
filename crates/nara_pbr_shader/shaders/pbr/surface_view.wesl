@@ -1,8 +1,7 @@
-import package::core::math::unit;
-import package::pbr::bindings::view;
 import package::pbr::froxel_lut::{
     nara_surface_froxel_bilerp,
-    nara_surface_froxel_combine,
+    nara_surface_Atmosphere, nara_surface_Medium, nara_surface_vacuum,
+    nara_surface_coverage_transmission, nara_surface_grid, nara_surface_aerial_extend,
     nara_surface_froxel_coords,
     nara_surface_skip_froxel,
 };
@@ -10,7 +9,7 @@ import package::pbr::vertex::Varyings;
 
 struct nara_surface_View {
     world_to_view_normal: mat3x3f,
-    fog_range: vec4f,
+    atmosphere: nara_surface_Atmosphere,
     viewport: vec4f,
 };
 
@@ -27,33 +26,37 @@ fn nara_surface_fog_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> v
     );
 }
 
-fn nara_surface_sample_fog(uv: vec2f, depth: f32, range: vec4f) -> vec4f {
-    if nara_surface_skip_froxel(range, depth) {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
-    }
-    let coords = nara_surface_froxel_coords(textureDimensions(nara_surface_fog_lut), uv, depth, range);
+fn nara_surface_sample_fog(uv: vec2f, depth: f32, range: vec4f) -> nara_surface_Medium {
+    if nara_surface_skip_froxel(range, depth) { return nara_surface_vacuum(); }
+    let medium = nara_surface_view.atmosphere;
+    let size = nara_surface_grid(textureDimensions(nara_surface_fog_lut), medium);
+    if size.z == 0u { return nara_surface_vacuum(); }
+    let coords = nara_surface_froxel_coords(size, uv, depth, range);
     let back = nara_surface_fog_boundary(coords.low, coords.high, coords.frac, coords.slice);
-    if coords.distance >= range.y {
-        return vec4f(back.rgb, exp(-back.a));
+    var source = vec4f(0.0);
+    if medium.horizon.w > 0.0 {
+        source = nara_surface_fog_boundary(coords.low, coords.high, coords.frac, i32(size.z));
     }
     var front = vec4f(0.0);
-    if coords.slice > 0 {
+    if coords.slice > 0 && depth < range.y {
         front = nara_surface_fog_boundary(coords.low, coords.high, coords.frac, coords.slice - 1);
     }
-    return nara_surface_froxel_combine(front, back, coords, range);
+    return nara_surface_aerial_extend(medium, depth, coords, front, back, source, false);
 }
 
-fn nara_surface_fog(input: Varyings) -> vec4f {
-    let range = nara_surface_view.fog_range;
+fn nara_surface_medium(input: Varyings) -> nara_surface_Medium {
+    let range = nara_surface_view.atmosphere.range;
     if range.w <= 0.0 {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
+        return nara_surface_vacuum();
     }
     let viewport = nara_surface_view.viewport;
     let uv = (input.position.xy - viewport.xy) / viewport.zw;
-    let axis = unit(vec3f(
-        view.world_to_clip[0].w - view.world_to_clip[0].z,
-        view.world_to_clip[1].w - view.world_to_clip[1].z,
-        view.world_to_clip[2].w - view.world_to_clip[2].z,
-    ), view.forward.xyz);
-    return nara_surface_sample_fog(uv, dot(input.relative, axis), range);
+    let depth = -(nara_surface_view.world_to_view_normal * input.relative).z;
+    return nara_surface_sample_fog(uv, depth, range);
+}
+
+// SSR reflectance has a single coverage weight.
+fn nara_surface_fog(input: Varyings) -> vec4f {
+    let result = nara_surface_medium(input);
+    return vec4f(result.scatter, nara_surface_coverage_transmission(result));
 }

@@ -69,7 +69,10 @@ fn cs_main(@builtin(global_invocation_id) cell: vec3u) {
     let ray = fog_ray(fog, froxel_uv(fog, cell.xy));
     let relative = froxel_position(fog, ray, cell.z);
     let height = clamp(relative.y - fog.density.z, 0.0, 1.0e20);
-    let density = fog.density.x * exp(-height * fog.density.y);
+    // The global air layer terminates at the water surface. Local volumes
+    // remain available for underwater emitters and suspended particulates.
+    let air_density = fog.density.x * exp(-height * fog.density.y);
+    let density = select(air_density, 0.0, fog.medium.water.w > 0.0);
     var combined = make_medium(density, fog.albedo_phase.xyz, fog.emissive.xyz, fog.albedo_phase.w);
 
     // Extraction keeps the closest volumes. Evaluate the farthest first so a nearby

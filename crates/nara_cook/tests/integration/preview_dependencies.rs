@@ -918,6 +918,7 @@ fn set_grid(row: &mut SceneEntity, scenes: impl IntoIterator<Item = AssetId>) {
             .map(|(x_coord, scene)| WorldPartitionCellSource {
                 coord: IVec3::new(x_coord, 0, 0),
                 scene,
+                hlod_scene: None,
                 bounds: None,
                 priority: 0,
             })

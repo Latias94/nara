@@ -6,7 +6,8 @@ import package::pbr::mesh_output::{blend_output, clip_lod, outline_color, covera
 @if(PBR_LIT && VIEW_CLOUD_SHADOW) import package::pbr::bindings::cloud_shadow_map;
 @if(PBR_LIT) import package::pbr::reflections::ibl_sampler;
 import package::pbr::vertex::toward_camera;
-@if(CUSTOM_SHADOW_COVERAGE) import package::pbr::vertex::local_direction;
+@if(CUSTOM_SHADOW_COVERAGE || (MATERIAL_HOOKS && PBR_LIT)) import package::pbr::vertex::local_direction;
+@if(MATERIAL_HOOKS && PBR_LIT) import package::pbr::hooks::{ShadowReceiverInput, shadow_receiver_offset};
 @if(CUSTOM_SHADOW_COVERAGE) import package::pbr::relative_space::relative_translation;
 import package::core::math::unit;
 import package::pbr::bindings::{
@@ -43,7 +44,7 @@ import package::pbr::numeric::{hdr_output, surface_ior};
 @if(PBR_FULL) import package::pbr::tier2::{AnisotropicLobe, SubsurfaceLobe, anisotropic_lobe, anisotropic_reflection, direct_tier2, subsurface_lobe, tier2_specular_environment};
 @if(PBR_TRANSMISSION) import package::pbr::transmission::{transmit_scene, transmission_amount};
 @if(PBR_TRANSMISSION && MATERIAL_HOOKS) import package::pbr::transmission::transmission_uv;
-@if(PBR_TRANSMISSION) import package::pbr::surface_view::nara_surface_fog;
+@if(PBR_TRANSMISSION) import package::pbr::surface_view::nara_surface_medium;
 @if(PBR_FULL && !CUSTOM_MATERIAL && !PBR_TRANSMISSION) import package::pbr::transmission::transmission_amount;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
@@ -380,10 +381,30 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
         }
         if needs_shadow {
             let primary = view.counts.z == index + 1u;
+            var receiver = input.relative;
+            var receiver_normal = geometric;
+            var receiver_gradients = g;
+            @if(MATERIAL_HOOKS) if (nara_spec_directional_shadow && primary)
+                || (nara_spec_local_shadows && light.shadow_base != 0u) {
+                let rows = draw.world_from_local_rows;
+                let offset = shadow_receiver_offset(ShadowReceiverInput(
+                    input.relative, n, local_direction(input.draw_surface.x, v), incident.xyz,
+                    raw_uv.xy, raw_uv.zw, g.uv_dx.xy, g.uv_dy.xy,
+                    transpose(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz)),
+                ));
+                receiver += offset;
+                // A reconstructed receiver supplies its own bias. The raster triangle
+                // describes neither its geometric normal nor its light-space slope.
+                if any(offset != vec3f(0.0)) {
+                    receiver_normal = vec3f(0.0);
+                    receiver_gradients.dx = vec3f(0.0);
+                    receiver_gradients.dy = vec3f(0.0);
+                }
+            }
             if nara_spec_directional_shadow && primary {
-                shadow = directional_shadow(input.relative, geometric, incident.xyz, rotation, light.shadow_filter.xyz, g);
+                shadow = directional_shadow(receiver, receiver_normal, incident.xyz, rotation, light.shadow_filter.xyz, receiver_gradients);
             } else if nara_spec_local_shadows && light.shadow_base != 0u {
-                shadow = local_shadow(light, input.relative, geometric, incident.xyz, rotation, g);
+                shadow = local_shadow(light, receiver, receiver_normal, incident.xyz, rotation, receiver_gradients);
             }
             if nara_spec_gi {
                 shadow = min(shadow, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));
@@ -489,11 +510,11 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, surface_index: u32, surface: Surfac
             let uv = transmission_uv(input.position.xy * view.attachment_inverse_size.xy);
             outgoing = evaluate_lighting_hook(input, raw_uv, surface, v, outgoing, uv, opaque_depth, screen);
         }
-        let fog = nara_surface_fog(input);
-        let scatter = fog.rgb * view.fog.near_center.w;
-        var color = mesh_fog(outgoing, input.relative) * fog.a + scatter;
+        let fog = nara_surface_medium(input);
+        let scatter = fog.scatter * view.fog.near_center.w;
+        var color = mesh_fog(outgoing, input.relative) * fog.transmission + scatter;
         if transmitted > 0.0 && metal < 1.0 {
-            let front_scattering = mesh_fog(vec3f(0.0), input.relative) * fog.a + scatter;
+            let front_scattering = mesh_fog(vec3f(0.0), input.relative) * fog.transmission + scatter;
             color += transmit_scene(input, surface_index, g, geometric, n, v, rough, base, f0, front_scattering)
                 * (transmitted * (1.0 - metal) * (1.0 - sheen_strength * sheen_view_albedo) * coat_weight);
         }

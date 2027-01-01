@@ -519,7 +519,7 @@ fn capture_face(
             .world_to_view_normal()
             .to_cols_array_2d()
             .map(|axis| Vec3::from_array(axis).extend(0.0).to_array()),
-        fog_range: [0.0; 4],
+        atmosphere: crate::AtmosphereLut::default(),
         viewport: [0.0, 0.0, side as f32, side as f32],
     };
     let alignment = limits.min_uniform_buffer_offset_alignment as usize;

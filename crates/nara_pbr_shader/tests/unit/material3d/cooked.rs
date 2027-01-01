@@ -311,3 +311,51 @@ fn padding_signed_zero_has_one_pipeline_and_wire_identity() {
         negative.encode_cooked().unwrap()
     );
 }
+
+#[test]
+fn receiver_is_independent_of_coverage_and_replays_without_killing_opaque_or_blend() {
+    let hook = "fn shadow_receiver_offset(input: ShadowReceiverInput) -> vec3f { return input.light_direction * 0.01; }";
+    for tier in [MaterialLayoutTier::FullPbr, MaterialLayoutTier::LeanPbr] {
+        let options = Material3dOptions {
+            tier,
+            ..Default::default()
+        };
+        let shader = compile_material_3d(hook, None, options).unwrap();
+        assert!(shader.hooks().shadow_receiver_offset);
+        assert!(!shader.hooks().shadow_coverage);
+        let bytes = Shader3dAsset::from_compiled(shader)
+            .encode_cooked()
+            .unwrap();
+        let decoded = Shader3dAsset::from_cooked(&bytes).unwrap();
+        for cloud in [false, true] {
+            let source = decoded.compiled().gpu_source(cloud);
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+            for entry in ["fs_opaque", "fs_blend"] {
+                let i = module
+                    .entry_points
+                    .iter()
+                    .position(|e| e.name == entry)
+                    .unwrap();
+                assert!(!info.get_entry_point(i).may_kill);
+            }
+        }
+    }
+    assert!(
+        compile_material_3d(
+            hook,
+            None,
+            Material3dOptions {
+                tier: MaterialLayoutTier::UnlitCustom,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(compile_material_3d(&hook.replace("vec3f", "f32"), None, Default::default()).is_err());
+}

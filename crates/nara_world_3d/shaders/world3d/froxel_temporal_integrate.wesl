@@ -1,4 +1,5 @@
-import package::world3d::froxel_grid::{
+import package::pbr::froxel_lut::nara_surface_extinction;
+import package::world3d::froxel_grid::{directional_source, water_source_texel,
     FogParameters, HALF_FLOAT_MAX, atlas_from_froxel, depth_slice, fog_ray, froxel_position,
     froxel_uv, slice_depth, uv_from_ndc,
 };
@@ -13,7 +14,7 @@ import package::world3d::froxel_grid::{
 fn reproject_scatter(cell: vec3u, relative: vec3f, current: vec4f) -> vec4f {
     let clip = fog.relative_to_prev_clip * vec4f(relative, 1.0);
     let view_depth = dot(vec4f(relative, 1.0), fog.prev_depth_axis);
-    if clip.w <= 0.0 || view_depth < fog.distance.x || view_depth > fog.distance.y {
+    if clip.w <= 0.0 || view_depth < fog.medium.range.x || view_depth > fog.medium.range.y {
         return current;
     }
     let previous_slice = depth_slice(fog, view_depth) + 0.5 - fog.temporal.y;
@@ -63,9 +64,21 @@ fn cs_main(@builtin(global_invocation_id) thread: vec3u) {
     }
     let ray = fog_ray(fog, froxel_uv(fog, thread.xy));
     let path_per_metre = length(ray.per_metre);
+    // Inject the homogeneous medium after temporal rejection. Its equilibrium
+    // radiance E and RGB extinction are constant along this ray. Subtracting
+    // E from the transport equation leaves a signed local source j - sigma*E.
+    var water_source = vec3f(0.0);
+    if fog.medium.water.w > 0.0 {
+        water_source = textureLoad(current_scatter, water_source_texel(fog), 0).rgb;
+    }
+    let source = directional_source(fog, ray.per_metre, water_source);
+    if fog.medium.horizon.w > 0.0 {
+        textureStore(integrated, vec3u(thread.xy, fog.grid.z), source);
+    }
+    let axial_extinction = nara_surface_extinction(fog.medium) * source.a;
     var accumulated = vec3f(0.0);
     var accumulated_depth = 0.0;
-    var start = fog.distance.x;
+    var start = fog.medium.range.x;
     for (var z = 0u; z < fog.grid.z; z += 1u) {
         let cell = vec3u(thread.xy, z);
         var sample = textureLoad(current_scatter, atlas_from_froxel(fog, cell), 0);
@@ -76,16 +89,16 @@ fn cs_main(@builtin(global_invocation_id) thread: vec3u) {
         let end = slice_depth(fog, f32(z + 1u));
         let step = max(end - start, 0.0) * path_per_metre;
         let optical_depth = sample.a * step;
-        let step_transmittance = exp(-optical_depth);
-        // Analytic integral of a constant source over the segment, using its series
-        // near zero to avoid cancellation and to include purely emissive media.
-        var source_weight = step * (1.0 - 0.5 * optical_depth);
-        if optical_depth > 1.0e-3 {
-            source_weight = (1.0 - step_transmittance) / sample.a;
-        }
-        accumulated += exp(-accumulated_depth) * sample.rgb * source_weight;
+        let tau = optical_depth + axial_extinction * max(end - start, 0.0);
+        let weight = select(vec3f(1.0) - 0.5 * tau,
+            (vec3f(1.0) - exp(-tau)) / max(tau, vec3f(1.0e-6)), tau > vec3f(1.0e-3));
+        let incident = exp(-accumulated_depth - axial_extinction * (start - fog.medium.range.x));
+        accumulated += incident * (sample.rgb - sample.a * source.rgb) * weight * step;
         accumulated_depth += optical_depth;
-        textureStore(integrated, cell, min(vec4f(accumulated, accumulated_depth), vec4f(HALF_FLOAT_MAX)));
+        // Filter the residual and its matching local opacity in the same linear space.
+        let opacity = saturate(1.0 - exp(-accumulated_depth));
+        textureStore(integrated, cell, vec4f(clamp(accumulated,
+            vec3f(-HALF_FLOAT_MAX), vec3f(HALF_FLOAT_MAX)), opacity));
         start = end;
     }
 }

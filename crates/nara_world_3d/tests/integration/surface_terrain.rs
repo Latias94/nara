@@ -1109,3 +1109,171 @@ fn shared_border_survives_mixed_ring_resolutions_without_skirts() {
     }
     assert_eq!(scene.render(2).unwrap().1.created_buffer_calls, 0);
 }
+
+mod gpu_native {
+    use super::*;
+    use nara_render_3d::ShadowConfig3d;
+
+    fn sun(scene: &mut Scene, distance: f32) {
+        scene.world.insert_resource(ShadowConfig3d {
+            cascade_resolution: 1024,
+            shadow_distance: distance,
+            ..Default::default()
+        });
+        let mut lights = scene
+            .world
+            .query::<(&mut DirectionalLight, &mut GlobalTransform)>();
+        for (mut light, mut pose) in lights.iter_mut(&mut scene.world) {
+            light.shadows_enabled = true;
+            light.intensity = 4.;
+            *pose = GlobalTransform::from_transform(
+                Transform::default().with_looking_to(Vec3::new(1., -0.5, 0.), Vec3::Y),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn detail_ridge_casts_a_far_shadow_onto_the_vista_ring() {
+        let mut scene = Scene::new(vulkan(), None);
+        sun(&mut scene, 4.);
+        let mut vista =
+            Terrain3d::new(Heightfield3dAsset::flat(65, 65, Vec2::splat(24.), 0.).unwrap());
+        vista.settings.is_vista = true;
+        vista.settings.far_shadow_steps = 64;
+        vista.settings.far_shadow_max_distance = 12.;
+        vista.settings.vista_cutout_rect = Some(nara_render_data_3d::WorldRectXz3d {
+            min_x: -5.,
+            max_x: -1.,
+            min_z: -2.,
+            max_z: 2.,
+        });
+        scene.world.spawn((vista, GlobalTransform::IDENTITY));
+        let mut detail = Terrain3d::new(
+            Heightfield3dAsset::from_fn(33, 33, Vec2::splat(4.), 1., |x, z| {
+                if x.abs() < 0.6 && z.abs() < 1. {
+                    5.
+                } else {
+                    0.
+                }
+            })
+            .unwrap(),
+        );
+        detail.settings.skirt_depth = 0.;
+        let ridge = scene
+            .world
+            .spawn((
+                detail,
+                GlobalTransform::from_transform(Transform::from_xyz(-3., 0., 0.)),
+            ))
+            .id();
+        let shadow = scene.render(1).unwrap().0;
+        scene
+            .world
+            .get_mut::<Terrain3d>(ridge)
+            .unwrap()
+            .settings
+            .cast_shadows = false;
+        let lit = scene.render(2).unwrap().0;
+        for x in [0., 1., 2.] {
+            for z in [0., 0.75, 1.25] {
+                let p = Vec3::new(x, 0., z);
+                let a = scene.pixel(&shadow, p)[1];
+                let b = scene.pixel(&lit, p)[1];
+                if z < 1. {
+                    assert!(a.saturating_add(12) < b, "{p:?}: {a} vs {b}");
+                } else {
+                    assert!(a.abs_diff(b) < 5, "outside ridge at {p:?}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn ridge_beyond_csm_occludes_both_sides_of_the_tile_seam() {
+        let mut scene = Scene::new(vulkan(), None);
+        sun(&mut scene, 4.);
+        let mut tiles = Vec::new();
+        for x in [-5., 5.] {
+            let field = Heightfield3dAsset::from_fn(33, 33, Vec2::splat(10.), 1., |u, _| {
+                if (x + u + 3.).abs() < 1. { 5. } else { 0. }
+            })
+            .unwrap();
+            let mut tile = Terrain3d::new(field);
+            tile.settings.skirt_depth = 0.;
+            tile.settings.far_shadow_steps = 48;
+            tile.settings.far_shadow_max_distance = 12.;
+            tiles.push(
+                scene
+                    .world
+                    .spawn((
+                        tile,
+                        GlobalTransform::from_transform(Transform::from_xyz(x, 0., 0.)),
+                    ))
+                    .id(),
+            );
+        }
+        let shadow = scene.render(1).unwrap().0;
+        for &e in &tiles {
+            scene
+                .world
+                .get_mut::<Terrain3d>(e)
+                .unwrap()
+                .settings
+                .far_shadow_steps = 0;
+        }
+        let lit = scene.render(2).unwrap().0;
+        for x in [-0.6, -0.15, 0.07, 0.2, 0.5, 1.5, 3.] {
+            let p = Vec3::X * x;
+            let a = scene.pixel(&shadow, p);
+            let b = scene.pixel(&lit, p);
+            assert!(
+                a[1].saturating_add(12) < b[1],
+                "x={x} shadow={a:?} reference={b:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn carved_ceiling_reveals_background_and_transmits_cascade_light() {
+        let mut scene = Scene::new(vulkan(), None);
+        sun(&mut scene, 50.);
+        let ceiling = Vec3::Y * 3.;
+        let empty = scene.render(1).unwrap().0;
+        let mut roof = Terrain3d::new(Heightfield3dAsset::flat(5, 5, Vec2::splat(8.), 3.).unwrap());
+        roof.settings.skirt_depth = 0.;
+        let e = scene.world.spawn((roof, GlobalTransform::IDENTITY)).id();
+        let solid = scene.render(2).unwrap().0;
+        let mask = vec![0x60, 0x06];
+        scene.world.get_mut::<Terrain3d>(e).unwrap().settings.holes = mask.clone();
+        let open = scene.render(3).unwrap().0;
+        assert_eq!(scene.pixel(&open, ceiling), scene.pixel(&empty, ceiling));
+        assert_ne!(scene.pixel(&solid, ceiling), scene.pixel(&open, ceiling));
+        let rim = ceiling + Vec3::X * 3.;
+        assert_eq!(scene.pixel(&open, rim), scene.pixel(&solid, rim));
+        let floor = Terrain3d::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(20.), 0.).unwrap());
+        scene.world.spawn((floor, GlobalTransform::IDENTITY));
+        let through = scene.render(4).unwrap().0;
+        // The view ray hits the center of the opening at y=3. The light ray
+        // hits that same opening from the exposed receiver six metres east.
+        let below = scene.pixel(&through, ceiling);
+        assert_ne!(below, scene.pixel(&empty, ceiling));
+        scene
+            .world
+            .get_mut::<Terrain3d>(e)
+            .unwrap()
+            .settings
+            .holes
+            .clear();
+        let blocked = scene.render(5).unwrap().0;
+        let receiver = Vec3::X * 6.;
+        let lit = scene.pixel(&through, receiver);
+        let dark = scene.pixel(&blocked, receiver);
+        assert!(
+            lit[1] > dark[1].saturating_add(12),
+            "open={lit:?} closed={dark:?}"
+        );
+    }
+}

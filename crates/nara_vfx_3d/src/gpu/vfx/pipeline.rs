@@ -185,7 +185,15 @@ impl Pipelines {
                         },
                     )
                 } else {
-                    (entry, if msaa { "fs_vfx_msaa" } else { "fs_vfx" })
+                    (
+                        entry,
+                        match (key.blend, msaa) {
+                            (VfxBlendMode::Additive, true) => "fs_vfx_additive_msaa",
+                            (VfxBlendMode::Additive, false) => "fs_vfx_additive",
+                            (_, true) => "fs_vfx_msaa",
+                            (_, false) => "fs_vfx",
+                        },
+                    )
                 };
                 let lit_layout = if key.lit {
                     Some(
@@ -258,6 +266,7 @@ impl Pipelines {
         device: &wgpu::Device,
         buffer: &wgpu::Buffer,
         depth: &wgpu::TextureView,
+        atmosphere: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         bind_group(
             device,
@@ -266,6 +275,7 @@ impl Pipelines {
             &[
                 buffer_binding(0, buffer, 0, uniform_size()),
                 texture_binding(1, depth),
+                nara_render_3d::view_fog::froxel_lut_entry(21, atmosphere),
             ],
         )
     }
@@ -306,7 +316,7 @@ impl Pipelines {
     }
 }
 
-pub(super) fn view_layout(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 2] {
+pub(super) fn view_layout(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 3] {
     [
         wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -328,6 +338,7 @@ pub(super) fn view_layout(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 2]
             },
             count: None,
         },
+        nara_render_3d::view_fog::froxel_lut_layout(21),
     ]
 }
 
@@ -341,7 +352,7 @@ fn uniform_size() -> Option<wgpu::BufferSize> {
 
 pub(super) fn lit_layout(msaa: bool) -> [wgpu::BindGroupLayoutEntry; 4] {
     let [image, sampler] = image_layout();
-    let [uniform, depth] = view_layout(msaa);
+    let [uniform, depth, _] = view_layout(msaa);
     [
         image,
         sampler,

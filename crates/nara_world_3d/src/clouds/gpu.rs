@@ -50,7 +50,8 @@ impl CloudPipelines {
 }
 
 pub(super) struct CloudGpu {
-    pub(super) pass: VolumePass,
+    pub(super) pass: Option<VolumePass>,
+    shadow_uniform: wgpu::Buffer,
     pub(super) noise: wgpu::TextureView,
     pub(super) weather: wgpu::TextureView,
     pub(super) weather_override: Option<(
@@ -147,9 +148,12 @@ pub(super) fn admit_cloud(
 
 pub(super) fn admit_cloud_pass(
     gpu: &RenderFeature3dPrepare<'_, '_>,
+    shadow_only: bool,
 ) -> Result<(), WgpuRenderError> {
-    for stage in [VolumeStage::Raymarch, VolumeStage::Resolve] {
-        admit_cloud(gpu.gpu_context().into(), Some(stage))?;
+    if !shadow_only {
+        for stage in [VolumeStage::Raymarch, VolumeStage::Resolve] {
+            admit_cloud(gpu.gpu_context().into(), Some(stage))?;
+        }
     }
     nara_render_core::gpu::PipelineTarget::admit_compute(
         gpu.gpu_context(),
@@ -162,7 +166,9 @@ pub(super) fn admit_cloud_pass(
 
 impl CloudGpu {
     pub(super) fn prune_bindings(&mut self, config: Option<VolumetricClouds3d>) {
-        self.pass.prune_bindings(config.is_some());
+        if let Some(pass) = &mut self.pass {
+            pass.prune_bindings(config.is_some());
+        }
         if config.is_none() {
             self.weather_override = None;
         }
@@ -175,7 +181,7 @@ impl CloudGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         shared: &WorldVolumeNoise,
         noise: wgpu::TextureView,
-        pipelines: &mut CloudPipelines,
+        pipelines: Option<&mut CloudPipelines>,
     ) -> Result<Self, WgpuRenderError> {
         let device = gpu.device();
         let weather = gpu
@@ -205,16 +211,23 @@ impl CloudGpu {
             },
         );
         let sampler = repeat_linear_sampler(device, NOISE_LABEL);
-        pipelines.volume(pipeline_cache);
-        let pass = VolumePass::new::<CloudUniform>(
-            gpu,
-            CLOUD_LABEL,
-            pipelines.volume.take().unwrap(),
-            true,
-            (CLOUD_HISTORY, WORKGROUPS),
+        let pass = pipelines.map(|pipelines| {
+            pipelines.volume(pipeline_cache);
+            VolumePass::new::<CloudUniform>(
+                gpu,
+                CLOUD_LABEL,
+                pipelines.volume.take().unwrap(),
+                true,
+                (CLOUD_HISTORY, WORKGROUPS),
+            )
+        });
+        let shadow_uniform = pass.as_ref().map_or_else(
+            || crate::gpu::uniform_buffer::<CloudUniform>(gpu, crate::CLOUD_LIGHT_MASK.name),
+            |pass| pass.uniform().clone(),
         );
         Ok(Self {
             pass,
+            shadow_uniform,
             noise,
             weather,
             weather_override: None,
@@ -243,7 +256,9 @@ impl CloudGpu {
             .transpose()?;
         if next != self.weather_override {
             // VolumePass's shared key covers depth and history. Evict when its weather input changes.
-            self.pass.prune_bindings(false);
+            if let Some(pass) = &mut self.pass {
+                pass.prune_bindings(false);
+            }
             self.shadow_bindings.clear();
             self.weather_override = next;
         }
@@ -298,7 +313,7 @@ impl CloudGpu {
                     label: Some(crate::CLOUD_LIGHT_MASK.name),
                     layout: &shadow.get_bind_group_layout(0),
                     entries: &[
-                        uniform_entry::<CloudUniform>(self.pass.uniform(), 0),
+                        uniform_entry::<CloudUniform>(&self.shadow_uniform, 0),
                         texture_entry(4, &self.noise),
                         sampler_entry(5, &self.sampler),
                         texture_entry(10, image),
@@ -319,7 +334,7 @@ impl CloudGpu {
         copy_uniform(
             gpu,
             crate::CLOUD_LIGHT_MASK.name,
-            self.pass.uniform(),
+            &self.shadow_uniform,
             uniform,
         )?;
         gpu.insert_debug_marker("world.clouds.project_shadow");
