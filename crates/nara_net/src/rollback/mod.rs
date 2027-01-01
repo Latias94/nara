@@ -4,12 +4,7 @@
 //! Register a game's mutable simulation state before starting a session. Drive the host's
 //! input collection and presentation separately from fixed simulation.
 
-#[path = "digest.rs"]
-mod canonical_fields;
-mod digest {
-    pub(super) use super::canonical_fields::{encode_value, entity_order};
-    pub(super) use super::world::push_rotation;
-}
+mod digest;
 pub mod forensics;
 pub use forensics::{
     DesyncForensicsRecorder, DesyncForensicsReport, DigestLeaf, DivergenceStatus,

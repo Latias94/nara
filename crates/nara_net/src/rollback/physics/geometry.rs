@@ -168,3 +168,28 @@ fn failed_passes_do_not_accumulate_orphaned_blobs() {
         assert_eq!(cache.blobs.len(), 1);
     }
 }
+
+#[cfg(all(test, feature = "physics-2d"))]
+#[test]
+fn compact_box_compounds_reuse_cached_checkpoint_bytes() {
+    use nara_core::Vec2;
+    use nara_physics2d::{CompoundBox2d, CompoundCollider2d};
+    let shape = CompoundCollider2d::new([CompoundBox2d {
+        center: Vec2::ZERO,
+        half_extents: Vec2::ONE,
+    }])
+    .unwrap();
+    let mut cache = GeometryCache::default();
+    let mut expected = FixedBytes::new(&|_| None);
+    shape.write(&mut expected);
+    let expected = expected.try_finish().unwrap();
+    for value in [&shape, &shape.clone()] {
+        let mut stream = Stream::new(&|_| None);
+        stream
+            .field(&mut cache, Entity::PLACEHOLDER, value)
+            .unwrap();
+        assert_eq!(stream.finish().unwrap(), expected);
+        cache.finish_pass();
+        assert_eq!(cache.encodes, 1);
+    }
+}

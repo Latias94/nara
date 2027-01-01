@@ -128,8 +128,8 @@ macro_rules! transition {
         });
         #[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
         impl EventWire for $event {
-            fn write_payload(&self, out: &mut Vec<u8>) {
-                matches!(self, Self::$start { .. }).append_to(out);
+            fn write_payload(&self, out: &mut Vec<u8>) -> Result<(), crate::NetError> {
+                matches!(self, Self::$start { .. }).append_to(out)
             }
             fn read_payload(
                 [$a, $b]: [Entity; 2],
@@ -152,8 +152,9 @@ macro_rules! contact {
         fields!($event, a, b, $($field),+);
         #[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
         impl EventWire for $event {
-            fn write_payload(&self, out: &mut Vec<u8>) {
-                $(self.$field.append_to(out);)+
+            fn write_payload(&self, out: &mut Vec<u8>) -> Result<(),crate::NetError> {
+                $(self.$field.append_to(out)?;)+
+                Ok(())
             }
             fn read_payload([a, b]: [Entity; 2], input: &mut crate::schema::Reader<'_>) -> Result<Self, crate::NetError> {
                 Ok(Self {a, b, $($field: PayloadField::read_from(input)?),+})
@@ -454,7 +455,7 @@ mod planar {
         v.velocity().write(o);
         v.movement.write(o);
     });
-    field!(CompoundCollider2d, v, o, v.encode_checkpoint(o), cache_if v.boxes().is_empty(), PartialEq::eq);
+    field!(CompoundCollider2d, v, o, v.encode_checkpoint(o), cache_if !v.boxes().is_empty() || !v.parts().is_empty(), PartialEq::eq);
     field!(TilemapColliderGrid2d, v, o, {
         v.tile_size().write(o);
         o.len_prefix(v.cells().len());
