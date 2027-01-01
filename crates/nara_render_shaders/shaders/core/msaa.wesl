@@ -33,8 +33,8 @@ fn fs_depth(@builtin(position) position: vec4f) -> @builtin(frag_depth) f32 {
     let texel = vec2i(position.xy);
     // Reverse Z: closest covered sample wins when testing a single-sampled overlay.
     var closest = 0.0;
-    for (var sample = 0; sample < i32(textureNumSamples(multisampled_depth)); sample++) {
-        closest = max(closest, textureLoad(multisampled_depth, texel, sample));
+    for (var sample = 0u; sample < textureNumSamples(multisampled_depth); sample += 1u) {
+        closest = max(closest, textureLoad(multisampled_depth, texel, i32(sample)));
     }
     return closest;
 }

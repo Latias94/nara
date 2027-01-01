@@ -175,15 +175,19 @@ impl<T> Task<T> {
 /// Dropping this worker joins the render thread and discards its final reply.
 pub struct PipelinedRenderWorker<T = ()> {
     slot: SingleFlight<Box<Task<T>>, Reply<T>>,
+    // A failed send returns the rejected task immediately. Keep the drained
+    // completion available to the owner until its next flush or shutdown.
+    reclaimed: Option<Box<Reply<T>>>,
 }
 impl<T: Send + 'static> PipelinedRenderWorker<T> {
     pub fn new() -> Result<Self, WgpuRenderError> {
         Ok(Self {
             slot: SingleFlight::new(|task: Box<Task<T>>| task.run())?,
+            reclaimed: None,
         })
     }
     pub fn in_flight_depth(&self) -> u32 {
-        u32::from(self.slot.state == Flight::Pending)
+        u32::from(self.slot.state == Flight::Pending || self.reclaimed.is_some())
     }
     pub fn worker_thread_id(&self) -> ThreadId {
         self.slot
@@ -193,15 +197,23 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
             .thread()
             .id()
     }
-    /// An idle worker holds no renderer. Both resources travel in a single reply.
+    /// A rejected send can leave the previous completion here. Drain it once
+    /// before the worker reports its terminal disconnection.
     pub fn flush_and_sync(
         &mut self,
     ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
+        if let Some(prior) = self.reclaimed.take() {
+            return Ok(Some(prior.unpack()));
+        }
         Ok(self.slot.drain()?.map(Reply::unpack))
     }
     /// Close the queue, join the thread and reclaim its final reply. A worker
     /// panic returns [WgpuRenderError::DeviceUnavailable].
     pub fn shutdown(self) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
+        if let Some(prior) = self.reclaimed {
+            // Dropping the slot joins the disconnected worker.
+            return Ok(Some(prior.unpack()));
+        }
         Ok(self.slot.shutdown()?.map(Reply::unpack))
     }
 
@@ -223,6 +235,7 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
             present: Box::new(present),
         });
         if let Err(task) = self.slot.send(task) {
+            self.reclaimed = prior.map(Box::new);
             return Ok(Some(rejected(
                 task.renderer.unpack(),
                 task.present,
@@ -248,6 +261,8 @@ fn rejected<T>(
     }
 }
 impl PipelinedRenderWorker {
+    /// After a send failure, collect any earlier completion with [Self::flush_and_sync]
+    /// or [Self::shutdown].
     /// Invalid jobs and disconnected submissions return the unexecuted renderer
     /// immediately in a failed completion. Use cancel_extraction on the owner
     /// to roll back a foreign extraction.
@@ -403,6 +418,47 @@ mod tests {
     #[test]
     fn submission_after_panic_returns_the_unexecuted_renderer_and_passes() {
         assert_rejected_renderer(panicking_worker());
+    }
+
+    #[test]
+    fn send_failure_preserves_the_drained_renderer_and_presentation() {
+        for shutdown in [false, true] {
+            let (gpu, world, frame) = fixture();
+            let mut worker = PipelinedRenderWorker::new().unwrap();
+            let mut first = Renderer::new(gpu);
+            let epoch = first.context().epoch();
+            let job = first.extract_pipelined_frame(&world, &frame, &[]).unwrap();
+            assert!(
+                worker
+                    .submit_with_present(first, job, |_, _| 1)
+                    .unwrap()
+                    .is_none()
+            );
+            let (sender, receiver) = mpsc::sync_channel(1);
+            drop(receiver);
+            worker.slot.sender = Some(sender);
+            let (gpu, world, frame) = fixture();
+            let mut second = Renderer::new(gpu);
+            let job = second.extract_pipelined_frame(&world, &frame, &[]).unwrap();
+            let rejected = worker
+                .submit_with_present(second, job, |_, _| 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rejected.presentation, 2);
+            assert!(matches!(
+                rejected.output,
+                Err(WgpuRenderError::DeviceUnavailable)
+            ));
+            let prior = if shutdown {
+                worker.shutdown().unwrap().unwrap()
+            } else {
+                let prior = worker.flush_and_sync().unwrap().unwrap();
+                assert!(worker.flush_and_sync().is_err());
+                prior
+            };
+            assert_eq!(prior.presentation, 1);
+            assert_eq!(prior.renderer.context().epoch(), epoch);
+        }
     }
 
     #[test]

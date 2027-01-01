@@ -10,22 +10,15 @@ use nara_render_data::mesh2d::{MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError};
 const WHITE: [f32; 4] = [1.0; 4];
 
 thread_local! {
-    pub(super) static FAIL_NEXT_RESERVATION: Cell<bool> = const { Cell::new(false) };
-    pub(super) static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct CountingAllocator;
 
-// SAFETY: A thread may opt into a single null allocation result. All other
-// requests, including all deallocations, are forwarded unchanged to System.
+// SAFETY: The test observer only counts allocations on the calling thread and forwards all
+// allocation and deallocation requests unchanged to System.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if FAIL_NEXT_RESERVATION
-            .try_with(|fail| fail.replace(false))
-            .unwrap_or(false)
-        {
-            return std::ptr::null_mut();
-        }
         let _ = DECODE_ALLOCATIONS.try_with(|allocations| {
             if let Some(count) = allocations.get() {
                 allocations.set(Some(count.saturating_add(1)));
@@ -36,7 +29,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: The pointer and layout came from the allocator above.
+        // SAFETY: The pointer and layout came from System above.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -96,10 +89,10 @@ fn cooked_geometry_round_trips_and_rejects_invalid_values() {
 fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_before_allocating() {
     let mesh = Mesh2dAsset::try_rect(Vec2::ONE, WHITE).unwrap();
     let cooked = mesh.encode_cooked().unwrap();
-    let reject = |cooked: &[u8]| {
+    let reject = |bytes: &[u8]| {
         let (result, count) = DECODE_ALLOCATIONS.with(|allocations| {
             allocations.set(Some(0));
-            let result = Mesh2dAsset::from_cooked(cooked);
+            let result = Mesh2dAsset::from_cooked(bytes);
             (result, allocations.take().unwrap())
         });
         assert_eq!(count, 0, "invalid geometry allocated during preflight");

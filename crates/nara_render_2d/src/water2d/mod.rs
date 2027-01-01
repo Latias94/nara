@@ -2,7 +2,6 @@
 //! spawn a `BackBufferCopy2d` before the water in painter order. A bare surface
 //! gets the stock material and an indexed mesh at z = 1. Custom materials and
 //! instance properties are preserved. Dimensions, impulses and heights are local.
-#![forbid(unsafe_code)]
 
 mod simulation;
 pub use simulation::WaterSurface2dState;
@@ -342,16 +341,16 @@ fn publish(
         }
         match material {
             None => {
-                node.try_insert(water_2d(surface.params(state.time())).map_err(BevyError::error)?);
+                node.try_insert(water_2d(surface.params(state.phase())).map_err(BevyError::error)?);
             }
             Some(mut binding) if binding.is_water() => {
                 if surface.is_changed() || binding.is_added() {
-                    *binding = water_2d(surface.params(state.time()))
+                    *binding = water_2d(surface.params(state.phase()))
                         .map_err(BevyError::error)?
                         .with_webgpu_fallback(binding.fallback());
                 } else {
                     binding
-                        .set_f32("phase", state.time())
+                        .set_f32("phase", state.phase())
                         .map_err(BevyError::error)?;
                 }
             }

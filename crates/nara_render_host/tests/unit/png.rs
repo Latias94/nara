@@ -89,3 +89,14 @@ fn readback_png_converts_premultiplied_srgb_to_straight_alpha() {
     unpremultiply_srgb_rgba8(&mut pixels);
     assert_eq!(pixels, [255, 0, 0, 128, 0, 0, 0, 0, 17, 65, 188, 255]);
 }
+
+#[test]
+fn oversized_scanlines_blocks_and_chunks_fail_before_allocation() {
+    for result in [
+        png_buffer(usize::MAX, 1, 1, 0),
+        png_buffer(1, usize::MAX / 5 + 1, 5, 6),
+        png_buffer(usize::MAX - 12, 1, 12, 45),
+    ] {
+        assert!(matches!(result, Err(ReadbackError::ImageTooLarge)));
+    }
+}

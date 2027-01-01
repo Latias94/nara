@@ -43,10 +43,11 @@ impl Resolution {
         if let Some(owner) = self.declaration.take()
             && let Some(previous) = self.applied
             && let Some(size) = previous.canvas
-            && inputs.declarations.last()
-                == Some(&(owner, RenderTarget::Window(previous.window), preset(size)))
+            && let Some(index) = inputs.declarations.iter().rposition(|entry| {
+                *entry == (owner, RenderTarget::Window(previous.window), preset(size))
+            })
         {
-            inputs.declarations.pop();
+            inputs.declarations.remove(index);
         }
     }
     pub(super) fn retire(world: &mut World) {
@@ -372,6 +373,30 @@ mod tests {
                 Duration::from_millis(ms),
             ),
         );
+    }
+    #[test]
+    fn withdraw_preserves_interleaved_producers() {
+        let mut s = active();
+        sample(&mut s, 40);
+        let owner = nara_ecs::Entity::PLACEHOLDER;
+        let canvas = s
+            .apply(WindowId::PRIMARY, Extent2d::new(1920, 1080).unwrap())
+            .unwrap();
+        s.declaration = Some(owner);
+        let other = (
+            owner,
+            RenderTarget::PrimaryWindow,
+            PixelArtPreset2d::default(),
+        );
+        let mut inputs = CameraCanvasInputs {
+            declarations: vec![
+                (owner, RenderTarget::Window(WindowId::PRIMARY), canvas),
+                other,
+            ],
+            failed: false,
+        };
+        s.withdraw(&mut inputs);
+        assert_eq!(inputs.declarations, [other]);
     }
     #[test]
     fn d01_disabled() {

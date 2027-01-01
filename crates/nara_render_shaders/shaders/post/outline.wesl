@@ -1,4 +1,4 @@
-import package::post::sanitize::sanitize_post_color;
+import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 
 fn sobel_taps(p: vec2i, bounds: vec4i, width: i32) -> array<vec2i, 8> {
     let offsets = array(
@@ -17,11 +17,11 @@ fn outline_at(mask: texture_2d<f32>, taps: array<vec2i, 8>, color: vec4f, colore
     var nearest_color = vec4f(0.0);
     for (var index = 0u; index < 8u; index += 1u) {
         let texel = textureLoad(mask, taps[index], 0);
-        // Rank and unpremultiply the same sanitized sample used by the Sobel filter.
-        let sample = sanitize_post_color(vec4f(texel.rgb, select(texel.r, texel.a, colored)), 0.0);
-        coverage[index] = sample.a;
-        if colored && sample.a > nearest_color.a {
-            nearest_color = sample;
+        let safe = sanitize_post_color(texel, 0.0);
+        let opacity = select(saturate(safe.r), safe.a, colored);
+        coverage[index] = opacity;
+        if colored && opacity > nearest_color.a {
+            nearest_color = safe;
         }
     }
     let tl = coverage[0];
@@ -36,7 +36,10 @@ fn outline_at(mask: texture_2d<f32>, taps: array<vec2i, 8>, color: vec4f, colore
     let gy = bl + 2.0 * b + br - tl - 2.0 * t - tr;
     let edge = clamp(length(vec2f(gx, gy)) * 0.25, 0.0, 1.0);
     if colored && nearest_color.a > 0.0 {
-        return sanitize_post_color(vec4f(nearest_color.rgb * (edge / nearest_color.a), edge), 0.0);
+        return vec4f(
+            min(nearest_color.rgb * (edge / nearest_color.a), vec3f(POST_HALF_FLOAT_MAX)),
+            edge,
+        );
     }
     return color * edge;
 }

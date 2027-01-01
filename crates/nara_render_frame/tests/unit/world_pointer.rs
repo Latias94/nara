@@ -522,3 +522,114 @@ fn automatic_canvas_failure_keeps_presented_pointer_until_next_success() {
         .insert_resource(WorldCanvas::new(200, 100).unwrap());
     assert_eq!(fixture.pick(center), None);
 }
+
+#[test]
+fn cleared_camera_is_ineligible_for_camera_and_view_picking() {
+    let mut fixture = PointerFixture::new(None, &[ViewportRect::new(0, 0, 1000, 650).unwrap()]);
+    let base = fixture.frame.views()[0];
+    let top = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: fixture.world.spawn_empty().id(),
+        order: 1,
+        load: ViewLoadOp::Clear(Color::BLACK),
+        ..base
+    };
+    let mut views = ExtractedViews::default();
+    views.push(base);
+    views.push(top);
+    fixture.frame = build_render_frame_packet_with_world_canvas(
+        fixture
+            .frame
+            .source_generation()
+            .runtime_generation()
+            .unwrap(),
+        2,
+        Some(fixture.window.id),
+        [&fixture.window],
+        &views,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    fixture.present(Some(WorldInputMapping2d::identity()));
+    let pointer = fixture.pointer.get(&fixture.world).unwrap();
+    let point = Vec2::splat(100.);
+    assert!(pointer.window_to_world(top.camera_entity, point).is_some());
+    assert_eq!(pointer.window_to_world(base.camera_entity, point), None);
+    assert_eq!(pointer.window_to_world_in_view(base.id, point), None);
+}
+
+#[test]
+fn camera_picking_prefers_the_topmost_overlapping_subview() {
+    let mut fixture = PointerFixture::new(
+        None,
+        &[
+            ViewportRect::new(0, 0, 1000, 650).unwrap(),
+            ViewportRect::new(100, 0, 500, 650).unwrap(),
+        ],
+    );
+    fixture.present(Some(WorldInputMapping2d::identity()));
+    let pointer = fixture.pointer.get(&fixture.world).unwrap();
+    let point = Vec2::splat(100.);
+    let top = pointer
+        .window_to_world_in_view(fixture.id.subview(1), point)
+        .unwrap();
+    assert_ne!(
+        pointer.window_to_world_in_view(fixture.id.subview(0), point),
+        Some(top)
+    );
+    assert_eq!(pointer.window_to_world(fixture.camera, point), Some(top));
+}
+
+#[test]
+fn latest_world_frame_falls_back_after_overlay_clear_and_invalidation() {
+    let mut fixture = PointerFixture::new(None, &[ViewportRect::new(0, 0, 1000, 650).unwrap()]);
+    let mapping = Some(WorldInputMapping2d::identity());
+    fixture.present(mapping);
+    let secondary = Window {
+        id: nara_window::WindowId::new(12),
+        ..fixture.window.clone()
+    };
+    let entity = fixture.world.spawn(secondary.clone()).id();
+    let generation = fixture
+        .frame
+        .source_generation()
+        .runtime_generation()
+        .unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        camera_entity: fixture.world.spawn_empty().id(),
+        id: RenderViewId::try_acquire().unwrap(),
+        target: RenderTarget::Window(secondary.id),
+        ..fixture.frame.views()[0]
+    });
+    let packet = build_render_frame_packet_with_world_canvas(
+        generation,
+        2,
+        Some(secondary.id),
+        [&secondary],
+        &views,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let window = packet.presentation_window().unwrap();
+    let overlay = build_window_overlay_frame_packet(generation, 3, window, None).unwrap();
+    let point = Vec2::splat(100.);
+    for action in 0..3 {
+        publish_presented_world_frame(&mut fixture.world, &packet, mapping);
+        assert_eq!(fixture.pick(point), None);
+        match action {
+            0 => publish_presented_world_frame(&mut fixture.world, &overlay, mapping),
+            1 => super::clear_presented_window_frame(&mut fixture.world, secondary.id),
+            _ => {
+                fixture.world.despawn(entity);
+                fixture
+                    .world
+                    .run_system_once(invalidate_window_presentation)
+                    .unwrap();
+            }
+        }
+        assert!(fixture.pick(point).is_some());
+    }
+}

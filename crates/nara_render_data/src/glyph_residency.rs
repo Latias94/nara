@@ -1,5 +1,4 @@
 //! CPU-side page ownership and submission leases. Page IDs are never recycled.
-#![forbid(unsafe_code)]
 
 use nara_core::MemoryPressureLevel;
 use std::collections::{BTreeMap, BTreeSet};

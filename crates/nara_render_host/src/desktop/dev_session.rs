@@ -19,13 +19,29 @@ struct DesktopOutput {
 
 // Read the native device on its owner thread. The RPC observer only needs the result.
 #[derive(Default)]
-struct SupervisedPresentation {
-    driver: DesktopPresentationDriver,
+pub(super) struct SupervisedPresentation {
+    pub(super) driver: DesktopPresentationDriver,
     output: DesktopOutput,
     device_epoch: Option<u64>,
     primary_surface: Option<(WindowId, u64)>,
 }
 impl SupervisedPresentation {
+    fn device_lost(&self) -> bool {
+        self.driver
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.context().is_lost())
+    }
+
+    fn observe_loss(&self, was_lost: bool, previous_losses: u64) {
+        let lost = was_lost
+            || self.device_lost()
+            || self.driver.transition.history.stats.device_losses != previous_losses;
+        if lost || self.driver.renderer.is_some() {
+            self.output.lost.store(lost, Ordering::Release);
+        }
+    }
+
     fn observe_renderer(
         &mut self,
         epoch: u64,
@@ -64,16 +80,14 @@ impl WinitPresentationDriver for SupervisedPresentation {
         handles: &BackendWindowHandles,
         now: Instant,
     ) -> Result<WinitPresentationProgress, AppRunError> {
-        let lost = self
-            .driver
-            .renderer
-            .as_ref()
-            .is_some_and(|r| r.context().is_lost());
+        let lost = self.device_lost();
+        let losses = self.driver.transition.history.stats.device_losses;
         let result = self.driver.maintain(runtime, handles, now);
+        self.observe_loss(
+            lost || (result.is_err() && self.driver.renderer.is_none()),
+            losses,
+        );
         if let Some(renderer) = &self.driver.renderer {
-            self.output
-                .lost
-                .store(lost || renderer.context().is_lost(), Ordering::Release);
             let world = runtime.world();
             let confirmed = world
                 .get_resource::<nara_window::PrimaryWindowId>()
@@ -91,9 +105,22 @@ impl WinitPresentationDriver for SupervisedPresentation {
                     Some(frame.frame_index),
                 );
             }
-        } else if lost || result.is_err() {
-            self.output.lost.store(true, Ordering::Release);
         }
+        result
+    }
+    fn suspend(
+        &mut self,
+        runtime: &mut RuntimeInstance,
+        handles: &BackendWindowHandles,
+        now: Instant,
+    ) -> Result<(), AppRunError> {
+        let losses = self.driver.transition.history.stats.device_losses;
+        let lost = self.device_lost();
+        let result = self.driver.suspend(runtime, handles, now);
+        self.observe_loss(
+            lost || (result.is_err() && self.driver.renderer.is_none()),
+            losses,
+        );
         result
     }
     fn retire(

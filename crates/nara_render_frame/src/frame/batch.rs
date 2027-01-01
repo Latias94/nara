@@ -495,10 +495,13 @@ impl<'a> RenderFrameBuilder<'a> {
         let mut dependencies = self.dependencies;
         for dependency in &mut dependencies {
             dependency.consumer = dependency.consumer.canonical(self.primary);
-            if !target_indices.contains_key(&dependency.consumer) {
-                return Err(RenderFramePacketError::MissingTarget {
-                    target: dependency.consumer,
-                });
+            for target in [
+                RenderTarget::Image(dependency.producer),
+                dependency.consumer,
+            ] {
+                if !target_indices.contains_key(&target) {
+                    return Err(RenderFramePacketError::MissingTarget { target });
+                }
             }
         }
         let order = order_indexed(
@@ -558,14 +561,14 @@ fn order_indexed<'a>(
     });
     for dependency in declared.chain(dependencies) {
         let dependency = dependency?;
-        let target = RenderTarget::Image(dependency.producer);
-        let &producer = indices
-            .get(&target)
-            .ok_or(RenderFramePacketError::MissingTarget { target })?;
         let Some(&consumer) = indices.get(&dependency.consumer) else {
             // A declared window may be suspended or have no active views.
             continue;
         };
+        let target = RenderTarget::Image(dependency.producer);
+        let &producer = indices
+            .get(&target)
+            .ok_or(RenderFramePacketError::MissingTarget { target })?;
         let RenderFrameTarget::Image(image) = packets[producer].target else {
             unreachable!("a producer always names an image target");
         };

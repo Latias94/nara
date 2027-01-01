@@ -256,15 +256,19 @@ impl MultiMesh2dInstances {
     /// Conservative local bounds for a base quad of the given size, in constant time.
     #[must_use]
     pub fn local_bounds(&self, size: Vec2) -> Option<Aabb2d> {
+        if !size.is_finite() {
+            return None;
+        }
         let bounds = self.bounds?;
         let half = size.abs() * 0.5;
         let extent = bounds.max_x_axis * half.x + bounds.max_y_axis * half.y;
         let grow = (half - Vec2::splat(0.5)).max(Vec2::ZERO);
         let padding = bounds.max_x_axis * grow.x + bounds.max_y_axis * grow.y;
-        Some(Aabb2d {
+        let result = Aabb2d {
             min: (bounds.centers.min - extent).max(bounds.unit.min - padding),
             max: (bounds.centers.max + extent).min(bounds.unit.max + padding),
-        })
+        };
+        (result.min.is_finite() && result.max.is_finite()).then_some(result)
     }
 }
 

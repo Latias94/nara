@@ -2,21 +2,6 @@ use super::*;
 use nara_core::MemoryPressureLevel::{Critical, Elevated, Nominal};
 use nara_render_core::gpu::RenderMemoryPressure;
 use nara_window::{MemoryPressureLevel as Platform, backend::WindowHandleProvider};
-use wgpu::rwh;
-
-// A pointer-free handle for the NOOP backend, which never consults a native display.
-struct NoopWindow(u32);
-impl rwh::HasDisplayHandle for NoopWindow {
-    fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
-        Ok(rwh::DisplayHandle::web())
-    }
-}
-impl rwh::HasWindowHandle for NoopWindow {
-    fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
-        // SAFETY: this handle only carries the ID held by the provider for this borrow.
-        Ok(unsafe { rwh::WindowHandle::borrow_raw(rwh::WebWindowHandle::new(self.0).into()) })
-    }
-}
 
 #[test]
 fn noop_suspension_drops_the_entire_cohort_and_recovers_the_device_and_pressure_floor() {
@@ -31,12 +16,9 @@ fn noop_suspension_drops_the_entire_cohort_and_recovers_the_device_and_pressure_
     let now = Instant::now();
     let ids = [WindowId::PRIMARY, WindowId::new(42)];
     let instance = noop_instance();
-    for (i, id) in ids.into_iter().enumerate() {
+    for id in ids {
         handles
-            .insert(
-                id,
-                WindowHandleProvider::new(Arc::new(NoopWindow(i as u32 + 1))),
-            )
+            .insert(id, WindowHandleProvider::new(Arc::new(FakeNative)))
             .unwrap();
     }
     runtime
@@ -65,7 +47,7 @@ fn noop_suspension_drops_the_entire_cohort_and_recovers_the_device_and_pressure_
     for cycle in 0..3 {
         let machine = runtime.world().resource::<Lifecycle>();
         for id in ids {
-            let surface = DesktopSurface::new(&instance, &handles, id).unwrap();
+            let surface = DesktopSurface::probe(&handles, id);
             let stamp = handles.surface_lifecycle(id).unwrap().stamp;
             assert!(surface.generation() > previous);
             assert_eq!(
@@ -244,16 +226,15 @@ fn worker_fixture(case: WorkerCase) -> WorkerFixture {
     handles
         .insert_with_resolution(
             window.id,
-            WindowHandleProvider::new(Arc::new(NoopWindow(1))),
+            WindowHandleProvider::new(Arc::new(FakeNative)),
             window.resolution,
         )
         .unwrap();
-    let surface = DesktopSurface::new(&instance, &handles, window.id).unwrap();
+    let surface = DesktopSurface::probe(&handles, window.id);
     let stamp = handles.surface_lifecycle(window.id).unwrap().stamp;
     let held = Arc::new(());
     let probe = Arc::downgrade(&held);
-    // NOOP never yields swapchain textures. Use its real surface and render
-    // attachment with a discard-only probe in the production reply.
+    // Keep the real window lease and a NOOP attachment in the production reply.
     let drawable = drawable::Drawable::probe(surface, renderer.context(), view.clone(), held);
     runtime
         .apply_command(|world: &mut World| {
@@ -480,4 +461,164 @@ fn retirement_preserves_the_final_worker_error_across_busy_gpu_polls() {
     assert!(driver.renderer.is_none());
     handles.verify_suspended().unwrap();
     assert!(driver.retire(&mut runtime, handles, &[], now).unwrap());
+}
+
+#[cfg(all(
+    feature = "dev-runtime",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+#[test]
+fn supervised_suspend_reclaims_drawables_blocks_slots_and_retires_loss() {
+    let WorkerFixture {
+        mut runtime,
+        authority,
+        driver,
+        gpu,
+        probe,
+        worker_alive,
+    } = worker_fixture(WorkerCase::Healthy);
+    let mut presentation = dev_session::SupervisedPresentation::default();
+    presentation.driver = driver;
+    let machine = runtime.world().resource::<Lifecycle>();
+    let epoch = gpu.epoch().nonzero();
+    machine.record(Event::DeviceAvailable { epoch }).unwrap();
+    machine.record(Event::DeviceLost { epoch }).unwrap();
+    runtime.suspend_simulation().unwrap();
+    presentation
+        .suspend(&mut runtime, authority.handles(), Instant::now())
+        .unwrap();
+    authority.handles().verify_suspended().unwrap();
+    assert!(probe.upgrade().is_none() && worker_alive.upgrade().is_none());
+    let driver = &presentation.driver;
+    assert!(driver.worker.is_none() && driver.pending.is_none());
+    let slot = &driver.surfaces[&WindowId::PRIMARY];
+    assert!(slot.blocked && slot.surface.is_none() && slot.retry.is_none());
+    assert!(driver.renderer.is_none());
+    assert_eq!(
+        runtime.world().resource::<Lifecycle>().gpu().phase,
+        Phase::Backoff
+    );
+}
+
+#[test]
+fn suspend_with_inflight_worker_synchronous_device_loss_recovers_cleanly() {
+    use nara_render_core::gpu::{RenderPass, RenderPassContext};
+    struct LoseDevice;
+    impl RenderPass for LoseDevice {
+        fn pipelined_transfer(
+            &self,
+        ) -> Option<nara_render_core::gpu::post_process::RenderPassTransfer> {
+            Some(|pass| {
+                let pass: Box<dyn std::any::Any> = pass;
+                pass.downcast::<Self>().expect("registered pass type")
+            })
+        }
+
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Err(WgpuRenderError::DeviceLost)
+        }
+    }
+
+    let mut runtime = desktop_runtime(None, false);
+    let mut authority = nara_window::backend::NativeSurfaceAuthority::default();
+    let handles = authority.handles().clone();
+    let shared = handles.clone();
+    runtime
+        .apply_command(move |world: &mut World| world.insert_resource(shared))
+        .unwrap();
+    let instance = noop_instance();
+    let mut renderer = Renderer::new(GpuContext::request(instance, None).unwrap());
+    renderer
+        .passes_mut()
+        .register_overlay(nara_render_core::graph::PassId("loss"), LoseDevice)
+        .unwrap();
+    let window = Window::new("worker-loss", WindowResolution::new(16, 16));
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        nara_render_core::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_window(&window, true);
+    let frame = builder.build().unwrap();
+    let target = frame
+        .packet(RenderTarget::Window(window.id))
+        .unwrap()
+        .target();
+    let view = test_attachment(&renderer);
+    handles
+        .insert_with_resolution(
+            window.id,
+            WindowHandleProvider::new(Arc::new(FakeNative)),
+            window.resolution,
+        )
+        .unwrap();
+    let surface = DesktopSurface::probe(&handles, window.id);
+    let stamp = handles.surface_lifecycle(window.id).unwrap().stamp;
+    let held = Arc::new(());
+    let probe = Arc::downgrade(&held);
+    let drawable = drawable::Drawable::probe(surface, renderer.context(), view.clone(), held);
+    runtime
+        .apply_command(|world: &mut World| {
+            world.insert_resource(nara_render_settings::RenderThreadingConfig::new(
+                nara_render_settings::RenderThreadingMode::Pipelined,
+            ));
+        })
+        .unwrap();
+    let job = renderer
+        .extract_pipelined_frame(runtime.world(), &frame, &[(window.id, attachment(&view))])
+        .unwrap();
+    let gpu = renderer.context().clone();
+    assert!(!gpu.is_lost());
+    let machine = runtime.world().resource::<Lifecycle>();
+    machine
+        .record(Event::DeviceAvailable {
+            epoch: gpu.epoch().nonzero(),
+        })
+        .unwrap();
+    let (finished, ready) = std::sync::mpsc::channel();
+    let mut worker = crate::pipelined::PipelinedRenderWorker::new().unwrap();
+    assert!(
+        worker
+            .submit_with_present(renderer, job, move |_, _| {
+                finished.send(()).unwrap();
+                vec![(window.id, target.extent(), drawable)]
+            })
+            .unwrap()
+            .is_none()
+    );
+    let mut driver = DesktopPresentationDriver {
+        worker: Some(worker),
+        pending: Some(DrawState {
+            frame,
+            index: 1,
+            eligible: [(window.id, stamp)].into(),
+            images: Default::default(),
+            image_packets: Default::default(),
+            configured: vec![],
+            invalidated: vec![],
+            detached: vec![],
+            busy: vec![],
+            acquire_called: true,
+            present_wait_ns: 0,
+        }),
+        ..Default::default()
+    };
+    driver.transition.track(&gpu);
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    authority.suspend_surfaces(runtime.world().get_resource());
+    runtime.suspend_simulation().unwrap();
+
+    // Suspend must recover from in-flight synchronous DeviceLost instead of failing the app.
+    driver
+        .suspend(&mut runtime, &handles, Instant::now())
+        .unwrap();
+    assert!(probe.upgrade().is_none());
+    handles.verify_suspended().unwrap();
+    assert!(driver.worker.is_none() && driver.pending.is_none());
+    assert!(driver.renderer.is_none());
+    assert_eq!(
+        runtime.world().resource::<Lifecycle>().gpu().phase,
+        Phase::Backoff
+    );
 }

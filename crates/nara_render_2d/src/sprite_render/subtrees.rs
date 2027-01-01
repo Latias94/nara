@@ -161,7 +161,7 @@ type MultiMeshes<'w, 's> = Query<
     ),
 >;
 type SubtreeEffects<'w, 's> =
-    crate::inclusive_query::InclusiveQuery<'w, 's, Has<CanvasGroup2d>, super::scene::CanvasEffects>;
+    nara_ecs::InclusiveQuery<'w, 's, Has<CanvasGroup2d>, super::scene::CanvasEffects>;
 
 #[derive(SystemParam)]
 pub(crate) struct SubtreeAssets<'w> {

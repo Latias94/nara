@@ -1,11 +1,4 @@
 use crate::RenderLayers;
-#[cfg(any(
-    feature = "authoring",
-    feature = "cooked",
-    feature = "runtime",
-    feature = "serde"
-))]
-use nara_asset::NpakEntryKind;
 use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
@@ -13,13 +6,6 @@ use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
     SchemaValue,
 };
-#[cfg(any(
-    feature = "authoring",
-    feature = "cooked",
-    feature = "runtime",
-    feature = "serde"
-))]
-use nara_scene::components::{SceneAssetLinkVisitor, SceneAssetLinks};
 use nara_scene::spatial::{GlobalTransform, Transform};
 
 /// Keeps an entity's draw colors independent of 2D illumination.
@@ -714,54 +700,6 @@ impl Default for LightSurface2d {
             specular_roughness_map: None,
             mask_map: None,
         }
-    }
-}
-
-#[cfg(any(
-    feature = "authoring",
-    feature = "cooked",
-    feature = "runtime",
-    feature = "serde"
-))]
-fn visit_lighting_images<'a>(
-    slots: impl IntoIterator<Item = (&'static str, &'a Option<AssetSlot<ImageAsset>>)>,
-    visit: &mut SceneAssetLinkVisitor<'_>,
-) {
-    for (field, slot) in slots {
-        if let Some(product) = slot.as_ref().and_then(AssetSlot::product_ref) {
-            visit(field, product, NpakEntryKind::Image);
-        }
-    }
-}
-
-#[cfg(any(
-    feature = "authoring",
-    feature = "cooked",
-    feature = "runtime",
-    feature = "serde"
-))]
-impl SceneAssetLinks for LocalLightOptics2d {
-    fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
-        visit_lighting_images([("cookie", &self.cookie)], visit);
-    }
-}
-
-#[cfg(any(
-    feature = "authoring",
-    feature = "cooked",
-    feature = "runtime",
-    feature = "serde"
-))]
-impl SceneAssetLinks for LightSurface2d {
-    fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
-        visit_lighting_images(
-            [
-                ("normal_map", &self.normal_map),
-                ("specular_roughness_map", &self.specular_roughness_map),
-                ("mask_map", &self.mask_map),
-            ],
-            visit,
-        );
     }
 }
 

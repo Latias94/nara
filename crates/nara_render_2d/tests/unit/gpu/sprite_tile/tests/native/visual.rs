@@ -221,8 +221,10 @@ fn native_particle_captures_release_buffers_and_isolate_late_submissions() {
         ))
         .id();
     let mut runtime = RuntimeInstance::start(app).unwrap();
-    ParticleDevice::default().verify_capture_retirement(&mut runtime, gpu, entity);
+    let mut device = ParticleDevice::default();
+    device.verify_capture_retirement(&mut runtime, gpu, entity);
     harness.renderer.check_errors().unwrap();
+    device.verify_burst_during_device_loss(&mut runtime, entity);
     runtime.finish().unwrap();
 }
 

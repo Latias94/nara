@@ -1,5 +1,4 @@
 //! Encoder-scoped glyph leases. Dropping an unsubmitted encoder cancels the lease.
-#![forbid(unsafe_code)]
 use crate::sprite_render::GlyphFrame;
 use nara_render_core::gpu::RenderPassContext;
 use nara_render_data::{GlyphResidencyCache, GlyphSubmissionId};
