@@ -53,6 +53,28 @@ impl SceneAssetLinks for MultiMesh3d {
         }
     }
 }
+impl SceneAssetLinks for crate::BiomeScatter3d {
+    fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
+        for rule in &self.species {
+            for (name, product, kind) in [
+                ("species.mesh", rule.mesh, Mesh),
+                ("species.lod1", rule.lod1, Mesh),
+                ("species.lod2", rule.lod2, Mesh),
+                ("species.material", rule.material, NpakEntryKind::Material3d),
+                ("species.impostor", rule.impostor, Mesh),
+                (
+                    "species.impostor_material",
+                    rule.impostor_material,
+                    NpakEntryKind::Material3d,
+                ),
+            ] {
+                if let Some(product) = product {
+                    visit(name, product, kind);
+                }
+            }
+        }
+    }
+}
 impl SceneAssetLinks for Terrain3dSource {
     fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
         if let Some(field) = self.heightfield {

@@ -1,5 +1,7 @@
 //! Shared world authoring data and CPU surface evaluation.
 
+pub mod biome_scatter;
+pub use biome_scatter::*;
 mod interactors;
 mod ocean;
 mod surface_eval;
