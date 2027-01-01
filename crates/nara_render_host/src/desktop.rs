@@ -242,6 +242,7 @@ impl Plugin for DesktopPresentationPlugin {
         use nara_render_core::{CameraCanvasInputs, CameraCanvasSet};
         app.init_resource::<CameraCanvasInputs>()?
             .init_resource::<feedback::Resolution>()?
+            .init_resource::<nara_render_core::gpu::HostResolution>()?
             .init_resource::<nara_render_settings::FramePacingConfig>()?
             .add_systems(
                 nara_app::CoreStage::Extract,
@@ -380,12 +381,20 @@ impl<T: Clone> FirstFrame<T> {
 /// A retry can submit only the targets which were busy on the previous draw.
 #[derive(Default)]
 struct TargetPublication {
+    pending: Vec<PublicationGroup>,
+    receipts: HashMap<RenderTarget, (GpuSubmission, RenderFramePacket)>,
     epoch: Option<nara_render_core::gpu::GpuEpoch>,
     generation: Option<(nara_render_core::RenderFrameSourceGeneration, u64, u64)>,
     submitted: HashSet<RenderTarget>,
 }
+struct PublicationGroup {
+    snapshot: RenderFramePacket,
+    receipts: Vec<(GpuSubmission, RenderFramePacket)>,
+}
 impl TargetPublication {
     fn revoke(&mut self) {
+        self.pending.clear();
+        self.receipts.clear();
         self.epoch = None;
         self.generation = None;
         self.submitted.clear();
@@ -394,29 +403,89 @@ impl TargetPublication {
     fn observe(
         &mut self,
         world: &mut World,
-        epoch: nara_render_core::gpu::GpuEpoch,
+        report: &nara_render_core::gpu::RenderReport,
         packets: &[nara_render_core::RenderFramePacket],
         successes: impl IntoIterator<Item = RenderTarget>,
     ) {
+        let successes: Vec<_> = successes.into_iter().collect();
+        let complete = self.track(
+            report.ticket.ticket().epoch,
+            packets,
+            successes.iter().copied(),
+        );
+        for p in packets {
+            let target = p.target().logical_id();
+            if successes.contains(&target)
+                && let Some(recorded) = report.recorded_packet(p.target())
+            {
+                self.receipts
+                    .insert(target, (report.ticket.clone(), recorded.clone()));
+            }
+        }
+        if complete
+            && !packets.is_empty()
+            && packets
+                .iter()
+                .all(|p| self.receipts.contains_key(&p.target().logical_id()))
+        {
+            self.pending.push(PublicationGroup {
+                snapshot: packets[0].clone(),
+                receipts: packets
+                    .iter()
+                    .map(|p| self.receipts[&p.target().logical_id()].clone())
+                    .collect(),
+            });
+            self.receipts.clear();
+            self.submitted.clear();
+            self.settle(world);
+        }
+    }
+    fn track(
+        &mut self,
+        epoch: nara_render_core::gpu::GpuEpoch,
+        packets: &[RenderFramePacket],
+        successes: impl IntoIterator<Item = RenderTarget>,
+    ) -> bool {
         if self.epoch != Some(epoch) {
             self.revoke();
             self.epoch = Some(epoch);
         }
-        let Some(first) = packets.first() else { return };
+        let Some(first) = packets.first() else {
+            return false;
+        };
         let generation = (
             first.source_generation(),
             first.frame_index(),
             first.override_generation(),
         );
         if self.generation != Some(generation) {
+            self.receipts.clear();
             self.generation = Some(generation);
             self.submitted.clear();
         }
         self.submitted.extend(successes);
-        let complete = packets
+        packets
             .iter()
-            .all(|packet| self.submitted.contains(&packet.target().logical_id()));
-        first.finish_submission(world, complete);
+            .all(|packet| self.submitted.contains(&packet.target().logical_id()))
+    }
+    fn settle(&mut self, world: &mut World) {
+        self.pending.retain(|group| {
+            let failed = group.receipts.iter().any(|(ticket, p)| {
+                matches!(
+                    ticket.status(),
+                    GpuWorkStatus::Cancelled | GpuWorkStatus::Failed
+                ) || p.history_outcome() == Some(false)
+            });
+            if !failed
+                && group.receipts.iter().any(|(ticket, p)| {
+                    ticket.status() == GpuWorkStatus::Pending || p.history_outcome().is_none()
+                })
+            {
+                return true;
+            }
+            group.snapshot.finish_submission(world, !failed);
+            false
+        });
     }
 }
 

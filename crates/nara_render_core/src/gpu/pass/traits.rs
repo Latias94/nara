@@ -19,6 +19,10 @@ pub const MIN_GLYPH_ATLAS_BYTES: u64 = 4 * 4 * 4 * 4;
 
 /// Records GPU commands into the renderer's current frame encoder.
 pub trait RenderPass: Any {
+    /// Draw into a transparent premultiplied layer and merge its coverage into the mask without replay. The overlay reserves scratch slot zero.
+    fn reactive_alpha_layer(&self) -> bool {
+        false
+    }
     /// Opt into the last R-grid mask attachment before reconstruction.
     fn writes_reactive_mask(&self, _plan: &crate::gpu::ResolvedViewPlan) -> bool {
         false

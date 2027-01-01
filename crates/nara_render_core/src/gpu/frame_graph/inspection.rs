@@ -150,6 +150,12 @@ impl FrameGraph {
         id
     }
 
+    pub(super) fn import_write_once(&mut self, name: &'static str) -> ResourceId {
+        let id = self.graph.import_write_once(name);
+        self.names.insert(id, (id, name));
+        id
+    }
+
     pub(super) fn import_read_only(&mut self, name: &'static str) -> ResourceId {
         let id = self.graph.import_read_only(name);
         self.names.insert(id, (id, name));

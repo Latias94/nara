@@ -1,7 +1,7 @@
 mod context;
 mod fields;
 mod registry;
-mod resources;
+pub(in crate::gpu) mod resources;
 mod traits;
 mod view_frame_context_3d;
 mod view_history;

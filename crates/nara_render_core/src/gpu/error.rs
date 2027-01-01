@@ -1,5 +1,24 @@
+#[cfg(not(target_family = "wasm"))]
+impl From<super::external_upscaler::ExternalUpscalerError> for WgpuRenderError {
+    fn from(error: super::external_upscaler::ExternalUpscalerError) -> Self {
+        match error {
+            super::external_upscaler::ExternalUpscalerError::DeviceLost => Self::DeviceLost,
+            other => Self::External(other),
+        }
+    }
+}
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum WgpuRenderError {
+    #[cfg(not(target_family = "wasm"))]
+    #[error(transparent)]
+    External(super::external_upscaler::ExternalUpscalerError),
+    #[error("view {view:?} cannot satisfy {reason:?}")]
+    Admission {
+        view: crate::RenderViewId,
+        reason: super::FallbackReason,
+    },
+    #[error("duplicate render view {0:?} in submission")]
+    DuplicateView(crate::RenderViewId),
     #[error("WGPU device was lost")]
     DeviceLost,
     #[error("pipeline {label} exceeds the device contract: {violation:?}")]

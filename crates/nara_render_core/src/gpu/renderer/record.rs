@@ -197,7 +197,9 @@ impl Renderer {
         let target = target
             .or_else(|| output.as_ref().and_then(|(_, output)| output.target()))
             .ok_or(WgpuRenderError::DeviceLost)?;
-        let bindings = GraphBindings::new(plan, &slots, target, submission);
+        let histories =
+            plan.persistent_bindings(&mut self.resources, &self.context, recording.work)?;
+        let bindings = GraphBindings::new(&histories, plan, &slots, target, submission);
         let scene_target = bindings.scene_target()?;
         let mut packet = frame.packet.clone();
         if !packet.image_inputs().is_empty() {
@@ -261,7 +263,9 @@ impl Renderer {
                         {
                             self.canvas.clear_viewport(
                                 context,
-                                view.viewport,
+                                frame
+                                    .view_plan(view.id)
+                                    .map_or(view.viewport, |p| p.resolution.render_rect),
                                 clear,
                                 !compiled.reads.is_empty(),
                             )?;
@@ -335,12 +339,30 @@ impl Renderer {
                                 "view transaction registration changed",
                             ));
                         }
+                        context.set_node(pass.write(0)?.target, Some(views[view]), None, None);
                         let binding = bindings.reconstruct(index, identity, admitted)?;
+                        #[cfg(not(target_family = "wasm"))]
+                        if matches!(
+                            admitted.reconstruction,
+                            crate::gpu::ReconstructionMode::External(_)
+                        ) && !frame.explicit_plans.contains(&view_id)
+                        {
+                            self.passes.encode_native(
+                                context.encoder,
+                                binding,
+                                packet
+                                    .virtual_time()
+                                    .map_or(0., |t| t.delta_seconds().max(0.)),
+                            )?;
+                            context.mark_scene_color_dejittered();
+                            return Ok(());
+                        }
                         self.passes.record_reconstruction(
                             context.device,
                             context.encoder,
                             binding,
                         )?;
+                        context.mark_scene_color_dejittered();
                     }
                     FrameNode::ViewOverlay {
                         mask,
@@ -377,6 +399,7 @@ impl Renderer {
                             step,
                             pass,
                             view.map(|index| frame.camera_post_process(index)),
+                            frame.fusion.get(&i),
                         )?;
                     }
                     FrameNode::Effect {
@@ -384,10 +407,21 @@ impl Renderer {
                         invocation,
                         view,
                     } => {
-                        context.set_effect_target(
-                            pass.write(0)?.target,
-                            view.map(|index| views[index]),
+                        let render_domain = self.passes.post_processes().nth(index).is_some_and(
+                            |(_, _, stage, _, pass)| {
+                                stage == crate::gpu::PostProcessStage::BeforeTransparent
+                                    || pass.render_domain()
+                                        == Some(crate::gpu::RenderDomain::Render)
+                            },
                         );
+                        let active = view.map(|index| {
+                            let mut v = views[index];
+                            if render_domain && let Some(plan) = frame.view_plan(v.id) {
+                                v.viewport = plan.resolution.render_rect;
+                            }
+                            v
+                        });
+                        context.set_effect_target(pass.write(0)?.target, active);
                         let effect = self.passes.effect_mut(index);
                         inputs.prepare_effect(
                             effect,

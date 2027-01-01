@@ -16,9 +16,11 @@ use super::{
 const SEED_CACHE_SIZE: usize = 4;
 
 pub struct DepthPyramid {
+    resident: super::ResidentBytes,
     pub extent: Extent2d,
     pub view: wgpu::TextureView,
     first_level: wgpu::TextureView,
+    active: wgpu::Buffer,
     seeds: Vec<SeedBinding>,
     seed_creations: u64,
     levels: Vec<Reduction>,
@@ -32,6 +34,7 @@ struct SeedBinding {
 }
 
 struct Reduction {
+    active: wgpu::Buffer,
     group: wgpu::BindGroup,
     extent: Extent2d,
 }
@@ -76,17 +79,33 @@ impl DepthPyramid {
         };
         let first_level = mip(0);
         let mut source = first_level.clone();
+        let device = context.device;
+        let mut bounds = || {
+            context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_hiz_bounds"),
+                size: 8,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            })
+        };
+        let active = bounds();
         let reductions = (1..levels)
             .map(|level| {
                 let output = mip(level);
+                let active = bounds();
                 let group = bind_group(
-                    context.device,
+                    device,
                     "nara_3d_hiz_reduce",
                     &pipelines.reduce_layout,
-                    &[texture_binding(2, &source), texture_binding(3, &output)],
+                    &[
+                        texture_binding(2, &source),
+                        texture_binding(3, &output),
+                        binding(5, active.as_entire_binding()),
+                    ],
                 );
                 source = output;
                 Reduction {
+                    active,
                     group,
                     extent: Extent2d {
                         width: (extent.width >> level).max(1),
@@ -95,10 +114,20 @@ impl DepthPyramid {
                 }
             })
             .collect();
+        let bytes = (0..levels)
+            .map(|level| {
+                u64::from((extent.width >> level).max(1))
+                    * u64::from((extent.height >> level).max(1))
+                    * 4
+                    + 8
+            })
+            .sum();
         Self {
+            resident: context.gpu_context().callbacks().track_residency(bytes),
             extent,
             view: texture.create_view(&Default::default()),
             first_level,
+            active,
             seeds: Vec::new(),
             seed_creations: 0,
             levels: reductions,
@@ -122,6 +151,7 @@ impl DepthPyramid {
         multisampled: bool,
         params: &wgpu::Buffer,
     ) {
+        context.retain_for_submission(self.resident.clone());
         let msaa = multisampled;
         let seed = &pipelines.seed[usize::from(msaa)];
         self.prune_seeds();
@@ -144,6 +174,7 @@ impl DepthPyramid {
                     texture_binding(u32::from(msaa), depth),
                     texture_binding(3, &self.first_level),
                     binding(4, params.as_entire_binding()),
+                    binding(5, self.active.as_entire_binding()),
                 ],
             );
             SeedBinding {
@@ -155,21 +186,34 @@ impl DepthPyramid {
         };
         self.seeds.push(entry);
         let group = &self.seeds.last().expect("seed binding inserted").group;
+        let mut active = context
+            .resolved_view_plan()
+            .map_or(self.extent, |p| p.resolution.render_rect.extent());
+        active.width = active.width.min(self.extent.width);
+        active.height = active.height.min(self.extent.height);
+        context.write_buffer(
+            &self.active,
+            0,
+            bytemuck::bytes_of(&[active.width, active.height]),
+        );
         let device = context.device;
-        let mut record = |pipeline, group, extent: Extent2d, workgroup| {
-            let groups = dispatch::dispatch_workgroups_2d([extent.width, extent.height], workgroup);
-            dispatch_compute(
-                context,
-                Some("nara_3d_hiz_compute"),
-                pipeline,
-                group,
-                groups,
-            );
-        };
+        let record =
+            |context: &mut RenderPassContext, pipeline, group, extent: Extent2d, workgroup| {
+                let groups =
+                    dispatch::dispatch_workgroups_2d([extent.width, extent.height], workgroup);
+                dispatch_compute(
+                    context,
+                    Some("nara_3d_hiz_compute"),
+                    pipeline,
+                    group,
+                    groups,
+                );
+            };
         record(
+            context,
             pipelines.pipeline(device, usize::from(msaa)),
             group,
-            self.extent,
+            active,
             if msaa {
                 DEPTH_PYRAMID_SEED_MSAA_WORKGROUP_SIZE
             } else {
@@ -177,16 +221,35 @@ impl DepthPyramid {
             },
         );
         for level in &self.levels {
+            if active.width == 1 && active.height == 1 {
+                break;
+            }
+            context.write_buffer(
+                &level.active,
+                0,
+                bytemuck::bytes_of(&[active.width, active.height]),
+            );
+            active = next_level(active);
+            debug_assert!(
+                active.width <= level.extent.width && active.height <= level.extent.height
+            );
             record(
+                context,
                 pipelines.pipeline(device, 2),
                 &level.group,
-                level.extent,
+                active,
                 DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,
             );
         }
     }
 }
 
+fn next_level(size: Extent2d) -> Extent2d {
+    Extent2d {
+        width: (size.width / 2).max(1),
+        height: (size.height / 2).max(1),
+    }
+}
 struct Seed {
     layout: wgpu::BindGroupLayout,
 }
@@ -215,12 +278,23 @@ impl HizPipelines {
             },
             count: None,
         };
+        let bounds = wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(8),
+            },
+            count: None,
+        };
         let seed = [false, true].map(|msaa| {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("nara_3d_hiz_seed"),
                 entries: &[
                     sampled_texture_layout(u32::from(msaa), wgpu::TextureSampleType::Depth, msaa),
                     output,
+                    bounds,
                     wgpu::BindGroupLayoutEntry {
                         binding: 4,
                         visibility: wgpu::ShaderStages::COMPUTE,
@@ -244,6 +318,7 @@ impl HizPipelines {
                     false,
                 ),
                 output,
+                bounds,
             ],
         });
         Self {
@@ -271,5 +346,31 @@ impl HizPipelines {
         let hit = self.variants[index].get().is_some();
         self.pipeline(device, index);
         hit
+    }
+}
+
+#[test]
+fn e07_reverse_z_odd_tail_reaches_last_mip() {
+    for (w, h) in [(1, 1), (5, 7), (13, 9), (1, 9), (17, 1)] {
+        for farthest in [w - 1, (h - 1) * w, w * h - 1] {
+            let mut size = Extent2d::new(w, h).unwrap();
+            let mut source = vec![1f32; (w * h) as usize];
+            source[farthest as usize] = 0.;
+            while size.width > 1 || size.height > 1 {
+                let next = next_level(size);
+                let mut output = vec![1f32; (next.width * next.height) as usize];
+                for y in 0..size.height {
+                    for x in 0..size.width {
+                        let dest = ((y / 2).min(next.height - 1) * next.width
+                            + (x / 2).min(next.width - 1))
+                            as usize;
+                        output[dest] = output[dest].min(source[(y * size.width + x) as usize]);
+                    }
+                }
+                size = next;
+                source = output;
+            }
+            assert_eq!(source, [0.]);
+        }
     }
 }

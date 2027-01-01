@@ -7,6 +7,7 @@ pub use super::readback::FrameReadback;
 pub use super::renderer::ThreadPasses;
 pub use super::renderer::{ExtractedPipelinedFrame, MaybeSend};
 pub(super) mod bloom;
+mod graded;
 pub(super) mod pipeline;
 use nara_render_settings::scene_effects;
 
@@ -406,6 +407,11 @@ pub trait PostProcessPass: Any {
 
 #[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostProcessStep {
+    Graded {
+        bloom: Option<BloomMode>,
+        finish: bool,
+    },
+    Finish,
     Bloom(BloomStep),
     MergeBloom(BloomMode),
     Copy,
@@ -451,7 +457,7 @@ impl SceneComposite {
         scene: ResourceId,
         extent: Extent2d,
         after: &[PassIndex],
-        bloom: BloomSettings,
+        bloom: (BloomSettings, bool),
         view: Option<usize>,
         velocity: Option<ResourceId>,
     ) -> ResourceId {
@@ -465,6 +471,9 @@ impl SceneComposite {
         }
         if let Some(native) = &mut self.native {
             native.bindings.begin_frame();
+            if let Some(graded) = &mut native.graded {
+                graded.begin_frame();
+            }
         }
     }
 
@@ -516,6 +525,7 @@ impl SceneComposite {
         step: PostProcessStep,
         pass: GraphPass<'_>,
         effects: Option<CameraPostProcess>,
+        fusion: Option<&super::CompositeFusionPlan>,
     ) -> Result<(), WgpuRenderError> {
         let source = pass.read(0)?;
         let output = pass.write(0)?;
@@ -540,7 +550,9 @@ impl SceneComposite {
         }
         let view = context.active_view_id();
         let finish = match step {
-            PostProcessStep::Composite { finish: true, .. } => CameraFinish::Both,
+            PostProcessStep::Composite { finish: true, .. }
+            | PostProcessStep::Graded { finish: true, .. }
+            | PostProcessStep::Finish => CameraFinish::Both,
             PostProcessStep::Vignette => CameraFinish::Vignette,
             PostProcessStep::Fade => CameraFinish::Fade,
             _ => CameraFinish::None,
@@ -589,6 +601,16 @@ impl SceneComposite {
                 settings,
             );
         }
+        if let PostProcessStep::Graded { bloom, .. } = step {
+            let run = fusion.ok_or(WgpuRenderError::InvalidTarget("missing composite plan"))?;
+            let bloom = bloom
+                .map(|mode| bloom::bind_result(context, &mut native.bindings, pass.read(1)?, mode))
+                .transpose()?;
+            let graded = native.graded.get_or_insert_with(|| {
+                graded::Graded::new(context.device, &native.bindings.layouts)
+            });
+            return graded.draw(context, &mut native.bindings, settings, run, pass, bloom);
+        }
         let (kind, bloom) = match step {
             PostProcessStep::MergeBloom(mode) => (CompositeKind::Bloom, Some(mode)),
             PostProcessStep::Composite { bloom, .. } => (
@@ -597,7 +619,7 @@ impl SceneComposite {
                 },
                 bloom,
             ),
-            PostProcessStep::Vignette | PostProcessStep::Fade => {
+            PostProcessStep::Finish | PostProcessStep::Vignette | PostProcessStep::Fade => {
                 (CompositeKind::FinishCamera, None)
             }
             PostProcessStep::Output => (CompositeKind::Output, None),
@@ -682,6 +704,7 @@ impl PresentPass {
 struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
+    graded: Option<graded::Graded>,
     bloom: BloomPipelines,
     copies: HashMap<(wgpu::TextureFormat, bool), FullscreenPipeline>,
     composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
@@ -697,6 +720,7 @@ impl NativePostProcess {
                 label: Some("nara_post_process"),
                 source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
             }),
+            graded: None,
             bloom: BloomPipelines::default(),
             copies: HashMap::new(),
             composites: HashMap::new(),
@@ -916,6 +940,7 @@ impl Settings {
 }
 
 struct TargetSettings {
+    buffer: wgpu::Buffer,
     values: Settings,
     uniform: wgpu::BindGroup,
     mip_depth: f32,
@@ -971,6 +996,7 @@ impl TargetSettings {
         Ok(Self {
             values: settings,
             uniform: bindings.uniform(context, &buffer),
+            buffer,
             mip_depth,
             canvas: fit,
             clear,

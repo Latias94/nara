@@ -88,6 +88,7 @@ pub struct OffscreenRunner {
     pressure_epoch: Option<u64>,
     readback: RefCell<FrameReadback>,
     primary: Option<Handle<RenderImage2d>>,
+    resolution: nara_render_settings::DynamicResolutionController,
     config: OffscreenRunnerConfig,
     frame_index: u64,
     samples: TimingSamples,

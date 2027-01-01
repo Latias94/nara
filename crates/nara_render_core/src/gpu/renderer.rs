@@ -155,10 +155,15 @@ pub struct DesktopSubmission<F, T = RenderFrameOutput> {
 /// Immutable view packet and captured stock camera settings for one destination.
 #[derive(Clone)]
 pub struct RenderInput {
+    pub(in crate::gpu) compact_bloom: HashSet<usize>,
+    pub(in crate::gpu) grading: HashMap<usize, super::CompositeInvocation>,
+    pub(in crate::gpu) fusion: HashMap<usize, super::CompositeFusionPlan>,
+    resolution_request: crate::ViewResolutionRequest,
     #[cfg(feature = "gpu-resource-stats")]
     frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
     clear: Color,
+    explicit_plans: HashSet<crate::RenderViewId>,
     plans: HashMap<crate::RenderViewId, super::ResolvedViewPlan>,
     cameras: Vec<CameraPostProcess>,
     routes: Vec<crate::ViewPipelineId>,
@@ -181,6 +186,46 @@ fn window_slots<'a, T>(
     slots
 }
 
+/// The host freezes one density for the primary window and its optional main image.
+#[derive(nara_ecs::Resource, Default, Clone, Copy)]
+pub struct HostResolution {
+    pub primary: Option<WindowId>,
+    pub main_image: Option<Handle<RenderImage2d>>,
+    pub density: Option<(f32, f32)>,
+}
+impl HostResolution {
+    fn capture(world: &World, packet: &RenderFramePacket) -> crate::ViewResolutionRequest {
+        use crate::ViewTargetRole::*;
+        let settings = world.get_resource::<Self>().copied().unwrap_or_default();
+        let role = if packet.world_canvas().is_some() {
+            ManualCanvas
+        } else {
+            match packet.target() {
+                RenderFrameTarget::Window(w)
+                    if w.id == settings.primary.unwrap_or(WindowId::PRIMARY) =>
+                {
+                    PrimaryWindow
+                }
+                RenderFrameTarget::Image(i)
+                    if Some(i.image()) == settings.main_image
+                        || packet.presentation_window().is_some() =>
+                {
+                    MainImage
+                }
+                _ => Auxiliary,
+            }
+        };
+        let (requested_scale, maximum_scale) = settings
+            .density
+            .filter(|_| matches!(role, PrimaryWindow | MainImage))
+            .unwrap_or((1., 1.));
+        crate::ViewResolutionRequest {
+            role,
+            requested_scale,
+            maximum_scale,
+        }
+    }
+}
 impl RenderInput {
     fn capture_batch(world: &World, frame: &RenderFrame) -> Vec<Self> {
         frame
@@ -229,6 +274,11 @@ impl RenderInput {
         Self {
             #[cfg(feature = "gpu-resource-stats")]
             frame_key: record::capture_key(world, &packet),
+            compact_bloom: HashSet::new(),
+            grading: HashMap::new(),
+            fusion: HashMap::new(),
+            resolution_request: HostResolution::capture(world, &packet),
+            explicit_plans: HashSet::new(),
             plans: HashMap::new(),
             routes: Vec::new(),
             scoped: HashMap::new(),
@@ -238,6 +288,18 @@ impl RenderInput {
         }
     }
 
+    pub fn composite_plans(&self) -> impl Iterator<Item = &super::CompositeFusionPlan> {
+        self.fusion.values()
+    }
+    pub fn resolution_request(&self) -> crate::ViewResolutionRequest {
+        self.resolution_request
+    }
+    pub fn with_resolution_request(mut self, request: crate::ViewResolutionRequest) -> Self {
+        if self.packet.world_canvas().is_none() {
+            self.resolution_request = request;
+        }
+        self
+    }
     /// Attach admission results to this capture before graph compilation.
     pub fn with_view_plan(
         mut self,
@@ -268,6 +330,7 @@ impl RenderInput {
         {
             return Err(WgpuRenderError::InvalidTarget("invalid admitted view plan"));
         }
+        self.explicit_plans.insert(id);
         self.plans.insert(id, plan);
         Ok(self)
     }
@@ -809,6 +872,7 @@ impl Renderer {
             }
             self.resources.submission_fields.settle();
             self.resources.images.settle_retired(&self.context);
+            self.resources.settle_views(&mut self.passes, false, false);
             if self.resources.settle_in_flight_history() {
                 self.context.collect(&owner)?;
             }
@@ -837,10 +901,12 @@ impl Renderer {
 
     fn discard_caches(&mut self) {
         // Recoverable device errors clear view caches. Confirmed fields belong to the live epoch.
-        if self.context.callbacks().check_live().is_err() {
+        let lost = self.context.callbacks().check_live().is_err();
+        if lost {
             self.resources.submission_fields = Default::default();
         }
         self.resources.discard_caches();
+        self.resources.settle_views(&mut self.passes, true, lost);
         self.canvas = CanvasPipelines::default();
         self.post_process = SceneComposite::default();
         self.passes.clear_caches(self.context.epoch());
@@ -853,6 +919,7 @@ impl Renderer {
 
     /// Clears cached GPU state, retires renderer resources on the worker, and returns the passes.
     pub fn retire_lost(mut self) -> RenderPassRegistry {
+        self.resources.settle_views(&mut self.passes, true, true);
         self.passes.clear_caches(self.context.epoch());
         let passes = std::mem::take(&mut self.passes);
         let resources = (self.resources, self.canvas, self.post_process);

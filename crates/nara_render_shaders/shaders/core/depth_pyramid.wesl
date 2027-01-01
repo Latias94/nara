@@ -5,16 +5,18 @@
 @group(0) @binding(3) var mip_out: texture_storage_2d<r32float, write>;
 @group(0) @binding(4) var<uniform> viewport_origin: vec2u;
 
+@group(0) @binding(5) var<uniform> active_size: vec2u;
+
 @compute @workgroup_size(8, 8)
 fn seed(@builtin(global_invocation_id) id: vec3u) {
-    if any(id.xy >= textureDimensions(mip_out)) { return; }
+    if any(id.xy >= active_size) { return; }
     let pixel = vec2i(id.xy + viewport_origin);
     textureStore(mip_out, vec2i(id.xy), vec4f(textureLoad(depth, pixel, 0)));
 }
 
 @compute @workgroup_size(8, 8)
 fn seed_msaa(@builtin(global_invocation_id) id: vec3u) {
-    if any(id.xy >= textureDimensions(mip_out)) { return; }
+    if any(id.xy >= active_size) { return; }
     let pixel = vec2i(id.xy + viewport_origin);
     var farthest = 1.0;
     for (var sample = 0; sample < i32(textureNumSamples(depth_msaa)); sample++) {
@@ -25,9 +27,9 @@ fn seed_msaa(@builtin(global_invocation_id) id: vec3u) {
 
 @compute @workgroup_size(8, 8)
 fn reduce(@builtin(global_invocation_id) id: vec3u) {
-    let size = textureDimensions(mip_out);
+    let size = max(active_size / 2u, vec2u(1u));
     if any(id.xy >= size) { return; }
-    let input_size = textureDimensions(source);
+    let input_size = active_size;
     let start = id.xy * 2u;
     // Native mip dimensions round down. Fold the odd edge into the last texel
     // along each axis, including the odd-odd corner and one-texel axes.

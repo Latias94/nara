@@ -22,6 +22,8 @@ use crate::{
 use super::{RenderPass, RenderPassContext, RenderPresentationHook, RenderViewPass};
 
 mod execution;
+#[cfg(not(target_family = "wasm"))]
+mod native;
 mod presentation;
 
 const MAX_PENDING_WINDOW_SUBMISSIONS: usize = 8;
@@ -57,6 +59,13 @@ struct WindowPresentation {
 /// renderer directly. Each overlay loads and updates the final color attachment.
 #[derive(Default)]
 pub struct RenderPassRegistry {
+    overlay_mask: Option<(
+        wgpu::RenderPipeline,
+        crate::gpu::BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+    )>,
+    pub(in crate::gpu) receipts: Vec<(WindowId, RenderPresentationStamp, bool)>,
+    #[cfg(not(target_family = "wasm"))]
+    adapters: native::Adapters,
     #[cfg(not(target_family = "wasm"))]
     native_reconstruction: Option<Box<dyn crate::gpu::NativeReconstructionDispatcher>>,
     reconstruction: Option<Box<dyn crate::gpu::ReconstructionPass>>,
@@ -473,6 +482,7 @@ impl RenderPassRegistry {
             })
             .collect::<Vec<_>>();
         Box::new(move || Self {
+            adapters: Default::default(),
             native_reconstruction: None,
             reconstruction: None,
             producers: producers
@@ -483,6 +493,8 @@ impl RenderPassRegistry {
                 .collect(),
             atlas_mounts: self.atlas_mounts,
             view_transfers: self.view_transfers,
+            overlay_mask: self.overlay_mask,
+            receipts: self.receipts,
             windows: self.windows,
             image_outputs: self.image_outputs,
             overlays: overlays

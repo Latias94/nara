@@ -126,6 +126,7 @@ impl DesktopPresentationDriver {
                 Err(error) => return Err(desktop_error(error)),
             }
             let callbacks = renderer.context().callbacks();
+            self.publication.settle(world);
             gpu_freed = self.feedback.poll(world, renderer)
                 || callbacks.completed_serial() != before_serial
                 || !callbacks.has_pending_work();

@@ -31,8 +31,15 @@ struct Resource<D> {
     previous: Option<ResourceId>,
     root: Option<usize>,
     descriptor: Option<D>,
-    read_only: bool,
+    access: WriteAccess,
     output: bool,
+}
+
+#[derive(Hash, Debug, PartialEq, Eq)]
+enum WriteAccess {
+    ReadOnly,
+    WriteOnce,
+    Versioned,
 }
 
 #[derive(Hash, Debug, PartialEq, Eq)]
@@ -64,7 +71,14 @@ impl<D, N> RenderGraph<D, N> {
     /// Imports a resource whose producer lives outside this graph. Its versions are read-only.
     pub fn import_read_only(&mut self, label: &'static str) -> ResourceId {
         let id = self.import(label);
-        self.resources[id.0].read_only = true;
+        self.resources[id.0].access = WriteAccess::ReadOnly;
+        id
+    }
+
+    /// Import a candidate that one graph pass stores and all subsequent passes may only read.
+    pub fn import_write_once(&mut self, label: &'static str) -> ResourceId {
+        let id = self.import(label);
+        self.resources[id.0].access = WriteAccess::WriteOnce;
         id
     }
 
@@ -107,7 +121,7 @@ impl<D, N> RenderGraph<D, N> {
             previous,
             root,
             descriptor,
-            read_only: false,
+            access: WriteAccess::Versioned,
             output: false,
         });
         id
@@ -238,7 +252,13 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             }
             for &resource in &pass.writes {
                 let index = resource_index(pass.id, resource)?;
-                if self.resources[roots[index]].read_only {
+                let root = roots[index];
+                let writable = match self.resources[root].access {
+                    WriteAccess::Versioned => true,
+                    WriteAccess::WriteOnce => index == root,
+                    WriteAccess::ReadOnly => false,
+                };
+                if !writable {
                     return Err(GraphError::ReadOnlyWrite {
                         pass: pass.id,
                         resource,
@@ -640,4 +660,68 @@ fn cycle_suffix(passes: &[PassId]) -> String {
         separator = " -> ";
     }
     suffix
+}
+
+#[test]
+fn e24_stored_candidate_is_exclusive_and_cannot_be_overwritten() {
+    let mut graph = RenderGraph::<(), ()>::new();
+    let candidate = graph.import_write_once("candidate");
+    graph.add_pass(PassId("store"), (), &[], &[candidate], &[]);
+    graph.add_pass(PassId("sample"), (), &[candidate], &[], &[]);
+    assert_eq!(graph.compile().unwrap().slot(candidate), None);
+    let illegal = graph.next_version(candidate);
+    graph.add_pass(PassId("overwrite"), (), &[candidate], &[illegal], &[]);
+    assert!(
+        matches!(graph.compile(), Err(GraphError::ReadOnlyWrite { resource, .. }) if resource == illegal)
+    );
+}
+
+#[test]
+fn e24_random_intervals_match_exclusive_slot_oracle() {
+    let mut state = 0x156a_9d1bu32;
+    let mut random = |n| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state % n
+    };
+    for _ in 0..128 {
+        let mut graph = RenderGraph::new();
+        let history = graph.import_read_only("pending history");
+        let live: Vec<_> = (0..40)
+            .map(|_| {
+                let start = random(24);
+                let end = start + random(24 - start);
+                let format = random(4);
+                (graph.transient("slot", format), format, start, end)
+            })
+            .collect();
+        let mut last = None;
+        for step in 0..24 {
+            let mut reads = vec![history];
+            let mut writes = vec![];
+            for &(id, _, start, end) in &live {
+                if step == start {
+                    writes.push(id);
+                } else if step == end {
+                    reads.push(id);
+                }
+            }
+            last = Some(graph.add_pass(PassId("step"), step, &reads, &writes, last.as_slice()));
+        }
+        let exclusive = graph.compile_with_reuse(|_| false).unwrap();
+        let compiled = graph.compile_with_reuse(|&format| format != 3).unwrap();
+        assert_eq!(exclusive.slot_descriptors().len(), live.len());
+        assert_eq!(compiled.slot(history), None);
+        for (i, &(id, format, start, end)) in live.iter().enumerate() {
+            let slot = compiled.slot(id).unwrap();
+            assert_eq!(
+                compiled.slot_descriptors()[slot],
+                exclusive.slot_descriptors()[exclusive.slot(id).unwrap()]
+            );
+            for &(other, _, a, b) in &live[..i] {
+                if compiled.slot(other) == Some(slot) {
+                    assert!(format != 3 && (end < a || b < start));
+                }
+            }
+        }
+    }
 }

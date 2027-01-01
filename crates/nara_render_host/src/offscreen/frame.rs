@@ -38,7 +38,7 @@ impl OffscreenFrame {
             .map(|frame| Self(frame, None))
     }
 
-    /// Submits the frame and returns its image leases. The caller owns GPU completion waits.
+    /// Submit image leases and settle the frozen view values after GPU completion.
     pub fn submit(
         self,
         renderer: &mut Renderer,
@@ -48,6 +48,22 @@ impl OffscreenFrame {
             .render_frame(world, &self.0, &[])
             .and_then(|output| {
                 self.validate(&output)?;
+                poll_gpu(
+                    renderer.context(),
+                    Some(output.report.submission.clone()),
+                    DEFAULT_GPU_TIMEOUT,
+                )?;
+                renderer.poll_gpu()?;
+                if !self.0.packets().iter().all(|p| {
+                    output
+                        .report
+                        .recorded_packet(p.target())
+                        .is_some_and(|recorded| recorded.history_outcome() == Some(true))
+                }) || output.report.ticket.status()
+                    != nara_render_core::gpu::GpuWorkStatus::Complete
+                {
+                    return Err(WgpuRenderError::StaleSubmission);
+                }
                 Ok(output)
             });
         self.finish(world, output.is_ok());
@@ -201,6 +217,30 @@ impl OffscreenRunner {
         {
             return Err(OffscreenRunnerError::WindowSuspended);
         }
+        let main_image = self.primary;
+        let density = self
+            .runtime
+            .world()
+            .get_resource::<nara_render_settings::HostDynamicResolutionPolicy>()
+            .filter(|p| p.0.enabled)
+            .map(|p| {
+                let max = if p.0.max_scale.is_finite() {
+                    p.0.max_scale.clamp(0.25, 1.)
+                } else {
+                    1.
+                };
+                (self.resolution.current_scale().clamp(0.25, max), max)
+            });
+        self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let mut host = world
+                    .get_resource_or_insert_with::<nara_render_core::gpu::HostResolution>(
+                        Default::default,
+                    );
+                host.main_image = main_image;
+                host.density = density;
+            })
+        })?;
         let captured = self
             .runtime
             .world()
@@ -367,9 +407,40 @@ impl OffscreenRunner {
             self.pressure_epoch = validated.is_ok().then_some(epoch);
             self.live_pressure()
         };
+        if validated.is_ok() {
+            if let Err(e) = self.renderer.poll_gpu() {
+                validated = Err(e.into());
+            } else if let Some(policy) = self
+                .runtime
+                .world()
+                .get_resource::<nara_render_settings::HostDynamicResolutionPolicy>()
+                .filter(|p| p.0.enabled)
+                && let nara_render_core::gpu::SubmissionFeedback::Ready(_, elapsed) =
+                    self.renderer.submission_feedback(&output.report.ticket)
+                && validated
+                    .as_ref()
+                    .ok()
+                    .copied()
+                    .flatten()
+                    .and_then(|p| output.report.presented_packet(RenderFrameTarget::Image(p)))
+                    .is_some_and(|p| p.history_outcome() == Some(true))
+            {
+                self.resolution
+                    .record_gpu_frame_ms(&policy.0, elapsed.as_secs_f32() * 1000.);
+            }
+        }
         let observation = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                frame.finish(world, validated.is_ok());
+                let accepted = validated.is_ok()
+                    && output.report.ticket.status()
+                        == nara_render_core::gpu::GpuWorkStatus::Complete
+                    && frame.0.packets().iter().all(|p| {
+                        output
+                            .report
+                            .recorded_packet(p.target())
+                            .is_some_and(|recorded| recorded.history_outcome() == Some(true))
+                    });
+                frame.finish(world, accepted);
                 #[cfg(any(
                     feature = "render-diagnostics",
                     all(

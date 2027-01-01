@@ -45,9 +45,11 @@ impl RenderPassRegistry {
             .hooks()
             .try_for_each(|hook| hook.on_presented(world, frame));
         if let Err(error) = prepared {
+            self.receipts.push((window, presentation.stamp, false));
             self.on_surface_invalidated(world, window);
             return Err(error);
         }
+        self.receipts.push((window, presentation.stamp, true));
         presentation.snapshots.publish(world, frame);
         Ok(())
     }
@@ -76,6 +78,7 @@ impl RenderPassRegistry {
     }
 
     fn notify_window_discarded(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
+        self.receipts.push((window, stamp, false));
         for hook in self.hooks() {
             hook.on_window_discarded(window, stamp);
         }
@@ -198,7 +201,10 @@ impl RenderPassRegistry {
     }
 
     pub fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
-        self.windows.remove(&window);
+        if let Some(discarded) = self.windows.remove(&window) {
+            self.receipts
+                .extend(discarded.into_iter().map(|p| (window, p.stamp, false)));
+        }
         for hook in self.hooks() {
             hook.on_surface_invalidated(world, window);
         }
@@ -236,7 +242,10 @@ impl RenderPassRegistry {
     }
 
     pub fn on_surface_detached(&mut self, world: &mut World) {
-        self.windows.clear();
+        for (window, discarded) in self.windows.drain() {
+            self.receipts
+                .extend(discarded.into_iter().map(|p| (window, p.stamp, false)));
+        }
         for hook in self.hooks() {
             hook.on_surface_detached(world);
         }

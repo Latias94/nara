@@ -20,14 +20,22 @@ pub(super) fn declare(
     scene: ResourceId,
     extent: Extent2d,
     after: &[PassIndex],
-    bloom: BloomSettings,
+    (bloom, compact): (BloomSettings, bool),
     view: Option<usize>,
     velocity: Option<ResourceId>,
 ) -> ResourceId {
     let BloomSettings { mode, radius, .. } = bloom;
     let (label, descriptor) = match mode {
         BloomMode::Classic => ("bloom.a", classic_descriptor(bloom_extent(extent))),
-        BloomMode::MipChain => ("bloom.chain", mip_descriptor(extent)),
+        BloomMode::MipChain => {
+            let mut desc = mip_descriptor(extent);
+            // Radius animation only changes the dispatched levels. Only an explicit
+            // budget downgrade can change the admitted backing descriptor.
+            if compact {
+                desc.mip_level_count = 1 + SceneComposite::bloom_mip_steps(extent, radius);
+            }
+            ("bloom.chain", desc)
+        }
     };
     let extracted = graph.transient(label, descriptor);
     let reads = [scene, velocity.unwrap_or(scene)];
@@ -118,7 +126,7 @@ fn add_pass(
     );
 }
 
-pub(super) fn bloom_extent(scene: Extent2d) -> Extent2d {
+pub(in crate::gpu) fn bloom_extent(scene: Extent2d) -> Extent2d {
     Extent2d {
         width: scene.width.div_ceil(2),
         height: scene.height.div_ceil(2),
@@ -192,7 +200,11 @@ impl BloomPipelines {
                     }
                     BloomMode::MipChain => {
                         let texture = mip_texture(output)?;
-                        if !matches_bloom_texture(texture, mip_descriptor(extent)) {
+                        let mut desc = mip_descriptor(extent);
+                        if settings.mip_depth == 0. && texture.mip_level_count() == 1 {
+                            desc.mip_level_count = 1;
+                        }
+                        if !matches_bloom_texture(texture, desc) {
                             return Err(WgpuRenderError::InvalidTarget(
                                 "invalid bloom mip texture",
                             ));
@@ -213,8 +225,22 @@ impl BloomPipelines {
                     let mut values = settings.values;
                     values.bloom_history = u32::from(history.history_valid);
                     values.bloom_velocity = u32::from(velocity.is_some());
+                    let rect = context
+                        .view_plan(id)
+                        .map_or(metadata.viewport, |plan| plan.resolution.render_rect);
+                    values.physical_rect = [
+                        rect.physical_x,
+                        rect.physical_y,
+                        rect.physical_width,
+                        rect.physical_height,
+                    ]
+                    .map(|x| x as f32);
                     if context.scene_color_dejittered() {
-                        values.velocity_offset = metadata.jitter_pixels.to_array();
+                        values.velocity_offset = context
+                            .view_plan(id)
+                            .filter(|p| p.sampling.current.phase_count > 1)
+                            .map_or(metadata.jitter_pixels, |p| p.sampling.current.jitter_pixels)
+                            .to_array();
                     } else {
                         values.jitter_delta =
                             (metadata.previous_jitter_pixels - metadata.jitter_pixels).to_array();
@@ -232,14 +258,20 @@ impl BloomPipelines {
                         velocity.map_or(source.target.view, |velocity| velocity.target.view),
                     );
                     let pipeline = self.temporal.get_or_insert_with(|| {
+                        let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("nara_bloom_history"),
+                            source: wgpu::ShaderSource::Wgsl(
+                                crate::shader::builtin::BLOOM_HISTORY.into(),
+                            ),
+                        });
                         RasterPipeline {
                             vertex: (shader, "vs_main"),
                             layout: Some(&bindings.layouts.composite_exposure),
                             cache: context.pipeline_cache(),
                             ..RasterPipeline::fullscreen(
                                 "nara_bloom_temporal",
-                                shader,
-                                "fs_extract_temporal",
+                                &fragment,
+                                "fs_temporal_bloom",
                                 &[
                                     Some(SceneComposite::FORMAT.into()),
                                     Some(SceneComposite::FORMAT.into()),
