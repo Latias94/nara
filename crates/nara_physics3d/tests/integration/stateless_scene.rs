@@ -130,6 +130,7 @@ fn open_meshes_and_heightfields_query_their_surfaces() {
         indices: [[0, 2, 1], [1, 2, 3]].into(),
     };
     let floor_field = Collider3d::Heightfield {
+        holes: None,
         rows: 2,
         columns: 2,
         heights: [0.0; 4].into(),

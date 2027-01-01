@@ -300,6 +300,7 @@ fn every_collider_shape_is_queryable_and_bad_mesh_indices_are_reported() {
             indices: [[0, 1, 2]].into(),
         },
         Collider3d::Heightfield {
+            holes: None,
             rows: 2,
             columns: 3,
             heights: [0.0, 1.0, 2.0, 0.0, 1.0, 2.0].into(),

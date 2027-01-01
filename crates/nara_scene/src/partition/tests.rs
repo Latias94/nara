@@ -34,6 +34,7 @@ fn app() -> App {
 fn grid_with_cell(x: i32) -> WorldPartitionGrid {
     WorldPartitionGrid {
         cells: vec![WorldPartitionCell {
+            hlod_scene: None,
             coord: [x, 0, 0],
             scene: "0193f100-2222-7000-8000-000000000001".parse().unwrap(),
             bounds: None,
@@ -244,6 +245,7 @@ fn reset_cancels_preloads_and_unloads_active_instances_before_reloading() {
     );
 
     grid.cells.push(WorldPartitionCell {
+        hlod_scene: None,
         scene: pending,
         ..grid.cells[0]
     });
@@ -305,6 +307,7 @@ fn moving_sources_test_only_nearby_cells_of_a_shared_resident_scene() {
         let mut app = app();
         let world = app.world_mut().unwrap();
         let cell = |x, scene| WorldPartitionCell {
+            hlod_scene: None,
             coord: [if explicit { i32::MAX } else { x }, 0, 0],
             scene,
             bounds: explicit.then(|| {
@@ -385,6 +388,7 @@ fn budget_edits_take_effect_without_rebuilding_resource_or_authored_indices() {
         let mut app = app();
         let mut grid = WorldPartitionGridSource {
             cells: vec![WorldPartitionCellSource {
+                hlod_scene: None,
                 coord: Default::default(),
                 scene,
                 bounds: None,
@@ -458,6 +462,7 @@ fn runtime_budget_changes_apply_without_comparing_cells_in_either_schedule() {
                 .map(|i| (IVec3::new(100 + i, 0, 0), scenes[0]))
                 .chain(scenes.map(|scene| (IVec3::ZERO, scene)))
                 .map(|(coord, scene)| WorldPartitionCellSource {
+                    hlod_scene: None,
                     coord,
                     scene,
                     bounds: None,
@@ -687,6 +692,7 @@ fn shared_texture_survives_twenty_boundary_crossings_and_a_teleport() {
             .into_iter()
             .zip(scenes)
             .map(|(x, scene)| WorldPartitionCell {
+                hlod_scene: None,
                 coord: [x, 0, 0],
                 scene,
                 bounds: None,
@@ -813,6 +819,7 @@ fn disk_cpu_and_page_pressure_throttle_speculation_without_rebuilding_demand() {
         max_activations_per_frame: 0,
         cells: [big, small]
             .map(|scene| WorldPartitionCell {
+                hlod_scene: None,
                 coord: [1, 0, 0],
                 scene,
                 bounds: None,
@@ -865,6 +872,7 @@ fn equally_near_ready_scenes_activate_the_lower_pressure_revision_first() {
     grid.max_concurrent_preloads = 2;
     grid.max_activations_per_frame = 0;
     grid.cells.push(WorldPartitionCell {
+        hlod_scene: None,
         scene: small,
         ..grid.cells[0]
     });
@@ -911,6 +919,7 @@ fn multiple_cells_share_a_canonical_region_across_reordering() {
     let mut grid = grid_with_cell(5);
     let scene = grid.cells[0].scene;
     grid.cells.push(WorldPartitionCell {
+        hlod_scene: None,
         coord: [-2, 0, 0],
         ..grid.cells[0]
     });
@@ -945,6 +954,7 @@ fn snapshot_coverage_is_order_independent_and_respects_explicit_pins() {
         .map(|x| {
             (
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [x, 0, 0],
                     ..cell
                 },
@@ -956,6 +966,7 @@ fn snapshot_coverage_is_order_independent_and_respects_explicit_pins() {
     let bounds = WorldPartitionBounds3d::new([-0.5, 0., 0.], [0.5, 1., 1.]).unwrap();
     rows.push((
         WorldPartitionCell {
+            hlod_scene: None,
             coord: [100, 0, 0],
             bounds: Some(bounds),
             ..cell
@@ -1128,6 +1139,7 @@ fn stationary_sources_resume_after_pressure_without_rebuilding_geometry() {
                 .into_iter()
                 .enumerate()
                 .map(|(x, scene)| WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [x as i32, 0, 0],
                     scene,
                     bounds: None,
@@ -1401,6 +1413,7 @@ fn elevated_sweep_breaks_equal_age_ties_by_stable_product_key() {
     grid.cells.insert(
         0,
         WorldPartitionCell {
+            hlod_scene: None,
             scene: scenes[1],
             ..grid.cells[0]
         },
@@ -1441,6 +1454,7 @@ fn paused_elapsed_pressure_cancels_speculation_and_reclaims_unloaded_scenes() {
         grid.unload_radius = 15.;
         grid.max_activations_per_frame = 1;
         grid.cells.push(WorldPartitionCell {
+            hlod_scene: None,
             scene: speculative,
             coord: [5, 0, 0],
             bounds: None,

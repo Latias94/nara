@@ -353,3 +353,181 @@ impl TerrainGpu {
         })
     }
 }
+
+use super::apron::Tile;
+pub(super) fn hash_coverage(
+    hash: &mut DefaultHasher,
+    settings: &crate::TerrainSettings3d,
+    anchor: [f64; 3],
+) {
+    settings.holes.hash(hash);
+    for rect in settings.cutouts() {
+        [
+            rect.min_x - anchor[0],
+            rect.min_z - anchor[2],
+            rect.max_x - anchor[0],
+            rect.max_z - anchor[2],
+        ]
+        .map(f64::to_bits)
+        .hash(hash);
+    }
+}
+
+// The immutable height SSBO has a variable-length tail. Offsets are word indices,
+// so a solid isolated tile still shares the original height allocation.
+pub(super) fn append_coverage(words: &mut Vec<f32>, tile: &Tile, anchor: [f64; 3]) -> [u32; 4] {
+    let settings = &tile.component.settings;
+    let field = &tile.component.heightfield;
+    let start = words.len();
+    for r in settings
+        .cutouts()
+        .take(crate::TerrainSettings3d::MAX_CUTOUTS)
+    {
+        words.extend([
+            (r.min_x - anchor[0]) as f32,
+            (r.min_z - anchor[2]) as f32,
+            (r.max_x - anchor[0]) as f32,
+            (r.max_z - anchor[2]) as f32,
+        ]);
+    }
+    let mut header = [start as u32, ((words.len() - start) / 4) as u32, 0, 0];
+    if !settings.holes.is_empty() && settings.valid_holes(field.rows(), field.columns()) {
+        header[2] = words.len() as u32;
+        for chunk in settings.holes.chunks(4) {
+            let mut bytes = [0; 4];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            words.push(f32::from_bits(u32::from_le_bytes(bytes)));
+        }
+    }
+    header
+}
+
+pub(super) fn axis_aligned(tile: &Tile) -> bool {
+    let m = tile.world_from_local.matrix3;
+    m.x_axis.x > 0.
+        && m.y_axis.y > 0.
+        && m.z_axis.z > 0.
+        && m.x_axis.y == 0.
+        && m.x_axis.z == 0.
+        && m.y_axis.x == 0.
+        && m.y_axis.z == 0.
+        && m.z_axis.x == 0.
+        && m.z_axis.y == 0.
+}
+
+pub(super) fn relative_bounds(
+    tile: &Tile,
+    origin: [f64; 3],
+    other: &Tile,
+    anchor: [f64; 3],
+) -> [f32; 4] {
+    let m = tile.world_from_local.matrix3;
+    let n = other.world_from_local.matrix3;
+    let scale = Vec2::new(m.x_axis.x, m.z_axis.z);
+    let center = Vec2::new(
+        (anchor[0] - origin[0]) as f32,
+        (anchor[2] - origin[2]) as f32,
+    ) / scale;
+    let half = other.component.heightfield.size() * Vec2::new(n.x_axis.x, n.z_axis.z) * 0.5 / scale;
+    [
+        center.x - half.x,
+        center.y - half.y,
+        center.x + half.x,
+        center.y + half.y,
+    ]
+}
+
+pub(super) struct ShadowTile<'a> {
+    pub other: &'a Tile,
+    pub bounds: [f32; 4],
+    pub offset: f32,
+    pub factor: f32,
+    pub anchor: [f64; 3],
+}
+
+// Detail entries precede parent vistas. Preserve the original cell mask even
+// when elevation samples are decimated to at most 65x65 per caster.
+pub(super) fn append_shadows(words: &mut Vec<f32>, tiles: &[ShadowTile<'_>]) -> u32 {
+    let base = words.len();
+    words.push(f32::from_bits(tiles.len() as u32));
+    words.resize(base + 1 + tiles.len() * 16, 0.);
+    for (i, tile) in tiles.iter().enumerate() {
+        let field = &tile.other.component.heightfield;
+        let m = tile.other.world_from_local.matrix3;
+        let cells = [field.columns() - 1, field.rows() - 1];
+        let [nx, nz] = cells.map(|n| n.min(64));
+        let coverage = append_coverage(words, tile.other, tile.anchor);
+        let data = words.len() as u32;
+        let start = base + 1 + 16 * i;
+        let entry = &mut words[start..start + 16];
+        entry[..4].copy_from_slice(&tile.bounds);
+        entry[4..8].copy_from_slice(&[cells[0] as f32, cells[1] as f32, nx as f32, nz as f32]);
+        entry[8..12].copy_from_slice(&coverage.map(f32::from_bits));
+        entry[12..15].copy_from_slice(&[
+            field.size().x * m.x_axis.x,
+            field.size().y * m.z_axis.z,
+            f32::from_bits(data),
+        ]);
+        for z in 0..=nz {
+            for x in 0..=nx {
+                let col = (x * cells[0] + nx / 2) / nx;
+                let row = (z * cells[1] + nz / 2) / nz;
+                words.push(
+                    tile.offset
+                        + tile.factor
+                            * field.heights()[row * field.columns() + col]
+                            * field.height_scale(),
+                );
+            }
+        }
+    }
+    base as u32
+}
+
+#[test]
+fn coverage_words_preserve_half_open_rects_and_full_resolution_neighbor_holes() {
+    let mut world = World::new();
+    let offset = [1e10, 0., -1e10];
+    let mut tile =
+        Terrain3d::new(crate::Heightfield3dAsset::flat(3, 129, Vec2::new(128., 2.), 3.).unwrap());
+    let rect = |i: f64| crate::WorldRectXz3d {
+        min_x: offset[0] + i,
+        max_x: offset[0] + i + 0.5,
+        min_z: offset[2] - 1.,
+        max_z: offset[2] + 1.,
+    };
+    tile.settings.vista_cutout_rect = Some(rect(0.));
+    tile.settings.vista_cutout_rects = (1..16).map(|i| rect(f64::from(i))).collect();
+    tile.settings.holes = vec![0; 32];
+    tile.settings.holes[31] = 0x80;
+    tile.settings.validate().unwrap();
+    tile.settings.vista_cutout_rects.push(rect(16.));
+    assert!(tile.settings.validate().is_err());
+    tile.settings.vista_cutout_rects.pop();
+    let tile = Tile::new(
+        world.spawn_empty().id(),
+        Arc::new(tile),
+        nara_core::Affine3A::IDENTITY,
+    )
+    .unwrap();
+    let mut words = vec![0.; 10];
+    let base = append_shadows(
+        &mut words,
+        &[ShadowTile {
+            other: &tile,
+            bounds: [64., -1., 192., 1.],
+            offset: 4.,
+            factor: 2.,
+            anchor: offset,
+        }],
+    ) as usize;
+    let entry = base + 1;
+    assert_eq!(&words[entry + 4..entry + 8], &[128., 2., 64., 2.]);
+    assert_eq!(words[entry + 9].to_bits(), 16);
+    let rects = words[entry + 8].to_bits() as usize;
+    assert_eq!(&words[rects + 60..rects + 64], &[15., -1., 15.5, 1.]);
+    let mask = words[entry + 10].to_bits() as usize;
+    assert_eq!(words[mask + 7].to_bits(), 1 << 31);
+    let samples = words[entry + 14].to_bits() as usize;
+    assert_eq!(&words[samples..], &[10.; 65 * 3]);
+}

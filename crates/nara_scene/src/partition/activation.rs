@@ -58,7 +58,8 @@ impl Residency {
         let mut owner_retained = false;
         let mut owner_has_any_cell = false;
         for row in self.snapshot.cells() {
-            let same_scene = row.cell.scene == key.region.scene;
+            let same_scene =
+                row.cell.scene == key.region.scene || row.cell.hlod_scene == Some(key.region.scene);
             owner_has_any_cell |= same_scene;
             let overlaps =
                 (0..3).all(|i| min[i].max(row.bounds.min()[i]) < max[i].min(row.bounds.max()[i]));

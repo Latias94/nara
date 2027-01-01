@@ -24,6 +24,7 @@ fn snapshot(rows: [Option<SceneActivationKey>; 2]) -> PartitionResidencySnapshot
         rows.into_iter().enumerate().map(|(i, key)| {
             (
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, i as i32, 0],
                     bounds: None,
                     scene: visit(1).region.scene,
@@ -152,6 +153,7 @@ fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_sta
         [
             (
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, 0, 0],
                     bounds: None,
                     scene: key_a.region.scene,
@@ -162,6 +164,7 @@ fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_sta
             ),
             (
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, 1, 0],
                     bounds: None,
                     scene: key_a.region.scene,
@@ -172,6 +175,7 @@ fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_sta
             ),
             (
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, 0, 0],
                     bounds: None,
                     scene: scene_b,
@@ -192,6 +196,7 @@ fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_sta
         1.,
         [(
             WorldPartitionCell {
+                hlod_scene: None,
                 coord: [0, 1, 0],
                 bounds: None,
                 scene: key_a.region.scene,
@@ -211,6 +216,7 @@ fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_sta
         [
             (
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, 1, 0],
                     bounds: None,
                     scene: key_a.region.scene,
@@ -221,6 +227,7 @@ fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_sta
             ),
             (
                 WorldPartitionCell {
+                    hlod_scene: None,
                     coord: [0, 2, 0],
                     bounds: None,
                     scene: key_a.region.scene,
@@ -243,6 +250,7 @@ fn reconcile_isolates_overlapping_regions_respects_pinned_retire_and_rejects_sta
         1.,
         [(
             WorldPartitionCell {
+                hlod_scene: None,
                 coord: [0, 0, 0],
                 bounds: None,
                 scene: key_a.region.scene,

@@ -173,6 +173,9 @@ fn telemetry(lab: NonSend<Lab>, view: Res<View>, mut hud: ResMut<Hud>) {
         format!("{limit} rows/tick")
     };
     let (c, b) = sim.mutations();
+    #[cfg(feature = "world-3d")]
+    let d = sim.world().resource::<WorldStreamingDiagnostics>();
+    #[cfg(not(feature = "world-3d"))]
     let l = sim.ledger();
     let cell = |j| {
         if i == j {
@@ -183,14 +186,30 @@ fn telemetry(lab: NonSend<Lab>, view: Res<View>, mut hud: ResMut<Hud>) {
     };
     *hud = Hud {
         anchor: format!("Survey Rover   ({}, {})", r.x, r.z),
+        #[cfg(feature = "world-3d")]
+        counts: format!(
+            "{ready} detail   {} HLOD   {loading} pending",
+            d.hlod_active_chunks
+        ),
+        #[cfg(not(feature = "world-3d"))]
         counts: format!(
             "{ready} loaded   {loading} loading   {} unloaded",
-            9 - ready - loading
+            9usize.saturating_sub(ready + loading)
         ),
         budget: format!("SceneWorkBudget   {budget}"),
         owner: format!("Escort Drone    {}", sim.owner()),
         ledger: format!("PartitionChunkLedger  {c} collected / {b} activated"),
         save: format!("NSAV v1   {}", lab.status),
+        #[cfg(feature = "world-3d")]
+        detail: format!(
+            "{} mounted  {} retired  {} tiles  {} edges  {} cuts",
+            d.mounted_chunks,
+            d.retired_chunks,
+            d.active_terrain_tiles,
+            d.stitched_apron_edges,
+            d.active_vista_cutouts
+        ),
+        #[cfg(not(feature = "world-3d"))]
         detail: format!(
             "Visits {}    Restored {}    Suppressed {}",
             l.chunk_visit_count(r),

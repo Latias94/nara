@@ -57,7 +57,14 @@ fn sync_terrain_colliders(mut commands: Commands, terrains: Terrains<'_, '_>) {
             }
             continue;
         };
-        let expected = heightfield_collider(&terrain.heightfield);
+        let mask = &terrain.settings.holes;
+        let holes = (!mask.is_empty()).then(|| match synced.map(|s| &s.0) {
+            Some(Collider3d::Heightfield {
+                holes: Some(old), ..
+            }) if **old == **mask => old.clone(),
+            _ => Arc::from(mask.as_slice()),
+        });
+        let expected = heightfield_collider(&terrain.heightfield, holes);
         if collider.is_none_or(|shape| !same_heightfield(shape, &expected)) {
             commands
                 .entity(entity)
@@ -77,29 +84,33 @@ fn same_heightfield(first: &Collider3d, second: &Collider3d) -> bool {
                 rows,
                 columns,
                 heights,
+                holes,
                 scale,
             },
             Collider3d::Heightfield {
                 rows: other_rows,
                 columns: other_columns,
                 heights: other_heights,
+                holes: other_holes,
                 scale: other_scale,
             },
         ) => {
             rows == other_rows
                 && columns == other_columns
                 && scale == other_scale
+                && holes == other_holes
                 && Arc::ptr_eq(heights, other_heights)
         }
         _ => false,
     }
 }
 
-fn heightfield_collider(field: &Heightfield3dAsset) -> Collider3d {
+fn heightfield_collider(field: &Heightfield3dAsset, holes: Option<Arc<[u8]>>) -> Collider3d {
     Collider3d::Heightfield {
         rows: field.rows(),
         columns: field.columns(),
         heights: Arc::clone(field.heights()),
+        holes,
         scale: Vec3::new(field.size().x, field.height_scale(), field.size().y),
     }
 }

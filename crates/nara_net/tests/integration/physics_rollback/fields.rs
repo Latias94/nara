@@ -381,6 +381,14 @@ fn pending_3d_fields_change_the_digest_and_restore() {
         Collider3d::Sphere { radius: 2. },
         "radius",
     );
+    let field = |byte| Collider3d::Heightfield {
+        rows: 3,
+        columns: 3,
+        heights: std::sync::Arc::from([0.; 9]),
+        scale: Vec3::ONE,
+        holes: Some(std::sync::Arc::from([byte])),
+    };
+    check(&mut r, a, field(1), field(2), "heightfield cell mask");
     changes!(
         r,
         a,

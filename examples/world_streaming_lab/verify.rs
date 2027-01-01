@@ -218,3 +218,33 @@ pub fn run(dir: Option<&Path>) -> DemoResult {
     runner.finish()?;
     Ok(())
 }
+
+#[cfg(all(test, feature = "world-3d"))]
+#[test]
+fn headless_streaming_trip_and_save_restore() {
+    let mut lab = Lab::new().unwrap();
+    assert!(settle(&mut lab.sim, &[1, 3, HOME, EAST, 7]).unwrap());
+    let check = |sim: &Session, detail| {
+        let d = sim.world().resource::<WorldStreamingDiagnostics>();
+        assert_eq!(
+            (d.mounted_chunks, d.pending_chunks, d.hlod_active_chunks),
+            (9, 0, 9 - detail)
+        );
+        assert_eq!(
+            (d.active_terrain_tiles, d.active_vista_cutouts),
+            (detail, detail)
+        );
+    };
+    check(&lab.sim, 5);
+    migrate(&mut lab).unwrap();
+    check(&lab.sim, 3);
+    assert!(
+        lab.sim
+            .world()
+            .resource::<WorldStreamingDiagnostics>()
+            .retired_chunks
+            > 0
+    );
+    round_trip(&mut lab).unwrap();
+    check(&lab.sim, 4);
+}

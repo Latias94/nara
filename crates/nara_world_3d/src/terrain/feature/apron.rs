@@ -1,7 +1,10 @@
 //! Resident tile topology is independent of the frustum and the shadow pass.
+use super::resources::{
+    ShadowTile, append_coverage, append_shadows, axis_aligned, hash_coverage, relative_bounds,
+};
 use super::*;
 use crate::gpu::Surface;
-type Tile = Surface<Arc<Terrain3d>>;
+pub(super) type Tile = Surface<Arc<Terrain3d>>;
 
 #[derive(Default)]
 pub(super) struct TileGeometry {
@@ -10,6 +13,9 @@ pub(super) struct TileGeometry {
     pub steps: [f32; 4],
     pub half_grids: [f32; 4],
     padded: Option<Arc<[f32]>>,
+    // Word offsets for rects, rect count, hole bits and the coarse shadow directory.
+    pub coverage: [u32; 4],
+    pub has_apron: bool,
     pose: Option<([f64; 3], [f32; 3])>,
 }
 
@@ -140,6 +146,7 @@ pub(super) fn refresh(
     let mut low_edges = [Vec::<EdgeDesc>::new(), Vec::<EdgeDesc>::new()];
     let mut high_edges = [Vec::<EdgeDesc>::new(), Vec::<EdgeDesc>::new()];
     let mut neighbors = vec![[None; 4]; tiles.len()];
+    let mut corners = vec![[None; 4]; tiles.len()];
     let mut resident = HashSet::with_capacity(tiles.len());
     for (i, tile) in tiles.iter().enumerate() {
         resident.insert(tile.entity);
@@ -175,13 +182,27 @@ pub(super) fn refresh(
                 if edges_match(hi, lo) {
                     neighbors[hi.tile_index][hi.side] = Some(lo.tile_index);
                     neighbors[lo.tile_index][lo.side] = Some(hi.tile_index);
-                    break;
+                    continue;
+                }
+                // Match endpoints independently. A diagonal can be resident before
+                // either of its two cardinal neighbors during a streaming update.
+                if axis == 0
+                    && hi.tile_index != lo.tile_index
+                    && hi.render_layers == lo.render_layers
+                    && (0..2).all(|i| (hi.cell[i] - lo.cell[i]).abs() <= 1e-4 * cell_ref)
+                {
+                    let delta = lo.tangent_center - hi.tangent_center;
+                    if (delta.abs() - 0.5 * (hi.tangent_size + lo.tangent_size)).abs() <= pos_eps {
+                        let corner = if delta > 0. { 3 } else { 1 };
+                        corners[hi.tile_index][corner] = Some(lo.tile_index);
+                        corners[lo.tile_index][corner ^ 3] = Some(hi.tile_index);
+                    }
                 }
             }
         }
     }
     cache.retain(|entity, _| resident.contains(entity));
-    for (tile, adjacent) in tiles.iter().zip(neighbors) {
+    for ((tile, adjacent), corners) in tiles.iter().zip(&neighbors).zip(corners) {
         let mut hash = DefaultHasher::new();
         let field = &tile.component.heightfield;
         field.id().hash(&mut hash);
@@ -203,6 +224,69 @@ pub(super) fn refresh(
                 (field.as_ref(), offset, factor)
             })
         });
+        let diagonals = std::array::from_fn(|corner| {
+            let index = corners[corner]?;
+            let other = &tiles[index];
+            let offset = (cache[&other.entity].anchor[1] - y) / scale;
+            let factor = f64::from(other.world_from_local.matrix3.y_axis.y) / scale;
+            (
+                corner,
+                other.component.heightfield.id(),
+                offset.to_bits(),
+                factor.to_bits(),
+            )
+                .hash(&mut hash);
+            Some((other.component.heightfield.as_ref(), offset, factor))
+        });
+        let anchor = cache[&tile.entity].anchor;
+        let settings = &tile.component.settings;
+        hash_coverage(&mut hash, settings, anchor);
+        let mut shadows = Vec::new();
+        if settings.far_shadow_steps > 0 && axis_aligned(tile) {
+            for other in tiles {
+                if other.entity == tile.entity
+                    || !axis_aligned(other)
+                    || !other.component.settings.cast_shadows
+                    || !settings
+                        .render_layers
+                        .intersects(other.component.settings.render_layers)
+                {
+                    continue;
+                }
+                let other_anchor = cache[&other.entity].anchor;
+                let bounds = relative_bounds(tile, anchor, other, other_anchor);
+                let size = field.size();
+                let reach = settings.far_shadow_max_distance;
+                let m = tile.world_from_local.matrix3;
+                let limit = size * 0.5 + Vec2::new(reach / m.x_axis.x, reach / m.z_axis.z);
+                if bounds[0] > limit.x
+                    || bounds[1] > limit.y
+                    || bounds[2] < -limit.x
+                    || bounds[3] < -limit.y
+                {
+                    continue;
+                }
+                let offset = ((other_anchor[1] - y) / scale) as f32;
+                let factor = (f64::from(other.world_from_local.matrix3.y_axis.y) / scale) as f32;
+                (
+                    other.component.heightfield.id(),
+                    other.component.settings.is_vista,
+                    bounds.map(f32::to_bits),
+                    offset.to_bits(),
+                    factor.to_bits(),
+                )
+                    .hash(&mut hash);
+                hash_coverage(&mut hash, &other.component.settings, other_anchor);
+                shadows.push(ShadowTile {
+                    other,
+                    bounds,
+                    offset,
+                    factor,
+                    anchor: other_anchor,
+                });
+            }
+            shadows.sort_unstable_by_key(|s| (s.other.component.settings.is_vista, s.other.entity));
+        }
         steps.map(f32::to_bits).hash(&mut hash);
         half_grids.map(f32::to_bits).hash(&mut hash);
         let revision = hash.finish();
@@ -211,10 +295,22 @@ pub(super) fn refresh(
             geometry.revision = revision;
             geometry.steps = steps;
             geometry.half_grids = half_grids;
-            geometry.padded = adjacent
-                .iter()
-                .any(Option::is_some)
-                .then(|| pad(field, sources));
+            let padded = adjacent.iter().chain(&corners).any(Option::is_some);
+            geometry.has_apron = padded;
+            geometry.coverage = [0; 4];
+            geometry.padded =
+                (padded || settings.needs_coverage() || !shadows.is_empty()).then(|| {
+                    let mut words = if padded {
+                        pad(field, sources, diagonals)
+                    } else {
+                        field.heights().to_vec()
+                    };
+                    geometry.coverage = append_coverage(&mut words, tile, anchor);
+                    if !shadows.is_empty() {
+                        geometry.coverage[3] = append_shadows(&mut words, &shadows);
+                    }
+                    words.into()
+                });
         }
     }
 }
@@ -223,7 +319,8 @@ pub(super) fn refresh(
 fn pad(
     field: &crate::Heightfield3dAsset,
     neighbors: [Option<(&crate::Heightfield3dAsset, f64, f64)>; 4],
-) -> Arc<[f32]> {
+    diagonals: [Option<(&crate::Heightfield3dAsset, f64, f64)>; 4],
+) -> Vec<f32> {
     let stride = field.columns() + 2;
     let mut samples = vec![0.; stride * (field.rows() + 2)];
     for (z, row) in field.heights().chunks_exact(field.columns()).enumerate() {
@@ -231,6 +328,17 @@ fn pad(
             samples[(z + 1) * stride + x + 1] = h * field.height_scale();
         }
     }
+    // Clamp open edges before replacing the matched ones.
+    for row in 1..=field.rows() {
+        let start = row * stride;
+        samples[start] = samples[start + 1];
+        samples[start + stride - 1] = samples[start + stride - 2];
+    }
+    samples.copy_within(stride..2 * stride, 0);
+    samples.copy_within(
+        field.rows() * stride..(field.rows() + 1) * stride,
+        (field.rows() + 1) * stride,
+    );
     for (side, neighbor) in neighbors.into_iter().enumerate() {
         let Some((other, offset, factor)) = neighbor else {
             continue;
@@ -252,7 +360,27 @@ fn pad(
                 (offset + factor * f64::from(other.heights()[src] * other.height_scale())) as f32;
         }
     }
-    samples.into()
+    for (corner, diagonal) in diagonals.into_iter().enumerate() {
+        let east = corner & 1 != 0;
+        let south = corner & 2 != 0;
+        let x = if east { stride - 1 } else { 0 };
+        let z = if south { field.rows() + 1 } else { 0 };
+        let index = z * stride + x;
+        samples[index] = if let Some((other, offset, factor)) = diagonal {
+            let col = if east { 1 } else { other.columns() - 2 };
+            let row = if south { 1 } else { other.rows() - 2 };
+            (offset
+                + factor
+                    * f64::from(
+                        other.heights()[row * other.columns() + col] * other.height_scale(),
+                    )) as f32
+        } else {
+            let row = z.clamp(1, field.rows());
+            let col = x.clamp(1, field.columns());
+            0.5 * (samples[row * stride + x] + samples[z * stride + col])
+        };
+    }
+    samples
 }
 
 #[test]
@@ -344,4 +472,49 @@ fn non_dyadic_offsets_scaled_tiles_match_and_disjoint_layers_stay_isolated() {
     assert!(cache[&tiles[0].entity].half_grids[2] > 0.);
     // Layer 1 tile at the exact same position must never stitch to layer 0 tile.
     assert!(cache[&tiles[2].entity].padded.is_none());
+}
+
+#[test]
+fn four_tiles_stitch_every_edge_and_diagonal_in_scaled_height_space() {
+    let mut world = World::new();
+    let tiles = [(0., 0.), (2., 0.), (0., 2.), (2., 2.)].map(|(x, z)| {
+        let y = x + 2. * z;
+        let field = crate::Heightfield3dAsset::from_fn(3, 3, Vec2::splat(2.), 2., |u, v| {
+            (100. + x + u + 10. * (z + v) - y) * 0.5
+        })
+        .unwrap();
+        Surface::new(
+            world.spawn_empty().id(),
+            Arc::new(Terrain3d::new(field)),
+            nara_core::Affine3A::from_translation(Vec3::new(x, y, z)),
+        )
+        .unwrap()
+    });
+    let mut cache = HashMap::new();
+    refresh(&world, &mut cache, &tiles, [0.; 3]);
+    for tile in &tiles {
+        let g = &cache[&tile.entity];
+        let [x, y, z] = g.anchor.map(|v| v as f32);
+        let padded = g.padded.as_ref().unwrap();
+        for j in 0..5 {
+            for i in 0..5 {
+                let u = x + i as f32 - 2.;
+                let v = z + j as f32 - 2.;
+                if (-1.0..=3.0).contains(&u) && (-1.0..=3.0).contains(&v) {
+                    assert_eq!(padded[j * 5 + i] + y, 100. + u + 10. * v);
+                } else {
+                    assert!(padded[j * 5 + i] > 70.);
+                }
+            }
+        }
+    }
+    let [nw, _, _, se] = tiles;
+    let diagonal = [nw, se];
+    refresh(&world, &mut cache, &diagonal, [0.; 3]);
+    assert_eq!(
+        cache[&diagonal[0].entity].padded.as_ref().unwrap()[24],
+        122.
+    );
+    refresh(&world, &mut cache, &diagonal[..1], [0.; 3]);
+    assert!(!cache[&diagonal[0].entity].has_apron);
 }

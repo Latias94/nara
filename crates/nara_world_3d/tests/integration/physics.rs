@@ -23,6 +23,54 @@ fn app() -> App {
     app
 }
 
+#[test]
+fn native_heightfield_hole_only_drops_the_sphere_above_the_carved_cell() {
+    use nara_physics3d::{PhysicsBackend, PhysicsError3d};
+    for backend in [PhysicsBackend::Rapier, PhysicsBackend::Baryx] {
+        if matches!(
+            PhysicsWorld3d::try_with_backend(backend),
+            Err(PhysicsError3d::BackendUnavailable(_))
+        ) {
+            continue;
+        }
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin,
+            SpatialPlugin,
+            Physics3dPlugin::with_backend(backend),
+            World3dSimulationPlugin,
+        ))
+        .unwrap();
+        let mut terrain =
+            Terrain3d::new(Heightfield3dAsset::flat(4, 5, Vec2::new(8., 6.), 0.).unwrap());
+        // Row 2, column 1 is cell 9. Its neighbor is solid.
+        terrain.settings.holes = vec![0, 2];
+        let world = app.world_mut().unwrap();
+        world.spawn((terrain, TerrainCollider3d));
+        let [open, solid] = [-1., 1.].map(|x| {
+            world
+                .spawn((
+                    RigidBody3d::Dynamic,
+                    Velocity3d::default(),
+                    Collider3d::sphere(0.2),
+                    Transform::from_xyz(x, 2., 2.),
+                ))
+                .id()
+        });
+        for _ in 0..120 {
+            tick(&mut app);
+        }
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        let y = |e| physics.body_pose(e).unwrap().translation.y;
+        assert!(y(open) < -4., "{backend:?} open {}", y(open));
+        assert!(
+            (y(solid) - 0.2).abs() < 0.015,
+            "{backend:?} solid {}",
+            y(solid)
+        );
+    }
+}
+
 fn tick(app: &mut App) {
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
 }
@@ -128,6 +176,7 @@ fn bridge_shares_height_storage_replaces_revisions_and_retires_generated_collide
         let entity = app.world().entity(terrain);
         let collider = entity.get_ref::<Collider3d>().unwrap();
         let Collider3d::Heightfield {
+            holes,
             rows,
             columns,
             heights,
@@ -136,6 +185,7 @@ fn bridge_shares_height_storage_replaces_revisions_and_retires_generated_collide
         else {
             panic!("expected heightfield");
         };
+        assert!(holes.is_none());
         assert!(Arc::ptr_eq(heights, field.heights()));
         assert_eq!((*rows, *columns), (field.rows(), field.columns()));
         assert_eq!(
