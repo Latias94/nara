@@ -133,10 +133,12 @@ impl Offscreen {
         let width = extent.width / N as u32;
         let mut views = ExtractedViews::default();
         for (index, (camera, pose)) in cameras.into_iter().enumerate() {
+            let camera_settings = world.get::<Camera>(camera).unwrap();
+            let clear = camera_settings.clear_color.unwrap_or(Color::BLACK);
             let viewport =
                 ViewportRect::new(index as u32 * width, 0, width, extent.height).unwrap();
             views.push(ExtractedView {
-                view_layers: world.get::<Camera>(camera).unwrap().render_layers.mask(),
+                view_layers: camera_settings.render_layers.mask(),
                 id: self.views[index],
                 camera_entity: camera,
                 target: RenderTarget::Image(image.image()),
@@ -147,9 +149,9 @@ impl Offscreen {
                     .unwrap()
                     .into(),
                 load: if index == 0 {
-                    ViewLoadOp::Clear(Color::BLACK)
+                    ViewLoadOp::Clear(clear)
                 } else {
-                    ViewLoadOp::ClearViewport(Color::BLACK)
+                    ViewLoadOp::ClearViewport(clear)
                 },
             });
         }
@@ -340,6 +342,143 @@ fn infinite_ocean_exclusion_and_custom_surface_reuse_pipelines() {
 
 #[path = "wave21b_lighting.rs"]
 mod wave21b_lighting;
+
+mod gpu_native {
+    use super::*;
+    use nara_world_3d::{River3d, RiverControlPoint3d};
+
+    #[test]
+    #[ignore = "requires a native Metal or Vulkan adapter"]
+    fn grazing_river_filters_rapids_with_and_without_atmosphere() {
+        const WIDTH: usize = 384;
+        const HEIGHT: usize = 320;
+        let mut render = Offscreen::new(WIDTH as u32, HEIGHT as u32).without_post_processing();
+        let mut world = World::new();
+        let camera = world
+            .spawn(Camera {
+                clear_color: Some(Color::rgb(0.48, 0.72, 0.94)),
+                ..Camera::pbr_3d()
+            })
+            .id();
+        world.spawn(AmbientLight {
+            color: Color::WHITE,
+            intensity: 0.8,
+        });
+        let river = world
+            .spawn(River3d {
+                points: [-125.0, -60.0]
+                    .map(|z| RiverControlPoint3d {
+                        position: Vec3::new(0.0, 0.0, z),
+                        half_width: 6.0,
+                        flow_speed: 1.6,
+                        rapids: 0.8,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ..Default::default()
+            })
+            .id();
+        let focus = Vec3::NEG_Z * 90.0;
+        let pose = Transform::from_xyz(0.0, 6.0, 0.0)
+            .try_looking_at(focus, Vec3::Y)
+            .unwrap();
+        let projection = CameraProjection::Perspective {
+            fov_y: 0.35,
+            near: 0.1,
+            far: None,
+        };
+        // Project only the interior 70..115 m reach (Up.V = 0.052..0.085).
+        // Even at its far end the center 48 columns lie within half the bank width.
+        let viewport = ViewportRect::new(0, 0, WIDTH as u32, HEIGHT as u32).unwrap();
+        let lens = Camera {
+            projection,
+            ..Camera::pbr_3d()
+        };
+        let row = |distance| {
+            lens.world_to_viewport(Vec3::NEG_Z * distance, pose.affine().into(), viewport)
+                .unwrap()
+                .y
+                .round() as usize
+        };
+        let rows = row(115.0)..row(70.0);
+        let columns = WIDTH / 2 - 24..WIDTH / 2 + 24;
+        assert!(rows.len() >= 28);
+        let luma = |p: [u8; 4]| {
+            0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+        };
+        let [clear, sky] = [false, true].map(|atmosphere| {
+            if atmosphere {
+                world.entity_mut(camera).insert(AtmosphericSky3d::noon());
+            }
+            let (pixels, _) = render.render(&world, camera, pose, projection);
+            render.capture(
+                if atmosphere {
+                    "river_sky"
+                } else {
+                    "river_clear"
+                },
+                &pixels,
+            );
+            let mut max_step = 0.0_f32;
+            let mut sum = 0.0;
+            for y in rows.clone() {
+                for x in columns.clone() {
+                    let i = y * WIDTH + x;
+                    assert_ne!(
+                        pixels[i][..3],
+                        [0; 3],
+                        "black river at ({x}, {y}), sky={atmosphere}"
+                    );
+                    let value = luma(pixels[i]);
+                    sum += value;
+                    for neighbor in [i + 1, i + WIDTH] {
+                        max_step = max_step.max((value - luma(pixels[neighbor])).abs());
+                    }
+                }
+            }
+            let mean = sum / (rows.len() * columns.len()) as f32;
+            assert!(
+                max_step < 12.0,
+                "sky={atmosphere}, mean={mean}, max step={max_step}"
+            );
+            if !atmosphere {
+                assert!(mean + 10.0 < luma(pixels[WIDTH / 2]), "missing river");
+            }
+            mean
+        });
+        assert!(sky > clear + 10.0, "sky={sky}, clear={clear}");
+
+        // Resolve the 0.42 m chop at the same grazing angle. With constant
+        // ambient light and no sky or foam, only Fresnel varies across the strip.
+        world.entity_mut(camera).remove::<AtmosphericSky3d>();
+        for point in &mut world.get_mut::<River3d>(river).unwrap().points {
+            point.rapids = 0.0;
+        }
+        let close = Transform::from_translation(focus + Vec3::new(0.0, 0.3, 4.5))
+            .try_looking_at(focus, Vec3::Y)
+            .unwrap();
+        let (pixels, _) = render.render(
+            &world,
+            camera,
+            close,
+            CameraProjection::Orthographic {
+                height: 0.5,
+                zoom: 1.0,
+                near: 0.1,
+                far: 10.0,
+            },
+        );
+        render.capture("river_resolved", &pixels);
+        let values = (HEIGHT / 4..3 * HEIGHT / 4).map(|y| pixels[y * WIDTH + WIDTH / 2][2]);
+        let minimum = values.clone().min().unwrap();
+        assert!(
+            minimum > 0,
+            "back-facing resolved slopes lost all transmission"
+        );
+        let range = values.max().unwrap() - minimum;
+        assert!(range > 8, "resolved ripple contrast lost: {range}");
+    }
+}
 
 fn world_app() -> App {
     let mut app = App::new();

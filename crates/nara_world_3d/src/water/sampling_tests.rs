@@ -14,6 +14,126 @@ use crate::gpu::Surface;
 use super::{Water3d, foam::FoamPosePath, water_elapsed_from_time};
 
 #[test]
+fn water_fragment_variants_take_both_footprints_before_divergence() {
+    use crate::shader::builtin::{WATER_3D, WATER_CUSTOM, WATER_REACTIVE};
+    use naga::{DerivativeAxis, Expression, ShaderStage, Statement};
+    use nara_pbr_shader::binding_budget::assert_webgpu_core;
+
+    // Naga 30 disables fragment uniformity diagnostics. In addition to full
+    // validation and binding reflection, inspect the straight-line IR prefix
+    // from each fragment entry down to the shared wave sampler.
+    fn prefix(function: &naga::Function) -> impl Iterator<Item = &Statement> {
+        function.body.iter().take_while(|statement| {
+            matches!(
+                statement,
+                Statement::Emit(_) | Statement::Call { .. } | Statement::Store { .. }
+            )
+        })
+    }
+
+    for (name, source, fragment) in [
+        ("water", WATER_3D(), "fs_main"),
+        ("custom", WATER_CUSTOM(), "fs_main"),
+        ("reactive", WATER_REACTIVE(), "fs_reactive"),
+    ] {
+        let entries = assert_webgpu_core(name, source, false);
+        assert_eq!(entries.len(), 2);
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let mut caller = &module
+            .entry_points
+            .iter()
+            .find(|entry| entry.stage == ShaderStage::Fragment && entry.name == fragment)
+            .unwrap()
+            .function;
+        let path = if fragment == "fs_main" {
+            &["sample_water", "sample_water_waves"][..]
+        } else {
+            &["sample_water_waves"][..]
+        };
+        for &callee in path {
+            caller = prefix(caller)
+                .find_map(|statement| match statement {
+                    Statement::Call { function, .. }
+                        if module.functions[*function].name.as_deref() == Some(callee) =>
+                    {
+                        Some(&module.functions[*function])
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}: expected unconditional call to {callee}"));
+        }
+        let mut axes = Vec::new();
+        for statement in prefix(caller) {
+            if let Statement::Emit(range) = statement {
+                for handle in range.clone() {
+                    if let Expression::Derivative { axis, .. } = caller.expressions[handle] {
+                        axes.push(axis);
+                    }
+                }
+            }
+        }
+        for axis in [DerivativeAxis::X, DerivativeAxis::Y] {
+            assert_eq!(axes.iter().filter(|&&a| a == axis).count(), 2, "{name}");
+        }
+    }
+}
+
+#[test]
+fn water_visible_slopes_preserve_overhead_views_and_grazing_transmission() {
+    for height in [0.04_f32, 0.05, 0.09, 0.15, 0.8, 1.0] {
+        let v = Vec3::new(0.0, height, (1.0 - height * height).sqrt());
+        let t = ((height - 0.25) / 0.5).clamp(0.0, 1.0);
+        let grazing = 1.0 - t * t * (3.0 - 2.0 * t);
+        for slope in (-150..=150)
+            .map(|step| step as f32 * 0.001)
+            .chain([-1.0, 1.0])
+        {
+            let n = Vec3::new(0.15, 1.0, slope).normalize();
+            let deficit = height - n.dot(v);
+            let margin = 0.2 * height;
+            let visible = if grazing > 0.0 && deficit > margin {
+                n.lerp(Vec3::Y, grazing * (1.0 - margin / deficit).powi(2))
+                    .normalize()
+            } else {
+                n
+            };
+            if height >= 0.75 || n.dot(v) >= height {
+                assert_eq!(visible, n);
+            }
+            if height <= 0.25 {
+                assert!(visible.dot(v) >= 0.6 * height);
+            }
+            let mut ray = (-v).reflect(visible);
+            if ray.y < 0.0 {
+                ray = (ray - ray.y * Vec3::Y).normalize_or(Vec3::Y);
+            }
+            assert!(ray.is_normalized() && ray.y >= 0.0);
+        }
+    }
+}
+
+#[test]
+fn river_foam_mean_matches_resolved_crest_coverage() {
+    use std::f32::consts::PI;
+    for step in 0..=100 {
+        let amplitude = 0.32 + 0.68 * step as f32 / 100.0;
+        let coverage = |phase: f32| {
+            let t = ((amplitude * phase.cos() - 0.64) / 0.32).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let average = |arc: f32, count: usize| {
+            (0..count)
+                .map(|i| coverage(arc * (i as f32 + 0.5) / count as f32))
+                .sum::<f32>()
+                * arc
+                / (PI * count as f32)
+        };
+        let arc = (0.64 / amplitude).min(1.0).acos();
+        assert!((average(arc, 4) - average(PI, 4096)).abs() < 0.0005);
+    }
+}
+
+#[test]
 fn water_and_fft_shader_buffer_layouts_match_rust() {
     use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D};
 

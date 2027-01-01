@@ -187,6 +187,46 @@ fn finite_geometry_and_stable_draws() -> DemoResult<()> {
     Ok(())
 }
 
+fn check_upstream_pixels(
+    shot: CameraShotKind,
+    camera: &Camera,
+    pose: Transform,
+    extent: Extent2d,
+    pixels: &[u8],
+) {
+    let viewport = ViewportRect::new(0, 0, extent.width, extent.height).unwrap();
+    let rgb = |x: usize, y: usize| {
+        let start = 4 * (y * extent.width as usize + x);
+        &pixels[start..start + 3]
+    };
+    let sky = rgb(extent.width as usize / 2, 0);
+    let mut contrast = 0;
+    let mut samples = 0;
+    // Stay within the central half of the upstream ribbon beyond the millpond.
+    for station in 80..=156 {
+        let z = -0.5 * station as f32;
+        for cross in -5..=5 {
+            let x = river_center_x(z) + river_half_width(z) * 0.1 * cross as f32;
+            let point = Vec3::new(x, river_water_y(z), z);
+            let pixel = camera
+                .world_to_viewport(point, pose.affine().into(), viewport)
+                .unwrap();
+            assert!(
+                (0.0..extent.width as f32).contains(&pixel.x)
+                    && (0.0..extent.height as f32).contains(&pixel.y)
+            );
+            let water = rgb(pixel.x as usize, pixel.y as usize);
+            assert_ne!(water, [0; 3], "{shot:?} black upstream pixel at {pixel:?}");
+            contrast += u32::from(water[1].abs_diff(sky[1]));
+            samples += 1;
+        }
+    }
+    assert!(
+        contrast > 8 * samples,
+        "{shot:?} upstream reach blends into sky"
+    );
+}
+
 #[test]
 #[ignore = "requires a GPU and MILL_ART_OUTPUT directory"]
 fn world_portraits() -> DemoResult<()> {
@@ -205,8 +245,8 @@ fn world_portraits() -> DemoResult<()> {
         ),
         ..Default::default()
     };
-    let mut builder =
-        OffscreenRunner::builder(gpu, app, Extent2d::new(1152, 648).unwrap(), config)?;
+    let extent = Extent2d::new(1152, 648).unwrap();
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
     let target = RenderTarget::Image(builder.primary_image().image());
     let world = builder.app_mut().world_mut()?;
     build(world)?;
@@ -228,6 +268,13 @@ fn world_portraits() -> DemoResult<()> {
         .into_iter()
         .zip([0.0, 1.0, 2.0, 3.0, 0.45])
     {
+        let (eye, focus, lens) = shot.pose();
+        let pose = Transform::from_translation(eye).looking_at(focus, Y);
+        let projection = CameraProjection::Perspective {
+            fov_y: 2.0 * (12.0 / lens).atan(),
+            near: 0.15,
+            far: None,
+        };
         runner.runtime_mut().with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 let ctrl = SeasonController::at(
@@ -256,15 +303,8 @@ fn world_portraits() -> DemoResult<()> {
                     intensity: c.ambient_intensity,
                     color: Color::rgb(0.82, 0.89, 1.0),
                 });
-                let (eye, focus, lens) = shot.pose();
-                world
-                    .entity_mut(cam)
-                    .insert(Transform::from_translation(eye).looking_at(focus, Y));
-                world.get_mut::<Camera>(cam).unwrap().projection = CameraProjection::Perspective {
-                    fov_y: 2.0 * (12.0 / lens).atan(),
-                    near: 0.15,
-                    far: None,
-                };
+                world.entity_mut(cam).insert(pose);
+                world.get_mut::<Camera>(cam).unwrap().projection = projection;
             })
         })?;
         // Settle at the scrub cadence after accelerating surface accumulation, as in --verify.
@@ -278,6 +318,22 @@ fn world_portraits() -> DemoResult<()> {
             work.total_bind_group_calls()
         );
         runner.write_primary_png(&output, out.join(format!("{}.png", shot.slug())))?;
+        if matches!(
+            shot,
+            CameraShotKind::HeroPanorama | CameraShotKind::SeasonWitness
+        ) {
+            let camera = Camera {
+                projection,
+                ..Camera::pbr_3d()
+            };
+            check_upstream_pixels(
+                shot,
+                &camera,
+                pose,
+                extent,
+                &runner.readback_primary(&output)?,
+            );
+        }
     }
     for step in 0..16 {
         runner.runtime_mut().with_driver_scope(|scope| {
