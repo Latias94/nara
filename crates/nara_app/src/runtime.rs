@@ -266,11 +266,16 @@ impl RuntimeScopeError {
     }
 }
 
+struct PendingResume {
+    settings: ResumeSimulationSettings,
+    rebase: bool,
+}
+
 /// Drives a started App and its close participants on the thread that owns the World.
 pub struct RuntimeInstance {
     suspended: bool,
     resume: ResumeSimulationReport,
-    pending_resume: Option<ResumeSimulationSettings>,
+    pending_resume: Option<PendingResume>,
     app: App,
     generation: RuntimeGeneration,
     state: RuntimeState,
@@ -424,6 +429,9 @@ impl RuntimeInstance {
         snapshot: &crate::FixedTimelineSnapshot,
     ) -> Result<(), crate::FixedCheckpointError> {
         self.app.restore_fixed_timeline(snapshot)?;
+        if let Some((ticket, _)) = self.pending {
+            self.cancel_pending_control(ticket);
+        }
         self.last_frame = None;
         crate::pause::project(&mut self.app.world);
         if self.state().is_live() {
@@ -1083,7 +1091,10 @@ impl RuntimeInstance {
             ..Default::default()
         };
         self.suspended = false;
-        self.pending_resume = Some(settings);
+        self.pending_resume = Some(PendingResume {
+            settings,
+            rebase: true,
+        });
         self.publish_simulation();
         Ok(())
     }
@@ -1108,16 +1119,39 @@ impl RuntimeInstance {
     ) -> Result<AppFrameOutcome, AppRunError> {
         crate::pause::project(&mut self.app.world);
         let paused = paused_interval || time::get::<RuntimeTimeSettings>(self.world())?.paused();
-        let pending = self.pending_resume.take();
-        let rebase = self.suspended || pending.is_some();
+        // TaskUpdate consumes the host sample even if the gate stays closed.
+        // Only the first resumed host interval is rebased. Plan virtual time
+        // against a copy until FrameTime::start commits the clocks.
+        let rebase = self.suspended
+            || self
+                .pending_resume
+                .as_mut()
+                .is_some_and(|pending| std::mem::take(&mut pending.rebase));
+        let delta = if rebase { Duration::ZERO } else { delta };
+        let mut report = self.resume;
         let drive = if self.suspended || self.resume.awaiting_authority {
             time::FrameDrive::DisplayBoundary { paused: true }
-        } else if let Some(resume) = pending {
-            self.resume.admit(resume, &self.app.world, paused)?
+        } else if let Some(pending) = &self.pending_resume {
+            report.admit(pending.settings, &self.app.world, paused)?
         } else {
             time::FrameDrive::Elapsed { paused }
         };
+        if matches!(drive, time::FrameDrive::BoundedResume { .. }) {
+            return self
+                .app
+                .run_frame_with_start(delta, drive, true, |world, time| {
+                    self.pending_resume = None;
+                    if !time.paused {
+                        self.resume = report;
+                        world.insert_resource(report);
+                        world.insert_resource(SimulationAvailability::Active);
+                    } else {
+                        world.insert_resource(SimulationAvailability::UserPaused);
+                    }
+                });
+        }
+        self.pending_resume = None;
         self.publish_simulation();
-        self.app.run_elapsed_frame(delta, drive, rebase)
+        self.app.run_frame(delta, drive, true)
     }
 }

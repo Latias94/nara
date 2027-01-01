@@ -692,3 +692,126 @@ fn switching_to_preserve_rejects_retained_work_above_the_debt_cap() {
             .is_ok()
     );
 }
+
+#[derive(nara_ecs::Resource, Default)]
+struct Gate(std::sync::atomic::AtomicBool);
+
+fn gated_runtime() -> RuntimeInstance {
+    let mut app = overloaded(ms(10), FixedCatchUpPolicy::PreserveDebt);
+    app.insert_resource(ResumeSimulationSettings {
+        policy: BoundedCatchUp,
+        max_steps: NonZeroU32::new(2).unwrap(),
+        ..Default::default()
+    })
+    .unwrap();
+    app.init_resource::<Gate>().unwrap();
+    app.add_fixed_tick_gate(|world| {
+        world
+            .resource::<Gate>()
+            .0
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
+    RuntimeInstance::start(app).unwrap()
+}
+
+fn open_gate(r: &RuntimeInstance) {
+    r.world()
+        .resource::<Gate>()
+        .0
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn timeline_restore_does_not_apply_abandoned_step_ticket() {
+    let mut r = gated_runtime();
+    let saved = r.capture_fixed_timeline().unwrap();
+    r.request_control(RuntimeControl::Pause);
+    drive(&mut r, ms(0));
+    let RuntimeControlRequestResult::Accepted(ticket) =
+        r.request_control(RuntimeControl::StepFixedTick)
+    else {
+        panic!()
+    };
+    assert_eq!(drive(&mut r, ms(10)).fixed_steps, 0);
+    assert_eq!(
+        r.control_status(ticket),
+        Some(RuntimeControlStatus::Pending)
+    );
+    r.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(
+        r.control_status(ticket),
+        Some(RuntimeControlStatus::Failed(
+            RuntimeControlFailure::Cancelled
+        ))
+    );
+    assert_eq!(r.state(), RuntimeState::Running);
+    assert_eq!(r.pending_control(), None);
+    open_gate(&r);
+    let outcome = r.drive_elapsed(ms(20)).unwrap();
+    assert_eq!(outcome.frame_kind(), Some(RuntimeFrameKind::FullFrame));
+    assert_eq!(outcome.frame().unwrap().status.fixed_steps, 2);
+    assert_eq!(r.world().resource::<FixedTime>().tick(), 2);
+}
+
+#[test]
+fn timeline_restore_cancels_pause_and_resume_but_keeps_stop() {
+    let mut r = gated_runtime();
+    let saved = r.capture_fixed_timeline().unwrap();
+    for control in [
+        RuntimeControl::Pause,
+        RuntimeControl::Resume,
+        RuntimeControl::Stop,
+    ] {
+        if control == RuntimeControl::Resume {
+            r.request_control(RuntimeControl::Pause);
+            drive(&mut r, ms(0));
+        }
+        let RuntimeControlRequestResult::Accepted(ticket) = r.request_control(control) else {
+            panic!()
+        };
+        r.restore_fixed_timeline(&saved).unwrap();
+        if control == RuntimeControl::Stop {
+            assert_eq!(
+                r.control_status(ticket),
+                Some(RuntimeControlStatus::Pending)
+            );
+            assert_eq!(
+                r.drive_elapsed(ms(0)).unwrap().state(),
+                RuntimeState::Stopping
+            );
+        } else {
+            assert_eq!(
+                r.control_status(ticket),
+                Some(RuntimeControlStatus::Failed(
+                    RuntimeControlFailure::Cancelled
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn initially_blocked_bounded_resume_preserves_nonzero_admission() {
+    let mut r = gated_runtime();
+    resume(&mut r, ms(20));
+    let pending = report(&r);
+    for delta in [DAY, ms(10)] {
+        assert_eq!(drive(&mut r, delta).fixed_steps, 0);
+        assert_eq!(r.world().resource::<VirtualTime>().elapsed(), ms(0));
+        assert_eq!(report(&r), pending);
+        assert_eq!(
+            r.simulation_availability(),
+            SimulationAvailability::ResumePending
+        );
+    }
+    assert_eq!(r.world().resource::<RealTime>().elapsed(), ms(10));
+    open_gate(&r);
+    let status = drive(&mut r, ms(0));
+    assert_eq!((status.fixed_steps, status.virtual_delta), (2, ms(20)));
+    assert_eq!(r.world().resource::<VirtualTime>().elapsed(), ms(20));
+    assert_eq!(report(&r).admitted_virtual_delta, ms(20));
+    assert_eq!(report(&r).discarded_duration, ms(0));
+    assert_eq!(report(&r).resume_serial, pending.resume_serial);
+    assert_eq!(r.simulation_availability(), SimulationAvailability::Active);
+    assert_eq!(drive(&mut r, ms(0)).fixed_steps, 0);
+}

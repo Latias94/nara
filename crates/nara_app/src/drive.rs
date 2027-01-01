@@ -153,7 +153,7 @@ impl App {
         if starting {
             time = time::FrameTime::resume(&self.world, delta, steps)?;
         }
-        self.run_planned_frame(time, Instant::now(), None)
+        self.run_planned_frame(time, Instant::now(), None, |_, _| {})
             .map_err(|error| {
                 AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
             })
@@ -291,29 +291,33 @@ impl App {
         self.check_health()
     }
 
-    /// A suspended or first resumed interval never contributes to RealTime.
-    /// Bounded resume carries the admitted virtual sample separately in the drive.
-    pub(super) fn run_elapsed_frame(
-        &mut self,
-        delta: Duration,
-        drive: FrameDrive,
-        rebase: bool,
-    ) -> Result<AppFrameOutcome, AppRunError> {
-        self.run_frame(if rebase { Duration::ZERO } else { delta }, drive, true)
-    }
-
     pub(super) fn run_frame(
         &mut self,
         delta: Duration,
         drive: FrameDrive,
         poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        self.run_frame_with_start(delta, drive, poll_services, |_, _| {})
+    }
+
+    pub(super) fn run_frame_with_start(
+        &mut self,
+        delta: Duration,
+        drive: FrameDrive,
+        poll_services: bool,
+        on_start: impl FnOnce(&mut World, &time::FrameTime),
+    ) -> Result<AppFrameOutcome, AppRunError> {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
         crate::pause::project(&mut self.world);
         let time = time::FrameTime::plan(&self.world, delta, drive)?;
-        self.run_planned_frame(time, started_at, poll_services.then_some((delta, drive)))
+        self.run_planned_frame(
+            time,
+            started_at,
+            poll_services.then_some((delta, drive)),
+            on_start,
+        )
     }
 
     fn run_planned_frame(
@@ -321,6 +325,7 @@ impl App {
         mut time: time::FrameTime,
         started_at: Instant,
         service_sample: Option<(Duration, FrameDrive)>,
+        on_start: impl FnOnce(&mut World, &time::FrameTime),
     ) -> Result<AppFrameOutcome, AppRunError> {
         let poll_services = service_sample.is_some();
         let mut run_services = poll_services;
@@ -341,6 +346,7 @@ impl App {
             }
         }
         time.start(&mut self.world, started_at, !poll_services)?;
+        on_start(&mut self.world, &time);
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::open(&mut self.world);
         #[cfg(feature = "profiling")]

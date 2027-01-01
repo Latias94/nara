@@ -194,7 +194,7 @@ impl ActionState {
                 changed.insert(
                     seat,
                     maps.get(seat)
-                        .map_or_else(|| maps.pulse_fence(seat), |m| m.generation.0),
+                        .map_or_else(|| maps.cancellation_fence(seat), |m| m.generation.0),
                 );
             }
         }
@@ -214,7 +214,11 @@ impl ActionState {
                 PendingEvent::Pulse { key, sequence, .. }
                     if key.context.as_str() == ActionContext::GAMEPLAY_NAME =>
                 {
-                    *sequence > maps.pulse_fence(key.seat)
+                    let keep = *sequence > maps.cancellation_fence(key.seat);
+                    if !keep {
+                        discarded.insert(key.seat);
+                    }
+                    keep
                 }
                 _ => true,
             });
@@ -285,15 +289,7 @@ impl ActionState {
             _ => true,
         });
         pending.relative_tail_open = false;
-        for seat in discarded.into_iter().chain(changed.keys().copied()) {
-            if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
-                && !pending.buffer_discards.contains(&seat)
-            {
-                pending.overflowed = true;
-                break;
-            }
-            pending.buffer_discards.insert(seat);
-        }
+        pending.discard_buffers(discarded.into_iter().chain(changed.keys().copied()));
     }
 
     fn reconcile_layers(&mut self, maps: &ActionMaps) {
@@ -370,13 +366,58 @@ impl ActionState {
         });
     }
 
+    pub(crate) fn remember_submitted_presses(
+        &mut self,
+        maps: &ActionMaps,
+        actions: &RecordedActions,
+    ) -> bool {
+        for edge in actions.edges() {
+            if edge.phase == ActionPhase::Started
+                && edge.context.as_str() == ActionContext::GAMEPLAY_NAME
+                && maps.get(edge.seat).is_none()
+            {
+                if self.submitted_seats.len() == MAX_FIXED_EDGES
+                    && !self.submitted_seats.contains(&edge.seat)
+                {
+                    return false;
+                }
+                self.submitted_seats.insert(edge.seat);
+            }
+        }
+        true
+    }
+
     pub(crate) fn advance_fixed(&mut self, maps: &ActionMaps, now: Duration) {
         if self.restored {
             return;
         }
         self.invalidate_mappings(maps);
+        // Display frames can observe a barrier before the buffer is available.
+        // Acknowledge its watermark only when we publish the next fixed snapshot.
+        let pending = self.edges.pending.get_or_insert_default();
+        let watermark = maps.cancellation_watermark();
+        if watermark > self.fixed_barrier {
+            let cancelled =
+                |seat: &InputSeatId| maps.cancellation_fence(*seat) > self.fixed_barrier;
+            pending.discard_buffers(self.submitted_seats.iter().copied().filter(cancelled));
+            self.submitted_seats.retain(|seat| !cancelled(seat));
+            maps.buffered.visit(|seat| {
+                if cancelled(&seat) {
+                    pending.discard_buffers([seat]);
+                }
+            });
+            // A standalone consumer may also have seeded its own buffer. Include
+            // retired seats after known presses so idle seat churn cannot crowd them out.
+            for seat in maps.retired_seats().filter(cancelled) {
+                if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS {
+                    break;
+                }
+                pending.buffer_discards.insert(seat);
+            }
+            self.fixed_barrier = watermark;
+        }
         if maps.take_retirement_overflow() {
-            self.edges.pending.get_or_insert_default().overflowed = true;
+            pending.overflowed = true;
         }
         self.reconcile_layers(maps);
         self.held.retain(|key, held| {
@@ -416,15 +457,6 @@ impl ActionState {
         // queued taps and motion, retaining only a release of a prior tick's hold.
         if maps.input_block.is_some() || !maps.context_stack().is_empty() {
             let pending = self.edges.pending.get_or_insert_default();
-            for seat in maps.blocked_gameplay_seats() {
-                if pending.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
-                    && !pending.buffer_discards.contains(&seat)
-                {
-                    pending.overflowed = true;
-                    break;
-                }
-                pending.buffer_discards.insert(seat);
-            }
             let mut seen = BTreeSet::new();
             pending.events.retain_mut(|event| match event {
                 PendingEvent::Pulse { key, .. }

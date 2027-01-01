@@ -757,3 +757,93 @@ fn overlay_cancels_live_recording_without_filtering_playback() {
     assert_eq!(playback.world().resource::<Score>().0, score);
     assert_eq!(score, 11);
 }
+
+#[test]
+fn loaded_discard_only_snapshot_survives_fixed_capture_once() {
+    use nara_input::{ActionState, InputSeatId, RecordedActions, VirtualActionPulse};
+    let seat = InputSeatId::new(17);
+    let maps = ActionMaps::default();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    for with_edges in [false, true] {
+        let mut state = ActionState::default();
+        let snapshot = if with_edges {
+            assert!(state.pulse(VirtualActionPulse::new(seat, ActionId::new("old").unwrap())));
+            let mut recorded = ActionState::default();
+            recording_with_buffered_press().ticks()[0].load_input(&mut recorded);
+            RecordedActions::from_state(&recorded)
+        } else {
+            RecordedActions::default()
+        }
+        .with_buffer_discards([seat])
+        .unwrap();
+        snapshot.load_input(&mut state);
+        assert_eq!(RecordedActions::from_state(&state), snapshot);
+        let captured = state.capture_fixed_input(&maps, step, 1).unwrap();
+        assert_eq!(captured.buffer_discards(), [seat]);
+        assert_eq!(captured.edges(), snapshot.edges());
+        let next = state.capture_fixed_input(&maps, step * 2, 2).unwrap();
+        assert!(next.buffer_discards().is_empty() && next.edges().is_empty());
+    }
+}
+
+#[test]
+fn replay_discards_unmapped_virtual_presses_after_modal_transitions() {
+    use nara_input::{
+        ActionBuffer, ActionState, InputContextLayer, InputSeatId, ModalPolicy, VirtualActionPulse,
+    };
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let seat = InputSeatId::new(17);
+    let build = || {
+        let mut app = fixture();
+        app.insert_resource(ActionBuffer::default().with_window("jump", step * 8))
+            .unwrap();
+        app
+    };
+    for global in [false, true] {
+        let mut app = build();
+        edit(&mut app).start_recording(digest);
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<ActionState>()
+                .pulse(VirtualActionPulse::new(
+                    seat,
+                    ActionId::new("jump").unwrap()
+                ))
+        );
+        app.step_fixed(step).unwrap();
+        let mut layer =
+            InputContextLayer::new(ActionContext::navigation(), 30, ModalPolicy::BlockLower);
+        if !global {
+            layer = layer.for_seat(seat);
+        }
+        {
+            let mut maps = app.world_mut().unwrap().resource_mut::<ActionMaps>();
+            let token = maps.push_context(layer).unwrap();
+            assert!(maps.pop_context(token));
+        }
+        app.step_fixed(step).unwrap();
+        let log = edit(&mut app).finish_recording().unwrap();
+        let mut recorded = ActionState::default();
+        log.ticks()[1].load_input(&mut recorded);
+        assert!(
+            nara_input::RecordedActions::from_state(&recorded)
+                .buffer_discards()
+                .contains(&seat)
+        );
+        let mut playback = build();
+        edit(&mut playback).start_playback(log, digest).unwrap();
+        for count in [1, 0] {
+            playback.step_fixed(step).unwrap();
+            assert_eq!(
+                playback
+                    .world()
+                    .resource::<ActionBuffer>()
+                    .snapshot()
+                    .presses()
+                    .count(),
+                count
+            );
+        }
+    }
+}

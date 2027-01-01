@@ -55,8 +55,8 @@ struct RecordedEvent {
 
 impl RecordedEvent {
     fn new(record: Arc<Record>) -> Self {
-        // Charge the ring entry, Arc counters, payload and owned heap capacities.
-        let bytes = size_of::<Self>() + 2 * size_of::<usize>() + size_of_val(&*record);
+        // Charge Arc counters, payload and owned heap capacities. The ring owns the slots.
+        let bytes = 2 * size_of::<usize>() + size_of_val(&*record);
         #[cfg(feature = "telemetry")]
         let bytes = bytes
             + record.name.capacity()
@@ -268,24 +268,35 @@ impl ChromeTraceRecorder {
             })
         };
         let event = RecordedEvent::new(record);
-        let Some(remaining) = self.0.max_resident_bytes.checked_sub(event.bytes) else {
+        let slot = size_of::<RecordedEvent>();
+        let Some(remaining) = self.0.max_resident_bytes.checked_sub(event.bytes + slot) else {
             let mut ring = lock(&self.0.events);
             ring.dropped = ring.dropped.saturating_add(1);
             return;
         };
         let mut evicted = Vec::new();
         let mut ring = lock(&self.0.events);
-        while ring.events.len() >= cap || ring.resident_bytes > remaining {
+        let mut payload = ring.resident_bytes - ring.events.capacity() * slot;
+        while ring.events.len() >= cap || payload + ring.events.len() * slot > remaining {
             let oldest = ring
                 .events
                 .pop_front()
                 .expect("new event fits an empty ring");
-            ring.resident_bytes -= oldest.bytes;
+            payload -= oldest.bytes;
             ring.dropped = ring.dropped.saturating_add(1);
             evicted.push(oldest);
         }
-        ring.resident_bytes += event.bytes;
+        payload += event.bytes;
+        let max_slots = (self.0.max_resident_bytes - payload) / slot;
+        if ring.events.capacity() > max_slots {
+            ring.events.shrink_to(max_slots);
+        } else if ring.events.len() == ring.events.capacity() {
+            let target = (ring.events.len() * 2).max(4).min(max_slots).min(cap);
+            let additional = target - ring.events.len();
+            ring.events.reserve_exact(additional);
+        }
         ring.events.push_back(event);
+        ring.resident_bytes = payload + ring.events.capacity() * slot;
         drop(ring);
         drop(evicted);
     }
@@ -507,4 +518,29 @@ fn resident_budget_evicts_multiple_records_and_rejects_oversized_events() {
     );
     assert_eq!(recorder.dropped_events(), evicted + 1);
     assert_eq!(recorder.to_chrome_trace_json().unwrap(), retained);
+}
+
+#[test]
+fn resident_budget_includes_retained_ring_capacity() {
+    const BUDGET: usize = 32 * 1024;
+    let recorder = ChromeTraceRecorder::with_budgets(256, usize::MAX, BUDGET);
+    for i in 0..128 {
+        recorder.record_counter("x", "test", i, &[]);
+    }
+    let capacity = lock(&recorder.0.events).events.capacity();
+    assert!(capacity >= 128);
+    recorder.record_counter(
+        "latest",
+        "test",
+        129,
+        &[("arg", TraceValue::Text(&"x".repeat(BUDGET - 512)))],
+    );
+    let ring = lock(&recorder.0.events);
+    assert!(ring.events.capacity() < capacity);
+    assert!(ring.resident_bytes <= BUDGET);
+    assert!(
+        ring.resident_bytes >= (BUDGET - 512) + ring.events.capacity() * size_of::<RecordedEvent>()
+    );
+    drop(ring);
+    assert!(recorder.to_chrome_trace_json().unwrap().contains("latest"));
 }

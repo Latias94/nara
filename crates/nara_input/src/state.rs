@@ -44,7 +44,9 @@ pub const MAX_SEAT_ACTION_MAPS: usize = 64;
 /// An unconfigured seat has no gameplay mapping. Raw button observations and UI routing remain
 /// independent of this policy. The default map occupies [`InputSeatId::PRIMARY`].
 #[derive(Debug, Resource)]
+#[component(on_insert = crate::buffer::attach_maps)]
 pub struct ActionMaps {
+    pub(crate) buffered: crate::buffer::BufferedSeats,
     pub(crate) routing_owner: crate::BindingRevision,
     maps: BTreeMap<InputSeatId, ActionMap>,
     pub(crate) input_block: Option<nara_app::SessionPauseMode>,
@@ -71,6 +73,7 @@ impl ActionMaps {
         let routing_owner = next_revision();
         Self {
             routing_owner,
+            buffered: Default::default(),
             input_block: None,
             maps: BTreeMap::from([(InputSeatId::PRIMARY, primary)]),
             stack: InputContextStack {
@@ -555,8 +558,7 @@ impl ActionMaps {
         layer: InputContextLayer,
         commit: impl FnOnce() -> bool,
     ) -> Result<Option<InputContextToken>, ActionMapError> {
-        let navigation_scope =
-            layer.seat.is_some() && layer.context.as_str() == crate::NAVIGATION_CONTEXT;
+        let navigation_scope = layer.seat.is_some();
         self.try_push(layer, navigation_scope, commit)
     }
 
@@ -641,7 +643,7 @@ impl ActionMaps {
             .unwrap_or(self.context_revision)
     }
 
-    pub(crate) fn pulse_fence(&self, seat: InputSeatId) -> u64 {
+    pub(crate) fn cancellation_fence(&self, seat: InputSeatId) -> u64 {
         let retired = self
             .retired
             .sequences
@@ -790,12 +792,15 @@ impl ActionMaps {
             .is_some_and(|e| e.layer.policy == ModalPolicy::ConsumeMatched)
     }
 
-    pub(crate) fn blocked_gameplay_seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
-        let gameplay = ActionContext::gameplay();
-        self.maps
-            .keys()
-            .copied()
-            .filter(move |&seat| self.blocked(seat, &gameplay))
+    pub(crate) fn retired_seats(&self) -> impl Iterator<Item = InputSeatId> + '_ {
+        self.retired.sequences.keys().copied()
+    }
+
+    pub(crate) fn cancellation_watermark(&self) -> u64 {
+        self.barriers.values().map(|b| b.sequence).fold(
+            self.global_modal.sequence.max(self.retired.latest),
+            u64::max,
+        )
     }
 
     pub(crate) fn blocked(&self, seat: InputSeatId, context: &ActionContext) -> bool {
@@ -848,6 +853,7 @@ struct ModalFence {
 #[derive(Debug, Default)]
 struct RetiredSeats {
     sequences: BTreeMap<InputSeatId, Retirement>,
+    latest: u64,
     observed: AtomicBool,
     overflowed: bool,
 }
@@ -862,6 +868,7 @@ impl RetiredSeats {
     fn reclaim(&mut self) {
         if std::mem::take(self.observed.get_mut()) {
             self.sequences.clear();
+            self.latest = 0;
             self.overflowed = false;
         }
     }
@@ -872,6 +879,7 @@ impl RetiredSeats {
             self.overflowed = true;
             return;
         }
+        self.latest = self.latest.max(sequence);
         let current = self.sequences.entry(seat).or_default();
         current.sequence = current.sequence.max(sequence);
         current.global_sequence = global_sequence;

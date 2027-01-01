@@ -140,6 +140,11 @@ pub struct TaskBacklog {
 
 type TaskEntries<K, V> = VecDeque<(Request<K>, V)>;
 
+fn discard_entry<K, V>((request, value): (Request<K>, V)) {
+    let _ = drop_isolated(request);
+    let _ = drop_isolated(value);
+}
+
 /// Owns one generation of background work and its undelivered results.
 ///
 /// Call [`Self::invalidate_scope`] when the owner changes scenes or reloads data.
@@ -286,13 +291,17 @@ impl<T, K> ScopedTaskQueue<T, K> {
         for _ in 0..self.last_polls {
             let (request, mut task) = self.in_flight.pop_front().expect("one entry per poll");
             if request.generation != self.generation || request.token.is_cancelled() {
+                request.token.cancel();
+                discard_entry((request, task));
                 continue;
             }
             let Some(value) = block_on(poll_once(&mut task)) else {
                 self.in_flight.push_back((request, task));
                 continue;
             };
-            if !request.token.is_cancelled() {
+            if request.token.is_cancelled() {
+                discard_entry((request, value));
+            } else {
                 self.ready.push_back((request, SyncCell::new(value)));
             }
         }
@@ -306,7 +315,15 @@ impl<T, K> ScopedTaskQueue<T, K> {
         }
         self.poll_ready();
         std::iter::from_fn(|| self.ready.pop_front())
-            .filter(|(request, _)| !request.token.is_cancelled())
+            .filter_map(|(request, value)| {
+                if request.generation != self.generation || request.token.is_cancelled() {
+                    request.token.cancel();
+                    discard_entry((request, value));
+                    None
+                } else {
+                    Some((request, value))
+                }
+            })
             .take(max_results)
             .map(|(request, value)| CompletedTask {
                 id: request.id,
@@ -334,13 +351,13 @@ impl<T, K> ScopedTaskQueue<T, K> {
         fn extract<K, V>(
             entries: &mut TaskEntries<K, V>,
             matches: &impl Fn(&Request<K>) -> bool,
-        ) -> Vec<V> {
+        ) -> Vec<(Request<K>, V)> {
             let mut removed = Vec::new();
             for _ in 0..entries.len() {
                 let (request, value) = entries.pop_front().expect("one rotation per entry");
                 if matches(&request) {
                     request.token.cancel();
-                    removed.push(value);
+                    removed.push((request, value));
                 } else {
                     entries.push_back((request, value));
                 }
@@ -350,7 +367,10 @@ impl<T, K> ScopedTaskQueue<T, K> {
         // Finish both queue updates and signal every token before releasing any result.
         let tasks = extract(&mut self.in_flight, &matches);
         let outputs = extract(&mut self.ready, &matches);
-        !tasks.is_empty() || !outputs.is_empty()
+        let cancelled = !tasks.is_empty() || !outputs.is_empty();
+        tasks.into_iter().for_each(discard_entry);
+        outputs.into_iter().for_each(discard_entry);
+        cancelled
     }
 
     /// Cancels all outstanding requests and returns the new generation.
@@ -390,4 +410,55 @@ fn bounded_rotation_and_combined_admission() {
         q.spawn_io(|_| std::future::ready(())),
         Err(TaskCapacityError { capacity: 3 })
     );
+}
+
+#[test]
+fn panicking_key_drop_cannot_interrupt_scope_invalidation() {
+    #[derive(PartialEq, Eq)]
+    struct Key(u8);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            assert_ne!(self.0, 0, "key destructor");
+        }
+    }
+    for drop_queue in [false, true] {
+        for ready_first in [false, true] {
+            let mut queue = ScopedTaskQueue::<(), Key>::new();
+            let mut tokens = Vec::new();
+            for i in 0..4 {
+                queue
+                    .spawn_keyed(TaskPoolKind::AsyncCompute, Key(i), |token| {
+                        tokens.push(token);
+                        std::future::pending()
+                    })
+                    .unwrap();
+                if (i % 2 == 0) == ready_first {
+                    let (request, _) = queue.in_flight.pop_back().unwrap();
+                    queue
+                        .ready
+                        .push_back((request, SyncCell::new(Ok(TaskOutput(Some(()))))));
+                }
+            }
+            if drop_queue {
+                drop(queue);
+            } else {
+                assert_eq!(queue.invalidate_scope(), 1);
+                assert!(queue.is_empty());
+                assert!(queue.drain_ready(4).is_empty());
+            }
+            assert!(tokens.iter().all(CancellationToken::is_cancelled));
+        }
+    }
+}
+
+#[test]
+fn drain_skips_stale_generation_even_with_a_live_token() {
+    let mut queue = ScopedTaskQueue::<()>::new();
+    queue.spawn_compute(|_| std::future::pending()).unwrap();
+    let (request, _) = queue.in_flight.pop_back().unwrap();
+    queue
+        .ready
+        .push_back((request, SyncCell::new(Ok(TaskOutput(Some(()))))));
+    queue.generation += 1;
+    assert!(queue.drain_ready(1).is_empty());
 }

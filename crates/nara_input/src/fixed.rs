@@ -640,6 +640,7 @@ impl ActionState {
     ) -> Result<RecordedActions, PendingInputLimitExceeded> {
         self.advance_fixed(maps, elapsed);
         self.take_fixed_input()
+            .filter(|actions| self.remember_submitted_presses(maps, actions))
             .map(Arc::unwrap_or_clone)
             .ok_or(PendingInputLimitExceeded(tick))
     }
