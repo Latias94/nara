@@ -623,3 +623,21 @@ fn same_bundle_typed_links_reject_raw_sheets_before_nic1() {
         ));
     }
 }
+
+#[test]
+fn poisoned_diagnostics_never_publish_a_partial_batch() {
+    let log = ToolDiagnostics::default();
+    let writer = log.clone();
+    let panic = std::panic::catch_unwind(|| {
+        let mut messages = writer.0.lock().unwrap();
+        messages.push(Diagnostic::warning("partial", "import", "incomplete"));
+        panic!("interrupted diagnostic batch");
+    });
+    assert!(panic.is_err());
+    let snapshot = log.snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].code, "external_importer.diagnostics_poisoned");
+    assert!(!crate::diagnostics::diagnostics_ok(&snapshot));
+    assert!(log.append(vec![]).is_err());
+    assert_eq!(writer.snapshot(), snapshot);
+}

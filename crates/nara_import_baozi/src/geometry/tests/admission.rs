@@ -85,6 +85,51 @@ fn explicit_degradation_survives_full_sample_buffer() {
     assert_eq!(registry().import(&bytes, &ctx).unwrap(), detailed.bundle);
 }
 #[test]
+fn v3_cache_cannot_admit_ktx2_view_straddling_bin_padding() {
+    let json = br#"{
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+        "buffers":[{"byteLength":37}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":4}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+        "images":[{"bufferView":1,"mimeType":"image/ktx2"}]
+    }"#;
+    let mut bin: Vec<_> = [0., 0., 0., 1., 0., 0., 0., 1., 0.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    bin.extend([0xab, 0, 0, 0]);
+    let bytes = glb(json, bin);
+    let path = AssetSourcePath::new("padding.glb").unwrap();
+    let meta = meta();
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+    let mut old = ImporterRegistry::new();
+    // The unused image did not contribute to the v3 triangle bundle.
+    old.register_adapter(crate::IMPORTER_ID, "nara.baozi.v3+baozi-0.4.0", |_, ctx| {
+        let mesh = triangle(
+            r#"{"mesh":0}"#,
+            r#"{"attributes":{"POSITION":0}}"#,
+            "{}",
+            &[],
+        );
+        registry().import(&mesh, ctx)
+    })
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(temp.path()).unwrap();
+    assert!(!cache.get_or_import_bundle(&old, &bytes, &ctx).unwrap().1);
+    assert!(cache.get_or_import_bundle(&old, &bytes, &ctx).unwrap().1);
+    let current = registry();
+    let cold = current.import(&bytes, &ctx).unwrap_err().to_string();
+    assert!(cold.contains("truncated KTX2 buffer view"), "{cold}");
+    let warm = cache
+        .get_or_import_bundle(&current, &bytes, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(warm.contains(&cold), "{warm}");
+}
+
+#[test]
 fn v1_cache_cannot_bypass_cumulative_budget() {
     let materials=(1..=25).map(|i|format!(r#"{{"alphaMode":"MASK","alphaCutoff":{},"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}"#,i as f32/32.)).collect::<Vec<_>>().join(",");
     let primitives = (0..25)
@@ -112,7 +157,7 @@ fn v1_cache_cannot_bypass_cumulative_budget() {
     let current = registry();
     assert_eq!(
         current.resolve(&meta).unwrap().version(),
-        "nara.baozi.v3+baozi-0.4.0"
+        "nara.baozi.v4+baozi-0.4.0"
     );
     let Err(error) = current.import(&bytes, &ctx) else {
         panic!("25 mask products must exceed the image budget");

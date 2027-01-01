@@ -29,7 +29,7 @@ use windows_sys::Win32::{
             JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
-        Pipes::PeekNamedPipe,
+        Pipes::{PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState},
         Threading::{
             CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
@@ -221,33 +221,14 @@ pub(super) fn spawn(
     executable: &Path,
     arguments: &[OsString],
     environment: &[(&str, &OsStr)],
-    stdin: PipeReader,
-    stdout: PipeWriter,
-    stderr: PipeWriter,
+    pipes: super::ChildPipes,
+    limits: Option<&super::ProcessLimits>,
 ) -> io::Result<Process> {
-    spawn_with_limits(
-        directory,
-        executable,
-        arguments,
-        environment,
+    let super::ChildPipes {
         stdin,
         stdout,
         stderr,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_with_limits(
-    directory: &Path,
-    executable: &Path,
-    arguments: &[OsString],
-    environment: &[(&str, &OsStr)],
-    stdin: PipeReader,
-    stdout: PipeWriter,
-    stderr: PipeWriter,
-    limits: Option<&super::ProcessLimits>,
-) -> io::Result<Process> {
+    } = pipes;
     let application = encode_wide_nul(executable)?;
     let directory = encode_wide_nul(directory)?;
     let mut command_line = encode_command_line(executable, arguments)?;
@@ -335,6 +316,12 @@ fn environment_block(overrides: &[(&str, &OsStr)]) -> io::Result<Vec<u16>> {
     }
     block.push(0);
     Ok(block)
+}
+
+pub(super) fn set_nonblocking(writer: &PipeWriter) -> io::Result<()> {
+    // SAFETY: This end of the anonymous byte pipe is owned by the supervisor.
+    // Only the writer changes mode, leaving the child's stdin blocking.
+    check(unsafe { SetNamedPipeHandleState(writer.as_raw_handle(), &PIPE_NOWAIT, null(), null()) })
 }
 
 pub(super) fn read_pipe(reader: &mut PipeReader, buffer: &mut [u8]) -> io::Result<usize> {

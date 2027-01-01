@@ -16,6 +16,7 @@ mod baozi_delivery;
 mod delivery_material_uv;
 #[cfg(unix)]
 mod external_companions;
+mod external_validation;
 #[cfg(feature = "baozi-importer")]
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod geometry_cook;

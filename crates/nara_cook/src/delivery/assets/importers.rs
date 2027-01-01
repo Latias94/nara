@@ -53,7 +53,7 @@ impl ImportOrigin {
         adapter: &dyn nara_asset::AssetImporter,
         tools: &crate::external_importer::ToolRun,
     ) -> Result<Self, ImportError> {
-        Ok(if tools.ids.contains(adapter.id()) {
+        Ok(if tools.bridges.contains_key(adapter.id()) {
             Self::External
         } else if is_stock(adapter)? {
             Self::Builtin

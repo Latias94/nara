@@ -503,3 +503,36 @@ fn tiled_spline_origins_count_as_spawns_but_tagged_paths_are_not_colliders() {
         assert!(row.get::<ColliderSource>().is_none());
     }
 }
+
+#[test]
+fn ldtk_instance_fields_use_resolved_values_and_require_instance_identifiers() {
+    let mut data = ldtk();
+    let layer = &mut data["levels"][0]["layerInstances"][3];
+    layer["__opacity"] = json!(0.5);
+    layer["pxOffsetX"] = json!(1);
+    layer["__pxTotalOffsetX"] = json!(2);
+    layer["__pxTotalOffsetY"] = json!(-3);
+    layer["entityInstances"][0]["__pivot"] = json!([0.5, 1.0]);
+    layer["entityInstances"][0]["__tags"] = json!(["Hero"]);
+    let project = import_ldtk_json(data.to_string().as_bytes()).unwrap();
+    let layer = &project.levels[0].layers[3];
+    assert_eq!(layer.total_px_offset(), [2, -3]);
+    assert_eq!(layer.opacity, 0.5);
+    assert_eq!(layer.entities[0].pivot, Some([0.5, 1.0]));
+    assert_eq!(layer.entities[0].tags, ["Hero"]);
+    for path in [
+        "",
+        "/entityInstances/0",
+        "/entityInstances/0/fieldInstances/0",
+    ] {
+        let mut invalid = data.clone();
+        let object = invalid["levels"][0]["layerInstances"][3]
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        let name = object.remove("__identifier").unwrap();
+        object.insert("identifier".into(), name);
+        assert!(import_ldtk_json(invalid.to_string().as_bytes()).is_err());
+    }
+}

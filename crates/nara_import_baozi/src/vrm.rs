@@ -1,7 +1,7 @@
 //! Typed VRM character metadata, cooked `NCHR` v1 character rig emission, and native MToon
 //! surface descriptors extracted from Baozi 0.3.1 scenes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use afterpose::BoneId;
 use afterpose_baozi::{
@@ -14,7 +14,7 @@ use baozi::{
     Scene,
     formats::gltf::material_source_index,
     scene::{
-        Material, NodeId, ShadingModel, TextureRole, ToonOutlineWidthMode,
+        Material, NodeId, TextureRole, ToonOutlineWidthMode,
         vrm::{
             VrmAimAxis, VrmColliderShape, VrmConstraintKind, VrmExpression, VrmExpressionOverride,
             VrmHumanoid, VrmLookAtKind, VrmLookAtRange, VrmMaterialColorKind, VrmRollAxis,
@@ -36,7 +36,7 @@ use nara_asset::{
 };
 use nara_core::EntityUuid;
 
-use crate::{ModelImportWarning, appearance, name_counts};
+use crate::{ModelImportWarning, appearance};
 
 /// Outline coordinate space authored on a `VRMC_materials_mtoon` material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,31 +262,15 @@ pub struct VrmCharacterMetadata {
 /// Extracts typed MToon material descriptors and texture bindings in converted `SceneSpace::WGPU`
 /// UV space alongside native MToon `NMAT` v1 cooking.
 pub(crate) fn extract_mtoon_materials(scene: &Scene, format: &str) -> Vec<MToonMaterialInfo> {
-    let names = if format == "gltf" {
-        name_counts(scene.materials_iter().filter_map(|(id, material)| {
-            material_source_index(scene, id).and(material.name.as_deref())
-        }))
-    } else {
-        HashMap::new()
-    };
-
+    let names = appearance::material_name_counts(scene, format);
     let mut result = Vec::new();
     for (id, material) in scene.materials_iter() {
-        if material.shading_model != ShadingModel::Toon && material.toon.is_none() {
-            continue;
-        }
         let Some(toon) = material.toon else {
             continue;
         };
         let source_index = material_source_index(scene, id);
         let material_ordinal = source_index.map_or(id.index(), |source| source as usize);
-        let key = match (format, source_index) {
-            ("gltf", Some(ordinal)) => {
-                appearance::gltf_material_key(ordinal, material.name.as_deref(), &names)
-            }
-            ("gltf", None) => "material:gltf:default".into(),
-            _ => format!("material:{format}:{material_ordinal}"),
-        };
+        let key = appearance::material_key(format, source_index, material.name.as_deref(), &names);
         let material_slot = appearance::material_slot_key(&key, source_index);
 
         let outline_width_mode = match toon.outline_width_mode {

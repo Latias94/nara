@@ -112,8 +112,7 @@ fn valid(s: &str, max: usize) -> bool {
 
 #[derive(Clone, Default)]
 pub(crate) struct ToolRun {
-    pub(crate) cancel: Arc<AtomicBool>,
-    pub(crate) ids: BTreeSet<String>,
+    pub(crate) bridges: BTreeMap<String, Arc<ExternalImporterBridge>>,
     pub(crate) fingerprints: BTreeMap<String, ExternalImporterFingerprint>,
     diagnostics: ToolDiagnostics,
 }
@@ -142,7 +141,18 @@ impl ToolDiagnostics {
     }
 
     fn snapshot(&self) -> Vec<Diagnostic> {
-        let mut messages = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // A panic may have left a partial batch. Keep the session poisoned so that
+        // later writes fail and every reader sees the same explicit failure.
+        let mut messages = match self.0.lock() {
+            Ok(messages) => messages.clone(),
+            Err(_) => {
+                return vec![Diagnostic::error(
+                    "external_importer.diagnostics_poisoned",
+                    "import",
+                    "tool diagnostics lock poisoned, discarded incomplete diagnostics",
+                )];
+            }
+        };
         // Cloned bridges can finish in any order. Sort only the returned snapshot.
         messages.sort_unstable();
         messages
@@ -206,7 +216,7 @@ impl ExternalImporterBridge {
             scratch_dir: scratch_dir.map(Path::to_path_buf),
             fingerprint,
             extensions,
-            cancel: run.cancel.clone(),
+            cancel: Arc::default(),
             diagnostics: run.diagnostics.clone(),
         })
     }
@@ -230,6 +240,14 @@ impl ExternalImporterBridge {
     #[must_use]
     pub fn snapshot_executable(&self) -> &Path {
         &self.snapshot.executable
+    }
+
+    /// Bind the pinned executable to this cook or validation without modifying the session.
+    pub(crate) fn for_operation(&self, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            ..self.clone()
+        }
     }
 
     pub fn cancellation(&self) -> Arc<AtomicBool> {
@@ -367,7 +385,6 @@ pub(crate) fn register(
     let mut run = ToolRun::default();
     for spec in specs {
         let tool_id = spec.tool_id.clone();
-        run.ids.insert(tool_id.clone());
         let bridge = ExternalImporterBridge::prepare(project, &spec, &run, None)?;
         run.fingerprints.insert(
             tool_id,
@@ -377,6 +394,8 @@ pub(crate) fn register(
                 spec,
             },
         );
+        run.bridges
+            .insert(bridge.id().to_owned(), Arc::new(bridge.clone()));
         registry.register(bridge)?;
     }
     Ok(run)
