@@ -33,7 +33,7 @@ use nara::{
 
 use crate::{
     GameResult,
-    simulation::{AdvanceRun, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, Run},
+    simulation::{AdvanceRun, PLAYER_HALF_HEIGHT, PLAYER_RADIUS, Run, RunRestarted},
 };
 
 pub(crate) const ROBOT: &str = "0193f300-657f-7000-8000-000000000001";
@@ -299,10 +299,18 @@ fn validate_pilot(world: &World, root: Entity) -> GameResult<(Vec<Entity>, Entit
 fn animate(
     run: Res<Run>,
     rig: Res<PilotRig>,
-    mut animation: Query<&mut AnimationGraphPlayer>,
+    mut restarts: MessageReader<RunRestarted>,
+    mut animation: Query<(&mut AnimationGraphPlayer, Option<&mut AudioPlayback>)>,
 ) -> Result<(), BevyError> {
-    let mut player = animation.get_mut(rig.player)?;
-    if run.paused {
+    let (mut player, playback) = animation.get_mut(rig.player)?;
+    if !restarts.is_empty() {
+        restarts.clear();
+        player.restart();
+        if let Some(mut playback) = playback {
+            playback.stop();
+        }
+    }
+    if !run.simulation_active() {
         player.pause();
     } else {
         player.set_parameter(GROUNDED, AnimParam::Bool(run.grounded))?;
@@ -385,12 +393,7 @@ mod tests {
         Ok(ReplayObservation::digest_only(digest.finish()))
     }
 
-    #[test]
-    fn fixed_run_markers_play_spatial_footsteps_across_the_loop() -> GameResult<()> {
-        fn messages(world: &World) -> &Messages<AnimationEvent> {
-            world.resource::<Messages<AnimationEvent>>()
-        }
-
+    fn audible_pilot() -> GameResult<(App, Entity)> {
         let (mut app, emitter) = test_pilot()?;
         let mut source = MemoryAssetSource::new();
         source.insert(
@@ -409,6 +412,85 @@ mod tests {
         world.spawn((Transform::from_translation(Vec3::X * -4.0), AudioListener3d));
         install_footstep_audio(&mut app)?;
 
+        Ok((app, emitter))
+    }
+
+    #[test]
+    fn sprint_restart_cuts_to_idle_and_stops_the_current_footstep() -> GameResult<()> {
+        let (mut app, entity) = audible_pilot()?;
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        let playback = |app: &App| app.world().get::<AudioPlayback>(entity).unwrap().state();
+        for _ in 0..12 {
+            app.update_with_delta(step)?;
+        }
+        app.world_mut()?
+            .write_message(key_edge(KeyCode::KeyD, Pressed))
+            .unwrap();
+        for _ in 0..24 {
+            app.update_with_delta(step)?;
+            if playback(&app) == PlaybackState::Playing {
+                break;
+            }
+        }
+        assert_eq!(playback(&app), PlaybackState::Playing);
+        assert!(app.world().resource::<Run>().running);
+        let world = app.world_mut()?;
+        world
+            .write_message(key_edge(KeyCode::KeyD, Released))
+            .unwrap();
+        world
+            .write_message(key_edge(KeyCode::KeyR, Pressed))
+            .unwrap();
+        app.update_with_delta(step)?;
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+        assert_eq!(player.current_state(), Some("Idle"));
+        assert_eq!(player.state_elapsed(), Some(step));
+        assert_eq!(player.parameter(GROUNDED), Some(AnimParam::Bool(true)));
+        assert_eq!(player.parameter(RUNNING), Some(AnimParam::Bool(false)));
+        assert_eq!(
+            app.world().get::<Transform>(entity).unwrap().translation,
+            Vec3::ZERO
+        );
+        assert_eq!(playback(&app), PlaybackState::Stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn airborne_pilot_freezes_on_pause_and_win() -> GameResult<()> {
+        let (mut app, entity) = test_pilot()?;
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        for _ in 0..12 {
+            app.step_fixed(step)?;
+        }
+        app.world_mut()?
+            .write_message(key_edge(KeyCode::Space, Pressed))
+            .unwrap();
+        app.step_fixed(step)?;
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+        assert_eq!(player.current_state(), Some("Jump"));
+        let elapsed = player.state_elapsed();
+        for (paused, phase) in [
+            (true, simulation::Phase::FindCell),
+            (false, simulation::Phase::Won),
+        ] {
+            let mut run = app.world_mut()?.resource_mut::<Run>();
+            run.paused = paused;
+            run.phase = phase;
+            app.update_with_delta(step * 3)?;
+            let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+            assert!(!player.is_playing());
+            assert_eq!(player.state_elapsed(), elapsed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_run_markers_play_spatial_footsteps_across_the_loop() -> GameResult<()> {
+        fn messages(world: &World) -> &Messages<AnimationEvent> {
+            world.resource::<Messages<AnimationEvent>>()
+        }
+
+        let (mut app, emitter) = audible_pilot()?;
         let step = FixedTime::DEFAULT_TIMESTEP;
         let mut markers = messages(app.world()).get_cursor_current();
         for _ in 0..12 {

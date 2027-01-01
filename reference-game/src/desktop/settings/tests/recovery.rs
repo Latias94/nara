@@ -11,15 +11,22 @@ use std::{
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
-        mpsc,
     },
+    task::{Poll, Waker},
     time::Instant,
 };
+
+// Blocking a save worker here can also block the remote write that releases it.
+#[derive(Default)]
+struct CommitGate {
+    released: bool,
+    waiter: Option<Waker>,
+}
 
 struct Controlled {
     inner: MemorySaveBackend,
     attempts: AtomicUsize,
-    release: Mutex<mpsc::Receiver<()>>,
+    gate: Arc<Mutex<CommitGate>>,
 }
 
 impl SaveBackend for Controlled {
@@ -45,12 +52,18 @@ impl SaveBackend for Controlled {
     ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
         Box::pin(async move {
             match self.attempts.fetch_add(1, Ordering::Relaxed) {
-                0 => self
-                    .release
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap(),
+                0 => {
+                    std::future::poll_fn(|cx| {
+                        let mut gate = self.gate.lock().unwrap();
+                        if gate.released {
+                            Poll::Ready(())
+                        } else {
+                            gate.waiter = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await
+                }
                 1 => self
                     .inner
                     .fail_next_commit(MemorySaveFault::QuotaExceeded)?,
@@ -63,17 +76,17 @@ impl SaveBackend for Controlled {
 
 type Slot = ManagedSaveSlot<SettingsSnapshot, Controlled>;
 
-fn setup() -> (App, SaveStore<MemorySaveBackend>, mpsc::Sender<()>) {
+fn setup() -> (App, SaveStore<MemorySaveBackend>, impl FnOnce()) {
     let inner = MemorySaveBackend::default();
     let remote = SaveStore::with_backend(inner.clone());
     remote
         .save(SAVE_SLOT, &SettingsSnapshot::from(&Settings::default()))
         .unwrap();
-    let (send, release) = mpsc::channel();
+    let gate = Arc::new(Mutex::new(CommitGate::default()));
     let backend = Controlled {
         inner,
         attempts: AtomicUsize::new(0),
-        release: Mutex::new(release),
+        gate: Arc::clone(&gate),
     };
     let slot = Slot::with_store_blocking(save_config().unwrap(), SaveStore::with_backend(backend));
     let mut app = App::new();
@@ -83,7 +96,17 @@ fn setup() -> (App, SaveStore<MemorySaveBackend>, mpsc::Sender<()>) {
     install(world, None).unwrap();
     world.insert_resource(slot);
     settle_slot::<Controlled>(world);
-    (app, remote, send)
+    let release = move || {
+        let waiter = {
+            let mut gate = gate.lock().unwrap();
+            gate.released = true;
+            gate.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    };
+    (app, remote, release)
 }
 
 fn drive(world: &mut World, warnings: &mut SaveWarnings) {
@@ -111,7 +134,7 @@ fn reverting_in_flight_survives_quota_retry_and_runtime_close() {
     submit_to::<Controlled>(world, false);
     world.resource_mut::<Settings>().quality = RenderQualityTier::High;
     submit_to::<Controlled>(world, false);
-    release.send(()).unwrap();
+    release();
     drive(world, &mut warnings);
     assert!(warnings.can_retry());
     assert_eq!(
@@ -150,7 +173,7 @@ fn concurrent_confirm_changes_on_both_sides_of_a_quota_failure_stay_remote() {
     remote
         .save(SAVE_SLOT, &SettingsSnapshot::from(&east))
         .unwrap();
-    release.send(()).unwrap();
+    release();
     drive(world, &mut warnings);
     assert!(warnings.can_retry());
     assert_eq!(

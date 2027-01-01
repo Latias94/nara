@@ -558,10 +558,7 @@ fn callsign_text_commits_in_the_same_batch_apply_in_order() {
             InputEvent::KeyDown {
                 stroke: KeyStroke::logical(
                     KeyCode::Character("a".into()),
-                    Modifiers {
-                        ctrl: true,
-                        ..Default::default()
-                    },
+                    document.tree().shortcut_platform().primary_modifiers(),
                 ),
                 repeat: false,
             },
@@ -793,10 +790,7 @@ fn callsign_preedit_stays_local_and_commits_a_bounded_unicode_value() {
     document.dispatch(InputEvent::KeyDown {
         stroke: KeyStroke::logical(
             KeyCode::Character("a".into()),
-            Modifiers {
-                ctrl: true,
-                ..Default::default()
-            },
+            document.tree().shortcut_platform().primary_modifiers(),
         ),
         repeat: false,
     });
