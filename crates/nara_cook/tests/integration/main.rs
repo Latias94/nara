@@ -12,6 +12,8 @@ mod authored_hot_reload;
 #[cfg(feature = "baozi-importer")]
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod baozi_delivery;
+#[cfg(feature = "3d")]
+mod biome_cook;
 #[cfg(all(feature = "2d", not(feature = "3d")))]
 mod cook_2d;
 #[cfg(all(feature = "2d", feature = "3d"))]

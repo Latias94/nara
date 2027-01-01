@@ -33,13 +33,19 @@ use super::{
 };
 use crate::{delivery::freshness::CookInputs, preview::document_links};
 
+pub(super) struct ExpandedScene {
+    pub source: Vec<u8>,
+    pub document: SceneDocument,
+    pub version: String,
+}
+
 impl Cooker {
-    pub(super) fn cook_scene(
+    pub(super) fn expand_scene(
         &self,
         asset: Source<'_>,
         mut inputs: Option<&mut CookInputs>,
         options: &mut ImportCacheOptions<'_>,
-    ) -> Result<(Vec<u8>, bool), DeliveryError> {
+    ) -> Result<ExpandedScene, DeliveryError> {
         let source = self.read(asset, MAX_SOURCE_DOCUMENT_BYTES, inputs.as_deref_mut())?;
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
@@ -100,6 +106,30 @@ impl Cooker {
             }
         }
         let version = self.document_cache_version("nara.scene.nscn.v1", prefab_inputs);
+        Ok(ExpandedScene {
+            source,
+            document: expanded.document,
+            version,
+        })
+    }
+
+    pub(super) fn cook_scene(
+        &self,
+        asset: Source<'_>,
+        mut inputs: Option<&mut CookInputs>,
+        options: &mut ImportCacheOptions<'_>,
+    ) -> Result<(Vec<u8>, bool), DeliveryError> {
+        let ExpandedScene {
+            source,
+            document,
+            version,
+        } = self.expand_scene(asset, inputs.as_deref_mut(), options)?;
+        #[cfg(feature = "3d")]
+        let (version, biome) = {
+            let mut version = version;
+            let biome = self.biome_inputs(asset, &document, &mut version, inputs, options)?;
+            (version, biome)
+        };
         self.cached(
             asset,
             &source,
@@ -107,7 +137,13 @@ impl Cooker {
             NpakEntryKind::Scene,
             options,
             || {
-                cook_flattened_scene(&expanded.document, &self.catalog)
+                #[cfg(feature = "3d")]
+                let document = if let Some(biome) = biome {
+                    biome.expand(asset, document)?
+                } else {
+                    document
+                };
+                cook_flattened_scene(&document, &self.catalog)
                     .map(|scene| scene.bytes)
                     .map_err(|error| asset.cook_error(error))
             },
