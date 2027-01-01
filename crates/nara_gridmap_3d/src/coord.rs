@@ -212,10 +212,15 @@ pub enum GridTopology {
 impl GridTopology {
     /// Axial (q,y,r) with unit circumradius before component scaling.
     pub fn local_origin(self, p: GridCellCoord, size: Vec3) -> Option<[f64; 3]> {
+        self.lattice_origin(p.array().map(i64::from), size)
+    }
+
+    /// Region bases can lie beyond the addressable cells at the negative boundary.
+    pub fn lattice_origin(self, cell: [i64; 3], size: Vec3) -> Option<[f64; 3]> {
         if !size.is_finite() || size.min_element() <= 0. {
             return None;
         }
-        let [q, y, r] = p.array().map(f64::from);
+        let [q, y, r] = cell.map(|v| v as f64);
         let k = 3f64.sqrt();
         let [x, z] = match self {
             Self::Cube => [q, r],

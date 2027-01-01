@@ -37,11 +37,9 @@ fn region_origin(map: &GridMap3d, chunks: Region) -> Vec3 {
     if !map.topology().is_hex() {
         return Vec3::from_array(chunks.map(|v| v as f32)) * CHUNK_SIZE as f32 * map.cell_size();
     }
-    let [Ok(x), Ok(y), Ok(z)] = chunks.map(|v| i32::try_from(v * i64::from(CHUNK_SIZE))) else {
-        return Vec3::NAN;
-    };
+    let base = chunks.map(|v| v * i64::from(CHUNK_SIZE));
     map.topology()
-        .local_origin(GridCellCoord::new(x, y, z), map.cell_size())
+        .lattice_origin(base, map.cell_size())
         .map_or(Vec3::NAN, |p| Vec3::from_array(p.map(|v| v as f32)))
 }
 fn region(c: GridChunkCoord, edge: u32) -> Region {

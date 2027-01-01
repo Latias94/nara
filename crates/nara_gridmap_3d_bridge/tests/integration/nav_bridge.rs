@@ -551,3 +551,122 @@ fn cumulative_sparse_ranges_reject_before_publication() {
     );
     assert!(grid.provisional_view().is_none());
 }
+
+#[test]
+fn rebased_prepare_defers_projection_until_acceptance() {
+    let mut state = GridMapTacticalState::default();
+    let mut grid = config().create_grid().unwrap();
+    let mut map = river();
+    publish(&mut state, &mut map, &mut grid, config());
+    let before = grid.view();
+    let offset = WorldOriginOffset3d {
+        accumulated_offset: [64., 32., 0.],
+        ..Default::default()
+    };
+    cell(&mut map, P::new(0, 4, 0), 1);
+    for accept in [false, true] {
+        let batch = state
+            .prepare(
+                &map,
+                config(),
+                offset.world_f64_to_local([0.; 3]),
+                offset,
+                &mut grid,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.grid().view().origin(), before.origin());
+        assert_eq!(batch.grid().view().pose_revision(), before.pose_revision());
+        batch.decide(&mut map, accept).unwrap();
+        assert_eq!(
+            grid.view().pose_revision().0,
+            before.pose_revision().0 + u64::from(accept)
+        );
+        assert_eq!(grid.view().origin().x, if accept { 64. } else { 0. });
+    }
+}
+
+#[test]
+fn nav_budget_rejects_quadratic_tactical_edges_before_allocation() {
+    let mut config = config();
+    config.tactical_rules.max_step_up = 32768;
+    config.tactical_rules.max_drop_down = 32768;
+    let mut map = fixture(1., GridTopology::Cube);
+    let mut deck = GridPaletteEntry::new(PaletteId::new(8).unwrap(), "deck", GridBlockShape::Solid);
+    deck.solid_collider = false;
+    deck.walkable_nav = true;
+    map.insert_palette_entry(deck).unwrap();
+    edit(&mut map, P::default(), P::new(1, 0, 0), 8);
+    let mut grid = config.create_grid().unwrap();
+    let mut state = GridMapTacticalState::default();
+    publish(&mut state, &mut map, &mut grid, config);
+    let graph = state.graph.clone();
+    let before = grid.view();
+    let coord = NavTileCoord::default();
+    let chunk = GridChunkCoord::default();
+    let token = *state.token(chunk).unwrap();
+    edit(&mut map, P::new(0, 1, 0), P::new(1, 63, 0), 8);
+    let dirty = map.chunk(chunk).unwrap().dirty;
+    for reset in [true, false] {
+        let mut next = config;
+        if reset {
+            next.owner_id += 1;
+        }
+        for budget in [
+            TacticalBuildBudget {
+                bytes: 1,
+                ..Default::default()
+            },
+            TacticalBuildBudget {
+                candidate_pairs: 64,
+                ..Default::default()
+            },
+            TacticalBuildBudget {
+                edges: 64,
+                ..Default::default()
+            },
+            TacticalBuildBudget {
+                floors: 64,
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                state.prepare_with_budget(
+                    &map,
+                    next,
+                    Vec3::ZERO,
+                    Default::default(),
+                    &mut grid,
+                    budget
+                ),
+                Err(GridMapNavError::Tile(nara_nav::NavTileError::TooLarge))
+            ));
+            assert_eq!(state.graph, graph);
+            assert_eq!(state.generation, 1);
+            assert_eq!(state.token(chunk), Some(&token));
+            assert_eq!(map.chunk(chunk).unwrap().dirty, dirty);
+            assert_eq!(grid.view().topology_revision(), before.topology_revision());
+            assert_eq!(
+                grid.view().tile_owner(coord.into()),
+                before.tile_owner(coord.into())
+            );
+            assert!(
+                grid.find_nearest_point(Vec3::new(0.5, 1., 0.5), 0.05)
+                    .is_some()
+            );
+            assert!(grid.provisional_view().is_none());
+        }
+    }
+
+    // The full audit fixture passes the patch and tile-range limits. Admission
+    // must stop while counting links, before materializing 33,554,432 edges.
+    edit(&mut map, P::new(0, 64, 0), P::new(1, 4095, 0), 8);
+    assert_eq!(map.cells().count(), 8192);
+    assert_eq!(map.occupied_chunks().count(), 256);
+    assert!(matches!(
+        state.prepare(&map, config, Vec3::ZERO, Default::default(), &mut grid),
+        Err(GridMapNavError::Tile(nara_nav::NavTileError::TooLarge))
+    ));
+    assert_eq!(state.graph, graph);
+    assert_eq!(grid.view().topology_revision(), before.topology_revision());
+}

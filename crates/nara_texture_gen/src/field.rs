@@ -138,15 +138,37 @@ impl Field2d {
         if lo == hi || ![lo, hi, start, end].into_iter().all(f32::is_finite) {
             return Err(Error::InvalidParameter("remap range"));
         }
-        let (lo, hi) = (f64::from(lo), f64::from(hi));
+        let (lo, hi, start, end) = if lo < hi {
+            (lo, hi, start, end)
+        } else {
+            (hi, lo, end, start)
+        };
         self.map(|x| {
-            let t = (f64::from(x) - lo) / (hi - lo);
-            if t <= 0. {
-                start
-            } else if t >= 1. {
-                end
+            if x <= lo {
+                return start;
+            }
+            if x >= hi {
+                return end;
+            }
+            if (start, end) == (lo, hi) {
+                return x;
+            }
+            if (start, end) == (-lo, -hi) {
+                return -x;
+            }
+            let [x, lo, hi, start, end] = [x, lo, hi, start, end].map(f64::from);
+            let width = hi - lo;
+            // Opposite signs can cancel even at the midpoint. Expand the weighted
+            // numerator before subtracting widely separated input coordinates.
+            if start * end < 0. {
+                return (crate::sum_products([start * hi, -start * x, end * x, -end * lo]) / width)
+                    as f32;
+            }
+            let (left, right) = (x - lo, hi - x);
+            if left <= right {
+                (start + (end - start) * left / width) as f32
             } else {
-                (f64::from(start) * (1. - t) + f64::from(end) * t) as f32
+                (end + (start - end) * right / width) as f32
             }
         })
     }
@@ -432,5 +454,23 @@ fn sobel_scales_extreme_differences_before_narrowing() {
             let (dx, dy) = field.sobel_gradient(wrap).unwrap();
             assert_eq!((dx.values()[1], dy.values()[1]), expected);
         }
+    }
+}
+
+#[test]
+fn remap_preserves_small_interior_values_across_extreme_ranges() {
+    let m = 2_f32.powi(80);
+    let mut field = Field2d::new(5, 1, 0.).unwrap();
+    let values = [-m, -1., 0., 1., m];
+    field.values_mut().copy_from_slice(&values);
+    for (lo, hi, start, end, expected) in [
+        (-m, 0., m, 0., [m, 1., 0., 0., 0.]),
+        (-m, m, -m, m, values),
+        (-m, m, m, -m, values.map(|x| -x)),
+        (-m, m, -m / 2., m / 2., values.map(|x| x / 2.)),
+        (0., m, 0., -m / 2., [0., 0., 0., -0.5, -m / 2.]),
+    ] {
+        assert_eq!(field.remap(lo, hi, start, end).unwrap().values(), expected);
+        assert_eq!(field.remap(hi, lo, end, start).unwrap().values(), expected);
     }
 }

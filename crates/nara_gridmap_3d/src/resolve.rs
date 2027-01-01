@@ -105,6 +105,17 @@ impl CompiledFaceRules {
         self.declarations.is_empty()
     }
 }
+fn validate_face_target(palette: &GridCellPalette, target: PaletteId) -> Result<(), E> {
+    if palette.topology() != GridTopology::Cube {
+        return Err(E::UnsupportedTopology);
+    }
+    if !palette.get(target).is_some_and(|entry| {
+        entry.footprint == [1; 3] && matches!(entry.visual, VisualRepr::ProceduralBlock { .. })
+    }) {
+        return Err(E::InvalidEntry(target.get()));
+    }
+    Ok(())
+}
 impl RuleTileResolver {
     /// Compile up to 65,536 declarations for direct use with a resolver context.
     /// Maps perform this step automatically in [`GridMap3d::set_rules`].
@@ -114,14 +125,10 @@ impl RuleTileResolver {
         }
         let mut tables = BTreeMap::new();
         for r in &self.rules {
-            if (r.required | r.forbidden) > 63
-                || r.required & r.forbidden != 0
-                || !palette.get(r.target).is_some_and(|e| {
-                    e.footprint == [1; 3] && matches!(e.visual, VisualRepr::ProceduralBlock { .. })
-                })
-            {
+            if (r.required | r.forbidden) > 63 || r.required & r.forbidden != 0 {
                 return Err(E::InvalidEntry(r.target.get()));
             }
+            validate_face_target(palette, r.target)?;
             let table = tables
                 .entry(r.ruleset_id)
                 .or_insert_with(|| Box::new([None; 64]));
@@ -161,7 +168,7 @@ impl GridResolver for CompiledFaceRules {
         let Some((target, orientation)) = table[bits] else {
             return original;
         };
-        if validate_target(ctx.palette(), target).is_err() {
+        if validate_face_target(ctx.palette(), target).is_err() {
             return original;
         }
         a.value.palette_id = target;

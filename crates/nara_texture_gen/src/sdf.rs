@@ -26,14 +26,27 @@ pub(crate) fn project_segment(p: Vec2, a: Vec2, b: Vec2) -> SegmentProjection {
     // Even the smallest and largest nonzero f32 spans can be squared in f64.
     let (p, a, b) = (p.as_dvec2(), a.as_dvec2(), b.as_dvec2());
     let ab = b - a;
-    let along = (p - a).dot(ab);
+    // (p-u) dot (v-u), without rounding a small endpoint out of a difference.
+    let projection = |[x, y]: [f64; 2], [u, v]: [f64; 2]| {
+        crate::sum_products([
+            p.x * u,
+            -p.x * x,
+            -x * u,
+            x * x,
+            p.y * v,
+            -p.y * y,
+            -y * v,
+            y * y,
+        ])
+    };
+    let along = projection(a.to_array(), b.to_array());
     if a == b || along <= 0. {
         return SegmentProjection {
             t: 0.,
             distance: p.distance(a) as f32,
         };
     }
-    if (p - b).dot(ab) >= 0. {
+    if projection(b.to_array(), a.to_array()) <= 0. {
         return SegmentProjection {
             t: 1.,
             distance: p.distance(b) as f32,
@@ -41,10 +54,18 @@ pub(crate) fn project_segment(p: Vec2, a: Vec2, b: Vec2) -> SegmentProjection {
     }
     // Evaluate the line equation at p directly. Reconstructing a + t * ab
     // would lose pixel-sized offsets between very distant endpoints.
+    let area = crate::sum_products([
+        p.x * b.y,
+        -p.y * b.x,
+        a.x * p.y,
+        -a.y * p.x,
+        b.x * a.y,
+        -b.y * a.x,
+    ]);
     let length_squared = ab.length_squared();
     SegmentProjection {
         t: (along / length_squared) as f32,
-        distance: ((p.perp_dot(ab) - a.perp_dot(b)).abs() / length_squared.sqrt()) as f32,
+        distance: (area.abs() / length_squared.sqrt()) as f32,
     }
 }
 
@@ -183,4 +204,23 @@ fn repeat_reduces_before_centering_and_folds_half_periods_left() {
     );
     let point = Vec2::new(-1., m);
     assert_eq!(op_repeat_tile(point, Vec2::new(m, 0.)), point);
+}
+
+#[test]
+fn segment_distance_preserves_asymmetric_extreme_endpoint_offset() {
+    let m = 2_f32.powi(80);
+    for (scale, shift) in [(m, Vec2::ZERO), (1024., Vec2::new(8., -16.))] {
+        let a = Vec2::splat(scale);
+        let b = Vec2::Y;
+        let p = a * 0.5;
+        let expected = (0.5 / 1_f64.hypot(1. - 1. / f64::from(scale))) as f32;
+        // A moderate span also admits an exactly representable translation.
+        for (u, v) in [(a, b), (b, a)] {
+            assert_eq!(sd_segment(p + shift, u + shift, v + shift), expected);
+        }
+        assert_eq!(sd_segment(p, -a, a), 0.);
+        assert_eq!(sd_segment(Vec2::ZERO, b, b), 1.);
+    }
+    let a = Vec2::splat(m);
+    assert_eq!(project_segment(a * 0.5, a, Vec2::Y).t, 0.5);
 }

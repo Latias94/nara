@@ -3,7 +3,6 @@ use nara_nav::NavMeshTile3d;
 
 #[derive(Default)]
 pub(crate) struct NavCheckpoint {
-    origin: [f64; 3],
     installed: GridMapNavOwners3d,
     tiles: BTreeMap<NavTileCoord, NavMeshTile3d>,
     states: BTreeMap<Entity, (Option<GridMapNavBridgeConfig>, GridMapTacticalState)>,
@@ -49,24 +48,18 @@ pub(crate) struct RestoredNavigation {
     pub degraded: Option<GridMapNavError>,
 }
 
-fn origin(world: &World) -> WorldOriginOffset3d {
-    world
-        .get_resource::<WorldOriginOffset3d>()
-        .copied()
-        .unwrap_or_default()
-}
-
 impl NavCheckpoint {
     pub(crate) fn capture(
         world: &World,
         maps: impl Iterator<Item = Entity>,
+        offset: [f64; 3],
     ) -> Result<Self, GridMapNavError> {
         let installed = world
             .get_resource::<GridMapNavOwners3d>()
             .cloned()
             .unwrap_or_default();
         let mut tiles = BTreeMap::new();
-        let offset = origin(world).accumulated_offset;
+
         if installed.maps.values().any(|owners| !owners.is_empty()) {
             let grid = world
                 .get_resource::<TiledNavMesh3d>()
@@ -101,7 +94,6 @@ impl NavCheckpoint {
             })
             .collect();
         Ok(Self {
-            origin: offset,
             installed,
             tiles,
             states,
@@ -113,14 +105,8 @@ impl NavCheckpoint {
     pub(crate) fn restore_tiles(
         &self,
         world: &mut World,
+        offset: WorldOriginOffset3d,
     ) -> Result<RestoredNavigation, GridMapNavError> {
-        let offset = origin(world);
-        if offset.accumulated_offset != self.origin {
-            return Err(GridMapNavError::CheckpointOriginMismatch {
-                saved: self.origin,
-                current: offset.accumulated_offset,
-            });
-        }
         let current: Owners = world
             .get_resource::<GridMapNavOwners3d>()
             .into_iter()
@@ -160,12 +146,12 @@ impl NavCheckpoint {
         }
         // The host may have just restored the origin resource, before the
         // navigation plugin has run its next projection pass.
-        grid.sync_world_origin(&offset);
         let Some(&owner) = incoming
             .values()
             .next()
             .or_else(|| outgoing.first().map(|(_, o)| o))
         else {
+            grid.try_sync_world_origin(&offset)?;
             return Ok(restored);
         };
         let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -205,9 +191,13 @@ impl NavCheckpoint {
                 instance,
                 generation,
             };
-            grid.prepare_batch(coords.iter().map(|&c| (c, self.tiles[&c].clone())), saved)?;
-            grid.decide_batch(false)
-                .map_err(NavTileError::Publication)?;
+            grid.prepare_tile_replacement_at_origin(
+                coords.iter().map(|&c| (c, self.tiles[&c].clone())),
+                saved,
+                [],
+                &offset,
+            )?
+            .decide_batch(false)?;
         }
         let vacant = incoming.keys().copied().find(|&c| grid.tile(c).is_none());
         let ordered = incoming
@@ -215,21 +205,23 @@ impl NavCheckpoint {
             .copied()
             .filter(|&c| Some(c) != vacant)
             .chain(vacant);
-        grid.prepare_tile_replacement(
+        let replacement = grid.prepare_tile_replacement_at_origin(
             ordered.map(|c| (c, self.tiles[&c].clone())),
             owner,
             outgoing,
+            &offset,
         )?;
         // At a vacant coordinate the public tile accessor exposes the staged
         // generation. Order it last to include retired and hidden revisions.
-        if let Some(c) = vacant
-            && let Err(error) = check_headroom(grid.tile(c).unwrap().generation(), 0, follow_up, c)
-        {
-            grid.decide_batch(false)
-                .map_err(NavTileError::Publication)?;
-            return Err(error.into());
+        if let Some(c) = vacant {
+            check_headroom(
+                replacement.grid().tile(c).unwrap().generation(),
+                0,
+                follow_up,
+                c,
+            )?;
         }
-        commit(&mut grid)?;
+        replacement.decide_batch(true)?;
         for ((region, instance, generation), coords) in groups {
             let saved = TileOwner {
                 region,

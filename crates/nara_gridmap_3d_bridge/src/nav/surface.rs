@@ -76,7 +76,7 @@ pub(super) struct BatchBudget {
     tile_visits: usize,
     vertices: usize,
     triangles: usize,
-    bytes: usize,
+    pub(super) tactical: TacticalBuildBudget,
 }
 impl Default for BatchBudget {
     fn default() -> Self {
@@ -86,7 +86,7 @@ impl Default for BatchBudget {
             tile_visits: 1 << 24,
             vertices: 1 << 21,
             triangles: 1 << 20,
-            bytes: 256 << 20,
+            tactical: TacticalBuildBudget::default(),
         }
     }
 }
@@ -95,6 +95,26 @@ fn charge(remaining: &mut usize, count: usize) -> Result<(), NavTileError> {
     Ok(())
 }
 impl BatchBudget {
+    pub(super) fn new(mut tactical: TacticalBuildBudget) -> Self {
+        tactical.bytes = tactical.bytes.min(TacticalBuildBudget::default().bytes);
+        Self {
+            tactical,
+            ..Default::default()
+        }
+    }
+    // Include the dirty key set alongside either the live token or the removed stamp.
+    pub(super) fn reserve_chunk<T>(&mut self) -> Result<(), NavTileError> {
+        charge(
+            &mut self.tactical.bytes,
+            4 * size_of::<(GridChunkCoord, GridChunkCoord, T)>(),
+        )
+    }
+    pub(super) fn reserve_owners(&mut self, count: usize) -> Result<(), NavTileError> {
+        charge(
+            &mut self.tactical.bytes,
+            count.saturating_mul(4 * size_of::<(NavTileCoord, TileOwner)>()),
+        )
+    }
     fn range(&mut self, (first, last): (NavTileCoord, NavTileCoord)) -> Result<(), NavTileError> {
         let width = u64::from(last.x.abs_diff(first.x)) + 1;
         let depth = u64::from(last.z.abs_diff(first.z)) + 1;
@@ -123,7 +143,7 @@ impl BatchBudget {
                     let coord = NavTileCoord::new(x, z);
                     if !affected.contains(&coord) {
                         charge(&mut self.tiles, 1)?;
-                        charge(&mut self.bytes, TILE_BYTES)?;
+                        charge(&mut self.tactical.bytes, TILE_BYTES)?;
                         affected.insert(coord);
                     }
                 }
@@ -146,7 +166,7 @@ impl Surface {
             return Ok(());
         }
         charge(&mut budget.triangles, 1)?;
-        charge(&mut budget.bytes, TRIANGLE_BYTES)?;
+        charge(&mut budget.tactical.bytes, TRIANGLE_BYTES)?;
         let mut triangle = [0; 3];
         for (index, point) in triangle.iter_mut().zip(points) {
             let key = point
@@ -156,7 +176,7 @@ impl Surface {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     charge(&mut budget.vertices, 1)?;
-                    charge(&mut budget.bytes, VERTEX_BYTES)?;
+                    charge(&mut budget.tactical.bytes, VERTEX_BYTES)?;
                     let next =
                         u32::try_from(self.vertices.len()).map_err(|_| NavTileError::TooLarge)?;
                     self.vertices.push(point);
@@ -227,10 +247,10 @@ pub(super) fn build_tiles(
                 .checked_add(cell.array())
                 .ok_or(GridMap3dError::CoordinateOverflow)?;
             if !next.graph.column(p.into()).is_some_and(|col| {
-                col.floors.iter().any(|s| {
-                    s.walkable
-                        && (s.floor_substeps - 1).div_euclid(TACTICAL_SUBSTEPS_PER_CELL)
-                            == i64::from(p.y)
+                let base = i64::from(p.y) * TACTICAL_SUBSTEPS_PER_CELL;
+                let i = col.floors.partition_point(|s| s.floor_substeps <= base);
+                col.floors.get(i).is_some_and(|s| {
+                    s.walkable && s.floor_substeps <= base + TACTICAL_SUBSTEPS_PER_CELL
                 })
             }) {
                 continue;
@@ -312,7 +332,10 @@ mod tests {
                 ..Default::default()
             },
             BatchBudget {
-                bytes: VERTEX_BYTES * 3 + TRIANGLE_BYTES,
+                tactical: TacticalBuildBudget {
+                    bytes: VERTEX_BYTES * 3 + TRIANGLE_BYTES,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         ] {
@@ -322,6 +345,43 @@ mod tests {
                 Surface::default().push(triangle, &mut budget),
                 Err(NavTileError::TooLarge)
             ));
+        }
+    }
+
+    #[test]
+    fn graph_and_tile_share_the_same_byte_balance() {
+        let mut map = GridMap3d::default();
+        let id = PaletteId::new(1).unwrap();
+        map.insert_palette_entry(GridPaletteEntry::new(id, "walkable", GridBlockShape::Solid))
+            .unwrap();
+        GridMap3dPatch::new()
+            .set_cell(&map, GridCellCoord::default(), GridCellValue::new(id))
+            .unwrap()
+            .apply(&mut map)
+            .unwrap();
+        let rules = TacticalRules::default();
+        let mut measure = TacticalBuildBudget::default();
+        let initial = measure.bytes;
+        TacticalGridGraph::try_build_from_map(&map, &rules, &mut measure).unwrap();
+        let graph_bytes = initial - measure.bytes;
+        let triangle_bytes = VERTEX_BYTES * 3 + TRIANGLE_BYTES;
+        let triangle = [Vec3::ZERO, Vec3::Z, Vec3::X];
+        for (limit, fits) in [
+            (graph_bytes + triangle_bytes - 1, false),
+            (graph_bytes + triangle_bytes, true),
+        ] {
+            let mut budget = BatchBudget::new(TacticalBuildBudget {
+                bytes: limit,
+                ..Default::default()
+            });
+            TacticalGridGraph::try_build_from_map(&map, &rules, &mut budget.tactical).unwrap();
+            let result = Surface::default().push(triangle, &mut budget);
+            if fits {
+                result.unwrap();
+                assert_eq!(budget.tactical.bytes, 0);
+            } else {
+                assert!(matches!(result, Err(NavTileError::TooLarge)));
+            }
         }
     }
 }

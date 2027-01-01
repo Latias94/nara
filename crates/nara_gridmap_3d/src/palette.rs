@@ -255,6 +255,9 @@ impl GridCellPalette {
             ..Self::default()
         }
     }
+    pub(crate) fn topology(&self) -> GridTopology {
+        self.topology
+    }
     pub(crate) fn validate_for(&mut self, t: GridTopology) -> Result<(), GridMap3dError> {
         let mut offsets = [0i32; 2];
         for e in self.iter() {

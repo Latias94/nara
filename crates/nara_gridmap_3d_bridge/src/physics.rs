@@ -56,6 +56,11 @@ pub enum GridColliderError3d {
     MissingPhysics,
     UnsupportedMapTransform,
     CheckpointCaptureMismatch,
+    #[cfg(not(feature = "nav"))]
+    CheckpointOriginMismatch {
+        saved: [f64; 3],
+        current: [f64; 3],
+    },
     CheckpointTickMismatch {
         grid: u64,
         physics: u64,

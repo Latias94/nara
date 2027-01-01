@@ -226,9 +226,10 @@ impl GridMap3dPatch {
         self.stage(m, edits)
     }
     fn region(&mut self, m: &GridMap3d, min: P, max: P, layer: Option<u8>) -> Result<&mut Self, E> {
-        let sparse = volume(min.array(), max.array()) > 1 << 22;
+        // Air is an implicit read for sparse selections. Use the same cumulative
+        // dense cost as fill_box, including chunk overlap with previous edits.
+        let sparse = self.preflight_box(min, max).is_err();
         let edits = if !sparse {
-            self.preflight_box(min, max)?;
             self.collect(m, min.through(max), layer, false)?
         } else {
             if self.sparse_boxes.len() >= 64 {

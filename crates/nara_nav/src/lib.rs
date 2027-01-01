@@ -117,9 +117,9 @@ pub use steering2d::{
 pub use tiled::{
     DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
     NavTileBakeRequest, NavTileBakeTicket, NavTileBaker, NavTileBounds, NavTileClipVertex,
-    NavTileConfig, NavTileCoord, NavTileError, NavTileObstacle, NavTilePortalEdge, NavTileRevision,
-    TiledNavMesh3d, TiledNavMesh3dPlugin, TiledNavMeshBakeSettings, TiledNavMeshStats,
-    TiledNavRaycastHit, TiledNavRaycastOutcome,
+    NavTileConfig, NavTileCoord, NavTileError, NavTileObstacle, NavTilePortalEdge,
+    NavTileReplacement3d, NavTileRevision, TiledNavMesh3d, TiledNavMesh3dPlugin,
+    TiledNavMeshBakeSettings, TiledNavMeshStats, TiledNavRaycastHit, TiledNavRaycastOutcome,
 };
 
 #[cfg(all(feature = "2d", feature = "scene-runtime"))]

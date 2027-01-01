@@ -680,3 +680,59 @@ fn failed_chunk_does_not_starve_frame_budget() {
     );
     assert_eq!(proxies(w).len(), 2);
 }
+
+#[test]
+fn hex_kit_non_power_of_two_region_at_negative_coordinate_limit() {
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        for edge in [3, 5, 1023] {
+            let mut app = app();
+            let mut palette = GridCellPalette::for_topology(topology);
+            let mut entry = map().palette().get(id(3)).unwrap().clone();
+            if let VisualRepr::KitMesh { pivot_offset, .. } = &mut entry.visual {
+                *pivot_offset = Vec3::ZERO;
+            }
+            palette.insert(entry).unwrap();
+            let mut grid = GridMap3d::new(Vec3::ONE, topology, palette).unwrap();
+            let anchor = P::new(i32::MIN + 8, 0, 0);
+            put(&mut grid, anchor.x, 3, false);
+            app.world_mut().unwrap().spawn((
+                grid,
+                GridMapRenderConfig {
+                    region_chunks: edge,
+                    ..Default::default()
+                },
+            ));
+            let w = frame(&mut app);
+            let (proxy, multi, picks, origin) = w
+                .query::<(Entity, &MultiMesh3d, &GridKitPickMap, &Transform)>()
+                .single(w)
+                .unwrap();
+            assert!(origin.translation.is_finite());
+            let local = multi.instances.as_slice()[0].transform;
+            assert!(local.is_finite());
+            let relative = anchor.x.rem_euclid(edge as i32 * 16);
+            let [x, _, z] = topology
+                .local_origin(P::new(relative, 0, 0), Vec3::ONE)
+                .unwrap();
+            let absolute = i64::from(anchor.x) - i64::from(relative);
+            let expected = match topology {
+                GridTopology::HexPointyPrism => {
+                    Vec3::new((3f64.sqrt() * absolute as f64) as f32, 0., 0.)
+                }
+                GridTopology::HexFlatPrism => Vec3::new(
+                    (1.5 * absolute as f64) as f32,
+                    0.,
+                    (3f64.sqrt() * 0.5 * absolute as f64) as f32,
+                ),
+                GridTopology::Cube => unreachable!(),
+            };
+            assert_eq!(origin.translation, expected);
+            assert!((local.translation.x - x as f32).abs() < 0.002);
+            assert!((local.translation.z - z as f32).abs() < 0.002);
+            assert_eq!(
+                picks.resolve(proxy, picks.instances_revision, 0),
+                Some(anchor)
+            );
+        }
+    }
+}

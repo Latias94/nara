@@ -404,3 +404,86 @@ fn halo_tokens_track_distant_owners_across_decode_streaming_and_undo() {
         undo.apply(&mut m).unwrap();
     }
 }
+
+#[test]
+fn sparse_clear_admission_is_consistent_around_dense_budget() {
+    let lo = P::default();
+    for z in [255, 256] {
+        let hi = P::new(127, 127, z);
+        let mut m = grid();
+        let mut clear = GridMap3dPatch::new();
+        clear.clear_box(&m, lo, hi).unwrap();
+        assert!(clear.read_set().is_empty());
+        put(&mut m, &[hi], 1);
+        assert!(matches!(clear.apply(&mut m), Err(E::Conflict(p)) if p == hi));
+        assert!(matches!(
+            GridMap3dPatch::new().fill_box(&m, lo, hi, value(1)),
+            Err(E::EditBudgetExceeded)
+        ));
+        GridMap3dPatch::new()
+            .paint_layer(&m, lo, hi, 4)
+            .unwrap()
+            .apply(&mut m)
+            .unwrap();
+        assert_eq!(m.cell(hi).unwrap().layer, 4);
+        let mut clear = GridMap3dPatch::new();
+        for _ in 0..64 {
+            clear.clear_box(&m, lo, hi).unwrap();
+        }
+        let before = clear.read_set().clone();
+        let extra = P::new(128, 127, z);
+        assert!(matches!(
+            clear.paint_layer(&m, lo, extra, 5),
+            Err(E::EditBudgetExceeded)
+        ));
+        assert_eq!(&before, clear.read_set());
+        put(&mut m, &[extra], 1);
+        assert_eq!(clear.apply(&mut m).unwrap().changed_cells, 1);
+        assert_eq!(m.cell(hi), None);
+        assert_eq!(m.cell(extra), Some(value(1)));
+    }
+}
+
+#[test]
+fn compiled_faces_reject_hex_context_and_changed_target_kind() {
+    let rules = RuleTileResolver {
+        rules: vec![RuleTile {
+            ruleset_id: 7,
+            required: 0,
+            forbidden: 0,
+            target: pid(1),
+            yaw: Yaw4::Rot90,
+        }],
+    };
+    let compiled = rules.clone().compile_faces(grid().palette()).unwrap();
+    for topology in LATTICES {
+        let mut palette = GridCellPalette::for_topology(topology);
+        let mut logical = GridPaletteEntry::new(pid(2), "logical", Solid);
+        logical.visual = VisualRepr::AutoTileLogical {
+            ruleset_id: 7,
+            fallback_shape: Solid,
+            faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+            uv_scale: 1.,
+        };
+        palette.insert(logical).unwrap();
+        let mut target = GridPaletteEntry::new(pid(1), "target", Solid);
+        if !topology.is_hex() {
+            target.visual = VisualRepr::KitMesh {
+                mesh: AssetProductRef::from_bytes([9; 32]).unwrap(),
+                pivot_offset: Vec3::ZERO,
+                visual_bounds_overshoot: Vec3::ZERO,
+                double_sided: false,
+            };
+        }
+        palette.insert(target).unwrap();
+        let mut m = GridMap3d::new(Vec3::ONE, topology, palette).unwrap();
+        put(&mut m, &[P::default()], 2);
+        assert!(m.set_rules(rules.clone()).is_err());
+        let ctx = m.resolver_context();
+        let original = ctx.authored(P::default());
+        assert_eq!(compiled.resolve_cell(&ctx, P::default()), original);
+        let snapshot =
+            ResolvedChunkSnapshot::capture_with_resolver(&m, C::default(), &compiled).unwrap();
+        assert_eq!(snapshot.cell([0; 3]), Some(original));
+    }
+}

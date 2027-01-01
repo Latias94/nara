@@ -923,3 +923,82 @@ fn cumulative_range_failure_keeps_committed_solver_and_pending_edit() {
         2
     );
 }
+
+#[test]
+fn failed_rebased_restore_preserves_live_and_provisional_navigation() {
+    use nara_nav::{
+        NavTileCoord, NavTileError,
+        hodox::{TileOwner, TransactionError},
+    };
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let (checkpoint, solver) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    // Force a real replacement even if the mesh digest is projection-independent.
+    destroy(&mut app, owner);
+    settle(&mut app);
+    {
+        let mut map = app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GridMap3d>(owner)
+            .unwrap();
+        GridMap3dPatch::new()
+            .place_piece(
+                &map,
+                P::new(15, 0, 2),
+                GridCellValue::new(PaletteId::new(1).unwrap()),
+                OverlapPolicy::Reject,
+            )
+            .unwrap()
+            .apply(&mut map)
+            .unwrap();
+    }
+    settle(&mut app);
+    let world = app.world_mut().unwrap();
+    let coord = NavTileCoord::default();
+    let delta = Vec3::new(64., 32., 0.);
+    let offset = WorldOriginOffset3d {
+        accumulated_offset: delta.as_dvec3().to_array(),
+        ..Default::default()
+    };
+    let external = TileOwner {
+        region: 42,
+        instance: 1,
+        generation: 2,
+    };
+    let point = Vec3::new(15.5, 4., 2.5) - delta;
+    let mut grid = world.resource_mut::<TiledNavMesh3d>();
+    grid.sync_world_origin(&offset);
+    let tile = grid.tile(coord).unwrap().clone();
+    grid.prepare_batch([(coord, tile)], external).unwrap();
+    let live = grid.view();
+    let pending = grid.provisional_view().unwrap();
+    let epoch = world.get::<GridMap3d>(owner).unwrap().publication_epoch();
+    assert!(matches!(
+        checkpoint.restore_pair(world, &solver),
+        Err(GridColliderError3d::Navigation(GridMapNavError::Tile(
+            NavTileError::Publication(TransactionError::ProvisionalConflict)
+        )))
+    ));
+    assert_eq!(
+        world.get::<GridMap3d>(owner).unwrap().publication_epoch(),
+        epoch
+    );
+    let mut grid = world.resource_mut::<TiledNavMesh3d>();
+    for (before, after) in [
+        (live, grid.view()),
+        (pending, grid.provisional_view().unwrap()),
+    ] {
+        assert_eq!(before.origin(), after.origin());
+        assert_eq!(before.pose_revision(), after.pose_revision());
+        assert_eq!(before.topology_revision(), after.topology_revision());
+        assert_eq!(
+            before.tile_owner(coord.into()),
+            after.tile_owner(coord.into())
+        );
+        assert_eq!(before.tile(coord.into()), after.tile(coord.into()));
+    }
+    assert!(grid.find_nearest_point(point, 0.05).is_some());
+    grid.decide_batch(true).unwrap();
+    assert_eq!(grid.view().tile_owner(coord.into()), Some(external));
+    assert!(grid.find_nearest_point(point, 0.05).is_some());
+}

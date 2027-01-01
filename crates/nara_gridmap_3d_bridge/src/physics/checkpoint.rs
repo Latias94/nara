@@ -3,7 +3,15 @@ use crate::streaming::GridMapPartitionResidencyBridge;
 use nara_app::FixedTime;
 use nara_ecs::{Allow, bevy_ecs::world::WorldId};
 use nara_physics3d::PhysicsCheckpoint3d;
+use nara_scene::WorldOriginOffset3d;
 use std::sync::Arc;
+
+fn origin(world: &World) -> WorldOriginOffset3d {
+    world
+        .get_resource::<WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default()
+}
 
 /// Solver snapshot paired with the fixed boundary that produced it.
 pub struct GridPhysicsCheckpoint3d {
@@ -37,6 +45,7 @@ pub struct GridMapColliderCheckpoint3d {
     capture: Arc<()>,
     world: WorldId,
     tick: u64,
+    origin: WorldOriginOffset3d,
     maps: BTreeMap<Entity, SavedMap>,
     #[cfg(feature = "nav")]
     nav: crate::nav::checkpoint::NavCheckpoint,
@@ -62,6 +71,7 @@ impl GridMapColliderCheckpoint3d {
 
     /// Capture every map together with the bridge that owns its unloaded chunks.
     pub fn try_capture(world: &World) -> Result<Self, GridColliderError3d> {
+        let origin = origin(world);
         let mut maps = BTreeMap::new();
         for owner in owners(world) {
             let map = world.get::<GridMap3d>(owner).unwrap();
@@ -107,9 +117,14 @@ impl GridMapColliderCheckpoint3d {
             capture: Arc::new(()),
             world: world.id(),
             tick: world.resource::<FixedTime>().tick(),
+            origin,
             #[cfg(feature = "nav")]
-            nav: crate::nav::checkpoint::NavCheckpoint::capture(world, maps.keys().copied())
-                .map_err(GridColliderError3d::Navigation)?,
+            nav: crate::nav::checkpoint::NavCheckpoint::capture(
+                world,
+                maps.keys().copied(),
+                origin.accumulated_offset,
+            )
+            .map_err(GridColliderError3d::Navigation)?,
             maps,
         })
     }
@@ -169,6 +184,16 @@ impl GridMapColliderCheckpoint3d {
     ) -> Result<(), GridColliderError3d> {
         if world.id() != self.world {
             return Err(GridColliderError3d::WrongWorld);
+        }
+        let saved = self.origin.accumulated_offset;
+        let current = origin(world).accumulated_offset;
+        if saved != current {
+            #[cfg(feature = "nav")]
+            return Err(GridColliderError3d::Navigation(
+                crate::nav::GridMapNavError::CheckpointOriginMismatch { saved, current },
+            ));
+            #[cfg(not(feature = "nav"))]
+            return Err(GridColliderError3d::CheckpointOriginMismatch { saved, current });
         }
         if let Some(&extra) = owners(world).iter().find(|e| !self.maps.contains_key(e)) {
             return Err(GridColliderError3d::UnexpectedMap(extra));
@@ -232,7 +257,7 @@ impl GridMapColliderCheckpoint3d {
         #[cfg(feature = "nav")]
         let restored = self
             .nav
-            .restore_tiles(world)
+            .restore_tiles(world, self.origin)
             .map_err(GridColliderError3d::Navigation)?;
         if let Some(solver) = solver {
             *world.resource_mut::<PhysicsWorld3d>() = solver;
