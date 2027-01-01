@@ -1,10 +1,7 @@
 //! Resident tile topology is independent of the frustum and the shadow pass.
-use super::resources::{
-    ShadowTile, append_coverage, append_shadows, axis_aligned, hash_coverage, relative_bounds,
-};
+use super::resources::{append_coverage, hash_coverage};
 use super::*;
 use crate::gpu::Surface;
-const MAX_SHADOW_CASTERS: usize = 32;
 pub(super) type Tile = Surface<Arc<Terrain3d>>;
 
 pub(super) use crate::TerrainTileGeometry as TileGeometry;
@@ -138,18 +135,21 @@ fn outer_step(tile: &Tile) -> usize {
     1 << (effective_ring_count(field, resolution, 1) - 1)
 }
 
+#[cfg(test)]
 pub(super) fn refresh(
     world: &World,
     cache: &mut HashMap<Entity, TileGeometry>,
     tiles: &[Tile],
     origin: [f64; 3],
 ) {
-    refresh_tiles(world, cache, tiles, origin, None);
+    refresh_tiles(world, cache, tiles, origin, None, |tile| {
+        resources::hole_signature(&tile.component)
+    });
 }
 
 impl TileGeometry {
     /// Include neighbors without grass in the topology, but build only the requested
-    /// height grids and omit terrain-only distant shadow directories.
+    /// height grids.
     pub(crate) fn refresh_foliage(
         world: &World,
         cache: &mut HashMap<Entity, Self>,
@@ -157,16 +157,19 @@ impl TileGeometry {
         origin: [f64; 3],
         requested: &HashSet<Entity>,
     ) {
-        refresh_tiles(world, cache, tiles, origin, Some(requested));
+        refresh_tiles(world, cache, tiles, origin, Some(requested), |tile| {
+            resources::hole_signature(&tile.component)
+        });
     }
 }
 
-fn refresh_tiles(
+pub(super) fn refresh_tiles(
     world: &World,
     cache: &mut HashMap<Entity, TileGeometry>,
     tiles: &[Tile],
     origin: [f64; 3],
     foliage: Option<&HashSet<Entity>>,
+    holes: impl Fn(&Tile) -> Option<u64>,
 ) {
     let mut path = Vec::new();
     let mut low_edges = [Vec::<EdgeDesc>::new(), Vec::<EdgeDesc>::new()];
@@ -267,80 +270,7 @@ fn refresh_tiles(
             Some((other.component.heightfield.as_ref(), offset, factor))
         });
         let anchor = cache[&tile.entity].anchor;
-        let settings = &tile.component.settings;
-        let covered = hash_coverage(&mut hash, tile, anchor, None);
-        let mut shadows = Vec::new();
-        let reach = finite(settings.far_shadow_max_distance, 0.).max(0.);
-        if foliage.is_none() && settings.far_shadow_steps > 0 && reach > 0. && axis_aligned(tile) {
-            let m = tile.world_from_local.matrix3;
-            let half = field.size() * 0.5;
-            let scale_xz = Vec2::new(m.x_axis.x, m.z_axis.z);
-            let limit = half + Vec2::splat(reach) / scale_xz;
-            let [dx, dz] = (limit * scale_xz).to_array().map(f64::from);
-            let footprint = crate::WorldRectXz3d {
-                min_x: anchor[0] - dx,
-                max_x: anchor[0] + dx,
-                min_z: anchor[2] - dz,
-                max_z: anchor[2] + dz,
-            };
-            for other in tiles {
-                if other.entity == tile.entity
-                    || !axis_aligned(other)
-                    || !other.component.settings.cast_shadows
-                    || !settings
-                        .render_layers
-                        .intersects(other.component.settings.render_layers)
-                {
-                    continue;
-                }
-                let other_anchor = cache[&other.entity].anchor;
-                let bounds = relative_bounds(tile, anchor, other, other_anchor);
-                if bounds[0] > limit.x
-                    || bounds[1] > limit.y
-                    || bounds[2] < -limit.x
-                    || bounds[3] < -limit.y
-                {
-                    continue;
-                }
-                let offset = ((other_anchor[1] - y) / scale) as f32;
-                let factor = (f64::from(other.world_from_local.matrix3.y_axis.y) / scale) as f32;
-                shadows.push(ShadowTile {
-                    other,
-                    bounds,
-                    offset,
-                    factor,
-                    anchor: other_anchor,
-                    limit: Some(footprint),
-                });
-            }
-            // Bound fragment work. Prefer nearby detail, then greater overlap,
-            // with a stable tie break independent of ECS iteration order.
-            let rank = |s: &ShadowTile<'_>| {
-                let [x, z, u, v] = s.bounds;
-                let gap = Vec2::new(x.max(-u), z.max(-v)) - half;
-                let overlap = (u.min(half.x) - x.max(-half.x)).max(0.)
-                    * (v.min(half.y) - z.max(-half.y)).max(0.);
-                (
-                    s.other.component.settings.is_vista,
-                    (gap.max(Vec2::ZERO) * scale_xz).length_squared().to_bits(),
-                    std::cmp::Reverse(overlap.to_bits()),
-                    s.other.entity,
-                )
-            };
-            shadows.sort_unstable_by_key(rank);
-            shadows.truncate(MAX_SHADOW_CASTERS);
-            for s in &shadows {
-                (
-                    s.other.component.heightfield.id(),
-                    s.other.component.settings.is_vista,
-                    s.bounds.map(f32::to_bits),
-                    s.offset.to_bits(),
-                    s.factor.to_bits(),
-                )
-                    .hash(&mut hash);
-                hash_coverage(&mut hash, s.other, s.anchor, s.limit);
-            }
-        }
+        let covered = hash_coverage(&mut hash, tile, anchor, holes(tile));
         steps.map(f32::to_bits).hash(&mut hash);
         half_grids.map(f32::to_bits).hash(&mut hash);
         let revision = hash.finish();
@@ -352,7 +282,7 @@ fn refresh_tiles(
             let padded = adjacent.iter().chain(&corners).any(Option::is_some);
             geometry.has_apron = padded;
             geometry.coverage = [0; 4];
-            geometry.padded = (padded || covered || !shadows.is_empty()).then(|| {
+            geometry.padded = (padded || covered).then(|| {
                 let mut words = if padded {
                     pad(field, sources, diagonals)
                         .into_iter()
@@ -361,10 +291,7 @@ fn refresh_tiles(
                 } else {
                     bytemuck::cast_slice(field.heights()).to_vec()
                 };
-                geometry.coverage = append_coverage(&mut words, tile, anchor, None);
-                if !shadows.is_empty() {
-                    geometry.coverage[3] = append_shadows(&mut words, &shadows);
-                }
+                geometry.coverage = append_coverage(&mut words, tile, anchor);
                 // The shared height cache accepts Arc<[f32]> and uploads its
                 // bytes verbatim. Copy the packed words without float conversion.
                 Arc::from(bytemuck::cast_slice::<u32, f32>(&words))
@@ -578,61 +505,36 @@ fn four_tiles_stitch_every_edge_and_diagonal_in_scaled_height_space() {
 }
 
 #[test]
-fn shadow_directory_is_local_bounded_and_disabled_for_invalid_reach() {
+fn streaming_and_editing_distant_casters_preserves_stitched_height_buffers() {
     let mut world = World::new();
-    let mut make = |x: f32, size: f32, vista| {
-        let mut t =
-            Terrain3d::new(crate::Heightfield3dAsset::flat(3, 3, Vec2::splat(size), 0.).unwrap());
-        t.settings.is_vista = vista;
-        t.settings.far_shadow_steps = 0;
+    let mut tiles = [0., 10., 40.].map(|x| {
+        let mut terrain =
+            Terrain3d::new(crate::Heightfield3dAsset::flat(3, 3, Vec2::splat(10.), 0.).unwrap());
+        terrain.settings.far_shadow_steps = 32;
+        terrain.settings.far_shadow_max_distance = 100.;
         Surface::new(
             world.spawn_empty().id(),
-            Arc::new(t),
+            Arc::new(terrain),
             nara_core::Affine3A::from_translation(Vec3::X * x),
         )
         .unwrap()
-    };
-    let mut tiles = vec![make(0., 10., false), make(0., 5000., true)];
-    let extras = (0..40)
-        .map(|i| make(i as f32, 1., false))
-        .collect::<Vec<_>>();
-    let id = tiles[0].entity;
+    });
     let mut cache = HashMap::new();
-    for reach in [0., f32::NAN, f32::INFINITY, -1.] {
-        let t = Arc::make_mut(&mut tiles[0].component);
-        t.settings.far_shadow_steps = 32;
-        t.settings.far_shadow_max_distance = reach;
-        refresh(&world, &mut cache, &tiles, [0.; 3]);
-        assert!(cache[&id].padded.is_none());
+    refresh(&world, &mut cache, &tiles[..2], [0.; 3]);
+    let original = [0, 1].map(|i| {
+        let g = &cache[&tiles[i].entity];
+        (g.revision, g.padded.clone().unwrap())
+    });
+    for count in [3, 3, 2] {
+        refresh(&world, &mut cache, &tiles[..count], [0.; 3]);
+        for (tile, (revision, samples)) in tiles.iter().zip(&original) {
+            let g = &cache[&tile.entity];
+            assert_eq!(g.revision, *revision);
+            assert_eq!(samples.len(), 5 * 5);
+            assert!(Arc::ptr_eq(samples, g.padded.as_ref().unwrap()));
+        }
+        Arc::make_mut(&mut tiles[2].component).settings.holes = vec![1];
     }
-    Arc::make_mut(&mut tiles[0].component)
-        .settings
-        .far_shadow_max_distance = 50.;
-    refresh(&world, &mut cache, &tiles, [0.; 3]);
-    let old = cache[&id].padded.clone().unwrap();
-    let rect = |x| crate::WorldRectXz3d {
-        min_x: x,
-        max_x: x + 1.,
-        min_z: 0.,
-        max_z: 1.,
-    };
-    Arc::make_mut(&mut tiles[1].component)
-        .settings
-        .vista_cutout_rects
-        .push(rect(1500.));
-    refresh(&world, &mut cache, &tiles, [0.; 3]);
-    assert!(Arc::ptr_eq(&old, cache[&id].padded.as_ref().unwrap()));
-    Arc::make_mut(&mut tiles[1].component)
-        .settings
-        .vista_cutout_rects
-        .push(rect(20.));
-    refresh(&world, &mut cache, &tiles, [0.; 3]);
-    assert!(!Arc::ptr_eq(&old, cache[&id].padded.as_ref().unwrap()));
-    tiles.extend(extras);
-    refresh(&world, &mut cache, &tiles, [0.; 3]);
-    let g = &cache[&id];
-    let words: &[u32] = bytemuck::cast_slice(g.padded.as_ref().unwrap());
-    assert_eq!(words[g.coverage[3] as usize] as usize, MAX_SHADOW_CASTERS);
 }
 
 #[test]

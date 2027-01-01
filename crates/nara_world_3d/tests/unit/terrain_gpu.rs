@@ -97,6 +97,55 @@ fn rejected_runtime_splat_falls_back_until_the_grid_is_repaired() {
     ));
 }
 
+fn terrain_probe_source() -> String {
+    format!(
+        "{}\n{}",
+        super::TERRAIN_3D(),
+        r#"
+@group(0) @binding(9) var<storage, read_write> result: array<vec4f, 9>;
+@compute @workgroup_size(1) fn test_blend() {
+    let weights = array<f32, 16>(0.05, 0.2, 0.1, 0.0, 0.25, 0.2, 0.15, 0.05,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let selected = top_layers(weights, 16u);
+    let heights = vec4f(0.1, 0.95, 0.5, 0.4);
+    result[0] = vec4f(selected.indices);
+    result[1] = selected.weights;
+    result[2] = height_weights(selected.weights, heights, 8.0);
+    result[3] = height_weights(vec4f(0.5, 0.0, 0.5, 0.0), vec4f(0.0, 1.0, 0.0, 1.0), 32.0);
+    result[4] = top_layers(array<f32, 16>(), 16u).weights;
+    let split = vec4f(2.0, 6.0, 10.0, 0.5);
+    let w = far_weight(split, 9.0);
+    result[5] = vec4f(w, sun_visibility(0.625, w, 0.25) * 0.5 * 0.25,
+        far_weight(vec4f(split.xyz, 0.0), 9.9), far_weight(vec4f(split.xyz, 0.0), 10.0));
+    let east = vec3f(1.0, 0.0, 0.0);
+    result[6] = vec4f(far_visibility(vec3f(0.0), east), far_visibility(vec3f(0.0), -east),
+        far_visibility(vec3f(0.0), vec3f(0.0, 1.0, 0.0)), far_visibility(vec3f(3.5, 0.0, 0.0), east));
+    // The shared border keeps its XZ coordinates and interpolates on this lattice.
+    result[7] = vec4f(edge_step_at(4.0, 10.0, 2.0, 13.0, 0.0, 2.0),
+        edge_step_at(4.0, 10.0, 4.0, 13.0, 0.0, 2.0),
+        edge_step_at(4.0, 10.0, 9.0, 13.0, 0.0, 2.0),
+        edge_step_at(4.0, 10.0, 13.0, 13.0, 0.0, 2.0));
+    let bounds = vec4f(0.0, 0.0, 1.0, 1.0);
+    result[8] = vec4f(elevation_layer(vec2f(0.5), bounds, 0),
+        elevation_layer(vec2f(0.5), bounds, 1),
+        elevation_layer(vec2f(0.25), bounds, 0),
+        elevation_layer(vec2f(0.25, 0.5), bounds, 0));
+}
+"#
+    )
+}
+
+#[test]
+fn terrain_probe_validates_with_the_elevation_array() {
+    let module = naga::front::wgsl::parse_str(&terrain_probe_source()).unwrap();
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+}
+
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn terrain_top_four_and_height_weights_match_scalar_reference() {
@@ -117,33 +166,7 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
         None,
     )
     .unwrap();
-    let source = format!(
-        "{}\n{}",
-        super::TERRAIN_3D(),
-        r#"
-@group(0) @binding(8) var<storage, read_write> result: array<vec4f, 8>;
-@compute @workgroup_size(1) fn test_blend() {
-    let weights = array<f32, 16>(0.05, 0.2, 0.1, 0.0, 0.25, 0.2, 0.15, 0.05,
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let selected = top_layers(weights, 16u);
-    let heights = vec4f(0.1, 0.95, 0.5, 0.4);
-    result[0] = vec4f(selected.indices);
-    result[1] = selected.weights;
-    result[2] = height_weights(selected.weights, heights, 8.0);
-    result[3] = height_weights(vec4f(0.5, 0.0, 0.5, 0.0), vec4f(0.0, 1.0, 0.0, 1.0), 32.0);
-    result[4] = top_layers(array<f32, 16>(), 16u).weights;
-    let split = vec4f(2.0, 6.0, 10.0, 0.5);
-    let w = far_weight(split, 9.0);
-    result[5] = vec4f(w, sun_visibility(0.625, w, 0.25) * 0.5 * 0.25,
-        far_weight(vec4f(split.xyz, 0.0), 9.9), far_weight(vec4f(split.xyz, 0.0), 10.0));
-    let east = vec3f(1.0, 0.0, 0.0);
-    result[6] = vec4f(far_visibility(vec3f(0.0), east), far_visibility(vec3f(0.0), -east),
-        far_visibility(vec3f(0.0), vec3f(0.0, 1.0, 0.0)), far_visibility(vec3f(3.5, 0.0, 0.0), east));
-    result[7] = vec4f(snap_edge(2.0, 13.0, 4.0), snap_edge(4.0, 13.0, 4.0),
-        snap_edge(7.0, 13.0, 4.0), snap_edge(13.0, 13.0, 4.0));
-}
-"#
-    );
+    let source = terrain_probe_source();
     let pipeline = ComputePipelineSpec {
         label: "terrain material blend math",
         source: &source,
@@ -154,7 +177,7 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
     let buffer = ComputeBuffer::new(
         &gpu,
         "terrain blend readback",
-        128,
+        9 * 16,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     )
     .unwrap();
@@ -185,6 +208,32 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
         row[8] = 2.;
     }
     heights.write_pod(&gpu, 0, &samples).unwrap();
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("terrain elevation edge probe"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let empty = -1.0e30_f32;
+    gpu.queue().write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(&[empty, 2., 6., empty, empty, empty, empty, empty]),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(2),
+        },
+        texture.size(),
+    );
+    let elevation = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut graph = GpuComputeGraph::new();
     graph
         .add_pass(
@@ -205,8 +254,13 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
                             buffer: &heights,
                             read_only: true,
                         },
-                        ComputeBinding::StorageBuffer {
+                        ComputeBinding::TextureView {
                             binding: 8,
+                            view: &elevation,
+                            storage: false,
+                        },
+                        ComputeBinding::StorageBuffer {
+                            binding: 9,
                             buffer: &buffer,
                             read_only: false,
                         },
@@ -226,10 +280,12 @@ fn terrain_top_four_and_height_weights_match_scalar_reference() {
         shadow,
         visibility,
         seam,
-    ]: [[f32; 4]; 8] = bytemuck::pod_read_unaligned(&bytes);
+        edge,
+    ]: [[f32; 4]; 9] = bytemuck::pod_read_unaligned(&bytes);
+    assert_eq!(edge, [4., empty, empty, 6.]);
     assert_eq!(shadow, [0.5, 0.03125, 0., 1.]);
     assert_eq!(visibility, [0., 1., 1., 1.]);
-    assert_eq!(seam, [4., 4., 8., 13.]);
+    assert_eq!(seam, [1., 2., 4., 4.]);
     assert_eq!(indices, [4.0, 1.0, 5.0, 6.0]);
     let weights = [0.25f32, 0.2, 0.2, 0.15];
     let raised =

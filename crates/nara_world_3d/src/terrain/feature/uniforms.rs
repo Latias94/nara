@@ -9,6 +9,7 @@ impl TerrainUniform {
         tiles: &VisibleTiles,
         texture_masks: [u32; MAX_LAYERS],
         geometry: &apron::TileGeometry,
+        elevation: elevation_field::Uniform,
         accumulation: AccumulationUniform,
         shading: u32,
     ) -> Self {
@@ -96,7 +97,8 @@ impl TerrainUniform {
                 macro_scale,
                 finite(config.far_shadow_max_distance, 0.).max(0.),
             ),
-            cutout: bytemuck::cast(geometry.coverage),
+            coverage: geometry.coverage,
+            elevation,
             edge_steps: geometry.steps,
             edge_half: geometry.half_grids,
             edge_camera,

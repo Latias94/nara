@@ -175,6 +175,13 @@ impl TerrainFeature3d {
         } else {
             None
         };
+        let scene = elevation_field::Scene {
+            tiles: &self.extraction.surfaces,
+            geometry: &self.geometry,
+            snapshots: &self.snapshots,
+            visibility: mask,
+            view: view.view.id,
+        };
         for (index, tiles) in surfaces {
             let index = *index;
             let surface = &self.extraction.surfaces[index];
@@ -190,6 +197,16 @@ impl TerrainFeature3d {
             });
             let (textures, texture_masks) = state.textures.views(gpu, texture_request)?;
             let geometry = &self.geometry[&surface.entity];
+            let (elevation, elevation_uniform) = if color_pass {
+                state
+                    .elevation
+                    .prepare(gpu, &scene, surface, view.raster_origin())?
+            } else {
+                (
+                    state.elevation.fallback(gpu)?,
+                    elevation_field::Uniform::default(),
+                )
+            };
             let uniform = TerrainUniform::build(
                 view,
                 view_uniform,
@@ -197,6 +214,7 @@ impl TerrainFeature3d {
                 tiles,
                 texture_masks,
                 geometry,
+                elevation_uniform,
                 AccumulationUniform::new(
                     accumulation,
                     settings,
@@ -218,6 +236,7 @@ impl TerrainFeature3d {
                 ),
                 samples: geometry.samples(&surface.component),
                 surface_index: index,
+                elevation,
                 uniform_offset: u32::try_from(offset)
                     .map_err(|_| WgpuRenderError::Capacity("terrain uniforms"))?,
                 quadrants: tiles.quadrants,
@@ -311,6 +330,7 @@ impl TerrainFeature3d {
         );
         let append_from = self.local_shadow_bytes.len();
         self.pending.clear();
+        let elevation = state.elevation.fallback(gpu)?;
         for (index, surface, tiles) in surfaces {
             let (textures, texture_masks) = state.textures.views(gpu, None)?;
             let geometry = &self.geometry[&surface.entity];
@@ -321,6 +341,7 @@ impl TerrainFeature3d {
                 &tiles,
                 texture_masks,
                 geometry,
+                elevation_field::Uniform::default(),
                 AccumulationUniform::new(
                     accumulation,
                     settings,
@@ -340,6 +361,7 @@ impl TerrainFeature3d {
                     .pipeline(gpu.device(), TERRAIN_LABEL, variant),
                 samples: geometry.samples(&surface.component),
                 surface_index: index,
+                elevation: elevation.clone(),
                 uniform_offset: u32::try_from(offset)
                     .map_err(|_| WgpuRenderError::Capacity("terrain local shadow uniforms"))?,
                 quadrants: tiles.quadrants,
@@ -414,6 +436,7 @@ impl TerrainGpu {
             heights,
             splats,
             textures: draw.textures,
+            elevation: draw.elevation,
             coverage: coverage_view.clone(),
             coverage_id,
         };
