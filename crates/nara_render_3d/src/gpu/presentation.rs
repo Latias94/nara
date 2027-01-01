@@ -56,31 +56,33 @@ impl MeshPresentation {
             views.insert(view, Vec::new());
             return;
         };
-        let clip = batches.camera.mapping.world_to_clip_matrix();
+        let cull = &batches.cull;
+        let clip = cull.clip;
         let viewport = [
             batches.viewport.physical_width as f32,
             batches.viewport.physical_height as f32,
         ];
-        let eye = batches.camera.relative_origin(None);
+
         let projection_scale = clip.row(1).truncate().length() * 0.5;
         let draws = batches.mesh_slots(indices).filter_map(|(slot, indirect)| {
             let draw = &instances.draws[slot];
             // Indirect draws may have deferred this test to the GPU.
-            if batches.min_screen_pixels > 0.0
-                && draw.bounds.is_some_and(|bounds| {
-                    too_small_projected(bounds, clip, viewport, batches.min_screen_pixels)
-                })
-            {
+            let bounds = draw.effective_bounds(cull, batches.camera.forward);
+            if bounds.is_some_and(|bounds| {
+                (indirect && !cull.frustum.intersects_aabb(bounds))
+                    || (batches.min_screen_pixels > 0.
+                        && too_small_projected(bounds, clip, viewport, batches.min_screen_pixels))
+            }) {
                 return None;
             }
             // Mirror cull_main in cull.wesl. Direct batches always submit the base mesh.
             let mut geometry = &draw.mesh;
             if indirect
                 && draw.multi.is_some_and(|multi| multi.lod_count > 0)
-                && let Some(bounds) = draw.bounds
+                && let Some(bounds) = bounds
             {
                 let center = bounds.min() * 0.5 + bounds.max() * 0.5;
-                let distance = center.distance(eye);
+                let distance = center.length();
                 let w = (clip * center.extend(1.)).w.max(1e-6);
                 let footprint = (bounds.max() - bounds.min()).length() * projection_scale / w;
                 for level in instances.multi_lods(draw.entity) {

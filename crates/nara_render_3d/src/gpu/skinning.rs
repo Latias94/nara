@@ -517,13 +517,15 @@ impl PreSkinRuntime {
                         .insert(slot, self.allocations[&other].clone());
                     continue;
                 }
-                if self.pass.is_none() {
-                    let Ok(pass) = RasterPass::in_frame(context) else {
-                        break;
-                    };
-                    self.pass = Some(pass);
-                }
-                let pass = self.pass.as_mut().unwrap();
+                let pass = match &mut self.pass {
+                    Some(pass) => pass,
+                    None => {
+                        let Ok(pass) = RasterPass::in_frame(context) else {
+                            break;
+                        };
+                        self.pass.insert(pass)
+                    }
+                };
                 let offset = bytes.len();
                 match pass.prepare_dispatch(context, &key, table, slot, &mut bytes) {
                     Ok((allocation, job)) => {

@@ -62,7 +62,7 @@ pub(super) struct Evaluation {
 pub(super) struct GtaoPipelines {
     shader: wgpu::ShaderModule,
     cache: Option<wgpu::PipelineCache>,
-    variants: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 2],
+    variants: [Option<RasterVariant>; 2],
     evaluate_groups: PassBindings,
     blur_groups: PassBindings,
 
@@ -76,7 +76,31 @@ pub(super) enum SsilHistoryAdmission {
     Exhausted,
 }
 
+type RasterVariant = (wgpu::RenderPipeline, wgpu::BindGroupLayout);
+
 impl GtaoPipelines {
+    fn ensure_history(&mut self, device: &wgpu::Device) -> &mut history::OpaqueHistory {
+        self.history.get_or_insert_with(|| {
+            history::OpaqueHistory::new(device, self.cache.as_ref(), &self.shader)
+        })
+    }
+
+    fn ensure_variant(
+        &mut self,
+        device: &wgpu::Device,
+        index: usize,
+    ) -> (&mut RasterVariant, &mut PassBindings) {
+        let variant = self.variants[index].get_or_insert_with(|| {
+            Auxiliary::Gtao(index).build(device, self.cache.as_ref(), &self.shader)
+        });
+        let groups = if index == 0 {
+            &mut self.evaluate_groups
+        } else {
+            &mut self.blur_groups
+        };
+        (variant, groups)
+    }
+
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = crate::gpu::bindings::shader(device, EVALUATE, GTAO());
         Self {
@@ -92,15 +116,11 @@ impl GtaoPipelines {
     pub(super) fn prewarm(&mut self, device: &wgpu::Device, index: usize) -> bool {
         if index == 2 {
             let hit = self.history.is_some();
-            self.history.get_or_insert_with(|| {
-                history::OpaqueHistory::new(device, self.cache.as_ref(), &self.shader)
-            });
+            self.ensure_history(device);
             return hit;
         }
         let hit = self.variants[index].is_some();
-        self.variants[index].get_or_insert_with(|| {
-            Auxiliary::Gtao(index).build(device, self.cache.as_ref(), &self.shader)
-        });
+        self.ensure_variant(device, index);
         hit
     }
     pub(super) fn begin_frame(&mut self) {
@@ -115,7 +135,12 @@ impl GtaoPipelines {
     pub(super) fn evaluate(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        (view, jitter, temporal): (&ExtractedView, ViewJitter3d, ViewTemporalContext),
+        (view, jitter, temporal, camera_position): (
+            &ExtractedView,
+            ViewJitter3d,
+            ViewTemporalContext,
+            Option<Vec3>,
+        ),
         (ao, ssil): (Option<GtaoSettings>, Option<SsilSettings>),
         (depth, depth_alloc, raw): (
             RenderTargetView<'_>,
@@ -138,6 +163,7 @@ impl GtaoPipelines {
             ao.map_or(0.0, |ao| ao.intensity),
             jitter,
             temporal.prev_origin,
+            camera_position,
         )
         .required("3D screen-space lighting requires a valid camera")?;
         uniform.half_resolution = u32::from(half);
@@ -151,17 +177,7 @@ impl GtaoPipelines {
         {
             let previous = Mat4::from_translation(jitter.previous_ndc.extend(0.0))
                 * temporal.prev_relative_world_to_clip;
-            let delta = Vec3::from_array(uniform.origin_delta);
-            uniform.relative_to_prev =
-                (previous * Mat4::from_translation(delta)).to_cols_array_2d();
-            uniform.prev_clip_to_relative = previous.inverse().to_cols_array_2d();
-            uniform.ssil = [
-                settings.radius,
-                settings.intensity,
-                settings.max_radiance,
-                settings.temporal_blend,
-            ];
-            uniform.bounce_limit = settings.bounce_limit / settings.intensity.max(1.0);
+            uniform.set_history(previous, settings);
         }
         let admission = match (ssil, &history) {
             (None, _) => SsilHistoryAdmission::Disabled,
@@ -174,8 +190,7 @@ impl GtaoPipelines {
         );
         let (uniform, uniform_alloc) =
             crate::gpu::bindings::uniform(context, "nara_3d_gtao_view", &uniform)?;
-        self.prewarm(context.device, 0);
-        let (pipeline, layout) = self.variants[0].as_ref().expect("prepared GTAO pipeline");
+        let ((pipeline, layout), groups) = self.ensure_variant(context.device, 0);
         let entries = [
             buffer_binding(0, &uniform, 0, VIEW_SIZE),
             texture_binding(1, depth.view),
@@ -183,7 +198,7 @@ impl GtaoPipelines {
             texture_binding(4, &history[1]),
             texture_binding(5, &history[2]),
         ];
-        let binding = self.evaluate_groups.group(
+        let binding = groups.group(
             context.device,
             layout,
             (BindGroupKind::Other, EVALUATE, &entries),
@@ -231,14 +246,13 @@ impl GtaoPipelines {
         }: Evaluation,
     ) -> GpuResult {
         validate_attachments(view.viewport, depth, raw, extent, filtered)?;
-        self.prewarm(context.device, 1);
-        let (pipeline, layout) = self.variants[1].as_ref().expect("prepared GTAO pipeline");
+        let ((pipeline, layout), groups) = self.ensure_variant(context.device, 1);
         let entries = [
             buffer_binding(0, &uniform, 0, VIEW_SIZE),
             texture_binding(1, depth.view),
             texture_binding(2, raw.view),
         ];
-        let binding = self.blur_groups.group(
+        let binding = groups.group(
             context.device,
             layout,
             (BindGroupKind::Other, BLUR, &entries),
@@ -262,19 +276,16 @@ impl GtaoPipelines {
         exposure: f32,
         neutral: &wgpu::TextureView,
     ) -> GpuResult {
-        self.prewarm(context.device, 2);
-        self.history
-            .as_mut()
-            .expect("prepared history")
+        self.ensure_history(context.device)
             .capture(context, view, inputs, exposure, neutral)
     }
 }
 
 #[derive(Default)]
 pub(super) struct NormalPipelines {
-    pipeline: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    pipeline: Option<RasterVariant>,
     groups: PassBindings,
-    feature: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 3],
+    feature: [Option<RasterVariant>; 3],
 }
 
 impl NormalPipelines {
@@ -284,11 +295,20 @@ impl NormalPipelines {
         cache: Option<&wgpu::PipelineCache>,
     ) -> bool {
         let hit = self.pipeline.is_some();
-        self.pipeline.get_or_insert_with(|| {
+        self.ensure_normal(device, cache);
+        hit
+    }
+
+    fn ensure_normal(
+        &mut self,
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> (&mut RasterVariant, &mut PassBindings) {
+        let variant = self.pipeline.get_or_insert_with(|| {
             let shader = crate::gpu::bindings::shader(device, NORMAL, GTAO());
             Auxiliary::Normal.build(device, cache, &shader)
         });
-        hit
+        (variant, &mut self.groups)
     }
 
     pub(super) fn begin_frame(&mut self) {
@@ -303,13 +323,13 @@ impl NormalPipelines {
         preserve: bool,
     ) -> GpuResult {
         let (uniform, residency) = normal_uniform(context, view, jitter)?;
-        self.prewarm(context.device, context.pipeline_cache());
-        let (pipeline, layout) = self.pipeline.as_ref().unwrap();
+        let ((pipeline, layout), groups) =
+            self.ensure_normal(context.device, context.pipeline_cache());
         let entries = [
             buffer_binding(0, &uniform, 0, VIEW_SIZE),
             texture_binding(1, depth.target.view),
         ];
-        let binding = self.groups.group(
+        let binding = groups.group(
             context.device,
             layout,
             (BindGroupKind::PostProcess, NORMAL, &entries),
@@ -331,8 +351,17 @@ fn normal_uniform(
     view: &ExtractedView,
     jitter: ViewJitter3d,
 ) -> GpuResult<(wgpu::Buffer, GpuAllocationId)> {
-    let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter, Vec3::ZERO)
-        .required("3D normal reconstruction requires a valid camera")?;
+    let settings = GtaoView::for_reconstruction(
+        view,
+        0.0,
+        0.0,
+        jitter,
+        Vec3::ZERO,
+        context
+            .view_frame_context_3d(view.id)
+            .map(|v| v.camera_position),
+    )
+    .required("3D normal reconstruction requires a valid camera")?;
     crate::gpu::bindings::uniform(context, NORMAL, &settings)
 }
 
@@ -364,16 +393,37 @@ struct GtaoView {
 const VIEW_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<GtaoView>() as u64);
 
 impl GtaoView {
+    fn set_history(&mut self, previous: Mat4, settings: SsilSettings) {
+        let delta = Vec3::from_array(self.origin_delta);
+        let relative_to_prev = previous * Mat4::from_translation(delta);
+        let Some(prev_inv) = previous.try_inverse() else {
+            return;
+        };
+        if !relative_to_prev.is_finite() || !prev_inv.is_finite() {
+            return;
+        }
+        self.relative_to_prev = relative_to_prev.to_cols_array_2d();
+        self.prev_clip_to_relative = prev_inv.to_cols_array_2d();
+        self.ssil = [
+            settings.radius,
+            settings.intensity,
+            settings.max_radiance,
+            settings.temporal_blend,
+        ];
+        self.bounce_limit = settings.bounce_limit / settings.intensity.max(1.0);
+    }
+
     fn for_reconstruction(
         view: &ExtractedView,
         radius: f32,
         intensity: f32,
         jitter: ViewJitter3d,
         prev_origin: Vec3,
+        camera_position: Option<Vec3>,
     ) -> Option<Self> {
         let camera = Camera::new(view.mapping_3d()?)?;
-        let origin = camera.relative_origin(None);
-        let inverse = camera.relative_clip(origin).inverse();
+        let origin = camera.relative_origin(camera_position);
+        let inverse = camera.relative_clip(origin).try_inverse()?;
         // Keep the orthographic near-plane anchor without forming an absolute f32 point.
         let (anchor, orthographic_view) = if camera.eye.w == 0.0 {
             (inverse.project_point3(Vec3::Z), -camera.forward)

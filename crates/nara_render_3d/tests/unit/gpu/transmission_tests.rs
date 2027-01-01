@@ -76,6 +76,7 @@ fn refraction_exit_overlap_splits_disjoint_glass_writes() {
     let rect = |x, thickness_factor, level| {
         let bounds = Aabb3d::from_center_half_extents(Vec3::new(x, 0., 0.5), Vec3::splat(0.05));
         refraction_footprint(
+            Vec3::ZERO,
             Mat4::IDENTITY,
             viewport,
             [(bounds, &Affine3A::IDENTITY)].into_iter(),
@@ -97,4 +98,44 @@ fn refraction_exit_overlap_splits_disjoint_glass_writes() {
         let draws = [-0.4, x].map(|x| (rect(x, thickness, level), level));
         assert_eq!(transmission_layer(&mut grid, draws.into_iter()).0, expected);
     }
+}
+
+#[test]
+fn glass_footprints_are_translation_invariant() {
+    use crate::gpu::batch::refraction_footprint;
+    use nara_asset::model::Material3dDescriptor;
+    use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
+    use nara_render_core::ViewportRect;
+    let viewport = ViewportRect::new(0, 0, 1000, 500).unwrap();
+    let layers = |origin: Vec3| {
+        let rects = [-0.5, -0.25, 0.5].map(|x| {
+            let bounds = Aabb3d::from_center_half_extents(
+                origin + Vec3::new(x, 0., 0.5),
+                Vec3::splat(0.125),
+            );
+            refraction_footprint(
+                origin,
+                Mat4::IDENTITY,
+                viewport,
+                [(bounds, &Affine3A::IDENTITY)].into_iter(),
+                0,
+                Some(&Material3dDescriptor {
+                    ior: 1.5,
+                    thickness_factor: 0.00005,
+                    ..Default::default()
+                }),
+            )
+        });
+        let counts = [1, 2].map(|i| {
+            transmission_layer(
+                &mut Default::default(),
+                [rects[0], rects[i]].map(|r| (r, 0)).into_iter(),
+            )
+            .0
+        });
+        (rects, counts)
+    };
+    let reference = layers(Vec3::ZERO);
+    assert_eq!(reference.1, [1, 2]);
+    assert_eq!(reference, layers(Vec3::splat(1_048_576.)));
 }

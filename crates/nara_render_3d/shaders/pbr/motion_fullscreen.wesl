@@ -1,3 +1,4 @@
+import package::pbr::msaa::nearest_sample;
 import package::pbr::motion_reprojection::{MotionFullscreen, background_velocity};
 import package::post::fullscreen::fullscreen_position;
 
@@ -42,14 +43,6 @@ fn fs_surface_msaa(input: MotionFullscreenMsaa, @builtin(sample_index) sample: u
 @fragment
 fn fs_resolve(input: MotionFullscreen) -> @location(0) vec2f {
     let pixel = vec2i(input.position.xy);
-    var nearest = 0;
-    var depth = textureLoad(depth_samples, pixel, nearest);
-    for (var sample = 1; sample < i32(textureNumSamples(depth_samples)); sample += 1) {
-        let candidate = textureLoad(depth_samples, pixel, sample);
-        if candidate > depth {
-            nearest = sample;
-            depth = candidate;
-        }
-    }
+    let nearest = nearest_sample(depth_samples, pixel);
     return textureLoad(velocity_samples, pixel, nearest).xy;
 }

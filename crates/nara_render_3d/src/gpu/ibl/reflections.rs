@@ -12,20 +12,13 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 use nara_render_data_3d::ReflectionCapture3d;
-use nara_scene::{
-    components::ReflectionProbe3dSource,
-    spatial::{Frustum, GlobalTransform},
-};
+use nara_scene::{components::ReflectionProbe3dSource, spatial::GlobalTransform};
 
 use super::{
     CaptureRequest, IblRenderer, IblSource, RadianceMap,
     cache::{CacheKey, IblCache, max_slots},
 };
-use nara_render_data_3d::{
-    clusters::{CELLS, ClusterGrid},
-    light_extraction::visible,
-    resolve_image_product,
-};
+use nara_render_data_3d::{clusters::CELLS, light_extraction::visible, resolve_image_product};
 
 use crate::ReflectionProbe3d;
 
@@ -225,7 +218,7 @@ pub(in crate::gpu) struct ProbeInputs<'a> {
     pub(in crate::gpu) view_order: &'a [RenderViewId],
     pub(in crate::gpu) irradiance_probes: &'a [IrradianceProbe],
     pub(in crate::gpu) ambient_cubes: &'a [AmbientCube],
-    pub(in crate::gpu) grids: &'a [(usize, ClusterGrid)],
+    pub(in crate::gpu) grids: &'a [(usize, crate::gpu::clusters::RelativeGrid)],
 }
 
 #[derive(Default)]
@@ -547,7 +540,19 @@ impl ReflectionExtractor {
             .iter()
             .flat_map(|frame| frame.views())
             .filter_map(|view| {
-                let frustum = Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix())?;
+                let camera = crate::gpu::scene::ViewGeometry::new(view.mapping_3d()?)?;
+                let position = world
+                    .get::<GlobalTransform>(view.camera_entity)
+                    .map(GlobalTransform::translation);
+                let jitter = world
+                    .get::<crate::TemporalJitter3d>(view.camera_entity)
+                    .copied();
+                let frustum = crate::gpu::batch::RelativeViewCull::new(
+                    camera,
+                    view.viewport,
+                    position,
+                    jitter,
+                )?;
                 let layers = RenderLayers::from_mask(view.view_layers);
                 // This pass plans captures across all targets and only needs their combined admission.
                 Some((1, layers, frustum))
@@ -563,7 +568,7 @@ impl ReflectionExtractor {
     pub(in crate::gpu) fn capture(
         &mut self,
         world: &World,
-        views: impl Iterator<Item = (u32, RenderLayers, Frustum)> + Clone,
+        views: impl Iterator<Item = (u32, RenderLayers, crate::gpu::batch::RelativeViewCull)> + Clone,
         probes: &mut Vec<Probe>,
     ) {
         let mut candidates = Vec::new();
@@ -617,7 +622,7 @@ impl Probe {
         world: &World,
         (entity, transform): (EntityRef<'_>, &GlobalTransform),
         (extents, blend): (Vec3, f32),
-        views: impl Iterator<Item = (u32, RenderLayers, Frustum)>,
+        views: impl Iterator<Item = (u32, RenderLayers, crate::gpu::batch::RelativeViewCull)>,
         static_image: impl FnOnce() -> Option<ProbeImage>,
     ) -> Option<Self> {
         if !blend.is_finite() || !visible(&entity) {

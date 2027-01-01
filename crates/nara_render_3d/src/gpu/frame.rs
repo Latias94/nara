@@ -19,7 +19,7 @@ use crate::render_feature::ShadowProjection;
 
 use super::{
     batch::ViewDraws,
-    clusters::{ClusterGrid, ClusterInput, ClusterLists, GpuClusterLists},
+    clusters::{ClusterInput, ClusterLists, GpuClusterLists, RelativeGrid},
     fog::froxel_lut_entry,
     ibl::{IblBindings, IblRenderer, ProbeBinding},
     lighting::{LightData, ViewLights},
@@ -143,10 +143,10 @@ pub(super) mod probe_capture;
 pub(super) struct FrameData {
     pub(super) surface_upload_bytes: u64,
     buffer: wgpu::Buffer,
-    buffer_residency: GpuAllocationId,
+    pub(super) buffer_residency: GpuAllocationId,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
-    pub(super) irradiance_grids: Vec<(usize, ClusterGrid)>,
+    pub(super) irradiance_grids: Vec<(usize, RelativeGrid)>,
     pub(super) geometry: Option<wgpu::BindGroup>,
     pub(super) wind: WindBindings,
 }
@@ -388,8 +388,7 @@ impl FrameData {
             let local_lights = &lights.data()[lights.directional_count()..];
             let local_shadows = batches.shadows.local.as_ref();
             let settings = scene.views.get(&view.id);
-            let origin =
-                camera.relative_origin(settings.and_then(|settings| settings.camera_position));
+            let origin = batches.cull.origin;
             let key = (
                 origin.to_array().map(f32::to_bits),
                 batches.visibility.layers,
@@ -423,7 +422,7 @@ impl FrameData {
                     view.viewport.physical_height as f32,
                 ],
             };
-            let clip = camera.relative_clip(origin);
+            let clip = batches.cull.clip;
             let temporal = super::scene::prepare_temporal(camera, context, view, extent, settings);
             let jitter = crate::ViewJitter3d::sample(
                 settings.and_then(super::scene::ViewSettings::effective_jitter),
@@ -471,8 +470,8 @@ impl FrameData {
                 && (has_lights || has_probes || has_irradiance))
                 || !scratch.planned.is_empty()
             {
-                let grid = ClusterGrid::new(camera, view.viewport, jitter);
-                data.cluster = grid.view;
+                let grid = RelativeGrid::new(camera, origin, view.viewport, jitter);
+                data.cluster = grid.world_view();
                 let use_gpu = cluster_lists.plan_gpu(
                     context.gpu_context(),
                     local_lights.len(),
@@ -483,8 +482,9 @@ impl FrameData {
                 if use_gpu {
                     let input = ClusterInput::new(
                         camera,
+                        origin,
                         jitter,
-                        &grid,
+                        &grid.grid,
                         lights.directional_count(),
                         local_lights.iter().map(LightData::sphere),
                     )?;

@@ -180,15 +180,21 @@ impl Snapshot {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         let needed = history_size(joints.len() as u64, bytes, limit)?;
-        if self.displacement.as_ref().is_none_or(|b| b.size() < needed) {
-            self.displacement = Some(crate::gpu::bindings::buffer(
+        if self
+            .displacement
+            .as_ref()
+            .is_some_and(|b| b.size() < needed)
+        {
+            self.displacement = None;
+        }
+        let buffer = self.displacement.get_or_insert_with(|| {
+            crate::gpu::bindings::buffer(
                 context,
                 "nara_3d_displacement_history",
                 needed.next_power_of_two().min(limit),
                 crate::gpu::bindings::STORAGE_UPLOAD,
-            ));
-        }
-        let buffer = self.displacement.as_ref().unwrap();
+            )
+        });
         if !joints.is_empty() {
             context.write_buffer(buffer, 0, joints);
         }
@@ -560,7 +566,10 @@ impl MotionFrame {
                     appearance_slots = appearance_slots.max(index as usize + 1);
                 } else if data.skin_count == 0
                     && draw.multi.is_none_or(|m| !m.skinned)
-                    && let Some(run) = table.dense_run(index, &indices[position..])
+                    && let Some(history) = multi_history
+                    && let Some(run) = table
+                        .dense_run(index, &indices[position..])
+                        .filter(|run| !run.is_empty())
                 {
                     let count = run.len();
                     let slots = &indices[position..position + count];
@@ -571,8 +580,8 @@ impl MotionFrame {
                         first: index,
                         key,
                         teleport: draw.teleport_generation,
-                        history: multi_history.unwrap(),
-                        revision: *revisions.iter().max().unwrap(),
+                        history,
+                        revision: revisions.iter().copied().max().ok_or(HISTORY_CAPACITY)?,
                     };
                     // Require both the submitted sample and recycled destination to match.
                     // The queue mirror still independently validates writes after an abort.
@@ -1104,10 +1113,11 @@ impl DeviceData {
                     context.device,
                     self.pipelines.view_layout(key),
                     (BindGroupKind::Geometry, "nara_3d_motion_geometry", entries),
-                    [
-                        Some(upload.residency),
+                    geometry_residencies(
+                        upload.residency,
+                        record.data.buffer_residency,
                         key.wind_field.then_some(wind.residency),
-                    ],
+                    ),
                 ))
             })?;
         }
@@ -1205,3 +1215,25 @@ fn draw_fullscreen(
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/motion_tests.rs"]
 mod tests;
+
+fn geometry_residencies(
+    upload: GpuAllocationId,
+    view: GpuAllocationId,
+    wind: Option<GpuAllocationId>,
+) -> [Option<GpuAllocationId>; 3] {
+    [Some(upload), Some(view), wind]
+}
+
+#[test]
+fn geometry_tracks_external_residencies() {
+    use nara_render_core::gpu::GpuAllocation;
+    let upload = GpuAllocation::default();
+    let view = GpuAllocation::default();
+    let wind = GpuAllocation::default();
+    for field in [None, Some(wind.id())] {
+        assert_eq!(
+            geometry_residencies(upload.id(), view.id(), field),
+            [Some(upload.id()), Some(view.id()), field]
+        );
+    }
+}

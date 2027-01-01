@@ -2,7 +2,7 @@ use nara_core::{Aabb3d, Vec3};
 use nara_ecs::{EntityRef, World};
 use nara_render_data::RenderLayers;
 use nara_render_data_3d::AmbientCubeGrid3d;
-use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
+use nara_scene::WorldOriginOffset3d;
 
 use nara_ecs::{
     CachedQuery, Entity,
@@ -48,7 +48,7 @@ impl AmbientExtractor {
         &mut self,
         world: &World,
         origin: WorldOriginOffset3d,
-        views: &[Option<(RenderLayers, Frustum)>],
+        views: &[Option<(RenderLayers, crate::gpu::batch::RelativeViewCull)>],
         cubes: &mut Vec<AmbientCube>,
     ) -> AmbientGridIssues {
         if self.world.replace(world.id()) != Some(world.id()) {

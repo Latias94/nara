@@ -136,11 +136,33 @@ pub(super) fn stage(
 
 pub(super) struct Exposure {
     groups: super::bindings::PassBindings,
-    layouts: [Option<wgpu::BindGroupLayout>; 2],
     shader: wgpu::ShaderModule,
     cache: Option<wgpu::PipelineCache>,
-    pipelines: [Option<wgpu::ComputePipeline>; 2],
+    pipelines: [Option<ExposureStage>; 2],
     histogram: Option<wgpu::Buffer>,
+}
+
+struct ExposureStage {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl ExposureStage {
+    fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        cache: Option<&wgpu::PipelineCache>,
+        index: usize,
+    ) -> &'a mut Self {
+        slot.get_or_insert_with(|| {
+            let entry = ENTRY_POINTS[index];
+            let layout = bindings::layout(device, entry, &stage(index).0);
+            let pipeline =
+                nara_render_core::gpu::compute_pipeline(device, shader, &layout, entry, cache);
+            Self { pipeline, layout }
+        })
+    }
 }
 
 impl Exposure {
@@ -157,7 +179,6 @@ impl Exposure {
             shader,
             cache: cache.cloned(),
             pipelines: Default::default(),
-            layouts: Default::default(),
             histogram: None,
             groups: super::bindings::PassBindings::new(GROUP_CAPACITY, GROUP_TTL),
         }
@@ -165,20 +186,13 @@ impl Exposure {
 
     pub(super) fn prewarm(&mut self, device: &wgpu::Device, index: usize) -> bool {
         let hit = self.pipelines[index].is_some();
-        self.pipelines[index].get_or_insert_with(|| {
-            let layout = self.layouts[index].insert(bindings::layout(
-                device,
-                ENTRY_POINTS[index],
-                &stage(index).0,
-            ));
-            nara_render_core::gpu::compute_pipeline(
-                device,
-                &self.shader,
-                layout,
-                ENTRY_POINTS[index],
-                self.cache.as_ref(),
-            )
-        });
+        ExposureStage::ensure(
+            &mut self.pipelines[index],
+            device,
+            &self.shader,
+            self.cache.as_ref(),
+            index,
+        );
         hit
     }
     pub(super) fn record(
@@ -189,9 +203,23 @@ impl Exposure {
         temporal: ViewTemporalContext,
         settings: AutoExposure3d,
     ) -> GpuResult {
-        for i in 0..2 {
-            self.prewarm(context.device, i);
-        }
+        let [histogram_stage, adapt_stage] = &mut self.pipelines;
+        let stages = [
+            ExposureStage::ensure(
+                histogram_stage,
+                context.device,
+                &self.shader,
+                self.cache.as_ref(),
+                0,
+            ),
+            ExposureStage::ensure(
+                adapt_stage,
+                context.device,
+                &self.shader,
+                self.cache.as_ref(),
+                1,
+            ),
+        ];
         let viewport = view.viewport;
         let (slot, descriptor) = history_texture();
         let [pair] = context
@@ -220,7 +248,7 @@ impl Exposure {
         );
         let build = self.groups.group(
             context.device,
-            self.layouts[0].as_ref().unwrap(),
+            &stages[0].layout,
             (
                 BindGroupKind::Other,
                 "nara_auto_exposure_histogram",
@@ -234,7 +262,7 @@ impl Exposure {
         );
         let adapt = self.groups.group(
             context.device,
-            self.layouts[1].as_ref().unwrap(),
+            &stages[1].layout,
             (
                 BindGroupKind::Other,
                 "nara_auto_exposure_adapt",
@@ -269,7 +297,7 @@ impl Exposure {
             ),
         ];
         for (index, (group, [x, y, z])) in [build, adapt].iter().zip(workgroups).enumerate() {
-            pass.set_pipeline(self.pipelines[index].as_ref().unwrap());
+            pass.set_pipeline(&stages[index].pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(x, y, z);
         }
