@@ -20,6 +20,7 @@ use web_sys::{
 };
 
 use super::{LockedBackend, WebSaveBackendKind};
+use crate::indexed_db::WebSaveLimits;
 use crate::{
     IndexedDbSaveBackend, LoadedSaveSlot, SaveBackend, SaveCapabilities, SaveCommitReceipt,
     SaveCommitRequest, SaveError, SaveFuture, SaveOperationId, SaveSlotKey,
@@ -75,11 +76,12 @@ pub async fn install_web_save_backend(
 
 /// Browser save storage scoped to a stable project ID and role.
 ///
-/// Startup checks IndexedDB read and write access. Clones share the selected backend for
-/// their lifetime. Use this resource on the browser main thread.
+/// Startup checks IndexedDB read and write access. Clones share the selected backend,
+/// write access and limits for their lifetime. Use this resource on the browser main thread.
 #[derive(Debug, Resource)]
 pub struct ResilientWebSaveBackend {
-    selected: Arc<LockedBackend<IndexedDbSaveBackend>>,
+    selected: LockedBackend<IndexedDbSaveBackend>,
+    limits: WebSaveLimits,
     namespace: Option<Arc<str>>,
     role: Option<Arc<str>>,
     changes: Option<Arc<SendWrapper<ChangeChannel>>>,
@@ -91,6 +93,7 @@ impl Clone for ResilientWebSaveBackend {
     fn clone(&self) -> Self {
         Self {
             selected: self.selected.clone(),
+            limits: self.limits.clone(),
             namespace: self.namespace.clone(),
             role: self.role.clone(),
             changes: self.changes.clone(),
@@ -103,7 +106,7 @@ impl Clone for ResilientWebSaveBackend {
 impl ResilientWebSaveBackend {
     /// Opens IndexedDB for the given role. Permission and quota failures during the write
     /// probe leave readable storage accessible and disable writes on the returned backend.
-    /// Retry a blocked open after the other connection closes. Reopen to refresh write access.
+    /// Retry a blocked open after the other connection closes. Use `retry_access` after freeing quota.
     /// An incompatible database version or corrupt database metadata fails the open.
     pub async fn open(project: DocumentId, role: &str) -> Result<Self, SaveError> {
         Self::open_namespace(&project.to_string(), role).await
@@ -121,7 +124,8 @@ impl ResilientWebSaveBackend {
             ChangeChannel::open(&format!("nara.save.{namespace}:{role}"), generation.clone())
                 .map(|channel| Arc::new(SendWrapper::new(channel)));
         Ok(Self {
-            selected: Arc::new(LockedBackend::IndexedDb(backend)),
+            limits: backend.limits.clone(),
+            selected: LockedBackend::IndexedDb(backend),
             namespace: Some(Arc::from(namespace)),
             role: Some(Arc::from(role)),
             changes,
@@ -132,7 +136,7 @@ impl ResilientWebSaveBackend {
 
     /// Retain the selected database, limits, namespace and change channel across a retry.
     pub async fn retry_access(&mut self) -> Result<(), SaveError> {
-        let LockedBackend::IndexedDb(db) = Arc::make_mut(&mut self.selected) else {
+        let LockedBackend::IndexedDb(db) = &mut self.selected else {
             return Err(SaveError::PermissionDenied);
         };
         db.retry_access().await?;
@@ -146,7 +150,8 @@ impl ResilientWebSaveBackend {
     #[must_use]
     pub fn memory_fallback(reason: SaveError) -> Self {
         Self {
-            selected: Arc::new(LockedBackend::memory_fallback(reason)),
+            selected: LockedBackend::memory_fallback(reason),
+            limits: WebSaveLimits::default(),
             namespace: None,
             role: None,
             changes: None,
@@ -160,7 +165,7 @@ impl ResilientWebSaveBackend {
         namespace: Arc<str>,
         role: Arc<str>,
     ) -> Result<Self, SaveError> {
-        if let LockedBackend::MemoryFallback { backend, .. } = Arc::make_mut(&mut self.selected) {
+        if let LockedBackend::MemoryFallback { backend, .. } = &mut self.selected {
             SaveSlotKey::new(&role)?;
             backend.bind_coordinates(namespace.clone(), role.clone());
             self.namespace = Some(namespace);
@@ -198,7 +203,7 @@ impl ResilientWebSaveBackend {
 
     /// The typed cause when IndexedDB is readable but the startup probe could not write.
     pub fn write_unavailable_reason(&self) -> Option<&SaveError> {
-        match &*self.selected {
+        match &self.selected {
             LockedBackend::IndexedDb(backend) => backend.write_unavailable_reason(),
             LockedBackend::MemoryFallback { .. } => None,
         }
@@ -220,6 +225,14 @@ impl ResilientWebSaveBackend {
         self.seen_generation.swap(generation, Ordering::Relaxed) != generation
     }
 
+    // Memory handles share records but have per-handle limits. Snapshot the shared
+    // policy once per operation, without holding a lock across user codecs or I/O.
+    fn fallback_snapshot(&self, backend: &crate::MemorySaveBackend) -> crate::MemorySaveBackend {
+        let mut snapshot = backend.clone();
+        snapshot.set_limits(self.limits.get());
+        snapshot
+    }
+
     pub fn new_operation_id(&self) -> Result<SaveOperationId, SaveError> {
         self.selected
             .new_operation_id(IndexedDbSaveBackend::new_operation_id)
@@ -228,10 +241,7 @@ impl ResilientWebSaveBackend {
 
 impl SaveBackend for ResilientWebSaveBackend {
     fn set_limits(&mut self, limits: crate::SaveLimits) {
-        match Arc::make_mut(&mut self.selected) {
-            LockedBackend::IndexedDb(backend) => backend.set_limits(limits),
-            LockedBackend::MemoryFallback { backend, .. } => backend.set_limits(limits),
-        }
+        self.limits.set(limits);
     }
 
     fn backend_name(&self) -> &'static str {
@@ -249,14 +259,19 @@ impl SaveBackend for ResilientWebSaveBackend {
         &'a self,
         key: &'a SaveSlotKey,
     ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
-        self.selected.backend().load_slot(key)
+        match &self.selected {
+            LockedBackend::IndexedDb(backend) => backend.load_slot(key),
+            LockedBackend::MemoryFallback { backend, .. } => {
+                Box::pin(async move { self.fallback_snapshot(backend).load_slot(key).await })
+            }
+        }
     }
 
     fn commit(
         &self,
         request: SaveCommitRequest,
     ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
-        match &*self.selected {
+        match &self.selected {
             LockedBackend::IndexedDb(backend) => {
                 let generation = self.generation.clone();
                 let changes = self.changes.clone();
@@ -271,7 +286,7 @@ impl SaveBackend for ResilientWebSaveBackend {
                 backend.commit_notifying(request, Some(on_commit))
             }
             LockedBackend::MemoryFallback { backend, .. } => Box::pin(async move {
-                let receipt = backend.commit(request).await?;
+                let receipt = self.fallback_snapshot(backend).commit(request).await?;
                 self.generation.fetch_add(1, Ordering::Relaxed);
                 Ok(receipt)
             }),

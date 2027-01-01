@@ -259,3 +259,37 @@ fn float_cap_and_range_keep_the_original_request_and_reject_nonfinite_values() {
     settings.clear_platform_cap(key).unwrap();
     assert_eq!(settings.resolve(key).unwrap().effective, Float(1.0));
 }
+
+#[test]
+fn platform_caps_reject_every_foreign_field_even_with_a_valid_limit() {
+    let mut settings = registry();
+    let gain = "graphics.gain";
+    settings
+        .register_descriptor(SettingDescriptor {
+            key: gain.into(),
+            group: "graphics".into(),
+            default: Float(1.0),
+            constraints: vec![],
+            description: String::new(),
+        })
+        .unwrap();
+    for (key, max_choice_index, max_int, max_float) in [
+        (QUALITY, Some(0), Some(45), None),
+        (QUALITY, Some(0), None, Some(f64::NAN)),
+        (FPS, Some(0), Some(45), None),
+        (FPS, None, Some(45), Some(0.5)),
+        (gain, Some(0), None, Some(0.5)),
+        (gain, None, Some(45), Some(0.5)),
+    ] {
+        let cap = SettingConstraint::PlatformCap {
+            max_choice_index,
+            max_int,
+            max_float,
+            reason: String::new(),
+        };
+        assert_eq!(
+            settings.set_platform_cap(key, cap),
+            Err(SettingsError::InvalidConstraint(key.into()))
+        );
+    }
+}

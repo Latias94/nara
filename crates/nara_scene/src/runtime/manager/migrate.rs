@@ -600,17 +600,6 @@ impl SceneManager {
             }
             return Err(error);
         }
-        if placement.is_some() {
-            for &entity in &migrated_entities {
-                if let Some(&PersistentPlacement(p)) = world.get::<PersistentPlacement>(entity)
-                    && let Some(mut persisted) = world.get_mut::<ChunkEntityPersistedState>(entity)
-                {
-                    let region = dest_region.unwrap_or(p.home_region);
-                    persisted.region = region;
-                    persisted.chunk = ChunkCoord2d::from_grid_coord(region.coord());
-                }
-            }
-        }
         for &(entity, uuid) in &entity_uuids {
             if let Some(src) = source_instance {
                 let mut manager = world.resource_mut::<SceneManager>();
@@ -670,14 +659,18 @@ impl SceneManager {
             }
         }
 
-        if let Some(p) = placement
-            && let Ok(mut root_mut) = world.get_entity_mut(root)
+        for (id, entity) in placement
+            .into_iter()
+            .map(|id| (id, root))
+            .chain(descendant_placements)
         {
-            root_mut.insert(PersistentPlacement(p));
-        }
-        for &(desc_p, desc_entity) in &descendant_placements {
-            if let Ok(mut desc_mut) = world.get_entity_mut(desc_entity) {
-                desc_mut.insert(PersistentPlacement(desc_p));
+            if let Ok(mut live) = world.get_entity_mut(entity) {
+                if let Some(mut persisted) = live.get_mut::<ChunkEntityPersistedState>() {
+                    let region = dest_region.unwrap_or(id.home_region);
+                    persisted.region = region;
+                    persisted.chunk = ChunkCoord2d::from_grid_coord(region.coord());
+                }
+                live.insert(PersistentPlacement(id));
             }
         }
 

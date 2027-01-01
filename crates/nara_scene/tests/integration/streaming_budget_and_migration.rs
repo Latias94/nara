@@ -3172,6 +3172,53 @@ fn t07_region_reuses_pending_and_ready_then_releases_every_binding() {
 }
 
 #[test]
+fn first_migration_updates_persisted_coordinates_for_the_entire_subtree() {
+    let a = RegionId::new(asset_id(62), [0; 3]);
+    let b = RegionId::new(asset_id(63), [-4, 7, 2]);
+    let mut doc = multi_entity_doc(a.scene, 62, 2, 0.0);
+    let root = entity_uuid(62, 1);
+    let child = entity_uuid(62, 2);
+    doc.entities[1].parent = Some(root);
+    let mut app = base_app(build_source(vec![
+        (a.scene, doc),
+        (b.scene, multi_entity_doc(b.scene, 63, 1, 0.0)),
+    ]));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    let mut manager = world.resource_mut::<SceneManager>();
+    let (ia, ib) = (manager.load_region_scene(a), manager.load_region_scene(b));
+    until(&mut app, |app| {
+        [ia, ib]
+            .iter()
+            .all(|i| {
+                app.world().resource::<SceneManager>().state(*i) == Some(&SceneLoadState::Ready)
+            })
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let entity = world.resource::<SceneManager>().entities(ia).unwrap()[&root];
+    let child_entity = world.resource::<SceneManager>().entities(ia).unwrap()[&child];
+    world.resource_scope(|world, mut ledger: nara_ecs::Mut<PartitionChunkLedger>| {
+        for (id, live) in [(root, entity), (child, child_entity)] {
+            ledger.record_region_mutated_in_world(world, a, id, "hp", "77");
+            // Exercise placement inference from the home scene and entity identity.
+            world.entity_mut(live).remove::<PersistentPlacement>();
+            assert_eq!(
+                world.get::<ChunkEntityPersistedState>(live).unwrap().region,
+                a
+            );
+        }
+    });
+    SceneManager::migrate_entity_ownership(world, entity, MigrationTarget::Scene(ib)).unwrap();
+    for live in [entity, child_entity] {
+        let persisted = world.get::<ChunkEntityPersistedState>(live).unwrap();
+        assert_eq!(persisted.region, b);
+        assert_eq!(persisted.chunk, nara_scene::ChunkCoord2d::new(-4, 7));
+        assert_eq!(persisted.state["hp"], "77");
+    }
+}
+
+#[test]
 fn t06_flush_revalidates_ledger_inbound_hierarchy_and_components_before_gate_commit() {
     let a = RegionId::new(asset_id(62), [0; 3]);
     let b = RegionId::new(asset_id(63), [1, 0, 0]);
