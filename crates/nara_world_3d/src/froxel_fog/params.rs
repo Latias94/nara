@@ -146,6 +146,7 @@ impl FogParameters {
 
 #[derive(Clone, Copy)]
 pub(super) struct HistorySample {
+    pub(super) submerged: bool,
     pub(super) noise_revision: Option<u64>,
     pub(super) settings: VolumetricFog3d,
     pub(super) layers: RenderLayers,

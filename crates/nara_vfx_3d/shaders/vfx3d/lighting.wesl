@@ -60,10 +60,11 @@ fn vfx_froxel_boundary(low: vec2i, high: vec2i, f: vec2f, slice: i32) -> vec4f {
     );
 }
 
-fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, range: vec4f) -> nara_surface_Medium {
+fn vfx_sample_froxel_fog(uv: vec2f, depth: f32, medium: nara_surface_Atmosphere) -> nara_surface_Medium {
+    let range = medium.range;
     if nara_surface_skip_froxel(range, depth) { return nara_surface_vacuum(); }
-    let medium = surface.atmosphere;
     let size = nara_surface_grid(textureDimensions(scene_froxels), medium);
+    if size.z == 0u { return nara_surface_vacuum(); }
     let coords = nara_surface_froxel_coords(size, uv, depth, range);
     let back = vfx_froxel_boundary(coords.low, coords.high, coords.frac, coords.slice);
     var source = vec4f(0.0);
@@ -93,6 +94,6 @@ fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: b
         }
     }
     let uv = (pixel-surface.viewport.xy)/surface.viewport.zw;
-    let fog = vfx_sample_froxel_fog(uv,-(surface.normal * relative).z,surface.atmosphere.range);
+    let fog = vfx_sample_froxel_fog(uv,-(surface.normal * relative).z,surface.atmosphere);
     return rgb * irradiance * fog.transmission + select(fog.scatter,vec3f(0.),additive);
 }

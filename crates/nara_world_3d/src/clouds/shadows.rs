@@ -181,4 +181,39 @@ fn reflection_receives_one_projected_mask_without_a_cloud_march_or_fog_grid() {
     assert_eq!(masks[0].origin_xz, masks[1].origin_xz);
     assert_eq!(masks[0].light_direction, masks[1].light_direction);
     assert_eq!(masks[1].strength, 0.8);
+    let target = EffectPsoView3d {
+        color_format: wgpu::TextureFormat::Rgba16Float,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        sample_count: 1,
+    };
+    let recipes = |feature: &crate::VolumetricFogFeature3d| {
+        let mut keys = Vec::new();
+        feature.collect_pso_recipes(&target, &mut keys);
+        keys
+    };
+    let active = recipes(&atmosphere);
+    assert_eq!(active.len(), 3); // Shared noise, weather and projection.
+    assert!(
+        active
+            .iter()
+            .all(|key| key.pass == EffectPsoPassKind::Compute)
+    );
+    assert_eq!(
+        active
+            .iter()
+            .filter(|key| key.owner == REFLECTION_OWNER && key.variant == SHADOW)
+            .count(),
+        1
+    );
+    let skipped = crate::gpu::test_frame(&world, [(main, mapping(2.))]);
+    atmosphere.extract(&world, &[&skipped]);
+    assert!(recipes(&atmosphere).is_empty());
+    assert!(
+        frame
+            .views()
+            .iter()
+            .all(|view| !atmosphere.is_active_for_view(view))
+    );
+    atmosphere.extract(&world, &[&frame]);
+    assert_eq!(recipes(&atmosphere), active);
 }

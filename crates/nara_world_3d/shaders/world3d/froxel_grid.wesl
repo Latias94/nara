@@ -45,7 +45,6 @@ struct FogParameters {
 const HALF_FLOAT_MAX: f32 = 65504.0;
 
 fn aerial_sky(fog: FogParameters, direction: vec3f) -> vec3f {
-    if fog.medium.water.w > 0.0 { return fog.medium.water.rgb; }
     let intensity = min(max(fog.sky_flags.y, 0.0), HALF_FLOAT_MAX);
     if fog.sky_flags.x == 0.0 {
         return min(hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction) * intensity, vec3f(HALF_FLOAT_MAX));
@@ -58,9 +57,16 @@ fn aerial_sky(fog: FogParameters, direction: vec3f) -> vec3f {
     return min(atmosphere_diffuse(direction, sky, scatter, moon_fraction) * exp2(sky.appearance.w) * intensity, vec3f(HALF_FLOAT_MAX));
 }
 
-fn directional_source(fog: FogParameters, per_metre: vec3f) -> vec4f {
+fn water_source_texel(fog: FogParameters) -> vec2u {
+    let columns = u32(fog.temporal.w);
+    let rows = (fog.grid.z + columns - 1u) / columns;
+    return vec2u(0u, rows * fog.grid.y);
+}
+
+fn directional_source(fog: FogParameters, per_metre: vec3f, water_source: vec3f) -> vec4f {
     let h = fog.medium.horizon;
     if h.w == 0.0 { return vec4f(0.0); }
+    if fog.medium.water.w > 0.0 { return vec4f(water_source, length(per_metre)); }
     let direction = normalize(per_metre);
     return vec4f(aerial_sky(fog, direction), length(per_metre) * path_scale(h, direction));
 }

@@ -19,7 +19,7 @@ fn nara_surface_extinction(medium: nara_surface_Atmosphere) -> vec3f {
     return medium.extinction.rgb + medium.extinction.w;
 }
 
-// Each slice holds cumulative residual radiance and local optical depth at its far boundary.
+// Each slice holds cumulative residual radiance and local opacity at its far boundary.
 fn nara_surface_slice_depth(range: vec4f, slices: f32, slice: f32) -> f32 {
     return range.x * exp(pow(saturate(slice / max(slices, 1.0)), max(range.z, 1e-6)) * range.w);
 }
@@ -72,23 +72,26 @@ fn nara_surface_froxel_combine(
     range: vec4f,
 ) -> vec4f {
     if coords.distance >= range.y {
-        return vec4f(back.rgb, exp(-back.a));
+        return vec4f(back.rgb, 1.0 - back.a);
     }
     let z0 = nara_surface_slice_depth(range, coords.slices, f32(coords.slice));
     let z1 = nara_surface_slice_depth(range, coords.slices, f32(coords.slice + 1));
     let fraction = clamp((coords.distance - z0) / max(z1 - z0, 1.0e-8), 0.0, 1.0);
-    let optical_depth = max(back.a - front.a, 0.0);
+    let t_front = 1.0 - front.a;
+    let t_back = 1.0 - back.a;
+    let optical_depth = -log(clamp(t_back / max(t_front, 1e-6), 1e-6, 1.0));
     var weight = fraction;
     if optical_depth > 1.0e-3 {
         weight = (1.0 - exp(-fraction * optical_depth)) / (1.0 - exp(-optical_depth));
     }
-    return vec4f(mix(front.rgb, back.rgb, weight), exp(-(front.a + fraction * optical_depth)));
+    // Use the same weight even at a fully opaque FP16 endpoint.
+    return vec4f(mix(front.rgb, back.rgb, weight), mix(t_front, t_back, weight));
 }
 
 // The directional source plane follows the finite grid. Keeping it in the same
 // texture shares the atmospheric sky evaluation even with custom material replays.
 fn nara_surface_grid(size: vec3u, medium: nara_surface_Atmosphere) -> vec3u {
-    return vec3u(size.xy, size.z - u32(medium.horizon.w));
+    return vec3u(size.xy, size.z - min(size.z, u32(medium.horizon.w)));
 }
 
 // Reconstruct the homogeneous solution analytically at the actual endpoint.

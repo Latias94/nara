@@ -165,6 +165,8 @@ struct WaterLighting {
     specular: vec3f,
     diffuse: vec3f,
     subsurface: vec3f,
+    sun_disc: vec3f,
+    downward: vec3f,
 }
 
 @if(!WATER_REACTIVE)
@@ -176,7 +178,7 @@ fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, faci
     let footprint = mat3x3f(receiver.dx, receiver.dy, vec3f(0.0));
     let range = scene_local_range(pixel, relative);
     let crest = smoothstep(0.02, 0.48, input.crest_height) * max(facing, 0.0);
-    var result = WaterLighting(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    var result = WaterLighting();
     for (var index = 0u; index < pbr_view.counts.w; index += 1u) {
         let light = lights[index];
         let l = -light.direction_outer.xyz;
@@ -184,6 +186,14 @@ fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, faci
             relative, geometric, l, receiver.rotation, receiver.dx, receiver.dy);
         let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
         let incoming = light.radiance * cookie * visibility;
+        if facing < 0.0 {
+            // Use the same CSM, cloud and cookie visibility as surface lighting.
+            result.downward += incoming * (max(dot(up, l), 0.0) / PI);
+            let ray = refract(-v, n, 1.3333);
+            let width = 0.00015 + 0.01 * roughness * roughness;
+            let disc = smoothstep(1.0 - width, 0.99999, dot(ray, l));
+            result.sun_disc += incoming * (disc * 0.00015 / width);
+        }
         var glint = direct_brdf(vec3f(0.0), f0, 1.0, roughness, n, v, l);
         if surface.specular_steps > 0u {
             // Band the achromatic GGX response before colored light, cookies and shadows.
@@ -809,9 +819,6 @@ struct WaterSurfaceState {
 }
 
 fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSurfaceState {
-    if water_excluded(input.relative) {
-        discard;
-    }
     let up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     var v = -forward;
     if eye.w != 0.0 {
@@ -820,13 +827,6 @@ fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSu
     let facing = select(-1.0, 1.0, dot(up, v) >= 0.0);
     let distance = ocean_distance(input.xz);
     let horizon = horizon_fade(distance);
-    // Coverage must disappear together with depth, including the reactive replay.
-    // Keep the underlying sky/geometry untouched for the later medium composite.
-    if horizon > 0.0 {
-        let pixel = floor(input.position.xy);
-        let threshold = fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
-        if threshold < horizon { discard; }
-    }
     let footprint = max(length(dpdx(input.xz)), length(dpdy(input.xz)));
     let river = surface.caustic_phase.w > 0.0;
     // Snap only the shading sample. Depth, projection and the optical path stay continuous.
@@ -903,7 +903,7 @@ fn sample_water_waves(input: WaterVertex, forward: vec3f, eye: vec4f) -> WaterSu
         }
     }
     let bank = select(0.0, smoothstep(0.94, 1.0, abs(input.river_uv.y)), river);
-    return WaterSurfaceState(up, v, facing, n, ice, grain, ripple_xz, footprint, foam, bank);
+    return WaterSurfaceState(up, v, facing, n, ice, grain, ripple_xz, footprint, foam, max(bank, horizon));
 }
 
 @if(!WATER_REACTIVE)
@@ -961,6 +961,7 @@ fn sample_water(input: WaterVertex) -> WaterSample {
         reactive_view.forward_exposure.xyz,
         relative_eye(reactive_view.clip_to_world),
     );
+    if water_excluded(input.relative) || horizon_fade(ocean_distance(input.xz)) >= 1.0 { discard; }
     let f0 = vec3f(mix(surface.optical.y, 0.052, water.ice.y));
     let l = -reactive_view.sun_direction.xyz;
     let roughness = capillary_roughness(input.relative);
@@ -1020,12 +1021,15 @@ fn sample_water(input: WaterVertex) -> WaterSample {
         caustics = shallow_caustics(bottom, up, caustic_column, pixel) * (1.0 - ice.y);
     }
 
+    // All quad derivatives, including caustic shadow footprints, have run.
+    // Leave cleared sky depth untouched beyond the continuous color fade.
+    if water_excluded(input.relative) || horizon_fade(ocean_distance(input.xz)) >= 1.0 { discard; }
     let nv = unit(surface.world_normal_to_view * n, vec3f(0.0, 1.0, 0.0));
     let offset = vec2f(nv.x, -nv.y) * surface.optical.x;
     let shallow_fade = smoothstep(0.0, max(surface.foam.w, 0.15), column);
     let uv = pixel * surface.attachment.zw;
-    let refracted_uv = clamp(uv + offset * shallow_fade * surface.viewport.zw * surface.attachment.zw,
-        surface.scene_bounds.xy, surface.scene_bounds.zw);
+    let projected_uv = uv + offset * shallow_fade * surface.viewport.zw * surface.attachment.zw;
+    let refracted_uv = clamp(projected_uv, surface.scene_bounds.xy, surface.scene_bounds.zw);
     let exposure = pbr_view.fog.near_center.w;
     let fog = pbr_view.fog;
     let camera_path = fog_path(input.relative, fog, eye, pbr_view.forward.xyz);
@@ -1046,22 +1050,22 @@ fn sample_water(input: WaterVertex) -> WaterSample {
         let eta = 1.3333;
         let ci = saturate(dot(n, v));
         let sin2 = eta * eta * max(1.0 - ci * ci, 0.0);
-        let bed = surface.deep.rgb * water_diffuse(up);
-        var radiance = bed;
+        let bed = surface.deep.rgb * (water_diffuse(up) + direct.downward);
+        var radiance = bed * camera_path.w;
         if sin2 < 1.0 {
             let ct = sqrt(max(1.0 - sin2, 0.0));
             let ray = unit(-eta * v + (eta * ci - ct) * n, up);
             let rs = (eta * ci - ct) / max(eta * ci + ct, 1e-6);
             let rp = (ci - eta * ct) / max(ci + eta * ct, 1e-6);
             let reflectance = saturate(0.5 * (rs * rs + rp * rp));
-            var sky = water_reflection(ray, water.roughness, pixel, input.relative);
-            for (var i = 0u; i < pbr_view.counts.w; i++) {
-                let sun = lights[i];
-                sky += sun.radiance * smoothstep(0.99985, 0.99999, dot(ray, -sun.direction_outer.xyz));
+            var transmitted = refracted / max(exposure, 1e-6);
+            if !behind_water || any(projected_uv != refracted_uv) {
+                transmitted = (water_reflection(ray, water.roughness, pixel, input.relative)
+                    + direct.sun_disc) * camera_path.w;
             }
-            radiance = mix(sky, bed, reflectance);
+            radiance = mix(transmitted, bed * camera_path.w, reflectance);
         }
-        let underside = mix(radiance, bed, ice.y) * radiance_scale + front_scattering;
+        let underside = mix(radiance, bed * camera_path.w, ice.y) * exposure + front_scattering;
         return vec4f(mix(underside, background, water.fade), 1.0);
     }
 
@@ -1095,7 +1099,7 @@ fn sample_water(input: WaterVertex) -> WaterSample {
     color += caustics * radiance_scale * extinction * (vec3f(1.0) - reflectance);
     color = mix(color, foam_radiance * radiance_scale, water.foam);
     @if(WATER_HOOK) let foam_mask = mix(water.shore.x, 1.0, water.foam);
-    // The remaining continuous fade belongs to river banks only.
+    // River banks and the ocean rim share continuous background coverage.
     let frosting = vec3f(0.48, 0.68, 0.78) * diffuse * (0.66 + 0.16 * grain);
     color = mix(color, frosting * radiance_scale + direct.specular * radiance_scale, ice.y * 0.76);
     @if(WATER_HOOK) color = water_surface(WaterSurfaceInput(

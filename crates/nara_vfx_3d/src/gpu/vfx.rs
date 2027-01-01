@@ -15,7 +15,68 @@ use nara_render_core::{
 
 use crate::vfx::{VfxBlendMode, VfxScene, VfxStyle};
 
-use nara_render_3d::{EffectView3d, SortedTransparency3d};
+use nara_render_3d::{AtmosphereLut, EffectView3d, SortedTransparency3d};
+
+// Sorted effects and graph inputs have separate renderer interfaces. Hand off the
+// current view's texture and descriptor together, only for the transparent node.
+type AtmosphereViews =
+    std::collections::HashMap<nara_render_core::RenderViewId, Option<AtmosphereInput>>;
+#[derive(Clone, Default)]
+pub(super) struct CpuAtmosphere {
+    views: Arc<common::SyncCell<AtmosphereViews>>,
+}
+impl CpuAtmosphere {
+    pub(super) fn register(&self, views: &[ExtractedView]) {
+        self.views.lock().extend(views.iter().map(|v| (v.id, None)));
+    }
+}
+struct AtmosphereInput {
+    texture: wgpu::TextureView,
+    allocation: nara_render_core::gpu::GpuAllocationId,
+    medium: AtmosphereLut,
+}
+impl nara_render_3d::RenderFeature3d for CpuAtmosphere {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            shared_reads: &[nara_render_3d::FeatureTextureRead {
+                key: AtmosphereLut::TEXTURE,
+                hook: nara_render_3d::FeatureHook::Transparent,
+                optional: true,
+            }],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
+    }
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.views.lock().contains_key(&view.id)
+    }
+    fn prepare_pass_inputs(
+        &mut self,
+        _: nara_render_3d::FeatureHook,
+        _: &mut nara_render_3d::RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        if let Some((texture, allocation)) = board.optional_read(AtmosphereLut::TEXTURE)?
+            && let Some(&medium) = board.get::<AtmosphereLut>()
+        {
+            self.views.lock().insert(
+                board.attachments().view.id,
+                Some(AtmosphereInput {
+                    texture: texture.clone(),
+                    allocation,
+                    medium,
+                }),
+            );
+        }
+        Ok(())
+    }
+    fn clear_caches(&mut self) {
+        for input in self.views.lock().values_mut() {
+            *input = None;
+        }
+    }
+}
 
 mod geometry;
 pub(super) mod gpu_particles;
@@ -35,6 +96,7 @@ use super::common::{self, DeviceState, PacketMailbox, group_cache};
 pub(super) struct GpuVfx {
     pub(super) diagnostics: Option<super::VfxBudgetDiagnostics>,
     pub(super) reactive: ReactiveReplay,
+    pub(super) atmosphere: CpuAtmosphere,
     view: ViewInstances,
     bytes: Vec<u8>,
     device: VfxDeviceState,
@@ -146,6 +208,7 @@ impl GpuVfx {
     }
 
     pub(super) fn abort_frame(&mut self) {
+        self.atmosphere.views.lock().clear();
         self.reactive.device.packets.clear();
         self.device.cursor = None;
         self.device.commands.clear();
@@ -183,7 +246,13 @@ impl GpuVfx {
         let per_sample = common::per_sample_shading(context.adapter);
         common::admit_samples(samples, per_sample)?;
         let epoch = Some(context.gpu_context().epoch());
-        let uniform = self.view.prepare_with_origin(
+        let atmosphere = self
+            .atmosphere
+            .views
+            .lock()
+            .get_mut(&view.id)
+            .and_then(Option::take);
+        let mut uniform = self.view.prepare_with_origin(
             scene,
             (view, visibility, jitter),
             Some(raster_origin),
@@ -233,6 +302,12 @@ impl GpuVfx {
         gpu.epoch = epoch;
         let gpu = &mut gpu.value;
 
+        let (lut, residency) = if let Some(input) = &atmosphere {
+            uniform.atmosphere = input.medium;
+            (&input.texture, Some(input.allocation))
+        } else {
+            (&gpu.empty_lut, None)
+        };
         self.bytes.clear();
         self.bytes
             .try_reserve(size_of::<ViewUniform>() + self.view.items.len() * size_of::<Instance>())
@@ -248,11 +323,11 @@ impl GpuVfx {
             &self.bytes,
         )?;
         let view_group = gpu.view_groups.optional(
-            (buffer.clone(), depth.view.clone()),
-            [Some(buffer_alloc), depth_residency],
+            (buffer.clone(), depth.view.clone(), lut.clone()),
+            [Some(buffer_alloc), depth_residency, residency],
             || {
                 gpu.pipelines
-                    .view_group(context.device, &buffer, depth.view)
+                    .view_group(context.device, &buffer, depth.view, lut)
             },
         );
         let commands = gpu.prepare_commands(
@@ -385,7 +460,8 @@ struct DeviceVfx {
     lit_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView, wgpu::TextureView)>,
 
     pipelines: Pipelines,
-    view_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView)>,
+    empty_lut: wgpu::TextureView,
+    view_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView, wgpu::TextureView)>,
     images: ResidencyBindGroupCache<wgpu::TextureView>,
 }
 
@@ -393,6 +469,7 @@ impl DeviceVfx {
     fn new(device: &wgpu::Device, per_sample: bool, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self {
             pipelines: Pipelines::new(device, per_sample, cache),
+            empty_lut: nara_render_3d::view_fog::empty_froxel_lut(device),
             view_groups: ResidencyBindGroupCache::default(),
             lit_groups: group_cache(),
             images: group_cache(),

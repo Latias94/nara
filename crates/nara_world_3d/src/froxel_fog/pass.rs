@@ -84,6 +84,13 @@ const INTEGRATE: u64 = 2;
 const COMPOSITE: u64 = 3;
 
 impl VolumetricFogFeature3d {
+    fn projector(&mut self) -> &mut crate::VolumetricCloudsFeature3d {
+        self.reflection_shadows.get_or_insert_with(|| {
+            Box::new(crate::VolumetricCloudsFeature3d::reflection_projector(
+                self.shared.clone(),
+            ))
+        })
+    }
     fn recipes(&self, view: &EffectPsoView3d, out: &mut Vec<EffectPsoRecipeKey3d>) {
         if self.compute_unavailable {
             return;
@@ -134,12 +141,18 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         if !self.extraction.views.is_empty() {
             self.recipes(view, out);
         }
+        if let Some(clouds) = &self.reflection_shadows {
+            clouds.collect_pso_recipes(view, out);
+        }
     }
     fn prewarm_pso(
         &mut self,
         ctx: &EffectPsoContext3d<'_>,
         key: &EffectPsoRecipeKey3d,
     ) -> PsoPrewarmOutcome {
+        if key.owner == crate::clouds::REFLECTION_OWNER {
+            return self.projector().prewarm_pso(ctx, key);
+        }
         if key.owner != OWNER {
             return self.shared.prewarm(ctx, key);
         }
@@ -191,18 +204,17 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             FROXEL_TEMPORAL_INTEGRATE(),
             FROXEL_APPLY(),
             crate::shader::builtin::CLOUDS_NOISE_3D(),
+            crate::shader::builtin::CLOUDS_3D(),
         ])
     }
 
     fn prepare_device(
         &mut self,
         capabilities: nara_render_core::gpu::GpuCapabilitiesSummary,
-        _backend: wgpu::Backend,
+        backend: wgpu::Backend,
     ) {
         self.compute_unavailable = !capabilities.supports_compute_storage_textures_count(2);
-        if self.compute_unavailable {
-            self.reflection_shadows = None;
-        }
+        self.projector().prepare_device(capabilities, backend);
     }
 
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
@@ -289,6 +301,9 @@ impl RenderFeature3d for VolumetricFogFeature3d {
     fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         if self.compute_unavailable {
             self.extraction.views.clear();
+            if let Some(clouds) = &mut self.reflection_shadows {
+                clouds.clear_reflection_views();
+            }
             return;
         }
         self.limit = nara_render_core::gpu::RenderMemoryPressure::budget(world)
@@ -300,14 +315,9 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 .get::<crate::PlanarReflectionGuard>(view.camera_entity)
                 .is_some()
         }) {
-            let clouds = self.reflection_shadows.get_or_insert_with(|| {
-                Box::new(crate::VolumetricCloudsFeature3d::with_noise(
-                    self.shared.clone(),
-                ))
-            });
-            clouds.extract(world, frames);
-        } else {
-            self.reflection_shadows = None;
+            self.projector().extract(world, frames);
+        } else if let Some(clouds) = &mut self.reflection_shadows {
+            clouds.clear_reflection_views();
         }
         self.extraction.capture(world, frames);
         debug_assert!(self.extraction.views.is_empty() || self.extraction.has_demand(world));
@@ -366,15 +376,13 @@ impl RenderFeature3d for VolumetricFogFeature3d {
     }
 
     fn scratch_texture(&self, view: &ExtractedView) -> Option<PooledTextureDescriptor> {
-        let [width, height, slices] = self
-            .extraction
-            .views
-            .get(&view.id)?
-            .settings
-            .grid_dimensions
-            .0;
+        let fog = self.extraction.views.get(&view.id)?;
+        let [width, height, slices] = fog.settings.grid_dimensions.0;
         let columns = atlas_columns(width, slices);
-        let extent = Extent2d::new(width * columns, height * slices.div_ceil(columns))?;
+        // The fragment-only scene group supplies the column irradiance to the
+        // integration compute pass through one extra atlas row when submerged.
+        let rows = height * slices.div_ceil(columns) + u32::from(fog.medium.water[3] > 0.0);
+        let extent = Extent2d::new(width * columns, rows)?;
         Some(PooledTextureDescriptor::target(extent, FORMAT))
     }
 
@@ -496,6 +504,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             .filter(|sample| {
                 !view.temporal.reset_lighting
                     && sample.sequence.checked_add(1) == Some(view.temporal.target_sequence)
+                    && sample.submerged == (fog.medium.water[3] > 0.0)
                     && sample.settings == fog.settings
                     && sample.layers == fog.layers
                     && sample.noise_revision == fog.noise_revision
@@ -651,6 +660,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         );
         gpu.record_draw_calls(if fog.medium.horizon[3] > 0.0 { 3 } else { 2 });
         resources.pending_sample = Some(HistorySample {
+            submerged: fog.medium.water[3] > 0.0,
             settings: fog.settings,
             noise_revision: fog.noise_revision,
             layers: fog.layers,

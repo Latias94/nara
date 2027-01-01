@@ -325,7 +325,7 @@ impl ProjectedLightMask {
 
 /// Camera-relative media shared by composite and surface passes. The optional last
 /// LUT plane holds directional source radiance and path scale. Earlier planes store
-/// radiance relative to that source and local optical depth.
+/// radiance relative to that source and local opacity.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct AtmosphereLut {
@@ -335,7 +335,7 @@ pub struct AtmosphereLut {
     pub extinction: [f32; 4],
     /// Horizon blend start, end, strength, and presence of the directional source plane.
     pub horizon: [f32; 4],
-    /// Equilibrium water radiance and camera depth below the surface in metres.
+    /// Depth-attenuated water tint and camera depth below the surface in metres.
     pub water: [f32; 4],
 }
 

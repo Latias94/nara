@@ -75,7 +75,7 @@ fn shared_shader_math_matches_scalar_references() {
     let buffer = ComputeBuffer::new(
         &gpu,
         "shared shader math results",
-        ((2 * LANES + 13) * size_of::<[u32; 4]>()) as u64,
+        ((3 * LANES + 13) * size_of::<[u32; 4]>()) as u64,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     )
     .unwrap();
@@ -107,6 +107,24 @@ fn shared_shader_math_matches_scalar_references() {
         .map(|chunk| bytemuck::pod_read_unaligned(chunk))
         .collect();
 
+    for (lane, row) in rows[2 * LANES + 13..].iter().enumerate() {
+        let [r, g, b, transmission] = row.map(f32::from_bits);
+        let u = (lane % 8) as f32 / 7.;
+        let v = (lane / 8) as f32 / 7.;
+        let bilerp = |a, b, d| (a * (1. - u) + b * u) * (1. - v) + d * u * v;
+        let front: f32 = 1. - bilerp(0.25, 0.5, 0.75);
+        let back: f32 = 1. - bilerp(0.75, 1., 0.875);
+        // Midway through the second slice, Beer-Lambert gives the geometric mean.
+        let expected = (front * back.max(front * 1e-6)).sqrt();
+        assert!(
+            (transmission - expected).abs() < 3e-6,
+            "lane {lane}: {transmission} vs {expected}"
+        );
+        assert!(
+            [r, g, b].into_iter().all(|c| c.abs() < 2e-6),
+            "halo at lane {lane}"
+        );
+    }
     let path = |i: usize| rows[2 * LANES + 9 + i].map(f32::from_bits);
     for (i, depth) in [159.5, 160., 160.5, 600.].into_iter().enumerate() {
         let t = [0.001_f32, 0.0015, 0.0025].map(|sigma| (-sigma * (depth - 0.25) * 1.25).exp());
@@ -188,7 +206,7 @@ fn shared_shader_math_matches_scalar_references() {
         assert_eq!(distance, depth);
         let fraction = (depth - near) / (far - near);
         assert!((scatter - fraction).abs() < 1e-6);
-        assert!((transmission - (-fraction * 0.0005).exp()).abs() < 1e-6);
+        assert!((transmission - (1.0 - fraction * 0.0005)).abs() < 1e-6);
     }
 }
 

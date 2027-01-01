@@ -73,7 +73,7 @@ fn webgpu_core_vfx_layouts() {
                 check(
                     target,
                     &[&pipeline::view_layout(msaa), &pipeline::image_layout()],
-                    (0, 0),
+                    (0, 1),
                     "Restricted-1",
                 );
                 check(
@@ -98,6 +98,13 @@ fn webgpu_core_vfx_layouts() {
         );
     }
     for msaa in [false, true] {
+        assert_eq!(
+            budget(
+                &[&pipeline::view_layout(msaa), &pipeline::image_layout()],
+                ShaderStages::FRAGMENT
+            ),
+            [2, 1, 0, 1, 1]
+        );
         assert_eq!(
             budget(
                 &[&scene, &pipeline::lit_layout(msaa)],

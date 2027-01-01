@@ -101,6 +101,7 @@ pub fn install_vfx_3d(pass: &mut Gpu3dPass) {
     let effects = Effects::default();
     let replay = effects.transparency.reactive.clone();
     let particles = vfx::gpu_particles::GpuParticles::with_replay(&replay);
+    pass.register_feature(effects.transparency.atmosphere.clone());
     pass.register_feature(replay);
     pass.set_effects(effects);
     pass.register_feature(particles);
@@ -238,6 +239,11 @@ impl RenderEffects3d for Effects {
             crate::MAX_VFX_INSTANCES_PER_FRAME,
             eligible,
         );
+        if capture.transparency.styles.iter().any(|s| !s.lit) {
+            self.transparency
+                .atmosphere
+                .register(views.as_deref().unwrap_or_default());
+        }
         capture.visibility.clear();
         if capture.transparency.styles.iter().any(|s| s.lit) {
             for view in views.as_deref().unwrap_or_default() {
