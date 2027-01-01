@@ -703,3 +703,90 @@ fn unions_on_nested_walkable_islands_remain_independent() {
         })
     ));
 }
+
+#[test]
+fn isolated_contact_uses_the_concave_corner_of_the_union() {
+    for reverse in [false, true] {
+        let mut input = room();
+        input.holes = vec![rectangle(1., 1., 5., 3.), rectangle(1., 1., 3., 5.)];
+        if reverse {
+            input.holes.reverse();
+        }
+        input.holes.push(polygon([[3., 3.], [4., 3.5], [3.5, 4.]]));
+        let mesh = bake_nav_mesh_2d(input.clone(), Default::default()).unwrap();
+        assert!((total_area(&mesh, 0) - 87.625).abs() < 1e-6);
+        input.holes[2][0] = Vec2::splat(2.9);
+        assert!(matches!(
+            bake_nav_mesh_2d(input, Default::default()),
+            Err(NavBake2dError::OverlappingBoundaries { .. })
+        ));
+    }
+}
+
+#[test]
+fn union_edge_contact_reports_the_original_polygon_index() {
+    use NavBake2dContour::Hole;
+    let mut input = room();
+    input.holes = vec![
+        rectangle(1., 1., 3., 3.),
+        rectangle(3., 1., 5., 3.),
+        polygon([[3., 3.], [4., 4.], [2., 4.]]),
+    ];
+    assert!(matches!(
+        bake_nav_mesh_2d(input, Default::default()),
+        Err(NavBake2dError::OverlappingBoundaries {
+            first: Hole(2),
+            second: Hole(0 | 1)
+        })
+    ));
+}
+
+#[test]
+fn planar_obstacles_keep_the_scaled_physics_footprint_under_tilt() {
+    use nara_core::{Quat, Vec3};
+    use nara_scene::{components::ColliderShapeSource as Shape, spatial::Transform};
+    for tilt in [
+        Quat::from_rotation_x(1.047),
+        Quat::from_rotation_y(1.047),
+        Quat::IDENTITY,
+    ] {
+        let pose = Transform {
+            rotation: Quat::from_rotation_z(0.4) * tilt,
+            scale: Vec3::new(-2., 3., 4.),
+            ..Transform::from_xy(2., -3.)
+        };
+        for shape in [
+            Shape::Rect {
+                half_extents: Vec2::ONE,
+            },
+            Shape::ConvexPolygon {
+                vertices: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+            },
+            Shape::Segment {
+                a: Vec2::ZERO,
+                b: Vec2::ONE,
+            },
+            Shape::Polyline {
+                vertices: vec![Vec2::ZERO, Vec2::X, Vec2::ONE],
+            },
+        ] {
+            let mut input = NavBake2dInput::default();
+            input.add_authored_obstacle(&shape, &pose, 0.1).unwrap();
+            let (mut points, closed) = shape.outline(pose.scale.truncate()).unwrap();
+            for point in &mut points {
+                *point = pose.xy() + Vec2::from_angle(pose.z_angle()).rotate(*point);
+            }
+            if closed {
+                assert_eq!(input.holes, [points]);
+            } else {
+                assert_eq!(input.holes.len(), points.len() - 1);
+                for (pair, bounds) in points.windows(2).zip(&input.holes) {
+                    let min = pair[0].min(pair[1]) - Vec2::splat(0.1);
+                    let max = pair[0].max(pair[1]) + Vec2::splat(0.1);
+                    assert!(bounds[0].abs_diff_eq(min, 1e-6));
+                    assert!(bounds[2].abs_diff_eq(max, 1e-6));
+                }
+            }
+        }
+    }
+}

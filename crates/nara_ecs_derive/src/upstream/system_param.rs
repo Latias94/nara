@@ -9,17 +9,7 @@ use proc_macro2::Ident;
 use quote::{ToTokens, format_ident, quote};
 use syn::{DeriveInput, GenericParam, parse_quote};
 
-/// Every lifecycle method and the builder use the same ordered tuple tree.
-fn ordered_tuple(mut fields: Vec<proc_macro2::TokenStream>) -> proc_macro2::TokenStream {
-    const LIMIT: usize = 16;
-    while fields.len() > LIMIT {
-        fields = fields
-            .chunks(LIMIT)
-            .map(|chunk| quote!((#(#chunk,)*)))
-            .collect();
-    }
-    quote!((#(#fields,)*))
-}
+use super::ordered_tuple;
 
 /// The state outlives any particular fetch. Bounds on a fetched lifetime must
 /// therefore hold for every fetch, including the static state projection.
@@ -353,12 +343,18 @@ pub(crate) fn derive_system_param(
     alias.params.insert(0, parse_quote!('w));
     let (alias_params, _, _) = alias.split_for_impl();
     let shadowed_lifetimes: Vec<_> = generics.lifetimes().map(|_| quote!('_)).collect();
-    let tuple_types = ordered_tuple(field_types.iter().map(ToTokens::to_token_stream).collect());
+    let tuple_types =
+        ordered_tuple::<16>(field_types.iter().map(ToTokens::to_token_stream).collect());
     let tuple_patterns =
-        ordered_tuple(field_locals.iter().map(ToTokens::to_token_stream).collect());
+        ordered_tuple::<16>(field_locals.iter().map(ToTokens::to_token_stream).collect());
     // Create a where clause for the `ReadOnlySystemParam` impl.
     // Ensure that each field implements `ReadOnlySystemParam`.
     let mut read_only_generics = state.clone();
+    for (index, lifetime) in generics.lifetimes().enumerate() {
+        read_only_generics
+            .params
+            .insert(index, GenericParam::Lifetime(lifetime.clone()));
+    }
     let read_only_where_clause = read_only_generics.make_where_clause();
     for field_type in &field_types {
         read_only_where_clause
@@ -366,6 +362,7 @@ pub(crate) fn derive_system_param(
             .push(syn::parse_quote!(#field_type: #path::system::ReadOnlySystemParam));
     }
 
+    let (read_only_params, _, read_only_where_clause) = read_only_generics.split_for_impl();
     let fields_alias =
         ensure_no_collision(format_ident!("__StructFieldsAlias"), token_stream.clone());
 
@@ -482,7 +479,7 @@ pub(crate) fn derive_system_param(
             }
 
             // Safety: Each field is `ReadOnlySystemParam`, so this can only read from the `World`
-            unsafe impl #alias_params #path::system::ReadOnlySystemParam for #struct_name #ty_generics #read_only_where_clause {}
+            unsafe impl #read_only_params #path::system::ReadOnlySystemParam for #struct_name #ty_generics #read_only_where_clause {}
 
             #builder_impl
         };

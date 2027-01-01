@@ -86,32 +86,18 @@ impl NavBake2dInput {
             return Err(NavBake2dError::InvalidObstacle);
         }
         let invalid = |_| NavBake2dError::InvalidObstacle;
-        let curved = matches!(
-            source,
-            ColliderShapeSource::Circle { .. } | ColliderShapeSource::Capsule { .. }
-        );
-        let (vertices, closed) = if curved {
-            let mut scaled = source.scaled(transform.scale.truncate()).map_err(invalid)?;
-            let (ColliderShapeSource::Circle { radius }
-            | ColliderShapeSource::Capsule { radius, .. }) = &mut scaled
-            else {
-                unreachable!("scaling a rounded primitive preserves its shape");
-            };
+        // Match the planar pose and local scaling used by the physics adapter.
+        let mut scaled = source.scaled(transform.scale.truncate()).map_err(invalid)?;
+        if let ColliderShapeSource::Circle { radius }
+        | ColliderShapeSource::Capsule { radius, .. } = &mut scaled
+        {
             *radius /= (std::f32::consts::PI / 32.0).cos();
-            let (mut vertices, closed) = scaled.outline(Vec2::ONE).map_err(invalid)?;
-            let rotation = Vec2::from_angle(transform.z_angle());
-            for vertex in &mut vertices {
-                *vertex = transform.xy() + rotation.rotate(*vertex);
-            }
-            (vertices, closed)
-        } else {
-            let (mut vertices, closed) = source.outline(Vec2::ONE).map_err(invalid)?;
-            let affine = transform.affine();
-            for vertex in &mut vertices {
-                *vertex = affine.transform_point3(vertex.extend(0.0)).truncate();
-            }
-            (vertices, closed)
-        };
+        }
+        let (mut vertices, closed) = scaled.outline(Vec2::ONE).map_err(invalid)?;
+        let rotation = Vec2::from_angle(transform.z_angle());
+        for vertex in &mut vertices {
+            *vertex = transform.xy() + rotation.rotate(*vertex);
+        }
         if closed {
             return self.add_obstacle(vertices);
         }
@@ -418,8 +404,13 @@ pub fn bake_nav_mesh_2d(
     }
     let mut contours = input_contours(&input)?;
     let mut edges = index_edges(&contours);
-    if grid::merge_rectangles(&mut input, &contours, &edges)? {
+    if let Some(original_holes) = grid::merge_rectangles(&mut input, &contours, &edges)? {
         contours = input_contours(&input)?;
+        for contour in &mut contours {
+            if let NavBake2dContour::Hole(index) = &mut contour.id {
+                *index = original_holes[*index];
+            }
+        }
         edges = index_edges(&contours);
         validate_contours(&contours, &edges)?;
     }

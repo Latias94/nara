@@ -897,3 +897,4 @@ fn dispatch_binds_after_service_lookup() {
 }
 
 mod contracts;
+mod transitions;

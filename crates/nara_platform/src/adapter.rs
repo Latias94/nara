@@ -50,7 +50,11 @@ impl AccountClock {
         self.0.published.load(Ordering::Acquire)
     }
     pub(crate) fn is_current(&self, generation: u64) -> bool {
-        self.generation() == generation && !self.0.gate.is_poisoned()
+        // An install may have changed SDK state without publishing yet.
+        self.0
+            .gate
+            .try_read()
+            .is_ok_and(|_guard| self.generation() == generation)
     }
     /// Replace the SDK account while submissions are excluded.
     ///
@@ -123,13 +127,18 @@ pub(crate) fn validate(
     adapter: &mut dyn PlatformAdapter,
 ) -> Result<ProviderCapabilities, PlatformError> {
     // Retry once when capability collection straddles an SDK account switch.
+    let clock = adapter.account_clock();
     for _ in 0..2 {
-        if adapter.account_clock().0.gate.is_poisoned() {
+        if clock.0.gate.is_poisoned() {
             return Err(PlatformError::InvalidAdapter);
         }
         let generation = adapter.account_generation();
+        if !clock.is_current(generation) {
+            continue;
+        }
+        // Adapter callbacks may themselves initiate a switch. Never hold the gate across them.
         let c = capabilities(adapter);
-        if adapter.account_generation() == generation {
+        if clock.is_current(generation) {
             return Ok(ProviderCapabilities {
                 capabilities: c?,
                 account_generation: generation,

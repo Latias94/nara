@@ -160,7 +160,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
         });
         encoders.push(quote! {
             values.insert(
-                <::std::string::String as ::core::convert::From<&str>>::from(#id),
+                <::std::string::String as ::core::convert::From<&::core::primitive::str>>::from(#id),
                 #support::material_parameter_value::<#ty>(#id, &self.#ident)?,
             );
         });
@@ -569,6 +569,21 @@ mod tests {
         assert!(tokens.contains("WriteInto") && tokens.contains("ShaderSize"));
         assert!(!tokens.contains("ReadFrom") && !tokens.contains("CreateFrom"));
         assert!(tokens.contains(":: core :: convert :: From"));
+    }
+
+    #[test]
+    fn parameter_ids_use_primitive_str_even_with_a_local_alias() {
+        let expanded = expand(parse_quote! {
+            #[material(crate = engine)] struct P { value: str }
+        })
+        .unwrap();
+        let module: syn::File = syn::parse2(quote! { type str = u32; #expanded }).unwrap();
+        let conversion = quote!(::core::convert::From<&::core::primitive::str>);
+        assert!(
+            quote!(#module)
+                .to_string()
+                .contains(&conversion.to_string())
+        );
     }
 
     #[test]

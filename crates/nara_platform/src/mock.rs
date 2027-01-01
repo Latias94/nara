@@ -25,6 +25,7 @@ pub enum MockFault {
 enum Callback {
     Complete(PlatformRequestId, Result<PlatformResponse, PlatformError>),
     Overlay(u64, bool),
+    Invite(u64, JoinRequest),
 }
 type RemoteObject = (u64, Option<Vec<u8>>);
 
@@ -34,8 +35,8 @@ struct State {
     sequence: u64,
     generation: u64,
     status: CapabilityStatus,
-    events: BTreeMap<(u64, u64), Callback>,
-    invites: BTreeMap<(u64, u64), (u64, JoinRequest)>,
+    events: [BTreeMap<(u64, u64), Callback>; 3],
+    cursor: usize,
     delay: u64,
     duplicates: u32,
     drop_next: bool,
@@ -57,7 +58,12 @@ impl State {
     }
     fn schedule(&mut self, event: Callback) {
         let key = self.next_callback_key();
-        self.events.insert(key, event);
+        let queue = match event {
+            Callback::Complete(..) => 0,
+            Callback::Overlay(..) => 1,
+            Callback::Invite(..) => 2,
+        };
+        self.events[queue].insert(key, event);
     }
     fn reply(
         &mut self,
@@ -130,10 +136,7 @@ impl MockPlatformAdapter {
             StaleAccountCallback => s.stale = true,
             OverlayOpened => s.schedule(Callback::Overlay(g, true)),
             OverlayClosed => s.schedule(Callback::Overlay(g, false)),
-            InviteReceived(r) => {
-                let index = s.next_callback_key();
-                s.invites.insert(index, (g, r));
-            }
+            InviteReceived(r) => s.schedule(Callback::Invite(g, r)),
         }
     }
 }
@@ -144,31 +147,43 @@ impl PlatformEventSource for MockPlatformAdapter {
         sink: &mut PlatformEventSink<'_>,
     ) -> Result<(), PlatformError> {
         let mut state = self.state.borrow_mut();
-        // Preserve due order within each queue without charging blocked invites.
-        while sink.remaining() > 0
-            && let Some(((due, _), callback)) = state.events.first_key_value()
-            && *due <= state.now
-        {
-            let result = match callback {
-                Callback::Complete(id, r) => sink.complete(id.clone(), r.clone()),
-                Callback::Overlay(g, open) => sink.overlay(*g, "player".into(), *open),
+        // Preserve due order per kind and rotate even across one-event polls.
+        // A blocked kind cannot consume another kind's reserved capacity.
+        let mut blocked = 0;
+        let mut result = Ok(());
+        while sink.remaining() > 0 && blocked < state.events.len() {
+            let index = state.cursor;
+            state.cursor = (index + 1) % state.events.len();
+            blocked += 1;
+            let Some(((due, _), callback)) = state.events[index].first_key_value() else {
+                continue;
             };
-            if result != Err(PlatformError::QueueFull) {
-                state.events.pop_first();
+            if *due > state.now {
+                continue;
             }
-            result?;
-        }
-        while let Some(((due, _), (generation, request))) = state.invites.first_key_value()
-            && *due <= state.now
-            && sink.can_accept_join(*generation)
-        {
-            let result = sink.join(*generation, request.clone());
-            if result != Err(PlatformError::QueueFull) {
-                state.invites.pop_first();
+            let (generation, delivery) = match callback {
+                Callback::Complete(id, r) => {
+                    (id.account_generation, sink.complete(id.clone(), r.clone()))
+                }
+                Callback::Overlay(g, open) => (*g, sink.overlay(*g, "player".into(), *open)),
+                Callback::Invite(g, request) => {
+                    if !sink.can_accept_join(*g) {
+                        continue;
+                    }
+                    (*g, sink.join(*g, request.clone()))
+                }
+            };
+            if delivery == Err(PlatformError::QueueFull) {
+                if generation <= sink.generation {
+                    result = delivery;
+                }
+                continue;
             }
-            result?;
+            state.events[index].pop_first();
+            delivery?;
+            blocked = 0;
         }
-        Ok(())
+        result
     }
 }
 impl PlatformAdapter for MockPlatformAdapter {

@@ -464,3 +464,93 @@ fn ownership_folds_case_without_lossy_path_conversion() {
         );
     }
 }
+
+#[test]
+fn provider_length_limit_is_shared_without_restricting_business_ids() {
+    for len in [256, 257, 512] {
+        let provider = "x".repeat(len);
+        let accepted = len == 256;
+        let mut host = PlatformHost::default();
+        assert_eq!(
+            host.register(Box::new(MockPlatformAdapter::new(&provider)))
+                .is_ok(),
+            accepted
+        );
+        assert_eq!(
+            PlatformCommands::default()
+                .try_push(&provider, 0, PlatformCommand::Refresh)
+                .is_ok(),
+            accepted
+        );
+        assert_eq!(
+            AchievementOutbox::new(&provider, &"p".repeat(512)).is_ok(),
+            accepted
+        );
+    }
+}
+
+#[test]
+fn restored_content_and_tombstones_require_complete_baselines() {
+    let rev = LocalRevision {
+        incarnation: 1,
+        revision: 5,
+    };
+    let mut ledger = CloudSyncLedger {
+        slot_id: "s".into(),
+        ..Default::default()
+    };
+    let mut op = CloudSyncOperation {
+        operation_id: "save".into(),
+        direction: SyncDirection::Upload,
+        baseline_local: rev,
+        baseline_cloud: None,
+        candidate_digest: Some(blake3::hash(b"save").to_string()),
+        provider_id: "store".into(),
+        account_generation: 0,
+    };
+    for content in [CloudContent::verified(b"save"), CloudContent::Tombstone] {
+        ledger.begin(op.clone(), content, ledger.base()).unwrap();
+        ledger.confirm(&op, rev, "v".into()).unwrap();
+        ledger.validate().unwrap();
+        let next = CloudSyncOperation {
+            operation_id: "next".into(),
+            baseline_cloud: Some("v".into()),
+            candidate_digest: Some(blake3::hash(b"new").to_string()),
+            ..op.clone()
+        };
+        let local = CloudContent::verified(b"new");
+        for missing in 0..3 {
+            let mut bad = ledger.clone();
+            match missing {
+                0 => bad.local_revision = None,
+                1 => bad.cloud_etag = None,
+                _ => {
+                    bad.last_synced_content_digest = None;
+                    bad.tombstone = false;
+                }
+            }
+            let mut bad =
+                CloudSyncLedger::decode_postcard(&bad.encode_postcard().unwrap()).unwrap();
+            assert_eq!(bad.validate(), Err(CloudError::InvalidOperation));
+            assert_eq!(bad.decide(rev, local, content), SyncDecision::Conflict);
+            assert_eq!(
+                bad.begin(next.clone(), local, content),
+                Err(CloudError::InvalidOperation)
+            );
+            bad.operation = Some(next.clone());
+            let mut restored =
+                CloudSyncLedger::decode_postcard(&bad.encode_postcard().unwrap()).unwrap();
+            assert!(restored.upload(Some(b"new".to_vec())).is_err());
+            assert_eq!(
+                restored.confirm(&next, rev, "v2".into()),
+                Err(CloudError::InvalidOperation)
+            );
+            assert_eq!(restored, bad);
+        }
+        op = CloudSyncOperation {
+            candidate_digest: None,
+            operation_id: "delete".into(),
+            ..next
+        };
+    }
+}

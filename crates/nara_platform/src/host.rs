@@ -172,17 +172,15 @@ impl PlatformHost {
     /// Move completions only into empty ECS capacity. Overlay state is always projected.
     pub fn stage_ingress(&mut self, into: &mut PlatformIngress) {
         for (provider, adapter) in &self.adapters {
-            let Some(snapshot) = self.snapshot.0.get_mut(provider) else {
-                continue;
-            };
             let generation = adapter.account_generation();
             self.queues
                 .synchronize(provider, generation, adapter.as_ref());
-            if snapshot.account_generation != generation {
-                *snapshot = ProviderCapabilities {
-                    account_generation: generation,
-                    ..Default::default()
-                };
+            // Queue ownership tracks observations. Only validation can grant dispatch.
+            if self.snapshot.0.get(provider).is_some_and(|snapshot| {
+                snapshot.account_generation != generation
+                    || !adapter.account_clock().is_current(generation)
+            }) {
+                self.snapshot.0.remove(provider);
             }
         }
         self.queues.ingress.validate();
@@ -321,5 +319,49 @@ impl PlatformHost {
             stats.over_budget += 1
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::{MockFault, MockPlatformAdapter};
+
+    #[test]
+    fn full_overlay_table_does_not_block_reserved_cloud_completion() {
+        let mut host = PlatformHost::new(1);
+        let sdk = MockPlatformAdapter::new("store");
+        host.register(Box::new(sdk.clone())).unwrap();
+        let mut sink = PlatformEventSink {
+            provider: "other",
+            generation: 0,
+            remaining: OverlayStateTable::CAPACITY,
+            queues: &mut host.queues,
+        };
+        for i in 0..OverlayStateTable::CAPACITY {
+            sink.overlay(0, i.to_string(), true).unwrap();
+        }
+        sdk.inject(MockFault::OverlayOpened);
+        let mut commands = PlatformCommands::default();
+        let id = commands
+            .try_push(
+                "store",
+                0,
+                PlatformCommand::Cloud(CloudRequest::Get { slot: "s".into() }),
+            )
+            .unwrap();
+        host.dispatch_commands(&mut commands, 1);
+        assert_eq!(
+            host.pump_with_clock(Default::default(), || Duration::ZERO),
+            Err(PlatformError::QueueFull)
+        );
+        assert_eq!(host.in_flight(), 0);
+        assert!(
+            matches!(host.queues.ingress.drain().next(), Some(PlatformEvent::Completed(actual, Ok(PlatformResponse::Cloud { .. }))) if actual == id)
+        );
+        host.queues.ingress.overlays.reset("other");
+        host.pump_with_clock(Default::default(), || Duration::ZERO)
+            .unwrap();
+        assert!(host.ingress().overlays.active());
     }
 }

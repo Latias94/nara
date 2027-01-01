@@ -138,7 +138,7 @@ impl AchievementOutbox {
         profile: &str,
         mut snapshot: AchievementOutboxSnapshot,
     ) -> Result<Self, OutboxError> {
-        if !valid(provider)
+        if !crate::valid_identifier(provider)
             || !valid(profile)
             || snapshot.provider_id != provider
             || snapshot.entries.len() > 65536

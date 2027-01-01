@@ -4,13 +4,29 @@
 // Keep runtime, macro helpers and this extraction synchronized; see that directory's README.
 
 use bevy_macro_utils::{
-    ensure_no_collision,
     fq_std::{FQDefault, FQIterator, FQOption},
     get_struct_fields,
 };
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, format_ident, quote};
-use syn::{DeriveInput, GenericParam};
+use syn::{DeriveInput, GenericParam, ext::IdentExt, visit::Visit};
+
+#[derive(Default)]
+struct Reserved(std::collections::BTreeSet<String>);
+impl<'ast> Visit<'ast> for Reserved {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.0.insert(ident.unraw().to_string());
+    }
+}
+impl Reserved {
+    fn fresh(&self, stem: &str) -> syn::Ident {
+        let mut name = stem.to_owned();
+        while self.0.contains(&name) {
+            name.push('X');
+        }
+        format_ident!("{name}")
+    }
+}
 
 const BUNDLE_ATTRIBUTE_NAME: &str = "bundle";
 const BUNDLE_ATTRIBUTE_IGNORE_NAME: &str = "ignore";
@@ -68,9 +84,10 @@ pub(crate) fn derive_bundle(ast: DeriveInput, ecs_path: &syn::Path) -> syn::Resu
             ));
         }
     }
-    let input: proc_macro::TokenStream = ast.to_token_stream().into();
-    let context = ensure_no_collision(format_ident!("__T"), input.clone());
-    let callback = ensure_no_collision(format_ident!("__F"), input);
+    let mut reserved = Reserved::default();
+    reserved.visit_derive_input(&ast);
+    let context = reserved.fresh("__T");
+    let callback = reserved.fresh("__F");
     let chain_ids = |method: syn::Ident| {
         active_field_types.iter().fold(quote!(::core::iter::empty()), |ids, ty| {
             quote!(#FQIterator::chain(#ids, <#ty as #ecs_path::bundle::Bundle>::#method(components)))
@@ -108,9 +125,15 @@ pub(crate) fn derive_bundle(ast: DeriveInput, ecs_path: &syn::Path) -> syn::Resu
         }
     };
 
+    let effects = super::ordered_tuple::<15>(
+        active_field_types
+            .iter()
+            .map(|ty| quote!(<#ty as #ecs_path::bundle::DynamicBundle>::Effect))
+            .collect(),
+    );
     let dynamic_bundle_impl = quote! {
         impl #impl_generics #ecs_path::bundle::DynamicBundle for #struct_name #ty_generics #where_clause {
-            type Effect = ();
+            type Effect = #effects;
             #[allow(unused_variables)]
             #[allow(non_snake_case, reason = "deconstruct_moving_ptr uses #active_field_locals as a local binding name")]
             #[inline]
@@ -137,6 +160,14 @@ pub(crate) fn derive_bundle(ast: DeriveInput, ecs_path: &syn::Path) -> syn::Resu
                 ptr: #ecs_path::ptr::MovingPtr<'_, ::core::mem::MaybeUninit<Self>>,
                 func: &mut #ecs_path::world::EntityWorldMut<'_>,
             ) {
+                #ecs_path::ptr::deconstruct_moving_ptr!({
+                    let MaybeUninit::<#struct_name> { #(#active_field_members: #active_field_locals,)* #(#inactive_field_members: _,)* } = ptr;
+                });
+                // SAFETY: get_components projected these same fields in declaration order.
+                // Ignored fields were already dropped and must remain uninitialized here.
+                #(
+                    unsafe { <#active_field_types as #ecs_path::bundle::DynamicBundle>::apply_effect(#active_field_locals, func); }
+                )*
             }
         }
     };

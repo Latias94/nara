@@ -857,3 +857,48 @@ fn empty_geometry_fingerprint_uses_the_v1_domain() {
         Some(nara_asset::source::content_digest(&bytes))
     );
 }
+
+#[test]
+fn populated_gridmap_pivot_signed_zero_preserves_portable_binding() {
+    use nara_gridmap_3d::prelude::*;
+    use nara_nav::portable::{export_3d, import_3d};
+    use nara_nav_bake::{GridMapNavSnapshot, GridMapNavTileBaker};
+    let build = |pivot| {
+        let mut map = GridMap3d::default();
+        let floor = PaletteId::new(1).unwrap();
+        let kit = PaletteId::new(2).unwrap();
+        map.insert_palette_entry(GridPaletteEntry::new(floor, "floor", GridBlockShape::Solid))
+            .unwrap();
+        let mut entry = GridPaletteEntry::new(kit, "kit", GridBlockShape::Solid);
+        entry.visual = VisualRepr::KitMesh {
+            mesh: nara_asset::AssetProductRef::primary(
+                "0193f100-9999-7000-8000-000000000088".parse().unwrap(),
+            ),
+            pivot_offset: Vec3::splat(pivot),
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: false,
+        };
+        map.insert_palette_entry(entry).unwrap();
+        let mut patch = GridMap3dPatch::new();
+        patch
+            .set_cell(&map, GridCellCoord::new(0, 0, 0), GridCellValue::new(floor))
+            .unwrap();
+        patch
+            .set_cell(&map, GridCellCoord::new(1, 0, 0), GridCellValue::new(kit))
+            .unwrap();
+        patch.apply(&mut map).unwrap();
+        let snapshot = GridMapNavSnapshot::from_map(&map).unwrap();
+        let baker = GridMapNavTileBaker::new(snapshot.into(), Default::default()).unwrap();
+        let fingerprint = baker.fingerprint().unwrap();
+        let mut world = World::new();
+        world.insert_resource(TiledNavMesh3d::default().with_baker(baker));
+        (fingerprint, world)
+    };
+    let (positive, source) = build(0.0);
+    let (negative, mut target) = build(-0.0);
+    assert_ne!(positive, build(0.25).0);
+    assert_eq!(positive, negative);
+    let checkpoint = export_3d(&source, &[]).unwrap();
+    import_3d(&mut target, &[], &checkpoint, Default::default()).unwrap();
+    assert_eq!(export_3d(&target, &[]).unwrap(), checkpoint);
+}

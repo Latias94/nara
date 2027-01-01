@@ -8,14 +8,17 @@ enum Domain {
     Nav,
     Tactical,
 }
+fn canonical_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
 fn shape(h: &mut Hasher, s: GridBlockShape) {
     use GridBlockShape::*;
     let (tag, data) = match s {
         Solid => (0, 0),
-        Slab { height } => (1, height.to_bits()),
+        Slab { height } => (1, canonical_bits(height)),
         Slope => (2, 0),
         Stairs { steps } => (3, u32::from(steps)),
-        BridgeDeck { thickness } => (4, thickness.to_bits()),
+        BridgeDeck { thickness } => (4, canonical_bits(thickness)),
         CornerInner => (5, 0),
         CornerOuter => (6, 0),
     };
@@ -61,7 +64,7 @@ impl GridPaletteEntry {
                 for f in CubeFace::ALL {
                     h.update(&faces.for_face(f).0.to_le_bytes());
                 }
-                h.update(&uv.to_le_bytes());
+                h.update(&canonical_bits(uv).to_le_bytes());
             }
             if let VisualRepr::AutoTileLogical { ruleset_id, .. } = self.visual {
                 h.update(&[1]);
@@ -79,12 +82,12 @@ impl GridPaletteEntry {
             h.update(&[7]);
             h.update(&mesh.to_bytes());
             for x in pivot_offset.to_array() {
-                h.update(&x.to_le_bytes());
+                h.update(&canonical_bits(x).to_le_bytes());
             }
             if render {
                 h.update(&[double_sided as u8]);
                 for x in visual_bounds_overshoot.to_array() {
-                    h.update(&x.to_le_bytes());
+                    h.update(&canonical_bits(x).to_le_bytes());
                 }
             }
         }
@@ -121,7 +124,7 @@ impl GridMap3d {
             h.update(&x.to_le_bytes());
         }
         for x in self.cell_size.to_array() {
-            h.update(&x.to_le_bytes());
+            h.update(&canonical_bits(x).to_le_bytes());
         }
         let mut cache = std::collections::BTreeMap::new();
         if let Some(base) = c.origin() {

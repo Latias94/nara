@@ -217,11 +217,7 @@ fn facade_path() -> Result<Path> {
         let Ok(found) = crate_name(package) else {
             continue;
         };
-        let root = dependency_root(
-            package,
-            found,
-            std::env::var("CARGO_CRATE_NAME").as_deref().ok(),
-        )?;
+        let root = dependency_root(package, found)?;
         return Ok(if package == "nara" {
             parse_quote!(#root::ecs)
         } else {
@@ -235,13 +231,9 @@ fn facade_path() -> Result<Path> {
     ))
 }
 
-fn dependency_root(package: &str, found: FoundCrate, current: Option<&str>) -> Result<Path> {
+fn dependency_root(package: &str, found: FoundCrate) -> Result<Path> {
     let dependency = match found {
-        // Rustdoc inherits CARGO_CRATE_NAME but compiles examples in a separate crate.
-        // The nara_ecs self-alias resolves in both that crate and the library.
-        FoundCrate::Itself if package != "nara_ecs" && current == Some(package) => {
-            return Ok(parse_quote!(crate));
-        }
+        // Both facades provide self aliases that also resolve from rustdoc examples.
         FoundCrate::Itself => crate_ident(package)?,
         FoundCrate::Name(name) => crate_ident(&name)?,
     };
@@ -437,17 +429,21 @@ mod tests {
     }
 
     #[test]
-    fn itself_uses_crate_only_for_the_library_target() {
+    fn self_aliases_resolve_in_libraries_and_doctests() {
         use proc_macro_crate::FoundCrate;
         use quote::quote;
-        for (package, current, expected) in [
-            ("nara", Some("nara"), "crate"),
-            ("nara", Some("integration"), ":: nara"),
-            ("nara_ecs", Some("nara_ecs"), ":: nara_ecs"),
-            ("nara_ecs", Some("integration"), ":: nara_ecs"),
-            ("nara_ecs", None, ":: nara_ecs"),
+        for (package, found, expected) in [
+            ("nara", FoundCrate::Itself, ":: nara"),
+            ("nara", FoundCrate::Name("nara".into()), ":: nara"),
+            ("nara_ecs", FoundCrate::Itself, ":: nara_ecs"),
+            (
+                "nara_ecs",
+                FoundCrate::Name("nara_ecs".into()),
+                ":: nara_ecs",
+            ),
+            ("nara_ecs", FoundCrate::Name("renamed".into()), ":: renamed"),
         ] {
-            let root = super::dependency_root(package, FoundCrate::Itself, current).unwrap();
+            let root = super::dependency_root(package, found).unwrap();
             assert_eq!(quote!(#root).to_string(), expected);
         }
     }

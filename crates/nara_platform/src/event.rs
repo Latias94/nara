@@ -97,14 +97,29 @@ impl PlatformEventSink<'_> {
     /// Check before removing unsolicited invites from an adapter queue. Reserved
     /// replies and overlay transitions can still progress when ingress is full.
     pub fn can_accept_join(&self, generation: u64) -> bool {
-        self.remaining > 0 && (generation != self.generation || !self.queues.full())
+        self.remaining > 0
+            && (generation < self.observed_generation()
+                || (generation == self.generation && !self.queues.full()))
     }
-    fn stale(&mut self, generation: u64) -> bool {
-        if generation == self.generation {
-            return false;
+    fn observed_generation(&self) -> u64 {
+        self.queues
+            .accounts
+            .get(self.provider)
+            .map_or(self.generation, |account| {
+                account.clock.generation().max(self.generation)
+            })
+    }
+    // A newer callback belongs to the next synchronized poll. Preserve it just
+    // like a callback that could not fit in this poll's budget.
+    fn stale(&mut self, generation: u64) -> Result<bool, PlatformError> {
+        if generation < self.observed_generation() {
+            self.queues.stats.stale_callbacks += 1;
+            Ok(true)
+        } else if generation > self.generation {
+            Err(PlatformError::QueueFull)
+        } else {
+            Ok(false)
         }
-        self.queues.stats.stale_callbacks += 1;
-        true
     }
     fn charge(&mut self) -> Result<(), PlatformError> {
         self.remaining = self
@@ -121,7 +136,7 @@ impl PlatformEventSink<'_> {
         if id.provider_id != self.provider {
             return Err(PlatformError::InvalidAdapter);
         }
-        if self.stale(id.account_generation) {
+        if self.stale(id.account_generation)? {
             return Ok(());
         }
         if !self.queues.has_flight(&id) {
@@ -142,7 +157,7 @@ impl PlatformEventSink<'_> {
         if !valid_identifier(&user) {
             return Err(PlatformError::InvalidAdapter);
         }
-        if self.stale(generation) {
+        if self.stale(generation)? {
             return Ok(());
         }
         let table = &self.queues.ingress.overlays;
@@ -172,7 +187,7 @@ impl PlatformEventSink<'_> {
         {
             return Err(PlatformError::InvalidAdapter);
         }
-        if self.stale(generation) {
+        if self.stale(generation)? {
             return Ok(());
         }
         let account = std::sync::Arc::downgrade(

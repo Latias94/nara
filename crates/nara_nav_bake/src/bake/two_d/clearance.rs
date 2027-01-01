@@ -131,6 +131,20 @@ impl Edge {
             || self.crosses(other)
     }
 
+    // A polygon endpoint in the middle of a rectangle side can become a
+    // corner after union. Only defer rays leaving the rectangle strictly
+    // outwards. A crossing, shared segment or inward ray is already invalid.
+    fn possible_union_corner(self, side: Self, rectangle: &Contour) -> bool {
+        [(self.start, self.end), (self.end, self.start)]
+            .into_iter()
+            .any(|(point, away)| {
+                point != side.start
+                    && point != side.end
+                    && side.contains(point)
+                    && side.side_of(away) * rectangle.winding() < 0.0
+            })
+    }
+
     fn invalid_boundary_contact(self, other: Self, contours: &[Contour]) -> bool {
         if !self.intersects(other) {
             return false;
@@ -300,6 +314,8 @@ pub(super) fn validate_boundaries(
             } else if contour.id.is_boundary()
                 && other_id.is_boundary()
                 && edge.invalid_boundary_contact(*other, contours)
+                && !(rectangle(other.contour)
+                    && edge.possible_union_corner(*other, &contours[other.contour]))
             {
                 return Err(NavBake2dError::OverlappingBoundaries {
                     first: contour.id,

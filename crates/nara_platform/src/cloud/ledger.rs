@@ -188,7 +188,10 @@ impl CloudSyncLedger {
     }
     /// Validate persisted v1 state before acting on a restored intent.
     pub fn validate(&self) -> Result<(), CloudError> {
-        if self.slot_id.is_empty()
+        let synced = self.last_synced_content_digest.is_some() || self.tombstone;
+        if self.local_revision.is_some() != synced
+            || self.cloud_etag.is_some() != synced
+            || self.slot_id.is_empty()
             || self.cloud_etag.as_deref() == Some("")
             || self.base() == CloudContent::Corrupted
         {
@@ -216,6 +219,9 @@ impl CloudSyncLedger {
         local: CloudContent,
         remote: CloudContent,
     ) -> SyncDecision {
+        if self.validate().is_err() {
+            return SyncDecision::Conflict;
+        }
         if self.operation.is_some() {
             return SyncDecision::Deferred;
         }
