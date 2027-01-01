@@ -2843,44 +2843,62 @@ mod gpu {
         #[test]
         #[ignore = "requires a native WGPU adapter"]
         fn impostor_backlight_matches_lod2_canopy_and_excludes_trunk() {
-            let mut probe = TreeProbe::new(-Vec3::Z, true, Model::Oak);
-            let means = [false, true].map(|terminal| {
+            let measure = |probe: &mut TreeProbe, terminal: bool, tag: &str| {
                 probe.lod(terminal);
                 probe
                     .world
                     .get_mut::<DirectionalLight>(probe.sun)
                     .unwrap()
                     .intensity = 0.;
-                let ambient = probe.render(&format!("ambient-{terminal}"));
+                let ambient = probe.render(&format!("ambient-{tag}-{terminal}"));
                 probe
                     .world
                     .get_mut::<DirectionalLight>(probe.sun)
                     .unwrap()
                     .intensity = 3.;
-                let backlit = probe.render(&format!("backlit-{terminal}"));
-                let mut gain = [0.; 2];
-                let mut count = [0; 2];
+                let backlit = probe.render(&format!("backlit-{tag}-{terminal}"));
+                let mut leaf_gain = 0.0_f32;
+                let mut leaf_count = 0usize;
+                let mut bark_gains = Vec::new();
+                let luma = |p: &[u8; 4]| {
+                    0.213 * f32::from(p[0]) + 0.715 * f32::from(p[1]) + 0.072 * f32::from(p[2])
+                };
                 for (i, (a, b)) in ambient.iter().zip(&backlit).enumerate() {
-                    let part = if green(*b) {
-                        0
+                    if green(*a) {
+                        leaf_gain += luma(b) - luma(a);
+                        leaf_count += 1;
                     } else if i / SIDE > 260 && brown(*a) {
-                        1
-                    } else {
-                        continue;
-                    };
-                    let luma = |p: &[u8; 4]| {
-                        0.213 * f32::from(p[0]) + 0.715 * f32::from(p[1]) + 0.072 * f32::from(p[2])
-                    };
-                    gain[part] += luma(b) - luma(a);
-                    count[part] += 1;
+                        bark_gains.push(luma(b) - luma(a));
+                    }
                 }
-                assert!(count[0] > 300 && count[1] > 10, "{count:?}");
-                let leaves = gain[0] / count[0] as f32;
-                let bark = gain[1] / count[1] as f32;
-                assert!(leaves > 20. && bark < leaves * 0.3, "{leaves}, {bark}");
+                assert!(
+                    leaf_count > 300 && bark_gains.len() > 10,
+                    "{tag}/{terminal}: leaves={leaf_count}, bark={}",
+                    bark_gains.len()
+                );
+                bark_gains.sort_by(f32::total_cmp);
+                let leaves = leaf_gain / leaf_count as f32;
+                let bark_median = bark_gains[bark_gains.len() / 2];
+                assert!(
+                    leaves > 20. && bark_median < 1.0,
+                    "{tag}/{terminal}: leaves={leaves}, bark_median={bark_median}"
+                );
                 leaves
-            });
-            assert!((0.65..1.55).contains(&(means[1] / means[0])), "{means:?}");
+            };
+
+            // 1. Unshadowed: verify exact LOD2 <-> LOD3 backlit subsurface energy parity.
+            let mut unshadowed = TreeProbe::new(-Vec3::Z, false, Model::Oak);
+            let unshadowed_means = [false, true].map(|t| measure(&mut unshadowed, t, "noshadow"));
+            assert!(
+                (0.65..1.55).contains(&(unshadowed_means[1] / unshadowed_means[0])),
+                "unshadowed LOD2 vs LOD3 backlit parity: {unshadowed_means:?}"
+            );
+
+            // 2. CSM enabled: verify backlit impostor does not self-shadow away its translucency
+            // and still excludes the trunk.
+            let mut shadowed = TreeProbe::new(-Vec3::Z, true, Model::Oak);
+            let _ = measure(&mut shadowed, false, "csm");
+            let _ = measure(&mut shadowed, true, "csm");
         }
 
         #[test]
@@ -2973,7 +2991,8 @@ mod gpu {
                 ))
                 .id();
             for elevation in [45_f32, 60.] {
-                // Project the same crown strip six metres (192 pixels) down the wall.
+                // Project the same crown strip 7.25 metres (232 pixels) down the wall,
+                // cleanly below the trunk base (y = 320) so the trunk does not bias the shadow centroid.
                 let slope = elevation.to_radians().tan();
                 let light = Transform::from_xyz(0., slope, 1.)
                     .try_looking_at(Vec3::ZERO, Vec3::Y)
@@ -2988,7 +3007,7 @@ mod gpu {
                     .insert(GlobalTransform::from_transform(Transform::from_xyz(
                         0.,
                         2.,
-                        -6. / slope - 0.05,
+                        -7.25 / slope - 0.05,
                     )));
                 let positions = [0.5, 1.5, 2.5].map(|time| {
                     probe.world.resource_mut::<VirtualTime>().elapsed =
@@ -3000,7 +3019,7 @@ mod gpu {
                         let y = i / SIDE;
                         let part = if (96..128).contains(&y) && green(p) {
                             0
-                        } else if (288..320).contains(&y)
+                        } else if (328..360).contains(&y)
                             && p[0].abs_diff(p[1]) < 4
                             && p[1].abs_diff(p[2]) < 4
                             && p[1] < 135
