@@ -11,7 +11,7 @@ use nara_render_data::{
 };
 #[cfg(feature = "schema-3d")]
 use nara_render_data_3d::{
-    CloudWeatherMap3d, DetailLayer3d, FoliageField3dSource, GpuParticleEmitter3d,
+    BiomeScatter3d, CloudWeatherMap3d, DetailLayer3d, FoliageField3dSource, GpuParticleEmitter3d,
     IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, MultiMesh3d, Terrain3dSource,
     WorldUi3d, WorldUiSource,
 };
@@ -28,7 +28,7 @@ use nara_scene::{
 };
 
 // Dependency edges are cached independently of the component schema fingerprint.
-pub(crate) const LINK_VERSION: &str = "links3";
+pub(crate) const LINK_VERSION: &str = "links4";
 
 static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
 
@@ -57,6 +57,7 @@ pub(crate) fn registry() -> Result<&'static CookedRegistry, CookedSceneError> {
         .register::<ParticleEmitter2d>()?;
     #[cfg(feature = "schema-3d")]
     built
+        .register::<BiomeScatter3d>()?
         .register::<CloudWeatherMap3d>()?
         .register::<DetailLayer3d>()?
         .register::<GpuParticleEmitter3d>()?
@@ -105,6 +106,10 @@ pub(crate) fn visit_component_links(
     #[cfg(feature = "schema-3d")]
     if let Some(layer) = row.get::<DetailLayer3d>() {
         layer.visit_asset_links(&mut immediate);
+    }
+    #[cfg(feature = "schema-3d")]
+    if let Some(scatter) = row.get::<BiomeScatter3d>() {
+        scatter.visit_asset_links(&mut immediate);
     }
     if let Some(source) = row.get::<SpriteSource>() {
         source.visit_asset_links(&mut immediate);

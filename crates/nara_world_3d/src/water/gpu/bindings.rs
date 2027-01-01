@@ -54,6 +54,28 @@ fn wake_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(in crate::water) struct WaterReactiveViewUniform {
+    pub(in crate::water) world_to_clip: [[f32; 4]; 4],
+    pub(in crate::water) clip_to_world: [[f32; 4]; 4],
+    pub(in crate::water) forward_exposure: [f32; 4],
+    pub(in crate::water) sun_direction: [f32; 4],
+    pub(in crate::water) sun_radiance: [f32; 4],
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(in crate::water) struct WaterReactiveBindingKey {
+    pub(in crate::water) textures: [wgpu::TextureView; 4],
+    pub(in crate::water) residency: [Option<GpuAllocationId>; 3],
+}
+
+#[derive(Clone)]
+pub(in crate::water) struct WaterReactiveBinding {
+    last_used: u64,
+    pub(in crate::water) group: wgpu::BindGroup,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::water) struct WaterBindingKey {
     pub(in crate::water) textures: [wgpu::TextureView; 8],
@@ -64,6 +86,57 @@ impl WaterGpu {
         self.foam_jobs.clear();
         self.bindings
             .retain(|key, _| key.residency.iter().flatten().all(|id| id.is_live()));
+        self.reactive_bindings
+            .retain(|key, _| key.residency.iter().flatten().all(|id| id.is_live()));
+    }
+    pub(in crate::water) fn bind_reactive(
+        &mut self,
+        device: &wgpu::Device,
+        parameters: &wgpu::Buffer,
+        key: WaterReactiveBindingKey,
+    ) -> wgpu::BindGroup {
+        if let Some(hit) = self.reactive_bindings.get_mut(&key) {
+            hit.last_used = self.frame;
+            return hit.group.clone();
+        }
+        if self.reactive_bindings.len() >= 256
+            && let Some(old) = self
+                .reactive_bindings
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.reactive_bindings.remove(&old);
+        }
+        let [displacement, normal, foam, hydrology] = &key.textures;
+        let entries = [
+            uniform_entry::<WaterUniform>(parameters, 0),
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: self.reactive_view.as_entire_binding(),
+            },
+            sampler_entry(4, &self.sampler),
+            texture_entry(5, displacement),
+            texture_entry(6, normal),
+            sampler_entry(7, &self.ocean_sampler),
+            texture_entry(8, foam),
+            wake_entry(9, parameters),
+            texture_entry(10, hydrology),
+        ];
+        let group = bind_group(
+            device,
+            "nara_water3d_reactive",
+            &self.cache.reactive_layout,
+            &entries,
+        );
+        self.reactive_bindings.insert(
+            key,
+            WaterReactiveBinding {
+                last_used: self.frame,
+                group: group.clone(),
+            },
+        );
+        group
     }
     pub(in crate::water) fn bind(
         &mut self,

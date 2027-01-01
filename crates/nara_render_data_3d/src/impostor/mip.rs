@@ -67,10 +67,19 @@ fn downsample(cell: &[Pixel], size: usize) -> Vec<Pixel> {
     next
 }
 
+fn spatial_tie_key(index: usize, size: usize) -> u64 {
+    let x = (index % size) as u64;
+    let y = (index / size) as u64;
+    let mut h = x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ y.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
 /// Preserve the nearest representable number of pixels passing the 0.5
-/// threshold. Split equal fractional coverages by row-major order. Retain the
-/// raw alpha wherever it already lies on the correct side of the cutoff.
-fn corrected_alpha(cell: &[Pixel]) -> Vec<u8> {
+/// threshold. Break equal fractional coverage ties via a deterministic spatial
+/// hash to prevent directional silhouette drift across mips.
+fn corrected_alpha(cell: &[Pixel], size: usize) -> Vec<u8> {
     let mut alpha: Vec<_> = cell.iter().map(|p| unorm(p.coverage)).collect();
     let mut partial: Vec<_> = (0..cell.len())
         .filter(|&i| cell[i].coverage > 0.0 && cell[i].coverage < 1.0)
@@ -80,7 +89,12 @@ fn corrected_alpha(cell: &[Pixel]) -> Vec<u8> {
         .map(|&i| f64::from(cell[i].coverage))
         .sum::<f64>()
         .round() as usize;
-    partial.sort_by(|&i, &j| cell[j].coverage.total_cmp(&cell[i].coverage));
+    partial.sort_by(|&i, &j| {
+        cell[j]
+            .coverage
+            .total_cmp(&cell[i].coverage)
+            .then_with(|| spatial_tie_key(i, size).cmp(&spatial_tie_key(j, size)))
+    });
     for (rank, i) in partial.into_iter().enumerate() {
         alpha[i] = if rank < target {
             alpha[i].max(128)
@@ -133,7 +147,7 @@ pub(super) fn write_frame(
     let mut offset = 0;
     loop {
         let stride = size * c.grid_size as usize;
-        let alpha = corrected_alpha(&cell);
+        let alpha = corrected_alpha(&cell, size);
         dilate(&mut cell, size);
         for (i, p) in cell.iter().enumerate() {
             let x = column as usize * size + i % size;

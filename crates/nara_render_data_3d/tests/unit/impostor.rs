@@ -97,12 +97,20 @@ fn a4_orthogonal_panels_stay_isolated_at_every_mip_and_repeat_exactly() {
     }
     let quad = build_impostor_billboard_mesh(&a.manifest).unwrap();
     let mesh = quad.0.inline_asset().unwrap();
-    assert_eq!(mesh.positions().len(), 4);
+    assert_eq!(mesh.positions().len(), 6);
+    assert_eq!(mesh.indices().len(), 6);
     assert!(
-        mesh.positions()
+        mesh.positions()[..4]
             .iter()
             .all(|p| (p.x - a.manifest.center.x).abs() > a.manifest.radius)
     );
+    let bounds = mesh.bounds();
+    for axis in 0..3 {
+        assert!(bounds.min()[axis] < a.manifest.center[axis] - a.manifest.radius);
+        assert!(bounds.max()[axis] > a.manifest.center[axis] + a.manifest.radius);
+    }
+    assert_eq!(encode_impostor_normal(Vec3::ZERO), [128, 128]);
+    assert!(decode_impostor_normal([128, 128]).y > 0.99);
 }
 
 #[test]
@@ -262,4 +270,44 @@ fn layout_and_data_maps_reject_invalid_inputs() {
         bake_octahedral_impostor(config(), &[wrong]),
         Err(ImpostorBakeError::InvalidTexture)
     ));
+    let neg_color = ImpostorSubMesh {
+        base_color: Vec4::new(-0.1, 1.0, 1.0, 1.0),
+        ..m
+    };
+    assert!(matches!(
+        bake_octahedral_impostor(config(), &[neg_color]),
+        Err(ImpostorBakeError::InvalidSource)
+    ));
+}
+
+#[test]
+fn backface_normals_and_tangents_flip_and_negative_zero_digest_matches() {
+    // Back-facing quad at z = 0 facing -Z when viewed from +Z frame (0, 1).
+    let positions = vec![
+        Vec3::new(-1.0, -1.0, 0.0),
+        Vec3::new(-1.0, 1.0, 0.0),
+        Vec3::new(1.0, 1.0, 0.0),
+        Vec3::new(1.0, -1.0, 0.0),
+    ];
+    let mesh = MeshAsset::new(
+        positions,
+        vec![0, 1, 2, 0, 2, 3],
+        MeshAttributes {
+            normals: Some(vec![Vec3::NEG_Z; 4]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let baked = bake_octahedral_impostor(config(), &[ImpostorSubMesh::new(&mesh)]).unwrap();
+    // +Z frame is (column=0, row=1): center texel must report flipped normal (+Z), not -Z.
+    let i = 4 * ((32 + 16) * 64 + 16);
+    let data = baked.normal_depth_roughness.pixels();
+    let n = decode_impostor_normal([data[i], data[i + 1]]);
+    assert!(n.z > 0.9, "expected flipped backface normal +Z, got {n:?}");
+
+    let mut neg_zero = baked.clone();
+    neg_zero.manifest.center = Vec3::new(-0.0, -0.0, -0.0);
+    let mut pos_zero = baked;
+    pos_zero.manifest.center = Vec3::ZERO;
+    assert_eq!(neg_zero.content_digest(), pos_zero.content_digest());
 }

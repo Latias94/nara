@@ -19,7 +19,7 @@ fn toward_camera(relative: vec3f) -> vec3f {
 fn local_direction(draw_index: u32, direction: vec3f) -> vec3f {
     let rows = draws[draw_index].local_from_world_rows;
     let inverse = transpose(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz));
-    return unit(inverse * direction, vec3f(0.0, 0.0, 1.0));
+    return unit(inverse * unit(direction, vec3f(0.0, 0.0, 1.0)), vec3f(0.0, 0.0, 1.0));
 }
 
 struct AuxVertex {

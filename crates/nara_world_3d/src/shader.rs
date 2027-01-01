@@ -64,23 +64,26 @@ mod tests {
         use nara_pbr_shader::binding_budget::assert_webgpu_core;
         let foliage = assert_webgpu_core("grass", builtin::FOLIAGE_3D(), false);
         let water = assert_webgpu_core("water", builtin::WATER_3D(), false);
+        let water_reactive = assert_webgpu_core("water_reactive", builtin::WATER_REACTIVE(), false);
         let counts = |name: &str| {
             foliage
                 .iter()
                 .chain(&water)
+                .chain(&water_reactive)
                 .find(|(entry, _)| entry == name)
                 .unwrap()
                 .1
         };
         assert_eq!(counts("grass/vs_velocity"), [2, 2, 2, 0, 1]);
         assert_eq!(counts("grass/fs_velocity"), [0, 0, 0, 0, 1]);
-        let reactive = counts("water/fs_reactive");
-        assert_eq!(reactive, [8, 6, 4, 0, 2]);
+        let reactive = counts("water_reactive/fs_reactive");
+        assert_eq!(reactive, [3, 2, 1, 0, 2]);
+        assert_eq!(counts("water_reactive/vs_main"), [2, 1, 1, 0, 2]);
         assert_eq!(counts("water/vs_main"), [2, 1, 1, 0, 2]);
         let color = counts("water/fs_main");
         assert!(
             reactive[0] < color[0],
-            "mask should skip reflection and refraction"
+            "mask should skip reflection, refraction, and transient lighting textures"
         );
         assert!(
             reactive
@@ -143,11 +146,12 @@ mod tests {
             (
                 "WATER_3D",
                 builtin::WATER_3D(),
-                &[
-                    (Vertex, "vs_main"),
-                    (Fragment, "fs_main"),
-                    (Fragment, "fs_reactive"),
-                ][..],
+                &[(Vertex, "vs_main"), (Fragment, "fs_main")][..],
+            ),
+            (
+                "WATER_REACTIVE",
+                builtin::WATER_REACTIVE(),
+                &[(Vertex, "vs_main"), (Fragment, "fs_reactive")][..],
             ),
             (
                 "FFT_OCEAN_3D",

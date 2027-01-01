@@ -674,5 +674,38 @@ fn cutout_sidecars_survive_inspector_edits_and_reject_invalid_combinations() {
         image.mipmaps = true;
         image.compression = ImageCompression::Bc5;
         assert!(image.validate().is_err());
+        image.compression = ImageCompression::Bc4;
+        image.alpha_cutoff = None;
+        image.alpha_edge_dilation = None;
+        image.premultiplied_alpha = true;
+        assert!(image.validate().is_err());
     }
+
+    // Malformed field on a desktop codec must report the field error instead of blaming Bc7.
+    fs::write(
+        &sidecar,
+        format!(
+            r#"AssetMeta(id:"{id}",importer:"nara.image",settings:(compression:Bc7,mipmaps:"yes"))"#
+        ),
+    )
+    .unwrap();
+    let err = AssetImportDraft::load(root, path).unwrap_err().to_string();
+    assert!(
+        !err.contains("Bc7"),
+        "error should blame mipmaps, not Bc7: {err}"
+    );
+
+    // Preserved Etc2Rgb8 must reject alpha_cutoff via draft.validate() and allow clear_mobile_compression().
+    fs::write(
+        &sidecar,
+        format!(r#"AssetMeta(id:"{id}",importer:"nara.image",settings:(compression:Etc2Rgb8,mipmaps:true))"#),
+    )
+    .unwrap();
+    let mut draft = AssetImportDraft::load(root, path).unwrap();
+    draft.image_mut().unwrap().alpha_cutoff = Some(128);
+    assert!(draft.validate().is_err());
+    draft.clear_mobile_compression();
+    assert!(draft.validate().is_ok());
+    draft.apply().unwrap();
+    assert!(draft.meta().settings_ron().contains("Auto"));
 }

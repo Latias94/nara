@@ -219,13 +219,38 @@ fn cpu_dilation_averages_diagonal_neighbors_and_validates_the_slice() {
     let mut pixels = [[0; 4]; 9];
     pixels[0] = [100, 0, 0, 1];
     pixels[8] = [0, 200, 0, 255];
-    dilate_transparent_rgb(extent, pixels.as_flattened_mut(), ImageFlags::empty(), 1).unwrap();
+    dilate_transparent_rgb(
+        extent,
+        pixels.as_flattened_mut(),
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        1,
+    )
+    .unwrap();
     assert_eq!(pixels[4], [50, 100, 0, 0]);
     assert_eq!(pixels[2], [0; 4]);
     assert!(matches!(
-        dilate_transparent_rgb(extent, &mut [], ImageFlags::empty(), 1),
+        dilate_transparent_rgb(
+            extent,
+            &mut [],
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            1
+        ),
         Err(ImageAssetCreateError::PixelLengthMismatch { .. })
     ));
+
+    // sRGB dilation averages neighbors in linear light instead of raw sRGB codes.
+    let mut srgb = [[0, 0, 0, 255], [0, 0, 0, 0], [255, 0, 0, 255]];
+    dilate_transparent_rgb(
+        ImageExtent::new(3, 1),
+        srgb.as_flattened_mut(),
+        ImageColorSpace::Srgb,
+        ImageFlags::empty(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(srgb[1], [188, 0, 0, 0]);
 }
 
 #[test]

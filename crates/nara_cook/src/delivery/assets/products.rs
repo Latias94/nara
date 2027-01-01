@@ -232,17 +232,28 @@ impl Cooker {
                 let exact = constraints.is_some_and(|c| c.requires_rgba8(reference, explicit));
                 if let Some(target) = cutout.and_then(|settings| settings.alpha_cutoff)
                     && let Some(consumers) = constraints.filter(|c| !c.rgba8.contains(&reference))
-                    && consumers
-                        .alpha_cutoffs
-                        .iter()
-                        .any(|code| code.abs_diff(target) > 1)
+                    && (consumers.unpassable_mask
+                        || (consumers.masks.contains(&reference)
+                            && consumers.alpha_cutoffs.is_empty())
+                        || consumers
+                            .alpha_cutoffs
+                            .iter()
+                            .any(|code| code.abs_diff(target) > 1))
                 {
                     let mut warning = crate::diagnostics::Diagnostic::warning(
                         "nara.image.alpha_cutoff_conflict",
                         "cook",
                         format!(
-                            "Image {reference} uses explicit alpha_cutoff {target} for material passing codes {:?}",
-                            consumers.alpha_cutoffs
+                            "Image {reference} uses explicit alpha_cutoff {target} for material passing codes {:?}{}",
+                            consumers.alpha_cutoffs,
+                            if consumers.unpassable_mask
+                                || (consumers.masks.contains(&reference)
+                                    && consumers.alpha_cutoffs.is_empty())
+                            {
+                                " (including an unpassable mask)"
+                            } else {
+                                ""
+                            }
                         ),
                     );
                     warning.asset_id = Some(reference.source_id());

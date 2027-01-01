@@ -66,6 +66,13 @@ impl OctahedralImpostorAtlas {
     pub fn content_digest(&self) -> [u8; 32] {
         let m = self.manifest;
         let c = m.config;
+        let canon = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
         let mut bytes = b"nara.impostor".to_vec();
         for word in [
             m.baker_version,
@@ -73,10 +80,10 @@ impl OctahedralImpostorAtlas {
             c.grid_size,
             c.cell_size,
             c.gutter_px,
-            m.center.x.to_bits(),
-            m.center.y.to_bits(),
-            m.center.z.to_bits(),
-            m.radius.to_bits(),
+            canon(m.center.x),
+            canon(m.center.y),
+            canon(m.center.z),
+            canon(m.radius),
         ] {
             bytes.extend(word.to_le_bytes());
         }
@@ -158,9 +165,13 @@ fn oct_decode(p: Vec2) -> Vec3 {
 fn unorm(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
-/// Y is the pole. Fold negative Y with sign(0) = +1.
+/// Y is the pole. Fold negative Y with sign(0) = +1. Zero or non-finite inputs map to +Y.
 pub fn encode_impostor_normal(n: Vec3) -> [u8; 2] {
-    let p = Vec2::new(n.x, n.z) / n.abs().element_sum();
+    let denom = n.abs().element_sum();
+    if !denom.is_finite() || denom <= 0.0 {
+        return [128, 128];
+    }
+    let p = Vec2::new(n.x, n.z) / denom;
     let p = if n.y < 0.0 { fold(p) } else { p };
     (p * 0.5 + 0.5).to_array().map(unorm)
 }
@@ -229,24 +240,36 @@ impl OctahedralImpostorManifest {
 /// XY quad with +Z normal. UV1 = (padded half extent, sphere radius).
 /// Each vertex recovers the centre as position - (2u-1, 1-2v, 0) * UV1.x
 /// using its own UV0. UV0 covers the entire cell including its gutter.
+/// Two unreferenced corner vertices expand `MeshAsset::bounds()` to the full
+/// conservative 3D cube covering arbitrary camera-facing billboard rotations.
 pub fn build_impostor_billboard_mesh(
     m: &OctahedralImpostorManifest,
 ) -> Result<Mesh3d, ImpostorBakeError> {
     let c = m.config;
     m.validate()?;
-    let half = m.radius * c.cell_size as f32 / (c.cell_size - 2 * c.gutter_px) as f32;
-    let uv = vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
-    let positions = uv
+    let half = m.radius * (c.cell_size as f32 / (c.cell_size - 2 * c.gutter_px) as f32);
+    let bound_extent = half * std::f32::consts::SQRT_2;
+    if !bound_extent.is_finite() {
+        return Err(ImpostorBakeError::InvalidLayout);
+    }
+    let quad_uv = [Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
+    let mut positions: Vec<Vec3> = quad_uv
         .iter()
         .map(|v| m.center + Vec3::new(v.x * 2.0 - 1.0, 1.0 - v.y * 2.0, 0.0) * half)
         .collect();
+    // Unreferenced bound anchors keep index count at 6 (2 triangles) while making
+    // 3D frustum/shadow culling bounds non-degenerate across X, Y and Z.
+    positions.push(m.center - Vec3::splat(bound_extent));
+    positions.push(m.center + Vec3::splat(bound_extent));
+    let mut uv = quad_uv.to_vec();
+    uv.extend_from_slice(&[Vec2::ZERO, Vec2::ONE]);
     Ok(MeshAsset::new(
         positions,
         vec![0, 1, 2, 0, 2, 3],
         MeshAttributes {
-            normals: Some(vec![Vec3::Z; 4]),
+            normals: Some(vec![Vec3::Z; 6]),
             tex_coords_0: Some(uv),
-            tex_coords_1: Some(vec![Vec2::new(half, m.radius); 4]),
+            tex_coords_1: Some(vec![Vec2::new(half, m.radius); 6]),
             ..Default::default()
         },
     )?

@@ -235,16 +235,18 @@ pub fn decode_image_with_coverage(
     let mut image =
         ImageAsset::from_encoded(bytes, settings.color_space())?.with_flags(settings.flags());
     if settings.mipmaps {
-        let filter = if let Some(code) = alpha_cutoff {
-            ImageMipFilter::AlphaCoverage {
+        if let Some(code) = alpha_cutoff {
+            image = image.generate_mips(ImageMipFilter::AlphaCoverage {
                 cutoff: f32::from(code) / 255.0,
-            }
+            })?;
         } else if settings.normal_map {
-            ImageMipFilter::Normal
+            image = image.generate_mips(ImageMipFilter::Normal)?;
+        } else if !settings.premultiplied_alpha && settings.alpha_edge_dilation.is_some() {
+            // Keep transparent RGB from darkening straight-alpha mip levels before dilation.
+            image = image.generate_rgba8_mips(super::mipmap::Rgba8Filter::AlphaWeightedColor)?;
         } else {
-            ImageMipFilter::Color
-        };
-        image = image.generate_mips(filter)?;
+            image = image.generate_mips(ImageMipFilter::Color)?;
+        }
     }
     if let Some(radius) = settings.alpha_edge_dilation {
         image = image.dilate_transparent_rgb(radius)?;
@@ -284,26 +286,28 @@ pub fn decode_image_with_coverage(
     Ok(image)
 }
 
-/// Allow at most one percentage point of absolute coverage drift per level.
-/// Integer comparison requires exact counts below 100 texels, including the 1x1 tail.
+/// Allow at most one percent of per-texel binary mask disagreement (XOR) on every level.
+/// Integer comparison requires zero flipped texels below 100 texels, including the 1x1 tail,
+/// and evaluates ASTC alpha at hardware UNORM16 precision (`a16 >= cutoff * 257`).
 #[cfg(feature = "mip-bake")]
 fn coverage_within_tolerance(
     source: &ImageAsset,
     encoded: &ImageAsset,
     cutoff: u8,
 ) -> Result<bool, ImageAssetCreateError> {
-    let covered = |bytes: &[u8]| {
-        bytes
+    let cutoff16 = u16::from(cutoff) * 257;
+    for (original, compressed) in source.mips().zip(encoded.mips()) {
+        let decoded_alpha =
+            super::mobile::decode_block_compressed_alpha_unorm16(encoded.format(), compressed)?;
+        let mismatched = original
+            .bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|p| p[3] >= cutoff)
-            .count() as u64
-    };
-    for (original, compressed) in source.mips().zip(encoded.mips()) {
-        let decoded = super::decode_block_compressed_to_rgba8(encoded.format(), compressed)?;
-        if covered(original.bytes).abs_diff(covered(&decoded)) * 100 > original.extent.pixel_count()
-        {
+            .zip(decoded_alpha)
+            .filter(|(src, dec_a16)| (src[3] >= cutoff) != (*dec_a16 >= cutoff16))
+            .count() as u64;
+        if mismatched * 100 > original.extent.pixel_count() {
             return Ok(false);
         }
     }

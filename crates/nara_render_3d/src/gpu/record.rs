@@ -287,10 +287,19 @@ impl Gpu3dPass {
             fog_uniform: bytemuck::cast(effect_view.fog),
             active_cascades,
         };
-        if let Some((output, label, _)) = schedule::SURFACES
-            .into_iter()
-            .find(|(_, label, _)| step == ViewStepId::new(label))
-        {
+        let surface_output = if step == schedule::FEATURE_VELOCITY_MSAA {
+            Some((
+                crate::FeatureSurfaceOutputs::Velocity,
+                Render3dShared::VELOCITY_LABEL,
+                samples.count(),
+            ))
+        } else {
+            schedule::SURFACES
+                .into_iter()
+                .find(|(_, label, _)| step == ViewStepId::new(label))
+                .map(|(output, label, _)| (output, label, 1))
+        };
+        if let Some((output, label, sample_count)) = surface_output {
             use crate::FeatureSurfaceOutputs::*;
             if output == Velocity && temporal.reset_geometry {
                 return Ok(());
@@ -299,7 +308,7 @@ impl Gpu3dPass {
             let target = pass.write(key)?.target;
             let depth = pass.read(texture::DEPTH)?;
             let mut attachments = feature_base.build(target.format, None, None, None);
-            attachments.sample_count = 1;
+            attachments.sample_count = sample_count;
             attachments.raster_depth = Some(depth.target.view);
             attachments.raster_depth_residency = depth.allocation_id;
             let cascades = active_cascades.is_some();

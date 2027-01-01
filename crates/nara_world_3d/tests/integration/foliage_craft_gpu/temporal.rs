@@ -47,9 +47,7 @@ impl PostProcessPass for Probe {
     }
 }
 
-#[test]
-#[ignore = "requires a native WGPU adapter"]
-fn foliage_velocity_and_water_reactive_mask_are_visible_only_on_covered_pixels() {
+fn run_world_surfaces_probe(msaa: MsaaSamples, snapshot_env: &str) {
     let mut capture = Capture::new(WIDTH, HEIGHT);
     let buffer = capture.gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("world surface probe"),
@@ -67,7 +65,7 @@ fn foliage_velocity_and_water_reactive_mask_are_visible_only_on_covered_pixels()
         )
         .unwrap();
     let mut world = base_world(false);
-    let camera = spawn_camera(&mut world, MsaaSamples::Off);
+    let camera = spawn_camera(&mut world, msaa);
     world.entity_mut(camera).insert((
         MotionVectors3d { enabled: true },
         nara_render_3d::TemporalJitter3d::default(),
@@ -145,16 +143,16 @@ fn foliage_velocity_and_water_reactive_mask_are_visible_only_on_covered_pixels()
                 .unwrap();
             assert!(speed < 0x7c00);
             if x < 120 {
-                assert_eq!(response, 0);
+                assert_eq!(response, 0, "msaa={msaa:?} pixel={i}");
             }
             if frame == 0 {
-                assert_eq!(speed, 0);
+                assert_eq!(speed, 0, "msaa={msaa:?} pixel={i}");
             }
             // Ignore half-float rounding noise when only the subpixel jitter changes.
             if x > 140 || frame == 2 {
                 assert!(
                     speed < 0x0800,
-                    "unexpected motion at pixel {i} on frame {frame}: {speed}"
+                    "unexpected motion (msaa={msaa:?}) at pixel {i} on frame {frame}: {speed}"
                 );
             }
             moving += usize::from(speed > 0x0800);
@@ -162,13 +160,26 @@ fn foliage_velocity_and_water_reactive_mask_are_visible_only_on_covered_pixels()
             rgba.extend_from_slice(&[0, (speed / 48).min(255) as u8, response, 255]);
         }
         if frame == 1 {
-            if let Some(path) = std::env::var_os("NARA_WORLD_SURFACES_SNAPSHOT") {
+            if let Some(path) = std::env::var_os(snapshot_env) {
                 write_rgba8_png(Path::new(&path), WIDTH, HEIGHT, &rgba).unwrap();
             }
-            assert!(moving > 100, "moving foliage pixels: {moving}");
+            assert!(
+                moving > 100,
+                "moving foliage pixels (msaa={msaa:?}): {moving}"
+            );
         }
-        assert!(reactive > 100, "reactive water pixels: {reactive}");
+        assert!(
+            reactive > 100,
+            "reactive water pixels (msaa={msaa:?}): {reactive}"
+        );
         drop(bytes);
         buffer.unmap();
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn foliage_velocity_and_water_reactive_mask_are_visible_only_on_covered_pixels() {
+    run_world_surfaces_probe(MsaaSamples::Off, "NARA_WORLD_SURFACES_SNAPSHOT");
+    run_world_surfaces_probe(MsaaSamples::X4, "NARA_WORLD_SURFACES_MSAA_SNAPSHOT");
 }

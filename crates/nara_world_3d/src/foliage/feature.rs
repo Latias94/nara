@@ -640,7 +640,7 @@ impl RenderFeature3d for FoliageFeature3d {
     ) -> Result<(), WgpuRenderError> {
         if output == nara_render_3d::FeatureSurfaceOutputs::Velocity
             && !view.temporal.reset_geometry
-            && let Some(draws) = self.velocity_draws.remove(&view.view.id)
+            && let Some(draws) = self.velocity_draws.get(&view.view.id).cloned()
             && let Some(state) = &self.gpu
         {
             state.draw(pass, draws, true, self.pipeline.as_ref(), None);

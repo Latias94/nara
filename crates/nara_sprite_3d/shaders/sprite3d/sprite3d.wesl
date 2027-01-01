@@ -225,18 +225,18 @@ fn direct(n: vec3f, light: vec3f, color: vec3f, s: Instance) -> vec3f {
     let n = (camera.normal_view*vec4f(shading_normal(s,uv,front),0.0)).xyz;
     return vec4f(unit(n,vec3f(0,0,1))*select(-1.0,1.0,n.z>=0.0),1.0);
 }
-@fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec2f {
+@fragment fn fs_velocity(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let s = sprites[v.index];
     _ = coverage(pixel_uv(v,s),s,front);
     // Reverse-Z near plane is z = w, even when an orthographic near distance is negative.
     let depth = v.previous.w - v.previous.z;
     if s.flags.z == 0.0 || v.previous.w <= 0.0 || v.current.w <= 0.0 ||
         depth < 0.0 || (bitcast<u32>(depth) & 0x7f800000u) == 0x7f800000u {
-        return vec2f(0);
+        return vec4f(0.0);
     }
     let delta = (v.current.xy/v.current.w - v.previous.xy/v.previous.w)*vec2f(0.5,-0.5);
-    if any((bitcast<vec2u>(delta) & vec2u(0x7f800000u)) == vec2u(0x7f800000u)) { return vec2f(0); }
-    return clamp(delta,vec2f(-65504.0),vec2f(65504.0));
+    if any((bitcast<vec2u>(delta) & vec2u(0x7f800000u)) == vec2u(0x7f800000u)) { return vec4f(0.0); }
+    return vec4f(clamp(delta,vec2f(-65504.0),vec2f(65504.0)), 0.0, 0.0);
 }
 @fragment fn fs_reactive(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) f32 {
     let s = sprites[v.index];

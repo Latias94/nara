@@ -382,7 +382,15 @@ pub(super) fn plan(
                 && graph.has_shared_transient_producer(Render3dShared::VELOCITY_LABEL))
         {
             renderer.plan_step(Auxiliary::Motion(Fullscreen::Sky));
-            plan_motion(graph, MOTION, None, None, preserves_outside, Vec::new())?;
+            plan_motion(
+                graph,
+                MOTION,
+                None,
+                None,
+                preserves_outside,
+                false,
+                Vec::new(),
+            )?;
         }
         let opaque = graph.scene_color();
         let processed = graph.process_opaque_color(opaque, &reads)?;
@@ -580,6 +588,11 @@ pub(super) fn plan(
     }
     let boundary_depth = raster_depth;
     let replay_velocity = steps.motion && !mrt.velocity;
+    let msaa_feature_velocity = multisampled
+        && replay_velocity
+        && shared_plan
+            .surface_writes
+            .contains(FeatureFlags::WRITE_SURFACE_VELOCITY);
     let replay_normal = publish_normal && !mrt.normal;
     let velocity_pass =
         |graph: &mut ViewGraph<'_>, step: ViewStepId, raster_depth, feature_reads| -> GpuResult {
@@ -589,6 +602,7 @@ pub(super) fn plan(
                 Some((raster_depth, samples)),
                 opaque_snapshot,
                 preserves_outside,
+                msaa_feature_velocity,
                 feature_reads,
             )?;
             let wireframe = batches.shading == crate::CameraShading3d::Wireframe;
@@ -760,6 +774,10 @@ pub(super) fn plan(
         normal_pass(graph, raster_depth, final_depth)?;
     }
     for (id, (output, label, format)) in surface_passes {
+        if msaa_feature_velocity && output == FeatureSurfaceOutputs::Velocity {
+            // Already recorded at 4× MSAA into `VELOCITY_SAMPLES` before `MOTION_RESOLVE`.
+            continue;
+        }
         let key = GraphResourceKey::new("nara.3d", label);
         let descriptor = PooledTextureDescriptor::target(graph.extent(), format);
         let preserve = output != FeatureSurfaceOutputs::ReactiveMask || preserves_outside;

@@ -30,6 +30,14 @@ fn edge(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
 
 impl HydrologyWaterBody3d {
     fn proximity(self, [x, z]: [f64; 2]) -> Option<WaterProximitySample> {
+        if !self.origin_offset.into_iter().all(f64::is_finite)
+            || !self.world_from_local.is_finite()
+            || !self.water.size.is_finite()
+            || (!self.water.infinite_ocean
+                && (self.water.size.x <= 0.0 || self.water.size.y <= 0.0))
+        {
+            return None;
+        }
         let transform = self.world_from_local;
         let center = Vec3::from(transform.translation).as_dvec3();
         let p = Vec2::ZERO
@@ -84,8 +92,9 @@ impl HydrologyWaterBody3d {
 impl HydrologyField3d {
     /// Accepts a DVec2 or [x,z]. Only mean geometry participates, including the
     /// outside of finite footprints. No waves, ice, clocks or dynamic exclusion volumes.
-    /// Ties use the body's absolute anchor (higher Y, then lower X/Z). For
-    /// coincident anchors prefer higher surface Y, then a containing footprint.
+    /// Containing footprints always outrank dry distances. Inside water, higher surface Y
+    /// wins (matching `sample_mean_water`), then smaller bank distance. Outside water,
+    /// smaller bank distance wins, then higher surface Y. Remaining ties break by anchor.
     pub fn distance_to_water_xz(
         &self,
         point_xz: impl Into<[f64; 2]>,
@@ -97,13 +106,26 @@ impl HydrologyField3d {
         let mut best: Option<([f64; 3], WaterProximitySample)> = None;
         let mut consider = |anchor: [f64; 3], s: WaterProximitySample| {
             if best.is_none_or(|(key, b)| {
-                s.distance
-                    .total_cmp(&b.distance)
-                    .then_with(|| key[1].total_cmp(&anchor[1]))
-                    .then_with(|| anchor[0].total_cmp(&key[0]))
-                    .then_with(|| anchor[2].total_cmp(&key[2]))
-                    .then_with(|| b.water_surface_y.total_cmp(&s.water_surface_y))
-                    .then_with(|| b.inside_water.cmp(&s.inside_water))
+                let anchor_cmp = || {
+                    key[1]
+                        .total_cmp(&anchor[1])
+                        .then_with(|| anchor[0].total_cmp(&key[0]))
+                        .then_with(|| anchor[2].total_cmp(&key[2]))
+                };
+                b.inside_water
+                    .cmp(&s.inside_water)
+                    .then_with(|| {
+                        if s.inside_water {
+                            b.water_surface_y
+                                .total_cmp(&s.water_surface_y)
+                                .then_with(|| s.distance.total_cmp(&b.distance))
+                        } else {
+                            s.distance
+                                .total_cmp(&b.distance)
+                                .then_with(|| b.water_surface_y.total_cmp(&s.water_surface_y))
+                        }
+                    })
+                    .then_with(anchor_cmp)
                     .is_lt()
             }) {
                 best = Some((anchor, s));
@@ -118,8 +140,10 @@ impl HydrologyField3d {
                 );
             }
         }
-        // Only the first and last stations have caps. Interior station edges
-        // are shared by neighbouring strips and must never count as shoreline.
+        // River footprint is the exact union of segment trapezoids and interior station joint
+        // disks, with flat caps only at the first and last stations. Outside distance is the
+        // exact Euclidean distance to that union; inside distance is the maximum clearance to
+        // exterior edges across containing primitives, vanishing identically on the shoreline.
         let mut strips = self.segments.as_slice();
         while let Some(first) = strips.first() {
             let n = strips.partition_point(|s| s.river == first.river);
@@ -127,74 +151,108 @@ impl HydrologyField3d {
             strips = rest;
             let [x, y, z] = self.anchors[first.river];
             let q = [p[0] - x, p[1] - z];
-            let mut sample = WaterProximitySample {
-                distance: f64::INFINITY,
-                inside_water: false,
-                water_surface_y: y,
-            };
-            let mut nearest_axis = f64::INFINITY;
+            let q_vec = Vec2::ZERO.as_dvec2().with_x(q[0]).with_y(q[1]);
+            let mut inside_water = false;
+            let mut max_inside_clearance = 0.0_f64;
+            let mut nearest_inside_axis = f64::INFINITY;
+            let mut inside_surface_y = y;
+            let mut min_outside_dist = f64::INFINITY;
+            let mut outside_surface_y = y;
             for (i, s) in river.iter().enumerate() {
                 let [a, b] = s.points;
                 let [start, end] = [a, b].map(|v| horizontal(v.position).as_dvec2());
                 let [wa, wb] = [a, b].map(|v| f64::from(v.half_width.max(0.01)));
-                let (axis, t) = edge(q, start.to_array(), end.to_array());
                 let height = |t: f64| {
                     y + f64::from(a.position.y)
                         + t * (f64::from(b.position.y) - f64::from(a.position.y))
                 };
-                // At a bend, only extend the strip into the neighbouring
-                // cross section. A distant interior strip cannot round a flat cap.
-                let offset = Vec2::ZERO.as_dvec2().with_x(q[0]).with_y(q[1]) - start;
-                let past_end = offset - (end - start);
-                let after_start = offset.dot(s.dir.as_dvec2()) >= 0.0
-                    || (i > 0 && offset.dot(river[i - 1].dir.as_dvec2()) >= 0.0);
-                let before_end = past_end.dot(s.dir.as_dvec2()) <= 0.0
-                    || (i + 1 < n && past_end.dot(river[i + 1].dir.as_dvec2()) <= 0.0);
-                if axis <= wa + t * (wb - wa) && after_start && before_end && axis < nearest_axis {
-                    nearest_axis = axis;
-                    sample.inside_water = true;
-                    sample.water_surface_y = height(t);
-                }
-                let join = |other: Vec2| {
-                    (s.dir + other)
-                        .try_normalize()
-                        .unwrap_or(s.dir)
-                        .perp()
-                        .as_dvec2()
-                };
-                let left = join(river[i.saturating_sub(1)].dir) * wa;
-                let right = join(river[(i + 1).min(n - 1)].dir) * wb;
-                let mut bank = |a, b, cap: Option<f64>| {
-                    let (distance, t) = edge(q, a, b);
-                    if distance < sample.distance {
-                        sample.distance = distance;
-                        if !sample.inside_water {
-                            sample.water_surface_y = height(cap.unwrap_or(t));
+                let seg = end - start;
+                let len = seg.length();
+                let dir = s.dir.as_dvec2();
+                let normal = dir.perp();
+                let rel = q_vec - start;
+                let s_along = rel.dot(dir);
+                let lat = rel.dot(normal);
+                let a_l = (start - normal * wa).to_array();
+                let a_r = (start + normal * wa).to_array();
+                let b_l = (end - normal * wb).to_array();
+                let b_r = (end + normal * wb).to_array();
+
+                let in_strip = len > 0.0
+                    && (0.0..=len).contains(&s_along)
+                    && lat.abs() <= wa + (s_along / len) * (wb - wa);
+                if in_strip {
+                    let t = (s_along / len).clamp(0.0, 1.0);
+                    let mut clearance = edge(q, a_l, b_l).0.min(edge(q, a_r, b_r).0);
+                    if i == 0 {
+                        clearance = clearance.min(edge(q, a_l, a_r).0);
+                    }
+                    if i + 1 == n {
+                        clearance = clearance.min(edge(q, b_l, b_r).0);
+                    }
+                    inside_water = true;
+                    max_inside_clearance = max_inside_clearance.max(clearance);
+                    let axis = lat.abs();
+                    if axis < nearest_inside_axis
+                        || (axis == nearest_inside_axis && height(t) > inside_surface_y)
+                    {
+                        nearest_inside_axis = axis;
+                        inside_surface_y = height(t);
+                    }
+                } else {
+                    for (p0, p1, cap) in [
+                        (a_l, b_l, None),
+                        (a_r, b_r, None),
+                        (a_l, a_r, Some(0.0)),
+                        (b_l, b_r, Some(1.0)),
+                    ] {
+                        let (dist, t) = edge(q, p0, p1);
+                        if dist < min_outside_dist {
+                            min_outside_dist = dist;
+                            outside_surface_y = height(cap.unwrap_or(t));
                         }
                     }
-                };
-                for sign in [-1.0, 1.0] {
-                    bank(
-                        (start + sign * left).to_array(),
-                        (end + sign * right).to_array(),
-                        None,
-                    );
                 }
-                if i == 0 {
-                    bank(
-                        (start - left).to_array(),
-                        (start + left).to_array(),
-                        Some(0.0),
-                    );
-                }
-                if i + 1 == n {
-                    bank(
-                        (end - right).to_array(),
-                        (end + right).to_array(),
-                        Some(1.0),
-                    );
+                if i > 0 {
+                    // Only the outer bend sector between adjacent strips (`rel · d_prev >= 0`
+                    // and `rel · d_curr <= 0`) needs a circular joint cap, preventing short
+                    // subdivided strips from protruding past flat river endpoints.
+                    let prev_dir = river[i - 1].dir.as_dvec2();
+                    if rel.dot(prev_dir) >= 0.0 && rel.dot(dir) <= 0.0 {
+                        let d_center = rel.length();
+                        let joint_y = height(0.0);
+                        if d_center <= wa {
+                            inside_water = true;
+                            max_inside_clearance = max_inside_clearance.max(wa - d_center);
+                            if d_center < nearest_inside_axis
+                                || (d_center == nearest_inside_axis && joint_y > inside_surface_y)
+                            {
+                                nearest_inside_axis = d_center;
+                                inside_surface_y = joint_y;
+                            }
+                        } else {
+                            let dist = d_center - wa;
+                            if dist < min_outside_dist {
+                                min_outside_dist = dist;
+                                outside_surface_y = joint_y;
+                            }
+                        }
+                    }
                 }
             }
+            let sample = if inside_water {
+                WaterProximitySample {
+                    distance: max_inside_clearance,
+                    inside_water: true,
+                    water_surface_y: inside_surface_y,
+                }
+            } else {
+                WaterProximitySample {
+                    distance: min_outside_dist,
+                    inside_water: false,
+                    water_surface_y: outside_surface_y,
+                }
+            };
             consider([x, y, z], sample);
         }
         best.map(|(_, sample)| sample)

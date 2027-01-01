@@ -10,12 +10,13 @@ use nara_shader_build::build::{
 };
 
 #[cfg(feature = "render")]
-const PBR_FEATURES: &[(&str, bool)] = &pbr_features(false);
+const PBR_FEATURES: &[(&str, bool)] = &pbr_features(false, false);
 
 #[cfg(feature = "render")]
-const fn pbr_features(water_hook: bool) -> [(&'static str, bool); 9] {
+const fn pbr_features(water_hook: bool, water_reactive: bool) -> [(&'static str, bool); 10] {
     [
         ("WATER_HOOK", water_hook),
+        ("WATER_REACTIVE", water_reactive),
         ("PBR_LIT", true),
         ("PBR_FULL", false),
         ("BINDLESS_MATERIALS", false),
@@ -55,8 +56,13 @@ const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("WATER_3D", "world3d::water")
     },
     BuiltinShader {
-        features: &pbr_features(true),
+        features: &pbr_features(true, false),
         ..BuiltinShader::stock("WATER_CUSTOM", "world3d::water")
+    },
+    BuiltinShader {
+        capabilities: BuiltinCapabilities::Empty,
+        features: &pbr_features(false, true),
+        ..BuiltinShader::stock("WATER_REACTIVE", "world3d::water")
     },
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,

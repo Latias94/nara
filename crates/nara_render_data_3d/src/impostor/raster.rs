@@ -3,12 +3,14 @@ use nara_asset::model::MeshTopology;
 use nara_core::Color;
 
 pub(super) fn validate(meshes: &[ImpostorSubMesh<'_>]) -> Result<(Vec3, f32), ImpostorBakeError> {
-    let mut low = Vec3::splat(f32::INFINITY);
+    let mut low = Vec3::splat(f32::INFINITY).as_dvec3();
     let mut high = -low;
     for m in meshes {
         let unit = |f: f32| (0.0..=1.0).contains(&f);
         if m.mesh.topology() != MeshTopology::TriangleList
             || !m.base_color.is_finite()
+            || m.base_color.min_element() < 0.0
+            || m.base_color.w > 1.0
             || !unit(m.metallic)
             || !unit(m.roughness)
             || match m.alpha_mode {
@@ -40,6 +42,7 @@ pub(super) fn validate(meshes: &[ImpostorSubMesh<'_>]) -> Result<(Vec3, f32), Im
             return Err(ImpostorBakeError::InvalidTexture);
         }
         for &p in m.mesh.positions() {
+            let p = p.as_dvec3();
             low = low.min(p);
             high = high.max(p);
         }
@@ -48,9 +51,11 @@ pub(super) fn validate(meshes: &[ImpostorSubMesh<'_>]) -> Result<(Vec3, f32), Im
     let radius = meshes
         .iter()
         .flat_map(|m| m.mesh.positions())
-        .map(|p| p.distance(center))
-        .fold(0.0, f32::max);
-    if !radius.is_finite() || radius <= 0.0 {
+        .map(|p| p.as_dvec3().distance(center))
+        .fold(0.0_f64, f64::max);
+    let center = center.as_vec3();
+    let radius = radius as f32;
+    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
         return Err(ImpostorBakeError::InvalidSource);
     }
     Ok((center, radius))
@@ -78,6 +83,7 @@ fn shade(
     [i, j, k]: [usize; 3],
     w: Vec3,
     face: Vec3,
+    front_facing: bool,
     depth: f32,
 ) -> Option<Pixel> {
     let attrs = m.mesh.attributes();
@@ -97,16 +103,20 @@ fn shade(
     {
         return None;
     }
+    // Match `pbr/fragment.wesl` (`facing_normal` & `tangent_frame`): flip vertex normal,
+    // geometric fallback, and tangent handedness on back faces of double-sided geometry.
+    let sign = if front_facing { 1.0 } else { -1.0 };
+    let face = face * sign;
     let mut n = attrs.normals.as_ref().map_or(face, |v| {
         (v[i] * w.x + v[j] * w.y + v[k] * w.z)
             .try_normalize()
-            .unwrap_or(face)
+            .map_or(face, |n| n * sign)
     });
     if let (Some(tex), Some(v)) = (m.normal_map, &attrs.tangents) {
         let tangent = v[i] * w.x + v[j] * w.y + v[k] * w.z;
         let t = tangent.truncate();
         if let Some(t) = (t - n * n.dot(t)).try_normalize() {
-            let b = n.cross(t) * tangent.w.signum();
+            let b = n.cross(t) * (tangent.w.signum() * sign);
             let mapped = sample(tex, uv).truncate() * 2.0 - 1.0;
             n = (t * mapped.x + b * mapped.y + n * mapped.z)
                 .try_normalize()
@@ -143,26 +153,34 @@ pub(super) fn draw(
     let g = m.config.gutter_px as usize;
     let mut pixels = vec![Pixel::default(); size * size];
     let mut winners = vec![(u32::MAX, usize::MAX); pixels.len()];
+    let center_f64 = m.center.as_dvec3();
+    let radius_f64 = f64::from(m.radius);
+    let right_f64 = basis.right.as_dvec3();
+    let up_f64 = basis.up.as_dvec3();
+    let view_f64 = basis.view.as_dvec3();
+    let inner = (size - 2 * g) as f64;
+    let half_sub = SUB as f64 * 0.5;
     let tris = meshes
         .iter()
         .flat_map(|src| src.mesh.draw_triangles().map(move |tri| (src, tri)));
     for (primitive, (src, tri)) in tris.enumerate() {
         let mut ids = tri.map(|i| i as usize);
-        let v = ids.map(|i| (src.mesh.positions()[i] - m.center) / m.radius);
-        let Some(face) = (v[1] - v[0]).cross(v[2] - v[0]).try_normalize() else {
+        let v = ids.map(|i| (src.mesh.positions()[i].as_dvec3() - center_f64) / radius_f64);
+        let Some(face) = (v[1] - v[0]).cross(v[2] - v[0]).as_vec3().try_normalize() else {
             continue;
         };
         let mut points = v.map(|p| {
-            [p.dot(basis.right), -p.dot(basis.up)].map(|x| {
-                ((size as f32 + x * (size - 2 * g) as f32) * (SUB as f32 * 0.5)).round() as i64
-            })
+            [p.dot(right_f64), -p.dot(up_f64)]
+                .map(|x| ((size as f64 + x * inner) * half_sub).round() as i64)
         });
-        let mut depths = v.map(|p| f64::from(0.5 - 0.5 * p.dot(basis.view)));
+        let mut depths = v.map(|p| 0.5 - 0.5 * p.dot(view_f64));
         let area = edge(points[0], points[1], points[2]);
         if area == 0 {
             continue;
         }
-        if area < 0 {
+        // In y-down screen space, negative signed area corresponds to front-facing CCW geometry.
+        let front_facing = area < 0;
+        if front_facing {
             points.swap(1, 2);
             depths.swap(1, 2);
             ids.swap(1, 2);
@@ -171,8 +189,14 @@ pub(super) fn draw(
         let edges = [(b, c), (c, a), (a, b)];
         let inclusive = edges.map(|(a, b)| top_left(a, b));
         let limits = |axis: usize| {
-            let [a, b, c] = points.map(|p| (p[axis] / SUB) as usize);
-            a.min(b).min(c).max(g)..=a.max(b).max(c).min(size - g - 1)
+            let [a, b, c] = points.map(|p| p[axis].div_euclid(SUB));
+            let lo = a.min(b).min(c).max(g as i64);
+            let hi = a.max(b).max(c).min((size - g - 1) as i64);
+            if lo > hi {
+                0..0
+            } else {
+                lo as usize..(hi as usize + 1)
+            }
         };
         for y in limits(1) {
             for x in limits(0) {
@@ -194,6 +218,7 @@ pub(super) fn draw(
                         ids,
                         Vec3::from_array(w.map(|f| f as f32)),
                         face,
+                        front_facing,
                         z as f32,
                     )
                 {

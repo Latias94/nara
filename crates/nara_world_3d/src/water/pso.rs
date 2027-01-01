@@ -29,7 +29,7 @@ impl WaterFeature3d {
         if !out.contains(&key) {
             out.push(key);
         }
-        // The mask replays stock geometry and lighting for both stock and custom colors.
+        // The mask replays persistent water geometry and sun glint; bit 1 encodes MSAA depth bias.
         let mask = EffectPsoRecipeKey3d {
             pass: EffectPsoPassKind::ReactiveMask,
             view: EffectPsoView3d {
@@ -37,7 +37,7 @@ impl WaterFeature3d {
                 depth_format: view.depth_format,
                 sample_count: 1,
             },
-            variant: u64::from(river),
+            variant: u64::from(river) | (u64::from(view.sample_count > 1) << 1),
             ..key
         };
         if !out.contains(&mask) {
@@ -98,10 +98,11 @@ impl WaterFeature3d {
         };
         let river = key.variant & 1 != 0;
         let reactive = key.pass == EffectPsoPassKind::ReactiveMask;
+        let msaa_depth_bias = reactive && (key.variant & 2 != 0);
         let mut hook = None;
         let target = match key.pass {
             EffectPsoPassKind::ReactiveMask
-                if key.variant <= 1
+                if key.variant <= 3
                     && key.view.sample_count == 1
                     && key.view.color_format == wgpu::TextureFormat::R8Unorm
                     && key.view.depth_format.is_some() =>
@@ -140,7 +141,9 @@ impl WaterFeature3d {
             if cache.device != *ctx.device {
                 self.reset_device_state();
             } else if match target {
-                Some(target) => cache.resident(target, river, reactive, hook.as_ref()),
+                Some(target) => {
+                    cache.resident(target, river, reactive, msaa_depth_bias, hook.as_ref())
+                }
                 None if key.variant == FOAM => live || cache.foam.is_some(),
                 None => cache
                     .ocean_compute
@@ -155,7 +158,14 @@ impl WaterFeature3d {
         }
         let device = ctx.device.into();
         // Compute prewarming also constructs the shared surface pipeline layout.
-        if gpu::admit_surface(device, target, river).is_err()
+        let admitted = if reactive {
+            target
+                .map(|target| gpu::admit_reactive(device, target, river))
+                .unwrap_or(Ok(()))
+        } else {
+            gpu::admit_surface(device, target, river)
+        };
+        if admitted.is_err()
             || target.is_none()
                 && (if key.variant == FOAM {
                     foam::admit(device)
@@ -174,7 +184,14 @@ impl WaterFeature3d {
         };
         match target {
             Some(_) => {
-                cache.pipeline(ctx.device, key.view, river, reactive, hook.as_ref());
+                cache.pipeline(
+                    ctx.device,
+                    key.view,
+                    river,
+                    reactive,
+                    msaa_depth_bias,
+                    hook.as_ref(),
+                );
             }
             None if key.variant == FOAM => {
                 cache.foam = Some(foam::FoamCompute::new(ctx.device, ctx.pipeline_cache))

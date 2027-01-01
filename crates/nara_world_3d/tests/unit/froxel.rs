@@ -294,6 +294,7 @@ fn world_recipes_require_active_media_and_match_linked_sources() {
         EffectPsoOwnerId("nara.world.water").shader_fingerprint(&[
             WATER_3D(),
             WATER_CUSTOM(),
+            WATER_REACTIVE(),
             FFT_OCEAN_3D()
         ])
     );

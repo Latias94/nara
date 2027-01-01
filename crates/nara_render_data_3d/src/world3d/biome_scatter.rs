@@ -234,6 +234,7 @@ struct Grid<'a> {
     size: f64,
     min: [i64; 2],
     width: usize,
+    height: usize,
     cells: Vec<Option<Candidate>>,
 }
 impl Grid<'_> {
@@ -255,8 +256,13 @@ impl Grid<'_> {
         if unit(0) >= f64::from(r.density) {
             return None;
         }
-        let x = (ix as f64 + unit(1)) * self.size;
-        let z = (iz as f64 + unit(2)) * self.size;
+        let cell_coord = |cell: i64, jitter: f64| {
+            let lo = cell as f64 * self.size;
+            let hi = ((cell + 1) as f64 * self.size).next_down();
+            ((cell as f64 + jitter) * self.size).clamp(lo, hi.max(lo))
+        };
+        let x = cell_coord(ix, unit(1));
+        let z = cell_coord(iz, unit(2));
         let s = terrain.sample_terrain([x, z])?;
         if !s.ground_y.is_finite()
             || !s.normal.is_finite()
@@ -316,9 +322,13 @@ impl Grid<'_> {
         }
         let [x, _, z] = candidate.placement.position;
         let [cx, cz] = [x, z].map(|v| (v / self.size).floor() as i64);
-        let h = (radius / self.size).ceil() as i64;
-        for iz in cz - h..=cz + h {
-            for ix in cx - h..=cx + h {
+        let h = (radius / self.size).ceil() as i64 + 1;
+        let x_lo = (cx - h).max(self.min[0]);
+        let x_hi = (cx + h).min(self.min[0] + self.width as i64 - 1);
+        let z_lo = (cz - h).max(self.min[1]);
+        let z_hi = (cz + h).min(self.min[1] + self.height as i64 - 1);
+        for iz in z_lo..=z_hi {
+            for ix in x_lo..=x_hi {
                 let i = (iz - self.min[1]) as usize * self.width + (ix - self.min[0]) as usize;
                 if let Some(other) = self.cells[i]
                     && other.rank(self.rule.priority) > candidate.rank(rule.priority)
@@ -369,7 +379,7 @@ impl BiomeScatter3d {
                 .filter(|r| r.priority <= rule.priority)
                 .map(|r| r.exclusion_radius(rule))
                 .fold(0.0, f64::max);
-            let halo = (radius / size).ceil();
+            let halo = (radius / size).ceil() + 2.0;
             let coords =
                 [rect.min_x, rect.min_z, rect.max_x, rect.max_z].map(|v| (v / size).floor());
             validation::require(
@@ -398,6 +408,7 @@ impl BiomeScatter3d {
                 size,
                 min: [x0 - h, z0 - h],
                 width: width as usize,
+                height: height as usize,
                 cells: Vec::with_capacity(count),
             };
             for iz in z0 - h..=z1 + h {

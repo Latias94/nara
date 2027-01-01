@@ -48,8 +48,9 @@ struct Foliage {
     phases: vec4f, // Rolling wind and gust phases, then NDC units per viewport pixel.
     colors: array<vec4f, 4>, // Root, tip, dry tip, and subsurface colors in linear RGB.
     previous_clip: mat4x4f,
+    previous_clip_to_view_depth: vec4f,
     previous_globals: GlobalShaderParams,
-    previous_wind: vec4f, // Local phases and translation into the previous wind tile.
+    previous_wind: vec4f, // Local phases and zeroed wind tile shift.
     jitter: vec4f, // Current and previous NDC jitter.
 }
 
@@ -476,13 +477,17 @@ struct VelocityVertex {
     clip_species(input.blade_side, input.height_fraction, input.packed_ground_species, input.packed_variation);
 }
 
-@fragment fn fs_velocity(input: VelocityVertex) -> @location(0) vec2f {
+@fragment fn fs_velocity(input: VelocityVertex) -> @location(0) vec4f {
     clip_species(input.shape.x, input.shape.y, input.species_variation.x, input.species_variation.y);
-    if input.previous.w <= 0.0 || input.previous.z > input.previous.w {
-        return vec2f(0.0);
+    // Match `pbr/motion_view.wesl`: orthographic clip W stays positive behind the camera,
+    // so test signed previous view depth when `cell_origin.z != 0u`, and `w <= 0` otherwise.
+    if (grass.cell_origin.z != 0u && dot(input.previous, grass.previous_clip_to_view_depth) <= 0.0)
+        || input.previous.w <= 0.0
+    {
+        return vec4f(0.0);
     }
     let delta = (input.current.xy / input.current.w - input.previous.xy / input.previous.w) * vec2f(0.5, -0.5);
-    return clamp(delta, vec2f(-65504.0), vec2f(65504.0));
+    return vec4f(clamp(delta, vec2f(-65504.0), vec2f(65504.0)), 0.0, 0.0);
 }
 
 fn clip_species(side: f32, height: f32, species: u32, variation: u32) {

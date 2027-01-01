@@ -161,6 +161,83 @@ pub fn decode_block_compressed_to_rgba8(
     Ok(pixels)
 }
 
+/// Decodes the alpha channel of a block-compressed mip at hardware UNORM16 precision.
+/// ASTC interpolates LDR alpha directly in UNORM16 (`0..=65535`), while BC/ETC2 decode to UNORM8
+/// (`a8 * 257`). Comparing `a16 >= u16::from(cutoff) * 257` matches the GPU alpha-test predicate.
+#[cfg(all(feature = "authoring", feature = "image-import", feature = "mip-bake"))]
+pub(super) fn decode_block_compressed_alpha_unorm16(
+    format: ImageFormat,
+    mip: ImageMip<'_>,
+) -> Result<Vec<u16>, Error> {
+    let ImageMip { extent, bytes } = mip;
+    validate_mip(extent, format, bytes)?;
+    let is_astc = matches!(
+        format,
+        ImageFormat::Astc4x4Unorm
+            | ImageFormat::Astc4x4UnormSrgb
+            | ImageFormat::Astc6x6Unorm
+            | ImageFormat::Astc6x6UnormSrgb
+            | ImageFormat::Astc8x8Unorm
+            | ImageFormat::Astc8x8UnormSrgb
+    );
+    if !is_astc {
+        let decoded = decode_block_compressed_to_rgba8(format, mip)?;
+        let count = extent.pixel_count() as usize;
+        let mut alpha = Vec::new();
+        alpha
+            .try_reserve_exact(count)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: count.saturating_mul(std::mem::size_of::<u16>()),
+            })?;
+        alpha.extend(
+            decoded
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u16::from(p[3]) * 257),
+        );
+        return Ok(alpha);
+    }
+    let color = format
+        .mobile_color_space()
+        .ok_or(Error::UnsupportedBlockCodec { format })?;
+    let invalid = Error::InvalidBlock { format };
+    let count = extent.pixel_count() as usize;
+    let mut alpha = Vec::new();
+    alpha
+        .try_reserve_exact(count)
+        .map_err(|_| Error::AllocationFailed {
+            bytes: count.saturating_mul(std::mem::size_of::<u16>()),
+        })?;
+    alpha.resize(count, 0);
+    let (width, height, side) = (
+        extent.width as usize,
+        extent.height as usize,
+        format.block_width() as usize,
+    );
+    let columns = width.div_ceil(side);
+    let mut tile = [0u16; 64];
+    for (i, block) in bytes
+        .chunks_exact(format.bytes_per_block() as usize)
+        .enumerate()
+    {
+        astc::decode_alpha_unorm16(
+            u128::from_le_bytes(block.try_into().map_err(|_| invalid)?),
+            side,
+            color == ImageColorSpace::Srgb,
+            &mut tile,
+        )
+        .ok_or(invalid)?;
+        let (x, y) = (i % columns * side, i / columns * side);
+        let len = side.min(width - x);
+        for row in 0..side.min(height - y) {
+            let start = (y + row) * width + x;
+            alpha[start..start + len].copy_from_slice(&tile[row * side..][..len]);
+        }
+    }
+    Ok(alpha)
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/mobile.rs"]
 mod tests;

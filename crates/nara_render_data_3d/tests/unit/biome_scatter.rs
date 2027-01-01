@@ -267,3 +267,222 @@ fn terrain_adapter_uses_the_source_triangle_normal_height_and_splat() {
     recipe.species.push(recipe.species[0].clone());
     assert!(solve(&recipe).is_err());
 }
+
+#[test]
+fn hydrology_proximity_ranks_inside_over_outside_and_handles_sharp_river_bends() {
+    let mut water = HydrologyField3d::default();
+    let ocean = HydrologyWaterBody3d {
+        water: Water3d {
+            infinite_ocean: true,
+            ..Default::default()
+        },
+        world_from_local: Affine3A::IDENTITY,
+        origin_offset: [0.0; 3],
+        seconds: 0.0,
+        wind: None,
+    };
+    let pond = HydrologyWaterBody3d {
+        water: Water3d {
+            size: Vec2::splat(10.0),
+            infinite_ocean: false,
+            ..Default::default()
+        },
+        world_from_local: Affine3A::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+        origin_offset: [0.0; 3],
+        seconds: 0.0,
+        wind: None,
+    };
+    water.rebuild([], [ocean, pond], EnvironmentFrame3d::default());
+    // Inside ocean only: must report inside_water=true (ocean) instead of closer dry pond edge.
+    let offshore = water.distance_to_water_xz([50.0, 0.0]).unwrap();
+    assert!(offshore.inside_water);
+    assert_eq!(offshore.water_surface_y, 0.0);
+    assert!(offshore.distance.is_infinite());
+    // Inside both pond and ocean: higher water surface (pond y=5) wins.
+    let in_pond = water.distance_to_water_xz([0.0, 0.0]).unwrap();
+    assert!(in_pond.inside_water);
+    assert_eq!(in_pond.water_surface_y, 5.0);
+    assert_eq!(in_pond.distance, 5.0);
+
+    // 90-degree bend and 180-degree hairpin must keep distance consistent with inside_water.
+    use crate::RiverControlPoint3d;
+    let bend = River3d {
+        points: vec![
+            RiverControlPoint3d {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                half_width: 2.0,
+                ..Default::default()
+            },
+            RiverControlPoint3d {
+                position: Vec3::new(0.0, 1.0, 10.0),
+                half_width: 2.0,
+                ..Default::default()
+            },
+            RiverControlPoint3d {
+                position: Vec3::new(10.0, 1.0, 10.0),
+                half_width: 2.0,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    water.rebuild([&bend], [], EnvironmentFrame3d::default());
+    let outer_corner = water.distance_to_water_xz([-1.5, 11.5]).unwrap();
+    assert!(!outer_corner.inside_water);
+    assert!((outer_corner.distance - (1.5_f64.hypot(1.5) - 2.0)).abs() < 1e-6);
+    let inside_bend = water.distance_to_water_xz([-1.0, 11.0]).unwrap();
+    assert!(inside_bend.inside_water);
+    assert!((inside_bend.distance - (2.0 - 1.0_f64.hypot(1.0))).abs() < 1e-6);
+
+    let hairpin = River3d {
+        points: vec![
+            RiverControlPoint3d {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                half_width: 2.0,
+                ..Default::default()
+            },
+            RiverControlPoint3d {
+                position: Vec3::new(0.0, 1.0, 10.0),
+                half_width: 2.0,
+                ..Default::default()
+            },
+            RiverControlPoint3d {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                half_width: 2.0,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    water.rebuild([&hairpin], [], EnvironmentFrame3d::default());
+    let tip_out = water.distance_to_water_xz([0.0, 13.0]).unwrap();
+    assert!(!tip_out.inside_water && (tip_out.distance - 1.0).abs() < 1e-6);
+    let tip_in = water.distance_to_water_xz([0.0, 11.0]).unwrap();
+    assert!(tip_in.inside_water && (tip_in.distance - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn biome_scatter_extreme_coords_and_decimal_cell_size_stay_chunk_invariant() {
+    struct FlatTerrain;
+    impl BiomeTerrainSampler3d for FlatTerrain {
+        fn sample_terrain(&self, _point_xz: [f64; 2]) -> Option<BiomeTerrainSample3d> {
+            Some(BiomeTerrainSample3d {
+                ground_y: 0.0,
+                normal: Vec3::Y,
+                splat: Vec4::ONE,
+            })
+        }
+    }
+    let water = HydrologyField3d::default();
+    let recipe = BiomeScatter3d {
+        seed: 99,
+        species: vec![BiomeSpeciesRule3d {
+            species_id: "grass".into(),
+            cell_size: 0.1,
+            min_spacing: 0.25,
+            density: 1.0,
+            ..Default::default()
+        }],
+    };
+    let full = recipe
+        .solve(rect(0.0, 0.0, 1.0), &FlatTerrain, &water)
+        .unwrap();
+    let mut split = recipe
+        .solve(rect(0.0, 0.0, 0.5), &FlatTerrain, &water)
+        .unwrap();
+    split.extend(
+        recipe
+            .solve(rect(0.5, 0.0, 0.5), &FlatTerrain, &water)
+            .unwrap(),
+    );
+    split.extend(
+        recipe
+            .solve(rect(0.0, 0.5, 0.5), &FlatTerrain, &water)
+            .unwrap(),
+    );
+    split.extend(
+        recipe
+            .solve(rect(0.5, 0.5, 0.5), &FlatTerrain, &water)
+            .unwrap(),
+    );
+    let mut full_sorted = full;
+    full_sorted.sort_by_key(|p| (p.species_hash, p.cell_ix, p.cell_iz));
+    split.sort_by_key(|p| (p.species_hash, p.cell_ix, p.cell_iz));
+    assert_eq!(full_sorted, split);
+
+    // Extreme coordinate offset near 2^40 must never spill out of its cell or lose invariance.
+    let base = f64::from(1u32 << 20) * f64::from(1u32 << 20);
+    let far = BiomeScatter3d {
+        seed: 7,
+        species: vec![BiomeSpeciesRule3d {
+            species_id: "rock".into(),
+            cell_size: 1.0,
+            min_spacing: 1.5,
+            density: 1.0,
+            ..Default::default()
+        }],
+    };
+    let whole = far
+        .solve(rect(base, base, 8.0), &FlatTerrain, &water)
+        .unwrap();
+    let mut halves = far
+        .solve(
+            WorldRectXz3d {
+                min_x: base,
+                min_z: base,
+                max_x: base + 4.0,
+                max_z: base + 8.0,
+            },
+            &FlatTerrain,
+            &water,
+        )
+        .unwrap();
+    halves.extend(
+        far.solve(
+            WorldRectXz3d {
+                min_x: base + 4.0,
+                min_z: base,
+                max_x: base + 8.0,
+                max_z: base + 8.0,
+            },
+            &FlatTerrain,
+            &water,
+        )
+        .unwrap(),
+    );
+    let mut whole_sorted = whole;
+    whole_sorted.sort_by_key(|p| (p.species_hash, p.cell_ix, p.cell_iz));
+    halves.sort_by_key(|p| (p.species_hash, p.cell_ix, p.cell_iz));
+    assert_eq!(whole_sorted, halves);
+}
+
+#[test]
+fn omitted_v1_schema_fields_decode_with_defaults() {
+    use nara_reflect::{ComponentValue, ComponentValueRef, Schema};
+    let mut terrain_val = TerrainSettings3d::default().encode().unwrap();
+    if let ComponentValue::Map(ref mut entries) = terrain_val {
+        for added in [
+            "is_vista",
+            "cast_shadows",
+            "vista_cutout_rect",
+            "far_shadow_steps",
+            "triplanar_slope_start",
+            "triplanar_slope_end",
+        ] {
+            entries.remove(added);
+        }
+    }
+    let terrain =
+        TerrainSettings3d::decode(ComponentValueRef::from(&terrain_val), "settings").unwrap();
+    assert_eq!(terrain, TerrainSettings3d::default());
+
+    let mut fog_val = VolumetricFog3d::default().encode_component().unwrap();
+    if let ComponentValue::Map(ref mut entries) = fog_val {
+        entries.remove("aerial_perspective");
+    }
+    let fog = VolumetricFog3d::decode_component(ComponentValueRef::from(&fog_val)).unwrap();
+    assert_eq!(
+        fog.aerial_perspective,
+        AerialPerspectiveSettings3d::default()
+    );
+}

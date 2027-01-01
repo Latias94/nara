@@ -89,10 +89,15 @@ pub(super) fn encode_astc_4x4_block(rgba_4x4: &[u8; 64], srgb: bool) -> [u8; 16]
         quantized.swap(0, 1);
     }
     let codes = quantized.map(|color| color.map(|(code, _)| code));
-    let [lo, hi] = quantized.map(|color| {
-        color.map(|(_, v)| {
-            let v = u32::from(v);
-            if srgb { v * 256 + 128 } else { v * 257 }
+    let [lo, hi]: [[u32; 4]; 2] = quantized.map(|color| {
+        std::array::from_fn(|channel| {
+            let v = u32::from(color[channel].1);
+            // Match Khronos ASTC §C.2.19: sRGB expansion applies to RGB channels only.
+            if srgb && channel < 3 {
+                v * 256 + 128
+            } else {
+                v * 257
+            }
         })
     });
     // Mode 0x242 has 16 four-bit weights, leaving 47 bits for eight endpoints.

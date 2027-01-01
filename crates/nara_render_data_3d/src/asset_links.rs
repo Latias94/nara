@@ -237,5 +237,28 @@ mod tests {
             links(&particles),
             [("mesh", a, Mesh), ("atlas_texture", c, Image)]
         );
+        let scatter = crate::BiomeScatter3d {
+            seed: 1,
+            species: vec![crate::BiomeSpeciesRule3d {
+                mesh: Some(a),
+                lod1: Some(b),
+                lod2: Some(c),
+                material: Some(a),
+                impostor: Some(b),
+                impostor_material: Some(c),
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            links(&scatter),
+            [
+                ("species.mesh", a, Mesh),
+                ("species.lod1", b, Mesh),
+                ("species.lod2", c, Mesh),
+                ("species.material", a, NpakEntryKind::Material3d),
+                ("species.impostor", b, Mesh),
+                ("species.impostor_material", c, NpakEntryKind::Material3d),
+            ]
+        );
     }
 }

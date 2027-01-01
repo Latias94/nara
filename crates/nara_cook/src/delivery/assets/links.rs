@@ -145,10 +145,12 @@ impl ProductLinks {
     pub(super) fn require_mask(&mut self, image: AssetProductRef, alpha: f32, cutoff: f32) {
         let constraints = self.textures.entry(image.source_id()).or_default();
         constraints.masks.insert(image);
-        if image.is_primary()
-            && let Some(code) = (0..=u8::MAX).find(|&a| f32::from(a) / 255.0 * alpha >= cutoff)
-        {
-            constraints.alpha_cutoffs.insert(code);
+        if image.is_primary() {
+            if let Some(code) = (0..=u8::MAX).find(|&a| f32::from(a) / 255.0 * alpha >= cutoff) {
+                constraints.alpha_cutoffs.insert(code);
+            } else {
+                constraints.unpassable_mask = true;
+            }
         }
     }
 

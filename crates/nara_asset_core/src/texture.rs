@@ -21,6 +21,12 @@ pub struct TextureConstraints {
     pub masks: BTreeSet<AssetProductRef>,
     /// Passing alpha codes for an external primary raster used as a mask.
     pub alpha_cutoffs: BTreeSet<u8>,
+    /// True if at least one primary mask consumer cannot pass at any 8-bit alpha value.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub unpassable_mask: bool,
 }
 
 impl TextureConstraints {
@@ -32,6 +38,9 @@ impl TextureConstraints {
     /// Distinct thresholds cannot share a single coverage adjustment. In that
     /// case retain the unscaled, lossless RGBA8 mip chain.
     pub fn alpha_cutoff(&self) -> Option<u8> {
+        if self.unpassable_mask {
+            return None;
+        }
         self.alpha_cutoffs
             .first()
             .copied()

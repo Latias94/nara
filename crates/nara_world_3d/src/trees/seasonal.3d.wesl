@@ -1,5 +1,6 @@
-fn tree_direction(v: vec3f) -> vec3f {
-    return v * inverseSqrt(max(dot(v, v), 1.0e-8));
+fn tree_direction(v: vec3f, fallback: vec3f) -> vec3f {
+    let len2 = dot(v, v);
+    return select(fallback, v * inverseSqrt(len2), len2 > 1.0e-12);
 }
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
@@ -12,7 +13,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
         let z = input.world_from_local_z;
         let cofactors = mat3x3f(cross(y, z), cross(z, x), cross(x, y));
         let orientation = select(1.0, -1.0, dot(x, cofactors[0]) < 0.0);
-        world_normal = tree_direction(cofactors * input.aux_normal_thickness.xyz * orientation);
+        world_normal = tree_direction(cofactors * input.aux_normal_thickness.xyz * orientation, input.world_normal);
     }
     let wind = input.wind_direction_speed;
     let custom = input.instance_custom;
@@ -33,7 +34,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let sway = clamp(custom.y, 0.0, 1.5) * response
         * (0.25 + (0.5 + 0.25 * wind.w) * sin(phase));
     let direction = wind.xy + field.zw * (0.35 * turbulence);
-    let along = tree_direction(vec3f(direction.x, 0.0, direction.y));
+    let along = tree_direction(vec3f(direction.x, 0.0, direction.y), vec3f(1.0, 0.0, 0.0));
 
     let weights = input.aux_motion_accumulation;
     let flutter_phase = weights.z * 6.283185307 + input.time_seconds * (10.0 + 12.0 * turbulence) + base_phase * 1.73
@@ -48,9 +49,14 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let dh = select(0.0, 1.0 / height, y > 0.0 && y < height);
     let slope = along * (2.0 * sway * h * dh)
         + lateral * (ripple * dh + 1.6 * h * flutter * cos(flutter_phase));
-    let normal = tree_direction(world_normal
-        - vec3f(0.0, dot(slope, world_normal) / (1.0 + slope.y), 0.0));
-    let tangent = tree_direction(input.world_tangent.xyz + slope * input.world_tangent.y);
+    let normal = tree_direction(
+        world_normal - vec3f(0.0, dot(slope, world_normal) / (1.0 + slope.y), 0.0),
+        world_normal,
+    );
+    let tangent = tree_direction(
+        input.world_tangent.xyz + slope * input.world_tangent.y,
+        input.world_tangent.xyz,
+    );
     return VertexDisplacement(offset, normal,
         vec4f(tangent, input.world_tangent.w));
 }
