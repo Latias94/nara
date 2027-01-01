@@ -79,12 +79,19 @@ impl Field2d {
         };
         #[cfg(not(target_family = "wasm"))]
         if threads > 1 && height > 1 {
-            let rows = (height as usize).div_ceil(threads.min(64));
+            let workers = threads.min(64).min(height as usize);
             std::thread::scope(|scope| -> Result<(), Error> {
-                for (i, stripe) in field.values.chunks_mut(rows * width as usize).enumerate() {
+                let mut remaining = field.values.as_mut_slice();
+                let mut start = 0;
+                for i in 1..workers {
+                    let end = i * height as usize / workers;
+                    let (stripe, rest) = remaining.split_at_mut((end - start) * width as usize);
                     std::thread::Builder::new()
-                        .spawn_scoped(scope, move || evaluate(i * rows, stripe))?;
+                        .spawn_scoped(scope, move || evaluate(start, stripe))?;
+                    remaining = rest;
+                    start = end;
                 }
+                evaluate(start, remaining);
                 Ok(())
             })?;
             return Ok(field);
@@ -197,6 +204,7 @@ impl Field2d {
 
     /// Stretches the extrema to [0, 1]. Constant fields become zero.
     pub fn normalize(&self) -> Result<Self, Error> {
+        self.validate_finite()?;
         let lo = self.values.iter().copied().fold(f32::INFINITY, f32::min);
         let hi = self
             .values
@@ -217,6 +225,7 @@ impl Field2d {
         strength: f32,
         wrap: WrapMode,
     ) -> Result<Self, Error> {
+        self.validate_finite()?;
         self.domain.check_size(dx.domain)?;
         self.domain.check_size(dy.domain)?;
         if !strength.is_finite() {
@@ -245,6 +254,7 @@ impl Field2d {
     /// Two sliding passes. Whole repeated tiles and clamped tails cost O(1)
     /// per line after summing at most one tile, even for very large radii.
     pub fn box_blur(&self, radius: u32, wrap: WrapMode) -> Result<Self, Error> {
+        self.validate_finite()?;
         if radius > MAX_TEXTURE_GEN_DIM {
             return Err(Error::InvalidParameter("blur radius"));
         }
@@ -304,6 +314,7 @@ impl Field2d {
         sigma: f32,
         wrap: WrapMode,
     ) -> Result<Self, Error> {
+        self.validate_finite()?;
         if !sigma.is_finite() || sigma <= 0. {
             return Err(Error::InvalidParameter("gaussian sigma"));
         }
@@ -337,6 +348,7 @@ impl Field2d {
 
     /// Returns horizontal and vertical derivatives per pixel, positive right and down.
     pub fn sobel_gradient(&self, wrap: WrapMode) -> Result<(Self, Self), Error> {
+        self.validate_finite()?;
         let component = |dx: i32, dy: i32| {
             self.generate(|i| {
                 let (x, y) = (
@@ -473,4 +485,46 @@ fn remap_preserves_small_interior_values_across_extreme_ranges() {
         assert_eq!(field.remap(lo, hi, start, end).unwrap().values(), expected);
         assert_eq!(field.remap(hi, lo, end, start).unwrap().values(), expected);
     }
+}
+
+#[test]
+fn filters_reject_nonfinite_samples_before_processing() {
+    let zero = Field2d::new(5, 3, 0.).unwrap();
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut field = Field2d::new(5, 3, 1.).unwrap();
+        field.values_mut()[7] = value;
+        for wrap in [WrapMode::Clamp, WrapMode::Repeat] {
+            for result in [
+                field.normalize(),
+                field.box_blur(0, wrap),
+                field.box_blur(1, wrap),
+                field.gaussian_blur_separable(1, 1., wrap),
+                field.sobel_gradient(wrap).map(|g| g.0),
+                field.domain_warp(&zero, &zero, 1., wrap),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::InvalidParameter("non-finite field value"))
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn caller_evaluates_one_stripe() {
+    let caller = std::thread::current().id();
+    let workers = std::sync::Mutex::new(std::collections::HashSet::new());
+    let field = Field2d::from_fn_threads(4, 5, 4, |_, _| {
+        workers.lock().unwrap().insert(std::thread::current().id());
+        if std::thread::current().id() == caller {
+            1.
+        } else {
+            0.
+        }
+    })
+    .unwrap();
+    assert_eq!(workers.into_inner().unwrap().len(), 4);
+    assert_eq!(field.values().iter().sum::<f32>(), 8.);
 }

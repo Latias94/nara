@@ -1169,3 +1169,112 @@ fn grid_bridge_reconciles_only_open_edges_and_retires_fully_blocked_residents() 
         }
     }
 }
+
+#[test]
+fn abort_after_losing_host_grids_allows_the_next_activation() {
+    use SceneChunkLifecyclePhase::*;
+    let mut app = bridge_app();
+    let old = visit(0, 1);
+    let next = visit(0, 2);
+    let coord = NavTileCoord::new(0, 0);
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PartitionNav3dProvider>()
+        .set_builder(move |_, _| Ok(vec![(coord, flat_nav_tile(Default::default(), coord))]));
+    assert!(
+        world
+            .resource_mut::<SceneActivationGate>()
+            .prepare_publish(old)
+    );
+    emit(&mut app, old, PrePublish);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource::<SceneActivationGate>()
+            .is_publish_acked(old)
+    );
+    world.remove_resource::<PartitionedGridNav2d>();
+    world.insert_resource(TiledNavMesh3d::default());
+    world
+        .resource_mut::<SceneActivationGate>()
+        .cancel_publish(old);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world
+            .resource::<PartitionNav2dBridgeState>()
+            .released_on_abort(),
+        1
+    );
+    assert_eq!(
+        world
+            .resource::<PartitionNav3dBridgeState>()
+            .released_on_abort(),
+        1
+    );
+    world.insert_resource(PartitionedGridNav2d::new(2, 2, 1., Vec2::ZERO).unwrap());
+    emit(&mut app, next, PrePublish);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let owner = Some((next.instance, next.generation));
+    assert_eq!(
+        app.world()
+            .resource::<PartitionNav2dBridgeState>()
+            .owner_of_region(next.region),
+        owner
+    );
+    assert_eq!(
+        app.world()
+            .resource::<PartitionNav3dBridgeState>()
+            .owner_of_region(next.region),
+        owner
+    );
+}
+
+#[test]
+fn failed_validation_keeps_one_shot_products_for_retry() {
+    let mut app = bridge_app();
+    let k = visit(0, 1);
+    let coord = NavTileCoord::new(0, 0);
+    let world = app.world_mut().unwrap();
+    let mut provider = world.resource_mut::<PartitionNav2dProvider>();
+    provider.set_auto_mount_open_chunks(false);
+    provider.register_chunk(
+        k.region,
+        nara_nav::GridNav2d::new(3, 3, 1., Vec2::ZERO).unwrap(),
+    );
+    world
+        .resource_mut::<PartitionNav3dProvider>()
+        .register_tiles(
+            k.region,
+            vec![(coord, flat_nav_tile(Default::default(), coord))],
+        );
+    world.insert_resource(
+        TiledNavMesh3d::new(NavTileConfig {
+            tile_size: 4.,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    emit(&mut app, k, SceneChunkLifecyclePhase::PrePublish);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world
+            .resource::<PartitionedGridNav2d>()
+            .resident_chunk_count(),
+        0
+    );
+    assert_eq!(world.resource::<TiledNavMesh3d>().tile_count(), 0);
+    world.insert_resource(PartitionedGridNav2d::new(3, 3, 1., Vec2::ZERO).unwrap());
+    world.insert_resource(TiledNavMesh3d::default());
+    emit(&mut app, k, SceneChunkLifecyclePhase::PrePublish);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<PartitionedGridNav2d>()
+            .resident_chunk_count(),
+        1
+    );
+    assert_eq!(app.world().resource::<TiledNavMesh3d>().tile_count(), 1);
+}

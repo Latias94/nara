@@ -33,6 +33,42 @@ fn tile_in(NavTileBounds { min, max }: NavTileBounds, height: f32) -> NavMeshTil
 }
 
 #[test]
+fn variant_switch_reprojects_live_links_onto_the_selected_triangles() {
+    use hodox::identity::TileVariantId;
+    let mut grid = TiledNavMesh3d::default();
+    let remote = NavTileCoord::new(2, 0);
+    let base = tile(WEST, 0.);
+    let variant = NavMesh3dAsset::new(base.mesh().vertices().to_vec(), vec![[0, 2, 3]]).unwrap();
+    grid.insert_tile(WEST, base.with_variant(TileVariantId(1), variant).unwrap())
+        .unwrap();
+    grid.insert_tile(remote, tile(remote, 0.)).unwrap();
+    let start = Vec3::new(2., 0., 6.);
+    let end = Vec3::new(35., 0., 6.);
+    let id = grid
+        .add_off_mesh_link(
+            crate::OffMeshLink3d {
+                start,
+                end,
+                bidirectional: true,
+                cost_multiplier: 1.,
+                area: crate::NavAreaId(0),
+                tag: 7,
+            },
+            0.,
+        )
+        .unwrap();
+    for (variant, face) in [(0, 1), (1, 0), (0, 1)] {
+        grid.set_tile_variant(WEST, TileVariantId(variant)).unwrap();
+        let anchor = grid.links.entries[&id].anchors[0];
+        assert_eq!(anchor.face.triangle, face);
+        assert!(grid.walkable(anchor.face, grid.filter()));
+        let path = grid.find_path(start, end, 0.).unwrap();
+        assert_eq!(path.links()[0].id, id);
+        assert!(grid.is_path_current(&path));
+    }
+}
+
+#[test]
 fn variant_switch_rejects_stale_corridors_and_invalid_ids_atomically() {
     use hodox::identity::TileVariantId;
     let mut grid = TiledNavMesh3d::default();

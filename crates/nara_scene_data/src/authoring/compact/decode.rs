@@ -24,6 +24,7 @@ pub(super) fn decode(
     let options = Options::default().with_default_extension(Extensions::IMPLICIT_SOME);
     let mut deserializer = Deserializer::from_str_with_options(raw.as_ron(), &options)?;
     let value = Decode {
+        budget: &mut ComponentValueDecodeBudget::default(),
         node,
         assets,
         depth,
@@ -36,28 +37,29 @@ pub(super) fn decode(
     Ok(value)
 }
 
-#[derive(Clone, Copy)]
-struct Decode<'a> {
+struct Decode<'a, 'b> {
+    budget: &'b mut ComponentValueDecodeBudget,
     node: Node<'a>,
     assets: &'a Assets,
     depth: Option<usize>,
 }
 
-impl<'a> Decode<'a> {
+impl<'a> Decode<'a, '_> {
     fn at(self, node: Node<'a>) -> Self {
         Self { node, ..self }
     }
 
-    fn child(self, node: Node<'a>) -> Self {
-        Self {
+    fn child(&mut self, node: Node<'a>) -> Decode<'a, '_> {
+        Decode {
+            assets: self.assets,
+            budget: self.budget,
             node,
             depth: Some(self.depth.map_or(0, |depth| depth + 1)),
-            ..self
         }
     }
 }
 
-impl<'de> DeserializeSeed<'de> for Decode<'_> {
+impl<'de> DeserializeSeed<'de> for Decode<'_, '_> {
     type Value = ComponentValue;
 
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -65,6 +67,26 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
         use ComponentValueShape as Shape;
+        let depth = self.depth.unwrap_or_default();
+        self.budget.check_depth(depth)?;
+        // Layout aliases, optional wrappers, string/ref leaves, and dynamic visitors
+        // account for their own nodes and payload bytes.
+        if !matches!(
+            self.node,
+            Node::Layout(Layout::Leaf(_))
+                | Node::Shape(
+                    Shape::DynamicMap { .. }
+                        | Shape::Scalar { .. }
+                        | Shape::Optional { .. }
+                        | Shape::EntityRef
+                        | Shape::StableAssetRef { .. }
+                        | Shape::AssetRef { .. }
+                        | Shape::AssetProductRef { .. }
+                )
+                | Node::Dynamic
+        ) {
+            self.budget.begin_node(depth, 8)?;
+        }
         match self.node {
             Node::Layout(Layout::Leaf(field)) => self
                 .at(Node::Shape(field.shape()))
@@ -90,9 +112,8 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
                 u64::deserialize(deserializer).map(ComponentValue::U64)
             }
             Node::Shape(Shape::DynamicMap { .. }) | Node::Dynamic => {
-                let mut budget = ComponentValueDecodeBudget::default();
                 let dynamic = DynamicValue {
-                    budget: &mut budget,
+                    budget: self.budget,
                     depth: self.depth.unwrap_or_default(),
                 };
                 match self.node {
@@ -104,26 +125,43 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
                 }
             }
             Node::Shape(Shape::Optional { .. }) => deserializer.deserialize_option(self),
-            Node::Shape(Shape::EntityRef) => String::deserialize(deserializer)?
-                .parse()
-                .map(ComponentValue::EntityReference)
-                .map_err(D::Error::custom),
+            Node::Shape(Shape::EntityRef) => LeafTextSeed {
+                budget: self.budget,
+                depth,
+            }
+            .deserialize(deserializer)?
+            .parse()
+            .map(ComponentValue::EntityReference)
+            .map_err(D::Error::custom),
             Node::Shape(Shape::StableAssetRef { .. }) => {
-                let reference = String::deserialize(deserializer)?;
+                let reference = LeafTextSeed {
+                    budget: self.budget,
+                    depth,
+                }
+                .deserialize(deserializer)?;
                 decode_asset(&reference, self.assets)
                     .map(ComponentValue::AssetReference)
                     .map_err(D::Error::custom)
             }
             Node::Shape(Shape::AssetRef { .. } | Shape::AssetProductRef { .. }) => {
-                let reference = String::deserialize(deserializer)?;
+                let reference = LeafTextSeed {
+                    budget: self.budget,
+                    depth,
+                }
+                .deserialize(deserializer)?;
                 decode_asset_locator(&reference, self.assets).map_err(D::Error::custom)
             }
             Node::Shape(Shape::Scalar {
                 numeric_domain: Some(ComponentNumericDomain::F32),
                 ..
-            }) => ComponentValue::f64(f32::deserialize(deserializer)?.into())
-                .map_err(D::Error::custom),
-            Node::Shape(Shape::Scalar { kind, .. }) => decode_scalar(*kind, deserializer),
+            }) => {
+                self.budget.begin_node(depth, 8)?;
+                ComponentValue::f64(f32::deserialize(deserializer)?.into())
+                    .map_err(D::Error::custom)
+            }
+            Node::Shape(Shape::Scalar { kind, .. }) => {
+                decode_scalar(*kind, deserializer, self.budget, depth)
+            }
             Node::Shape(Shape::Opaque { kind }) => {
                 Err(D::Error::custom(CompactValueError::OpaqueShape(*kind)))
             }
@@ -131,7 +169,7 @@ impl<'de> DeserializeSeed<'de> for Decode<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for Decode<'_> {
+impl<'de> Visitor<'de> for Decode<'_, '_> {
     type Value = ComponentValue;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -139,6 +177,7 @@ impl<'de> Visitor<'de> for Decode<'_> {
     }
 
     fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+        self.budget.begin_node(self.depth.unwrap_or_default(), 8)?;
         Ok(ComponentValue::Null)
     }
 
@@ -156,9 +195,10 @@ impl<'de> Visitor<'de> for Decode<'_> {
         }
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        self.budget.check_children(map.size_hint())?;
         let mut fields = BTreeMap::new();
-        while let Some(name) = map.next_key::<String>()? {
+        while let Some(name) = map.next_key_seed(self.budget.key_seed())? {
             let Some(node) = self.node.field(&name) else {
                 return Err(A::Error::custom(format_args!("undeclared field {name:?}")));
             };
@@ -177,7 +217,8 @@ impl<'de> Visitor<'de> for Decode<'_> {
         Ok(ComponentValue::Map(fields))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self::Value, A::Error> {
+        self.budget.check_children(seq.size_hint())?;
         if let Node::Shape(ComponentValueShape::Record { members }) = self.node
             && let Some(names) = math_members(members)
         {
@@ -295,20 +336,151 @@ impl<'de> Visitor<'de> for DynamicValue<'_> {
 fn decode_scalar<'de, D: serde::Deserializer<'de>>(
     kind: ComponentValueKind,
     deserializer: D,
+    budget: &mut ComponentValueDecodeBudget,
+    depth: usize,
 ) -> Result<ComponentValue, D::Error> {
     use ComponentValueKind as Kind;
+    if !matches!(
+        kind,
+        Kind::String
+            | Kind::PackedU16
+            | Kind::PackedU32
+            | Kind::PackedI32
+            | Kind::PackedF32
+            | Kind::Bytes
+    ) {
+        budget.begin_node(depth, 8)?;
+    }
     match kind {
         Kind::Null => <()>::deserialize(deserializer).map(|()| ComponentValue::Null),
         Kind::Bool => bool::deserialize(deserializer).map(ComponentValue::Bool),
         Kind::I64 => i64::deserialize(deserializer).map(ComponentValue::I64),
         Kind::U64 => u64::deserialize(deserializer).map(ComponentValue::U64),
         Kind::F64 => ComponentValue::f64(f64::deserialize(deserializer)?).map_err(D::Error::custom),
-        Kind::String => String::deserialize(deserializer).map(ComponentValue::String),
-        Kind::PackedU16 => Vec::<u16>::deserialize(deserializer).map(ComponentValue::PackedU16),
-        Kind::PackedU32 => Vec::<u32>::deserialize(deserializer).map(ComponentValue::PackedU32),
-        Kind::PackedI32 => Vec::<i32>::deserialize(deserializer).map(ComponentValue::PackedI32),
-        Kind::PackedF32 => Vec::<f32>::deserialize(deserializer).map(ComponentValue::PackedF32),
-        Kind::Bytes => Vec::<u8>::deserialize(deserializer).map(ComponentValue::Bytes),
+        Kind::String => LeafTextSeed { budget, depth }
+            .deserialize(deserializer)
+            .map(ComponentValue::String),
+        Kind::PackedU16 => packed(deserializer, budget, depth).map(ComponentValue::PackedU16),
+        Kind::PackedU32 => packed(deserializer, budget, depth).map(ComponentValue::PackedU32),
+        Kind::PackedI32 => packed(deserializer, budget, depth).map(ComponentValue::PackedI32),
+        Kind::PackedF32 => packed(deserializer, budget, depth).map(ComponentValue::PackedF32),
+        Kind::Bytes => packed(deserializer, budget, depth).map(ComponentValue::Bytes),
         _ => Err(D::Error::custom(CompactValueError::OpaqueShape(kind))),
     }
+}
+
+/// Decodes a leaf string or reference while charging exactly one node plus its UTF-8
+/// byte payload (matching `validate_value_node` without requiring an extra child slot
+/// or accepting raw RON byte literals).
+struct LeafTextSeed<'a> {
+    budget: &'a mut ComponentValueDecodeBudget,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for LeafTextSeed<'_> {
+    type Value = String;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LeafTextSeed<'_> {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string")
+    }
+
+    fn visit_str<E: Error>(self, value: &str) -> Result<String, E> {
+        self.budget
+            .begin_node(self.depth, 8usize.saturating_add(value.len()))?;
+        Ok(value.to_owned())
+    }
+
+    fn visit_string<E: Error>(self, value: String) -> Result<String, E> {
+        self.budget
+            .begin_node(self.depth, 8usize.saturating_add(value.len()))?;
+        Ok(value)
+    }
+}
+
+fn packed<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+    budget: &mut ComponentValueDecodeBudget,
+    depth: usize,
+) -> Result<Vec<T>, D::Error> {
+    deserializer.deserialize_seq(Packed {
+        budget,
+        depth,
+        marker: std::marker::PhantomData,
+    })
+}
+
+// Packed elements share one node and consume the byte budget, just like tagged values.
+struct Packed<'a, T> {
+    budget: &'a mut ComponentValueDecodeBudget,
+    depth: usize,
+    marker: std::marker::PhantomData<T>,
+}
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Packed<'_, T> {
+    type Value = Vec<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a packed numeric array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        let mut items = Vec::new();
+        // Bound allocation even for sequences with no length hint. The shared
+        // budget additionally checks all preceding fields when charging the node.
+        const MAX_PACKED_BYTES: usize = 4 * 1024 * 1024;
+        while let Some(item) = seq.next_element()? {
+            if items.len() >= MAX_PACKED_BYTES / size_of::<T>() {
+                return Err(A::Error::custom("packed array exceeds byte budget"));
+            }
+            items.push(item);
+        }
+        self.budget
+            .begin_node(self.depth, items.len() * size_of::<T>())?;
+        Ok(items)
+    }
+}
+
+#[test]
+fn schema_guided_values_share_the_decode_budget() {
+    use ComponentValueShape as Shape;
+    let reject = |shape: Shape, text: String| {
+        let raw = RawRon::from_ron(&text).unwrap();
+        assert!(decode(&raw, Node::Shape(&shape), Some(0), &Assets::new()).is_err());
+    };
+    let number = Shape::scalar(ComponentValueKind::U64);
+    reject(
+        (0..41).fold(number.clone(), |shape, _| Shape::list(shape)),
+        format!("{}1{}", "[".repeat(41), "]".repeat(41)),
+    );
+    reject(
+        Shape::scalar(ComponentValueKind::String),
+        format!("{:?}", "x".repeat(4 * 1024 * 1024 + 1)),
+    );
+    reject(Shape::list(number), format!("[{}]", "1,".repeat(16_384)));
+    reject(
+        Shape::scalar(ComponentValueKind::PackedU32),
+        format!("[{}]", "0,".repeat(1_048_577)),
+    );
+    // Optional::Some must be transparent to node/depth budgets, matching validate_value_node.
+    let opt_list = Shape::list(Shape::optional(Shape::scalar(ComponentValueKind::U64)));
+    let valid_opt = RawRon::from_ron(&format!("[{}]", "Some(1),".repeat(9_000))).unwrap();
+    assert!(decode(&valid_opt, Node::Shape(&opt_list), Some(0), &Assets::new()).is_ok());
+    // Leaf strings must charge exactly 1 node without requiring an extra child slot, and reject byte literals.
+    let str_list = Shape::list(Shape::scalar(ComponentValueKind::String));
+    let exact_max_strings = RawRon::from_ron(&format!("[{}]", "\"a\",".repeat(16_383))).unwrap();
+    assert!(
+        decode(
+            &exact_max_strings,
+            Node::Shape(&str_list),
+            Some(0),
+            &Assets::new()
+        )
+        .is_ok()
+    );
+    reject(Shape::scalar(ComponentValueKind::String), "b\"abc\"".into());
 }

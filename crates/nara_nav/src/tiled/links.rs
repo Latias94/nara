@@ -331,14 +331,21 @@ impl TiledNavMesh3d {
                 .iter_mut()
                 .filter(|p| p.face.tile == tile)
                 .all(|p| {
-                    let Some(hit) = self.tile(tile).and_then(|t| {
-                        t.mesh
-                            .surface_index()
-                            .project(p.position, 0., |_| Some(true))
-                    }) else {
+                    let Some(hit) = self.runtime.nearest(
+                        crate::query::to_h(p.position),
+                        0.,
+                        &NavQueryFilter::default(),
+                    ) else {
                         return false;
                     };
-                    p.face.triangle = hit.triangle;
+                    if hit.key.tile != tile.into() {
+                        return false;
+                    }
+                    let view = self.view();
+                    let Some(surface) = view.resolve_surface(hit.key) else {
+                        return false;
+                    };
+                    p.face.triangle = surface.face;
                     true
                 });
             if !valid || self.links.insert(id, link).is_err() {

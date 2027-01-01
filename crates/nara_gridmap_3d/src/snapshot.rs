@@ -152,6 +152,13 @@ impl GridMap3d {
         self.publication_token(t.chunk).is_ok_and(|v| v == *t)
     }
     pub fn snapshot(&self, c: C) -> Result<ResolvedChunkSnapshot, E> {
+        self.snapshot_with(c, |p| Ok(self.resolve_cell(p)))
+    }
+    pub(crate) fn snapshot_with(
+        &self,
+        c: C,
+        mut resolve: impl FnMut(P) -> Result<ResolvedCell, E>,
+    ) -> Result<ResolvedChunkSnapshot, E> {
         let token = self.publication_token(c)?;
         let base = c.origin().ok_or(E::CoordinateOverflow)?;
         let mut cells = Vec::with_capacity(18 * 18 * 18);
@@ -160,18 +167,15 @@ impl GridMap3d {
         for z in -1..=16 {
             for y in -1..=16 {
                 for x in -1..=16 {
-                    let cell = base
-                        .checked_add([x, y, z])
-                        .map_or(ResolvedCell::Air, |p| self.resolve_cell(p));
+                    let point = base.checked_add([x, y, z]);
+                    let cell = point.map_or(Ok(ResolvedCell::Air), &mut resolve)?;
                     if let Some(a) = cell.anchor() {
-                        if a.coord.chunk_coord() != c
-                            && Some(a.coord) != base.checked_add([x, y, z])
-                        {
+                        if a.coord.chunk_coord() != c && Some(a.coord) != point {
                             external_anchors.insert(a.coord, a);
                         }
                         let id = a.value.palette_id;
+                        let entry = self.entry(a.value)?;
                         if palette.get(id).is_none() {
-                            let entry = self.entry(a.value)?;
                             if let Some((_, faces, _)) = entry.visual.block() {
                                 for f in CubeFace::ALL {
                                     palette.bind(self.palette.binding(faces.for_face(f)));

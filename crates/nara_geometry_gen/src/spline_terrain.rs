@@ -17,7 +17,7 @@ pub struct TerrainEdgeSpec2d {
     pub thickness: f32,
     /// Signed centerline displacement along the outward normal.
     pub offset: f32,
-    /// Texture repetitions per world unit along the original contour.
+    /// Texture repetitions per world unit along the contour and across corner fans.
     pub uv_scale: f32,
     pub priority: i32,
 }
@@ -102,10 +102,14 @@ fn classify(points: &[Vec2], closed: bool, config: &SplineTerrainBuildConfig) ->
     } else {
         1.
     };
-    Ok((0..n)
+    (0..n)
         .map(|i| {
             let delta = points[(i + 1) % points.len()].as_dvec2() - points[i].as_dvec2();
-            let normal = delta.normalize().perp() * sign;
+            let normal = delta
+                .try_normalize()
+                .ok_or(Invalid("degenerate terrain edge"))?
+                .perp()
+                * sign;
             let angle = normal.y.atan2(normal.x).to_degrees();
             let spec = config
                 .edges
@@ -115,14 +119,14 @@ fn classify(points: &[Vec2], closed: bool, config: &SplineTerrainBuildConfig) ->
                 .filter(|(_, s)| s.matches(angle))
                 .max_by_key(|(_, s)| s.priority)
                 .map(|(i, _)| i);
-            Edge {
+            Ok(Edge {
                 normal,
                 outward_right: sign < 0.,
                 length: delta.length(),
                 spec,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 // A join is split at its bisector so two materials can share the same section
@@ -247,8 +251,28 @@ fn strips(
             } else {
                 join.len()
             };
-            let u = (arc * f64::from(config.edges[id].uv_scale)) as f32;
-            sections.extend(join[lo..hi].iter().map(|&pair| (pair, u)));
+            // A fan can pin one rail at the miter. Average both rail chords
+            // so the moving rail still contributes to texture distance.
+            for k in lo..hi {
+                let pair = join[k];
+                if k > lo {
+                    let prev = join[k - 1];
+                    if pair == prev {
+                        continue;
+                    }
+                    arc += 0.5
+                        * (pair[0].as_dvec2().distance(prev[0].as_dvec2())
+                            + pair[1].as_dvec2().distance(prev[1].as_dvec2()));
+                }
+                let mut u = (arc * f64::from(config.edges[id].uv_scale)) as f32;
+                if let Some(&(_, previous)) = sections.last() {
+                    u = u.max(f32::next_up(previous));
+                }
+                if !u.is_finite() {
+                    return Err(Invalid("terrain edge UV overflow"));
+                }
+                sections.push((pair, u));
+            }
             arc += edges[i % n].length;
         }
         let mesh =
@@ -282,6 +306,10 @@ pub fn build_spline_terrain(
         .ok_or(Invalid("missing terrain contour"))?;
     if closed {
         points.pop();
+    }
+    points.dedup();
+    if points.len() < 2 {
+        return Err(Invalid("terrain needs two distinct points"));
     }
     let collider_outline = geom2d::simplify_contour(&points, closed, config.collider_tolerance)?;
     let occluder_outline = if closed && config.occluder_max_vertices != 0 {

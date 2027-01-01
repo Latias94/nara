@@ -1,3 +1,4 @@
+import package::core::math::unit;
 import package::pbr::bindings::view;
 import package::pbr::froxel_lut::{
     nara_surface_froxel_bilerp,
@@ -49,10 +50,10 @@ fn nara_surface_fog(input: Varyings) -> vec4f {
     }
     let viewport = nara_surface_view.viewport;
     let uv = (input.position.xy - viewport.xy) / viewport.zw;
-    let axis = normalize(vec3f(
+    let axis = unit(vec3f(
         view.world_to_clip[0].w - view.world_to_clip[0].z,
         view.world_to_clip[1].w - view.world_to_clip[1].z,
         view.world_to_clip[2].w - view.world_to_clip[2].z,
-    ));
+    ), view.forward.xyz);
     return nara_surface_sample_fog(uv, dot(input.relative, axis), range);
 }

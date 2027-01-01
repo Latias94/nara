@@ -4257,3 +4257,120 @@ fn region_reload_plan_refuses_both_replacement_policies() {
         );
     }
 }
+
+#[test]
+fn detached_persistent_survivor_keeps_lease_and_can_migrate() {
+    assert_persistent_survivor(false);
+}
+
+#[test]
+fn returning_persistent_root_preserves_detached_survivor() {
+    assert_persistent_survivor(true);
+}
+
+fn assert_persistent_survivor(round_trip: bool) {
+    let a = RegionId::new(asset_id(66), [0; 3]);
+    let b = RegionId::new(asset_id(67), [1, 0, 0]);
+    let mut doc = multi_entity_doc(a.scene, 66, 2, 0.);
+    doc.entities[1].parent = Some(entity_uuid(66, 1));
+    let mut app = base_app(build_source(vec![
+        (a.scene, doc),
+        (b.scene, multi_entity_doc(b.scene, 67, 1, 0.)),
+    ]));
+    app.world_mut()
+        .unwrap()
+        .init_resource::<PartitionChunkLedger>();
+    let ia = load_ready(&mut app, a);
+    let ib = load_ready(&mut app, b);
+    let world = app.world_mut().unwrap();
+    let [root, child] = [1, 2]
+        .map(|slot| world.resource::<SceneManager>().entities(ia).unwrap()[&entity_uuid(66, slot)]);
+    SceneManager::migrate_entity_ownership(world, root, MigrationTarget::PersistentWorld).unwrap();
+    world.entity_mut(child).remove::<ChildOf>();
+    if round_trip {
+        SceneManager::migrate_entity_ownership(world, root, MigrationTarget::Scene(ib)).unwrap();
+        SceneManager::migrate_entity_ownership(world, root, MigrationTarget::PersistentWorld)
+            .unwrap();
+    }
+    world.despawn(root);
+    world.resource_mut::<SceneManager>().despawn_scene(ia);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(ia)
+            .is_none()
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .is_persistent_world_entity(child)
+    );
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .leases()
+            .is_leased(AssetProductRef::primary(a.scene))
+    );
+    SceneManager::migrate_entity_ownership(world, child, MigrationTarget::Scene(ib)).unwrap();
+}
+
+#[test]
+fn rejected_publish_attempt_leaves_ledger_untouched() {
+    let region = RegionId::new(asset_id(88), [0; 3]);
+    let mut app = base_app(build_source(vec![(
+        region.scene,
+        multi_entity_doc(region.scene, 88, 1, 0.),
+    )]));
+    let world = app.world_mut().unwrap();
+    world.init_resource::<PartitionChunkLedger>();
+    world
+        .resource_mut::<SceneActivationGate>()
+        .register_lifecycle_reader("reader");
+    world
+        .resource_mut::<ScenePrePublishHooks>()
+        .register("cancel", move |world, ctx, _| {
+            world
+                .resource_mut::<SceneActivationGate>()
+                .abort(SceneActivationKey::new(
+                    region,
+                    ctx.instance,
+                    ctx.generation,
+                ));
+            Ok(())
+        });
+    let id = world
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(id)?
+            .is_pending_publish()
+            .then_some(())
+    });
+    let world = app.world_mut().unwrap();
+    let before = world.resource::<PartitionChunkLedger>().snapshot();
+    let key = SceneActivationKey::new(
+        region,
+        id,
+        world.resource::<SceneManager>().generation(id).unwrap(),
+    );
+    assert!(
+        world
+            .resource_mut::<SceneActivationGate>()
+            .ack_publish(key, "reader")
+    );
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(id)?
+            .is_failed()
+            .then_some(())
+    });
+    let ledger = app.world().resource::<PartitionChunkLedger>();
+    assert_eq!(ledger.chunk_visit_count(region), 0);
+    assert_eq!(ledger.active_instance(region), None);
+    assert_eq!(ledger.snapshot(), before);
+}

@@ -713,3 +713,45 @@ fn procedural_collision_uses_oriented_hex_envelopes_and_rejects_thin_solids() {
         }
     }
 }
+
+#[test]
+fn kit_ao_samples_walls_at_anchor_height_above_a_flat_floor() {
+    for t in BOTH {
+        let mut m = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
+        let mut e = GridPaletteEntry::new(pid(10), "kit", Solid);
+        e.visual = VisualRepr::KitMesh {
+            mesh: nara_asset::AssetProductRef::primary(
+                "0193f100-9999-7000-8000-000000000088".parse().unwrap(),
+            ),
+            pivot_offset: Vec3::Y * 0.5,
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: true,
+        };
+        m.insert_palette_entry(e).unwrap();
+        let p = P::new(5, 1, 5);
+        let mut patch = GridMap3dPatch::new();
+        patch
+            .fill_box(&m, P::new(4, 0, 4), P::new(6, 0, 6), value(1))
+            .unwrap();
+        patch
+            .set_cell(&m, p, value(10))
+            .unwrap()
+            .apply(&mut m)
+            .unwrap();
+        let ambient = |m: &GridMap3d| {
+            bake_hex_chunk(&m.snapshot(C::default()).unwrap())
+                .unwrap()
+                .kit_instances[0]
+                .ambient_ao
+        };
+        assert_eq!(ambient(&m), 1.);
+        let mut walls = GridMap3dPatch::new();
+        for &face in &HexFace::ALL[..6] {
+            walls
+                .set_cell(&m, p.hex_neighbor(face).unwrap(), value(1))
+                .unwrap();
+        }
+        walls.apply(&mut m).unwrap();
+        assert!(ambient(&m) < 0.7);
+    }
+}

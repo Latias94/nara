@@ -92,6 +92,8 @@ pub(crate) use gpu::ibl::RadianceMap;
 pub use gpu::ibl::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 #[cfg(all(feature = "wgpu", any(unix, windows)))]
 pub use gpu::read_pso_manifest;
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+pub use gpu::rt_scene::trace::RtTracePipeline;
 #[cfg(feature = "wgpu")]
 pub use gpu::scene_lighting_layout_entries;
 #[cfg(feature = "wgpu")]
@@ -106,7 +108,7 @@ pub use gpu::{
     SelectionMesh3d, SelectionSnapshot3d, ViewVisibility, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
-pub use gpu::{clusters, fog as view_fog};
+pub use gpu::{ObbInverseAxes, clusters, fog as view_fog, rt_scene::RtSceneAnchor};
 #[cfg(feature = "wgpu")]
 pub use lightmap::*;
 #[cfg(feature = "wgpu")]

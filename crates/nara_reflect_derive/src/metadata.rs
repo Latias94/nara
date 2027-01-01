@@ -176,14 +176,9 @@ fn unsupported_suffix(span: Span) -> Error {
     Error::new(span, "unsupported numeric suffix for schema attribute")
 }
 
-pub(super) struct FieldDefault {
-    pub(super) span: Span,
-    pub(super) expression: Option<Expr>,
-}
-
 #[derive(Default)]
 pub(super) struct FieldMetadata {
-    pub(super) default: Option<Box<FieldDefault>>,
+    pub(super) default: Option<Option<Box<Expr>>>,
     pub(super) skip: Option<Span>,
     pub(super) read_only: Option<Span>,
     pub(super) color_srgb: Option<Span>,
@@ -199,16 +194,11 @@ impl FieldMetadata {
         let span = meta.path.span();
         if meta.path.is_ident("default") {
             let expression = if meta.input.peek(Token![=]) {
-                Some(meta.value()?.parse()?)
+                Some(Box::new(meta.value()?.parse()?))
             } else {
                 None
             };
-            set_once(
-                &mut self.default,
-                Box::new(FieldDefault { span, expression }),
-                span,
-                "default",
-            )?;
+            set_once(&mut self.default, expression, span, "default")?;
         } else if meta.path.is_ident("skip") {
             set_once(&mut self.skip, span, span, "skip")?;
         } else if meta.path.is_ident("read_only") {
@@ -217,11 +207,25 @@ impl FieldMetadata {
             set_once(&mut self.color_srgb, span, span, "color_srgb")?;
         } else if meta.path.is_ident("step") {
             let step: Expr = meta.value()?.parse()?;
-            if !matches!(
-                initial_scalar_literal(&step),
-                Ok(Lit::Int(_) | Lit::Float(_))
-            ) {
-                return Err(meta.error("step must be a numeric literal"));
+            let (digits, suffix) = match initial_scalar_literal(&step) {
+                Ok(Lit::Int(v)) => (v.base10_digits(), v.suffix()),
+                Ok(Lit::Float(v)) => (v.base10_digits(), v.suffix()),
+                _ => return Err(meta.error("step must be a numeric literal")),
+            };
+            let positive = if suffix == "f32" {
+                digits
+                    .parse::<f32>()
+                    .is_ok_and(|v| v.is_finite() && v > 0.0)
+            } else {
+                digits
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && v > 0.0)
+            };
+            if !positive || matches!(step, Expr::Unary(_)) {
+                return Err(Error::new_spanned(
+                    &step,
+                    "step must be finite and positive",
+                ));
             }
             set_once(&mut self.step, step, span, "step")?;
         } else if meta.path.is_ident("unit") {
@@ -286,8 +290,8 @@ impl FieldMetadata {
     }
 }
 
-pub(super) fn rust_default(default: Option<&FieldDefault>, ty: &Type) -> TokenStream {
-    match default.and_then(|value| value.expression.as_ref()) {
+pub(super) fn rust_default(default: Option<&Expr>, ty: &Type) -> TokenStream {
+    match default {
         Some(expr) => {
             quote!({ let field_default: #ty = #expr; field_default })
         }

@@ -301,7 +301,7 @@ impl GridTriMeshPart {
             if tri.iter().any(|&i| i as usize >= proxy.vertices.len()) {
                 return Err(bad);
             }
-            let [a, b, c] = tri.map(|i| self.vertices[(start + i) as usize]);
+            let [a, b, c] = tri.map(|i| self.vertices[(start + i) as usize].as_dvec3());
             if (b - a).cross(c - a).try_normalize().is_none() {
                 return Err(bad);
             }
@@ -331,7 +331,7 @@ impl GridTriMeshPart {
         {
             return Err(Error::InvalidGeometry(p));
         }
-        push_welded(points, shared, &mut self.vertices, &mut self.indices);
+        crate::mesh_builder::push_welded(points, shared, &mut self.vertices, &mut self.indices);
         Ok(())
     }
 }

@@ -157,8 +157,8 @@ impl PostcardElementBudget {
 
     #[cold]
     #[inline(never)]
-    fn field_error(&self, field: &str, error: postcard::Error) -> ComponentCodecError {
-        if self.exceeded {
+    fn field_error(&mut self, field: &str, error: postcard::Error) -> ComponentCodecError {
+        if std::mem::take(&mut self.exceeded) {
             ElementBudgetExceeded.at_field(field)
         } else {
             binary_error(field, error)

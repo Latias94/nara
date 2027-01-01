@@ -1,5 +1,5 @@
 import package::pbr::bindings::{
-    Light, SPOT, local_shadow_atlas, local_shadow_tiles, shadow_map, shadow_sampler, view,
+    Light, LocalShadowTile, SPOT, local_shadow_atlas, local_shadow_tiles, shadow_map, shadow_sampler, view,
 };
 import package::pbr::view_lighting::{DirectionalCascades, directional_visibility,
     shadow_sample_offset, receiver_plane_slope, comparison_footprint_bias};
@@ -57,6 +57,16 @@ fn local_visibility(
         return 1.0;
     }
     let tile = local_shadow_tiles[index];
+    return sample_local_shadow(local_shadow_atlas, shadow_sampler, tile, light, world, geometric,
+        to_light, rotation, dx, dy, single);
+}
+
+// Both the stock mesh and scene lighting extension bind the same tile ABI,
+// with different resource groups. Only lookup depends on the binding group.
+fn sample_local_shadow(atlas: texture_depth_2d, comparison: sampler_comparison, tile: LocalShadowTile,
+    light: Light, world: vec3f, geometric: vec3f, to_light: vec3f, rotation: f32,
+    dx: vec3f, dy: vec3f, single: bool,
+) -> f32 {
     if any(tile.atlas_rect.zw == vec2u(0u)) {
         return 1.0;
     }
@@ -88,13 +98,13 @@ fn local_visibility(
     let ndc = clip.xyz / clip.w;
     let uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let origin = vec2f(tile.atlas_rect.xy);
-    let atlas_size = vec2f(textureDimensions(local_shadow_atlas));
+    let atlas_size = vec2f(textureDimensions(atlas));
     let sample_center = uv * size;
     let depth_bias = settings.x * (ndc.z * 0.0001 + 0.0000001);
     if single {
         // A point in the medium has no receiver plane. Keep the bilinear footprint inside its tile.
         let texel = clamp(sample_center, inset, size - inset);
-        return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler,
+        return textureSampleCompareLevel(atlas, comparison,
             (origin + texel) / atlas_size, clamp(ndc.z + depth_bias, 0.0, 1.0));
     }
     let clip_z = vec3f(world_to_clip[0].z, world_to_clip[1].z, world_to_clip[2].z);
@@ -108,7 +118,7 @@ fn local_visibility(
         let texel = clamp(sample_center + shadow_sample_offset(tap, 9u, rotation, settings.z), inset, size - inset);
         let atlas_uv = (origin + texel) / atlas_size;
         let depth = clamp(ndc.z + bias + dot(texel - sample_center, slope), 0.0, 1.0);
-        visibility += textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, depth);
+        visibility += textureSampleCompareLevel(atlas, comparison, atlas_uv, depth);
     }
     return visibility / 9.0;
 }

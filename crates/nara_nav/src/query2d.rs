@@ -228,6 +228,9 @@ impl NavMesh2dQuery {
         };
         let id = saved.resolve_id(bound, entry(&saved.id).is_some(), ids.copied(), matches)?;
         let link = entry(&id)?;
+        if !bound && saved.start == saved.end && link.declaration.bidirectional {
+            return None;
+        }
         let mut anchors = self
             .in_transit(id)
             .unwrap_or([link.start.position, link.end.position]);

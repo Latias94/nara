@@ -196,10 +196,12 @@ pub(super) fn write_batch(
 
 impl LiveSession {
     pub(super) fn record_receipt(&mut self, caller: usize, receipt: ReliableWriteReceipt) {
-        if self.receipts.len() == self.capacity {
-            self.receipts.pop_front();
+        if self.capacity > 0 {
+            while self.receipts.len() >= self.capacity {
+                self.receipts.pop_front();
+            }
+            self.receipts.push_back(receipt);
         }
-        self.receipts.push_back(receipt);
         if caller == self.callers.len() {
             self.callers
                 .push((receipt.key.caller_id, receipt.key.op_id));

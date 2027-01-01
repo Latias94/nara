@@ -19,6 +19,37 @@ use super::{
 pub(super) const MAX_SHAPE_DEPTH: usize = 40;
 const MAX_SHAPE_NODES: usize = 16_384;
 
+pub(crate) fn valid_string_choices(shape: &ComponentValueShape, choices: &[String]) -> bool {
+    if choices.is_empty() {
+        return true;
+    }
+    let shape = if let ComponentValueShape::Optional { value } = shape {
+        value.as_ref()
+    } else {
+        shape
+    };
+    let mut seen = BTreeSet::new();
+    matches!(
+        shape,
+        ComponentValueShape::Scalar {
+            kind: ComponentValueKind::String,
+            ..
+        }
+    ) && choices
+        .iter()
+        .all(|c| !c.trim().is_empty() && seen.insert(c))
+}
+
+fn push_index(
+    path: &mut Vec<ComponentFieldPathSegment>,
+    index: usize,
+) -> Result<(), ComponentShapeError> {
+    let index =
+        u32::try_from(index).map_err(|_| shape_error(path, ComponentShapeErrorKind::NodeLimit))?;
+    path.push(ComponentFieldPathSegment::index(index));
+    Ok(())
+}
+
 impl ComponentPropertyKey {
     #[must_use]
     pub fn from_value(value: ComponentValueRef<'_>) -> Option<Self> {
@@ -137,6 +168,24 @@ pub(super) fn shape_error(
     ComponentShapeError {
         path: ComponentFieldPath::new(path.iter().cloned()),
         kind,
+    }
+}
+
+/// Validated once before publication by derived value codecs.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ValidatedShape(ComponentValueShape);
+
+impl ValidatedShape {
+    pub fn new(shape: ComponentValueShape) -> Result<Self, ComponentCodecError> {
+        shape.validate()?;
+        Ok(Self(shape))
+    }
+    pub fn shape(&self) -> &ComponentValueShape {
+        &self.0
+    }
+    pub fn validate_value(&self, value: ComponentValueRef<'_>) -> Result<(), ComponentShapeError> {
+        self.0.validate_value_node(value, 0, &mut Vec::new())
     }
 }
 
@@ -303,7 +352,9 @@ impl ComponentValueShape {
                             ComponentShapeErrorKind::DuplicateRecordMember(member.name.clone()),
                         ));
                     }
-                    budget.bytes = budget.bytes.saturating_add(member.name.len());
+                    budget
+                        .add_bytes(member.name.len())
+                        .map_err(|kind| shape_error(path, kind))?;
                     path.push(ComponentFieldPathSegment::field(&member.name));
                     if let Some(id) = &member.id {
                         id.validate().map_err(|_| {
@@ -315,9 +366,14 @@ impl ComponentValueShape {
                                 ComponentShapeErrorKind::DuplicateMemberId(id.clone()),
                             ));
                         }
-                        budget.bytes = budget.bytes.saturating_add(id.as_str().len());
+                        budget
+                            .add_bytes(id.as_str().len())
+                            .map_err(|kind| shape_error(path, kind))?;
                     }
                     member.shape.validate_shape_node(depth + 1, budget, path)?;
+                    if !valid_string_choices(&member.shape, &member.choices) {
+                        return Err(shape_error(path, ComponentShapeErrorKind::InvalidChoices));
+                    }
                     if let Some(default) = &member.default_value {
                         validate_value_tree(default, depth + 1, budget, path)?;
                         validate_member_value(member, default.into(), depth + 1, path)?;
@@ -389,7 +445,9 @@ impl ComponentValueShape {
                 key.validate().map_err(|_| {
                     shape_error(path, ComponentShapeErrorKind::InvalidListKey(key.clone()))
                 })?;
-                budget.bytes = budget.bytes.saturating_add(key.as_str().len());
+                budget
+                    .add_bytes(key.as_str().len())
+                    .map_err(|kind| shape_error(path, kind))?;
                 item.validate_shape_node(depth + 1, budget, path)?;
                 keyed_list_member(item, key).map_err(|kind| shape_error(path, kind))?;
             }
@@ -551,7 +609,7 @@ impl ComponentValueShape {
                     .iter()
                     .enumerate()
                 {
-                    path.push(ComponentFieldPathSegment::index(index as u32));
+                    push_index(path, index)?;
                     item.validate_value_node(value, absolute_depth + 1, path)?;
                     let key = SetItemKey::new(item, value).ok_or_else(|| {
                         shape_error(path, ComponentShapeErrorKind::InvalidSetItemShape)
@@ -570,7 +628,7 @@ impl ComponentValueShape {
             (Self::List { item }, ComponentValueKind::List) => {
                 let values = value.as_list().expect("List kind checked");
                 for (index, value) in values.iter().enumerate() {
-                    path.push(ComponentFieldPathSegment::index(index as u32));
+                    push_index(path, index)?;
                     item.validate_value_node(value, absolute_depth + 1, path)?;
                     path.pop();
                 }
@@ -582,7 +640,7 @@ impl ComponentValueShape {
                     keyed_list_member(item, key).map_err(|kind| shape_error(path, kind))?;
                 let mut keys = HashSet::with_capacity(values.len());
                 for (index, value) in values.iter().enumerate() {
-                    path.push(ComponentFieldPathSegment::index(index as u32));
+                    push_index(path, index)?;
                     item.validate_value_node(value, absolute_depth + 1, path)?;
                     let key = value
                         .get(&member.name)
@@ -699,7 +757,7 @@ fn validate_value_tree(
     match value {
         ComponentValue::List(values) => {
             for (index, value) in values.iter().enumerate() {
-                path.push(ComponentFieldPathSegment::index(index as u32));
+                push_index(path, index)?;
                 validate_value_tree(value, depth + 1, budget, path)?;
                 path.pop();
             }
@@ -773,10 +831,9 @@ fn validate_field_shape_budget(
                 },
             })
         });
-    budget.bytes = budget.bytes.saturating_add(path_bytes);
-    if budget.bytes > MAX_SHAPE_BYTES {
-        return Err(shape_error(&[], ComponentShapeErrorKind::ByteLimit));
-    }
+    budget
+        .add_bytes(path_bytes)
+        .map_err(|kind| shape_error(&[], kind))?;
     let mut path = field.path.segments().to_vec();
     for tombstone in &field.member_tombstones {
         tombstone.validate().map_err(|error| {

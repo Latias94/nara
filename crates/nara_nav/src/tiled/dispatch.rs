@@ -18,7 +18,7 @@ use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform};
 
 use crate::{
     Nav3dPlugin, Nav3dUpdateSet, NavMesh3dQuery, NavObstacle3d, SolveNavigation, origin,
-    steering::pose::{PoseCache, PoseQuery, pose_query_builder},
+    pose::{PoseCache, PoseQuery, pose_query_builder},
 };
 
 use super::{

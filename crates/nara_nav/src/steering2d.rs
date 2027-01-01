@@ -15,7 +15,7 @@ use crate::{
 mod rollback;
 mod simulation;
 pub use simulation::NavSteeringState2d;
-pub(crate) use simulation::{pose_query_builder, update};
+pub(crate) use simulation::update;
 
 /// Runs planning and motion in [`nara_app::FixedSimSet::NavPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]

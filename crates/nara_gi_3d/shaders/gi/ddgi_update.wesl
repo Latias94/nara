@@ -94,10 +94,12 @@ fn trace_screen(origin: vec3f, direction: vec3f) -> vec4f {
         let raster = project(view.camera, position);
         let pixel = vec2i(floor(raster.xy));
         if raster.z <= 0.0 || raster.z > 1.0 || !on_screen(view.camera, pixel) {
+            previous_gap = -thickness;
             continue;
         }
         let z = depth_at(view.camera, resolved_depth, pixel);
         if z <= 0.0 {
+            previous_gap = -thickness;
             continue;
         }
         let hit = unproject(view.camera, pixel, z);
@@ -195,6 +197,11 @@ fn closest_hit(origin: vec3f, direction: vec3f, hit: vec4f) -> vec4f {
             proxy_hit = true;
         }
     }
+    // Compare proxy intersections against the actual hit before shortening its
+    // visibility distance. Negative normalized distances tag backfaces for classification.
+    if valid_hit && hit.x < 0.0 && !proxy_hit {
+        return vec4f(0.0, 0.0, 0.0, -clamp(0.2 * closest / max_distance, 0.001, 1.0));
+    }
     // In attribution modes the irradiance atlas carries cosine-weighted source
     // fractions. Preserve real hit distances for the normal visibility tests.
     if view.ambient.w == 1.0 || view.ambient.w == 3.0 {
@@ -243,7 +250,7 @@ fn distance_moments(texel: vec2u, oct: u32) -> vec4f {
     for (var ray = 0u; ray < RAYS; ray += 1u) {
         let cosine = max(dot(direction, ray_directions[ray].xyz), 0.0);
         let weight = pow(cosine, 24.0);
-        let distance = ray_results[ray].w;
+        let distance = abs(ray_results[ray].w);
         value += weight * vec2f(distance, distance * distance);
         total += weight;
     }
@@ -256,6 +263,7 @@ const MAX_OCT_SIZE = 16u;
 const TILE_TEXELS = MAX_OCT_SIZE * MAX_OCT_SIZE;
 const_assert TILE_TEXELS == 256u;
 var<workgroup> probe_dirty: vec2f;
+var<workgroup> probe_backfaces: u32;
 var<workgroup> tile_scratch: array<vec4f, TILE_TEXELS>;
 
 fn border_mapping(b: u32, oct: u32) -> vec3u {
@@ -349,6 +357,17 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
         ray_results[lane] = closest_hit(ray.origin, ray.direction, hit);
     }
     workgroupBarrier();
+    if lane == 0u {
+        var backfaces = 0u;
+        if ray.refresh {
+            for (var r = 0u; r < RAYS; r += 1u) {
+                backfaces += u32(ray_results[r].w < 0.0);
+            }
+        }
+        probe_backfaces = backfaces;
+    }
+    workgroupBarrier();
+    let probe_invalid = probe_backfaces * 4u > RAYS;
     let lattice = view.lattice;
     let counts = lattice.counts.xyz;
     let ir_oct = lattice.oct_phase_valid.x;
@@ -363,9 +382,9 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
             value = atlas_texel(textureLoad(previous_irradiance, pixel, 0), 65504.0);
         }
         if ray.refresh {
-            let sample = irradiance(texel, ir_oct);
+            let sample = select(irradiance(texel, ir_oct), vec4f(0.0), probe_invalid);
             let adaptive = adaptive_hysteresis(sample.rgb, value.rgb, lattice.blending.x);
-            value = atlas_texel(mix(sample, value, min(adaptive, ray.hysteresis) * value.a), 65504.0);
+            value = atlas_texel(mix(sample, value, min(adaptive, ray.hysteresis) * value.a * sample.a), 65504.0);
         }
         tile_scratch[index_in_tile] = value;
         textureStore(current_irradiance, pixel, value);
@@ -384,8 +403,8 @@ fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
             value = atlas_texel(textureLoad(previous_distance, pixel, 0), 1.0);
         }
         if ray.refresh {
-            let sample = distance_moments(texel, distance_oct);
-            value = atlas_texel(mix(sample, value, ray.hysteresis * value.a), 1.0);
+            let sample = select(distance_moments(texel, distance_oct), vec4f(0.0), probe_invalid);
+            value = atlas_texel(mix(sample, value, ray.hysteresis * value.a * sample.a), 1.0);
         }
         tile_scratch[index_in_tile] = value;
         textureStore(current_distance, pixel, value);

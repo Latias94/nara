@@ -64,6 +64,14 @@ impl ForestScratch {
     fn resolve(&mut self, world: &World, owner: Entity, settings: &HitReaction3d) -> Option<()> {
         let count = settings.joints.len();
         if !settings.enabled
+            || !settings.max_angle_rad.is_finite()
+            || !settings.halflife.is_finite()
+            || settings.halflife <= 0.0
+            || !settings
+                .ancestor_weights
+                .iter()
+                .chain(&settings.descendant_weights)
+                .all(|w| w.is_finite())
             || count == 0
             || count > chain::MAX_NODES
             || world.get::<Disabled>(owner).is_some()
@@ -169,11 +177,16 @@ impl HitReactionEntry {
     }
 
     fn matches(&self, forest: &Forest, c: &HitReaction3d) -> bool {
+        let same = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .map(|v| v.to_bits())
+                .eq(b.iter().map(|v| v.to_bits()))
+        };
         self.forest == *forest
-            && self.config.ancestor_weights.as_ref() == c.ancestor_weights
-            && self.config.descendant_weights.as_ref() == c.descendant_weights
-            && self.config.max_angle.get() == c.max_angle_rad
-            && self.config.halflife == c.halflife
+            && same(&self.config.ancestor_weights, &c.ancestor_weights)
+            && same(&self.config.descendant_weights, &c.descendant_weights)
+            && self.config.max_angle.get().to_bits() == c.max_angle_rad.to_bits()
+            && self.config.halflife.to_bits() == c.halflife.to_bits()
     }
 
     fn build(world: &World, forest: Forest, c: &HitReaction3d) -> Option<Self> {
@@ -236,6 +249,7 @@ fn solve(world: &mut World, work: &mut HitScratch) -> Result<(), BevyError> {
     owners.extend(
         query_including_disabled::<Entity, nara_ecs::With<HitReaction3d>>(world).iter(world),
     );
+    owners.sort_unstable_by_key(|&entity| crate::animation_order(world, entity));
     world.resource_scope(|world, mut pose_state: nara_ecs::Mut<PoseState>| {
         let pose_state = &mut *pose_state;
         if crate::drain_removed(world, &mut pose_state.removed_hit_reaction, |entity| {
@@ -252,6 +266,7 @@ fn solve(world: &mut World, work: &mut HitScratch) -> Result<(), BevyError> {
             let mut component = world.get_mut::<HitReaction3d>(owner).unwrap();
             pending.clear();
             pending.append(&mut component.bypass_change_detection().pending_impulses);
+            pending.retain(|impulse| impulse.angular_velocity_ws.is_finite());
             let component = world.get::<HitReaction3d>(owner).unwrap();
             if resolution.resolve(world, owner, component).is_none() {
                 pose_state.hit_reactions.remove(&owner);

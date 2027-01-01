@@ -71,10 +71,16 @@ impl GridMapColliderCheckpoint3d {
 
     /// Capture every map together with the bridge that owns its unloaded chunks.
     pub fn try_capture(world: &World) -> Result<Self, GridColliderError3d> {
+        let tick = world
+            .get_resource::<FixedTime>()
+            .ok_or(GridColliderError3d::MissingFixedTime)?
+            .tick();
         let origin = origin(world);
         let mut maps = BTreeMap::new();
         for owner in owners(world) {
-            let map = world.get::<GridMap3d>(owner).unwrap();
+            let map = world
+                .get::<GridMap3d>(owner)
+                .ok_or(GridColliderError3d::MissingEntity(owner))?;
             let mut state = world.get::<GridMapColliders3d>(owner).cloned();
             let proxies = world.get::<GridKitCollisionProxies>(owner).cloned();
             let disabled = world.get::<Disabled>(owner).is_some();
@@ -116,7 +122,7 @@ impl GridMapColliderCheckpoint3d {
         Ok(Self {
             capture: Arc::new(()),
             world: world.id(),
-            tick: world.resource::<FixedTime>().tick(),
+            tick,
             origin,
             #[cfg(feature = "nav")]
             nav: crate::nav::checkpoint::NavCheckpoint::capture(

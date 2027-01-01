@@ -713,24 +713,11 @@ impl TacticalGridGraph {
     }
 }
 
-pub trait TacticalGraphView {
-    fn neighbors(&self, id: TacticalSpanId) -> &[TacticalEdge];
-    fn cost(&self, edge: &TacticalEdge) -> u32;
-    fn has_clearance(&self, id: TacticalSpanId, height: u32) -> bool;
-    /// Check a standing eye ray, optionally stepping out around the specified cover direction.
-    fn line_of_sight(
-        &self,
-        from: TacticalSpanId,
-        to: TacticalSpanId,
-        eye: u32,
-        peek: Option<u8>,
-    ) -> bool;
-}
-impl TacticalGraphView for TacticalGridGraph {
-    fn neighbors(&self, id: TacticalSpanId) -> &[TacticalEdge] {
+impl TacticalGridGraph {
+    pub fn neighbors(&self, id: TacticalSpanId) -> &[TacticalEdge] {
         self.span(id).map_or(&[], |s| &s.edges)
     }
-    fn cost(&self, edge: &TacticalEdge) -> u32 {
+    pub fn cost(&self, edge: &TacticalEdge) -> u32 {
         use TacticalMoveKind::*;
         let base = if self.directions().len() == 8 && edge.direction % 2 == 1 {
             11u32
@@ -747,11 +734,12 @@ impl TacticalGraphView for TacticalGridGraph {
             Ladder => 16,
         }
     }
-    fn has_clearance(&self, id: TacticalSpanId, height: u32) -> bool {
+    pub fn has_clearance(&self, id: TacticalSpanId, height: u32) -> bool {
         self.span(id)
             .is_some_and(|s| s.walkable && s.clearance.admits(height))
     }
-    fn line_of_sight(
+    /// Check a standing eye ray, optionally stepping out around the specified cover direction.
+    pub fn line_of_sight(
         &self,
         from: TacticalSpanId,
         to: TacticalSpanId,

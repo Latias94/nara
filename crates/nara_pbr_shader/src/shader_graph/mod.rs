@@ -49,9 +49,8 @@ pub enum ShaderNodeOp {
     Uv,
     WorldPos,
     WorldNormal,
-    /// ABI v1 exposes world position but no camera-relative varying in the
-    /// surface hook. Perspective subtraction can lose precision far from the
-    /// origin. A vanishing direction falls back to the camera axis.
+    /// Direction toward the camera from the camera-relative surface position.
+    /// Orthographic views and coincident points use the negative camera axis.
     ViewDir,
     Time,
     WindPhase,

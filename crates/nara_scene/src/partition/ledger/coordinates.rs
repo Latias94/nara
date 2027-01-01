@@ -165,56 +165,10 @@ impl ChunkCoord2d {
     }
 }
 
-/// Double-precision absolute 3D world point that derives both `SchemaValue` and `serde`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, nara_reflect::SchemaValue)]
-#[schema(crate = "nara_reflect")]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct WorldPoint3d {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-impl WorldPoint3d {
-    #[must_use]
-    pub const fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    #[must_use]
-    pub const fn from_array(coords: [f64; 3]) -> Self {
-        Self {
-            x: coords[0],
-            y: coords[1],
-            z: coords[2],
-        }
-    }
-
-    #[must_use]
-    pub const fn to_array(self) -> [f64; 3] {
-        [self.x, self.y, self.z]
-    }
-
-    #[must_use]
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
-    }
-}
-
-impl From<[f64; 3]> for WorldPoint3d {
-    fn from(coords: [f64; 3]) -> Self {
-        Self::from_array(coords)
-    }
-}
-
-impl From<WorldPoint3d> for [f64; 3] {
-    fn from(point: WorldPoint3d) -> Self {
-        point.to_array()
-    }
-}
+pub use crate::spatial::WorldPoint3d;
 
 /// Extracts `(local_origin_transform, is_origin_exempt)` for `entity`, walking the live parent
-/// chain when [`ChildOf`] is present so parent-local transforms are never persisted as world poses.
+/// chain when [`crate::spatial::ChildOf`] is present so parent-local transforms are never persisted as world poses.
 pub(crate) fn extract_local_origin_pose(
     world: &World,
     entity: Entity,
@@ -226,19 +180,15 @@ pub(crate) fn extract_local_origin_pose(
     let exempt = path
         .iter()
         .any(|&node| world.get::<OriginExempt>(node).is_some());
-    let mut affine = None;
-    for node in path.into_iter().rev() {
-        let parent = affine.unwrap_or(Affine3A::IDENTITY);
-        if let Some(exact) = world.get::<SpatialAffineOverride>(node) {
-            affine = Some((parent.as_daffine3() * exact.0).as_affine3a());
-        } else if let Some(local) = world.get::<Transform>(node) {
-            if !local.rotation.is_finite() || local.rotation.length_squared() == 0.0 {
-                return Err(PartitionLedgerError::InvalidPose);
-            }
-            affine = Some(parent * local.affine());
-        }
+    if path.iter().any(|&node| {
+        world.get::<SpatialAffineOverride>(node).is_none()
+            && world.get::<Transform>(node).is_some_and(|local| {
+                !local.rotation.is_finite() || local.rotation.length_squared() == 0.0
+            })
+    }) {
+        return Err(PartitionLedgerError::InvalidPose);
     }
-    let affine = affine
+    let affine = crate::spatial::affine_in_path(world, &path)
         .or_else(|| world.get::<GlobalTransform>(entity).map(|g| g.affine()))
         .unwrap_or(Affine3A::IDENTITY);
     Transform::try_from_affine(affine)

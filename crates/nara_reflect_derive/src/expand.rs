@@ -47,6 +47,7 @@ pub(super) fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
     for field in fields {
         let persistent = parse_field(
             field,
+            false,
             Some((default_field_capabilities, component_capabilities)),
         )?;
         if persistent.metadata.skip.is_some() {
@@ -181,7 +182,10 @@ pub(super) fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         .map(|field| {
             let ident = &field.ident;
             let ty = &field.ty;
-            let value = metadata::rust_default(field.metadata.default.as_deref(), ty);
+            let value = metadata::rust_default(
+                field.metadata.default.as_ref().and_then(|d| d.as_deref()),
+                ty,
+            );
             quote!(#ident: #value)
         })
         .collect::<Vec<_>>();
@@ -197,6 +201,14 @@ pub(super) fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         ));
     }
     let component = Ident::new("__nara_reflect_component", Span::mixed_site());
+    let validate_encode = args
+        .validator
+        .as_ref()
+        .map(|validate| quote!(#validate(self)?;));
+    let validate_decode = args
+        .validator
+        .as_ref()
+        .map(|validate| quote!(#validate(&#component)?;));
     let validator = args.validator.as_ref().map(|validator| {
         quote! {
             .with_value_validator(|schema, value| {
@@ -255,17 +267,21 @@ pub(super) fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
                 value: #support::ComponentValueRef<'_>,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
                 let schema = <Self as #support::Schema>::cached_type_schema()?;
-                #support::validate_component_value(&schema, value)?;
-                ::core::result::Result::Ok(#component_decoder)
+                #support::validate_component_structure(&schema, value)?;
+                let #component = #component_decoder;
+                #validate_decode
+                ::core::result::Result::Ok(#component)
             }
 
             fn encode_component(
                 &self,
             ) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
                 let value = #support::encode_fields(&[#(#field_encoders),*])?;
-                #support::validate_component_value(
-                    ::core::convert::AsRef::as_ref(&<Self as #support::Schema>::cached_type_schema()?), &value,
+                #support::validate_component_structure(
+                    ::core::convert::AsRef::as_ref(&<Self as #support::Schema>::cached_type_schema()?),
+                    &value,
                 )?;
+                #validate_encode
                 ::core::result::Result::Ok(value)
             }
 

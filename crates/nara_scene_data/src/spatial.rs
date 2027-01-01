@@ -1,5 +1,6 @@
 //! Local spatial components and their derived world-space values.
 
+mod affine;
 mod audio3d;
 mod frustum;
 mod large_world;
@@ -11,6 +12,7 @@ mod render_order;
 mod transform;
 pub mod wind3d;
 
+pub use affine::{affine_in_path, daffine_in_path, double_trs, resolve_world_daffine};
 pub use audio3d::{
     AudioDopplerSettings, AudioListener3d, AudioListenerPoses3d, AudioReverbZone3d,
     AudioVelocity3d, SpatialAudio3d,
@@ -21,6 +23,7 @@ pub use large_world::{
     FloatingOrigin3d, FloatingOriginSettings3d, PersistentPlacementId, RegionId, StreamingSource3d,
     StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionBounds3d,
     WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
+    WorldPoint3d,
 };
 pub use morph_weights3d::MorphWeights3d;
 pub use nara_core::{Aabb3d, BoundingSphere};

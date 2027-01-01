@@ -39,15 +39,7 @@ impl Case {
         let mut seen = BTreeMap::new();
         for mut field in fields {
             ReplaceSelf(name).visit_type_mut(&mut field.ty);
-            let mut field = parse_field(field, None)?;
-            if matches!(style, Style::Tuple)
-                && let Some(default) = &field.metadata.default
-            {
-                return Err(Error::new(
-                    default.span,
-                    "a tuple payload cannot declare default",
-                ));
-            }
+            let mut field = parse_field(field, matches!(style, Style::Tuple), None)?;
             if matches!(style, Style::Tuple)
                 && (field.metadata.skip.is_some() || field.metadata.choices.is_some())
             {
@@ -61,7 +53,7 @@ impl Case {
                     .metadata
                     .default
                     .as_mut()
-                    .and_then(|d| d.expression.as_mut())
+                    .and_then(|d| d.as_deref_mut())
                 {
                     ReplaceSelf(name).visit_expr_mut(expr);
                 }
@@ -114,8 +106,10 @@ impl Case {
                 } else {
                     let skipped = self.skipped.iter().map(|field| {
                         let ident = &field.ident;
-                        let value =
-                            metadata::rust_default(field.metadata.default.as_deref(), &field.ty);
+                        let value = metadata::rust_default(
+                            field.metadata.default.as_ref().and_then(|d| d.as_deref()),
+                            &field.ty,
+                        );
                         quote!(#ident: #value)
                     });
                     quote!(#prefix { #(#fields,)* #(#skipped,)* })
@@ -153,7 +147,11 @@ impl Case {
         };
         let name = self.variant_name();
         let discriminant = self.tag.as_ref().map(|(_, value)| value);
-        quote!(#support::ComponentEnumVariant { name: ::core::convert::Into::into(#name), discriminant: #discriminant, payload: #payload })
+        quote!(#support::ComponentEnumVariant {
+            name: <::std::string::String as ::core::convert::From<_>>::from(#name),
+            discriminant: #discriminant,
+            payload: #payload,
+        })
     }
 
     pub(super) fn bind(ident: &Ident) -> Ident {

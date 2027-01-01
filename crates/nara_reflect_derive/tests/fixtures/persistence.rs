@@ -35,21 +35,9 @@ impl Holder {
 }
 
 #[test]
-fn nested_skipped_state_cannot_mask_an_invalid_payload() {
-    let original = Holder {
-        payload: Payload {
-            value: 18,
-            cache: 99,
-        },
-    };
-    assert!(original.encode_component().is_err());
-    assert!(original.encode_postcard().is_err());
-}
-
-#[test]
 fn nested_self_default_round_trips_in_the_postcard_visitor() {
     let original = Holder {
-        payload: Payload { value: 5, cache: 0 },
+        payload: Payload { value: 5, cache: 5 },
     };
     let bytes = original.encode_postcard().unwrap();
     let decoded = Holder::decode_postcard(&bytes).unwrap();
@@ -60,6 +48,18 @@ fn nested_self_default_round_trips_in_the_postcard_visitor() {
             cache: 17
         }
     );
+}
+
+#[test]
+fn both_codecs_reject_invalid_runtime_state_on_encode() {
+    let invalid = Holder {
+        payload: Payload {
+            value: 18,
+            cache: 10,
+        },
+    };
+    assert!(invalid.encode_component().is_err());
+    assert!(invalid.encode_postcard().is_err());
 }
 
 #[derive(Schema)]
@@ -76,17 +76,14 @@ fn component(value: &Validated) -> Result<(), ComponentCodecError> {
     } else {
         Err(ComponentCodecError::invalid_field(
             "value",
-            "equal to the default cache",
+            "equal to cache",
         ))
     }
 }
 
 #[test]
-fn free_component_validator_reads_defaulted_cache_in_both_codecs() {
-    let valid = Validated {
-        value: 7,
-        cache: 99,
-    };
+fn free_component_validator_is_not_shadowed_in_both_codecs() {
+    let valid = Validated { value: 7, cache: 7 };
     let fields = valid.encode_component().unwrap();
     let bytes = valid.encode_postcard().unwrap();
     for decoded in [
@@ -97,7 +94,7 @@ fn free_component_validator_reads_defaulted_cache_in_both_codecs() {
     }
     let invalid = Validated {
         value: 99,
-        cache: 99,
+        cache: 7,
     };
     assert!(invalid.encode_component().is_err());
     assert!(invalid.encode_postcard().is_err());

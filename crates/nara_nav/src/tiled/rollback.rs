@@ -444,9 +444,9 @@ impl Wire for TiledNavMesh3d {
                 && g.links.entries.values().all(|link| {
                     link.snap >= 0.
                         && link.anchors.iter().all(|a| {
-                            g.tiles.get(&a.face.tile).is_some_and(|t| {
-                                (a.face.triangle as usize) < t.mesh.triangles().len()
-                            })
+                            g.view()
+                                .tile(a.face.tile.into())
+                                .is_some_and(|t| (a.face.triangle as usize) < t.triangles().len())
                         })
                 }),
         )?;

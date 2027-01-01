@@ -75,7 +75,7 @@ pub(super) fn parse_component_args(attributes: &[Attribute]) -> Result<Component
             } else if meta.path.is_ident("crate") {
                 let literal: LitStr = meta.value()?.parse()?;
                 let path = literal.parse()?;
-                set_once(&mut args.crate_path, path, literal.span(), "crate")
+                set_once(&mut args.crate_path, path, meta.path.span(), "crate")
             } else if meta.path.is_ident("authoring_initial") {
                 set_once(
                     &mut args.authoring_initial,
@@ -118,12 +118,8 @@ pub(super) fn component_identity(
     Ok((id, value))
 }
 
-pub(super) fn parse_field(
-    field: Field,
-    component_capabilities: Option<(&[Capability], &[Capability])>,
-) -> Result<PersistentField> {
-    if let Some(attribute) = field
-        .attrs
+pub(super) fn reject_cfg_attrs(attrs: &[Attribute]) -> Result<()> {
+    if let Some(attribute) = attrs
         .iter()
         .find(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
     {
@@ -132,6 +128,15 @@ pub(super) fn parse_field(
             "configuration-dependent persistent fields are not supported",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn parse_field(
+    field: Field,
+    tuple_payload: bool,
+    component_capabilities: Option<(&[Capability], &[Capability])>,
+) -> Result<PersistentField> {
+    reject_cfg_attrs(&field.attrs)?;
     let ident = field
         .ident
         .ok_or_else(|| Error::new_spanned(&field.ty, "persistent field must be named"))?;
@@ -142,6 +147,12 @@ pub(super) fn parse_field(
         .filter(|attribute| attribute.path().is_ident("schema"))
     {
         attribute.parse_nested_meta(|meta| {
+            if tuple_payload && (meta.path.is_ident("default") || meta.path.is_ident("id")) {
+                return Err(Error::new_spanned(
+                    &meta.path,
+                    "a tuple payload cannot declare default or id",
+                ));
+            }
             if component_capabilities.is_none()
                 && [
                     "alias",

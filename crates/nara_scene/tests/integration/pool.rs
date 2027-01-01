@@ -192,3 +192,102 @@ fn evicting_pooled_ancestors_preserves_active_descendants_and_release_hooks() {
         }
     }
 }
+
+#[test]
+fn elevated_registration_retains_a_reusable_subtree_and_preserves_disabled_children() {
+    use nara_ecs::ChildOf;
+    let mut world = World::new();
+    let mut pool = EntityPool::default();
+    pool.trim_for_pressure(&mut world, nara_core::MemoryPressureLevel::Elevated);
+    let root = pool.acquire(&mut world, "new", spawn, |_, _| {});
+    let child = world.spawn(ChildOf(root)).id();
+    let grandchild = world.spawn(ChildOf(child)).id();
+    let hidden = world.spawn((ChildOf(root), Disabled)).id();
+    assert!(pool.release(&mut world, root, |_, _| {}));
+    for id in [root, child, grandchild, hidden] {
+        assert!(world.get::<Disabled>(id).is_some());
+    }
+    assert_eq!(root, pool.acquire(&mut world, "new", spawn, |_, _| {}));
+    for id in [root, child, grandchild] {
+        assert!(world.get::<Disabled>(id).is_none());
+    }
+    assert!(world.get::<Disabled>(hidden).is_some());
+}
+
+#[test]
+fn release_hook_can_despawn_or_transfer_to_another_pool() {
+    let mut world = World::new();
+    let mut first = pool(2);
+    let mut second = pool(2);
+    let root = first.acquire(&mut world, "bullet", spawn, |_, _| {});
+    first.release(&mut world, root, |w, e| {
+        w.despawn(e);
+    });
+    let next = first.acquire(&mut world, "bullet", spawn, |_, _| {});
+    assert!(!first.release(&mut world, next, |w, e| {
+        second.acquire(w, "bullet", |_| e, |_, _| {});
+    }));
+    assert_eq!(first.stats("bullet").idle, 0);
+    assert_eq!(second.stats("bullet").active, 1);
+    assert!(world.get::<Disabled>(next).is_none());
+}
+
+#[test]
+fn clear_does_not_reenable_parked_children_and_pop_skips_reparented_children() {
+    use nara_ecs::ChildOf;
+
+    let mut world = World::new();
+    let mut pool = EntityPool::default();
+    pool.register_pool(
+        "unit",
+        EntityPoolConfig {
+            initial_capacity: 0,
+            max_idle: 4,
+        },
+    );
+
+    // 1) clear() must evict idle roots directly while children are still Disabled
+    // (so On<Despawn<Disabled>> fires for the parked child, and a child detached while
+    // parked keeps its Disabled state untouched).
+    let despawned_while_disabled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Entity>::new()));
+    let log_despawn = despawned_while_disabled.clone();
+    world.add_observer(
+        move |ev: nara_ecs::On<nara_ecs::lifecycle::Despawn<Disabled>>| {
+            log_despawn.lock().unwrap().push(ev.entity);
+        },
+    );
+    let parent = pool.acquire(&mut world, "unit", |w| w.spawn_empty().id(), |_, _| {});
+    let child = world.spawn(ChildOf(parent)).id();
+    let detached_before_clear = world.spawn(ChildOf(parent)).id();
+    let other_holder = world.spawn_empty().id();
+    assert!(pool.release(&mut world, parent, |_, _| {}));
+    assert!(world.get::<Disabled>(child).is_some());
+    assert!(world.get::<Disabled>(detached_before_clear).is_some());
+    world
+        .entity_mut(detached_before_clear)
+        .insert(ChildOf(other_holder));
+    despawned_while_disabled.lock().unwrap().clear();
+    pool.clear(&mut world, "unit");
+    assert!(
+        world.get::<Disabled>(detached_before_clear).is_some(),
+        "clear() must not re-enable a child detached while parked"
+    );
+    assert!(
+        despawned_while_disabled.lock().unwrap().contains(&child),
+        "clear() must despawn parked child while it still carries Disabled (not via pop())"
+    );
+
+    // 2) pop() must not remove Disabled from a child reparented away while parked.
+    let parent2 = pool.acquire(&mut world, "unit", |w| w.spawn_empty().id(), |_, _| {});
+    let other_root = world.spawn_empty().id();
+    let child2 = world.spawn(ChildOf(parent2)).id();
+    assert!(pool.release(&mut world, parent2, |_, _| {}));
+    assert!(world.get::<Disabled>(child2).is_some());
+    world.entity_mut(child2).insert(ChildOf(other_root));
+    let reused = pool.acquire(&mut world, "unit", |w| w.spawn_empty().id(), |_, _| {});
+    assert_eq!(reused, parent2);
+    assert!(
+        world.get::<Disabled>(child2).is_some(),
+        "detached child must keep its Disabled state when former parent is reused"
+    );
+}

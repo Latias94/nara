@@ -19,7 +19,7 @@ use crate::{CameraProjection, WindField3d, wind::WindNoise};
 use super::super::{
     DeviceData, DrawPass, Gpu3dPass, MeshDrawContext, MeshPool, Scene, ShadowFallback,
     batch::{BatchScratch, ViewBatches},
-    clusters::{ClusterGrid, ClusterLists},
+    clusters::{ClusterLists, RelativeGrid},
     ibl::{self, CaptureRequest, CaptureWork},
     lighting::{LightData, ViewLights},
     local_shadows::TileData,
@@ -355,6 +355,7 @@ impl DeviceData {
             shadow_views: Vec::new(),
             geometry: Some(geometry),
             wind: WindBindings::new(context, wind),
+            raster_origins: Vec::new(),
             irradiance_grids: Vec::new(),
         };
         let (ibl, probes) = self.ibl.capture_bindings(context)?;
@@ -497,8 +498,9 @@ fn capture_face(
     data.set_scene_color_viewport(viewport, extent);
     data.globals = wind.globals(request.absolute_origin());
     let local = &lights.data()[lights.directional_count()..];
-    let grid = ClusterGrid::new(camera, viewport, Default::default());
-    data.cluster = grid.view;
+    let grid = RelativeGrid::new(camera, origin, viewport, Default::default());
+    data.cluster = grid.world_view();
+    data.fog.set_near_center(grid.near_center(origin));
     data.decal_view = [0; 4];
     let (words, _) = clusters.pack_view(
         (!local.is_empty()).then(|| {

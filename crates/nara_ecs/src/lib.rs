@@ -46,7 +46,9 @@ mod authoring {
 }
 
 mod cached_query;
+mod mutate;
 
+pub use mutate::mutate_component;
 pub use prelude::*;
 
 /// Component hooks and lifecycle patterns for observers such as `On<Add<Player>>`.

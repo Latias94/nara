@@ -50,7 +50,7 @@ fn hybrid(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     let camera = package::post::camera_inputs::camera;
     let distance = camera.parameters.z;
     let layers = u32(fract(camera.parameters.x) * 256.0);
-    if abs(screen.a) > 0.0 || layers == 0u {
+    if abs(screen.a) >= 1.0 || layers == 0u {
         return screen;
     }
     let uv = (pixel - camera.viewport.xy) / camera.viewport.zw;
@@ -62,8 +62,8 @@ fn hybrid(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     let bias = min(camera.parameters.y * 0.15, 0.025);
     let start = eye_pos + normal * bias;
     let origin = camera.tilt.xyz + to_world(start);
-    let magnitude = abs(origin);
-    let t_min = max(max(0.02, bias), max(magnitude.x, max(magnitude.y, magnitude.z)) * 1e-5);
+    let origin_mag = max(abs(origin.x), max(abs(origin.y), abs(origin.z)));
+    let t_min = max(max(0.02, bias), origin_mag * 1e-5);
     let valid_ray = package::post::finite::finite_vector(vec4f(origin, t_min))
         && package::post::finite::finite_vector(vec4f(direction, distance))
         && t_min < distance && dot(direction, direction) > 0.0;
@@ -81,9 +81,13 @@ fn hybrid(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
         let color = hit_radiance(position, material.emissive_metallic.rgb);
         let sample = package::post::ssr::ReflectionHit(color, position);
         let filtered = package::post::ssr::filter_reflection(sample, eye_pos, normal, color, surface.w);
-        return vec4f(filtered.rgb, package::post::ssr::signed_confidence(filtered.a, surface.w));
+        // Screen RGB already includes the smooth edge fade. Fill only missing coverage.
+        let coverage = abs(screen.a);
+        let combined = coverage + (1.0 - coverage) * filtered.a;
+        return vec4f(screen.rgb + (1.0 - coverage) * filtered.rgb,
+            package::post::ssr::signed_confidence(combined, surface.w));
     }
-    return vec4f(0.0);
+    return screen;
 }
 
 @compute @workgroup_size(8, 8)

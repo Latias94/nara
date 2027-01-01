@@ -151,17 +151,48 @@ fn generated_code_handles_raw_names_qualified_primitives_and_unit_components() {
 }
 
 #[test]
-fn tuple_payload_rejects_bare_and_explicit_defaults() {
-    for default in [quote!(default), quote!(default = 7)] {
+fn tuple_payload_rejects_record_only_attributes() {
+    for attr in [quote!(default), quote!(default = 7), quote!(id = "other")] {
         let err = values::expand_value(parse_quote! {
             #[schema(crate = "runtime")]
             enum Value {
                 #[schema(discriminant = 1)]
-                Item(#[schema(#default)] u32),
+                Item(#[schema(#attr)] u32),
             }
         })
         .unwrap_err();
-        assert_eq!(err.to_string(), "a tuple payload cannot declare default");
+        assert_eq!(
+            err.to_string(),
+            "a tuple payload cannot declare default or id"
+        );
+    }
+}
+
+#[test]
+fn conditional_variants_and_newtypes_are_rejected_before_expansion() {
+    for input in [
+        parse_quote!(
+            #[schema(crate = "reflect")]
+            enum State {
+                #[cfg(any())]
+                #[schema(discriminant = 1)]
+                Active,
+            }
+        ),
+        parse_quote!(
+            #[schema(crate = "reflect", bitmask(bits = 8))]
+            struct Flags(#[cfg_attr(any(), doc = "x")] u8);
+        ),
+    ] {
+        assert!(values::expand_value(input).is_err());
+    }
+}
+
+#[test]
+fn invalid_steps_are_macro_errors() {
+    for step in [quote!(0), quote!(-0.1), quote!(1e400), quote!(1e40f32)] {
+        let field = parse_quote!(#[schema(step=#step)] size:f32);
+        assert!(parse_field(field, false, Some((&[], &[]))).is_err());
     }
 }
 

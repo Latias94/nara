@@ -239,15 +239,6 @@ pub(super) fn commit_instance(
         || entry.region != region
         || entry.generation != generation
         || region.is_some_and(|r| manager.region_instances.get(&r) != Some(&instance))
-        || key.is_some_and(|k| {
-            world
-                .get_resource::<SceneActivationGate>()
-                .is_none_or(|gate| {
-                    gate.is_aborted(k)
-                        || gate.publish_attempt(k) != attempt
-                        || (attempt.is_some() && !gate.is_publish_acked(k))
-                })
-        })
         || !placements.valid(world)
         || promotion.is_some_and(|previous| manager.main != previous)
         || kind.superseded(manager)
@@ -286,13 +277,6 @@ pub(super) fn commit_instance(
             validate(world, &entry.entities)
         })()
     };
-    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-    let result = result.and_then(|()| {
-        if let Some(batch) = reload_batch {
-            batch.commit(world)?;
-        }
-        Ok(())
-    });
     let result = result.and_then(|()| {
         key.zip(world.get_resource::<PartitionChunkLedger>())
             .map(|(k, ledger)| ledger.prepare_region_publish(k))
@@ -300,6 +284,23 @@ pub(super) fn commit_instance(
             .map_err(SceneError::from)
     });
     let result = result.and_then(|plan| {
+        // Consume this exact attempt before making any reload or ledger writes.
+        if let Some(key) = key {
+            let mut gate = world
+                .get_resource_mut::<SceneActivationGate>()
+                .ok_or_else(cancelled)?;
+            let admitted = match attempt {
+                Some(attempt) => gate.commit_publish_attempt(key, attempt),
+                None => !gate.is_aborted(key) && !gate.is_publish_pending(key),
+            };
+            if !admitted {
+                return Err(cancelled());
+            }
+        }
+        #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+        if let Some(batch) = reload_batch {
+            batch.commit(world)?;
+        }
         if let Some(plan) = plan {
             let (_, suppressed_despawned, suppressed_migrated) = region
                 .map(|r| {
@@ -334,15 +335,6 @@ pub(super) fn commit_instance(
             return Err(error);
         }
     };
-    // No callbacks between final validation and publication.
-    if let (Some(attempt), Some(key)) = (attempt, key)
-        && !world
-            .resource_mut::<SceneActivationGate>()
-            .commit_publish_attempt(key, attempt)
-    {
-        rollback_staging(world, instance, retain_on_failure);
-        return Err(cancelled());
-    }
     // Publish the incoming instance before any retirement hook can run.
     if kind == ActivationKind::Transition {
         transition::mark_published(world);

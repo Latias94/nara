@@ -487,3 +487,67 @@ fn compiled_faces_reject_hex_context_and_changed_target_kind() {
         assert_eq!(snapshot.cell([0; 3]), Some(original));
     }
 }
+
+#[test]
+fn unloaded_face_does_not_match_an_exposed_tile() {
+    let mut m = GridMap3d::default();
+    let mut logical = GridPaletteEntry::new(pid(2), "logical", Solid);
+    logical.visual = VisualRepr::AutoTileLogical {
+        ruleset_id: 7,
+        fallback_shape: Solid,
+        faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+        uv_scale: 1.,
+    };
+    m.insert_palette_entry(logical).unwrap();
+    m.insert_palette_entry(GridPaletteEntry::new(pid(1), "exposed", Solid))
+        .unwrap();
+    m.set_rules(RuleTileResolver {
+        rules: vec![RuleTile {
+            ruleset_id: 7,
+            required: 0,
+            forbidden: 1 << PosX as u8,
+            target: pid(1),
+            yaw: Yaw4::Rot90,
+        }],
+    })
+    .unwrap();
+    let p = P::new(15, 0, 0);
+    put(&mut m, &[p], 2);
+    let resolved = |m: &GridMap3d| m.resolve_cell(p).anchor().unwrap().value.palette_id;
+    assert_eq!(resolved(&m), pid(1));
+    put(&mut m, &[P::new(16, 0, 0)], 1);
+    m.unload_chunks(&[C::new(1, 0, 0)]).unwrap();
+    assert_eq!(resolved(&m), pid(2));
+}
+
+#[test]
+fn hex_snapshot_validates_orientation_even_for_a_cached_palette_entry() {
+    struct CubeOnlySecondCell;
+    impl GridResolver for CubeOnlySecondCell {
+        fn resolve_cell(&self, _: &ResolverContext<'_>, coord: P) -> ResolvedCell {
+            let mut value = value(1);
+            if coord.x == 1 {
+                value.orientation = GridOrientation::from_raw_cube(12).unwrap();
+            }
+            ResolvedCell::Occupied {
+                anchor: ResolvedAnchor { coord, value },
+                local: [0; 3],
+            }
+        }
+    }
+    let topology = GridTopology::HexPointyPrism;
+    let mut map = GridMap3d::new(Vec3::ONE, topology, hex_palette(topology)).unwrap();
+    let mut logical = GridPaletteEntry::new(pid(10), "logical", Solid);
+    logical.visual = VisualRepr::AutoTileLogical {
+        ruleset_id: 7,
+        fallback_shape: Solid,
+        faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+        uv_scale: 1.,
+    };
+    map.insert_palette_entry(logical).unwrap();
+    put(&mut map, &[P::default(), P::new(1, 0, 0)], 10);
+    assert!(matches!(
+        ResolvedChunkSnapshot::capture_with_resolver(&map, C::default(), &CubeOnlySecondCell),
+        Err(E::InvalidOrientation)
+    ));
+}

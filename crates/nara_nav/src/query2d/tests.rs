@@ -599,3 +599,146 @@ fn manual_revalidation_applies_the_agents_area_mask_after_a_carve() {
     agent.area_mask = crate::NavAreaMask::ALL;
     assert!(agent.advance_with_query(&nav, start, 0.2).x > start.x);
 }
+
+#[test]
+fn only_bound_bidirectional_crossings_survive_rounded_coincident_endpoints() {
+    let mesh = NavMesh2dAsset::new(vec![Vec2::ZERO, Vec2::X, Vec2::Y], vec![[0, 1, 2]]).unwrap();
+    let mut nav = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    let id = nav
+        .add_off_mesh_link(OffMeshLink2d {
+            start: Vec2::splat(0.125),
+            end: Vec2::splat(0.375),
+            bidirectional: true,
+            cost_multiplier: 1.,
+            max_snap_distance: 0.,
+            area: crate::NavAreaId(0),
+            tag: 1,
+        })
+        .unwrap();
+    let shift = Vec2::splat(16_777_216.);
+    nav.sync_origin(shift.as_dvec2());
+    let saved = crate::ActiveOffMeshLink2d {
+        id,
+        start: shift,
+        end: shift,
+        progress: 0.5,
+        tag: 1,
+        area: crate::NavAreaId(0),
+    };
+    let bound = nav.resolve_crossing(&saved, true, nav.filter()).unwrap();
+    assert_eq!(bound.anchors.map(DVec2::as_vec2), [shift; 2]);
+    assert!(nav.resolve_crossing(&saved, false, nav.filter()).is_none());
+}
+
+#[test]
+fn carving_charges_staged_tiles_and_defers_a_failed_group_once() {
+    use hodox::verim::DVec2 as Point;
+    let mesh = NavMesh2dAsset::new_tiled(
+        vec![
+            Vec2::ZERO,
+            Vec2::new(8., 0.),
+            Vec2::new(8., 4.),
+            Vec2::new(0., 4.),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+        Vec2::ZERO,
+        4.,
+    )
+    .unwrap();
+    let mut query = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    query.begin_tick(7);
+    let runtime = &mut query.runtime;
+    let obstacle = hodox::DynamicObstacle::aabb(Point::new(3.5, 1.5), Point::new(4.5, 2.5));
+    runtime
+        .replace_obstacles(std::iter::once(obstacle))
+        .unwrap();
+    let before = runtime.history.seq;
+    let empty = runtime.carve(0).unwrap();
+    assert_eq!(empty.tick, 7);
+    assert!(empty.publications.is_empty() && empty.deferred.is_empty());
+    let limits = hodox::CarveBudget {
+        max_output_faces: 0,
+        ..Default::default()
+    };
+    let failed = runtime.carve_with_limits(32, limits).unwrap();
+    assert_eq!(failed.deferred.len(), 1);
+    assert!(failed.publications.is_empty());
+    let staged = runtime.carve(1).unwrap();
+    assert!(staged.publications.is_empty() && staged.deferred.is_empty());
+    assert_eq!(runtime.history.seq, before);
+    let published = runtime.carve(1).unwrap();
+    assert_eq!(published.publications.len(), 1);
+    assert_eq!(runtime.history.seq, before + 1);
+    assert_eq!(query.view().dirty_tile_count(), 0);
+}
+
+#[test]
+fn deferred_carve_group_never_starves_higher_deferral_group_in_same_tick() {
+    use hodox::verim::DVec2 as Point;
+    let mesh = NavMesh2dAsset::new_tiled(
+        vec![
+            Vec2::ZERO,
+            Vec2::new(16., 0.),
+            Vec2::new(16., 4.),
+            Vec2::new(0., 4.),
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+        Vec2::ZERO,
+        4.,
+    )
+    .unwrap();
+    let mut query = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    let runtime = &mut query.runtime;
+    // Dirty tile (3, 0) (Group B) and defer it twice so its deferral_count = 2.
+    let obs_b = hodox::DynamicObstacle::aabb(Point::new(13.5, 1.5), Point::new(14.5, 2.5));
+    runtime
+        .replace_obstacles(std::iter::once(obs_b.clone()))
+        .unwrap();
+    let zero_limits = hodox::CarveBudget {
+        max_output_faces: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        runtime
+            .carve_with_limits(1, zero_limits)
+            .unwrap()
+            .deferred
+            .len(),
+        1
+    );
+    assert_eq!(
+        runtime
+            .carve_with_limits(1, zero_limits)
+            .unwrap()
+            .deferred
+            .len(),
+        1
+    );
+    // Now dirty tile (0, 0) (Group A, deferral_count = 0) with 6 scattered boxes so Group A
+    // exceeds `max_output_faces: 12` while Group B (1 box) fits cleanly.
+    let mut all = vec![obs_b];
+    for i in 0..6 {
+        let x = 0.4 + i as f64 * 0.55;
+        let y = if i % 2 == 0 { 0.8 } else { 2.4 };
+        all.push(hodox::DynamicObstacle::aabb(
+            Point::new(x, y),
+            Point::new(x + 0.3, y + 0.3),
+        ));
+    }
+    runtime.replace_obstacles(all.into_iter()).unwrap();
+    let tight = hodox::CarveBudget {
+        max_output_faces: 32,
+        ..Default::default()
+    };
+    let report = runtime.carve_with_limits(8, tight).unwrap();
+    assert_eq!(
+        report.deferred.len(),
+        1,
+        "complex group A should defer under tight max_output_faces"
+    );
+    assert_eq!(
+        report.publications.len(),
+        1,
+        "group B (deferral_count = 2) must publish in the same tick instead of starving behind group A"
+    );
+}

@@ -1,125 +1,19 @@
 use crate::runtime::ApplyStep;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use glam::DVec2;
 use nara_app::FixedTime;
-use nara_core::{Affine2, Affine3A, Vec2};
-use nara_ecs::{
-    ChildOf, DetectChangesMut, Entity, Local, Mut, ParamSet, Query, Res, ResMut, Resource, With,
-    bevy_ecs::system::{QueryParamBuilder, SystemParamBuilder},
-};
-use nara_scene::{
-    EntityIdentity, EntityOrderKey,
-    spatial::{SpatialAffineOverride, Transform},
-};
+use nara_core::{Affine2, Vec2};
+use nara_ecs::{DetectChangesMut, Entity, Local, Mut, Query, Res, ResMut, Resource, With};
+use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform};
 
 use crate::{
     MotionMode, NavAreaMask, NavMesh2dQuery, RepathBudget, nonnegative,
     orca::{Body, Crowd, Intent, OrcaScratch},
+    pose::{PoseCache, TransformAccess},
 };
 
 use super::{NavAgent2d, NavObstacle2d, Travel};
-
-type LocalPose = (Option<Transform>, Option<SpatialAffineOverride>);
-type Poses<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Option<&'static Transform>,
-        Option<&'static ChildOf>,
-        Option<&'static SpatialAffineOverride>,
-    ),
->;
-pub(crate) fn pose_query_builder() -> impl SystemParamBuilder<Poses<'static, 'static>> + Send + Sync
-{
-    QueryParamBuilder::new(crate::runtime::include_disabled)
-}
-type TransformAccess<'w, 's> = ParamSet<
-    'w,
-    's,
-    (
-        Poses<'static, 'static>,
-        Query<'static, 'static, &'static mut Transform>,
-    ),
->;
-
-#[derive(Clone, Copy)]
-struct Pose {
-    affine: Affine2,
-    full: Affine3A,
-    depth: usize,
-}
-
-#[derive(Default)]
-struct PoseCache {
-    entries: HashMap<Entity, Option<Pose>>,
-    chain: Vec<(Entity, LocalPose)>,
-    visiting: HashSet<Entity>,
-}
-
-impl PoseCache {
-    const ROOT: Pose = Pose {
-        affine: Affine2::IDENTITY,
-        full: Affine3A::IDENTITY,
-        depth: 0,
-    };
-
-    fn resolve(&mut self, entity: Entity, poses: &Poses<'_, '_>) -> Option<Pose> {
-        let mut next = Some(entity);
-        let mut result = Some(Self::ROOT);
-        while let Some(ancestor) = next {
-            if let Some(&cached) = self.entries.get(&ancestor) {
-                result = cached;
-                break;
-            }
-            if !self.visiting.insert(ancestor) {
-                result = None;
-                break;
-            }
-            let Ok((local, parent, exact)) = poses.get(ancestor) else {
-                break;
-            };
-            self.chain
-                .push((ancestor, (local.copied(), exact.copied())));
-            next = parent.map(ChildOf::parent);
-        }
-        self.visiting.clear();
-        for (entity, (local, exact)) in self.chain.drain(..).rev() {
-            result =
-                result.and_then(|parent| Self::compose(parent, local.as_ref(), exact.as_ref()));
-            self.entries.insert(entity, result);
-        }
-        result
-    }
-
-    fn parent(&mut self, entity: Entity, poses: &Poses<'_, '_>) -> Option<Pose> {
-        match poses.get(entity).ok()?.1 {
-            Some(parent) => self.resolve(parent.parent(), poses),
-            None => Some(Self::ROOT),
-        }
-    }
-
-    fn compose(
-        parent: Pose,
-        local: Option<&Transform>,
-        exact: Option<&SpatialAffineOverride>,
-    ) -> Option<Pose> {
-        let full = exact.map_or_else(
-            || local.map_or(parent.full, |local| parent.full * local.affine()),
-            |exact| (parent.full.as_daffine3() * exact.0).as_affine3a(),
-        );
-        let affine = Affine2::from_cols(
-            full.matrix3.x_axis.truncate(),
-            full.matrix3.y_axis.truncate(),
-            full.translation.truncate(),
-        );
-        full.is_finite().then_some(Pose {
-            affine,
-            full,
-            depth: parent.depth + 1,
-        })
-    }
-}
 
 fn inverse(affine: Affine2) -> Option<Affine2> {
     let determinant = affine.matrix2.determinant();
@@ -216,7 +110,7 @@ pub(crate) fn update(
     let initial = budget.attempts.min(budget.config.searches_per_tick);
     bound.clear();
     current.clear();
-    cache.entries.clear();
+    cache.clear();
     // Keep measuring idle poses for next tick's avoidance and rollback history.
     let active = agents.iter().any(|(_, agent)| {
         agent.enabled
@@ -249,7 +143,7 @@ pub(crate) fn update(
                 && let Some((position, radius)) = nav.obstacle_pose(
                     entity,
                     obstacle,
-                    pose.affine,
+                    pose.planar(),
                     island.copied().unwrap_or_default().0,
                     footprints,
                     (attachments, bound),
@@ -281,7 +175,7 @@ pub(crate) fn update(
                 Some(
                     cache
                         .resolve(entity, &poses)?
-                        .affine
+                        .planar()
                         .transform_point2(offset),
                 )
             });
@@ -298,7 +192,7 @@ pub(crate) fn update(
                 if agent.enabled
                     && let Some(pose) = cache.resolve(entity, &poses)
                 {
-                    let position = pose.affine.translation;
+                    let position = pose.planar().translation;
                     current.insert(entity, position);
                     if agent.motion_mode != MotionMode::Manual
                         && let Some((applied, _)) = agent.motion_remainder
@@ -336,11 +230,11 @@ pub(crate) fn update(
             if agent.motion_mode == MotionMode::Transform
                 && !matches!(poses.get(entity), Ok((Some(_), _, None)))
             {
-                current.insert(entity, pose.affine.translation);
+                current.insert(entity, pose.planar().translation);
                 stop_steering(&mut agent);
                 continue;
             }
-            let position = agent.restored_position(pose.affine.translation, &nav);
+            let position = agent.restored_position(pose.planar().translation, &nav);
             current.insert(entity, position);
             // An external edit can cross a portal just before the filter changes.
             // Trace from the last applied location to retain the departure sheet.
@@ -376,7 +270,7 @@ pub(crate) fn update(
                 && (!move_transform
                     || cache
                         .parent(entity, &poses)
-                        .and_then(|pose| inverse(pose.affine))
+                        .and_then(|pose| inverse(pose.planar()))
                         .is_some());
             let travel = if can_move {
                 agent.prepare(&nav, &filter, position, dt, &mut budget.request(entity))
@@ -517,7 +411,7 @@ pub(crate) fn update(
 
     {
         let poses = transforms.p0();
-        cache.entries.clear();
+        cache.clear();
         for motion in motions.drain(..) {
             let result = cache.parent(motion.entity, &poses).and_then(|parent| {
                 let (local, _, exact) = poses.get(motion.entity).ok()?;
@@ -525,27 +419,27 @@ pub(crate) fn update(
                     return None;
                 }
                 let mut local = *local?;
-                let z_offset = parent.full.matrix3.z_axis.truncate() * local.translation.z;
+                let z_offset = parent.affine.matrix3.z_axis.truncate() * local.translation.z;
                 local.set_xy(
-                    inverse(parent.affine)?.transform_point2(motion.to.as_vec2() - z_offset),
+                    inverse(parent.planar())?.transform_point2(motion.to.as_vec2() - z_offset),
                 );
-                let pose = PoseCache::compose(parent, Some(&local), None)?;
-                Some((pose, local))
+                Some((parent, local))
             });
             let Ok((_, mut agent)) = agents.get_mut(motion.entity) else {
                 continue;
             };
-            if let Some((pose, local)) = result {
-                cache.entries.insert(motion.entity, Some(pose));
+            if let Some((parent, local)) = result
+                && let Some(position) = cache.stage(motion.entity, parent, &local)
+            {
                 staged.push((motion.entity, local));
-                let applied = pose.affine.translation;
+                let applied = position.truncate();
                 if let Some(retreat) = &mut agent.retreat {
                     retreat.last_position = applied;
                 }
+                let resumed = agent.resumed.is_some();
                 agent.commit_link_motion(motion.to, false);
                 agent.consume_waypoints(motion.to);
-                agent.motion_remainder = agent
-                    .has_path()
+                agent.motion_remainder = (resumed || agent.has_path() || agent.retreat.is_some())
                     .then_some((applied, motion.to - applied.as_dvec2()));
             } else {
                 agent.velocity = Vec2::ZERO;
@@ -583,11 +477,88 @@ fn measured_velocity(from: DVec2, to: DVec2, dt: f64) -> Vec2 {
 }
 
 fn stop_steering(agent: &mut Mut<'_, NavAgent2d>) {
-    if agent.motion_mode != MotionMode::Manual && agent.motion_remainder.is_some() {
+    if agent.motion_mode != MotionMode::Manual
+        && agent.retreat.is_none()
+        && agent.motion_remainder.is_some()
+    {
         agent.motion_remainder = None;
     }
     if agent.velocity != Vec2::ZERO || agent.desired_velocity != Vec2::ZERO {
         agent.velocity = Vec2::ZERO;
         agent.desired_velocity = Vec2::ZERO;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ActiveOffMeshLink2d, Nav2dPlugin, NavAreaId, NavMesh2dAsset, OffMeshLink2d};
+    use nara_app::App;
+    use nara_asset::AssetPlugin;
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn resumed_landing_and_paused_retreat_keep_the_exact_position() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+        let mesh = NavMesh2dAsset::new(
+            vec![Vec2::ZERO, Vec2::X * 4., Vec2::Y * 4.],
+            vec![[0, 1, 2]],
+        )
+        .unwrap();
+        let mut nav = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+        let link = OffMeshLink2d {
+            start: Vec2::splat(0.5),
+            end: Vec2::new(2.03125, 0.5),
+            area: NavAreaId(0),
+            tag: 0,
+            bidirectional: false,
+            cost_multiplier: 1.,
+            max_snap_distance: 0.,
+        };
+        let id = nav.add_off_mesh_link(link).unwrap();
+        let shift = Vec2::X * 1_048_576.;
+        nav.sync_origin(shift.as_dvec2());
+        let mut agent = NavAgent2d::autonomous(shift + Vec2::new(3., 0.5))
+            .with_speed(20.)
+            .with_radius(0.);
+        let at = agent
+            .resume_off_mesh_link_on_query(
+                &nav,
+                ActiveOffMeshLink2d {
+                    id,
+                    start: shift + link.start,
+                    end: shift + link.end,
+                    area: link.area,
+                    tag: link.tag,
+                    progress: 0.5,
+                },
+            )
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(nara_scene::WorldOriginOffset3d {
+            accumulated_offset: [-f64::from(shift.x), 0., 0.],
+            ..Default::default()
+        });
+        world.insert_resource(nav);
+        let entity = world.spawn((agent, Transform::from_xy(at.x, at.y))).id();
+        app.step_fixed(Duration::from_millis(100)).unwrap();
+        let world = app.world_mut().unwrap();
+        let applied = world
+            .get::<Transform>(entity)
+            .unwrap()
+            .translation
+            .truncate();
+        let mut agent = world.get_mut::<NavAgent2d>(entity).unwrap();
+        let expected = shift.as_dvec2() + link.end.as_dvec2();
+        assert_ne!(applied.as_dvec2(), expected);
+        assert!(agent.resumed.is_none() && !agent.has_path());
+        assert_eq!(agent.precise_position(applied), expected);
+        agent.retreat = Some(crate::repath::Retreat {
+            anchor: shift + link.start,
+            last_position: applied,
+        });
+        stop_steering(&mut agent);
+        assert_eq!(agent.precise_position(applied), expected);
     }
 }

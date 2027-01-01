@@ -1,11 +1,10 @@
 use super::*;
+use crate::mesh_builder::{RenderStreams, WeldedSurface};
 use FaceOcclusionMask as Mask;
 use GridBlockShape::*;
 use HexFace::{NegY, PosY};
 use envelope::Facet;
-use nara_asset::model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SubMeshRange};
-use nara_core::{Aabb3d, Affine3A, Mat3, Vec2, Vec4};
-use std::collections::BTreeMap;
+use nara_core::{Aabb3d, Affine3A, Mat3, Vec2};
 
 // Authored slots are Cartesian. Resolve the dominant axis of the local face
 // normal before applying orientation and nonuniform cell scale.
@@ -84,6 +83,34 @@ impl<'a> Piece<'a> {
     }
 }
 
+fn occludes(s: SnapshotView<'_>, p: Cell, side: HexFace, vertical: Option<HexFace>) -> bool {
+    let Some(neighbor) = p.hex_neighbor(side) else {
+        return false;
+    };
+    let (q, face) = match vertical {
+        Some(cap) => {
+            let Some(layer) = neighbor.hex_neighbor(cap) else {
+                return false;
+            };
+            (layer, cap.opposite())
+        }
+        None => (neighbor, side.opposite()),
+    };
+    Piece::at(s, q).is_some_and(|other| {
+        other.entry.solid_collider && other.facing(s.topology, face).occlusion_in != 0
+    })
+}
+
+// Each horizontal neighbor contributes to two corners at anchor height.
+fn ambient(s: SnapshotView<'_>, p: Cell) -> f32 {
+    let blocked: [usize; 6] =
+        std::array::from_fn(|i| usize::from(occludes(s, p, HexFace::ALL[i], None)));
+    (0..6)
+        .map(|i| [1., 0.8, 0.6][blocked[i] + blocked[(i + 1) % 6]])
+        .sum::<f32>()
+        / 6.
+}
+
 // Each corner touches two other columns. Cap AO samples those columns in
 // the outside layer. Wall AO also sees the neighbor above or below the face.
 fn ao(s: SnapshotView<'_>, p: Cell, face: HexFace, point: Point) -> f32 {
@@ -95,69 +122,27 @@ fn ao(s: SnapshotView<'_>, p: Cell, face: HexFace, point: Point) -> f32 {
         .unwrap();
     let sides = [HexFace::ALL[i], HexFace::ALL[(i + 5) % 6]];
     let vertical = if point[1] >= 0.5 { PosY } else { NegY };
-    let sample = |side: HexFace, dy: bool| {
-        let Some(mut q) = p.hex_neighbor(side) else {
-            return false;
-        };
-        if dy {
-            let Some(next) = q.hex_neighbor(vertical) else {
-                return false;
-            };
-            q = next;
-        }
-        Piece::at(s, q).is_some_and(|other| {
-            other.entry.solid_collider
-                && other
-                    .facing(
-                        s.topology,
-                        if dy {
-                            vertical.opposite()
-                        } else {
-                            side.opposite()
-                        },
-                    )
-                    .occlusion_in
-                    != 0
-        })
-    };
+    let above_or_below = |side| occludes(s, p, side, Some(vertical));
     let count = if matches!(face, PosY | NegY) {
-        sides.into_iter().filter(|&f| sample(f, true)).count()
+        sides
+            .into_iter()
+            .filter(|&side| above_or_below(side))
+            .count()
     } else {
         let side = if sides[0] == face { sides[1] } else { sides[0] };
-        usize::from(sample(side, false))
-            + usize::from(sample(face, true))
-            + usize::from(sample(side, true))
+        usize::from(occludes(s, p, side, None))
+            + usize::from(above_or_below(face))
+            + usize::from(above_or_below(side))
     };
     [1., 0.8, 0.6, 0.35][count]
 }
 
 #[derive(Default)]
-struct Surface {
-    data: NavBakeSourceGeometry,
-    weld: BTreeMap<[u32; 3], u32>,
-}
-impl Surface {
-    fn push(&mut self, points: &[Vec3]) {
-        push_welded(
-            points,
-            &mut self.weld,
-            &mut self.data.vertices,
-            &mut self.data.indices,
-        );
-    }
-}
-
-#[derive(Default)]
 struct Streams {
-    positions: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    tangents: Vec<Vec4>,
-    uvs: Vec<Vec2>,
-    colors: Vec<Vec4>,
-    groups: BTreeMap<GridMaterialBinding, Vec<u32>>,
-    collision: Surface,
-    nav: Surface,
-    walk: Surface,
+    render: RenderStreams,
+    collision: WeldedSurface,
+    nav: WeldedSurface,
+    walk: WeldedSurface,
     kits: Vec<GridKitInstance>,
     absolute: Point,
     vertex_ao: bool,
@@ -232,68 +217,31 @@ impl Streams {
             uv_phase(self.absolute, u, policy.scale),
             uv_phase(self.absolute, v, policy.scale),
         );
-        let base = self.positions.len() as u32;
-        let group = self.groups.entry(slot).or_default();
-        if vertices.len() == 4 && alpha[0] + alpha[2] < alpha[1] + alpha[3] {
-            group.extend([0, 1, 3, 1, 2, 3].map(|i| base + i));
-        } else {
-            for i in 2..vertices.len() as u32 {
-                group.extend([base, base + i - 1, base + i]);
-            }
-        }
+        self.render.polygon(slot, &alpha);
         for (point, ao) in vertices.into_iter().zip(alpha) {
             let uv = Vec2::new(point.dot(u), point.dot(v)) * policy.scale + phase;
             if !uv.is_finite() {
                 return Err(invalid());
             }
-            self.positions.push(point);
-            self.normals.push(normal);
-            self.tangents.push(u.extend(1.));
-            self.uvs.push(uv);
+            self.render.vertices.push(point);
+            self.render.normals.push(normal);
+            self.render.tangents.push(u.extend(1.));
+            self.render.uvs.push(uv);
             if self.vertex_ao {
-                self.colors.push(Vec3::ONE.extend(ao));
+                self.render.colors.push(Vec3::ONE.extend(ao));
             }
         }
         Ok(())
     }
     fn finish(self, token: PublicationToken, origin: Vec3) -> Result<GridChunkBakeOutput, Error> {
-        let mut indices = Vec::new();
-        let mut slots = Vec::new();
-        let mut ranges = Vec::new();
-        for (slot, group) in self.groups {
-            ranges.push(SubMeshRange {
-                first_index: indices.len() as u32,
-                index_count: group.len() as u32,
-            });
-            indices.extend(group);
-            slots.push(slot);
-        }
-        let mesh = if indices.is_empty() {
-            None
-        } else {
-            let attrs = MeshAttributes {
-                normals: Some(self.normals),
-                tangents: Some(self.tangents),
-                colors: self.vertex_ao.then_some(self.colors),
-                tex_coords_0: Some(self.uvs),
-                ..Default::default()
-            };
-            let mesh = MeshAsset::from_streams(
-                self.positions,
-                Indices::U32(indices),
-                attrs,
-                MeshTopology::TriangleList,
-                ranges,
-            )?;
-            Some(GridChunkMesh3d { mesh, slots })
-        };
+        let mesh = self.render.finish()?;
         let NavBakeSourceGeometry { vertices, indices } = self.collision.data;
         let collision = Aabb3d::from_points(&vertices).map(|bounds| GridChunkCollision3d {
             vertices,
             indices,
             bounds,
         });
-        let NavBakeSourceGeometry { vertices, indices } = self.walk.data;
+
         Ok(GridChunkBakeOutput {
             token,
             origin,
@@ -301,7 +249,7 @@ impl Streams {
             collision,
             kit_instances: self.kits,
             nav_source: self.nav.data,
-            walkable_surface: WalkableSurfaceProduct { vertices, indices },
+            walkable_surface: self.walk.into_walkable(),
         })
     }
 }
@@ -516,12 +464,7 @@ pub(crate) fn bake_prepared(
                     } = e.visual
                     && piece.anchor.coord == p
                 {
-                    let ambient_ao = ring(s.topology)
-                        .unwrap()
-                        .into_iter()
-                        .map(|v| ao(s, local, NegY, v))
-                        .sum::<f32>()
-                        / 6.;
+                    let ambient_ao = ambient(s, local);
                     out.kits.push(GridKitInstance {
                         anchor: p,
                         palette_id: e.id,

@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use glam::DVec3;
-use nara_core::{Affine3A, Quat, Vec3};
+#[cfg(feature = "3d")]
+use nara_core::Quat;
+use nara_core::{Affine3A, Vec3};
 use nara_ecs::{
     ChildOf, Entity, Query,
     bevy_ecs::system::{QueryParamBuilder, SystemParamBuilder},
@@ -20,6 +22,15 @@ pub(crate) type PoseQuery<'w, 's> = Query<
     ),
 >;
 
+pub(crate) type TransformAccess<'w, 's> = nara_ecs::ParamSet<
+    'w,
+    's,
+    (
+        PoseQuery<'static, 'static>,
+        Query<'static, 'static, &'static mut Transform>,
+    ),
+>;
+
 pub(crate) fn pose_query_builder()
 -> impl SystemParamBuilder<PoseQuery<'static, 'static>> + Send + Sync {
     QueryParamBuilder::new(crate::runtime::include_disabled)
@@ -30,7 +41,18 @@ pub(crate) struct WorldPose {
     pub(crate) affine: Affine3A,
     pub(crate) precise_translation: DVec3,
     pub(crate) root: Option<Entity>,
-    pub(super) depth: usize,
+    pub(crate) depth: usize,
+}
+
+#[cfg(feature = "2d")]
+impl WorldPose {
+    pub(crate) fn planar(self) -> nara_core::Affine2 {
+        nara_core::Affine2::from_cols(
+            self.affine.matrix3.x_axis.truncate(),
+            self.affine.matrix3.y_axis.truncate(),
+            self.affine.translation.truncate(),
+        )
+    }
 }
 
 impl Default for WorldPose {
@@ -92,8 +114,9 @@ impl PoseCache {
         result
     }
 
+    #[cfg(feature = "3d")]
     // Most crowds consist of roots. They need neither a hierarchy walk nor cache entries.
-    pub(super) fn agent_pose(
+    pub(crate) fn agent_pose(
         &mut self,
         entity: Entity,
         poses: &PoseQuery<'_, '_>,
@@ -106,7 +129,7 @@ impl PoseCache {
         }
     }
 
-    pub(super) fn parent(
+    pub(crate) fn parent(
         &mut self,
         entity: Entity,
         poses: &PoseQuery<'_, '_>,
@@ -118,7 +141,7 @@ impl PoseCache {
         }
     }
 
-    pub(super) fn stage(
+    pub(crate) fn stage(
         &mut self,
         entity: Entity,
         parent: WorldPose,
@@ -136,7 +159,7 @@ fn combine(
     local: Option<&Transform>,
     exact: Option<&SpatialAffineOverride>,
 ) -> Option<WorldPose> {
-    let (affine, precise_translation) = if let Some(exact) = exact {
+    let (affine, precise_translation) = if let (Some(_), Some(exact)) = (local, exact) {
         (
             (parent.affine.as_daffine3() * exact.0).as_affine3a(),
             parent.precise_translation + parent.affine.matrix3.as_dmat3() * exact.0.translation,
@@ -161,7 +184,8 @@ fn combine(
     })
 }
 
-pub(super) fn inverse(affine: Affine3A) -> Option<Affine3A> {
+#[cfg(feature = "3d")]
+pub(crate) fn inverse(affine: Affine3A) -> Option<Affine3A> {
     let determinant = affine.matrix3.determinant();
     if !determinant.is_finite() || determinant == 0.0 {
         return None;
@@ -170,7 +194,8 @@ pub(super) fn inverse(affine: Affine3A) -> Option<Affine3A> {
     inverse.is_finite().then_some(inverse)
 }
 
-pub(super) fn local_motion(
+#[cfg(feature = "3d")]
+pub(crate) fn local_motion(
     mut local: Transform,
     parent: Affine3A,
     destination: Vec3,
@@ -203,7 +228,7 @@ pub(super) fn local_motion(
     Some(local)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "3d"))]
 mod tests {
     use super::*;
     use nara_ecs::{World, bevy_ecs::system::RunSystemOnce};
@@ -220,7 +245,10 @@ mod tests {
         let agent = world
             .spawn((Transform::from_translation(Vec3::Y), ChildOf(socket)))
             .id();
-        let relay = world.spawn(ChildOf(agent)).id();
+        let relay = world
+            .spawn((ChildOf(agent), SpatialAffineOverride(affine)))
+            .id();
+        world.entity_mut(relay).remove::<Transform>();
         let child = world
             .spawn((Transform::from_translation(Vec3::Y), ChildOf(relay)))
             .id();

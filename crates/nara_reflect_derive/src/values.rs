@@ -80,6 +80,7 @@ pub(super) fn expand_value(input: DeriveInput) -> Result<TokenStream2> {
         &support_path(crate_path, input.ident.span())?,
     )
 }
+
 fn newtype_field(data: Data, label: &str, span: Span) -> Result<Field> {
     let span = match &data {
         Data::Struct(data) if !matches!(data.fields, Fields::Unit) => data.fields.span(),
@@ -90,6 +91,7 @@ fn newtype_field(data: Data, label: &str, span: Span) -> Result<Field> {
         && fields.unnamed.len() == 1
     {
         let field = fields.unnamed.pop().expect("one tuple field").into_value();
+        reject_cfg_attrs(&field.attrs)?;
         if let Some(attribute) = field
             .attrs
             .iter()
@@ -135,6 +137,7 @@ fn value_impl(
                 .variants
                 .into_iter()
                 .map(|variant| {
+                    reject_cfg_attrs(&variant.attrs)?;
                     let discriminant = discriminant(&variant)?;
                     let value = discriminant.base10_parse::<u16>().map_err(|_| {
                         Error::new(
@@ -196,7 +199,7 @@ fn value_impl(
             }
         }
     } else {
-        quote! { let _shape = ::core::option::Option::Some(&shape); #(#decoders)* }
+        quote! { let _shape = ::core::option::Option::Some(shape); #(#decoders)* }
     };
     let updates = cases
         .iter()
@@ -222,9 +225,21 @@ fn value_impl(
                 #value_shape_body
             }
 
+            fn cached_value_shape() -> ::core::result::Result<
+                ::std::borrow::Cow<'static, #support::ValidatedShape>,
+                #support::ComponentCodecError,
+            > {
+                static CACHE: ::std::sync::OnceLock<#support::ValidatedShape> = ::std::sync::OnceLock::new();
+                #support::cached_metadata(&CACHE, || {
+                    #support::ValidatedShape::new(<Self as #support::SchemaValue>::value_shape()?)
+                })
+            }
+
             fn encode(&self) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
                 let value = match self { #(#encoders,)* };
-                <Self as #support::SchemaValue>::value_shape()?.validate_value(&value)?;
+                <Self as #support::SchemaValue>::cached_value_shape()?.validate_value(
+                    <#support::ComponentValueRef as ::core::convert::From<_>>::from(&value),
+                )?;
                 ::core::result::Result::Ok(value)
             }
 
@@ -234,7 +249,10 @@ fn value_impl(
                 field: &::core::primitive::str,
             ) -> ::core::result::Result<#support::PreparedValueWrite<Self>, #support::ComponentCodecError> {
                 #prepare_update
-                let replacement = <Self as #support::SchemaValue>::decode(::core::convert::Into::into(value), field)?;
+                let replacement = <Self as #support::SchemaValue>::decode(
+                    <#support::ComponentValueRef as ::core::convert::From<_>>::from(value),
+                    field,
+                )?;
                 ::core::result::Result::Ok(::std::boxed::Box::new(move |target| *target = replacement))
             }
 
@@ -242,8 +260,9 @@ fn value_impl(
                 value: #support::ComponentValueRef<'_>,
                 _field: &::core::primitive::str,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-                let shape = <Self as #support::SchemaValue>::value_shape()?;
-                shape.validate_value(value)?;
+                let cached = <Self as #support::SchemaValue>::cached_value_shape()?;
+                cached.validate_value(value)?;
+                let shape = cached.shape();
                 #decode
             }
 
@@ -311,6 +330,7 @@ fn discriminant(variant: &syn::Variant) -> Result<LitInt> {
         "enum variant requires `#[schema(discriminant = ...)]`",
     )
 }
+
 /// Resolves field types and skipped defaults against the derived type before emitting a local Postcard visitor.
 struct ReplaceSelf<'a>(&'a Ident);
 
@@ -385,8 +405,11 @@ fn bitmask_impl(
                 fn read<'de, #deserializer_ty: #support::postcard_serde::Deserializer<'de>>(deserializer: #deserializer_ty, depth: ::core::primitive::usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, #deserializer_ty::Error> {
                     let raw = <::core::primitive::u64 as #support::PostcardField>::read(deserializer, depth, budget)?;
                     let value = #support::ComponentValue::U64(raw);
-                    <Self as #support::SchemaValue>::decode(::core::convert::Into::into(&value), "<bitmask>")
-                        .map_err(#support::postcard_serde::de::Error::custom)
+                    <Self as #support::SchemaValue>::decode(
+                        <#support::ComponentValueRef as ::core::convert::From<_>>::from(&value),
+                        "<bitmask>",
+                    )
+                    .map_err(#support::postcard_serde::de::Error::custom)
                 }
             }
         }

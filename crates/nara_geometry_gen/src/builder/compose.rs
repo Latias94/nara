@@ -1,4 +1,4 @@
-use super::{MeshBuilder3d, Vertex3d, budget, default_aux};
+use super::{AppendStreams, MeshBuilder3d, Vertex3d, budget, default_aux};
 use crate::{GeometryGenError, Invalid, Result};
 use nara_asset_formats::model::{Indices, MeshAsset, MeshAuxVertex, MeshTopology, SubMeshRange};
 use nara_core::{Affine3A, Vec2, Vec3, Vec4};
@@ -11,6 +11,76 @@ pub struct BuiltMesh3d {
 }
 
 impl MeshBuilder3d {
+    pub(super) fn extend(&mut self, mut other: Self) -> Result<()> {
+        let base = self.vertices.len();
+        let added = other.vertices.len();
+        budget(
+            base.saturating_add(added),
+            self.indices.len().saturating_add(other.indices.len()),
+        )?;
+        if base == 0 {
+            *self = other;
+            return Ok(());
+        }
+        if added == 0 {
+            return Ok(());
+        }
+        if self.tangents.is_some() && other.tangents.is_none() && !other.indices.is_empty() {
+            other.recompute_tangents()?;
+        } else if self.tangents.is_none() && other.tangents.is_some() && !self.indices.is_empty() {
+            let mut staged = self.try_clone()?;
+            staged.recompute_tangents()?;
+            staged.extend(other)?;
+            *self = staged;
+            return Ok(());
+        }
+        let streams = self.reserve_append(&other)?;
+        self.append_reserved(other, streams);
+        Ok(())
+    }
+
+    pub(crate) fn reserve_append(&mut self, other: &Self) -> Result<AppendStreams> {
+        let base = self.vertices.len();
+        let added = other.vertices.len();
+        budget(
+            base.saturating_add(added),
+            self.indices.len().saturating_add(other.indices.len()),
+        )?;
+        self.indices.try_reserve(other.indices.len())?;
+        self.face_groups.try_reserve(other.face_groups.len())?;
+        self.seams.try_reserve(other.seams.len())?;
+        self.reserve_vertices(added)?;
+        Ok(AppendStreams {
+            uv1: missing_rows(&self.uv1, &other.uv1, base, added)?,
+            aux: missing_rows(&self.aux, &other.aux, base, added)?,
+            tangents: missing_rows(&self.tangents, &other.tangents, base, added)?,
+        })
+    }
+
+    pub(crate) fn append_reserved(&mut self, other: Self, streams: AppendStreams) {
+        let base = self.vertices.len();
+        let added = other.vertices.len();
+        if streams.uv1.is_some() {
+            self.uv1 = streams.uv1;
+        }
+        if streams.aux.is_some() {
+            self.aux = streams.aux;
+        }
+        if streams.tangents.is_some() {
+            self.tangents = streams.tangents;
+        }
+        append_rows(&mut self.uv1, other.uv1, base, added);
+        append_rows(&mut self.aux, other.aux, base, added);
+        append_rows(&mut self.tangents, other.tangents, base, added);
+        let base = base as u32;
+        self.seams
+            .extend(other.seams.into_iter().map(|(i, j)| (i + base, j + base)));
+        self.vertices.extend(other.vertices);
+        self.indices
+            .extend(other.indices.into_iter().map(|i| i + base));
+        self.face_groups.extend(other.face_groups);
+    }
+
     /// Imports the drawn triangles, using their submesh ordinals as material IDs.
     pub fn from_mesh(mesh: &MeshAsset) -> Result<Self> {
         let mut builder = Self::new();
@@ -91,12 +161,30 @@ impl MeshBuilder3d {
         Ok(self)
     }
 
-    /// Sets linear RGBA colors from the current vertex index and builder-space position.
-    pub fn set_vertex_colors(&mut self, mut color: impl FnMut(usize, Vec3) -> Vec4) -> &mut Self {
-        for (index, vertex) in self.vertices.iter_mut().enumerate() {
-            vertex.color = Some(color(index, vertex.position));
-        }
+    /// Sets linear RGBA colors. Invalid input leaves all colors unchanged.
+    pub fn set_vertex_colors(&mut self, color: impl FnMut(usize, Vec3) -> Vec4) -> &mut Self {
+        let _ = self.try_set_vertex_colors(color);
         self
+    }
+
+    /// Atomically sets finite linear RGBA values in the inclusive unit interval.
+    pub fn try_set_vertex_colors(
+        &mut self,
+        mut color: impl FnMut(usize, Vec3) -> Vec4,
+    ) -> Result<&mut Self> {
+        let mut colors = Vec::new();
+        colors.try_reserve_exact(self.vertices.len())?;
+        for (i, vertex) in self.vertices.iter().enumerate() {
+            let value = color(i, vertex.position);
+            if !super::valid_color(value) {
+                return Err(Invalid("invalid linear color"));
+            }
+            colors.push(value);
+        }
+        for (vertex, value) in self.vertices.iter_mut().zip(colors) {
+            vertex.color = Some(value);
+        }
+        Ok(self)
     }
 
     /// Sets primary UVs from the vertex index and position. Regenerates tangents and splits
@@ -125,16 +213,25 @@ impl MeshBuilder3d {
         Ok(self)
     }
 
-    /// Sets secondary UVs from the current vertex index and builder-space position.
-    pub fn set_uv1(&mut self, mut uv: impl FnMut(usize, Vec3) -> Vec2) -> &mut Self {
-        self.uv1 = Some(
-            self.vertices
-                .iter()
-                .enumerate()
-                .map(|(i, v)| Some(uv(i, v.position)))
-                .collect(),
-        );
+    /// Sets secondary UVs. Invalid input leaves the previous stream unchanged.
+    pub fn set_uv1(&mut self, uv: impl FnMut(usize, Vec3) -> Vec2) -> &mut Self {
+        let _ = self.try_set_uv1(uv);
         self
+    }
+
+    /// Atomically sets finite secondary UVs, including coordinates outside the unit square.
+    pub fn try_set_uv1(&mut self, mut uv: impl FnMut(usize, Vec3) -> Vec2) -> Result<&mut Self> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(self.vertices.len())?;
+        for (i, vertex) in self.vertices.iter().enumerate() {
+            let value = uv(i, vertex.position);
+            if !value.is_finite() {
+                return Err(Invalid("non-finite UV"));
+            }
+            rows.push(Some(value));
+        }
+        self.uv1 = Some(rows);
+        Ok(self)
     }
 
     /// Sets auxiliary lanes from the vertex index, position, shading normal, UV0, and existing row.
@@ -162,6 +259,10 @@ impl MeshBuilder3d {
     pub fn build_with_material_groups(mut self) -> Result<BuiltMesh3d> {
         self.validate_faces()?;
         self.ensure_tangents()?;
+        self.finish_material_groups()
+    }
+
+    pub(super) fn finish_material_groups(mut self) -> Result<BuiltMesh3d> {
         let mut material_groups = Vec::new();
         let mut ranges = Vec::new();
         // Most imports are already grouped. Only interleaved parts need a permutation.
@@ -214,4 +315,31 @@ fn copy_rows<T: Copy>(rows: Option<&[T]>) -> Result<Option<Vec<Option<T>>>> {
     values.try_reserve_exact(rows.len())?;
     values.extend(rows.iter().copied().map(Some));
     Ok(Some(values))
+}
+
+fn missing_rows<T>(
+    dest: &Option<Vec<Option<T>>>,
+    source: &Option<Vec<Option<T>>>,
+    base: usize,
+    added: usize,
+) -> Result<Option<Vec<Option<T>>>> {
+    if dest.is_some() || source.is_none() {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(base + added)?;
+    rows.resize_with(base, || None);
+    Ok(Some(rows))
+}
+fn append_rows<T>(
+    dest: &mut Option<Vec<Option<T>>>,
+    src: Option<Vec<Option<T>>>,
+    base: usize,
+    added: usize,
+) {
+    if let Some(rows) = src {
+        dest.as_mut().unwrap().extend(rows);
+    } else if let Some(rows) = dest {
+        rows.resize_with(base + added, || None);
+    }
 }

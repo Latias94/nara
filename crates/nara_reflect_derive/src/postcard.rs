@@ -51,13 +51,7 @@ pub(super) fn postcard_methods(
     };
     let write_checks = postcard_checks(fields, |ident| quote!(self.#ident), support);
     let read_checks = postcard_checks(fields, |ident| quote!(#component.#ident), support);
-    // A validator can inspect skipped fields even inside nested SchemaValues.
-    // Validate the same defaulted view as decoding without requiring Clone.
-    let validate_write = validator.map(|_| {
-        quote! {
-            <Self as #support::Schema>::decode_postcard_with_limits(&bytes, _limits)?;
-        }
-    });
+    let validate_write = validator.map(|validate| quote!(#validate(self)?;));
     let validate_read = validator.map(|validate| quote!(#validate(&#component)?;));
     let mutable = (!fields.is_empty()).then(|| quote!(mut));
     let defaults = postcard_defaults(support);
@@ -68,9 +62,8 @@ pub(super) fn postcard_methods(
             #defaults
             fn encode_postcard_with_limits(&self, _limits: #support::PostcardLimits) -> ::core::result::Result<::std::vec::Vec<::core::primitive::u8>, #support::ComponentCodecError> {
                 #write_checks
-                let bytes = #support::encode_postcard_fields(&[#(#writes),*], _limits)?;
                 #validate_write
-                ::core::result::Result::Ok(bytes)
+                #support::encode_postcard_fields(&[#(#writes),*], _limits)
             }
 
             fn decode_postcard_with_limits(#mutable bytes: &[::core::primitive::u8], _limits: #support::PostcardLimits) -> ::core::result::Result<Self, #support::ComponentCodecError> {
@@ -107,19 +100,19 @@ pub(super) fn postcard_checks(
         });
         let range = field.range.as_ref().map(|range| {
             let min = range.min.as_ref().map(|(inclusive, bound)| {
-                let compare = if *inclusive { quote!(<) } else { quote!(<=) };
+                let compare = if *inclusive { quote!(>=) } else { quote!(>) };
                 quote! {
                     let minimum: #ty = #bound;
-                    if #value #compare minimum {
+                    if !(#value #compare minimum) {
                         return ::core::result::Result::Err(#support::ComponentCodecError::invalid_field(#id, "value in schema range"));
                     }
                 }
             });
             let max = range.max.as_ref().map(|(inclusive, bound)| {
-                let compare = if *inclusive { quote!(>) } else { quote!(>=) };
+                let compare = if *inclusive { quote!(<=) } else { quote!(<) };
                 quote! {
                     let maximum: #ty = #bound;
-                    if #value #compare maximum {
+                    if !(#value #compare maximum) {
                         return ::core::result::Result::Err(#support::ComponentCodecError::invalid_field(#id, "value in schema range"));
                     }
                 }

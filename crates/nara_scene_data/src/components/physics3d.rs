@@ -110,6 +110,26 @@ impl Default for Collider3dSource {
     }
 }
 
+// Pick the longest baseline, then the largest triangle on that baseline.
+// Testing the remaining heights is linear even for a large planar input.
+fn spans_volume(vertices: &[Vec3]) -> bool {
+    if vertices.len() < 4 || !vertices.iter().all(|p| p.is_finite()) {
+        return false;
+    }
+    let origin = vertices[0].as_dvec3();
+    let offsets = vertices.iter().map(|v| v.as_dvec3() - origin);
+    let longest =
+        |a: &glam::DVec3, b: &glam::DVec3| a.length_squared().total_cmp(&b.length_squared());
+    let axis = offsets.clone().max_by(longest).unwrap();
+    let normal = offsets
+        .clone()
+        .map(|v| axis.cross(v))
+        .max_by(longest)
+        .unwrap();
+    let tolerance = 64.0 * f64::EPSILON * axis.length().powi(3);
+    offsets.into_iter().any(|v| normal.dot(v).abs() > tolerance)
+}
+
 impl Collider3dSource {
     #[must_use]
     pub fn mesh_mode(&self) -> Option<MeshColliderMode> {
@@ -135,9 +155,7 @@ impl Collider3dSource {
                     && self.half_height.is_finite()
                     && self.half_height > 0.0
             }
-            "convex_hull" => {
-                self.vertices.len() >= 4 && self.vertices.iter().all(|vertex| vertex.is_finite())
-            }
+            "convex_hull" => spans_volume(&self.vertices),
             "trimesh" => {
                 !self.indices.0.is_empty()
                     && self.indices.0.len().is_multiple_of(3)

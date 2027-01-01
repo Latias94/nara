@@ -153,6 +153,9 @@ impl ComponentFieldSchema {
     #[doc(hidden)]
     #[must_use]
     pub fn with_reference_capabilities(mut self) -> Self {
+        if self.shape.validate().is_err() {
+            return self;
+        }
         if self.shape.declares_kind(ComponentValueKind::AssetRef) {
             self.capabilities.insert(ComponentCapability::AssetRef);
         }

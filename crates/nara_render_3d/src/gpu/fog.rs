@@ -132,6 +132,11 @@ impl ViewFog {
         self
     }
 
+    // The stock mesh cluster lookup and volume fog share the raster-relative near plane.
+    pub(super) fn set_near_center(&mut self, center: Vec3) {
+        self.near_center[..3].copy_from_slice(&center.to_array());
+    }
+
     pub(super) fn with_exposure(mut self, stops: f32) -> Self {
         self.near_center[3] = if stops.is_finite() {
             stops.clamp(-32.0, 32.0).exp2()

@@ -397,11 +397,13 @@ fn p2_4_zero_cone_locks_tightly_and_micro_contact_correction_writes_back() {
         plane,
         ColliderWorld::from_world(origin, shape, global).unwrap(),
     )];
+    let collider_index: EntityHashMap<usize> = [(plane, 0)].into_iter().collect();
     let frame = Frame {
         dt: 1.0 / 120.0,
         time: 0.0,
         wind: None,
         colliders: &colliders,
+        collider_index: &collider_index,
     };
     let mut spring = SpringBone3d::new([root, tip]);
     spring.gravity = Vec3::ZERO;

@@ -48,16 +48,7 @@ pub fn detach_parent_in_place(world: &mut World, child: Entity) -> Result<(), Re
 }
 
 fn pose(world: &World, path: &[Entity]) -> Affine3A {
-    path.iter()
-        .rev()
-        .fold(Affine3A::IDENTITY, |parent, &entity| {
-            world.get::<Transform>(entity).map_or(parent, |local| {
-                world.get::<SpatialAffineOverride>(entity).map_or_else(
-                    || parent * local.affine(),
-                    |exact| (parent.as_daffine3() * exact.0).as_affine3a(),
-                )
-            })
-        })
+    crate::spatial::affine_in_path(world, path).unwrap_or(Affine3A::IDENTITY)
 }
 
 fn order(world: &World, path: &[Entity]) -> f32 {
@@ -107,7 +98,11 @@ fn validate_subtree(
     }
     movable |= has_local;
     let mut branches = vec![(child, movable)];
+    let mut visited = nara_ecs::bevy_ecs::entity::EntityHashSet::default();
     while let Some((entity, movable)) = branches.pop() {
+        if !visited.insert(entity) {
+            return Err(ReparentError::InvalidHierarchy);
+        }
         if let Some(children) = world.get::<Children>(entity) {
             for &child in children.iter() {
                 if world.get::<OriginExempt>(child).is_some() {
@@ -278,6 +273,18 @@ mod tests {
     use super::*;
     use crate::spatial::{GlobalTransform, effective_sub_order_2d, propagate_dirty_entities};
     use nara_core::{Quat, Vec3};
+
+    #[test]
+    fn subtree_walk_rejects_a_cycle() {
+        let mut world = World::new();
+        let a = world.spawn_empty().id();
+        let b = world.spawn(ChildOf(a)).id();
+        world.entity_mut(a).insert(ChildOf(b));
+        assert_eq!(
+            validate_subtree(&world, a, false, false, false),
+            Err(ReparentError::InvalidHierarchy)
+        );
+    }
 
     #[test]
     fn preserves_world_pose_and_order_through_relays() {

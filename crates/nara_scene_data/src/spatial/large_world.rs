@@ -133,47 +133,77 @@ impl PersistentPlacementId {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
 pub struct WorldPartitionBounds3d {
-    min: PartitionPoint3d,
-    max: PartitionPoint3d,
+    min: WorldPoint3d,
+    max: WorldPoint3d,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Double-precision absolute 3D world point that derives both `SchemaValue` and `serde`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
-struct PartitionPoint3d {
-    x: f64,
-    y: f64,
-    z: f64,
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WorldPoint3d {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl WorldPoint3d {
+    #[must_use]
+    pub const fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+
+    #[must_use]
+    pub const fn from_array(coords: [f64; 3]) -> Self {
+        Self {
+            x: coords[0],
+            y: coords[1],
+            z: coords[2],
+        }
+    }
+
+    #[must_use]
+    pub const fn to_array(self) -> [f64; 3] {
+        [self.x, self.y, self.z]
+    }
+
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+impl From<[f64; 3]> for WorldPoint3d {
+    fn from(coords: [f64; 3]) -> Self {
+        Self::from_array(coords)
+    }
+}
+
+impl From<WorldPoint3d> for [f64; 3] {
+    fn from(point: WorldPoint3d) -> Self {
+        point.to_array()
+    }
 }
 
 impl WorldPartitionBounds3d {
     /// Returns `None` if either endpoint is nonfinite or inverted on any axis.
     #[must_use]
     pub fn new(min: [f64; 3], max: [f64; 3]) -> Option<Self> {
-        let [min_x, min_y, min_z] = min;
-        let [max_x, max_y, max_z] = max;
         let bounds = Self {
-            min: PartitionPoint3d {
-                x: min_x,
-                y: min_y,
-                z: min_z,
-            },
-            max: PartitionPoint3d {
-                x: max_x,
-                y: max_y,
-                z: max_z,
-            },
+            min: min.into(),
+            max: max.into(),
         };
         bounds.is_valid().then_some(bounds)
     }
 
     #[must_use]
     pub const fn min(self) -> [f64; 3] {
-        [self.min.x, self.min.y, self.min.z]
+        self.min.to_array()
     }
 
     #[must_use]
     pub const fn max(self) -> [f64; 3] {
-        [self.max.x, self.max.y, self.max.z]
+        self.max.to_array()
     }
 
     fn is_valid(self) -> bool {
@@ -257,6 +287,16 @@ pub enum StreamingVolumeShape3d {
     Box { bounds: Aabb3d },
 }
 
+impl StreamingVolumeShape3d {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match *self {
+            Self::Sphere { radius } => radius.is_finite() && radius >= 0.0,
+            Self::Box { bounds } => Aabb3d::new(bounds.min(), bounds.max()).is_some(),
+        }
+    }
+}
+
 /// Pins scenes while a streaming source occupies the shape in this entity's local frame.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[require(Transform)]
@@ -284,15 +324,7 @@ pub struct StreamingVolume3d {
 #[cfg(feature = "schema")]
 impl StreamingVolume3d {
     fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
-        if !self.exit_margin.is_finite()
-            || self.exit_margin < 0.0
-            || match self.shape {
-                StreamingVolumeShape3d::Sphere { radius } => !radius.is_finite() || radius < 0.0,
-                StreamingVolumeShape3d::Box { bounds } => {
-                    Aabb3d::new(bounds.min(), bounds.max()).is_none()
-                }
-            }
-        {
+        if !self.exit_margin.is_finite() || self.exit_margin < 0.0 || !self.shape.is_valid() {
             return Err(nara_reflect::ComponentCodecError::invalid_field(
                 "shape",
                 "a finite volume and non-negative radius and exit margin",

@@ -594,7 +594,9 @@ fn large_area_light_illuminates_the_in_range_portion_in_the_near_field() {
 #[ignore = "requires a native Vulkan adapter"]
 fn clearcoat_area_highlight_survives_an_out_of_range_base_lobe() {
     let mut fixture = Fixture::new(14);
+    let uuid = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
     fixture.world.spawn((
+        nara_scene::EntityIdentity(uuid),
         AreaLight3d {
             width: 8.0,
             height: 2.0,
@@ -655,6 +657,24 @@ fn clearcoat_area_highlight_survives_an_out_of_range_base_lobe() {
         pixel(&pixels, 0.0, 0.0)
     });
     assert!(bare[0] < 5 && coated[0] > 35, "{bare:?} -> {coated:?}");
+    let atlas = LightmapAtlas3d::from_gi_pages(
+        ImageExtent::new(1, 1),
+        nara_render_data_3d::LightmapPageLayout {
+            directional: false,
+            shadowmask_lights: vec![uuid],
+        },
+        vec![vec![[0.; 4]], vec![[0., 1., 1., 1.]]],
+    )
+    .unwrap();
+    let mut map = Lightmap3d::new(atlas, 0);
+    map.uv_set = nara_render_data_3d::LightmapUvSet::Uv0;
+    fixture.world.entity_mut(fixture.receiver).insert(map);
+    let (masked, _) = fixture.render("area-clearcoat-masked");
+    let dark = pixel(&masked, 0.0, 0.0);
+    assert!(
+        dark[0] < 5,
+        "clearcoat leaked through shadowmask: {coated:?} -> {dark:?}"
+    );
 }
 
 #[test]

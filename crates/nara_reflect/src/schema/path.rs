@@ -299,11 +299,48 @@ impl<'de> serde::Deserialize<'de> for ComponentMemberPath {
     where
         D: serde::Deserializer<'de>,
     {
-        let segments =
-            <Vec<ComponentMemberPathSegment> as serde::Deserialize>::deserialize(deserializer)?;
-        let path = Self::new(segments);
-        path.validate().map_err(serde::de::Error::custom)?;
-        Ok(path)
+        struct RejectExtra;
+        impl<'de> serde::de::DeserializeSeed<'de> for RejectExtra {
+            type Value = ();
+            fn deserialize<D: serde::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+                Err(serde::de::Error::custom(
+                    ComponentMemberPathError::DepthLimit,
+                ))
+            }
+        }
+
+        struct Members;
+        impl<'de> serde::de::Visitor<'de> for Members {
+            type Value = ComponentMemberPath;
+            fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                f.write_str("a bounded component member path")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let too_deep = || A::Error::custom(ComponentMemberPathError::DepthLimit);
+                if seq.size_hint().is_some_and(|n| n > MAX_SHAPE_DEPTH) {
+                    return Err(too_deep());
+                }
+                let mut segments =
+                    Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_SHAPE_DEPTH));
+                while segments.len() < MAX_SHAPE_DEPTH {
+                    let Some(segment) = seq.next_element::<ComponentMemberPathSegment>()? else {
+                        break;
+                    };
+                    segments.push(segment);
+                }
+                if segments.len() == MAX_SHAPE_DEPTH {
+                    seq.next_element_seed(RejectExtra)?;
+                }
+                let path = ComponentMemberPath::new(segments);
+                path.validate().map_err(A::Error::custom)?;
+                Ok(path)
+            }
+        }
+        deserializer.deserialize_seq(Members)
     }
 }
 

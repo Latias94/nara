@@ -36,13 +36,14 @@ fn cascade(lattice: Lattice, irradiance: texture_2d<f32>, distances: texture_2d<
     let end = vec3f(lattice.counts.xyz - 1u);
     let edge = min(position, end - position);
     let blend = clamp(min(edge.x, min(edge.y, edge.z)), 0.0, 1.0);
-    if blend <= 0.0 {
+    if !(blend > 0.0) {
         return vec4f(0.0);
     }
     let first = vec3i(floor(position));
     let frac = fract(position);
     var sum = vec3f(0.0);
     var total = 0.0;
+    var valid_weight = 0.0;
     for (var i = 0u; i < 8u; i += 1u) {
         let corner = vec3u(i & 1u, (i >> 1u) & 1u, i >> 2u);
         let local = first + vec3i(corner);
@@ -59,11 +60,14 @@ fn cascade(lattice: Lattice, irradiance: texture_2d<f32>, distances: texture_2d<
         let visibility = pow(variance / (variance + excess * excess), 3.0);
         let backface = clamp(0.5 - 0.5 * dot(normal, direction), 0.05, 1.0);
         let trilinear = select(1.0 - frac, frac, corner == vec3u(1u));
-        let weight = trilinear.x * trilinear.y * trilinear.z * visibility * backface * irr.a * moments.a;
+        // Occlusion reduces radiance, never the spatial support of a seeded lattice.
+        let initialized = trilinear.x * trilinear.y * trilinear.z * irr.a * moments.a;
+        valid_weight += initialized;
+        let weight = initialized * visibility * backface;
         sum += irr.rgb * weight;
         total += weight;
     }
-    let coverage = blend * clamp(total * 4.0, 0.0, 1.0);
+    let coverage = blend * clamp(valid_weight * 4.0, 0.0, 1.0);
     return vec4f(sum / max(total, 1e-5), coverage);
 }
 

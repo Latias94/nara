@@ -1,7 +1,7 @@
 //! Transactional mesh edits. Failed projections or deformations preserve the input.
 use crate::{
     Invalid, MeshBuilder3d, Result,
-    builder::{budget, face, gather, try_copy, unit},
+    builder::{budget, face, gather, try_copy},
     positive,
 };
 use nara_core::{Vec2, Vec3};
@@ -39,15 +39,21 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             scale,
         } => {
             positive(scale)?;
-            let (u, v) = (unit(axis_u)?, unit(axis_v)?);
-            unit(u.cross(v))?;
+            let axis = |v: Vec3| {
+                v.as_dvec3()
+                    .try_normalize()
+                    .ok_or(Invalid("invalid planar axis"))
+            };
+            let (u, v) = (axis(axis_u)?, axis(axis_v)?);
+            if u.cross(v).try_normalize().is_none() {
+                return Err(Invalid("parallel planar axes"));
+            }
             let mut vertices = try_copy(&mesh.vertices)?;
             for vert in &mut vertices {
-                let p = vert.position - origin;
-                vert.uv = Vec2::new(p.dot(u), p.dot(v)) * scale;
+                let p = vert.position.as_dvec3() - origin.as_dvec3();
+                vert.uv = (glam::DVec2::new(p.dot(u), p.dot(v)) * f64::from(scale)).as_vec2();
             }
             mesh.replace_vertices(vertices)?;
-            mesh.seams.clear();
             Ok(())
         }
         UvProjection::BoxTriplanar { scale } => {
@@ -159,6 +165,25 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                     output.vertices.try_reserve(1)?;
                     sources.push(i as u32);
                     output.vertices.push(v);
+                }
+            }
+            for chart in &charts {
+                if let [Some(a), Some(b)] = *chart {
+                    output.seams.try_reserve(1)?;
+                    output.seams.push((a, b));
+                }
+            }
+            for &(old_a, old_b) in &mesh.seams {
+                let first_copy = |idx: u32| {
+                    charts
+                        .get(idx as usize)
+                        .and_then(|pair| pair[0].or(pair[1]))
+                };
+                if let (Some(a), Some(b)) = (first_copy(old_a), first_copy(old_b))
+                    && a != b
+                {
+                    output.seams.try_reserve(1)?;
+                    output.seams.push((a, b));
                 }
             }
             output.uv1 = gather(&mesh.uv1, &sources)?;

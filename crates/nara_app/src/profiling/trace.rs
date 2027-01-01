@@ -288,13 +288,20 @@ impl ChromeTraceRecorder {
         }
         payload += event.bytes;
         let max_slots = (self.0.max_resident_bytes - payload) / slot;
-        if ring.events.capacity() > max_slots {
-            ring.events.shrink_to(max_slots);
-        } else if ring.events.len() == ring.events.capacity() {
-            let target = (ring.events.len() * 2).max(4).min(max_slots).min(cap);
-            let additional = target - ring.events.len();
-            ring.events.reserve_exact(additional);
+        let capacity = ring.events.capacity();
+        if capacity > max_slots || ring.events.len() == capacity {
+            // Construct an exact backing allocation. Never let push_back choose
+            // a minimum allocation or round up a non-power-of-two budget.
+            let target = if capacity > max_slots {
+                ring.events.len() + 1
+            } else {
+                capacity.saturating_mul(2).max(4).min(max_slots).min(cap)
+            };
+            let mut resized = VecDeque::from(Vec::with_capacity(target));
+            resized.append(&mut ring.events);
+            ring.events = resized;
         }
+        debug_assert!(ring.events.len() < ring.events.capacity());
         ring.events.push_back(event);
         ring.resident_bytes = payload + ring.events.capacity() * slot;
         drop(ring);
@@ -543,4 +550,28 @@ fn resident_budget_includes_retained_ring_capacity() {
     );
     drop(ring);
     assert!(recorder.to_chrome_trace_json().unwrap().contains("latest"));
+}
+
+#[test]
+fn small_and_non_power_of_two_slot_budgets_charge_actual_capacity() {
+    let probe = ChromeTraceRecorder::new(1);
+    probe.record_counter("x", "test", 0, &[]);
+    let bytes = lock(&probe.0.events).events[0].bytes;
+    let slot = size_of::<RecordedEvent>();
+    for slots in [1, 2, 3, 5, 7, 9] {
+        let limit = slots * (bytes + slot);
+        let recorder = ChromeTraceRecorder::with_budgets(32, usize::MAX, limit);
+        for _ in 0..slots * 3 {
+            recorder.record_counter("x", "test", 0, &[]);
+            let ring = lock(&recorder.0.events);
+            assert_eq!(
+                ring.resident_bytes,
+                ring.events.capacity() * slot + ring.events.len() * bytes
+            );
+            assert!(ring.resident_bytes <= limit);
+        }
+        let ring = lock(&recorder.0.events);
+        assert_eq!(ring.events.len(), slots);
+        assert_eq!(ring.events.capacity(), slots);
+    }
 }

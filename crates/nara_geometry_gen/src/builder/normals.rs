@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 
+use glam::DVec3;
 use nara_asset_formats::model::{MeshAsset, MeshTopology};
 use nara_core::Vec3;
 
 use super::spatial::TriangleIndex;
-use super::{Components, GeometryGenError, MeshBuilder3d, default_aux, orthogonal};
+use super::{
+    Components, GeometryGenError, Invalid, MeshBuilder3d, Vertex3d, budget, default_aux, face,
+    gather, merge_seams, orthogonal,
+};
 
 /// Weighting used when averaging the normals in a connected smooth fan.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,79 @@ const MAX_VISITS: usize = 32 * 1024 * 1024;
 const MAX_TEMP_BYTES: usize = 512 * 1024 * 1024;
 
 impl MeshBuilder3d {
+    pub fn recompute_flat_normals(&mut self) -> crate::Result<()> {
+        budget(self.indices.len(), self.indices.len())?;
+        let mut vertices = Vec::new();
+        vertices.try_reserve_exact(self.indices.len())?;
+        for tri in self.indices.as_chunks::<3>().0 {
+            let corners = self.triangle(tri);
+            let normal = face(corners)?.normalize().as_vec3();
+            vertices.extend(corners.map(|v| Vertex3d { normal, ..v }));
+        }
+        if vertices.is_empty() {
+            return Err(Invalid("no triangles"));
+        }
+        let aux = gather(&self.aux, &self.indices)?;
+        self.uv1 = gather(&self.uv1, &self.indices)?;
+        self.aux = aux;
+        self.vertices = vertices;
+        self.sync_geometric_normals();
+        self.seams.clear();
+        for (i, index) in self.indices.iter_mut().enumerate() {
+            *index = i as u32;
+        }
+        self.tangents = None;
+        Ok(())
+    }
+
+    /// Area-weighted, preserving explicit UV and shading splits.
+    pub fn recompute_smooth_normals(&mut self) -> crate::Result<()> {
+        if self.indices.is_empty() {
+            return Err(Invalid("no triangles"));
+        }
+        let mut sums = Vec::new();
+        sums.try_reserve_exact(self.vertices.len())?;
+        sums.resize(self.vertices.len(), DVec3::ZERO);
+        let mut incident = Vec::new();
+        incident.try_reserve_exact(self.vertices.len())?;
+        incident.resize(self.vertices.len(), false);
+        for tri in self.indices.as_chunks::<3>().0 {
+            let cross = face(self.triangle(tri))?;
+            for &i in tri {
+                incident[i as usize] = true;
+                sums[i as usize] += cross;
+            }
+        }
+        merge_seams(
+            &mut sums,
+            self.seams.iter().map(|&(i, j)| (i as usize, j as usize)),
+            |a, b| *a += b,
+        )?;
+        for ((n, used), vertex) in sums.iter_mut().zip(incident).zip(&self.vertices) {
+            *n = if used {
+                n.try_normalize().ok_or(Invalid("degenerate normal"))?
+            } else {
+                vertex.normal.as_dvec3()
+            };
+        }
+        for (v, n) in self.vertices.iter_mut().zip(sums) {
+            v.normal = n.as_vec3();
+        }
+        self.sync_geometric_normals();
+        self.tangents = None;
+        Ok(())
+    }
+
+    pub(super) fn sync_geometric_normals(&mut self) {
+        if let Some(rows) = &mut self.aux {
+            for (row, v) in rows.iter_mut().zip(&self.vertices) {
+                if let Some(row) = row {
+                    row.geo_normal = v.normal.to_array();
+                }
+            }
+        }
+    }
+
     fn check_transfer_storage(&self, faces: usize, limit: usize) -> crate::Result<()> {
         // Conservative peak per original vertex: staged streams, one mirrored
         // copy, tangent sums/charts, union-find and transient vector growth.

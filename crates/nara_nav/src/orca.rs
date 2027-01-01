@@ -68,10 +68,19 @@ impl Crowd {
     }
 
     pub fn rebuild(&mut self) {
-        self.width = self.bodies.iter().fold(f64::MIN_POSITIVE, |w, b| {
+        let mut max_coord = 0.0_f64;
+        self.width = self.bodies.iter().fold(0.0_f64, |w, b| {
+            max_coord = max_coord.max(b.position.x.abs()).max(b.position.y.abs());
             w.max(2.0 * b.radius)
                 .max(b.intent.map_or(0., |i| i.neighbor_distance))
         });
+        if self.width == 0. {
+            self.width = 1.;
+        } else {
+            // Keep cell indices well within i64 range even for ultra-tiny radii or
+            // large coordinates; wider cells remain strictly conservative.
+            self.width = self.width.max(max_coord * 1e-12).max(1e-6);
+        }
         // Leave room for rounding in both the distance subtraction and the cell
         // division. Otherwise -epsilon and +range can round to an accepted pair
         // while their floor indices differ by two.
@@ -386,7 +395,11 @@ impl OrcaScratch {
         if let Some(shapes) = shapes {
             self.nearby.clear();
             let _: ControlFlow<()> = shapes.locate_in_envelope_intersecting_int(envelope, |s| {
-                if s.entity != body.entity {
+                if s.entity != body.entity
+                    && body
+                        .height_span
+                        .is_none_or(|[base, top]| base < s.height[1] && s.height[0] < top)
+                {
                     self.nearby.push(*s);
                 }
                 ControlFlow::Continue(())
@@ -504,6 +517,24 @@ impl OrcaScratch {
 mod tests {
     use super::*;
     use nara_ecs::World;
+
+    #[test]
+    fn zero_extent_bodies_keep_distant_cells_separate() {
+        let mut world = World::new();
+        let mut crowd = Crowd::default();
+        for i in 1..=128 {
+            let mut body = participant(world.spawn_empty().id(), f64::from(i * 4), 0);
+            body.radius = 0.;
+            body.intent.as_mut().unwrap().neighbor_distance = 0.;
+            crowd.bodies.push(body);
+        }
+        crowd.rebuild();
+        let mut seen = Vec::new();
+        crowd.candidates(crowd.bodies[0].position, 0., |_, peer| {
+            seen.push(peer.entity)
+        });
+        assert_eq!(seen, [crowd.bodies[0].entity]);
+    }
 
     fn participant(entity: Entity, x: f64, priority: u8) -> Body {
         Body {

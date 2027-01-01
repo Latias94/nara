@@ -146,6 +146,7 @@ pub(super) struct FrameData {
     pub(super) buffer_residency: GpuAllocationId,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
+    pub(super) raster_origins: Vec<Vec3>,
     pub(super) irradiance_grids: Vec<(usize, RelativeGrid)>,
     pub(super) geometry: Option<wgpu::BindGroup>,
     pub(super) wind: WindBindings,
@@ -366,6 +367,7 @@ impl FrameData {
         let mut gpu_clusters = Vec::new();
         let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
+        let mut raster_origins = Vec::new();
         let mut irradiance_grids = Vec::new();
 
         let extent = context
@@ -389,6 +391,7 @@ impl FrameData {
             let local_shadows = batches.shadows.local.as_ref();
             let settings = scene.views.get(&view.id);
             let origin = batches.cull.origin;
+            raster_origins.push(origin);
             let key = (
                 origin.to_array().map(f32::to_bits),
                 batches.visibility.layers,
@@ -430,9 +433,8 @@ impl FrameData {
                 view.viewport,
             );
             data.world_to_clip = jitter.raster_clip(clip).to_cols_array_2d();
-            data.clip_to_world = jitter
-                .raster_clip_inverse(clip.inverse())
-                .to_cols_array_2d();
+            let inverse_clip = clip.inverse();
+            data.clip_to_world = jitter.raster_clip_inverse(inverse_clip).to_cols_array_2d();
             // Preserve true world-space `data.eye` for custom materials reading `view.eye.xyz`;
             // stock PBR computes view vector directly from `-input.relative` in camera-relative space.
             data.set_relative_fog(origin);
@@ -472,6 +474,7 @@ impl FrameData {
             {
                 let grid = RelativeGrid::new(camera, origin, view.viewport, jitter);
                 data.cluster = grid.world_view();
+                data.fog.set_near_center(grid.near_center(origin));
                 let use_gpu = cluster_lists.plan_gpu(
                     context.gpu_context(),
                     local_lights.len(),
@@ -520,6 +523,12 @@ impl FrameData {
                     append(bytes, bytemuck::cast_slice(words), storage_alignment)?
                 }
             } else {
+                // Even without clustered lighting, derive the fog plane before adding
+                // any large translation to the camera-relative inverse projection.
+                let near = inverse_clip.project_point3(Vec3::Z);
+                if near.is_finite() {
+                    data.fog.set_near_center(near);
+                }
                 empty_clusters
             };
             let first_cascade = if let Some(cascades) = &batches.shadows.cascades {
@@ -553,7 +562,10 @@ impl FrameData {
                 .copied()
             {
                 let projection = projection.with_default_direction(-lights.sun_direction());
-                data.cloud_shadow_bounds = projection.uniform();
+                let mut bounds = projection.uniform();
+                bounds[0] = (f64::from(bounds[0]) - f64::from(origin.x)) as f32;
+                bounds[1] = (f64::from(bounds[1]) - f64::from(origin.z)) as f32;
+                data.cloud_shadow_bounds = bounds;
                 data.cloud_shadow_direction = projection.light_direction.extend(0.0).to_array();
             }
             let main = append(bytes, bytemuck::bytes_of(&data), uniform_alignment)?;
@@ -659,6 +671,7 @@ impl FrameData {
             .transpose()?;
         Ok(Self {
             buffer,
+            raster_origins,
             irradiance_grids,
             surface_upload_bytes: ranges[2].size.get(),
             buffer_residency: residency,

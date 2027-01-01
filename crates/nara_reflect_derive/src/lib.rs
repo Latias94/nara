@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro::TokenStream;
@@ -25,7 +27,8 @@ use fields::{
 };
 use metadata::{Attributes, FieldMetadata};
 use parse::{
-    component_identity, initial_scalar_literal, is_float_literal, parse_component_args, parse_field,
+    component_identity, initial_scalar_literal, is_float_literal, parse_component_args,
+    parse_field, reject_cfg_attrs,
 };
 use postcard::{postcard_checks, postcard_defaults, postcard_methods};
 

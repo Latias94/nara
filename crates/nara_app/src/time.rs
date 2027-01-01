@@ -366,7 +366,7 @@ impl RuntimeTimeSettings {
         if !time_scale.is_finite() || time_scale < 0.0 {
             return Err(TimeSettingsError::InvalidTimeScale { value: time_scale });
         }
-        self.time_scale = time_scale;
+        self.time_scale = if time_scale == 0.0 { 0.0 } else { time_scale };
         Ok(())
     }
 

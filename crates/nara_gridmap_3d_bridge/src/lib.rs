@@ -8,6 +8,8 @@ pub mod physics;
 #[cfg(feature = "render")]
 pub mod render;
 pub mod streaming;
+#[cfg(any(feature = "nav", feature = "physics", feature = "render"))]
+mod transform;
 
 /// Adapters available in the host's feature graph.
 pub mod prelude {

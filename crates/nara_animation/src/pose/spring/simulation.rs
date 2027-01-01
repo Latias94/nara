@@ -114,7 +114,7 @@ pub(super) fn simulate(
     } else {
         for collider_ref in &spring.colliders {
             if let Some(target_e) = collider_ref.resolve(world, owner)
-                && let Ok(idx) = frame.colliders.binary_search_by_key(&target_e, |c| c.0)
+                && let Some(&idx) = frame.collider_index.get(&target_e)
             {
                 work.colliders
                     .push(frame.colliders[idx].1.to_external(position));

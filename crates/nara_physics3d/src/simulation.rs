@@ -19,6 +19,7 @@ mod events;
 mod hierarchy;
 mod interpolation;
 mod origin;
+mod static_queries;
 mod stepping;
 #[cfg(test)]
 mod tests;
@@ -55,8 +56,8 @@ pub(crate) fn registration_order(key: EntityOrderKey) -> (Option<u32>, EntityOrd
 
 /// The latest committed fixed-step physics state.
 ///
-/// ECS changes become queryable when the next [`crate::Physics3dSet::Step`] completes. Queries
-/// before the first step see an empty world.
+/// By default ECS changes become queryable when the next [`crate::Physics3dSet::Step`] completes. Queries
+/// before the first step see only colliders published by [Self::sync_static_queries].
 #[derive(Resource, Default)]
 #[require(nara_app::FixedCheckpointRequirement("PhysicsWorld3d (nara_net/physics-3d)"))]
 pub struct PhysicsWorld3d {

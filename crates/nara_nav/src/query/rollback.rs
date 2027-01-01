@@ -7,6 +7,7 @@ use crate::{
     rollback::{DigestResult, dvec3, optional},
 };
 
+use super::path::{local_waypoints, suffix_lengths};
 use super::*;
 
 impl NavMesh3dQuery {

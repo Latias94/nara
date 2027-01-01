@@ -362,3 +362,85 @@ fn simulation_without_asset_plugin_hydrates_and_releases_only_owned_sprites() {
         42.
     );
 }
+
+#[test]
+fn fixed_edge_pivot_mirrors_the_canvas_and_trim_around_the_anchor() {
+    let card = sprite()
+        .with_facing_mode(Sprite3dFacingMode::Fixed)
+        .with_size(Vec2::new(2., 4.))
+        .with_pivot(Vec2::splat(-0.5))
+        .with_trim_offset(Vec2::new(0.125, 0.25));
+    for scale in [Vec3::new(-1., 1., 1.), Vec3::new(1., -1., 1.)] {
+        let local = Transform::from_scale(scale);
+        let global = GlobalTransform::from(local);
+        let resolved = card.resolve_card(&global, Some(&local), Vec3::Z, None, None);
+        assert_eq!(
+            resolved.pose.local_center_offset,
+            Vec3::new(1.25, 3., 0.) * scale
+        );
+        assert_eq!(resolved.foot_y, if scale.y < 0. { -4. } else { 0. });
+        assert!(resolved.pose.right.cross(resolved.pose.up).z > 0.);
+    }
+}
+
+#[test]
+fn reflected_parents_preserve_fixed_front_and_transformed_pivot() {
+    let sprite = sprite()
+        .with_facing_mode(Sprite3dFacingMode::Fixed)
+        .with_pivot(Vec2::splat(-0.5));
+    let child = Transform::from_rotation_z(0.31);
+    for scale in [Vec3::new(-2., 1., 1.), Vec3::new(1., -3., 1.)] {
+        let parent = Transform::from_rotation_y(0.7).with_scale(scale);
+        let affine = parent.affine() * child.affine();
+        let global = GlobalTransform::from_affine(affine);
+        let card = sprite.resolve_card(&global, Some(&child), Vec3::Z, None, None);
+        assert!(card.flip_x ^ card.flip_y);
+        assert!(card.pose.right.cross(card.pose.up).dot(global.back()) > 0.);
+        assert!(
+            card.pose
+                .local_center_offset
+                .abs_diff_eq(affine.transform_vector3(Vec3::new(0.5, 0.5, 0.)), 1e-5)
+        );
+    }
+}
+
+#[test]
+fn billboards_keep_camera_roll_through_both_poles_and_handle_invalid_directions() {
+    for mode in [
+        Sprite3dFacingMode::CylindricalY,
+        Sprite3dFacingMode::Spherical,
+        Sprite3dFacingMode::TiltedCylindrical {
+            pitch_compensation: 0.6,
+        },
+    ] {
+        let sprite = sprite().with_facing_mode(mode);
+        for pole in [Vec3::Y, Vec3::NEG_Y] {
+            for right in [Vec3::X, Vec3::Z, Vec3::NEG_X] {
+                let resolve = |dir| {
+                    sprite
+                        .resolve_with_basis(
+                            &GlobalTransform::IDENTITY,
+                            Vec2::ONE,
+                            dir,
+                            Some(right),
+                            None,
+                            None,
+                        )
+                        .pose
+                };
+                let center = resolve(pole);
+                assert!(center.right.abs_diff_eq(right * 0.5, 1e-5));
+                for delta in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+                    let next = resolve(pole + delta * 1e-5);
+                    assert!(next.right.abs_diff_eq(center.right, 1e-4));
+                    assert!(next.up.abs_diff_eq(center.up, 1e-4));
+                    assert!(next.right.dot(next.up).abs() < 1e-6);
+                }
+            }
+        }
+        for dir in [Vec3::NAN, Vec3::INFINITY, Vec3::new(0., f32::NAN, 1.)] {
+            let card = sprite.resolve_card(&GlobalTransform::IDENTITY, None, dir, None, None);
+            assert!(card.pose.checked_center(Vec3::ZERO).is_some() && card.foot_y.is_finite());
+        }
+    }
+}

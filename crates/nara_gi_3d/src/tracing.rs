@@ -1,7 +1,7 @@
 //! Shared GI tracing policy. A scene snapshot lives only for extraction and recording.
-use nara_render_core::gpu::{GpuContext, ray_tracing::ActiveRtScene};
 #[cfg(not(target_family = "wasm"))]
-use nara_render_core::gpu::{PipelineTarget, ResidencyBindGroupCache, bind_group};
+use nara_render_core::gpu::PipelineTarget;
+use nara_render_core::gpu::{GpuContext, ray_tracing::ActiveRtScene};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 // Match RtSceneCollector's lossy high-layer encoding. An empty view sees nothing.
@@ -34,15 +34,7 @@ pub(super) struct TracePipeline {
     portable: wgpu::ComputePipeline,
     portable_workgroup: [u32; 3],
     #[cfg(not(target_family = "wasm"))]
-    hardware: Option<Hardware>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct Hardware {
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-    table: Option<wgpu::Buffer>,
-    groups: ResidencyBindGroupCache<(wgpu::Buffer, Vec<()>)>,
+    hardware: Option<nara_render_3d::RtTracePipeline>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -76,15 +68,8 @@ impl TracePipeline {
         let _ = active;
         #[cfg(not(target_family = "wasm"))]
         if let Some(hw) = &mut self.hardware {
-            hw.groups.begin_frame();
-            if hw.table.as_ref()
-                != active
-                    .filter(|a| a.0.instance_count > 0)
-                    .map(|a| &a.0.meta_buffer)
-            {
-                hw.groups.clear();
-                hw.table = None;
-            }
+            hw.begin_frame();
+            hw.retain_scene(active.map(|a| a.0.as_ref()));
         }
     }
     pub(super) fn select(
@@ -128,47 +113,22 @@ impl TracePipeline {
                 return fallback("ray query layout exceeds the device contract");
             }
             let hw = self.hardware.get_or_insert_with(|| {
-                let layout =
-                    gpu.device()
-                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                            label: Some(spec.label),
-                            entries: spec.scene,
-                        });
-                Hardware {
-                    pipeline: crate::compute_pipeline_with_groups(
-                        gpu.device(),
-                        gpu.pipeline_cache(),
-                        spec.label,
-                        (spec.source)(),
-                        [&self.portable.get_bind_group_layout(0), &layout],
-                    ),
-                    layout,
-                    table: None,
-                    groups: ResidencyBindGroupCache::new(1, 1),
-                }
+                nara_render_3d::RtTracePipeline::new(
+                    gpu.device(),
+                    spec.label,
+                    spec.scene.len() == 2,
+                    |layout| {
+                        crate::compute_pipeline_with_groups(
+                            gpu.device(),
+                            gpu.pipeline_cache(),
+                            spec.label,
+                            (spec.source)(),
+                            [&self.portable.get_bind_group_layout(0), layout],
+                        )
+                    },
+                )
             });
-            // Each TLAS slot owns a unique metadata buffer, even for visibility-only rays.
-            let group = hw
-                .groups
-                .get_or_create_borrowed(&scene.meta_buffer, &[], [], || {
-                    let entries = [
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: scene.tlas.as_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: scene.meta_buffer.as_entire_binding(),
-                        },
-                    ];
-                    bind_group(
-                        gpu.device(),
-                        spec.label,
-                        &hw.layout,
-                        &entries[..spec.scene.len()],
-                    )
-                });
-            hw.table = Some(scene.meta_buffer.clone());
+            let (group, _) = hw.group(gpu.device(), &scene);
             Selected {
                 pipeline: &hw.pipeline,
                 workgroup: spec.workgroup,

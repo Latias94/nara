@@ -82,26 +82,26 @@ impl State {
         previous: Option<Self>,
         hysteresis: f32,
     ) -> (Self, LatticeUniform) {
-        let (absolute_origin, anchor, eye, previous) =
-            if absolute_origin.into_iter().all(f64::is_finite)
-                && eye.is_finite()
-                && anchor.is_finite()
-            {
-                (absolute_origin, anchor, eye, previous)
-            } else {
-                ([0.; 3], Vec3::ZERO, Vec3::ZERO, None)
-            };
-        let anchor = anchor.to_array();
-        let eye = eye.to_array();
         let counts = layout.cascade.counts.to_array();
         let spacing = layout.cascade.spacing;
         let spacing_f64 = f64::from(spacing);
-        let absolute_anchor =
-            std::array::from_fn::<_, 3, _>(|i| absolute_origin[i] + f64::from(anchor[i]));
-        let first = std::array::from_fn(|i| {
-            let cell = ((absolute_origin[i] + f64::from(eye[i])) / spacing_f64).round() as i64;
-            cell.saturating_sub(i64::from(counts[i] / 2))
-        });
+        let limit = (1i64 << 52) as f64;
+        let locate = || {
+            let mut first = [0; 3];
+            let mut origin = Vec3::ZERO;
+            for i in 0..3 {
+                let offset = absolute_origin[i];
+                let cell = (offset + f64::from(eye[i])) / spacing_f64;
+                if !((offset / spacing_f64).abs() < limit && cell.abs() < limit) {
+                    return None;
+                }
+                first[i] = cell.round() as i64 - i64::from(counts[i] / 2);
+                origin[i] =
+                    ((first[i] as f64).mul_add(spacing_f64, -offset) - f64::from(anchor[i])) as f32;
+            }
+            origin.is_finite().then_some((first, origin, previous))
+        };
+        let (first, origin, previous) = locate().unwrap_or(([0; 3], Vec3::ZERO, None));
         let previous = previous.filter(|state| state.layout == layout);
         let shift = previous.map_or([0; 3], |state| {
             std::array::from_fn(|i| {
@@ -114,12 +114,7 @@ impl State {
         let phase = previous.map_or(0, |state| (state.phase + 1) % 4);
         let blend = hysteresis * (warmup as f32 / WARMUP_FRAMES as f32);
         let uniform = LatticeUniform {
-            first_probe_spacing: [
-                (first[0] as f64 * spacing_f64 - absolute_anchor[0]) as f32,
-                (first[1] as f64 * spacing_f64 - absolute_anchor[1]) as f32,
-                (first[2] as f64 * spacing_f64 - absolute_anchor[2]) as f32,
-                spacing,
-            ],
+            first_probe_spacing: origin.extend(spacing).to_array(),
             counts: [
                 counts[0],
                 counts[1],
@@ -172,6 +167,28 @@ mod tests {
             assert!(uniform.first_probe_spacing.into_iter().all(f32::is_finite));
         }
     }
+    #[test]
+    fn unrepresentable_cells_reset_history_before_narrowing() {
+        let layout = Layout::pair(DdgiVolume3d::default())[0];
+        let previous = State::advance(layout, [0.; 3], Vec3::ZERO, Vec3::ZERO, None, 0.).0;
+        for offset in [
+            f64::MAX,
+            f64::NAN,
+            (1i64 << 52) as f64 * f64::from(layout.cascade.spacing),
+        ] {
+            let (_, packed) = State::advance(
+                layout,
+                [offset; 3],
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Some(previous),
+                1.,
+            );
+            assert_eq!(packed.oct_phase_valid[3], 0);
+            assert!(packed.first_probe_spacing.into_iter().all(f32::is_finite));
+        }
+    }
+
     #[test]
     fn sanitized_lattices_strictly_enclose_the_eye() {
         for count in [0, 2, 3, 4, 5, 16] {

@@ -15,11 +15,17 @@ impl<F: Copy + Eq> PlacementFaces<F> {
             .next()
             .expect("off-mesh link must touch at least one face");
         let second = faces.find(|&face| face != first);
-        Self {
+        let mut unique = Self {
             first,
             second,
-            additional: faces.collect(),
+            additional: Vec::new(),
+        };
+        for face in faces {
+            if !unique.contains(face) {
+                unique.additional.push(face);
+            }
         }
+        unique
     }
 
     pub(crate) fn contains(&self, face: F) -> bool {
@@ -425,6 +431,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_vertices_charge_each_incident_face_once() {
+        let faces = PlacementFaces::from_iter([3, 3, 1, 3, 1, 4, 2, 4, 1, 2].into_iter());
+        assert_eq!(faces.iter().collect::<Vec<_>>(), [3, 1, 4, 2]);
+    }
     use super::*;
     use crate::NavQueryError;
     use std::collections::{BTreeMap, BTreeSet};

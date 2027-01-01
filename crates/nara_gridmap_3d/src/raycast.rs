@@ -75,9 +75,6 @@ pub struct GridRayHit {
     pub normal: Vec3,
 }
 
-/// The shared hit fields for cube and hex maps.
-pub type GridRaycastHit = GridRayHit;
-
 impl GridMap3d {
     /// Pick whole cells by discrete Y layer, matching the visual floor cutaway.
     /// Distance and normal are world-space. Invalid transforms and invalid rays return no hit.
@@ -87,7 +84,7 @@ impl GridMap3d {
         ray: Ray3d,
         max_distance: f32,
         slice: Option<FloorLayerSlice>,
-    ) -> Option<GridRaycastHit> {
+    ) -> Option<GridRayHit> {
         self.cast_world(world_from_map, ray, max_distance, slice, false)
     }
 
@@ -98,7 +95,7 @@ impl GridMap3d {
         ray: Ray3d,
         max_distance: f32,
         slice: Option<FloorLayerSlice>,
-    ) -> Option<GridRaycastHit> {
+    ) -> Option<GridRayHit> {
         self.cast_world(world_from_map, ray, max_distance, slice, true)
     }
 

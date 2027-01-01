@@ -65,7 +65,15 @@ impl ComponentSchemaCatalog {
     }
 
     pub fn to_json_string(&self) -> Result<String, ComponentCatalogFileError> {
-        let maximum = ComponentCatalogFileLimits::default().encoded_bytes().get();
+        self.to_json_string_with_limits(ComponentCatalogFileLimits::default())
+    }
+
+    /// Stops writing as soon as the encoded catalog would exceed the supplied limit.
+    pub fn to_json_string_with_limits(
+        &self,
+        limits: ComponentCatalogFileLimits,
+    ) -> Result<String, ComponentCatalogFileError> {
+        let maximum = limits.encoded_bytes().get();
         let mut writer = CatalogWriter {
             bytes: Vec::new(),
             maximum,

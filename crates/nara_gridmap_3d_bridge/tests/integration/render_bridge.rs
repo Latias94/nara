@@ -736,3 +736,126 @@ fn hex_kit_non_power_of_two_region_at_negative_coordinate_limit() {
         }
     }
 }
+
+#[test]
+fn cube_region_origin_rounds_only_after_scaling_the_lattice() {
+    let mut app = app();
+    let mut grid = GridMap3d::new(
+        Vec3::splat(0.1),
+        GridTopology::Cube,
+        map().palette().clone(),
+    )
+    .unwrap();
+    let x = 16_777_217 * 16;
+    put(&mut grid, x, 3, false);
+    app.world_mut().unwrap().spawn((
+        grid,
+        GridMapRenderConfig {
+            region_chunks: 1,
+            ..Default::default()
+        },
+    ));
+    let world = frame(&mut app);
+    let proxy = proxies(world)[0];
+    assert_eq!(
+        world.get::<Transform>(proxy).unwrap().translation.x,
+        (f64::from(x) * f64::from(0.1_f32)) as f32
+    );
+}
+
+#[test]
+fn invalid_instance_batches_keep_previous_proxy_and_first_error_until_repair() {
+    use nara_render_data_3d::MultiMesh3dInstancesError;
+    let mut app = app();
+    // Chunk origins and local transforms fit separately. Only the combined
+    // translation in the region overflows, during instance validation.
+    let mut grid = GridMap3d::new(
+        Vec3::new(1e37, 1., 1.),
+        GridTopology::Cube,
+        map().palette().clone(),
+    )
+    .unwrap();
+    put(&mut grid, 0, 3, false);
+    let owner = app.world_mut().unwrap().spawn(grid).id();
+    let world = frame(&mut app);
+    let proxy = proxies(world)[0];
+    let revision = world
+        .get::<MultiMesh3d>(proxy)
+        .unwrap()
+        .instances
+        .revision();
+    for (x, mirror) in [(36, false), (37, true)] {
+        put(
+            &mut world.get_mut::<GridMap3d>(owner).unwrap(),
+            x,
+            3,
+            mirror,
+        );
+    }
+    let world = frame(&mut app);
+    assert_eq!(
+        world
+            .resource::<GridMapRenderHydrator>()
+            .kit_error(owner, C::default()),
+        Some(MultiMesh3dInstancesError::InvalidInstance(1))
+    );
+    assert_eq!(proxies(world), [proxy]);
+    assert_eq!(
+        world
+            .get::<MultiMesh3d>(proxy)
+            .unwrap()
+            .instances
+            .revision(),
+        revision
+    );
+    assert_eq!(
+        world
+            .get::<GridKitPickMap>(proxy)
+            .unwrap()
+            .resolve(proxy, revision, 0),
+        Some(P::default())
+    );
+    for x in [36, 37] {
+        clear(&mut world.get_mut::<GridMap3d>(owner).unwrap(), x);
+    }
+    let world = frame(&mut app);
+    assert!(
+        world
+            .resource::<GridMapRenderHydrator>()
+            .kit_error(owner, C::default())
+            .is_none()
+    );
+    assert_eq!(proxies(world), [proxy]);
+}
+
+#[test]
+fn active_kits_inherit_reflection_through_custom_disabled_ancestors() {
+    #[derive(nara_ecs::Component)]
+    struct Hidden;
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<Hidden>();
+    let mut reflection = Transform::IDENTITY;
+    reflection.scale.x = -1.;
+    let ancestor = world.spawn((Hidden, reflection)).id();
+    let mut grid = map();
+    put(&mut grid, 0, 3, false);
+    let owner = world.spawn((grid, ChildOf(ancestor))).id();
+    let world = frame(&mut app);
+    let [proxy] = proxies(world)[..] else {
+        panic!("one reflected kit")
+    };
+    assert_eq!(world.get::<ChildOf>(proxy).unwrap().parent(), owner);
+    assert!(
+        world
+            .get::<GridKitPickMap>(proxy)
+            .unwrap()
+            .effective_reflected
+    );
+    assert_eq!(
+        world
+            .resource::<GridMapRenderHydrator>()
+            .kit_error(owner, C::default()),
+        None
+    );
+}

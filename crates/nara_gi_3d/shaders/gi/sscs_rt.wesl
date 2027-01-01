@@ -10,7 +10,7 @@ fn visibility(pixel: vec2i) -> f32 {
     if !ray.valid {
         return 1.0;
     }
-    // Hardware traversal needs the raster origin instead of a march step count.
+    // Hardware traversal needs the raster-to-TLAS offset instead of a march step count.
     let origin = ray.start + bitcast<vec3f>(view.caster.yzw);
     let distance = view.settings.x;
     let bias = min(ray.bias, distance * 0.25);

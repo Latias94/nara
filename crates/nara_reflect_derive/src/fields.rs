@@ -319,7 +319,7 @@ pub(super) fn field_default(
     let ty = &field.ty;
     match &field.metadata.default {
         Some(default) => {
-            let value = metadata::rust_default(Some(default), ty);
+            let value = metadata::rust_default(default.as_deref(), ty);
             quote!(::core::option::Option::Some(#support::encode_persistent_field(&#value)?))
         }
         None => match fallback {

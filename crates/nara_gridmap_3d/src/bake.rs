@@ -1,9 +1,10 @@
 mod ao;
+use crate::mesh_builder::{RenderStreams, WeldedSurface, triangles};
 use crate::*;
 use nara_asset::AssetProductRef;
-use nara_asset::model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SubMeshRange};
+use nara_asset::model::MeshAsset;
 use nara_core::{Aabb3d, Affine3A, Mat3, Vec2, Vec3, Vec4};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerrainMeshingMode {
@@ -111,52 +112,6 @@ pub struct GridChunkCollision3d {
     pub vertices: Vec<Vec3>,
     pub indices: Vec<[u32; 3]>,
     pub bounds: Aabb3d,
-}
-#[derive(Default)]
-struct RenderStreams {
-    vertices: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    tangents: Vec<Vec4>,
-    uvs: Vec<Vec2>,
-    colors: Vec<Vec4>,
-    groups: BTreeMap<GridMaterialBinding, Vec<u32>>,
-}
-impl RenderStreams {
-    fn finish(self) -> Result<Option<GridChunkMesh3d>, GridMap3dError> {
-        if self.vertices.is_empty() {
-            return Ok(None);
-        }
-        let mut indices = Vec::new();
-        let mut slots = Vec::new();
-        let mut ranges = Vec::new();
-        for (slot, group) in self.groups {
-            ranges.push(SubMeshRange {
-                first_index: indices.len() as u32,
-                index_count: group.len() as u32,
-            });
-            slots.push(slot);
-            indices.extend(group);
-        }
-        let attrs = MeshAttributes {
-            colors: (!self.colors.is_empty()).then_some(self.colors),
-            normals: Some(self.normals),
-            tangents: Some(self.tangents),
-            tex_coords_0: Some(self.uvs),
-            ..Default::default()
-        };
-        let mesh = MeshAsset::from_streams(
-            self.vertices,
-            Indices::U32(indices),
-            attrs,
-            MeshTopology::TriangleList,
-            ranges,
-        )?;
-        Ok(Some(GridChunkMesh3d { mesh, slots }))
-    }
-}
-
-fn triangles(base: u32, count: usize) -> impl Iterator<Item = [u32; 3]> {
-    (2..count as u32).map(move |i| [base, base + i - 1, base + i])
 }
 impl NavBakeSourceGeometry {
     fn push(&mut self, polygon: &[Vec3]) {
@@ -309,21 +264,6 @@ fn facing_mask(s: SnapshotView<'_>, q: [i32; 3], world: CubeFace) -> (FaceOcclus
     };
     (mask.rotate_cube(f, r), entry.solid_collider)
 }
-#[derive(Default)]
-struct WalkBuilder {
-    product: WalkableSurfaceProduct,
-    weld: BTreeMap<[u32; 3], u32>,
-}
-impl WalkBuilder {
-    fn push(&mut self, poly: &[Vec3]) {
-        push_welded(
-            poly,
-            &mut self.weld,
-            &mut self.product.vertices,
-            &mut self.product.indices,
-        );
-    }
-}
 pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, GridMap3dError> {
     bake_chunk_with_options(s, BakeOptions::default())
 }
@@ -409,7 +349,7 @@ fn bake_prepared(
     let mut kit_instances = Vec::new();
     let mut collision = NavBakeSourceGeometry::default();
     let mut nav_source = NavBakeSourceGeometry::default();
-    let mut walk = WalkBuilder::default();
+    let mut walk = WeldedSurface::default();
     for (p, cell) in s.interior() {
         let ResolvedCell::Occupied { anchor, local } = cell else {
             continue;
@@ -508,20 +448,8 @@ fn bake_prepared(
             let u = edge.normalize().as_vec3();
             let v = n.cross(u);
             let phase = Vec2::new(uv_phase(absolute, u, scale), uv_phase(absolute, v, scale));
-            let base = render.vertices.len() as u32;
-            let indices = render.groups.entry(slot).or_default();
-            // All four-vertex envelopes are planar. Corner tops arrive as
-            // two separate triangles and retain their volume-defining edge.
-            let corner_top = f == CubeFace::PosY
-                && matches!(
-                    shape,
-                    GridBlockShape::CornerInner | GridBlockShape::CornerOuter
-                );
-            if poly.len() == 4 && !corner_top && levels[0] + levels[2] < levels[1] + levels[3] {
-                indices.extend([0, 1, 3, 1, 2, 3].map(|i| base + i));
-            } else {
-                indices.extend(triangles(base, poly.len()).flatten());
-            }
+            // Non-planar corner tops arrive as separate triangles.
+            render.polygon(slot, &levels[..poly.len()]);
             for (&point, level) in poly.iter().zip(levels) {
                 if options.vertex_ao {
                     render
@@ -551,6 +479,6 @@ fn bake_prepared(
         kit_instances,
         collision,
         nav_source,
-        walkable_surface: walk.product,
+        walkable_surface: walk.into_walkable(),
     })
 }

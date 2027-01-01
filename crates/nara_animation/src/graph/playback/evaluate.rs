@@ -139,6 +139,17 @@ impl SyncGroupPlan {
         let count = self.intervals.partition_point(|i| i.start <= time);
         self.intervals.get(count.checked_sub(1)?)
     }
+    // at() retains the preceding clock in gaps to freeze phase. Traversal
+    // must still stop where a later leader takes over.
+    fn segment_end(&self, start: Duration, end: Duration) -> Duration {
+        let next = self.intervals.partition_point(|i| i.start <= start);
+        self.intervals[..next]
+            .last()
+            .filter(|i| i.end > start)
+            .map(|i| i.end)
+            .or_else(|| self.intervals.get(next).map(|i| i.start))
+            .map_or(end, |t| t.min(end))
+    }
     fn cycles(&self, time: Duration) -> f64 {
         self.at(time)
             .map_or_else(|| self.intervals[0].anchor, |i| i.cycles(time))
@@ -583,10 +594,8 @@ impl<'a, 's> Evaluation<'a, 's> {
             let mut motion = None;
             let mut phase_cycles = 0.0;
             loop {
-                let end = self.scratch.sync_group_plans[&binding.group]
-                    .at(start)
-                    .map_or(span.end, |i| i.end.min(span.end));
-                let end = if end <= start { span.end } else { end };
+                let end =
+                    self.scratch.sync_group_plans[&binding.group].segment_end(start, span.end);
                 let mut pose = self.visit_node(slot, Span { start, end })?;
                 motion = self.scratch.motions.join(motion, pose.motion)?;
                 phase_cycles += pose.phase_cycles;
@@ -864,4 +873,34 @@ struct ClipSample {
     traversal: ClipTraversal,
     phase: Duration,
     mirror: bool,
+}
+
+#[test]
+fn sync_segments_split_at_leaders_after_leading_and_interior_gaps() {
+    let t = Duration::from_secs;
+    let plan = SyncGroupPlan {
+        intervals: vec![
+            ClockInterval {
+                start: t(2),
+                end: t(4),
+                anchor: 0.,
+                period: t(1),
+            },
+            ClockInterval {
+                start: t(6),
+                end: t(8),
+                anchor: 2.,
+                period: t(2),
+            },
+        ],
+        touched_until: None,
+    };
+    assert_eq!(
+        [0, 2, 4, 6, 8].map(|s| plan.segment_end(t(s), t(9))),
+        [2, 4, 6, 8, 9].map(t)
+    );
+    assert_eq!(
+        [0, 2, 4, 6, 8].map(|s| plan.cycles(t(s))),
+        [0., 0., 2., 2., 3.]
+    );
 }

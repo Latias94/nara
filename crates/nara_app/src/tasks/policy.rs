@@ -118,6 +118,7 @@ pub fn configure_task_pools(policy: TaskPoolPolicy) -> TaskPoolInitReport {
         ),
         ("io", policy.io_threads, io.thread_num()),
     ] {
+        let requested = requested.max(1);
         if requested != active {
             drift.push(TaskPoolDrift {
                 pool,
@@ -222,5 +223,23 @@ mod tests {
                 },
             ]
         );
+    }
+}
+
+#[test]
+fn zero_workers_requests_the_minimum_without_drift() {
+    let report = configure_task_pools(TaskPoolPolicy {
+        compute_threads: 0,
+        async_compute_threads: 0,
+        io_threads: 0,
+    });
+    let minimum = configure_task_pools(TaskPoolPolicy {
+        compute_threads: 1,
+        async_compute_threads: 1,
+        io_threads: 1,
+    });
+    assert_eq!(report.drift, minimum.drift);
+    if !report.already_initialized {
+        assert!(report.drift.is_empty());
     }
 }
