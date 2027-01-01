@@ -563,7 +563,7 @@ jobs:
           cargo nextest run --locked --profile ci-sw-gpu -p nara -p nara_render_core -p nara_render_host -p nara_post_process -p nara_render_2d -p nara_render_3d -p nara_vfx_3d --lib --tests
           --features nara/ui-source,nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
           --features nara/asset-cooked,nara/physics-2d,nara/scene-cook,nara/platform-mock,nara/video-render
-          --features nara/debug-hud,nara_post_process/shader-wesl,nara_render_2d/material-authoring,nara_render_2d/shader-wesl
+          --features nara/debug-hud,nara_post_process/shader-wesl,nara_render_2d/material-authoring,nara_render_2d/shader-wesl,nara_render_3d/shader-wesl
           --no-tests fail
       - name: Test temporal post-process on software Vulkan
         if: matrix.suite == 'temporal-gpu'
