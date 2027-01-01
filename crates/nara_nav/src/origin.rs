@@ -12,7 +12,7 @@ use nara_scene::{
 use crate::{
     NavAgent3d, NavMesh3dQuery, NavObstacle3d, NavSteeringState3d, NavTileBakeFocus,
     TiledNavMesh3d,
-    steering::pose::{PoseCache, PoseQuery, WorldPose},
+    pose::{PoseCache, PoseQuery, WorldPose},
 };
 
 #[derive(Clone, Default, PartialEq, Resource)]
@@ -74,32 +74,35 @@ pub(crate) fn sync_inserted_grid(mut world: DeferredWorld<'_>, context: HookCont
     }
 }
 
-pub(crate) fn sync_navigation(
-    origin: Option<Res<WorldOriginOffset3d>>,
-    mut query: ResMut<NavMesh3dQuery>,
-    tiled: Option<ResMut<TiledNavMesh3d>>,
-    poses: PoseQuery<'_, '_>,
-    mut roots: SpatialRoots,
-    mut origins: ResMut<ObstacleOrigins>,
-) {
-    let count = origins.0.len();
-    origins.bypass_change_detection().0.retain(|&root, _| {
-        roots.contains(root) && poses.get(root).is_ok_and(|(_, _, exact)| exact.is_none())
-    });
-    if count != origins.0.len() {
-        origins.set_changed();
+pub(crate) fn sync_navigation(world: &mut World) {
+    // Both the root check and override lookup must bypass every disabling filter.
+    // SpatialRoots' system query only allows the built-in Disabled marker here.
+    if !world.resource::<ObstacleOrigins>().0.is_empty() {
+        world.resource_scope(|world, mut origins: Mut<ObstacleOrigins>| {
+            let count = origins.0.len();
+            origins.bypass_change_detection().0.retain(|&root, _| {
+                SpatialRoots::contains_in(world, root)
+                    && world
+                        .get::<nara_scene::spatial::SpatialAffineOverride>(root)
+                        .is_none()
+            });
+            if count != origins.0.len() {
+                origins.set_changed();
+            }
+        });
     }
-    let Some(origin) = origin else {
+    let Some(origin) = world.get_resource::<WorldOriginOffset3d>() else {
         return;
     };
     let translation = -DVec3::from_array(origin.accumulated_offset);
+    let mut query = world.resource_mut::<NavMesh3dQuery>();
     if query
         .bypass_change_detection()
         .set_source_to_local(translation)
     {
         query.set_changed();
     }
-    if let Some(mut tiled) = tiled
+    if let Some(mut tiled) = world.get_resource_mut::<TiledNavMesh3d>()
         && tiled
             .bypass_change_detection()
             .set_source_to_local(translation)
@@ -158,6 +161,60 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn disabled_obstacle_keeps_root_rounding_until_reenabled() {
+        use nara_ecs::{Disabled, bevy_ecs::system::RunSystemOnce};
+        #[derive(nara_ecs::Component)]
+        struct Hidden;
+        let mut app = App::new();
+        app.world_mut()
+            .unwrap()
+            .register_disabling_component::<Hidden>();
+        app.add_plugins((AssetPlugin, SpatialPlugin, crate::Nav3dPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+        settings.rebase_threshold = 0.5;
+        settings.grid_snap = 1.;
+        let source = Vec3::X * 16_777_216.;
+        let hidden = world
+            .spawn((
+                Hidden,
+                NavObstacle3d::default(),
+                Transform::from_translation(source),
+            ))
+            .id();
+        let root = world
+            .spawn((
+                Disabled,
+                NavObstacle3d::default(),
+                Transform::from_translation(source),
+            ))
+            .id();
+        world.spawn((FloatingOrigin3d, Transform::from_xy(-1., 0.)));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        for _ in 0..3 {
+            app.step_fixed(Duration::from_millis(16)).unwrap();
+            for entity in [root, hidden] {
+                assert_eq!(
+                    app.world().resource::<ObstacleOrigins>().0.get(&entity),
+                    Some(&DVec3::X)
+                );
+            }
+        }
+        let world = app.world_mut().unwrap();
+        world.entity_mut(root).remove::<Disabled>();
+        let position = world
+            .run_system_once(
+                move |poses: PoseQuery, origins: Res<ObstacleOrigins>, nav: Res<NavMesh3dQuery>| {
+                    let pose = PoseCache::default().resolve(root, &poses).unwrap();
+                    origins.source_position(pose, nav.source_to_local())
+                },
+            )
+            .unwrap();
+        assert_eq!(position, source.as_dvec3());
+    }
+
+    #[test]
     fn obstacle_rounding_is_discarded_on_domain_change_and_never_added_for_exempt_roots() {
         let mut app = App::new();
         app.add_plugins((AssetPlugin, SpatialPlugin, crate::Nav3dPlugin))
@@ -202,13 +259,15 @@ mod tests {
         assert_eq!(offset.accumulated_offset, [32.0, 0.0, 0.0]);
         let origins = world.resource::<ObstacleOrigins>();
         assert!(!origins.0.contains_key(&obstacle));
-        let mut pose = WorldPose::default();
-        pose.root = Some(obstacle);
-        pose.precise_translation = world
-            .get::<Transform>(obstacle)
-            .unwrap()
-            .translation
-            .as_dvec3();
+        let pose = WorldPose {
+            root: Some(obstacle),
+            precise_translation: world
+                .get::<Transform>(obstacle)
+                .unwrap()
+                .translation
+                .as_dvec3(),
+            ..Default::default()
+        };
         assert_eq!(
             origins
                 .source_position(pose, -DVec3::from_array(offset.accumulated_offset))

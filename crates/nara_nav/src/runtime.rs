@@ -678,19 +678,33 @@ impl<V: SurfacePoint> Runtime<V> {
         budget: usize,
         limits: hodox::CarveBudget,
     ) -> Result<hodox::StepCarveReport, TransactionError> {
-        let before = self.world.capture();
-        let report = self
-            .world
-            .step_tier1_carving_at(self.history.tick, budget, limits)?;
-        for p in &report.publications {
-            self.history.record_publication(
-                hodox::NavPublication {
-                    changes: p.changes.clone(),
-                    delta: p.delta.clone(),
-                },
-                before.clone(),
-                &self.world,
-            );
+        let tick = self.history.tick;
+        let mut report = hodox::StepCarveReport {
+            tick,
+            ..Default::default()
+        };
+        // An attempt can stage a tile without publishing its coupled group. Charge
+        // the attempt either way and retain the exact roots of each publication.
+        for _ in 0..budget {
+            let Some(next) = self.world.next_dirty_tile() else {
+                break;
+            };
+            // Never retry a failed group in the same tick budget.
+            if report
+                .deferred
+                .iter()
+                .any(|failure| failure.group == next.group)
+            {
+                break;
+            }
+            let before = self.world.capture();
+            let step = self.world.step_tier1_carving_at(tick, 1, limits)?;
+            for publication in step.publications {
+                self.history
+                    .record_publication(publication.clone(), before.clone(), &self.world);
+                report.publications.push(publication);
+            }
+            report.deferred.extend(step.deferred);
         }
         Ok(report)
     }

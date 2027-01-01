@@ -479,7 +479,7 @@ fn publish<T: nara_ecs::Component>(world: &mut World, rows: Vec<(Entity, T)>) {
     }
 }
 macro_rules! section {
-    ($export:ident, $import:ident, $d:literal, $query:ty, $steering:ty, $agent:ty, $obstacle:ty, $($extra:ty),*) => {
+    ($export:ident, $import:ident, $d:literal, $query:ty, $steering:ty, $agent:ty, $obstacle:ty, $($name:ident: $extra:ty),*) => {
         /// Encode resources and component rows in the caller's stable entity order.
         pub fn $export(world: &World, entities: &[Entity]) -> Result<Vec<u8>> {
             #[cfg(feature="3d")]
@@ -514,7 +514,7 @@ macro_rules! section {
             };
             let steering = r.get::<Option<$steering>>()?;
             check(config.is_some()==world.contains_resource::<NavRepathConfig>() && steering.is_some()==world.contains_resource::<$steering>())?;
-            let extra = ($(<$extra>::prepare(&mut r, world)?,)*);
+            $(let $name = <$extra>::prepare(&mut r, world)?;)*
             let agents = r.components::<$agent>(world)?;
             let obstacles = r.components::<$obstacle>(world)?;
             let islands = r.components::<NavObstacleIsland>(world)?;
@@ -534,7 +534,7 @@ macro_rules! section {
                 q.write_host(&mut w)?;
             }
             w.put(&steering)?;
-            extra.write(&mut w)?;
+            $(w.put(&$name)?;)*
             w.put(&agents)?;
             w.put(&obstacles)?;
             w.put(&islands)?;
@@ -545,23 +545,13 @@ macro_rules! section {
             publish(world, agents);
             publish(world, obstacles);
             publish(world, islands);
-            Extra::publish(extra, world);
+            $(install(world, $name);)*
             if let Some(mut latch) = world.get_resource_mut::<crate::repath::RepathLatch>() {
                 *latch = Default::default();
             }
             Ok(())
         }
     };
-}
-trait Extra {
-    fn write(&self, w: &mut Writer) -> Result<()>;
-    fn publish(self, world: &mut World);
-}
-impl Extra for () {
-    fn write(&self, _: &mut Writer) -> Result<()> {
-        Ok(())
-    }
-    fn publish(self, _: &mut World) {}
 }
 #[cfg(feature = "2d")]
 section!(
@@ -584,10 +574,10 @@ section!(
     NavSteeringState3d,
     NavAgent3d,
     NavObstacle3d,
-    ObstacleOrigins,
-    TiledNavMesh3d,
-    NavTileBakeFocus,
-    TiledNavMeshBakeSettings
+    origins: ObstacleOrigins,
+    tiles: TiledNavMesh3d,
+    focus: NavTileBakeFocus,
+    settings: TiledNavMeshBakeSettings
 );
 #[cfg(feature = "3d")]
 impl Wire for ObstacleOrigins {
@@ -617,28 +607,6 @@ impl Prepare for TiledNavMeshBakeSettings {
         check(v.is_some() == world.contains_resource::<Self>())?;
         crate::tiled::rollback::admit(None, v.as_ref(), true)?;
         Ok(v)
-    }
-}
-#[cfg(feature = "3d")]
-impl Extra
-    for (
-        Option<ObstacleOrigins>,
-        Option<TiledNavMesh3d>,
-        Option<NavTileBakeFocus>,
-        Option<TiledNavMeshBakeSettings>,
-    )
-{
-    fn write(&self, w: &mut Writer) -> Result<()> {
-        w.put(&self.0)?;
-        w.put(&self.1)?;
-        w.put(&self.2)?;
-        w.put(&self.3)
-    }
-    fn publish(self, w: &mut World) {
-        install(w, self.0);
-        install(w, self.1);
-        install(w, self.2);
-        install(w, self.3)
     }
 }
 #[cfg(feature = "3d")]

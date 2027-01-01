@@ -331,10 +331,8 @@ impl TiledNavMesh3d {
                 .iter_mut()
                 .filter(|p| p.face.tile == tile)
                 .all(|p| {
-                    let Some(hit) = self.tile(tile).and_then(|t| {
-                        t.mesh
-                            .surface_index()
-                            .project(p.position, 0., |_| Some(true))
+                    let Some(hit) = self.active_mesh(tile).and_then(|mesh| {
+                        mesh.surface_index().project(p.position, 0., |_| Some(true))
                     }) else {
                         return false;
                     };

@@ -1641,3 +1641,46 @@ fn zero_portal_height_tolerance_stitches_coplanar_seams_only() {
         );
     }
 }
+
+#[test]
+fn tiled_avoidance_steers_only_for_boxes_overlapping_the_agents_floor() {
+    let detour = |y| {
+        let mut app = App::new();
+        let surface = rectangle(Vec3::ZERO, point(12., 8.));
+        app.insert_resource(TiledNavMesh3d::from_mesh(Default::default(), &surface).unwrap())
+            .unwrap();
+        app.add_plugins(TiledNavMesh3dPlugin::default()).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn((
+            Transform::from_xyz(5., y, 4.),
+            NavObstacle3d {
+                shape: NavObstacleShape3d::Box {
+                    half_extents: Vec3::new(0.5, 1., 0.5),
+                },
+                padding: 0.,
+                carve: false,
+                ..Default::default()
+            },
+        ));
+        let walker = world
+            .spawn((
+                Transform::from_translation(point(1., 4.)),
+                NavAgent3d::autonomous(point(10., 4.))
+                    .with_height(2.)
+                    .with_radius(0.3)
+                    .with_speed(2.4),
+            ))
+            .id();
+        let mut lateral = 0_f32;
+        for _ in 0..140 {
+            app.step_fixed(Duration::from_millis(50)).unwrap();
+            let at = app.world().get::<Transform>(walker).unwrap().translation;
+            lateral = lateral.max((at.z - 4.).abs());
+        }
+        assert!(app.world().get::<Transform>(walker).unwrap().translation.x > 6.);
+        lateral
+    };
+    assert_eq!(detour(5.), 0.);
+    assert_eq!(detour(3.), 0.);
+    assert!(detour(1.) > 0.5);
+}

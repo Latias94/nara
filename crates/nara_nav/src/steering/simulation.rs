@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use glam::{DVec3, Vec3Swizzles};
 use nara_app::FixedTime;
 use nara_core::Vec3;
-use nara_ecs::{DetectChangesMut, Entity, Local, ParamSet, Query, Res, ResMut, Resource, With};
+use nara_ecs::{DetectChangesMut, Entity, Local, Query, Res, ResMut, Resource, With};
 use nara_scene::{EntityIdentity, EntityOrderKey, WorldOriginRebasePoses3d, spatial::Transform};
 use rstar::{AABB, RTree};
 
@@ -13,6 +13,7 @@ use crate::{
     nonnegative,
     orca::{Body, Crowd, Intent, OrcaScratch, ShapeBody},
     origin::ObstacleOrigins,
+    pose::{self, PoseCache, TransformAccess},
     query::Carve,
     tiled::{
         query::{CorridorCursor, SurfaceStep},
@@ -23,17 +24,7 @@ use crate::{
 use super::{
     NavAgent3d, NavObstacle3d,
     planner::{Steering, Travel},
-    pose::{self, PoseCache, PoseQuery},
 };
-
-type TransformAccess<'w, 's> = ParamSet<
-    'w,
-    's,
-    (
-        PoseQuery<'static, 'static>,
-        Query<'static, 'static, &'static mut Transform>,
-    ),
->;
 
 struct AgentFrame {
     platform: Option<super::platform::Platform>,
