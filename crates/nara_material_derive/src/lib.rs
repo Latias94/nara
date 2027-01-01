@@ -1,4 +1,5 @@
 //! Derives stable material parameters together with their actual encase layout.
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 
@@ -38,7 +39,7 @@ pub fn derive_material_bindings(input: TokenStream) -> TokenStream {
 /// `nara_render_3d`, `nara_render_2d`, then `nara`. To select an explicit material
 /// module, use `#[material(crate = "engine::render_core::material")]`. The path
 /// must expose material `__macro_support`. Unquoted paths are accepted too.
-#[proc_macro_derive(MaterialParameters, attributes(material))]
+#[proc_macro_derive(MaterialParameters, attributes(material, shader))]
 pub fn derive_material_parameters(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand(input)
@@ -97,15 +98,17 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
     };
     if fields.len() > MAX_MATERIAL_PARAMETERS {
         return Err(Error::new_spanned(
-            &input.ident,
+            &fields[MAX_MATERIAL_PARAMETERS],
             format!("MaterialParameters supports at most {MAX_MATERIAL_PARAMETERS} fields"),
         ));
     }
+    reject_shader_layout(&input.attrs)?;
     let explicit = crate_override(&input.attrs)?;
     let mut ids = BTreeSet::new();
     let mut declarations = Vec::new();
     let mut encoders = Vec::new();
     let mut decoders = Vec::new();
+    let mut initializers = Vec::new();
     let mut field_data = Vec::new();
     for field in fields {
         let ident = field
@@ -113,17 +116,13 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
             .as_ref()
             .ok_or_else(|| Error::new(field.span(), "MaterialParameters requires named fields"))?;
         let mut id = None;
-        for attribute in &field.attrs {
-            if attribute.path().is_ident("shader") {
-                return Err(Error::new_spanned(
-                    attribute,
-                    "MaterialParameters does not support custom shader layout attributes",
-                ));
-            }
-            if !attribute.path().is_ident("material") {
-                continue;
-            }
-            attribute.parse_nested_meta(|meta| {
+        reject_shader_layout(&field.attrs)?;
+        for attribute in field
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("material"))
+        {
+            parse_material(attribute, |meta| {
                 if !meta.path.is_ident("id") {
                     return Err(meta.error("expected #[material(id = \"stable-field-id\")]"));
                 }
@@ -144,7 +143,9 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
         }
         field_data.push((ident, &field.ty, id));
     }
-    let support = support_path(explicit)?;
+    let support = support_path(explicit, input.ident.span())?;
+    let field_count = field_data.len();
+    let expected_ids = field_data.iter().map(|(_, _, id)| id);
     let name = &input.ident;
     for (index, (ident, ty, id)) in field_data.iter().enumerate() {
         let shader_name = LitStr::new(&ident.unraw().to_string(), ident.span());
@@ -164,14 +165,24 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
                 #support::material_parameter_value::<#ty>(#id, &self.#ident)?,
             );
         });
+        // Layout validation accepts any u32 for bool. Defer that codec-only error
+        // until all fields and unknown keys have passed the original layout checks.
+        let decoded = quote::format_ident!("__nara_field_{index}", span = Span::mixed_site());
         decoders.push(quote! {
-            #ident: #support::material_parameter_from_values::<#ty>(#id, values)?
+            let #decoded = match #support::material_parameter_from_values::<#ty>(#id, values) {
+                ::core::result::Result::Err(error) if !::core::matches!(
+                    error, #support::MaterialDeclarationError::InvalidBooleanParameter(_)
+                ) => return ::core::result::Result::Err(error),
+                result => result,
+            };
         });
+        initializers.push(quote!(#ident: #decoded?));
     }
     let shader_type = uniform_implementation(name, &support, &field_data)?;
     Ok(quote! {
         #shader_type
 
+        #[automatically_derived]
         impl #support::MaterialParameters for #name {
             fn parameter_layout() -> ::core::result::Result<
                 #support::MaterialParameterLayout,
@@ -190,19 +201,28 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
                 #support::MaterialParameterValues,
                 #support::MaterialDeclarationError,
             > {
-                let layout = <Self as #support::MaterialParameters>::parameter_layout()?;
                 let mut values = #support::MaterialParameterValues::new();
                 #(#encoders)*
-                layout.validate_values(&values)?;
                 ::core::result::Result::Ok(values)
             }
 
             fn from_parameter_values(
                 values: &#support::MaterialParameterValues,
             ) -> ::core::result::Result<Self, #support::MaterialDeclarationError> {
-                let layout = <Self as #support::MaterialParameters>::parameter_layout()?;
-                layout.validate_values(values)?;
-                ::core::result::Result::Ok(Self { #(#decoders),* })
+                #(#decoders)*
+                if values.len() != #field_count {
+                    const EXPECTED_IDS: &[&::core::primitive::str] = &[#(#expected_ids),*];
+                    for key in values.keys() {
+                        if !EXPECTED_IDS.contains(&key.as_str()) {
+                            return ::core::result::Result::Err(
+                                #support::MaterialDeclarationError::UnknownParameter(
+                                    ::core::clone::Clone::clone(key)
+                                )
+                            );
+                        }
+                    }
+                }
+                ::core::result::Result::Ok(Self { #(#initializers),* })
             }
         }
     })
@@ -255,10 +275,21 @@ fn uniform_implementation(
     let mut generated: syn::File =
         syn::parse2(encase_derive_impl::derive_shader_type(input, &root))?;
     // Semantic reconstruction owns reads. Encase's reader can also collide with a field name.
-    generated.items.retain(|item| {
-        !matches!(item, syn::Item::Impl(implementation)
-            if implementation.trait_.as_ref().and_then(|(_, path, _)| path.segments.last())
-                .is_some_and(|segment| segment.ident == "CreateFrom" || segment.ident == "ReadFrom"))
+    generated.items.retain_mut(|item| {
+        if let syn::Item::Impl(implementation) = item {
+            if implementation
+                .trait_
+                .as_ref()
+                .and_then(|(_, path, _)| path.segments.last())
+                .is_some_and(|segment| segment.ident == "CreateFrom" || segment.ident == "ReadFrom")
+            {
+                return false;
+            }
+            implementation
+                .attrs
+                .push(parse_quote!(#[automatically_derived]));
+        }
+        true
     });
 
     Ok(quote! {
@@ -266,6 +297,7 @@ fn uniform_implementation(
             #declaration
             #generated
 
+            #[automatically_derived]
             impl #encase::ShaderType for #name {
                 type ExtraMetadata = #encase::private::StructMetadata<#field_count>;
                 const METADATA: #encase::private::Metadata<Self::ExtraMetadata> =
@@ -274,8 +306,10 @@ fn uniform_implementation(
                     <#uniform as #encase::ShaderType>::UNIFORM_COMPAT_ASSERT;
             }
 
+            #[automatically_derived]
             impl #encase::ShaderSize for #name {}
 
+            #[automatically_derived]
             impl #encase::internal::WriteInto for #name {
                 fn write_into<#writer_ty: #encase::internal::BufferMut>(
                     &self,
@@ -289,13 +323,44 @@ fn uniform_implementation(
     })
 }
 
+fn reject_shader_layout(attributes: &[syn::Attribute]) -> Result<()> {
+    if let Some(attribute) = attributes
+        .iter()
+        .find(|attr| attr.path().is_ident("shader"))
+    {
+        return Err(Error::new_spanned(
+            attribute,
+            "MaterialParameters does not support custom shader layout attributes",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_material(
+    attribute: &syn::Attribute,
+    mut parse: impl FnMut(syn::meta::ParseNestedMeta<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut saw_any = false;
+    attribute.parse_nested_meta(|meta| {
+        saw_any = true;
+        parse(meta)
+    })?;
+    if !saw_any {
+        return Err(Error::new_spanned(
+            attribute,
+            "expected at least one argument inside #[material(...)]",
+        ));
+    }
+    Ok(())
+}
+
 fn crate_override(attributes: &[syn::Attribute]) -> Result<Option<Path>> {
     let mut explicit = None;
     for attribute in attributes
         .iter()
         .filter(|attr| attr.path().is_ident("material"))
     {
-        attribute.parse_nested_meta(|meta| {
+        parse_material(attribute, |meta| {
             if !meta.path.is_ident("crate") {
                 return Err(meta.error("expected #[material(crate = \"path\")] on the struct"));
             }
@@ -314,7 +379,7 @@ fn crate_override(attributes: &[syn::Attribute]) -> Result<Option<Path>> {
     Ok(explicit)
 }
 
-fn support_path(explicit: Option<Path>) -> Result<Path> {
+fn support_path(explicit: Option<Path>, span: Span) -> Result<Path> {
     if let Some(path) = explicit {
         return Ok(parse_quote!(#path::__macro_support));
     }
@@ -333,11 +398,11 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
                 parse_quote!(crate)
             }
             Ok(FoundCrate::Itself) => {
-                let dependency = crate_ident(package)?;
+                let dependency = crate_ident(package, span)?;
                 parse_quote!(::#dependency)
             }
             Ok(FoundCrate::Name(name)) => {
-                let dependency = crate_ident(&name)?;
+                let dependency = crate_ident(&name, span)?;
                 parse_quote!(::#dependency)
             }
             Err(_) => continue,
@@ -349,19 +414,20 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
         });
     }
     Err(Error::new(
-        Span::call_site(),
+        span,
         "material derives require a direct dependency on a Nara renderer or the nara facade; use #[material(crate = \"path\")] to override it",
     ))
 }
 
-fn crate_ident(name: &str) -> Result<Ident> {
+fn crate_ident(name: &str, span: Span) -> Result<Ident> {
     use syn::{ext::IdentExt, parse::Parser};
 
     // syn 2 also accepts the Rust 2024 keyword gen as an ordinary identifier.
-    if let Ok(ident) = syn::parse_str::<Ident>(name)
+    if let Ok(mut ident) = syn::parse_str::<Ident>(name)
         && name != "gen"
         && ident == name
     {
+        ident.set_span(span);
         return Ok(ident);
     }
     if !matches!(name, "self" | "super" | "crate" | "Self" | "_")
@@ -369,10 +435,10 @@ fn crate_ident(name: &str) -> Result<Ident> {
             .parse_str(name)
             .is_ok_and(|ident| ident == name)
     {
-        return Ok(Ident::new_raw(name, Span::call_site()));
+        return Ok(Ident::new_raw(name, span));
     }
     Err(Error::new(
-        Span::call_site(),
+        span,
         format!("invalid dependency name {name:?}"),
     ))
 }
@@ -386,6 +452,73 @@ mod tests {
             Ok(_) => panic!("invalid material declaration was accepted"),
             Err(error) => error.to_string(),
         }
+    }
+
+    #[test]
+    fn empty_material_lists_are_rejected_per_attribute_in_both_derives() {
+        let diagnostic = "expected at least one argument inside #[material(...)]";
+        let inputs: [DeriveInput; 2] = [
+            parse_quote! {
+                #[material(crate = engine)] #[material()]
+                struct P { value: f32 }
+            },
+            parse_quote! {
+                #[material(crate = engine)]
+                struct P { #[material(id = "gain")] #[material()] value: f32 }
+            },
+        ];
+        for input in inputs {
+            assert_eq!(error(input.clone()), diagnostic);
+            assert_eq!(bindings::expand(input).unwrap_err().to_string(), diagnostic);
+        }
+    }
+
+    #[test]
+    fn rejects_container_and_field_shader_layouts() {
+        for input in [
+            parse_quote! { #[shader(size(16))] struct P { value: f32 } },
+            parse_quote! { struct P { #[shader(size(16))] value: f32 } },
+        ] {
+            assert!(error(input).contains("does not support custom shader layout"));
+        }
+    }
+
+    #[test]
+    fn consumer_derives_mark_every_impl_and_only_build_layout_on_request() {
+        use syn::visit::Visit;
+
+        struct CheckImpls;
+        impl<'ast> Visit<'ast> for CheckImpls {
+            fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+                assert!(
+                    item.attrs
+                        .iter()
+                        .any(|attr| attr.path().is_ident("automatically_derived"))
+                );
+                syn::visit::visit_item_impl(self, item);
+            }
+        }
+
+        let consumer = syn::parse_file(include_str!("../tests/consumer/parameters.rs")).unwrap();
+        let mut checked = 0;
+        for item in consumer.items {
+            let syn::Item::Struct(item) = item else {
+                continue;
+            };
+            let input = DeriveInput::from(item);
+            let expanded = if input.ident == "Params" {
+                let expanded = expand(input).unwrap();
+                let tokens = expanded.to_string();
+                assert_eq!(tokens.matches("parameter_layout").count(), 1);
+                assert!(!tokens.contains("validate_values"));
+                expanded
+            } else {
+                bindings::expand(input).unwrap()
+            };
+            CheckImpls.visit_file(&syn::parse2(expanded).unwrap());
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
     }
 
     #[test]
@@ -608,7 +741,12 @@ mod tests {
             ("match", "r#match"),
             ("gen", "r#gen"),
         ] {
-            assert_eq!(super::crate_ident(name).unwrap().to_string(), expected);
+            assert_eq!(
+                super::crate_ident(name, Span::mixed_site())
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
         }
         for name in [
             "self",
@@ -622,7 +760,10 @@ mod tests {
             "two names",
             "type ",
         ] {
-            assert!(super::crate_ident(name).is_err(), "{name}");
+            assert!(
+                super::crate_ident(name, Span::mixed_site()).is_err(),
+                "{name}"
+            );
         }
     }
 }

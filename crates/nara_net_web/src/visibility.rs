@@ -20,11 +20,11 @@ impl BrowserVisibilityHandle {
     fn active_page(&self) -> Option<BrowserVisibility> {
         let page = self.page.upgrade()?;
         let current = page
-            .borrow()
-            .active
-            .as_ref()
-            .is_some_and(|h| Rc::ptr_eq(&h.delivered, &self.delivered));
-        (current && self.driver.strong_count() != 0).then_some(BrowserVisibility(page))
+            .borrow_mut()
+            .live_attempts()
+            .last()
+            .is_some_and(|handle| self.driver.ptr_eq(&handle.driver));
+        current.then_some(BrowserVisibility(page))
     }
     pub fn is_active(&self) -> bool {
         self.active_page().is_some()
@@ -60,29 +60,38 @@ impl BrowserVisibilityHandle {
 }
 #[derive(Default)]
 struct Page {
-    active: Option<BrowserVisibilityHandle>,
+    attempts: Vec<BrowserVisibilityHandle>,
     hidden_since: Option<Timestamp>,
+}
+impl Page {
+    fn live_attempts(&mut self) -> &[BrowserVisibilityHandle] {
+        self.attempts
+            .retain(|handle| handle.driver.strong_count() != 0);
+        &self.attempts
+    }
 }
 #[derive(Clone, Default)]
 pub struct BrowserVisibility(Rc<RefCell<Page>>);
 impl BrowserVisibility {
+    /// The newest live writer during a race, then the sole surviving winner.
     pub fn active(&self) -> Option<BrowserVisibilityHandle> {
-        self.0
-            .borrow()
-            .active
-            .clone()
-            .filter(BrowserVisibilityHandle::is_active)
+        self.0.borrow_mut().live_attempts().last().cloned()
     }
-    /// Use for page-level notifications, including while reconnecting.
+    /// Forward `document.hidden` to every live attempt, including during reconnect.
+    /// `hidden = true` is the inverse of `ClientTransport::notify_visibility(visible, now)`.
     pub fn set_visibility(&self, hidden: bool, now: Timestamp) {
-        let mut page = self.0.borrow_mut();
-        if hidden {
-            page.hidden_since.get_or_insert(now);
-        } else {
-            page.hidden_since = None;
-        }
-        if let Some(active) = &page.active {
-            active.notify(hidden, now);
+        let attempts = {
+            let mut page = self.0.borrow_mut();
+            if hidden {
+                page.hidden_since.get_or_insert(now);
+            } else {
+                page.hidden_since = None;
+            }
+            page.live_attempts().to_vec()
+        };
+        // Driver callbacks may inspect the page while handling the notification.
+        for attempt in attempts {
+            attempt.notify(hidden, now);
         }
     }
     pub fn take_foreground_resync_needed(&self) -> bool {
@@ -96,11 +105,15 @@ impl BrowserVisibility {
             page: Rc::downgrade(&self.0),
             delivered: Rc::new(Cell::new(false)),
         };
-        let mut page = self.0.borrow_mut();
-        if let Some(since) = page.hidden_since {
+        let hidden_since = {
+            let mut page = self.0.borrow_mut();
+            page.live_attempts();
+            page.attempts.push(handle.clone());
+            page.hidden_since
+        };
+        if let Some(since) = hidden_since {
             handle.notify(true, since);
         }
-        page.active = Some(handle);
         Box::new(Attempt(driver))
     }
 }
@@ -126,6 +139,12 @@ impl ClientTransport for Attempt {
     }
     fn flush(&mut self, now: Timestamp) {
         self.0.borrow_mut().flush(now)
+    }
+    fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+        self.0.borrow_mut().notify_visibility(visible, now);
+    }
+    fn take_resync_needed(&mut self) -> bool {
+        self.0.borrow_mut().take_resync_needed()
     }
     fn capabilities(&self) -> Option<TransportCapabilities> {
         self.0.borrow().capabilities()
@@ -156,6 +175,135 @@ mod tests {
                 .any(|event| matches!(event, ClientTransportEvent::Message { .. }))
         }
     }
+    struct Probe {
+        client: InMemoryClientDriver,
+        page: BrowserVisibility,
+        observed: Rc<Cell<Option<(bool, Timestamp)>>>,
+        pending: bool,
+    }
+    impl ClientTransport for Probe {
+        fn poll_client(
+            &mut self,
+            now: Timestamp,
+            events: &mut Vec<ClientTransportEvent>,
+            budget: PollBudget,
+        ) -> PollOutcome {
+            self.client.poll_client(now, events, budget)
+        }
+        fn try_send(
+            &mut self,
+            message: OutboundMessage,
+            now: Timestamp,
+        ) -> Result<(), RejectedMessage> {
+            self.client.try_send(message, now)
+        }
+        fn disconnect(&mut self, reason: DisconnectReason) {
+            self.client.disconnect(reason);
+        }
+        fn flush(&mut self, now: Timestamp) {
+            self.client.flush(now);
+        }
+        fn capabilities(&self) -> Option<TransportCapabilities> {
+            self.client.capabilities()
+        }
+        fn payload_limits(&self) -> Option<PayloadLimits> {
+            self.client.payload_limits()
+        }
+        fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+            self.client.telemetry(now)
+        }
+        fn notify_visibility(&mut self, visible: bool, now: Timestamp) {
+            // Reenter the page, including during initial hidden replay in bind.
+            assert!(self.page.active().is_some());
+            self.observed.set(Some((visible, now)));
+            self.pending = visible;
+        }
+        fn take_resync_needed(&mut self) -> bool {
+            std::mem::take(&mut self.pending)
+        }
+    }
+    impl Visible for Probe {
+        fn visibility(&mut self, hidden: bool, now: Timestamp) {
+            self.notify_visibility(!hidden, now);
+        }
+        fn resync(&mut self) -> bool {
+            self.take_resync_needed()
+        }
+    }
+
+    #[test]
+    fn attempt_forwards_visible_flag_timestamp_and_one_shot_resync() {
+        let page = BrowserVisibility::default();
+        let server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let observed = Rc::new(Cell::new(None));
+        let mut attempt = page.bind(Probe {
+            client: server.connect_local_client(vec![]),
+            page: page.clone(),
+            observed: observed.clone(),
+            pending: false,
+        });
+        for visible in [false, true] {
+            let now = Timestamp(42 + u64::from(visible));
+            attempt.notify_visibility(visible, now);
+            assert_eq!(observed.get(), Some((visible, now)));
+            assert_eq!(attempt.take_resync_needed(), visible);
+            assert!(!attempt.take_resync_needed());
+        }
+    }
+
+    #[test]
+    fn first_candidate_wins_after_default_stagger_and_keeps_page_visibility() {
+        let page = BrowserVisibility::default();
+        let mut servers = [0, 1]
+            .map(|_| InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default()));
+        let connectors = servers.each_ref().map(InMemoryServerDriver::connector);
+        let observed = [0, 1].map(|_| Rc::new(Cell::new(None)));
+        let policy = ReconnectPolicy::default();
+        let stagger = policy.stagger_delay_us.unwrap() / 1000;
+        let candidates = ["webtransport", "websocket"].map(|name| CandidateSpec::new(name, 5000));
+        let fallback = FallbackTransportDriver::new(candidates.into(), policy, |index: usize| {
+            Ok(page.bind(Probe {
+                client: connectors[index].connect_local_client(vec![]),
+                page: page.clone(),
+                observed: observed[index].clone(),
+                pending: false,
+            }))
+        })
+        .unwrap();
+        let mut driver = ClientAsDriver::new(fallback);
+        assert!(poll(&mut driver, 0).is_empty());
+        let first = page.active().unwrap();
+        page.set_visibility(true, Timestamp(1));
+        assert_eq!(observed[1].get(), None);
+        assert!(poll(&mut driver, stagger).is_empty());
+        let second = page.active().unwrap();
+        assert_eq!(observed[1].get(), Some((false, Timestamp(1))));
+        let hidden = Timestamp::from_millis(stagger);
+        page.set_visibility(true, hidden);
+        for signal in &observed {
+            assert_eq!(signal.get(), Some((false, hidden)));
+        }
+        // Only the first server accepts the queued handshake.
+        poll(&mut servers[0], stagger + 1);
+        assert!(matches!(
+            poll(&mut driver, stagger + 1).as_slice(),
+            [TransportEvent::Connected { .. }]
+        ));
+        assert!(page.active().is_some());
+        assert!(first.is_active());
+        assert!(!second.is_active());
+        assert_eq!(page.0.borrow().attempts.len(), 1);
+        let foreground = Timestamp::from_millis(stagger + 2);
+        page.set_visibility(false, foreground);
+        assert_eq!(observed[0].get(), Some((true, foreground)));
+        assert_eq!(observed[1].get(), Some((false, hidden)));
+        assert!(page.take_foreground_resync_needed());
+        assert!(!page.take_foreground_resync_needed());
+        drop(driver);
+        assert!(!page.take_foreground_resync_needed());
+        assert!(page.0.borrow().attempts.is_empty());
+    }
+
     #[test]
     fn handle_visibility_survives_rebind_and_old_writer_is_retired() {
         let mut server =

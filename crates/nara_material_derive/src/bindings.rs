@@ -32,7 +32,7 @@ pub(super) fn expand(input: DeriveInput) -> Result<TokenStream> {
             .iter()
             .filter(|attr| attr.path().is_ident("material"))
         {
-            attribute.parse_nested_meta(|meta| {
+            super::parse_material(attribute, |meta| {
                 if meta.path.is_ident("parameters") {
                     if uniform {
                         return Err(meta.error("duplicate parameters flag"));
@@ -84,12 +84,13 @@ pub(super) fn expand(input: DeriveInput) -> Result<TokenStream> {
     let (parameter, parameter_type) = parameter.ok_or_else(|| {
         Error::new_spanned(name, "mark a uniform field with #[material(parameters)]")
     })?;
-    let support = super::support_path(explicit)?;
+    let support = super::support_path(explicit, input.ident.span())?;
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let declarations = textures
         .iter()
         .map(|(id, name)| quote!(#support::MaterialTextureField { id: #id, name: #name }));
     Ok(quote! {
+        #[automatically_derived]
         impl #impl_generics #support::MaterialBindings for #name #type_generics #where_clause {
             type Parameters = #parameter_type;
             const TEXTURES: &'static [#support::MaterialTextureField] = &[#(#declarations),*];
@@ -99,7 +100,7 @@ pub(super) fn expand(input: DeriveInput) -> Result<TokenStream> {
             }
 
             fn textures(&self) -> ::std::vec::Vec<#support::TextureRef> {
-                ::std::vec![#(::core::convert::Into::into(::core::clone::Clone::clone(&self.#texture_fields))),*]
+                ::std::vec![#(::core::convert::Into::<#support::TextureRef>::into(::core::clone::Clone::clone(&self.#texture_fields))),*]
             }
         }
     })
