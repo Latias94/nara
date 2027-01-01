@@ -12,6 +12,7 @@ import package::pbr::froxel_lut::{
 struct ViewData {
     transforms: array<mat4x4f,2>, eye: vec4f, forward: vec4f, ambient: vec4f,
     sky: vec4f, counts: vec4u, shadow_sky_fog: array<vec4f,23>, cluster: ClusterView,
+    // Preserve the shared ViewData stride through the origin and trailing globals.
     reflection_history: array<vec4f,9>, camera_world_origin: vec4f, tail: array<vec4f,9>,
 }
 struct Light {
@@ -88,9 +89,7 @@ fn lit_vfx(pixel: vec2f, relative: vec3f, normal: vec3f, rgb: vec3f, additive: b
         irradiance += light.radiance * max(0., dot(n,-light.direction_outer.xyz));
     }
     if scene.counts.x > scene.counts.w {
-        var grid = scene.cluster;
-        grid.near = vec4f(grid.near.xyz - scene.camera_world_origin.xyz, grid.near.w);
-        let cell = cluster_cell(pixel,relative,grid);
+        let cell = cluster_cell(pixel, relative, scene.cluster);
         for (var i = words[cell]; i < words[cell+1u]; i++) {
             let light = lights[words[i]];
             let incoming = toward_light_relative(light,relative);

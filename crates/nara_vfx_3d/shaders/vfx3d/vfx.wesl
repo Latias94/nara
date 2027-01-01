@@ -127,8 +127,7 @@ fn shade_vfx(fragment: VfxFragment, scene_depth: f32) -> vec4f {
         discard;
     }
     let fog_camera = vfx_view.fog_camera;
-    var fog = fog_camera.settings;
-    fog.near_center = vec4f(fog_camera.eye.xyz, fog.near_center.w);
+    let fog = fog_camera.settings;
     let shaded = apply_fog_with(color.rgb, fragment.relative, fog,
         fog_camera.eye, fog_camera.forward.xyz);
     return vec4<f32>(shaded * alpha, alpha);
@@ -180,8 +179,7 @@ fn shade_lit_vfx(fragment: VfxFragment, additive: bool, scene_depth: f32) -> vec
     if alpha <= 0.0 { discard; }
     let shaded = lit_vfx(fragment.position.xy,fragment.relative,normal,color.rgb,additive);
     let camera = lit_view.fog_camera;
-    var fog = camera.settings;
-    fog.near_center = vec4f(camera.eye.xyz, fog.near_center.w);
+    let fog = camera.settings;
     var exposed = shaded * fog.near_center.w;
     if !volumetric_fog_enabled() {
         if additive {

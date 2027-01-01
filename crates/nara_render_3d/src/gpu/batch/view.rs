@@ -38,9 +38,15 @@ impl RelativeViewCull {
             .is_none_or(|b| self.frustum.intersects_aabb(b))
     }
 
+    pub(in crate::gpu) fn decal_frustum(&self) -> crate::DecalFrustum3d {
+        crate::DecalFrustum3d {
+            origin: self.origin,
+            frustum: self.frustum,
+        }
+    }
+
     pub(in crate::gpu) fn intersects_sphere(&self, bounds: nara_core::BoundingSphere) -> bool {
-        nara_core::BoundingSphere::new(bounds.center() - self.origin, bounds.radius())
-            .is_none_or(|b| self.frustum.intersects_sphere(b))
+        self.decal_frustum().intersects_sphere(bounds)
     }
 }
 

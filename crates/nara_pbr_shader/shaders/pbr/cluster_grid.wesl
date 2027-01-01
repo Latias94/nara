@@ -1,6 +1,6 @@
 struct ClusterView {
     pixels: vec4f,
-    near: vec4f,
+    near: vec4f, // Raster-relative near center and depth unit.
     depth: vec4f,
 };
 

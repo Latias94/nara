@@ -3,6 +3,7 @@ import package::pbr::bindings::{DrawData, REFLECTED_SKIN, REFLECTED_TRANSFORM, V
 import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::mesh::{clip_alpha, clip_lod, coverage_surface};
 import package::pbr::morph::morph_vertex;
+import package::pbr::relative_space::relative_translation;
 import package::pbr::motion_view::{nara_motion_surface_delta, nara_motion_view};
 import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 
@@ -73,7 +74,7 @@ fn nara_motion_previous(base: Vertex, baked: bool, vertex_index: u32, current: V
     let model = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
     let material_origin = nara_motion_view.previous_material_origin.xyz;
     let translation_low = vec3f(draw.local_from_world_rows[0].w, draw.local_from_world_rows[1].w, draw.local_from_world_rows[2].w);
-    let translation = (model[3].xyz - material_origin) + translation_low;
+    let translation = relative_translation(model[3].xyz, material_origin, translation_low);
     var tangent = (model * vec4f(local_tangent, 0.0)).xyz;
     if !baked {
         let vertex = morph_vertex(base, vertex_index, draw.morph);
@@ -88,7 +89,8 @@ fn nara_motion_previous(base: Vertex, baked: bool, vertex_index: u32, current: V
         local_tangent = (pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
         handedness *= skin_sign;
     }
-    let relative = (model * vec4f(local, 0.0)).xyz + translation;
+    let world_offset = (model * vec4f(local, 0.0)).xyz;
+    let relative = world_offset + translation;
     let model_sign = select(1.0, -1.0, (draw.flags & REFLECTED_TRANSFORM) != 0u);
     let wind_motion = nara_motion_view.previous_globals.wind_motion;
     let local_normal = unit(normal, vec3f(0.0));
@@ -105,7 +107,7 @@ fn nara_motion_previous(base: Vertex, baked: bool, vertex_index: u32, current: V
     }
     let displaced = vertex_displace(VertexDisplaceInput(
         local, local_normal, vec4f(unit(local_tangent, vec3f(0.0)), handedness),
-        relative + material_origin,
+        relative, model[3].xyz + (translation_low + world_offset),
         unit((draw.local_from_world_rows * normal).xyz, vec3f(0.0)),
         vec4f(unit(tangent, vec3f(0.0)), handedness * model_sign),
         base.uv0, base.uv1, base.color, vertex_index, draw.morph.w,

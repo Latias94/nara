@@ -83,6 +83,9 @@ fn excluded_probe_falls_freely_while_one_tenth_meter_outside_floats() {
         },
     ] {
         let mut app = App::new();
+        // This first-tick assertion requires the spatial schedule to publish water
+        // and apply buoyancy before the physics step.
+        app.add_plugin(nara_scene::spatial::SpatialPlugin).unwrap();
         app.add_plugin(Physics3dPlugin).unwrap();
         crate::hydrology::install(&mut app).unwrap();
         install(&mut app).unwrap();

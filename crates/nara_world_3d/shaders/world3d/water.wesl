@@ -4,9 +4,10 @@ import package::pbr::bindings::Light;
 import package::pbr::brdf::{direct_brdf, fresnel};
 import package::pbr::cookie_projection::cookie_modulation;
 import package::pbr::fog_profile::{fog_path, fog_scattering};
+import package::pbr::relative_space::relative_eye;
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
 import package::pbr::reflection_probe::{
-    ProbeData, REFLECTION_PROBE_WORDS, box_project, decode_reflection_probe, reflection_probe_weight,
+    ProbeData, REFLECTION_PROBE_WORDS, box_project, decode_reflection_probe, probe_center_word_index, reflection_probe_weight,
 };
 import package::pbr::scene_lighting::{ibl_sampler, lightmap_array, lights, pbr_view,
     cluster_words, scene_cluster_cell, scene_lighting_surface, scene_local_light, scene_local_range};
@@ -26,7 +27,8 @@ struct WaterExclusion {
 
 @if(WATER_HOOK)
 struct WaterSurfaceInput {
-    world_pos: vec3f,
+    world_pos: vec3f, // Absolute coordinates for world-anchored material patterns only.
+    camera_relative: vec3f,
     normal: vec3f,
     view_dir: vec3f,
     water_depth: f32,
@@ -75,7 +77,7 @@ struct Water {
     cloud_shadow_bounds: vec4f,
     cloud_shadow_direction: vec4f,
     hydrology: vec4f,
-    origin_count: vec4f, // Absolute raster origin and active exclusion count.
+    origin_count: vec4f, // Absolute water lattice anchor and active exclusion count.
     custom_params: vec4f,
     ripple_density: f32,
     specular_steps: u32,
@@ -107,6 +109,7 @@ struct WaterVertex {
     @location(3) river_uv: vec2f,
     @location(4) channel: vec4f,
     @location(5) tint: vec4f,
+    @if(WATER_HOOK) @location(6) lattice_offset: vec3f,
 }
 
 fn water_sky(direction: vec3f) -> vec3f {
@@ -353,13 +356,29 @@ fn river_ripple(uv: vec2f, channel: vec4f) -> f32 {
     return sin(flow + 0.65 * sin(ripple)) * (0.32 + channel.z * 0.68);
 }
 
+// Keep absolute material coordinates independent of the raster origin. Only
+// custom water needs the additional interpolant for its world-space input.
+fn water_vertex(local: vec3f, displacement: vec3f, relative: vec3f, crest: f32,
+    uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVertex {
+    var out: WaterVertex;
+    out.position = pbr_view.world_to_clip * vec4f(relative, 1.0);
+    out.relative = relative;
+    out.xz = local.xz;
+    out.crest_height = crest;
+    out.river_uv = uv;
+    out.channel = channel;
+    out.tint = tint;
+    @if(WATER_HOOK) out.lattice_offset = (surface.relative_from_local * vec4f(local, 0.0)).xyz + displacement;
+    return out;
+}
+
 fn river_vertex(local: vec3f, uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVertex {
     let base = (surface.relative_from_local * vec4f(local, 1.0)).xyz;
     let ice = river_ice(base, uv.y, channel);
     let feather = 1.0 - smoothstep(0.86, 1.0, abs(uv.y));
     let crest = river_ripple(uv, channel) * surface.geometry.w * feather * (1.0 - ice.y);
-    let relative = base + vec3f(0.0, crest + 0.1 * ice.x, 0.0);
-    return WaterVertex(pbr_view.world_to_clip * vec4f(relative, 1.0), relative, local.xz, crest, uv, channel, tint);
+    let rise = vec3f(0.0, crest + 0.1 * ice.x, 0.0);
+    return water_vertex(local, rise, base + rise, crest, uv, channel, tint);
 }
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) ring: u32,
@@ -403,8 +422,8 @@ fn river_vertex(local: vec3f, uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVe
     let ice = field_ice(base, 0.0);
     let freeze_coverage = clamp(ice / 0.18, 0.0, 1.0);
     let animated = delta * horizon * (1.0 - freeze_coverage);
-    let relative = base + animated + vec3f(0.0, 0.1 * ice, 0.0);
-    return WaterVertex(pbr_view.world_to_clip * vec4f(relative, 1.0), relative, xz, dot(animated, up),
+    let offset = animated + vec3f(0.0, 0.1 * ice, 0.0);
+    return water_vertex(vec3f(xz.x, 0.0, xz.y), offset, base + offset, dot(animated, up),
         vec2f(0.0), vec4f(0.0), vec4f(0.0));
 }
 
@@ -570,6 +589,7 @@ fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, relative: vec3f) -
     if probes.header.reflection_count == 0u || pbr_view.reflection_view.y == 0u {
         return fallback;
     }
+    let view_mask = 1u << pbr_view.reflection_view.x;
     let start = cluster_table_start(pbr_view.reflection_view.y);
     let cell = start + scene_cluster_cell(pixel, relative);
     let first = start + cluster_words[cell];
@@ -577,12 +597,17 @@ fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, relative: vec3f) -
     var remaining = 1.0;
     var radiance = vec3f(0.0);
     for (var i = first; i < end && remaining > 0.0; i += 1u) {
-        let base = cluster_words[i] * REFLECTION_PROBE_WORDS;
+        let probe_index = cluster_words[i];
+        let base = probe_index * REFLECTION_PROBE_WORDS;
         let probe = decode_reflection_probe(
             probes.words[base], probes.words[base + 1u], probes.words[base + 2u],
             probes.words[base + 3u], probes.words[base + 4u],
         );
-        let center = probe.center_blend.xyz - pbr_view.camera_world_origin.xyz;
+        if (probe.array_layer.y & view_mask) == 0u {
+            continue;
+        }
+        let word = probe_center_word_index(probes.header, pbr_view.reflection_view.x, probe_index);
+        let center = bitcast<vec3f>(probes.words[word].xyz);
         let origin_offset = relative - center;
         let local = (probe.world_to_box * origin_offset).xyz;
         let weight = reflection_probe_weight(local, probe.center_blend.w);
@@ -730,8 +755,9 @@ fn water_excluded(relative: vec3f) -> bool {
     let behind_water = depth > 0.0 && depth <= input.position.z + 0.000001;
     let up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     var v = -pbr_view.forward.xyz;
-    if pbr_view.eye.w != 0.0 {
-        v = unit(-input.relative, v);
+    let eye = relative_eye(pbr_view.clip_to_world);
+    if eye.w != 0.0 {
+        v = unit(eye.xyz - input.relative, v);
     }
     let facing = select(-1.0, 1.0, dot(up, v) >= 0.0);
     let distance = ocean_distance(input.xz);
@@ -817,13 +843,8 @@ fn water_excluded(relative: vec3f) -> bool {
     let refracted_uv = clamp(uv + offset * shallow_fade * surface.viewport.zw * surface.attachment.zw,
         surface.scene_bounds.xy, surface.scene_bounds.zw);
     let exposure = pbr_view.fog.near_center.w;
-    var fog = pbr_view.fog;
-    if pbr_view.eye.w == 0.0 {
-        let near = pbr_view.clip_to_world * vec4f(0.0, 0.0, 1.0, 1.0);
-        fog.near_center = vec4f(near.xyz / near.w, exposure);
-    }
-    let camera_path = fog_path(input.relative, fog, vec4f(0.0, 0.0, 0.0, pbr_view.eye.w),
-        pbr_view.forward.xyz);
+    let fog = pbr_view.fog;
+    let camera_path = fog_path(input.relative, fog, eye, pbr_view.forward.xyz);
     let front_scattering = fog_scattering(camera_path, fog) * exposure;
     let radiance_scale = camera_path.w * exposure;
     let background = textureLoad(opaque_color, texel, 0).rgb;
@@ -896,7 +917,7 @@ fn water_excluded(relative: vec3f) -> bool {
     let frosting = vec3f(0.48, 0.68, 0.78) * diffuse * (0.66 + 0.16 * grain);
     color = mix(color, frosting * radiance_scale + direct.specular * radiance_scale, ice.y * 0.76);
     @if(WATER_HOOK) color = water_surface(WaterSurfaceInput(
-        input.relative + surface.origin_count.xyz, n, v, column, clamp(foam_mask, 0.0, 1.0),
+        surface.origin_count.xyz + input.lattice_offset, input.relative, n, v, column, clamp(foam_mask, 0.0, 1.0),
         reflectance.x, refracted, reflection * radiance_scale, color, surface.wave.y, surface.custom_params));
     let bank = select(0.0, smoothstep(0.94, 1.0, abs(input.river_uv.y)), river);
     return vec4f(mix(color + front_scattering, background, max(horizon, bank)), 1.0);

@@ -7,7 +7,7 @@ struct FogParameters {
     grid: vec4u, // Dimensions and local volume count.
     view_depth_axis: vec4f,
     prev_depth_axis: vec4f,
-    origin_exposure: vec4f,
+    origin_exposure: vec4f, // Reserved xyz, linear exposure in w.
     distance: vec4f, // Near, far, slice exponent, log(far / near).
     density: vec4f, // Base density, height falloff, relative base height, extinction scale.
     albedo_phase: vec4f,

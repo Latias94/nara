@@ -627,10 +627,7 @@ fn dynamic_domains_are_guarded_per_lane_after_cse() {
         );
         assert!(source.contains("clamp(n4, min(n2, n0), max(n2, n0))"));
         assert!(source.contains("if base == 0.0") && source.contains("max(0.0, select(exponent"));
-        assert!(
-            source
-                .contains("(view.eye.xyz - view.camera_world_origin.xyz) - input.camera_relative")
-        );
+        assert!(source.contains("relative_eye(view.clip_to_world).xyz - input.camera_relative"));
         assert!(!source.contains("- input.world_position"));
         lower_and_compile(g);
     }

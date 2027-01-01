@@ -18,6 +18,15 @@ struct ProbeHeader {
     ambient_cubes: array<u32, 16>,
 };
 
+const IRRADIANCE_STRIDE: u32 = 14u;
+
+// Per-view relative centers follow both record arrays, reflections first.
+fn probe_center_word_index(header: ProbeHeader, view_index: u32, probe_index: u32) -> u32 {
+    let base = header.irradiance_offset + header.irradiance_count * IRRADIANCE_STRIDE;
+    let count = header.reflection_count + header.irradiance_count;
+    return base + view_index * count + probe_index;
+}
+
 struct ProbeData {
     header: ProbeHeader,
     // Reflection and irradiance records, diffuse clusters and RGB9E5 grid blocks.

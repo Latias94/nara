@@ -125,15 +125,15 @@ impl ViewFog {
     }
 
     pub fn relative_to(mut self, origin: Vec3) -> Self {
-        self.profile[0] -= origin.y;
+        self.profile[0] = (f64::from(self.profile[0]) - f64::from(origin.y)) as f32;
         for (coordinate, offset) in self.near_center.iter_mut().zip(origin.to_array()) {
-            *coordinate -= offset;
+            *coordinate = (f64::from(*coordinate) - f64::from(offset)) as f32;
         }
         self
     }
 
-    // The stock mesh cluster lookup and volume fog share the raster-relative near plane.
-    pub(super) fn set_near_center(&mut self, center: Vec3) {
+    /// Replace the rebased near center with the one from the origin-free projection.
+    pub fn set_near_center(&mut self, center: Vec3) {
         self.near_center[..3].copy_from_slice(&center.to_array());
     }
 

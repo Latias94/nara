@@ -2,12 +2,13 @@ import package::core::math::{unit};
 import package::pbr::bindings::{
     REFLECTED_SKIN, REFLECTED_TRANSFORM, Vertex, appearances, draws, view,
 };
+import package::pbr::relative_space::{relative_eye, relative_translation};
 import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::morph::morph_vertex;
 import package::pbr::skin::{skin};
 
 fn camera_eye_relative() -> vec4f {
-    return vec4f(view.eye.xyz - view.camera_world_origin.xyz, view.eye.w);
+    return relative_eye(view.clip_to_world);
 }
 
 fn toward_camera(relative: vec3f) -> vec3f {
@@ -45,13 +46,16 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let world_from_local = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
     // Rebase the translation before adding local vertices, preserving small triangles at large origins.
     let translation_low = vec3f(draw.local_from_world_rows[0].w, draw.local_from_world_rows[1].w, draw.local_from_world_rows[2].w);
-    let translation = (world_from_local[3].xyz - origin) + translation_low;
+    let translation = relative_translation(world_from_local[3].xyz, origin, translation_low);
     let world_offset = (world_from_local * vec4(local.xyz, 0.0)).xyz;
     let relative = world_offset + translation;
     // Use the camera basis for the hook inputs in every pass, even if the shadow
     // projection uses a different origin.
-    let camera_relative = world_offset + ((world_from_local[3].xyz - view.camera_world_origin.xyz) + translation_low);
-    let world = camera_relative + view.camera_world_origin.xyz;
+    @if(MATERIAL_HOOKS) let camera_relative = world_offset + relative_translation(
+        world_from_local[3].xyz, view.camera_world_origin.xyz, translation_low);
+    @if(!MATERIAL_HOOKS) let camera_relative = relative;
+    // Only the absolute material input rounds to world precision.
+    let world = world_from_local[3].xyz + (translation_low + world_offset);
     let tangent = (world_from_local * pose * vec4(vertex.tangent.xyz, 0.0)).xyz;
     // Cofactors follow the deformed triangle winding. Compensate for the pipeline's
     // front-face flip when the draw shares one reflected pose, then orient per fragment.
@@ -69,7 +73,7 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let local_unit_normal = unit(local_normal, vec3f(0.0));
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, local_unit_normal, vec4f(local_tangent, vertex.tangent.w * skin_sign),
-        world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
+        camera_relative, world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
         appearance.custom, appearance.instance_color, view.globals.wind_motion.z, view.globals.wind, view.globals.wind_motion,
         view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001),
         select(vec4f(local_unit_normal, 1.0), aux.normal_thickness, has_aux),

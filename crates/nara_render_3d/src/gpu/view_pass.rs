@@ -521,7 +521,7 @@ impl Gpu3dPass {
                     .any(|feature| feature.is_active_for_view(view));
                 batches
                     .has_decal_receivers(after_opaque)
-                    .then_some((batches.visibility.layers, batches.frustum))
+                    .then_some((batches.visibility.layers, batches.cull.decal_frustum()))
             });
             let target = frame.target().logical_id();
             let eligible = |entity, layers, bounds: Option<nara_core::BoundingSphere>| {

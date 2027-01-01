@@ -266,7 +266,7 @@ impl ShaderNodeOp {
             ViewDir => format!(
                 concat!(
                     "{}(select(-view.forward.xyz, ",
-                    "(view.eye.xyz - view.camera_world_origin.xyz) - input.camera_relative, view.eye.w != 0.0), -view.forward.xyz)"
+                    "relative_eye(view.clip_to_world).xyz - input.camera_relative, view.eye.w != 0.0), -view.forward.xyz)"
                 ),
                 helpers.normalize(ShaderValueType::Vec3)
             ),

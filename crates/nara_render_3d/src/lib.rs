@@ -169,8 +169,9 @@ pub use plugin::{
 };
 #[cfg(feature = "wgpu")]
 pub use render_effects::{
-    DecalTargets3d, EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind, EffectPsoRecipeKey3d,
-    EffectPsoView3d, EffectView3d, RenderEffects3d, SortedTransparency3d, TransparencyMode,
+    DecalFrustum3d, DecalTargets3d, EffectPsoContext3d, EffectPsoOwnerId, EffectPsoPassKind,
+    EffectPsoRecipeKey3d, EffectPsoView3d, EffectView3d, RenderEffects3d, SortedTransparency3d,
+    TransparencyMode,
 };
 #[cfg(feature = "wgpu")]
 pub use render_feature::{

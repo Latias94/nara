@@ -177,8 +177,10 @@ impl VolumeView {
         let previous = Self::previous_axis(view);
         let delta = origin.as_dvec3() - temporal.prev_origin.as_dvec3();
         let valid = usable_projection(relative_to_prev_clip) && previous != Vec3::ZERO;
+        let inverse = relative_to_clip.try_inverse();
+        let (eye, fog) = super::lighting::relative_fog(view, inverse);
         Self {
-            clip_to_relative: relative_to_clip.inverse().to_cols_array_2d(),
+            clip_to_relative: inverse.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
             relative_to_prev_clip: relative_to_prev_clip.to_cols_array_2d(),
             viewport: [
                 vp.physical_x as f32,
@@ -188,9 +190,9 @@ impl VolumeView {
             ],
             scene_bounds: view.scene_color_bounds.to_array(),
             image_size: [extent.width, extent.height, 0, 0],
-            eye: (view.eye - origin.extend(0.) * view.eye.w).to_array(),
+            eye,
             forward: Self::axis(view).extend(0.).to_array(),
-            fog: super::lighting::relative_fog(view),
+            fog,
             previous_axis: previous
                 .extend(previous.as_dvec3().dot(delta) as f32)
                 .to_array(),

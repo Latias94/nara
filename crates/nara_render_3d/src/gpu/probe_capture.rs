@@ -499,7 +499,7 @@ fn capture_face(
     data.globals = wind.globals(request.absolute_origin());
     let local = &lights.data()[lights.directional_count()..];
     let grid = RelativeGrid::new(camera, origin, viewport, Default::default());
-    data.cluster = grid.world_view();
+    data.cluster = grid.relative_view(origin);
     data.fog.set_near_center(grid.near_center(origin));
     data.decal_view = [0; 4];
     let (words, _) = clusters.pack_view(

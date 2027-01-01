@@ -128,7 +128,7 @@ impl CloudUniform {
         let hero_phase = phase(None, clouds.cloud_scale);
         let mut shadow = [0.0; 4];
         if let Some(projection) = light_mask {
-            let corner = projection.origin_xz - Vec2::new(origin.x, origin.z);
+            let corner = projection.relative_to(origin).origin_xz;
             shadow = [corner.x, corner.y, projection.inv_extent.recip(), 0.0];
         }
         let (heroes, count) = authored.uniforms(view.view.id, origin);

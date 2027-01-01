@@ -539,6 +539,7 @@ fn changed_effect_shadow_reads_reject_uninspected_rtt_dependencies() {
 }
 
 fn check_effect_lighting(flip: bool, with_caster: bool) {
+    use crate::DecalFrustum3d;
     use crate::{
         DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d, ViewVisibility,
     };
@@ -550,7 +551,6 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
         build_image_render_frame_packet,
     };
     use nara_render_data::RenderLayers;
-    use nara_scene::spatial::Frustum;
     use nara_scene::spatial::{GlobalTransform, Transform};
     use std::sync::{
         Arc,
@@ -632,7 +632,7 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
             _: RenderTarget,
             _: RenderLayers,
             _: &dyn Fn(Entity, RenderLayers, Option<nara_core::BoundingSphere>) -> bool,
-            _: &mut dyn Iterator<Item = (RenderLayers, Frustum)>,
+            _: &mut dyn Iterator<Item = (RenderLayers, DecalFrustum3d)>,
         ) {
             self.extracts.fetch_add(1, Relaxed);
         }
@@ -640,7 +640,7 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
             self.selected
                 .store(1 + usize::from(target == self.lit), Relaxed);
         }
-        fn has_decals(&self, _: &ViewVisibility, _: &Frustum) -> bool {
+        fn has_decals(&self, _: &ViewVisibility, _: &DecalFrustum3d) -> bool {
             false
         }
         fn has_transparency(&self, _: &ViewVisibility) -> bool {

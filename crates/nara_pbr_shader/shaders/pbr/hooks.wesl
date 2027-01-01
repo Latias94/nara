@@ -1,10 +1,12 @@
 import package::pbr::bindings::view;
+import package::pbr::relative_space::relative_eye;
 @if(PBR_TRANSMISSION) import package::pbr::transmission::scene_color_image;
 
 struct VertexDisplaceInput {
     local_position: vec3f,
     local_normal: vec3f,
     local_tangent: vec4f,
+    camera_relative: vec3f,
     world_position: vec3f,
     world_normal: vec3f,
     world_tangent: vec4f,
@@ -59,6 +61,7 @@ struct SurfaceOverrideInput {
 @if(CUSTOM_SHADOW_COVERAGE)
 struct ShadowCoverageInput {
     world_position: vec3f,
+    camera_relative: vec3f,
     uv0: vec2f,
     uv1: vec2f,
     vertex_color: vec4f,
