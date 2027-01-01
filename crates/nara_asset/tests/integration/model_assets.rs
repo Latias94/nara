@@ -656,3 +656,18 @@ fn material_validates_procedural_inputs_and_reports_texture_products() {
         Err(Material3dAssetError::InvalidFactor("alpha cutoff"))
     ));
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn glb_replacement_keeps_an_open_reader_on_the_previous_file() {
+    use std::io::Read;
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("scene.glb");
+    write_glb_file(&path, b"previous").unwrap();
+    let mut reader = std::fs::File::open(&path).unwrap();
+    write_glb_file(&path, b"new").unwrap();
+    let mut previous = Vec::new();
+    reader.read_to_end(&mut previous).unwrap();
+    assert_eq!(previous, b"previous");
+    assert_eq!(std::fs::read(path).unwrap(), b"new");
+}
