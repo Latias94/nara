@@ -116,17 +116,39 @@ pub(super) fn spawn_landscape(
             .1,
         }),
     )?;
-    let relief = ground_relief()?;
+    // The terrain shader samples albedo at both detail and macro scales.
+    let meadow = ground_texture(ImageColorSpace::Srgb, |u, v| {
+        let patches = (u + 1.4 * v.sin()).sin() * (2.0 * v + u.cos()).cos();
+        let tone = (242.0 + 13.0 * patches).round() as u8;
+        [tone, tone, tone, 255]
+    })?;
+    let cliff = ground_texture(ImageColorSpace::Srgb, |u, v| {
+        let strata = (2.0 * v + 0.6 * u.sin()).sin() * 0.6 + (3.0 * u - v).cos() * 0.4;
+        let grain = (5.0 * u + 4.0 * v).sin() * (6.0 * v - 3.0 * u).cos();
+        let tone = (234.0 + 12.0 * strata + 7.0 * grain).round() as u8;
+        [tone, tone, tone, 255]
+    })?;
+    let relief = ground_texture(ImageColorSpace::Linear, |u, v| {
+        let grain = 0.5 + 0.5 * (u * 5.0 + v * 3.0).sin() * (u * 2.0 - v * 3.0).cos();
+        [
+            (237.0 + 18.0 * grain).round() as u8,
+            (225.0 + 26.0 * grain).round() as u8,
+            (90.0 + 54.0 * grain).round() as u8,
+            255,
+        ]
+    })?;
     let layers = [
-        (0xc9ac7d, 2.1),
-        (0x4f982c, 1.1),
-        (0x659839, 1.5),
-        (0xa38161, 1.9),
+        (0xc9ac7d, 2.1, None),
+        (0x4f982c, 1.1, Some(meadow.clone())),
+        (0x659839, 1.5, Some(meadow)),
+        (0xa38161, 1.9, Some(cliff)),
     ]
-    .map(|(hex, uv_scale)| TerrainLayer3d {
+    .map(|(hex, uv_scale, albedo_texture)| TerrainLayer3d {
         base_color: Color::from_hex(hex),
+        albedo_texture,
         ao_roughness_height_texture: Some(relief.clone()),
         uv_scale,
+        triplanar_cliff_weight: 0.0,
         ..Default::default()
     });
     let mut terrain = Terrain3d::new(field.clone()).with_material_set(TerrainMaterialSet3d {
@@ -137,6 +159,12 @@ pub(super) fn spawn_landscape(
     terrain.settings.slope_layer = Some(3);
     terrain.settings.slope_start = 0.07;
     terrain.settings.slope_end = 0.26;
+    terrain.settings.steep_triplanar_start = 0.18;
+    terrain.settings.steep_triplanar_end = 0.48;
+    terrain.settings.macro_uv_scale = 0.015;
+    terrain.settings.macro_blend_strength = 0.20;
+    terrain.settings.far_shadow_steps = 12;
+    terrain.settings.far_shadow_max_distance = 220.0;
     terrain.settings.lod_rings = 5;
     terrain.settings.ring_grid_resolution = 96;
     let terrain = world
@@ -189,25 +217,22 @@ pub(super) fn spawn_landscape(
     Ok(())
 }
 
-fn ground_relief() -> DemoResult<AssetSlot<ImageAsset>> {
+fn ground_texture(
+    color_space: ImageColorSpace,
+    texel: impl Fn(f32, f32) -> [u8; 4],
+) -> DemoResult<AssetSlot<ImageAsset>> {
     const SIZE: u32 = 32;
     let pixels = (0..SIZE * SIZE)
         .flat_map(|i| {
             let u = TAU * (i % SIZE) as f32 / SIZE as f32;
             let v = TAU * (i / SIZE) as f32 / SIZE as f32;
-            let grain = 0.5 + 0.5 * (u * 5.0 + v * 3.0).sin() * (u * 2.0 - v * 3.0).cos();
-            [
-                (237.0 + 18.0 * grain).round() as u8,
-                (225.0 + 26.0 * grain).round() as u8,
-                (90.0 + 54.0 * grain).round() as u8,
-                255,
-            ]
+            texel(u, v)
         })
         .collect::<Vec<_>>();
     Ok(AssetSlot::inline(ImageAsset::new(
         ImageExtent::new(SIZE, SIZE),
         ImageFormat::Rgba8,
-        ImageColorSpace::Linear,
+        color_space,
         pixels,
     )?))
 }

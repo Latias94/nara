@@ -1636,3 +1636,100 @@ fn exercise_pipelined_frames(gpu: GpuContext, rasterizes: bool) {
     assert_eq!(runner.in_flight_depth(), 0);
     runner.finish().unwrap();
 }
+
+mod gpu_native {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn step_frames_completes_multi_frame_staged_image_uploads_while_single_step_rejects() {
+        use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+        use nara_render_core::gpu::RenderMemoryBudget;
+
+        struct UploadTwo([ImageAsset; 2]);
+        impl RenderPass for UploadTwo {
+            fn execute(
+                &mut self,
+                context: &mut RenderPassContext<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                for image in &self.0 {
+                    let _ = context.sampled_image(image)?;
+                }
+                let view = context.target.view;
+                begin_color_pass(
+                    context,
+                    view,
+                    "staged upload clear",
+                    wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                );
+                Ok(())
+            }
+        }
+
+        let gpu = OffscreenRunner::request_gpu(None, None).unwrap();
+        let extent = Extent2d::new(8, 8).unwrap();
+        let make_image = |seed: u8| {
+            ImageAsset::new(
+                ImageExtent::new(64, 16),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                vec![seed; 64 * 16 * 4],
+            )
+            .unwrap()
+        };
+        let images = [make_image(0x33), make_image(0x77)];
+        let setup = || {
+            let mut app = App::new();
+            app.add_plugins(RenderPlugin::default()).unwrap();
+            let mut builder = OffscreenRunner::builder(
+                gpu.clone(),
+                app,
+                extent,
+                OffscreenRunnerConfig {
+                    warmup_frames: 4,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let world = builder.app_mut().world_mut().unwrap();
+            // Each 64x16 RGBA8 image is 4096 B (256 B aligned row). A 4096 B/frame budget uploads
+            // image #1 on frame 1 and defers image #2 (remaining == 0 < min 256) to frame 2.
+            world.insert_resource(RenderMemoryBudget {
+                staging_bytes_per_frame: Some(4096),
+                ..Default::default()
+            });
+            world.init_non_send::<RenderPassRegistry>();
+            world
+                .non_send_mut::<RenderPassRegistry>()
+                .register_overlay(PassId("test.staged_uploads"), UploadTwo(images.clone()))
+                .unwrap();
+            builder.start().unwrap()
+        };
+
+        // Single-frame step() must still reject an incomplete target.
+        let mut single = setup();
+        let err = match single.step(Duration::ZERO) {
+            Ok(_) => panic!("expected IncompleteImage on single step"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                OffscreenRunnerError::Gpu(WgpuRenderError::IncompleteImage(_))
+            ),
+            "expected IncompleteImage on single step, got {err:?}"
+        );
+        assert!(single.renderer().has_deferred_image_uploads());
+        single.finish().unwrap();
+
+        // Multi-frame step_frames() smoothly completes staged uploads across warmup frames.
+        let mut multi = setup();
+        let output = multi.step_frames(4, Duration::ZERO).unwrap();
+        assert!(!multi.renderer().has_deferred_image_uploads());
+        assert_eq!(
+            multi.readback_primary(&output).unwrap(),
+            [0, 255, 0, 255].repeat(8 * 8)
+        );
+        multi.finish().unwrap();
+    }
+}

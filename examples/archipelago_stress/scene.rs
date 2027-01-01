@@ -8,6 +8,8 @@ mod groves;
 mod lighting;
 mod parts;
 mod terrain;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 mod vessels;
 
 use crate::DemoResult;
@@ -123,7 +125,7 @@ pub fn setup(
         ..Default::default()
     });
     let camera = spawn_atmosphere(world, target, preset, interactive)?;
-    let terrain = spawn_terrain(world, &field);
+    let terrain = spawn_terrain(world, &field)?;
     spawn_trees(world, &field)?;
     let props = Primitives::new()?;
     spawn_lighthouse(world, &field, &props)?;

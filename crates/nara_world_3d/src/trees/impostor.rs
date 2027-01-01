@@ -34,21 +34,6 @@ mod runtime {
     use nara_render_3d::{MultiMeshDistanceLink, MultiMeshLodBounds};
     use nara_render_data_3d::{OctahedralImpostorFrameMode, build_impostor_billboard_mesh};
 
-    fn publish<T: nara_asset::Asset>(
-        world: &mut World,
-        product: AssetProductRef,
-        value: T,
-    ) -> Result<(), AssetError> {
-        let handle = world
-            .resource_mut::<AssetServer>()
-            .reserve_product::<T>(product)?;
-        let mut assets = world.get_resource_or_init::<Assets<T>>();
-        if assets.get(handle).is_none() {
-            assets.insert(handle, value);
-        }
-        Ok(())
-    }
-
     impl PreparedTreeAssets<'_> {
         /// Bake once per prepared tree and reuse the same products across groves.
         pub fn spawn_grove_with_impostor(
@@ -163,15 +148,15 @@ mod runtime {
                     atlas.normal_depth_roughness.content_hash(),
                 ],
             };
-            publish(world, shader, compiled)?;
-            publish(world, product("albedo"), atlas.base_color_alpha.clone())?;
-            publish(
-                world,
-                product("normal-depth"),
-                atlas.normal_depth_roughness.clone(),
-            )?;
-            publish(world, product("mesh"), mesh.as_ref().clone())?;
-            publish(world, product("material"), material)?;
+            let mut products = TreeProductBatch::new(world)?;
+            products.stage_missing(world, shader, || compiled)?;
+            products.stage_missing(world, product("albedo"), || atlas.base_color_alpha.clone())?;
+            products.stage_missing(world, product("normal-depth"), || {
+                atlas.normal_depth_roughness.clone()
+            })?;
+            products.stage_missing(world, product("mesh"), || mesh.as_ref().clone())?;
+            products.stage_missing(world, product("material"), || material)?;
+            products.commit(world)?;
             let grove = self.spawn_grove(world, instances, [middle, far])?;
             world.entity_mut(grove.canopy).insert(revision);
             for entity in [grove.bark, grove.canopy] {

@@ -61,6 +61,17 @@ impl<T: Asset> AssetStore<'_, T> {
         Ok(handle)
     }
 
+    /// Reserves a product-backed asset identity and publishes its value immediately.
+    pub fn add_product(
+        &mut self,
+        product: crate::AssetProductRef,
+        value: T,
+    ) -> Result<Handle<T>, AddAssetError> {
+        let handle = self.server.reserve_product::<T>(product)?;
+        self.insert(handle, value)?;
+        Ok(handle)
+    }
+
     #[must_use]
     pub fn get(&self, handle: Handle<T>) -> Option<&T> {
         self.assets.get(handle)
@@ -321,6 +332,58 @@ pub fn add_asset<T: Asset>(world: &mut World, value: T) -> Result<Handle<T>, Add
         .resource_mut::<AssetServer>()
         .reserve_anonymous::<T>()?;
     publish_asset(world, handle, value)?;
+    Ok(handle)
+}
+
+/// Reserves a product-backed asset identity and publishes its value immediately.
+pub fn add_asset_product<T: Asset>(
+    world: &mut World,
+    product: crate::AssetProductRef,
+    value: T,
+) -> Result<Handle<T>, AddAssetError> {
+    ensure_asset_plugin(world)?;
+    let mut server = world.resource::<AssetServer>().clone();
+    server.validate_product_type::<T>(product)?;
+    let handle = server.reserve_product::<T>(product)?;
+    let mut batch = AssetBatch::default();
+    batch.stage(handle, Some(value));
+    batch.commit(world)?;
+    Ok(handle)
+}
+
+/// Publishes a product-backed asset if it does not yet have a published value in the world.
+pub fn publish_product_if_missing<T: Asset>(
+    world: &mut World,
+    product: crate::AssetProductRef,
+    value: impl FnOnce() -> T,
+) -> Result<Handle<T>, AddAssetError> {
+    ensure_asset_plugin(world)?;
+    {
+        let server = world.resource::<AssetServer>();
+        server.validate_product_type::<T>(product)?;
+        if let Some(handle) = server.get_product_handle::<T>(product) {
+            let already_published = world
+                .get_resource::<Assets<T>>()
+                .filter(|assets| assets.get(handle).is_some())
+                .and_then(|assets| {
+                    let slot = assets.slot_revision_by_id(handle.id());
+                    world
+                        .resource::<AssetStates>()
+                        .state(handle.id())?
+                        .published_value_for::<T>(slot)
+                })
+                .is_some();
+            if already_published {
+                return Ok(handle);
+            }
+        }
+    }
+    let next = value();
+    let mut server = world.resource::<AssetServer>().clone();
+    let handle = server.reserve_product::<T>(product)?;
+    let mut batch = AssetBatch::default();
+    batch.stage(handle, Some(next));
+    batch.commit(world)?;
     Ok(handle)
 }
 

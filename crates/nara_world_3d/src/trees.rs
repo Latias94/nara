@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use nara_asset::{
-    AssetError, AssetProductRef, AssetServer, Assets,
+    AddAssetError, Asset, AssetBatch, AssetEvents, AssetProductRef, AssetServer, AssetStates,
+    Assets,
     image::{AddressMode, ImageAsset, ImageAssetCreateError, ImageFormat, SamplerDescriptor},
     model::{
         AlphaMode, GlbExportError, GlbExportMaterial, GlbExportMesh, GlbExportSampler,
@@ -24,8 +25,9 @@ use nara_asset::{
     },
 };
 use nara_core::{AssetId, Color, Vec4};
+use nara_ecs::World;
 #[cfg(feature = "render")]
-use nara_ecs::{ChildOf, Entity, Mut, World, bevy_ecs::world::WorldId};
+use nara_ecs::{ChildOf, Entity, bevy_ecs::world::WorldId};
 #[cfg(feature = "render")]
 use nara_pbr_shader::{Shader3dAsset, ShaderCompileError};
 #[cfg(feature = "render")]
@@ -424,51 +426,38 @@ impl GeneratedTreeLods {
     /// Prepares only the six mesh products for use with custom materials that supply their own
     /// textures. For the generated stock materials, call [`Self::register_lod_assets`]
     /// instead so both the mesh LODs and procedural bark/canopy textures are registered.
-    pub fn register_lod_meshes(
-        &self,
-        server: &mut AssetServer,
-        meshes: &mut Assets<MeshAsset>,
-    ) -> Result<(), AssetError> {
-        let products = self.mesh_products.into_iter().flatten();
-        for product in products.clone() {
-            server.validate_product_type::<MeshAsset>(product)?;
-        }
-        let handles = products
-            .map(|product| server.reserve_product(product))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (handle, mesh) in handles
+    pub fn register_lod_meshes(&self, world: &mut World) -> Result<(), AddAssetError> {
+        let mut batch = TreeProductBatch::new(world)?;
+        for (product, mesh) in self
+            .mesh_products
             .into_iter()
+            .flatten()
             .zip(self.bark.iter().chain(&self.canopy))
         {
-            if meshes.get(handle).is_none() {
-                meshes.insert(handle, mesh.as_ref().clone());
-            }
+            batch.stage_missing(world, product, || mesh.as_ref().clone())?;
         }
-        Ok(())
+        batch.commit(world)
     }
 
     /// Registers the mesh LODs and the textures referenced by both stock materials.
-    pub fn register_lod_assets(
-        &self,
-        server: &mut AssetServer,
-        meshes: &mut Assets<MeshAsset>,
-        images: &mut Assets<ImageAsset>,
-    ) -> Result<(), AssetError> {
-        for product in self.image_products {
-            server.validate_product_type::<ImageAsset>(product)?;
+    pub fn register_lod_assets(&self, world: &mut World) -> Result<(), AddAssetError> {
+        let mut batch = TreeProductBatch::new(world)?;
+        for (product, mesh) in self
+            .mesh_products
+            .into_iter()
+            .flatten()
+            .zip(self.bark.iter().chain(&self.canopy))
+        {
+            batch.stage_missing(world, product, || mesh.as_ref().clone())?;
         }
-        self.register_lod_meshes(server, meshes)?;
         for (product, image) in self.image_products.into_iter().zip([
             &self.bark_albedo,
             &self.bark_normal,
             &self.canopy_albedo,
         ]) {
-            let handle = server.reserve_product(product)?;
-            if images.get(handle).is_none() {
-                images.insert(handle, image.as_ref().clone());
-            }
+            batch.stage_missing(world, product, || image.as_ref().clone())?;
         }
-        Ok(())
+        batch.commit(world)
     }
 
     /// Returns the shared wind and seasonal material hook for both bark and canopy.
@@ -619,7 +608,7 @@ pub enum TreeSpawnError {
     #[error(transparent)]
     Generation(#[from] TreeGenerationError),
     #[error(transparent)]
-    Assets(#[from] AssetError),
+    Publish(#[from] AddAssetError),
     #[error(transparent)]
     WindShader(#[from] MaterialBuildError),
 }
@@ -675,17 +664,7 @@ impl ProceduralTree3d {
         let lods = &self.lods;
         let default_lods = lods.to_lod_groups([0.13, 0.041, 0.0])?;
         let wind_hook = lods.wind_sway_material()?;
-        world.init_resource::<Assets<MeshAsset>>();
-        world.init_resource::<Assets<ImageAsset>>();
-        world.resource_scope(|world, mut server: Mut<AssetServer>| {
-            world.resource_scope(|world, mut meshes: Mut<Assets<MeshAsset>>| {
-                lods.register_lod_assets(
-                    &mut server,
-                    &mut meshes,
-                    &mut world.resource_mut::<Assets<ImageAsset>>(),
-                )
-            })
-        })?;
+        lods.register_lod_assets(world)?;
         Ok(PreparedTreeAssets {
             world: world.id(),
             lods,
@@ -1005,6 +984,107 @@ impl PreparedTreeAssets<'_> {
 
 fn color_vec(color: Color) -> Vec4 {
     Vec4::new(color.r, color.g, color.b, color.a)
+}
+
+type BareProductInsert = Box<dyn FnOnce(&mut World) -> Result<(), AddAssetError>>;
+
+/// Atomically publishes procedural tree products through [`AssetBatch`] when [`AssetStates`]
+/// is installed (all `AssetPlugin` apps), and falls back to direct store insertion in bare
+/// `AssetServer`-only unit-test worlds without replacing `world`'s [`AssetServer`].
+pub(super) struct TreeProductBatch {
+    managed_server: Option<AssetServer>,
+    seen: std::collections::HashSet<AssetProductRef>,
+    batch: AssetBatch,
+    staged: usize,
+    bare_inserts: Vec<BareProductInsert>,
+}
+
+impl TreeProductBatch {
+    pub(super) fn new(world: &World) -> Result<Self, AddAssetError> {
+        let Some(server) = world.get_resource::<AssetServer>() else {
+            return Err(AddAssetError::MissingAssetPlugin);
+        };
+        let managed = world.contains_resource::<AssetStates>();
+        Ok(Self {
+            managed_server: managed.then(|| server.clone()),
+            seen: std::collections::HashSet::new(),
+            batch: AssetBatch::default(),
+            staged: 0,
+            bare_inserts: Vec::new(),
+        })
+    }
+
+    pub(super) fn stage_missing<T: Asset>(
+        &mut self,
+        world: &World,
+        product: AssetProductRef,
+        make: impl FnOnce() -> T,
+    ) -> Result<(), AddAssetError> {
+        if let Some(server) = self.managed_server.as_mut() {
+            server.validate_product_type::<T>(product)?;
+            if !self.seen.insert(product) {
+                return Ok(());
+            }
+            let handle = server.reserve_product::<T>(product)?;
+            let already_published = world
+                .get_resource::<Assets<T>>()
+                .filter(|assets| assets.get(handle).is_some())
+                .and_then(|assets| {
+                    let slot = assets.slot_revision_by_id(handle.id());
+                    world
+                        .resource::<AssetStates>()
+                        .state(handle.id())?
+                        .published_value_for::<T>(slot)
+                })
+                .is_some();
+            if !already_published {
+                self.batch.stage(handle, Some(make()));
+                self.staged += 1;
+            }
+        } else {
+            let server = world.resource::<AssetServer>();
+            server.validate_product_type::<T>(product)?;
+            if !self.seen.insert(product) {
+                return Ok(());
+            }
+            let present = server
+                .get_product_handle::<T>(product)
+                .is_some_and(|handle| {
+                    world
+                        .get_resource::<Assets<T>>()
+                        .is_some_and(|assets| assets.get(handle).is_some())
+                });
+            if !present {
+                let value = make();
+                self.bare_inserts.push(Box::new(move |world| {
+                    let handle = world
+                        .resource_mut::<AssetServer>()
+                        .reserve_product::<T>(product)?;
+                    world.init_resource::<Assets<T>>();
+                    let mut assets = world.resource_mut::<Assets<T>>();
+                    if assets.get(handle).is_none() {
+                        assets.insert(handle, value);
+                    }
+                    Ok(())
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit(self, world: &mut World) -> Result<(), AddAssetError> {
+        if self.managed_server.is_some() {
+            if self.staged > 0 {
+                world.init_resource::<AssetEvents>();
+                self.batch.commit(world)?;
+            }
+        } else {
+            for apply in self.bare_inserts {
+                apply(world)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn tree_texture(image: AssetProductRef, address: AddressMode) -> TextureBinding3d {

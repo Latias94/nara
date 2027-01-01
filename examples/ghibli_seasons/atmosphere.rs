@@ -492,20 +492,12 @@ pub fn sync_atmosphere_and_gi(
             },
             ..AtmosphericSky3d::CLEAR
         };
-        world.entity_mut(camera).insert((
+        let mut entity = world.entity_mut(camera);
+        entity.insert((
             sky,
             EnvironmentSettings3d {
                 intensity: 0.85 + climate.ambient_intensity * 0.24,
                 ..Default::default()
-            },
-            Fog3d {
-                mode: FogMode3d::ExponentialSquared {
-                    density: climate.fog_density,
-                },
-                color: climate.fog_color,
-                base_height: 16.0,
-                height_falloff: 0.021,
-                sun_scattering: rgb(as_vec3(climate.sun_color) * (climate.sun_intensity * 0.023)),
             },
             ColorGradingSettings {
                 enabled: !quality.skip_post,
@@ -516,6 +508,19 @@ pub fn sync_atmosphere_and_gi(
                 ..Default::default()
             },
         ));
+        if quality.skip_froxel_fog && !quality.skip_fog {
+            entity.insert(Fog3d {
+                mode: FogMode3d::ExponentialSquared {
+                    density: climate.fog_density,
+                },
+                color: climate.fog_color,
+                base_height: 16.0,
+                height_falloff: 0.021,
+                sun_scattering: rgb(as_vec3(climate.sun_color) * (climate.sun_intensity * 0.023)),
+            });
+        } else {
+            entity.remove::<Fog3d>();
+        }
     });
 }
 
@@ -615,6 +620,13 @@ fn volume_fog(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricFo
         temporal_blend: 0.74,
         grid_dimensions: FogGridDimensions(grid),
         sky_coupling: 0.21,
+        aerial_perspective: AerialPerspectiveSettings3d {
+            enabled: true,
+            horizon_blend_start: 0.0,
+            horizon_blend_end: 0.14,
+            horizon_blend_strength: 0.82,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

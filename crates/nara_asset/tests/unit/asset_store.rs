@@ -276,3 +276,72 @@ fn new_preview_products_require_a_live_declaration_in_the_same_catalogue() {
     world.insert_resource(preview);
     assert_eq!(world.resource::<Assets<u8>>().get(handle), Some(&3));
 }
+
+#[test]
+fn add_and_ensure_asset_product_resolve_with_asset_states() {
+    use crate::AssetResolver;
+    let mut world = publication_world();
+    let first =
+        crate::AssetProductRef::primary("0193a100-1111-7000-8000-000000000010".parse().unwrap());
+    let second =
+        crate::AssetProductRef::primary("0193a100-1111-7000-8000-000000000011".parse().unwrap());
+    let third =
+        crate::AssetProductRef::primary("0193a100-1111-7000-8000-000000000012".parse().unwrap());
+
+    let handle = add_asset_product(&mut world, first, 11u32).unwrap();
+    let slot = crate::AssetSlot::<u32>::Product(first);
+    assert_eq!(AssetResolver::resolve(&world, Some(&slot)).value, Some(&11));
+
+    let rev = world.resource::<Assets<u32>>().slot_revision(handle);
+    world.clear_trackers();
+    let same = publish_product_if_missing(&mut world, first, || 99u32).unwrap();
+    assert_eq!(same, handle);
+    assert_eq!(world.resource::<Assets<u32>>().slot_revision(handle), rev);
+    assert!(!world.is_resource_changed::<AssetServer>());
+    assert_eq!(AssetResolver::resolve(&world, Some(&slot)).value, Some(&11));
+
+    // A panic while building the missing value must not leak a product reservation.
+    let panicking =
+        crate::AssetProductRef::primary("0193a100-1111-7000-8000-000000000013".parse().unwrap());
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = publish_product_if_missing::<u32>(&mut world, panicking, || panic!("boom"));
+    }));
+    assert!(caught.is_err());
+    assert!(
+        world
+            .resource::<AssetServer>()
+            .get_product_handle::<u32>(panicking)
+            .is_none()
+    );
+
+    // A bare store insert without AssetStates is invisible to AssetResolver until published.
+    let bare = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<u32>(second)
+        .unwrap();
+    world.resource_mut::<Assets<u32>>().insert(bare, 22u32);
+    let second_slot = crate::AssetSlot::<u32>::Product(second);
+    assert_eq!(
+        AssetResolver::resolve(&world, Some(&second_slot)).value,
+        None
+    );
+    let published = publish_product_if_missing(&mut world, second, || 22u32).unwrap();
+    assert_eq!(published, bare);
+    assert_eq!(
+        AssetResolver::resolve(&world, Some(&second_slot)).value,
+        Some(&22)
+    );
+
+    let mut system = SystemState::<AssetStore<u32>>::new(&mut world);
+    let stored = system
+        .get_mut(&mut world)
+        .unwrap()
+        .add_product(third, 33u32)
+        .unwrap();
+    assert_eq!(world.resource::<Assets<u32>>().get(stored), Some(&33));
+    let third_slot = crate::AssetSlot::<u32>::Product(third);
+    assert_eq!(
+        AssetResolver::resolve(&world, Some(&third_slot)).value,
+        Some(&33)
+    );
+}

@@ -86,9 +86,9 @@ pub(super) fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> Demo
         let tree = generate_tree(species, seed)?;
         let assets = tree.prepare(world)?;
         let mut rng = DeterministicRng::from_seed(seed);
-        let start_count = occupied.len();
+        let mut records = Vec::with_capacity(TREES_PER_GROVE);
         for _ in 0..750 {
-            if occupied.len() - start_count == TREES_PER_GROVE {
+            if records.len() == TREES_PER_GROVE {
                 break;
             }
             let offset = Vec2::new(rng.range_f32(-1.0, 1.0), rng.range_f32(-1.0, 1.0));
@@ -115,27 +115,34 @@ pub(super) fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> Demo
                 rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
                 scale: Vec3::splat(rng.range_f32(0.80, 1.12)),
             };
-            let instance = assets.spawn(
-                world,
-                pose,
-                TreeSpawnOptions {
-                    wind_phase: Some(rng.range_f32(0.0, TAU)),
-                    wind_amplitude: Some(rng.range_f32(0.25, 0.64)),
-                    wind_flutter: Some(rng.range_f32(0.055, 0.14)),
-                    lod_coverages: Some([0.073, 0.032, 0.0]),
-                    ..Default::default()
-                },
-            )?;
-            world
-                .entity_mut(instance.root)
-                .insert(Name::new(format!("{species:?}")));
+            let wind = tree.lods().wind_sway_instance(
+                rng.range_f32(0.0, TAU),
+                rng.range_f32(0.25, 0.64),
+                rng.range_f32(0.055, 0.14),
+            );
+            records.push(MultiMesh3dInstance {
+                transform: pose.affine(),
+                custom: wind.0,
+                ..Default::default()
+            });
         }
-        if occupied.len() - start_count != TREES_PER_GROVE {
+        if records.len() != TREES_PER_GROVE {
             return Err(format!(
                 "could not ground {TREES_PER_GROVE} trees in the {species:?} grove"
             )
             .into());
         }
+        let instances = MultiMesh3dInstances::new(records)?;
+        let atlas = tree.lods().bake_impostor(OctahedralImpostorBakeConfig {
+            grid_size: 8,
+            cell_size: 64,
+            gutter_px: 2,
+            ..Default::default()
+        })?;
+        let grove = assets.spawn_grove_with_atlas(world, instances, [30.0, 62.0, 96.0], &atlas)?;
+        world
+            .entity_mut(grove.root)
+            .insert(Name::new(format!("{species:?}")));
     }
     Ok(())
 }

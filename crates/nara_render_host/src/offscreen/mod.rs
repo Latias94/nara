@@ -276,6 +276,13 @@ impl OffscreenRunner {
     }
     /// Reclaim the last submission and publish its hooks and telemetry exactly once.
     pub fn flush_and_sync(&mut self) -> Result<Option<RenderFrameOutput>, OffscreenRunnerError> {
+        self.flush_and_sync_with_staged(false)
+    }
+
+    fn flush_and_sync_with_staged(
+        &mut self,
+        allow_staged_incomplete: bool,
+    ) -> Result<Option<RenderFrameOutput>, OffscreenRunnerError> {
         if let Err(error) = self.wait_for_worker() {
             if let Some((frame, _)) = self.runtime.pending.take() {
                 return self.reject(&frame, error);
@@ -313,7 +320,8 @@ impl OffscreenRunner {
         if let Err(error) = outcome.output {
             return self.reject(&frame, error);
         }
-        self.finish_output(frame, output, start).map(Some)
+        self.finish_output_with_staged(frame, output, start, allow_staged_incomplete)
+            .map(Some)
     }
 
     /// Synchronously renders the latest extraction for capture or picking.
@@ -333,16 +341,25 @@ impl OffscreenRunner {
         &mut self,
         delta: Duration,
     ) -> Result<Option<RenderFrameOutput>, OffscreenRunnerError> {
+        self.step_pipelined_with_staged(delta, false, false)
+    }
+
+    fn step_pipelined_with_staged(
+        &mut self,
+        delta: Duration,
+        allow_staged_prior: bool,
+        allow_staged_current: bool,
+    ) -> Result<Option<RenderFrameOutput>, OffscreenRunnerError> {
         let start = self.start_timing();
         if self.requested() != RenderThreadingMode::Pipelined {
-            self.flush_and_sync()?;
+            self.flush_and_sync_with_staged(allow_staged_prior)?;
         }
         if self.runtime.pending.is_none() {
             self.wait_for_worker()?;
             self.refresh_window()?;
         }
         let driven = self.runtime.drive(delta);
-        let prior = self.flush_and_sync()?;
+        let prior = self.flush_and_sync_with_staged(allow_staged_prior)?;
         let tick = driven?.frame();
         let exit = tick.and_then(|f| f.exit);
         if tick.is_none() || exit.is_some() {
@@ -368,7 +385,13 @@ impl OffscreenRunner {
             || barrier
         {
             return self
-                .render_captured(index, frame, start, resized || barrier)
+                .render_captured_with_staged(
+                    index,
+                    frame,
+                    start,
+                    resized || barrier,
+                    allow_staged_current,
+                )
                 .map(Some);
         }
         let worker = match self.worker.get_mut() {
@@ -429,10 +452,10 @@ impl OffscreenRunner {
             return Err(OffscreenRunnerError::ZeroFrames);
         }
         for _ in 1..count {
-            self.step_pipelined(delta)?;
+            self.step_pipelined_with_staged(delta, true, true)?;
         }
-        let last = self.step_pipelined(delta)?;
-        self.flush_and_sync()?
+        let last = self.step_pipelined_with_staged(delta, count > 1, false)?;
+        self.flush_and_sync_with_staged(false)?
             .or(last)
             .ok_or(OffscreenRunnerError::ZeroFrames)
     }
@@ -490,17 +513,30 @@ impl OffscreenRunner {
         start: Option<Instant>,
         barrier: bool,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        self.render_captured_with_staged(index, frame, start, barrier, false)
+    }
+
+    fn render_captured_with_staged(
+        &mut self,
+        index: u64,
+        frame: OffscreenFrame,
+        start: Option<Instant>,
+        barrier: bool,
+        allow_staged_incomplete: bool,
+    ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         let (frame, mut output) = self.submit_captured(index, frame)?;
         if barrier {
             self.renderer.mark_sync_barrier(&mut output);
         }
-        self.finish_output(frame, output, start)
+        self.finish_output_with_staged(frame, output, start, allow_staged_incomplete)
     }
-    fn finish_output(
+
+    fn finish_output_with_staged(
         &mut self,
         frame: OffscreenFrame,
         output: RenderFrameOutput,
         start: Option<Instant>,
+        allow_staged_incomplete: bool,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
         self.status = output.report.threading_status;
         let elapsed = start.map_or(Duration::ZERO, |t| t.elapsed());
@@ -513,7 +549,7 @@ impl OffscreenRunner {
             self.renderer
                 .wait_for_pending_timings(self.config.gpu_timeout)
         });
-        self.complete(frame, output, elapsed, completion)
+        self.complete(frame, output, elapsed, completion, allow_staged_incomplete)
     }
 
     #[cfg(all(

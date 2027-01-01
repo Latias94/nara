@@ -1,6 +1,7 @@
 //! Standalone art checks with fixed lighting, independent of the interactive director and HUD.
 use super::*;
 use crate::{ecosystem, materials, seasons::TimeOfDay, terrain_river};
+use nara::ecs::bevy_ecs::query::Changed;
 use nara::render_wgpu::OffscreenRunnerConfig;
 use std::time::{Duration, Instant};
 
@@ -73,10 +74,61 @@ fn check(mesh: &MeshAsset) {
         assert!((b - a).cross(c - a).length_squared() > 0.0);
     }
 }
+
+fn check_valley_terrain(world: &mut World) -> DemoResult<()> {
+    let foreground = world
+        .resource::<terrain_river::ValleyHydrologyRig>()
+        .terrain;
+    let mut meadows = world.query::<&FoliageField3d>();
+    let mut terrains = world.query::<&Terrain3d>();
+    assert_eq!(terrains.iter(world).count(), 2);
+    let valley = terrains.get(world, foreground)?;
+    let settings = &valley.settings;
+    assert!(!settings.is_vista && settings.cast_shadows);
+    assert_eq!(settings.steep_triplanar_start, 0.26);
+    assert_eq!(settings.steep_triplanar_end, 0.56);
+    assert_eq!(settings.macro_uv_scale, 0.008);
+    assert_eq!(settings.macro_blend_strength, 0.22);
+    assert_eq!(settings.far_shadow_steps, 16);
+    assert_eq!(settings.far_shadow_max_distance, 600.0);
+
+    let vista = terrains.iter(world).find(|t| t.settings.is_vista).unwrap();
+    assert!(!vista.settings.cast_shadows);
+    assert_eq!(vista.settings.far_shadow_steps, 12);
+    assert_eq!(vista.settings.far_shadow_max_distance, 1_500.0);
+    assert_eq!(vista.heightfield.size(), Vec2::splat(3.0 * VALLEY_SIZE_M));
+    assert!(vista.heightfield.height_range().1 > valley.heightfield.height_range().1);
+    let edge = VALLEY_SIZE_M * 0.5;
+    let inset = f64::from(edge - 12.0);
+    assert_eq!(
+        vista.settings.vista_cutout_rect,
+        Some(WorldRectXz3d {
+            min_x: -inset,
+            max_x: inset,
+            min_z: -inset,
+            max_z: inset,
+        })
+    );
+    // Check all shared 30 m vista grid vertices along all four valley edges, including corners.
+    for i in -20..=20 {
+        let t = edge * i as f32 / 20.0;
+        for (x, z) in [(t, edge), (t, -edge), (edge, t), (-edge, t)] {
+            let h = vista.sample_height(x, z).unwrap();
+            assert!((h - valley.sample_height(x, z).unwrap()).abs() < 0.001);
+        }
+    }
+    for grass in meadows.iter(world) {
+        assert_eq!(grass.terrain, Some(foreground));
+        assert_eq!(grass.heightfield, valley.heightfield);
+    }
+    Ok(())
+}
+
 #[test]
 fn finite_geometry_and_stable_draws() -> DemoResult<()> {
     let mut world = World::new();
     build(&mut world)?;
+    check_valley_terrain(&mut world)?;
     let mut count = 0;
     let mut triangles = [0usize; 3];
     for group in world.query::<&MultiMesh3d>().iter(&world) {
@@ -115,6 +167,8 @@ fn finite_geometry_and_stable_draws() -> DemoResult<()> {
         .cloned()
         .collect::<Vec<_>>();
     let entities = world.entities().len();
+    let mut changed_terrain = world.query_filtered::<Entity, Changed<Terrain3d>>();
+    world.clear_trackers();
     for season in [1.0, 2.0, 3.0, 0.0] {
         let ctrl = SeasonController::at(season, TimeOfDay::BlueHour);
         let c = ctrl.climate();
@@ -123,6 +177,7 @@ fn finite_geometry_and_stable_draws() -> DemoResult<()> {
         sync_architecture(&mut world, &ctrl, &c);
         ecosystem::sync_ecosystem(&mut world, &ctrl, &c);
         assert_eq!(entities, world.entities().len());
+        assert_eq!(changed_terrain.iter(&world).count(), 0);
         assert!(world.query::<&Mesh3d>().iter(&world).eq(&draws));
         assert_eq!(
             world.query::<&GpuParticleEmitter3d>().iter(&world).count(),
@@ -258,9 +313,28 @@ fn world_portraits() -> DemoResult<()> {
 }
 
 #[test]
+fn seasonal_fog_extends_to_the_horizon() -> DemoResult<()> {
+    for (season, time) in [
+        (0.0, TimeOfDay::Noon),
+        (1.0, TimeOfDay::Moonlight),
+        (2.0, TimeOfDay::GoldenHour),
+        (3.0, TimeOfDay::BlueHour),
+    ] {
+        let mut world = World::new();
+        world.insert_resource(crate::ShowcaseQuality::default());
+        let climate = SeasonController::at(season, time).climate();
+        crate::atmosphere::spawn_atmosphere_and_gi(&mut world, &climate)?;
+        let fog = world.query::<&VolumetricFog3d>().single(&world)?;
+        assert!(fog.enabled && fog.aerial_perspective.enabled);
+        assert_eq!(fog.base_density, 0.65 * climate.fog_density);
+        assert_eq!(fog.albedo, LinearRgb::from(climate.fog_color));
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_climate_keeps_static_components_clean_and_wind_live() -> DemoResult<()> {
     use crate::{atmosphere, cameras, sync_world_now, tick_showcase_world};
-    use nara::ecs::bevy_ecs::query::Changed;
     fn changes<T: Component>(world: &mut World) -> usize {
         world
             .query_filtered::<Entity, Changed<T>>()

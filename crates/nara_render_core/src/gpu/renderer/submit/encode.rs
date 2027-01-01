@@ -61,6 +61,7 @@ impl Renderer {
             .and_then(|pool| pool.begin(context.epoch()));
         // Retention may resume a pending upload before mip migration starts.
         self.resources.images.has_pending_queue_writes = false;
+        self.resources.images.staging_budget_deferred = false;
         self.resources.images.attachments = attachment_budget;
         self.resources.begin_frame(context.epoch());
         let mut extracted_demands = Vec::new();
