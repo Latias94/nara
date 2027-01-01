@@ -310,8 +310,10 @@ fn scaled_reflected_volumes_reject_shear_and_nonuniform_spheres() {
         rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
     };
     c.pose = Affine3A::from_scale(Vec3::new(-2., 1., 1.));
-    evaluate_volumes(Vec3::Z * 1.8, false, &[c], &mut out);
+    evaluate_volumes(Vec3::X * 1.8, false, &[c], &mut out);
     assert_eq!(out[0].weight, 1.);
+    evaluate_volumes(Vec3::Z * 1.8, false, &[c], &mut out);
+    assert!((out[0].weight - 0.648).abs() < 1e-5);
     c.volume.shape = VolumeShape::Sphere { radius: 1. };
     evaluate_volumes(Vec3::ZERO, false, &[c], &mut out);
     assert!(out.is_empty());
@@ -1058,3 +1060,88 @@ fn confined_shake(scale: Vec3) -> (Vec3, Vec3) {
 
 #[path = "rollback.rs"]
 mod rollback;
+
+#[test]
+fn rotated_box_and_oblique_obb_use_world_distance() {
+    let mut c = volume(Entity::PLACEHOLDER);
+    let mut out = Vec::new();
+    c.volume.curve = VolumeCurve::Linear;
+    c.pose = Affine3A::from_scale_rotation_translation(
+        Vec3::new(2., 1., 1.),
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        Vec3::ZERO,
+    );
+    evaluate_volumes(Vec3::Y * 1.5, false, &[c], &mut out);
+    assert_eq!(out[0].weight, 1.);
+    evaluate_volumes(Vec3::X * 1.5, false, &[c], &mut out);
+    assert!((out[0].weight - 0.75).abs() < 1e-5);
+    let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+    c.volume.shape = VolumeShape::Obb {
+        half_extents: Vec3::ONE,
+        rotation,
+    };
+    let face = c.pose.transform_point3(rotation * Vec3::X);
+    let normal = Vec3::new(-1., 0.5, 0.).normalize();
+    evaluate_volumes(face + normal, false, &[c], &mut out);
+    assert!((out[0].weight - 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn shake_phase_rewinds_and_only_advances_once_per_frame() {
+    let mut state = CameraShakeState::default();
+    let settings = CameraShake {
+        initial_trauma: 1.,
+        decay: 0.,
+        ..CameraShake::flat_2d()
+    };
+    let mut time = VirtualTime {
+        frame: 1,
+        elapsed: Duration::from_secs(23),
+        delta: Duration::from_millis(50),
+    };
+    let first = state.advance(&settings, &time);
+    assert_eq!(first, state.advance(&settings, &time));
+    assert_eq!(state.elapsed(), 0.05);
+    state.reset();
+    assert_eq!(state.elapsed(), 0.);
+    state.impulse(1.);
+    time.frame += 1;
+    assert_eq!(first, state.advance(&settings, &time));
+    state.clear(&settings);
+    assert_eq!(state.elapsed(), 0.);
+}
+
+#[test]
+fn lensless_blend_derives_source_fov_and_mode_switch_holds_optics() {
+    let p = CameraProjection::Perspective {
+        fov_y: 1.2,
+        near: 0.1,
+        far: None,
+    };
+    let a = CameraShot::new(Affine3A::IDENTITY, p);
+    let lens = CameraLens {
+        focal_length_mm: 120.,
+        focus_distance: 48.,
+        ..Default::default()
+    };
+    let b = a.with_lens(lens);
+    let initial = CameraShot::mix(a, b, 1e-5).lens.unwrap();
+    assert!((initial.fov_y() - 1.2).abs() < 0.001);
+    assert!((initial.focus_distance - 12.).abs() < 0.001);
+    let o = CameraShot::new(
+        Affine3A::IDENTITY,
+        CameraProjection::Orthographic {
+            height: 2.,
+            zoom: 1.,
+            near: 0.1,
+            far: 100.,
+        },
+    )
+    .with_lens(CameraLens::default());
+    for (from, to) in [(b, o), (o, b)] {
+        let mid = CameraShot::mix(from, to, 0.5);
+        assert_eq!(mid.projection, from.projection);
+        assert_eq!(mid.lens, from.lens);
+        assert_eq!(CameraShot::mix(from, to, 1.), to);
+    }
+}

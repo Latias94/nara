@@ -98,7 +98,10 @@ pub fn step_camera_occlusion_fades(
 
 // Only retire cameras previously controlled by this rig. Other systems can use the same table.
 #[derive(Default, Resource)]
-pub(crate) struct ManagedCameras(EntityHashSet);
+pub(crate) struct ManagedCameras {
+    cameras: EntityHashSet,
+    last_frame: Option<u64>,
+}
 
 type ProbeCameras<'w, 's> = Query<
     'w,
@@ -119,25 +122,28 @@ pub(crate) fn update_fades(
     cameras: ProbeCameras,
     transforms: Query<&GlobalTransform>,
     candidates: Query<Option<&RenderLayers>, Without<CameraOcclusionIgnore3d>>,
-    (clock, fixed): (Res<VirtualTime>, Res<FixedTime>),
+    (clock, fixed, now): (Res<VirtualTime>, Res<FixedTime>, Res<nara_app::RealTime>),
     (mut managed, mut fades): (ResMut<ManagedCameras>, ResMut<ViewOcclusionFades3d>),
     #[cfg(feature = "physics-3d")] poses: Res<nara_render_data::CameraPresentationPoses>,
     #[cfg(feature = "physics-3d")] physics: Option<Res<nara_physics3d::PhysicsWorld3d>>,
 ) {
-    managed.0.retain(|&camera| {
+    managed.cameras.retain(|&camera| {
         if cameras.contains(camera) {
             return true;
         }
         fades.clear_camera(camera);
         false
     });
-    let dt = if fixed.is_exact_frame() {
+    // Resampling still retires invalid hits and cameras, without spending time twice.
+    let dt = if managed.last_frame.replace(now.frame) == Some(now.frame) {
+        0.
+    } else if fixed.is_exact_frame() {
         fixed.delta().as_secs_f32()
     } else {
         clock.delta_seconds()
     };
     for (camera, view, eye, fade, subject, explicit, binding, visibility) in &cameras {
-        managed.0.insert(camera);
+        managed.cameras.insert(camera);
         let Ok(target) = transforms.get(subject.target) else {
             fades.clear_camera(camera);
             continue;
@@ -208,7 +214,7 @@ fn probe(
         return Vec::new();
     }
     let filter = PhysicsQueryFilter3d::default();
-    if radius > 0.0 && length <= 1e-4 {
+    if radius.is_finite() && radius > 0.0 && length <= 1e-4 {
         return world
             .overlap_shape(
                 &Collider3d::Sphere { radius },
@@ -221,7 +227,7 @@ fn probe(
         return Vec::new();
     }
     let direction = offset / length;
-    if radius > 0.0 {
+    if radius.is_finite() && radius > 0.0 {
         // The swept volume of a sphere is exactly a capsule. Overlap returns all hits,
         // including colliders already intersecting the camera end of the sweep.
         let shape = Collider3d::CapsuleY {

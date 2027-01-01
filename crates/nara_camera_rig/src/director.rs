@@ -305,14 +305,30 @@ impl CameraShot {
             pose,
             blend_projection(from.projection, to.projection, weight),
         );
-        match (from.lens, to.lens) {
-            (Some(_), Some(b)) if weight == 1.0 => shot.with_lens(b),
-            (Some(a), Some(b)) => shot.with_lens(a.mix(b, weight)),
-            (a, b) => Self {
-                lens: a.or(b),
+        if std::mem::discriminant(&from.projection) != std::mem::discriminant(&to.projection) {
+            // The projection mode switches only at completion. Its optics switch with it.
+            return Self {
+                lens: from.lens,
                 ..shot
-            },
+            };
         }
+        let Some(destination) = to.lens else {
+            return Self {
+                lens: from.lens,
+                ..shot
+            };
+        };
+        let source = from.lens.unwrap_or_else(|| match from.projection {
+            CameraProjection::Perspective { fov_y, .. } => {
+                CameraLens::from_fov_y(fov_y, destination.sensor_height_mm)
+            }
+            CameraProjection::Orthographic { .. } => CameraLens::default(),
+        });
+        shot.with_lens(if weight == 1.0 {
+            destination
+        } else {
+            source.mix(destination, weight)
+        })
     }
 }
 
@@ -513,5 +529,43 @@ fn mix_flat(from: nara_core::Affine2, to: nara_core::Affine2, weight: f32) -> na
     Affine2 {
         matrix2: rotation.matrix2 * basis.matrix2,
         translation: from.translation.lerp(to.translation, weight),
+    }
+}
+
+#[cfg(all(test, feature = "runtime", feature = "3d"))]
+#[test]
+fn disabled_brain_keeps_solved_endpoint_in_the_shot_domain() {
+    use nara_scene::{
+        FloatingOrigin3d,
+        spatial::{OriginExempt, SpatialPlugin},
+    };
+    for exempt in [false, true] {
+        let mut app = nara_app::App::new();
+        app.add_plugins((
+            nara_input::InputPlugin,
+            SpatialPlugin,
+            nara_render_frame::RenderPlugin::default(),
+            crate::CameraRigPlugin,
+        ))
+        .unwrap();
+        let w = app.world_mut().unwrap();
+        let eye = w
+            .spawn((crate::Camera::pbr_3d(), CameraBrain::default()))
+            .id();
+        let mut shot = w.spawn((VirtualCamera::pbr_3d(), Transform::from_xyz(4100., 0., 0.)));
+        if exempt {
+            shot.insert(OriginExempt);
+        }
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        let w = app.world_mut().unwrap();
+        w.entity_mut(eye).insert(nara_ecs::Disabled);
+        w.spawn((FloatingOrigin3d, Transform::from_xyz(4096., 0., 0.)));
+        app.step_fixed(std::time::Duration::from_millis(16))
+            .unwrap();
+        let brain = app.world().get::<CameraBrain>(eye).unwrap();
+        assert_eq!(
+            brain.state.endpoint.unwrap().translation.x,
+            if exempt { 4100. } else { 4. }
+        );
     }
 }

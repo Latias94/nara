@@ -42,6 +42,9 @@ for(const mode of ['immediate','delayed','flush']) {
       bridge.credit(s,1);
       deliver();
       consume();
+      assert.equal(seen.length,i-2);
+      bridge.credit(s,3);
+      consume();
       bridge.credit(s,3);
     }
     assert(send());
@@ -172,7 +175,10 @@ for(const t of [10,11]){const f=bridge.receive(refs);assert.equal(f.timestamp,t)
 bridge.drain(refs);await Promise.resolve();assert(bridge.drain(refs));bridge.revoke(refs);
 assert.equal(closed,37);
 const hidden=bridge.create('vp09.00.10.08',16,16);
-hidden.decoder.decode=c=>hidden.decoder.callbacks.output(frame(c.timestamp));
+hidden.decoder.decode=c=>{
+  assert.equal(c.timestamp,Number.MIN_SAFE_INTEGER);
+  hidden.decoder.callbacks.output(frame(c.timestamp));
+};
 assert(bridge.send(hidden,true,0,1,bytes,true));assert.equal(bridge.receive(hidden),undefined);
 bridge.revoke(hidden);assert.equal(closed,38);
 // Unknown output counts can be settled at a random-access boundary before EOS.
@@ -229,3 +235,19 @@ bridge.release(held,lease);
 bridge.revoke(held);
 assert.equal(closed,41);
 console.log('41 frames closed exactly once. Timestamp order, backpressure, revoke, late output, failure, reset, invisible pictures, keyframe recovery and drain passed.');
+
+const retry=bridge.create('av01',16,16);
+retry.awaitKey=true;
+retry.decoder.decode=()=>{throw Error('rejected')};
+assert.throws(()=>bridge.send(retry,true,0,1,bytes));
+assert(retry.awaitKey && !retry.started);
+assert.equal(retry.reorder,0);
+assert.equal(bridge.queued(retry),0);
+retry.decoder.decode=()=>{};
+assert(bridge.send(retry,true,0,1,bytes));
+assert(!retry.awaitKey && retry.started);
+bridge.credit(retry,1);
+assert.equal(retry.outputLimit,1);
+bridge.credit(retry,3);
+assert.equal(retry.outputLimit,3);
+bridge.revoke(retry);

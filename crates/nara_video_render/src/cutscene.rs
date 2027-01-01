@@ -1,5 +1,7 @@
 use super::*;
+use nara_asset::{Handle, RenderImage2d};
 use nara_render_frame::{RenderFramePacket, RenderTarget};
+use std::rc::Rc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoFit {
     Fit,
@@ -9,6 +11,13 @@ pub enum VideoFit {
 }
 impl VideoFit {
     pub fn rect(self, source: [f32; 2], target: [f32; 2]) -> [f32; 4] {
+        if source
+            .into_iter()
+            .chain(target)
+            .any(|v| !v.is_finite() || v <= 0.)
+        {
+            return [0.; 4];
+        }
         let [w, h] = target;
         let [x, y] = source;
         let scale = match self {
@@ -107,6 +116,9 @@ impl RenderPass for VideoCutscenePass {
             [e.width as f32, e.height as f32],
             [dst.width as f32, dst.height as f32],
         );
+        if rect[2] == 0. || rect[3] == 0. {
+            return Ok(());
+        }
         let format = c.target.format;
         self.cache.retain(|p| p.epoch == c.epoch);
         let mut stats = self.stats.snapshot();
@@ -133,7 +145,8 @@ impl RenderPass for VideoCutscenePass {
         let index = if let Some(i) = p.groups.iter().position(|b| b.allocation == key) {
             i
         } else {
-            if p.groups.len() >= 3 {
+            // Three rotating outputs plus the clear fallback can all remain live.
+            if p.groups.len() >= 4 {
                 p.groups.remove(0);
             }
             let u = buffer(

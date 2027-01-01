@@ -29,11 +29,11 @@ pub(super) fn parse(data: Vec<u8>, at: u64, max: usize) -> Result<Block> {
         match lace {
             1 => {
                 for _ in 1..count {
-                    let mut n = 0;
+                    let mut n = 0usize;
                     loop {
                         let x = *b.first().ok_or_else(bad)?;
                         b = &b[1..];
-                        n += usize::from(x);
+                        n = n.checked_add(usize::from(x)).ok_or_else(bad)?;
                         if x != 255 {
                             break;
                         }
@@ -62,7 +62,11 @@ pub(super) fn parse(data: Vec<u8>, at: u64, max: usize) -> Result<Block> {
             }
         }
     }
-    let sum = sizes.iter().sum::<usize>();
+    let sum = sizes
+        .iter()
+        .copied()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(bad)?;
     sizes.push(b.len().checked_sub(sum).ok_or_else(bad)?);
     if sizes.iter().any(|&n| n == 0 || n > max) {
         return Err(bad());

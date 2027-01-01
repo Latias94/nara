@@ -21,16 +21,11 @@ pub struct CameraShakeState {
 
 impl CameraShakeState {
     pub(crate) fn advance(&mut self, shake: &CameraShake, time: &VirtualTime) -> Affine2 {
-        let strength = self.trauma.advance(
-            shake.initial_trauma,
-            shake.decay,
-            time.delta_seconds(),
-            time.frame,
-        );
+        let strength = self.advance_phase(shake, time.frame, time);
         if strength == 0.0 {
             return Affine2::IDENTITY;
         }
-        let elapsed = time.elapsed_seconds() * f64::from(finite_nonnegative(shake.frequency));
+        let elapsed = self.elapsed * f64::from(finite_nonnegative(shake.frequency));
         let translation = strength
             * Vec2::new(
                 finite_nonnegative(shake.max_translation.x)
@@ -85,24 +80,27 @@ impl CameraShakeState {
         self.elapsed = 0.0;
     }
 
-    pub(crate) fn sample_frame(
-        &mut self,
-        settings: &CameraShake,
-        frame: u64,
-        time: &VirtualTime,
-    ) -> Option<Mat4> {
+    fn advance_phase(&mut self, settings: &CameraShake, frame: u64, time: &VirtualTime) -> f32 {
         let delta = if self.last_frame.replace(frame) == Some(frame) {
             std::time::Duration::ZERO
         } else {
             time.delta
         };
         self.elapsed += delta.as_secs_f64();
-        let strength = self.trauma.advance(
+        self.trauma.advance(
             settings.initial_trauma,
             settings.decay,
             delta.as_secs_f32(),
             frame,
-        );
+        )
+    }
+    pub(crate) fn sample_frame(
+        &mut self,
+        settings: &CameraShake,
+        frame: u64,
+        time: &VirtualTime,
+    ) -> Option<Mat4> {
+        let strength = self.advance_phase(settings, frame, time);
         if strength == 0.0 {
             return None;
         }

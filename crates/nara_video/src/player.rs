@@ -212,12 +212,13 @@ impl<D: VideoDecoder> VideoPlayer<D> {
     }
     pub fn close(&mut self) -> Result<(), VideoError> {
         if self.state != VideoState::Closed {
-            self.flush().map_err(|e| self.fail(e))?;
+            let result = self.flush();
             self.config = None;
             self.preroll = None;
             self.poster = false;
             self.playing = false;
             self.state = VideoState::Closed;
+            return result;
         }
         Ok(())
     }
@@ -250,13 +251,20 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         if self.suspended || self.poster {
             return Err(VideoError::InvalidState);
         }
-        self.state = VideoState::Seeking;
+        self.restart_at(target, VideoState::Seeking)
+    }
+    fn restart_at(
+        &mut self,
+        target: MediaTime,
+        state: VideoState,
+    ) -> Result<StreamGeneration, VideoError> {
         self.position = target;
         self.preroll = Some(target);
         self.flush()
             .and_then(|_| self.configure())
             .map_err(|e| self.fail(e))?;
         self.poster = false;
+        self.state = state;
         Ok(self.generation)
     }
     pub fn device_lost(&mut self) -> Result<StreamGeneration, VideoError> {
@@ -284,6 +292,9 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         self.poster = self
             .pressure
             .is_some_and(|limit| limit < self.decoder.minimum_output_window().max(1));
+        if self.state == VideoState::Ended {
+            return Ok(());
+        }
         if self.suspended || self.poster {
             if blocked {
                 return Ok(());
@@ -291,7 +302,12 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             self.flush().map_err(|e| self.fail(e))?;
             self.state = VideoState::Paused;
         } else {
-            self.seek(self.position)?;
+            let state = if self.state == VideoState::Paused && !self.playing {
+                VideoState::Paused
+            } else {
+                VideoState::Seeking
+            };
+            self.restart_at(self.position, state)?;
             self.recovering = true;
         }
         Ok(())
@@ -483,4 +499,14 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         }
         Ok(None)
     }
+}
+
+#[test]
+fn failed_flush_reports_error_but_still_closes() {
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), VideoLimits::default());
+    player.state = VideoState::Failed;
+    player.generation = StreamGeneration(u64::MAX);
+    assert_eq!(player.close(), Err(VideoError::GenerationExhausted));
+    assert_eq!(player.state(), VideoState::Closed);
+    assert_eq!(player.close(), Ok(()));
 }
