@@ -54,7 +54,7 @@ pub(super) struct CachedDemand {
     pub(super) ordered: Vec<(RegionId, Demand)>,
     residency_changed: bool,
     // A handoff retains the published layer while the other region prepares off-world.
-    waiting: BTreeSet<RegionId>,
+    waiting: BTreeSet<(RegionId, RegionId)>,
     paired: BTreeSet<RegionId>,
     pub(super) pressure: MemoryPressureLevel,
     #[cfg(test)]
@@ -90,9 +90,7 @@ impl CachedDemand {
                             return;
                         };
                         let owner = index.owner(cell.scene);
-                        if distance2 > load2
-                            && (cell.hlod_scene.is_some() || !chunks.contains_key(&owner))
-                        {
+                        if distance2 > load2 && !chunks.contains_key(&owner) {
                             return;
                         }
                         let demand = Demand {
@@ -138,29 +136,46 @@ impl CachedDemand {
         self.pinned_volumes = pinned_volumes;
         self.waiting.clear();
         self.paired.clear();
-        for (&detail, &proxy) in &index.proxies {
-            let detail = index.owner(detail);
-            let proxy = index.owner(proxy);
-            self.paired.extend([detail, proxy]);
-            if self.sources.is_empty() || !grid.has_valid_distances() {
-                continue;
-            }
-            let (target, old) = if self.desired.contains_key(&detail) {
-                (detail, proxy)
-            } else {
-                self.desired.entry(proxy).or_insert(Demand {
-                    pinned: false,
-                    priority: i32::MIN,
-                    distance2: f64::INFINITY,
-                });
-                (proxy, detail)
+        for (&scene, children) in &index.proxy_children {
+            let proxy = index.owner(scene);
+            let details = children.iter().map(|&child| index.owner(child));
+            self.paired.insert(proxy);
+            self.paired.extend(details.clone());
+            let coverage = Demand {
+                pinned: false,
+                priority: i32::MIN,
+                distance2: 0.0,
             };
-            if !ready(chunks, manager, target) && ready(chunks, manager, old) {
-                self.waiting.insert(target);
-                self.desired.entry(old).or_insert(Demand {
-                    pinned: false,
-                    priority: i32::MIN,
-                    distance2: 0.0,
+            // Decide once for the cluster so a distant sibling cannot request its proxy.
+            let wanted = details.clone().filter(|r| self.desired.contains_key(r));
+            if wanted.clone().next().is_some() {
+                if ready(chunks, manager, proxy)
+                    && !wanted.clone().any(|r| ready(chunks, manager, r))
+                {
+                    self.waiting.extend(wanted.map(|r| (r, proxy)));
+                    self.desired.entry(proxy).or_insert(coverage);
+                } else {
+                    self.desired.remove(&proxy);
+                }
+            } else if !self.sources.is_empty() && grid.has_valid_distances() {
+                let mut replacement = false;
+                if self.pressure != MemoryPressureLevel::Critical && !ready(chunks, manager, proxy)
+                {
+                    for old in details.filter(|&r| ready(chunks, manager, r)) {
+                        self.waiting.insert((proxy, old));
+                        self.desired.insert(old, coverage);
+                        replacement = true;
+                    }
+                }
+                // Required coverage passes byte admission while the outgoing layer
+                // still consumes its full reservation.
+                self.desired.entry(proxy).or_insert(if replacement {
+                    coverage
+                } else {
+                    Demand {
+                        distance2: f64::INFINITY,
+                        ..coverage
+                    }
                 });
             }
         }
@@ -245,6 +260,50 @@ impl CachedDemand {
         });
         self.ordered
             .retain(|(region, _)| self.desired.contains_key(region));
+    }
+}
+
+// Finish committed swaps on every display frame without advancing the preload budget.
+pub(super) fn retire_superseded(
+    world_id: WorldId,
+    mut manager: ResMut<SceneManager>,
+    mut state: ResMut<WorldPartitionState>,
+    mut commands: nara_ecs::Commands,
+) {
+    let state = &mut *state;
+    if state.world_id != Some(world_id) {
+        return;
+    }
+    for &(target, old) in &state.demand.waiting {
+        if ready(&state.chunks, &manager, target)
+            && let Some(chunk) = state.chunks.remove(&old)
+        {
+            disable(&chunk, &manager, &mut commands);
+            chunk.release(&mut manager);
+            state
+                .cache
+                .revisions
+                .entry(old.scene)
+                .or_default()
+                .last_request = state.frame;
+            state
+                .cache
+                .tracker
+                .set_pinned(AssetProductRef::primary(old.scene), false);
+            state.demand.desired.remove(&old);
+            state.demand.residency_changed = true;
+            state.accounting.dirty = true;
+        }
+    }
+}
+
+fn disable(chunk: &Chunk, manager: &SceneManager, commands: &mut nara_ecs::Commands) {
+    if let ChunkPhase::Activating(instance) = chunk.phase
+        && let Some(entities) = manager.entities(instance)
+    {
+        for &entity in entities.values() {
+            commands.entity(entity).try_insert(nara_ecs::Disabled);
+        }
     }
 }
 
@@ -390,7 +449,7 @@ pub(super) fn stream_chunks(
         || demand
             .waiting
             .iter()
-            .any(|&region| ready(chunks, &manager, region))
+            .any(|&(region, _)| ready(chunks, &manager, region))
         || demand.residency_changed
         || demand.origin != *origin
         || demand.radii != radii
@@ -414,15 +473,9 @@ pub(super) fn stream_chunks(
     // arrived on the very update in which the source reversed direction.
     for region in &demand.paired {
         if !demand.desired.contains_key(region)
-            && let Some(Chunk {
-                phase: ChunkPhase::Activating(instance),
-                ..
-            }) = chunks.get(region)
-            && let Some(entities) = manager.entities(*instance)
+            && let Some(chunk) = chunks.get(region)
         {
-            for &entity in entities.values() {
-                commands.entity(entity).try_insert(nara_ecs::Disabled);
-            }
+            disable(chunk, &manager, &mut commands);
         }
     }
     let mut preloads = demand.settle_chunks(chunks, &mut manager, accounting, cache, frame);

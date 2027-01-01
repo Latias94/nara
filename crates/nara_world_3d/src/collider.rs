@@ -57,13 +57,16 @@ fn sync_terrain_colliders(mut commands: Commands, terrains: Terrains<'_, '_>) {
             }
             continue;
         };
-        let mask = &terrain.settings.holes;
-        let holes = (!mask.is_empty()).then(|| match synced.map(|s| &s.0) {
-            Some(Collider3d::Heightfield {
-                holes: Some(old), ..
-            }) if **old == **mask => old.clone(),
-            _ => Arc::from(mask.as_slice()),
-        });
+        let field = &terrain.heightfield;
+        let holes = terrain
+            .settings
+            .canonical_holes(field.rows(), field.columns())
+            .map(|mask| match synced.map(|s| &s.0) {
+                Some(Collider3d::Heightfield {
+                    holes: Some(old), ..
+                }) if **old == *mask => old.clone(),
+                _ => Arc::from(mask.as_ref()),
+            });
         let expected = heightfield_collider(&terrain.heightfield, holes);
         if collider.is_none_or(|shape| !same_heightfield(shape, &expected)) {
             commands

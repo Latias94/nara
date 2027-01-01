@@ -228,7 +228,7 @@ fn streamed_l_shape_preserves_the_missing_corner_and_retires_scatter() {
             d.active_vista_cutouts,
             d.stitched_apron_edges
         ),
-        (3, 3, 2)
+        (3, 2, 2)
     );
     let cuts = &w
         .get::<Terrain3d>(vista)
@@ -270,4 +270,149 @@ fn streamed_l_shape_preserves_the_missing_corner_and_retires_scatter() {
         ),
         (2, 2, 0)
     );
+}
+
+#[test]
+fn vista_compacts_a_rounded_grid_and_reports_disjoint_overflow() {
+    use nara_app::App;
+    use nara_scene::spatial::SpatialPlugin;
+    use nara_world_3d::{Terrain3d, WorldStreamingDiagnostics, WorldStreamingRuntimePlugin};
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, WorldStreamingRuntimePlugin))
+        .unwrap();
+    let w = app.world_mut().unwrap();
+    let mut vista = Terrain3d::new(Heightfield3dAsset::flat(3, 3, Vec2::splat(500.), 0.).unwrap());
+    vista.settings.is_vista = true;
+    w.spawn(vista);
+    let tile = Terrain3d::new(Heightfield3dAsset::flat(5, 5, Vec2::splat(4.), 0.).unwrap());
+    for i in 0..16 {
+        w.spawn((
+            tile.clone(),
+            Transform::from_xyz((i % 4) as f32 * 4.00001, 0., (i / 4) as f32 * 4.),
+        ));
+    }
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<WorldStreamingDiagnostics>()
+            .active_vista_cutouts,
+        1
+    );
+    for i in 0..17 {
+        app.world_mut()
+            .unwrap()
+            .spawn((tile.clone(), Transform::from_xyz(i as f32 * 8., 0., 30.)));
+    }
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let d = app.world().resource::<WorldStreamingDiagnostics>();
+    assert_eq!(
+        (d.active_vista_cutouts, d.approximated_vista_cutouts),
+        (16, 2)
+    );
+}
+
+#[test]
+fn indexed_scatter_tracks_water_lods_wind_and_exempt_roots() {
+    use nara_app::App;
+    use nara_render_data_3d::MultiMesh3d;
+    use nara_scene::{
+        EnvironmentFrame3d,
+        spatial::{OriginExempt, SpatialPlugin, WorldOriginOffset3d},
+    };
+    use nara_world_3d::{
+        BiomeScatter3d, BiomeSpeciesRule3d, HydrologyField3d, River3d, SplatRule3d, Terrain3d,
+        TerrainMaterialSplat3d, TerrainSplatTexel3d, WorldStreamingRuntimePlugin,
+    };
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, WorldStreamingRuntimePlugin))
+        .unwrap();
+    let w = app.world_mut().unwrap();
+    w.resource_mut::<WorldOriginOffset3d>().accumulated_offset = [16384., 0., 0.];
+    let mut tile = Terrain3d::new(Heightfield3dAsset::flat(5, 5, Vec2::splat(2.), 0.).unwrap());
+    tile.settings.material_splat = Some(
+        TerrainMaterialSplat3d::try_new(
+            1,
+            1,
+            [TerrainSplatTexel3d {
+                indices: [1, 0, 0, 0],
+                weights: [255, 0, 0, 0],
+            }],
+        )
+        .unwrap(),
+    );
+    let mesh = |b| {
+        Some(nara_asset::AssetProductRef::primary(
+            nara_core::AssetId::try_from_bytes([b; 16]).unwrap(),
+        ))
+    };
+    let mut species = BiomeSpeciesRule3d {
+        mesh: mesh(1),
+        lod1: mesh(2),
+        lod2: mesh(3),
+        impostor: mesh(4),
+        impostor_material: mesh(5),
+        splat: Some(SplatRule3d {
+            channel: 1,
+            min_weight: 0.9,
+        }),
+        inside_water: Some(false),
+        cell_size: 0.5,
+        min_spacing: 0.,
+        ..Default::default()
+    };
+    species.wind.sway = 0.5;
+    species.wind.flutter = 0.25;
+    w.spawn((
+        tile,
+        OriginExempt,
+        Transform::from_xyz(0., 0., 4.),
+        BiomeScatter3d {
+            seed: 73,
+            species: vec![species],
+        },
+    ));
+    let batch = |app: &App| {
+        app.world()
+            .iter_entities()
+            .find(|e| e.contains::<MultiMesh3d>())
+            .map(|e| e.id())
+    };
+    let tick = |app: &mut App| app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    tick(&mut app);
+    let e = batch(&app).unwrap();
+    let b = app.world().get::<MultiMesh3d>(e).unwrap();
+    assert_eq!(
+        b.lods.iter().map(|l| l.min_distance).collect::<Vec<_>>(),
+        [32., 64., 128.]
+    );
+    assert!(b.lods[2].material.is_some());
+    assert_eq!((b.lod_transition_width, b.displacement_margin), (4., 0.75));
+    assert_eq!(
+        app.world().get::<Transform>(e).unwrap().translation,
+        Vec3::Z * 4.
+    );
+    assert!(app.world().get::<OriginExempt>(e).is_some());
+    let river = River3d::default();
+    let mut water = HydrologyField3d::default();
+    water.rebuild([&river], [], EnvironmentFrame3d::default());
+    app.world_mut().unwrap().insert_resource(water);
+    tick(&mut app);
+    assert!(batch(&app).is_none());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<HydrologyField3d>()
+        .rebuild([], [], EnvironmentFrame3d::default());
+    tick(&mut app);
+    assert!(batch(&app).is_some());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<HydrologyField3d>()
+        .rebuild([&river], [], EnvironmentFrame3d::default());
+    tick(&mut app);
+    assert!(batch(&app).is_none());
+    app.world_mut()
+        .unwrap()
+        .remove_resource::<HydrologyField3d>();
+    tick(&mut app);
+    assert!(batch(&app).is_some());
 }

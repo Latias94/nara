@@ -87,6 +87,7 @@ impl Plugin for WorldPartitionPlugin {
             .add_systems(
                 CoreStage::TaskUpdate,
                 (
+                    demand::retire_superseded,
                     (
                         propagate_spatial,
                         stream_chunks,
@@ -94,11 +95,12 @@ impl Plugin for WorldPartitionPlugin {
                     )
                         .chain()
                         .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
-                    release_while_paused.run_if(|time: Res<FixedTime>| !time.is_exact_frame()),
-                    maintain_residency,
+                    release_while_paused
+                        .run_if(partition_task_frame)
+                        .run_if(|time: Res<FixedTime>| !time.is_exact_frame()),
+                    maintain_residency.run_if(partition_task_frame),
                 )
                     .chain()
-                    .run_if(partition_task_frame)
                     .after(SceneUpdateSet)
                     .in_set(crate::spatial::SpatialTaskSet::Partition),
             )?;

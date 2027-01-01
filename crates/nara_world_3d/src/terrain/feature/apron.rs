@@ -4,6 +4,7 @@ use super::resources::{
 };
 use super::*;
 use crate::gpu::Surface;
+const MAX_SHADOW_CASTERS: usize = 32;
 pub(super) type Tile = Surface<Arc<Terrain3d>>;
 
 #[derive(Default)]
@@ -20,6 +21,10 @@ pub(super) struct TileGeometry {
 }
 
 impl TileGeometry {
+    pub(super) fn has_coverage(&self) -> bool {
+        self.coverage[1] != 0 || self.coverage[2] != 0
+    }
+
     pub fn samples(&self, terrain: &Terrain3d) -> Arc<[f32]> {
         self.padded
             .as_ref()
@@ -82,6 +87,8 @@ fn edge(tile_index: usize, tile: &Tile, anchor: [f64; 3], side: usize) -> Option
         || m.z_axis.y != 0.
         || m.y_axis.x != 0.
         || m.y_axis.z != 0.
+        || !m.is_finite()
+        || m.y_axis.y <= 0.
         || m.x_axis.x <= 0.
         || m.z_axis.z <= 0.
     {
@@ -166,15 +173,11 @@ pub(super) fn refresh(
     for axis in 0..2 {
         low_edges[axis].sort_unstable_by(|a, b| a.plane.total_cmp(&b.plane));
         high_edges[axis].sort_unstable_by(|a, b| a.plane.total_cmp(&b.plane));
-        let mut lo_start = 0usize;
         for hi in &high_edges[axis] {
             let cell_ref = hi.cell[0].max(hi.cell[1]).max(1e-6);
             let pos_eps = 1e-3 * cell_ref;
-            while lo_start < low_edges[axis].len()
-                && low_edges[axis][lo_start].plane < hi.plane - pos_eps
-            {
-                lo_start += 1;
-            }
+            // Pitch changes can move the low end of this window backwards.
+            let lo_start = low_edges[axis].partition_point(|lo| lo.plane < hi.plane - pos_eps);
             for lo in &low_edges[axis][lo_start..] {
                 if lo.plane > hi.plane + pos_eps {
                     break;
@@ -240,9 +243,21 @@ pub(super) fn refresh(
         });
         let anchor = cache[&tile.entity].anchor;
         let settings = &tile.component.settings;
-        hash_coverage(&mut hash, settings, anchor);
+        let covered = hash_coverage(&mut hash, tile, anchor, None);
         let mut shadows = Vec::new();
-        if settings.far_shadow_steps > 0 && axis_aligned(tile) {
+        let reach = finite(settings.far_shadow_max_distance, 0.).max(0.);
+        if settings.far_shadow_steps > 0 && reach > 0. && axis_aligned(tile) {
+            let m = tile.world_from_local.matrix3;
+            let half = field.size() * 0.5;
+            let scale_xz = Vec2::new(m.x_axis.x, m.z_axis.z);
+            let limit = half + Vec2::splat(reach) / scale_xz;
+            let [dx, dz] = (limit * scale_xz).to_array().map(f64::from);
+            let footprint = crate::WorldRectXz3d {
+                min_x: anchor[0] - dx,
+                max_x: anchor[0] + dx,
+                min_z: anchor[2] - dz,
+                max_z: anchor[2] + dz,
+            };
             for other in tiles {
                 if other.entity == tile.entity
                     || !axis_aligned(other)
@@ -255,10 +270,6 @@ pub(super) fn refresh(
                 }
                 let other_anchor = cache[&other.entity].anchor;
                 let bounds = relative_bounds(tile, anchor, other, other_anchor);
-                let size = field.size();
-                let reach = settings.far_shadow_max_distance;
-                let m = tile.world_from_local.matrix3;
-                let limit = size * 0.5 + Vec2::new(reach / m.x_axis.x, reach / m.z_axis.z);
                 if bounds[0] > limit.x
                     || bounds[1] > limit.y
                     || bounds[2] < -limit.x
@@ -268,24 +279,42 @@ pub(super) fn refresh(
                 }
                 let offset = ((other_anchor[1] - y) / scale) as f32;
                 let factor = (f64::from(other.world_from_local.matrix3.y_axis.y) / scale) as f32;
-                (
-                    other.component.heightfield.id(),
-                    other.component.settings.is_vista,
-                    bounds.map(f32::to_bits),
-                    offset.to_bits(),
-                    factor.to_bits(),
-                )
-                    .hash(&mut hash);
-                hash_coverage(&mut hash, &other.component.settings, other_anchor);
                 shadows.push(ShadowTile {
                     other,
                     bounds,
                     offset,
                     factor,
                     anchor: other_anchor,
+                    limit: Some(footprint),
                 });
             }
-            shadows.sort_unstable_by_key(|s| (s.other.component.settings.is_vista, s.other.entity));
+            // Bound fragment work. Prefer nearby detail, then greater overlap,
+            // with a stable tie break independent of ECS iteration order.
+            let rank = |s: &ShadowTile<'_>| {
+                let [x, z, u, v] = s.bounds;
+                let gap = Vec2::new(x.max(-u), z.max(-v)) - half;
+                let overlap = (u.min(half.x) - x.max(-half.x)).max(0.)
+                    * (v.min(half.y) - z.max(-half.y)).max(0.);
+                (
+                    s.other.component.settings.is_vista,
+                    (gap.max(Vec2::ZERO) * scale_xz).length_squared().to_bits(),
+                    std::cmp::Reverse(overlap.to_bits()),
+                    s.other.entity,
+                )
+            };
+            shadows.sort_unstable_by_key(rank);
+            shadows.truncate(MAX_SHADOW_CASTERS);
+            for s in &shadows {
+                (
+                    s.other.component.heightfield.id(),
+                    s.other.component.settings.is_vista,
+                    s.bounds.map(f32::to_bits),
+                    s.offset.to_bits(),
+                    s.factor.to_bits(),
+                )
+                    .hash(&mut hash);
+                hash_coverage(&mut hash, s.other, s.anchor, s.limit);
+            }
         }
         steps.map(f32::to_bits).hash(&mut hash);
         half_grids.map(f32::to_bits).hash(&mut hash);
@@ -298,19 +327,23 @@ pub(super) fn refresh(
             let padded = adjacent.iter().chain(&corners).any(Option::is_some);
             geometry.has_apron = padded;
             geometry.coverage = [0; 4];
-            geometry.padded =
-                (padded || settings.needs_coverage() || !shadows.is_empty()).then(|| {
-                    let mut words = if padded {
-                        pad(field, sources, diagonals)
-                    } else {
-                        field.heights().to_vec()
-                    };
-                    geometry.coverage = append_coverage(&mut words, tile, anchor);
-                    if !shadows.is_empty() {
-                        geometry.coverage[3] = append_shadows(&mut words, &shadows);
-                    }
-                    words.into()
-                });
+            geometry.padded = (padded || covered || !shadows.is_empty()).then(|| {
+                let mut words = if padded {
+                    pad(field, sources, diagonals)
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect()
+                } else {
+                    bytemuck::cast_slice(field.heights()).to_vec()
+                };
+                geometry.coverage = append_coverage(&mut words, tile, anchor, None);
+                if !shadows.is_empty() {
+                    geometry.coverage[3] = append_shadows(&mut words, &shadows);
+                }
+                // The shared height cache accepts Arc<[f32]> and uploads its
+                // bytes verbatim. Copy the packed words without float conversion.
+                Arc::from(bytemuck::cast_slice::<u32, f32>(&words))
+            });
         }
     }
 }
@@ -517,4 +550,86 @@ fn four_tiles_stitch_every_edge_and_diagonal_in_scaled_height_space() {
     );
     refresh(&world, &mut cache, &diagonal[..1], [0.; 3]);
     assert!(!cache[&diagonal[0].entity].has_apron);
+}
+
+#[test]
+fn shadow_directory_is_local_bounded_and_disabled_for_invalid_reach() {
+    let mut world = World::new();
+    let mut make = |x: f32, size: f32, vista| {
+        let mut t =
+            Terrain3d::new(crate::Heightfield3dAsset::flat(3, 3, Vec2::splat(size), 0.).unwrap());
+        t.settings.is_vista = vista;
+        t.settings.far_shadow_steps = 0;
+        Surface::new(
+            world.spawn_empty().id(),
+            Arc::new(t),
+            nara_core::Affine3A::from_translation(Vec3::X * x),
+        )
+        .unwrap()
+    };
+    let mut tiles = vec![make(0., 10., false), make(0., 5000., true)];
+    let extras = (0..40)
+        .map(|i| make(i as f32, 1., false))
+        .collect::<Vec<_>>();
+    let id = tiles[0].entity;
+    let mut cache = HashMap::new();
+    for reach in [0., f32::NAN, f32::INFINITY, -1.] {
+        let t = Arc::make_mut(&mut tiles[0].component);
+        t.settings.far_shadow_steps = 32;
+        t.settings.far_shadow_max_distance = reach;
+        refresh(&world, &mut cache, &tiles, [0.; 3]);
+        assert!(cache[&id].padded.is_none());
+    }
+    Arc::make_mut(&mut tiles[0].component)
+        .settings
+        .far_shadow_max_distance = 50.;
+    refresh(&world, &mut cache, &tiles, [0.; 3]);
+    let old = cache[&id].padded.clone().unwrap();
+    let rect = |x| crate::WorldRectXz3d {
+        min_x: x,
+        max_x: x + 1.,
+        min_z: 0.,
+        max_z: 1.,
+    };
+    Arc::make_mut(&mut tiles[1].component)
+        .settings
+        .vista_cutout_rects
+        .push(rect(1500.));
+    refresh(&world, &mut cache, &tiles, [0.; 3]);
+    assert!(Arc::ptr_eq(&old, cache[&id].padded.as_ref().unwrap()));
+    Arc::make_mut(&mut tiles[1].component)
+        .settings
+        .vista_cutout_rects
+        .push(rect(20.));
+    refresh(&world, &mut cache, &tiles, [0.; 3]);
+    assert!(!Arc::ptr_eq(&old, cache[&id].padded.as_ref().unwrap()));
+    tiles.extend(extras);
+    refresh(&world, &mut cache, &tiles, [0.; 3]);
+    let g = &cache[&id];
+    let words: &[u32] = bytemuck::cast_slice(g.padded.as_ref().unwrap());
+    assert_eq!(words[g.coverage[3] as usize] as usize, MAX_SHADOW_CASTERS);
+}
+
+#[test]
+fn coarse_match_survives_a_narrower_preceding_edge_window() {
+    let mut world = World::new();
+    let mut tile = |x, z, size| {
+        Surface::new(
+            world.spawn_empty().id(),
+            Arc::new(Terrain3d::new(
+                crate::Heightfield3dAsset::flat(3, 3, Vec2::splat(size), 0.).unwrap(),
+            )),
+            nara_core::Affine3A::from_translation(Vec3::new(x, 0., z)),
+        )
+        .unwrap()
+    };
+    let tiles = [
+        tile(-0.5001, 100., 1.),
+        tile(-10., 0., 20.),
+        tile(9.995, 0., 20.),
+    ];
+    let mut cache = HashMap::new();
+    refresh(&world, &mut cache, &tiles, [0.; 3]);
+    assert!(cache[&tiles[1].entity].steps[2] > 0.);
+    assert!(cache[&tiles[2].entity].steps[0] > 0.);
 }

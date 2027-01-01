@@ -499,19 +499,23 @@ fn uncovered(header: vec3u, xz: vec2f, p: vec2f, cells: vec2u) -> bool {
 
 // The directory uses receiver-local metres and detail-first precedence. A hole
 // in a resident tile must not expose a parent vista as a phantom blocker.
-fn neighbor_blocks(point: vec2f, ray_y: f32) -> bool {
+fn neighbor_blocks(point: vec2f, ray_y: f32, inside: bool) -> bool {
     let base = surface.coverage.w;
     if base == 0u { return false; }
     let count = heights[base];
+    var detail = inside;
     for (var i = 0u; i < count; i += 1u) {
         let entry = base + 1u + 16u * i;
+        let vista = heights[entry+15u] != 0u;
+        if vista && detail { break; }
         let bounds = terrain_words(entry);
         if any(point < bounds.xy) || any(point >= bounds.zw) { continue; }
+        detail = detail || !vista;
         let uv = (point - bounds.xy) / (bounds.zw - bounds.xy);
         let dims = terrain_words(entry + 4u);
         let header = vec3u(heights[entry+8u], heights[entry+9u], heights[entry+10u]);
         let extent = vec2f(terrain_word(entry+12u),terrain_word(entry+13u));
-        if uncovered(header, (uv - 0.5) * extent, uv * dims.xy, vec2u(dims.xy)) { return false; }
+        if uncovered(header, (uv - 0.5) * extent, uv * dims.xy, vec2u(dims.xy)) { continue; }
         let p = uv * dims.zw;
         let a = min(vec2u(p), vec2u(dims.zw) - 1u);
         let f = p - vec2f(a);
@@ -520,7 +524,7 @@ fn neighbor_blocks(point: vec2f, ray_y: f32) -> bool {
         let south = north + pitch;
         let h0 = mix(terrain_word(north), terrain_word(north+1u), f.x);
         let h1 = mix(terrain_word(south), terrain_word(south+1u), f.x);
-        return mix(h0, h1, f.y) > ray_y;
+        if mix(h0, h1, f.y) > ray_y { return true; }
     }
     return false;
 }
@@ -548,11 +552,12 @@ fn far_visibility(local: vec3f, toward_light: vec3f) -> f32 {
         let distance = f32(i + 1u) * stride;
         let point = origin + direction.xz * distance;
         let ray_y = receiver + direction.y * distance + 0.02;
-        if any(point < vec2f(0.0)) || any(point > size) {
-            if surface.coverage.w == 0u { break; }
-            if neighbor_blocks(point - size * 0.5, ray_y) { return 0.0; }
-            continue;
-        }
+        let inside = all(point >= vec2f(0.0)) && all(point <= size);
+        // A resident mountain or overhang can block even within this footprint.
+        if surface.coverage.w != 0u {
+            if neighbor_blocks(point - size * 0.5, ray_y, inside) { return 0.0; }
+            if !inside { continue; }
+        } else if !inside { break; }
         let grid = min(point / cell, last_sample());
         let h = bilinear_height(grid);
         if h > ray_y {

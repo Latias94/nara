@@ -136,7 +136,7 @@ impl TerrainFeature3d {
                 }
                 let variant = key
                     .with_lighting(shade)
-                    .with_depth_coverage(surface.component.settings.needs_coverage());
+                    .with_depth_coverage(self.geometry[&surface.entity].has_coverage());
                 !state.pipeline.resident(variant)
             })
         });
@@ -206,7 +206,7 @@ impl TerrainFeature3d {
             let offset = self.bytes.len().next_multiple_of(alignment);
             self.bytes.resize(offset, 0);
             self.bytes.extend_from_slice(bytemuck::bytes_of(&uniform));
-            let variant = key.with_depth_coverage(surface.component.settings.needs_coverage());
+            let variant = key.with_depth_coverage(self.geometry[&surface.entity].has_coverage());
             self.pending.push(PendingDraw {
                 pipeline: state.pipeline.pipeline_with_scene_lighting(
                     gpu.device(),
@@ -280,7 +280,8 @@ impl TerrainFeature3d {
         }
         let needs_admit = self.gpu.as_ref().is_none_or(|state| {
             surfaces.iter().any(|(_, surface, _)| {
-                let variant = key.with_depth_coverage(surface.component.settings.needs_coverage());
+                let variant =
+                    key.with_depth_coverage(self.geometry[&surface.entity].has_coverage());
                 !state.pipeline.resident(variant)
             })
         });
@@ -329,7 +330,7 @@ impl TerrainFeature3d {
             self.local_shadow_bytes.resize(offset, 0);
             self.local_shadow_bytes
                 .extend_from_slice(bytemuck::bytes_of(&uniform));
-            let variant = key.with_depth_coverage(surface.component.settings.needs_coverage());
+            let variant = key.with_depth_coverage(self.geometry[&surface.entity].has_coverage());
             self.pending.push(PendingDraw {
                 pipeline: state
                     .pipeline
@@ -389,14 +390,6 @@ impl TerrainGpu {
         (coverage_view, coverage_id): (&wgpu::TextureView, Option<GpuAllocationId>),
     ) -> Result<(TerrainDraw, TerrainBindingKey), WgpuRenderError> {
         let terrain = &surface.component;
-        let f = &terrain.heightfield;
-        if !terrain.settings.valid_holes(f.rows(), f.columns()) {
-            return Err(WgpuRenderError::Validation(format!(
-                "terrain {:?} requires {} hole bytes",
-                surface.entity,
-                ((f.rows() - 1) * (f.columns() - 1)).div_ceil(8)
-            )));
-        }
         if terrain.settings.cutouts().count() > crate::TerrainSettings3d::MAX_CUTOUTS {
             return Err(WgpuRenderError::Capacity("terrain vista cutouts"));
         }

@@ -1340,7 +1340,7 @@ fn hlod_survives_preparation_and_reversal_without_double_publication() {
     let source = world
         .spawn((
             StreamingSource3d::default(),
-            Transform::from_xyz(13., 0., 0.),
+            Transform::from_xyz(16., 0., 0.),
         ))
         .id();
     let first = until(&mut app, |a| chunk_instance(a, proxy));
@@ -1389,7 +1389,7 @@ fn hlod_survives_preparation_and_reversal_without_double_publication() {
             .then_some(id)
         });
         stale.push(pending);
-        move_to(&mut app, 13.);
+        move_to(&mut app, 16.);
         app.update_with_delta(Duration::ZERO).unwrap();
         assert_eq!(assert_one(&app).instance, first);
         assert!(
@@ -1399,7 +1399,7 @@ fn hlod_survives_preparation_and_reversal_without_double_publication() {
                 .is_none()
         );
     }
-    for (x, scene) in [(5., detail), (13., proxy), (5., detail)] {
+    for (x, scene) in [(5., detail), (16., proxy), (5., detail)] {
         move_to(&mut app, x);
         let new = until(&mut app, |app| {
             let key = assert_one(app);
@@ -1428,5 +1428,163 @@ fn authored_cell_without_hlod_defaults_to_detail_only() {
     assert_eq!(
         WorldPartitionCellSource::decode((&value).into(), "cell").unwrap(),
         cell
+    );
+}
+
+fn layered_grid(shared: bool, alias: bool) -> (App, nara_ecs::Entity, AssetId, AssetId) {
+    let [detail, proxy, other] = [1, 2, 3].map(|n| id(n).parse().unwrap());
+    let mut app = partition_app([detail, proxy, other]);
+    let world = app.world_mut().unwrap();
+    let mut cells = vec![WorldPartitionCell {
+        coord: [0; 3],
+        scene: detail,
+        hlod_scene: Some(if alias { detail } else { proxy }),
+        bounds: None,
+        priority: 0,
+    }];
+    if shared {
+        cells.push(WorldPartitionCell {
+            coord: [8, 0, 0],
+            scene: other,
+            ..cells[0]
+        });
+    }
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 10.,
+        load_radius: 1.,
+        unload_radius: 5.,
+        cells,
+        ..Default::default()
+    });
+    let source = world
+        .spawn((
+            StreamingSource3d::default(),
+            Transform::from_xyz(5., 1., 1.),
+        ))
+        .id();
+    (app, source, detail, proxy)
+}
+
+fn move_source_x(app: &mut App, source: nara_ecs::Entity, x: f32) {
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(source)
+        .unwrap()
+        .translation
+        .x = x;
+    app.update_with_delta(Duration::from_millis(20)).unwrap();
+}
+
+#[test]
+fn hlod_cluster_and_self_alias_preserve_the_hysteresis_band() {
+    for alias in [false, true] {
+        let (mut app, source, detail, proxy) = layered_grid(!alias, alias);
+        let first = until(&mut app, |a| chunk_instance(a, detail));
+        for x in [10.99, 11.01, 10.99, 14.99, 15.] {
+            move_source_x(&mut app, source, x);
+            assert_eq!(chunk_instance(&app, detail), Some(first));
+            assert_eq!(
+                app.world()
+                    .resource::<WorldPartitionState>()
+                    .pending_chunks(app.world().resource::<SceneManager>()),
+                0
+            );
+            assert!(chunk_instance(&app, proxy).is_none());
+        }
+        move_source_x(&mut app, source, 15.01);
+        if !alias {
+            until(&mut app, |a| chunk_instance(a, proxy));
+        }
+        for x in [14.99, 15.01, 11.01] {
+            move_source_x(&mut app, source, x);
+            assert!(chunk_instance(&app, detail).is_none());
+        }
+        move_source_x(&mut app, source, 10.99);
+        assert_ne!(until(&mut app, |a| chunk_instance(a, detail)), first);
+    }
+}
+
+#[test]
+fn critical_pressure_releases_detail_without_proxy_admission() {
+    let (mut app, source, detail, proxy) = layered_grid(false, false);
+    until(&mut app, |a| chunk_instance(a, detail));
+    let ledger: nara_asset::MemoryLedgerResource =
+        nara_core::MemoryLedger::new(nara_core::MemoryCeilingProfile::Custom {
+            cpu_linear_cap_bytes: 100,
+            gpu_resident_cap_bytes: 100,
+        })
+        .into();
+    let _charge = ledger.record_unbounded(nara_core::MemoryDomain::CpuSceneStaging, 95);
+    app.world_mut().unwrap().insert_resource(ledger);
+    move_source_x(&mut app, source, 16.);
+    let state = app.world().resource::<WorldPartitionState>();
+    assert!(state.instance(detail).is_none() && state.instance(proxy).is_none());
+    assert_eq!(state.preload_count(), 0);
+}
+
+#[test]
+fn display_handoff_never_runs_two_layers_even_with_a_full_byte_budget() {
+    use nara_app::CoreStage;
+    let (mut app, source, detail, proxy) = layered_grid(false, false);
+    for stage in [
+        CoreStage::PreUpdate,
+        CoreStage::FixedUpdate,
+        CoreStage::Update,
+    ] {
+        app.add_systems(stage, |members: nara_ecs::Query<&SceneMember>| {
+            assert!(members.iter().count() <= 2)
+        })
+        .unwrap();
+    }
+    let mut state = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<WorldPartitionState>();
+    state.set_streaming_limits(None, None, Some(100));
+    state.set_streaming_resources(
+        1,
+        [(detail, 100), (proxy, 10)].map(|(scene, bytes)| {
+            let mut row = WorldPartitionState::resource_account(
+                AssetProductRef::primary(scene),
+                nara_asset::AssetVersion::ZERO,
+            );
+            row.gpu_allocated_page_bytes = bytes;
+            row.owner_partitions
+                .push(nara_scene::RegionId::new(scene, [0; 3]));
+            row
+        }),
+    );
+    for (x, scene) in [(5., detail), (16., proxy), (5., detail)] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while chunk_instance(&app, scene).is_none() {
+            move_source_x(&mut app, source, x);
+            assert!(Instant::now() < deadline);
+        }
+    }
+}
+
+#[test]
+fn volume_pin_on_cluster_proxy_is_visible_in_each_child_snapshot() {
+    let (mut app, source, _, proxy) = layered_grid(true, false);
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Transform>(source).unwrap().translation.x = 40.;
+    world.spawn((
+        StreamingVolume3d {
+            scenes: vec![proxy],
+            ..Default::default()
+        },
+        Transform::from_xyz(40., 1., 1.),
+    ));
+    until(&mut app, |a| chunk_instance(a, proxy));
+    let w = app.world();
+    let snapshot = w
+        .resource::<WorldPartitionState>()
+        .residency_snapshot(w.resource::<SceneManager>())
+        .unwrap();
+    assert_eq!(snapshot.pinned_cells().count(), 2);
+    assert!(
+        snapshot
+            .pinned_cells()
+            .all(|row| row.activation.is_some_and(|k| k.region.scene == proxy))
     );
 }

@@ -141,7 +141,7 @@ impl WorldPartitionState {
             Some((
                 key,
                 manager.ready_region_activation(instance) == Some(key),
-                self.index.proxy_scenes.contains(&region.scene),
+                self.index.proxy_children.contains_key(&region.scene),
             ))
         })
     }
@@ -184,8 +184,10 @@ impl WorldPartitionState {
                 let region = self.index.owner(cell.scene);
                 let proxy = cell.hlod_scene.map(|scene| self.index.owner(scene));
                 let activation = ready.get(&region).or_else(|| ready.get(&proxy?)).copied();
-                let pinned = proxy.is_some_and(|r| manager.is_region_retiring(r))
-                    || manager.is_region_retiring(region)
+                let pinned = proxy.is_some_and(|r| {
+                    manager.is_region_retiring(r)
+                        || self.demand.desired.get(&r).is_some_and(|d| d.pinned)
+                }) || manager.is_region_retiring(region)
                     || self
                         .demand
                         .desired

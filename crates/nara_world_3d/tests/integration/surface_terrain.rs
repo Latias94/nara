@@ -1134,6 +1134,63 @@ mod gpu_native {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn detail_ridge_casts_a_far_shadow_onto_the_vista_ring() {
+        let mut scene = Scene::new(vulkan(), None);
+        sun(&mut scene, 4.);
+        let mut vista =
+            Terrain3d::new(Heightfield3dAsset::flat(65, 65, Vec2::splat(24.), 0.).unwrap());
+        vista.settings.is_vista = true;
+        vista.settings.far_shadow_steps = 64;
+        vista.settings.far_shadow_max_distance = 12.;
+        vista.settings.vista_cutout_rect = Some(nara_render_data_3d::WorldRectXz3d {
+            min_x: -5.,
+            max_x: -1.,
+            min_z: -2.,
+            max_z: 2.,
+        });
+        scene.world.spawn((vista, GlobalTransform::IDENTITY));
+        let mut detail = Terrain3d::new(
+            Heightfield3dAsset::from_fn(33, 33, Vec2::splat(4.), 1., |x, z| {
+                if x.abs() < 0.6 && z.abs() < 1. {
+                    5.
+                } else {
+                    0.
+                }
+            })
+            .unwrap(),
+        );
+        detail.settings.skirt_depth = 0.;
+        let ridge = scene
+            .world
+            .spawn((
+                detail,
+                GlobalTransform::from_transform(Transform::from_xyz(-3., 0., 0.)),
+            ))
+            .id();
+        let shadow = scene.render(1).unwrap().0;
+        scene
+            .world
+            .get_mut::<Terrain3d>(ridge)
+            .unwrap()
+            .settings
+            .cast_shadows = false;
+        let lit = scene.render(2).unwrap().0;
+        for x in [0., 1., 2.] {
+            for z in [0., 0.75, 1.25] {
+                let p = Vec3::new(x, 0., z);
+                let a = scene.pixel(&shadow, p)[1];
+                let b = scene.pixel(&lit, p)[1];
+                if z < 1. {
+                    assert!(a.saturating_add(12) < b, "{p:?}: {a} vs {b}");
+                } else {
+                    assert!(a.abs_diff(b) < 5, "outside ridge at {p:?}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
     fn ridge_beyond_csm_occludes_both_sides_of_the_tile_seam() {
         let mut scene = Scene::new(vulkan(), None);
         sun(&mut scene, 4.);
