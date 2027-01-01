@@ -171,11 +171,29 @@ fn expand_fields(
 }
 
 fn dependency_ident(name: &str, span: Span) -> Result<Ident> {
-    let mut ident = syn::parse_str::<Ident>(name)
-        .or_else(|_| syn::parse_str::<Ident>(&format!("r#{name}")))
-        .map_err(|_| Error::new(span, "invalid UI dependency name"))?;
-    ident.set_span(span);
-    Ok(ident)
+    use syn::{ext::IdentExt, parse::Parser};
+
+    // syn 2 also accepts the Rust 2024 keyword gen as an ordinary identifier.
+    if let Ok(mut ident) = syn::parse_str::<Ident>(name)
+        && name != "gen"
+        && !name.starts_with("r#")
+        && ident == name
+    {
+        ident.set_span(span);
+        return Ok(ident);
+    }
+    if !matches!(name, "self" | "super" | "crate" | "Self" | "_")
+        && !name.starts_with("r#")
+        && Ident::parse_any
+            .parse_str(name)
+            .is_ok_and(|ident| ident == name)
+    {
+        return Ok(Ident::new_raw(name, span));
+    }
+    Err(Error::new(
+        span,
+        format!("invalid UI dependency name {name:?}"),
+    ))
 }
 
 fn binding_path(span: Span) -> Result<Tokens> {

@@ -310,7 +310,7 @@ fn check_collects_multiple_ui_and_shader_errors_and_build_ui_is_structured() {
     .unwrap();
     assert_eq!(
         payload(&run(&build), true)["output"],
-        serde_json::json!(root.join("hud.fretb"))
+        serde_json::json!(crate::canonical_cwd(root).join("hud.fretb"))
     );
 }
 

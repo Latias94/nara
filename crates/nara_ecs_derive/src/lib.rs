@@ -246,11 +246,13 @@ fn crate_ident(name: &str) -> Result<Ident> {
     // syn 2 also accepts the Rust 2024 keyword gen as an ordinary identifier.
     if let Ok(ident) = syn::parse_str::<Ident>(name)
         && name != "gen"
+        && !name.starts_with("r#")
         && ident == name
     {
         return Ok(ident);
     }
     if !matches!(name, "self" | "super" | "crate" | "Self" | "_")
+        && !name.starts_with("r#")
         && Ident::parse_any
             .parse_str(name)
             .is_ok_and(|ident| ident == name)

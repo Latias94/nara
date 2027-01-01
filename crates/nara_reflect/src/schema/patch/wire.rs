@@ -6,7 +6,7 @@ use serde::{
     ser::SerializeStruct,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fmt::{self, Formatter},
     marker::PhantomData,
 };
@@ -136,7 +136,9 @@ impl<'de> Visitor<'de> for PhaseSeed<'_> {
         match phase {
             Phase::Remove => {
                 while let Some(key) = seq.next_element_seed(Operation(remaining, PhantomData))? {
-                    patch.remove.insert(key);
+                    if !patch.remove.insert(key) {
+                        return Err(A::Error::custom("duplicate remove key"));
+                    }
                 }
             }
             Phase::Insert => {
@@ -160,8 +162,10 @@ impl<'de> Visitor<'de> for PhaseSeed<'_> {
         }
         check(*self.2, groups.size_hint())?;
         while let Some(key) = groups.next_key_seed(Operation(self.2, PhantomData))? {
-            let fields = groups.next_value_seed(Fields(self.2))?;
-            self.1.patch.insert(key, fields);
+            let Entry::Vacant(entry) = self.1.patch.entry(key) else {
+                return Err(A::Error::custom("duplicate patch target key"));
+            };
+            entry.insert(groups.next_value_seed(Fields(self.2))?);
         }
         Ok(())
     }
@@ -191,7 +195,10 @@ impl<'de> Visitor<'de> for Fields<'_> {
         };
         result.insert(first, value);
         while let Some(path) = map.next_key_seed(Operation(self.0, PhantomData))? {
-            result.insert(path, map.next_value()?);
+            let Entry::Vacant(entry) = result.entry(path) else {
+                return Err(A::Error::custom("duplicate field path"));
+            };
+            entry.insert(map.next_value()?);
         }
         Ok(result)
     }

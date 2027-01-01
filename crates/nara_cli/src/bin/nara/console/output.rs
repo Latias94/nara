@@ -97,9 +97,23 @@ fn wait_writable(file: &File, cancel: &AtomicBool) -> io::Result<()> {
         events: i16,
         revents: i16,
     }
-    #[cfg(target_vendor = "apple")]
-    type Count = u32;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    type Count = std::ffi::c_uint;
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    )))]
     type Count = std::ffi::c_ulong;
     unsafe extern "C" {
         fn poll(fds: *mut PollFd, count: Count, timeout: i32) -> i32;
@@ -110,12 +124,28 @@ fn wait_writable(file: &File, cancel: &AtomicBool) -> io::Result<()> {
         events: POLLOUT,
         revents: 0,
     };
-    while !cancel.load(Ordering::Acquire) {
+    wait_until_ready(cancel, || {
         // SAFETY: One initialized pollfd with a borrowed, live descriptor.
-        match unsafe { poll(&mut fd, 1, 5) } {
-            -1 => return Err(io::Error::last_os_error()),
-            0 => continue,
-            _ => return Ok(()),
+        let rc = unsafe { poll(&mut fd, 1, 5) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc > 0)
+        }
+    })
+}
+
+#[cfg(unix)]
+fn wait_until_ready(
+    cancel: &AtomicBool,
+    mut poll: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    while !cancel.load(Ordering::Acquire) {
+        match poll() {
+            Ok(true) => return Ok(()),
+            Ok(false) => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
     Err(io::ErrorKind::BrokenPipe.into())
@@ -126,6 +156,21 @@ mod tests {
     use super::*;
     use crate::cli::console::{DrainStatus, WorkflowConsole};
     use std::{cell::Cell, sync::mpsc, time::Duration};
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_poll_rechecks_cancellation_before_retrying() {
+        let cancel = AtomicBool::default();
+        let mut results = [Err(io::ErrorKind::Interrupted.into()), Ok(false), Ok(true)].into_iter();
+        wait_until_ready(&cancel, || results.next().unwrap()).unwrap();
+        assert_eq!(results.len(), 0);
+        let error = wait_until_ready(&cancel, || {
+            assert!(!cancel.swap(true, Ordering::Release));
+            Err(io::ErrorKind::Interrupted.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn timeout_releases_a_writer_even_if_the_pipe_stays_full() {

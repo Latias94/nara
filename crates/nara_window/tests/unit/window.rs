@@ -30,3 +30,33 @@ fn monitor_snapshot_distinguishes_current_and_primary_monitors() {
     assert_eq!(Monitors::default().primary(), None);
     assert!(Monitors::default().as_slice().is_empty());
 }
+
+#[test]
+fn sanitize_scale_factor_rejects_non_positive_subnormal_and_tiny_scales() {
+    for scale in [
+        0.0,
+        -0.0,
+        -1.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+        1e-200,
+        1e-38,
+    ] {
+        assert_eq!(sanitize_scale_factor(scale), 1.0);
+    }
+    assert_eq!(sanitize_scale_factor(0.75), 0.75);
+    assert_eq!(
+        WindowResolution::default()
+            .with_scale_factor(0.75)
+            .scale_factor,
+        0.75
+    );
+    assert!(
+        WindowResolution::default()
+            .with_scale_factor(f64::NAN)
+            .scale_factor
+            .is_nan()
+    );
+}

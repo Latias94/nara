@@ -125,6 +125,52 @@ impl Default for WindowResolution {
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "winit",
+        any(
+            all(target_arch = "wasm32", target_os = "unknown"),
+            target_os = "android",
+            target_os = "ios",
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    )
+))]
+const MIN_SCALE_FACTOR: f64 = 1e-4;
+
+#[cfg(any(
+    test,
+    all(
+        feature = "winit",
+        any(
+            all(target_arch = "wasm32", target_os = "unknown"),
+            target_os = "android",
+            target_os = "ios",
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    )
+))]
+fn sanitize_scale_factor(scale: f64) -> f64 {
+    if scale.is_normal() && scale >= MIN_SCALE_FACTOR {
+        scale
+    } else {
+        1.0
+    }
+}
+
 impl WindowResolution {
     #[must_use]
     pub fn new(physical_width: u32, physical_height: u32) -> Self {

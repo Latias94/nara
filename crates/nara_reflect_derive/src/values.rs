@@ -65,7 +65,12 @@ pub(super) fn expand_value(input: DeriveInput) -> Result<TokenStream2> {
             let span = meta.path.span();
             if meta.path.is_ident("crate") {
                 let literal: LitStr = meta.value()?.parse()?;
-                set_once(&mut crate_path, literal.parse()?, span, "crate")
+                set_once(
+                    &mut crate_path,
+                    literal.parse_with(Path::parse_mod_style)?,
+                    span,
+                    "crate",
+                )
             } else if meta.path.is_ident("bitmask") {
                 set_once(&mut bitmask, Bitmask::parse(meta)?, span, "bitmask")
             } else {

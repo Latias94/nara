@@ -129,7 +129,7 @@ fn explicit_project_overrides_the_environment_on_either_side_of_a_subcommand() {
         assert!(output.status.success(), "{args} {report}");
         assert_eq!(
             std::path::Path::new(report["project"].as_str().unwrap()),
-            tmp.path().join(expected)
+            crate::canonical_cwd(tmp.path()).join(expected)
         );
     }
 }

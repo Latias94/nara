@@ -396,13 +396,13 @@ pub(crate) fn compute_static_aabb_3d(
 fn prefer_contact(a: &StaticShapeContact<Vec3>, b: &StaticShapeContact<Vec3>) -> bool {
     let key = |c: &StaticShapeContact<Vec3>| {
         (
-            c.point.to_array().map(f32::to_bits),
-            c.query_point.to_array().map(f32::to_bits),
-            c.normal.to_array().map(f32::to_bits),
+            c.point.to_array().map(nara_physics::canon_f32_bits),
+            c.query_point.to_array().map(nara_physics::canon_f32_bits),
+            c.normal.to_array().map(nara_physics::canon_f32_bits),
         )
     };
-    a.surface_clearance
-        .total_cmp(&b.surface_clearance)
+    (a.surface_clearance + 0.0)
+        .total_cmp(&(b.surface_clearance + 0.0))
         .then_with(|| key(a).cmp(&key(b)))
         .is_lt()
 }

@@ -19,3 +19,18 @@ mod ui_compile;
 mod workflow_cli;
 
 use probe::install_probe;
+
+/// Matches the physical path `std::env::current_dir()` returns inside a spawned
+/// CLI child process (on Unix `getcwd(3)` resolves symlinks such as macOS
+/// `/var` -> `/private/var`, whereas Windows keeps standard drive paths without
+/// `\\?\`).
+pub(crate) fn canonical_cwd(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_path_buf()
+    }
+}

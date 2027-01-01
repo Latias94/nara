@@ -61,6 +61,8 @@ pub(super) fn simulate(
         && cached.anchor.is_some_and(|previous| {
             previous.parent != anchor.parent
                 || previous.generation != anchor.generation
+                || !frame_shift.is_finite()
+                || !frame_shift.length().is_finite()
                 || frame_shift.length() > threshold
                 || cached.last_targets.len() != work.targets.len()
                 || cached
@@ -125,7 +127,13 @@ pub(super) fn simulate(
     let constant_wind = if let Some(wind) = frame.wind
         && spring.wind_sensitivity > 0.0
     {
-        sample_world_wind(wind, absolute_position, frame.time) * spring.wind_sensitivity
+        let sampled =
+            sample_world_wind(wind, absolute_position, frame.time) * spring.wind_sensitivity;
+        if sampled.is_finite() {
+            sampled
+        } else {
+            Vec3::ZERO
+        }
     } else {
         Vec3::ZERO
     };

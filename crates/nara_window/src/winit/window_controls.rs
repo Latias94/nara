@@ -149,7 +149,8 @@ impl NativeWindowControls {
         }
         let area = area.filter(|_| allowed);
         if self.ime_area != area {
-            self.ime_area = area.filter(|area| valid_ime_area(*area, native.scale_factor()));
+            let scale = crate::sanitize_scale_factor(native.scale_factor());
+            self.ime_area = area.filter(|area| valid_ime_area(*area, scale));
             if let Some(area) = self.ime_area {
                 let [x, y] = area.position;
                 let [width, height] = area.size;
@@ -265,7 +266,7 @@ impl WinitApp {
             controls.properties.sync_size_limits(
                 window,
                 resize_target,
-                native.scale_factor(),
+                crate::sanitize_scale_factor(native.scale_factor()),
                 |change| change.apply(native),
             );
             let native = native.clone();
@@ -783,7 +784,7 @@ fn request_window_size(native: &WinitWindow, size: PhysicalSize<u32>) -> Option<
             .display_handle()
             .is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)))
         {
-            let size = size.to_logical::<u32>(native.scale_factor());
+            let size = size.to_logical::<u32>(crate::sanitize_scale_factor(native.scale_factor()));
             // Wayland's decoration frame requires nonzero logical dimensions.
             if size.width == 0 || size.height == 0 {
                 return Some(native.inner_size());
