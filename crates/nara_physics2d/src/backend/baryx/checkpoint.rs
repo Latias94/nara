@@ -97,6 +97,8 @@ impl BaryxWorld2d {
         }
 
         // All verification checks passed: commit atomically.
+        self.reclaim_standalone_snapshot();
+        self.scratch.static_sync_backup = None;
         *self.storage.world_mut() = staged;
         self.state = cp.state.clone();
         self.state.synchronized = false;

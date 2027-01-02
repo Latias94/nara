@@ -70,7 +70,6 @@ use crate::{
 };
 
 const MIN_BARYX_HALF_EXTENT: f32 = 0.0025;
-const DEFAULT_BARYX_SUBSTEPS: u32 = 4;
 
 // Standalone integrations retain their best-effort edit policy. Networked
 // ticks keep the first error and roll back before consuming ECS commands.
@@ -143,6 +142,14 @@ impl BaryxStorage {
             Self::Networked(h) => h.world_mut(),
         }
     }
+
+    pub(super) fn standalone(&self) -> Option<&World3d> {
+        match self {
+            Self::Standalone(w) => Some(w),
+            #[cfg(feature = "reelback")]
+            Self::Networked(_) => None,
+        }
+    }
 }
 
 /// Continuation state shared by standalone checkpoints and network companions.
@@ -150,13 +157,13 @@ impl BaryxStorage {
 pub(super) struct BaryxWorldState3d {
     gravity: Vec3,
     per_contact_friction: bool,
-    last_step_dt: f32,
     posture_residuals: EntityHashMap<[f64; 3]>,
     pending_pushes: Vec<PendingCharacterPush<Vec3>>,
     areas: BaryxAreaState,
     bodies: EntityHashMap<BaryxBodyEntry>,
     body_entities: HashMap<BodyId, Entity>,
     shape_entities: HashMap<ShapeId, Entity>,
+    sensor_entities: EntityHashSet,
     zero_mask_entities: EntityHashSet,
     compound_bounds: EntityHashMap<ColliderBounds>,
     retired_order: EntityHashMap<EntityOrderKey>,
@@ -213,6 +220,8 @@ pub(super) struct BaryxStepScratch3d {
     bodies_written_back_last_tick: usize,
     #[cfg(test)]
     body_rows_scanned_last_tick: usize,
+    #[cfg(test)]
+    character_micro_worlds_built: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct BaryxWorld3d {
@@ -407,6 +416,20 @@ impl BaryxWorld3d {
     #[cfg(test)]
     pub(crate) fn body_rows_scanned_last_tick(&self) -> usize {
         self.scratch.body_rows_scanned_last_tick
+    }
+
+    #[cfg(test)]
+    pub(crate) fn character_micro_worlds_built(&self) -> usize {
+        self.scratch
+            .character_micro_worlds_built
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_character_micro_worlds_built(&self) {
+        self.scratch
+            .character_micro_worlds_built
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn retain_posture_residuals(&mut self, mut keep: impl FnMut(Entity) -> bool) {

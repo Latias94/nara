@@ -11,6 +11,58 @@ pub(super) struct BaryxJointEntry {
     pub(super) endpoint_mass_versions: (u64, u64),
 }
 
+fn joint_has_axis(kind: JointKind3d) -> bool {
+    matches!(
+        kind,
+        JointKind3d::Revolute { .. } | JointKind3d::Prismatic { .. } | JointKind3d::Spherical
+    )
+}
+
+fn validate_motor_and_cone(
+    spec: Joint3d,
+    motor: Option<JointMotor3d>,
+) -> Result<(), PhysicsError3d> {
+    if let Some(m) = motor
+        && (!joint_has_axis(spec.kind)
+            || !m.target_pos.is_finite()
+            || !m.target_vel.is_finite()
+            || ![m.stiffness, m.damping, m.max_force]
+                .into_iter()
+                .all(nonnegative_finite))
+    {
+        return Err(PhysicsError3d::InvalidJoint);
+    }
+    if let Some(angle) = spec.cone_limit
+        && (spec.kind != JointKind3d::Spherical || !(0.0..=PI).contains(&angle))
+    {
+        return Err(PhysicsError3d::InvalidJoint);
+    }
+    Ok(())
+}
+
+fn validate_axis_limits(limits: Option<[f32; 2]>) -> Result<Option<(f32, f32)>, PhysicsError3d> {
+    match limits {
+        Some([min, max]) => {
+            if !min.is_finite() || !max.is_finite() || min > max {
+                return Err(PhysicsError3d::InvalidJoint);
+            }
+            Ok(Some((min, max)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn swing_twist_motor(m: JointMotor3d) -> AngularMotor3d {
+    let target_q = to_bx_quat(Quat::from_rotation_x(m.target_pos));
+    let twist_spring = AngularMotorSpring3d::stiffness_damping(m.stiffness, m.damping, m.max_force);
+    AngularMotor3d::position_and_velocity(
+        target_q,
+        BxVec3::new(m.target_vel, 0.0, 0.0),
+        AngularMotorSpring3d::OFF,
+        twist_spring,
+    )
+}
+
 impl BaryxWorld3d {
     fn compute_spring_softness(&self, spec: Joint3d, stiffness: f32, damping: f32) -> (f32, f32) {
         let inv_mass = |entity: Entity| -> f32 {
@@ -188,125 +240,38 @@ impl BaryxWorld3d {
                 }
                 if self.network.require_key(owner).is_err() {
                     self.failure.get_or_insert(PhysicsError3d::NetworkIdentity);
-                    return;
+                    break;
                 }
             }
             let motor = motor.copied();
-            let current_endpoints = self
-                .state
-                .bodies
-                .get(&joint.first)
-                .zip(self.state.bodies.get(&joint.second))
-                .map(|(a, b)| ((a.body_id, b.body_id), (a.mass_version, b.mass_version)));
-            let mut angle = self
-                .state
-                .joints
-                .get(&owner)
-                .map_or(0., |j| j.revolute_angle);
-            let mut update_spring: Option<(JointId, f32, f32, (u64, u64))> = None;
-            let mut update_drive: Option<(JointId, JointDrive3d)> = None;
-            let needs_recreate = if let (Some(entry), Some((endpoint_bodies, mass_versions))) =
-                (self.state.joints.get(&owner), current_endpoints)
-            {
-                if (Joint3d {
-                    contacts_enabled: joint.contacts_enabled,
-                    ..entry.spec
-                }) == joint
-                    && entry.motor == motor
-                    && entry.endpoint_bodies == endpoint_bodies
-                {
-                    if let JointKind3d::Spring {
-                        stiffness, damping, ..
-                    } = joint.kind
-                        && entry.endpoint_mass_versions != mass_versions
-                    {
-                        let (hertz, zeta) = self.compute_spring_softness(joint, stiffness, damping);
-                        update_spring = Some((entry.joint_id, hertz, zeta, mass_versions));
+            match self.update_joint(owner, joint, motor, order) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    if let Some(old) = self.state.joints.remove(&owner) {
+                        checked_native!(self, self.storage.world_mut().destroy_joint(old.joint_id));
                     }
-                    if let Some(m) = motor
-                        && matches!(
-                            joint.kind,
-                            JointKind3d::Revolute { .. } | JointKind3d::Prismatic { .. }
-                        )
-                        && let Some(desc) = self.storage.world().joint_desc(entry.joint_id).copied()
-                    {
-                        let Ok(drive) = self.compute_axis_motor_drive(
-                            joint,
-                            desc.body_a,
-                            desc.body_b,
-                            desc.frame.local_anchor_a,
-                            desc.frame.local_rot_a,
-                            desc.frame.local_anchor_b,
-                            desc.frame.local_rot_b,
-                            m,
-                            &mut angle,
-                        ) else {
-                            let id = entry.joint_id;
-                            self.state.joints.remove(&owner);
-                            checked_native!(self, self.storage.world_mut().destroy_joint(id));
-                            self.state
-                                .joint_errors
-                                .insert(owner, PhysicsError3d::InvalidJoint);
-                            continue;
-                        };
-                        let current_drive = match desc.kind {
-                            BxJointKind3d::Revolute(_, d) | BxJointKind3d::Prismatic(_, d) => d,
-                            _ => None,
-                        };
-                        if current_drive != Some(drive) {
-                            update_drive = Some((entry.joint_id, drive));
-                        }
-                    }
-                    false
-                } else {
-                    true
+                    self.state.joint_errors.insert(owner, error);
+                    continue;
                 }
-            } else {
-                true
-            };
-            if !needs_recreate {
-                if let Some(entry) = self.state.joints.get_mut(&owner) {
-                    entry.revolute_angle = angle;
-                    entry.order = order;
-                    if entry.spec.contacts_enabled != joint.contacts_enabled {
-                        let result = self
-                            .storage
-                            .world_mut()
-                            .set_joint_collide_connected(entry.joint_id, joint.contacts_enabled);
-                        if result.is_ok() {
-                            entry.spec.contacts_enabled = joint.contacts_enabled;
-                        } else {
-                            self.state
-                                .joint_errors
-                                .insert(owner, PhysicsError3d::InvalidJoint);
-                        }
-                        checked_native!(self, result);
-                    }
-                }
-                if let Some((jid, hertz, zeta, versions)) = update_spring {
-                    checked_native!(
-                        self,
-                        self.storage
-                            .world_mut()
-                            .set_joint_softness(jid, hertz, zeta)
-                    );
-                    if let Some(entry) = self.state.joints.get_mut(&owner) {
-                        entry.endpoint_mass_versions = versions;
-                    }
-                }
-                if let Some((jid, drive)) = update_drive {
-                    checked_native!(
-                        self,
-                        self.storage.world_mut().set_joint_drive(jid, Some(drive))
-                    );
-                }
-                continue;
             }
+            let mut angle = 0.0;
             if let Some(old) = self.state.joints.remove(&owner) {
-                if old.spec != joint
-                    || current_endpoints.is_none_or(|(ids, _)| ids != old.endpoint_bodies)
-                {
-                    angle = 0.;
+                let same_frame_and_endpoints = old.spec.first == joint.first
+                    && old.spec.second == joint.second
+                    && old.spec.first_frame == joint.first_frame
+                    && old.spec.second_frame == joint.second_frame
+                    && old.spec.local_axis == joint.local_axis
+                    && std::mem::discriminant(&old.spec.kind)
+                        == std::mem::discriminant(&joint.kind)
+                    && self
+                        .state
+                        .bodies
+                        .get(&joint.first)
+                        .zip(self.state.bodies.get(&joint.second))
+                        .is_some_and(|(a, b)| (a.body_id, b.body_id) == old.endpoint_bodies);
+                if same_frame_and_endpoints {
+                    angle = old.revolute_angle;
                 }
                 checked_native!(self, self.storage.world_mut().destroy_joint(old.joint_id));
             }
@@ -321,6 +286,210 @@ impl BaryxWorld3d {
         }
         self.scratch.ordered_joints = ordered;
         self.state.index_disabled_contacts();
+    }
+
+    // Preserve native JointId and PGS/TGS warm-start impulses when only motor, limits,
+    // spring softness/rest-length, or collide-connected settings change.
+    fn update_joint(
+        &mut self,
+        owner: Entity,
+        joint: Joint3d,
+        motor: Option<JointMotor3d>,
+        order: EntityOrderKey,
+    ) -> Result<bool, PhysicsError3d> {
+        let Some(entry) = self.state.joints.get(&owner) else {
+            return Ok(false);
+        };
+        let Some((endpoint_bodies, mass_versions)) = self
+            .state
+            .bodies
+            .get(&joint.first)
+            .zip(self.state.bodies.get(&joint.second))
+            .map(|(a, b)| ((a.body_id, b.body_id), (a.mass_version, b.mass_version)))
+        else {
+            return Ok(false);
+        };
+        let old = entry.spec;
+        let same_topology = old.first == joint.first
+            && old.second == joint.second
+            && old.first_frame == joint.first_frame
+            && old.second_frame == joint.second_frame
+            && old.local_axis == joint.local_axis
+            && std::mem::discriminant(&old.kind) == std::mem::discriminant(&joint.kind)
+            && entry.endpoint_bodies == endpoint_bodies;
+        if !same_topology {
+            return Ok(false);
+        }
+        if joint.kind == JointKind3d::Spherical {
+            let was_swing_twist = old.cone_limit.is_some() || entry.motor.is_some();
+            let wants_swing_twist = joint.cone_limit.is_some() || motor.is_some();
+            if was_swing_twist != wants_swing_twist {
+                return Ok(false);
+            }
+        }
+        let id = entry.joint_id;
+        let Some(desc) = self.storage.world().joint_desc(id).copied() else {
+            return Ok(false);
+        };
+        let old_motor = entry.motor;
+        let old_mass_versions = entry.endpoint_mass_versions;
+        let mut angle = entry.revolute_angle;
+
+        // Validate all edited parameters before mutating native state.
+        validate_motor_and_cone(joint, motor)?;
+        enum InPlaceKindUpdate {
+            None,
+            Axis {
+                limits: Option<Option<(f32, f32)>>,
+                drive: Option<Option<JointDrive3d>>,
+            },
+            Spring {
+                rest_length: Option<f32>,
+                softness: Option<(f32, f32)>,
+            },
+            SwingTwist {
+                cone: Option<f32>,
+                motor: Option<Option<AngularMotor3d>>,
+            },
+        }
+        let kind_update = match joint.kind {
+            JointKind3d::Fixed => InPlaceKindUpdate::None,
+            JointKind3d::Spherical => {
+                if joint.cone_limit.is_some() || motor.is_some() {
+                    if !matches!(desc.kind, BxJointKind3d::SwingTwist(_)) {
+                        return Ok(false);
+                    }
+                    let cone = (old.cone_limit != joint.cone_limit)
+                        .then(|| joint.cone_limit.unwrap_or(PI));
+                    let st_motor = (old_motor != motor).then(|| motor.map(swing_twist_motor));
+                    InPlaceKindUpdate::SwingTwist {
+                        cone,
+                        motor: st_motor,
+                    }
+                } else {
+                    InPlaceKindUpdate::None
+                }
+            }
+            JointKind3d::Revolute { limits } | JointKind3d::Prismatic { limits } => {
+                let (current_lim, current_drive) = match desc.kind {
+                    BxJointKind3d::Revolute(l, d) | BxJointKind3d::Prismatic(l, d) => (l, d),
+                    _ => return Ok(false),
+                };
+                let desired_lim = validate_axis_limits(limits)?;
+                let desired_drive = motor
+                    .map(|m| {
+                        self.compute_axis_motor_drive(
+                            joint,
+                            desc.body_a,
+                            desc.body_b,
+                            desc.frame.local_anchor_a,
+                            desc.frame.local_rot_a,
+                            desc.frame.local_anchor_b,
+                            desc.frame.local_rot_b,
+                            m,
+                            &mut angle,
+                        )
+                    })
+                    .transpose()?;
+                InPlaceKindUpdate::Axis {
+                    limits: (current_lim != desired_lim).then_some(desired_lim),
+                    drive: (current_drive != desired_drive).then_some(desired_drive),
+                }
+            }
+            JointKind3d::Spring {
+                rest_length,
+                stiffness,
+                damping,
+            } => {
+                if !positive_finite(rest_length)
+                    || !positive_finite(stiffness)
+                    || !nonnegative_finite(damping)
+                {
+                    return Err(PhysicsError3d::InvalidJoint);
+                }
+                let BxJointKind3d::Distance(cur_min, cur_max) = desc.kind else {
+                    return Ok(false);
+                };
+                let update_rest =
+                    (cur_min != rest_length || cur_max != rest_length).then_some(rest_length);
+                let softness = if old.kind != joint.kind || old_mass_versions != mass_versions {
+                    let (hertz, zeta) = self.compute_spring_softness(joint, stiffness, damping);
+                    ((desc.hertz, desc.zeta) != (hertz, zeta)).then_some((hertz, zeta))
+                } else {
+                    None
+                };
+                InPlaceKindUpdate::Spring {
+                    rest_length: update_rest,
+                    softness,
+                }
+            }
+        };
+
+        if old.contacts_enabled != joint.contacts_enabled {
+            self.storage
+                .world_mut()
+                .set_joint_collide_connected(id, joint.contacts_enabled)
+                .map_err(|_| PhysicsError3d::InvalidJoint)?;
+        }
+        match kind_update {
+            InPlaceKindUpdate::None => {}
+            InPlaceKindUpdate::Axis { limits, drive } => {
+                if let Some(lim) = limits {
+                    self.storage
+                        .world_mut()
+                        .set_joint_limits(id, lim)
+                        .map_err(|_| PhysicsError3d::InvalidJoint)?;
+                }
+                if let Some(drive) = drive {
+                    self.storage
+                        .world_mut()
+                        .set_joint_drive(id, drive)
+                        .map_err(|_| PhysicsError3d::InvalidJoint)?;
+                }
+            }
+            InPlaceKindUpdate::Spring {
+                rest_length,
+                softness,
+            } => {
+                if let Some(rest) = rest_length {
+                    self.storage
+                        .world_mut()
+                        .set_joint_limits(id, Some((rest, rest)))
+                        .map_err(|_| PhysicsError3d::InvalidJoint)?;
+                }
+                if let Some((hertz, zeta)) = softness {
+                    self.storage
+                        .world_mut()
+                        .set_joint_softness(id, hertz, zeta)
+                        .map_err(|_| PhysicsError3d::InvalidJoint)?;
+                }
+            }
+            InPlaceKindUpdate::SwingTwist { cone, motor } => {
+                if let Some(cone) = cone {
+                    self.storage
+                        .world_mut()
+                        .set_joint_swing_twist_limits(id, cone, cone, -PI, PI)
+                        .map_err(|_| PhysicsError3d::InvalidJoint)?;
+                }
+                if let Some(st_motor) = motor {
+                    self.storage
+                        .world_mut()
+                        .set_joint_swing_twist_motor(id, st_motor)
+                        .map_err(|_| PhysicsError3d::InvalidJoint)?;
+                }
+            }
+        }
+        let entry = self
+            .state
+            .joints
+            .get_mut(&owner)
+            .ok_or(PhysicsError3d::InvalidJoint)?;
+        entry.spec = joint;
+        entry.motor = motor;
+        entry.order = order;
+        entry.revolute_angle = angle;
+        entry.endpoint_mass_versions = mass_versions;
+        Ok(true)
     }
 
     fn insert_joint(
@@ -348,10 +517,7 @@ impl BaryxWorld3d {
 
         let local_axis = unit_vector(spec.local_axis).ok_or(PhysicsError3d::InvalidJoint)?;
         let alignment = Quat::from_rotation_arc(Vec3::X, local_axis);
-        let has_axis = matches!(
-            spec.kind,
-            JointKind3d::Revolute { .. } | JointKind3d::Prismatic { .. } | JointKind3d::Spherical
-        );
+        let has_axis = joint_has_axis(spec.kind);
         let align_frame = |pose: PhysicsPose3d| -> Result<(BxVec3, BxQuat), PhysicsError3d> {
             let tf = to_bx_tf3(pose).map_err(|_| PhysicsError3d::InvalidJoint)?;
             let rot = if has_axis {
@@ -364,21 +530,7 @@ impl BaryxWorld3d {
         let (anchor_a, rot_a) = align_frame(spec.first_frame)?;
         let (anchor_b, rot_b) = align_frame(spec.second_frame)?;
 
-        if let Some(m) = motor
-            && (!has_axis
-                || !m.target_pos.is_finite()
-                || !m.target_vel.is_finite()
-                || ![m.stiffness, m.damping, m.max_force]
-                    .into_iter()
-                    .all(nonnegative_finite))
-        {
-            return Err(PhysicsError3d::InvalidJoint);
-        }
-        if let Some(angle) = spec.cone_limit
-            && (spec.kind != JointKind3d::Spherical || !(0.0..=PI).contains(&angle))
-        {
-            return Err(PhysicsError3d::InvalidJoint);
-        }
+        validate_motor_and_cone(spec, motor)?;
 
         let mut hertz = 0.0;
         let mut damping_ratio = 1.0;
@@ -390,18 +542,7 @@ impl BaryxWorld3d {
                     let cone = spec.cone_limit.unwrap_or(PI);
                     let mut st = SwingTwistJoint3d::new(cone, cone, -PI, PI);
                     if let Some(m) = motor {
-                        let target_q = to_bx_quat(Quat::from_rotation_x(m.target_pos));
-                        let twist_spring = AngularMotorSpring3d::stiffness_damping(
-                            m.stiffness,
-                            m.damping,
-                            m.max_force,
-                        );
-                        st = st.with_motor(AngularMotor3d::position_and_velocity(
-                            target_q,
-                            BxVec3::new(m.target_vel, 0.0, 0.0),
-                            AngularMotorSpring3d::OFF,
-                            twist_spring,
-                        ));
+                        st = st.with_motor(swing_twist_motor(m));
                     }
                     BxJointKind3d::SwingTwist(st)
                 } else {
@@ -409,15 +550,7 @@ impl BaryxWorld3d {
                 }
             }
             JointKind3d::Revolute { limits } => {
-                let lim = match limits {
-                    Some([min, max]) => {
-                        if !min.is_finite() || !max.is_finite() || min > max {
-                            return Err(PhysicsError3d::InvalidJoint);
-                        }
-                        Some((min, max))
-                    }
-                    None => None,
-                };
+                let lim = validate_axis_limits(limits)?;
                 let drive = motor
                     .map(|m| {
                         self.compute_axis_motor_drive(
@@ -428,15 +561,7 @@ impl BaryxWorld3d {
                 BxJointKind3d::Revolute(lim, drive)
             }
             JointKind3d::Prismatic { limits } => {
-                let lim = match limits {
-                    Some([min, max]) => {
-                        if !min.is_finite() || !max.is_finite() || min > max {
-                            return Err(PhysicsError3d::InvalidJoint);
-                        }
-                        Some((min, max))
-                    }
-                    None => None,
-                };
+                let lim = validate_axis_limits(limits)?;
                 let drive = motor
                     .map(|m| {
                         self.compute_axis_motor_drive(
@@ -612,4 +737,170 @@ fn invalid_recomputed_drive_retires_the_native_joint_and_allows_recovery() {
         .unwrap()
         .resource_mut::<crate::PhysicsWorld3d>();
     assert!(baryx_mut(&mut physics).contains_joint(owner));
+}
+
+#[test]
+fn in_place_joint_edits_preserve_native_id_and_topology_edits_recreate() {
+    use super::unit_tests::{STEP, baryx_app, baryx_ref};
+    use nara_scene::spatial::Transform;
+
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    let a = world.spawn((RigidBody3d::Static, Transform::IDENTITY)).id();
+    let b = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(0., 2., 0.),
+        ))
+        .id();
+    let c = world
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(0., 4., 0.),
+        ))
+        .id();
+
+    let rev = world
+        .spawn(Joint3d::new(a, b, JointKind3d::Revolute { limits: None }))
+        .id();
+    let pris = world
+        .spawn(Joint3d::new(a, b, JointKind3d::Prismatic { limits: None }))
+        .id();
+    let st = world
+        .spawn(Joint3d::new(a, b, JointKind3d::Spherical).with_cone_limit(0.9))
+        .id();
+    let spring = world
+        .spawn(Joint3d::new(
+            a,
+            b,
+            JointKind3d::Spring {
+                rest_length: 2.0,
+                stiffness: 20.0,
+                damping: 2.0,
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+
+    let ids = |app: &nara_app::App| {
+        let bx = baryx_ref(app.world().resource());
+        (
+            bx.state.joints[&rev].joint_id,
+            bx.state.joints[&pris].joint_id,
+            bx.state.joints[&st].joint_id,
+            bx.state.joints[&spring].joint_id,
+        )
+    };
+    let (rev_id, pris_id, st_id, spring_id) = ids(&app);
+
+    // 1. Add motors, limits, softness, and collide_connected updates in place.
+    let motor_a = JointMotor3d {
+        target_pos: 0.4,
+        target_vel: 1.5,
+        stiffness: 12.0,
+        damping: 2.0,
+        max_force: 25.0,
+    };
+    {
+        let w = app.world_mut().unwrap();
+        let mut r = w.get_mut::<Joint3d>(rev).unwrap();
+        r.kind = JointKind3d::Revolute {
+            limits: Some([-0.5, 0.5]),
+        };
+        r.contacts_enabled = true;
+        w.entity_mut(rev).insert(motor_a);
+
+        let mut p = w.get_mut::<Joint3d>(pris).unwrap();
+        p.kind = JointKind3d::Prismatic {
+            limits: Some([-0.25, 0.75]),
+        };
+        p.contacts_enabled = true;
+        w.entity_mut(pris).insert(motor_a);
+
+        let mut s = w.get_mut::<Joint3d>(st).unwrap();
+        s.cone_limit = Some(0.45);
+        s.contacts_enabled = true;
+        w.entity_mut(st).insert(motor_a);
+
+        let mut sp = w.get_mut::<Joint3d>(spring).unwrap();
+        sp.kind = JointKind3d::Spring {
+            rest_length: 1.5,
+            stiffness: 60.0,
+            damping: 4.5,
+        };
+        sp.contacts_enabled = true;
+    }
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(ids(&app), (rev_id, pris_id, st_id, spring_id));
+    {
+        let bx = baryx_ref(app.world().resource());
+        let w = bx.storage.world();
+        let rd = w.joint_desc(rev_id).unwrap();
+        assert!(rd.collide_connected);
+        assert!(matches!(
+            rd.kind,
+            BxJointKind3d::Revolute(Some((-0.5, 0.5)), Some(_))
+        ));
+        let pd = w.joint_desc(pris_id).unwrap();
+        assert!(pd.collide_connected);
+        assert!(matches!(
+            pd.kind,
+            BxJointKind3d::Prismatic(Some((-0.25, 0.75)), Some(_))
+        ));
+        let std = w.joint_desc(st_id).unwrap();
+        assert!(std.collide_connected);
+        assert!(matches!(
+            std.kind,
+            BxJointKind3d::SwingTwist(sw) if (sw.normal_half_cone_angle - 0.45).abs() < 1e-6 && sw.motor.is_some()
+        ));
+        let spd = w.joint_desc(spring_id).unwrap();
+        assert!(spd.collide_connected);
+        assert!(matches!(spd.kind, BxJointKind3d::Distance(1.5, 1.5)));
+        assert!(spd.hertz > 0.0);
+    }
+
+    // 2. Edit motors, remove motors, and clear limits in place — JointIds stay identical.
+    {
+        let w = app.world_mut().unwrap();
+        w.entity_mut(rev).remove::<JointMotor3d>();
+        w.get_mut::<Joint3d>(rev).unwrap().kind = JointKind3d::Revolute { limits: None };
+        w.entity_mut(pris).remove::<JointMotor3d>();
+        w.entity_mut(st).remove::<JointMotor3d>();
+        w.get_mut::<Joint3d>(st).unwrap().cone_limit = Some(0.7);
+    }
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(ids(&app), (rev_id, pris_id, st_id, spring_id));
+    {
+        let bx = baryx_ref(app.world().resource());
+        let w = bx.storage.world();
+        assert!(matches!(
+            w.joint_desc(rev_id).unwrap().kind,
+            BxJointKind3d::Revolute(None, None)
+        ));
+        assert!(matches!(
+            w.joint_desc(pris_id).unwrap().kind,
+            BxJointKind3d::Prismatic(Some((-0.25, 0.75)), None)
+        ));
+        assert!(matches!(
+            w.joint_desc(st_id).unwrap().kind,
+            BxJointKind3d::SwingTwist(sw) if (sw.normal_half_cone_angle - 0.7).abs() < 1e-6 && sw.motor.is_none()
+        ));
+    }
+
+    // 3. Topology/anchor/axis/endpoint edits recreate cleanly with fresh JointIds.
+    {
+        let w = app.world_mut().unwrap();
+        w.get_mut::<Joint3d>(rev).unwrap().first_frame.translation = Vec3::new(0.25, 0.0, 0.0);
+        w.get_mut::<Joint3d>(pris).unwrap().local_axis = Vec3::Y;
+        w.get_mut::<Joint3d>(st).unwrap().second = c;
+        w.get_mut::<Joint3d>(spring).unwrap().kind = JointKind3d::Fixed;
+    }
+    app.step_fixed(STEP).unwrap();
+    let (rev_id2, pris_id2, st_id2, spring_id2) = ids(&app);
+    assert_ne!(rev_id2, rev_id);
+    assert_ne!(pris_id2, pris_id);
+    assert_ne!(st_id2, st_id);
+    assert_ne!(spring_id2, spring_id);
 }

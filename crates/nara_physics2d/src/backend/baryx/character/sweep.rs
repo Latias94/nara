@@ -24,6 +24,7 @@ impl BaryxSweepResult2d {
 }
 
 impl BaryxWorld2d {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn cast_solid_2d(
         &self,
         ctx: CharacterSweepCtx2d<'_>,
@@ -32,6 +33,7 @@ impl BaryxWorld2d {
         distance: f32,
         margin: f32,
         ground_only: bool,
+        scratch: &mut CastScratch2d,
     ) -> Result<Option<BaryxGroundHit2d>, PhysicsError2d> {
         if distance <= 0.0 {
             return Ok(None);
@@ -55,9 +57,11 @@ impl BaryxWorld2d {
             up,
             ..
         } = ctx;
-        let mut contacts = Vec::new();
-        let mut accepted: Vec<WorldShapeCastHit2d<BxVec2>> = Vec::new();
-        let mut excluded_shapes: Vec<ShapeId> = Vec::new();
+        let CastScratch2d {
+            contacts,
+            accepted,
+            excluded_shapes,
+        } = scratch;
         let rank = |h: &WorldShapeCastHit2d<BxVec2>| {
             self.shape_hit_rank(
                 self.state.body_entities[&h.body],
@@ -112,13 +116,7 @@ impl BaryxWorld2d {
                                 refinement_error = self
                                     .storage
                                     .world()
-                                    .collide_shape(
-                                        &base_part,
-                                        tf,
-                                        margin + 2.0e-3,
-                                        qf,
-                                        &mut contacts,
-                                    )
+                                    .collide_shape(&base_part, tf, margin + 2.0e-3, qf, contacts)
                                     .is_err();
                             }
                             if let Some(c) = contacts.iter().find(|c| c.shape == h.shape) {
@@ -186,7 +184,7 @@ impl BaryxWorld2d {
                     let (base_part, _) = castable_shape_2d(part);
                     self.storage
                         .world()
-                        .collide_shape(&base_part, hit_tf, margin + 2.0e-3, qf, &mut contacts)
+                        .collide_shape(&base_part, hit_tf, margin + 2.0e-3, qf, contacts)
                         .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
                     if let Some(c) = contacts.iter().find(|c| c.shape == h.shape) {
                         let refined = from_bx_vec2(c.contact_normal).normalize_or_zero();
@@ -288,9 +286,10 @@ impl BaryxWorld2d {
         tf: Transform2,
         distance: f32,
         margin: f32,
+        scratch: &mut CastScratch2d,
     ) -> Result<Option<BaryxGroundHit2d>, PhysicsError2d> {
         let up = ctx.up;
-        let solid = self.cast_solid_2d(ctx, tf, -up, distance, margin, true)?;
+        let solid = self.cast_solid_2d(ctx, tf, -up, distance, margin, true, scratch)?;
         let one_way = self.cast_one_way_2d(ctx, tf, -up, distance, margin, true)?;
         Ok(self.nearer_ground(up, solid, one_way))
     }
@@ -376,6 +375,7 @@ impl BaryxWorld2d {
             pushes,
             pushed_bodies,
             path,
+            cast,
         } = acc;
         let margin = config.margin;
         let length_unit = 1.0;
@@ -447,7 +447,8 @@ impl BaryxWorld2d {
                 p: pose.p + to_bx_vec2(translation),
                 q: pose.q,
             };
-            let Some(hit) = self.cast_solid_2d(ctx, current_tf, dir, dist, margin, false)? else {
+            let Some(hit) = self.cast_solid_2d(ctx, current_tf, dir, dist, margin, false, cast)?
+            else {
                 translation += remaining;
                 break;
             };
@@ -507,6 +508,7 @@ impl BaryxWorld2d {
                     hit_tf,
                     (&mut translation, &mut remaining),
                     path,
+                    cast,
                 )?
             {
                 previous = translation;
@@ -577,6 +579,7 @@ impl BaryxWorld2d {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_autostep_2d(
         &self,
         ctx: CharacterSweepCtx2d<'_>,
@@ -585,6 +588,7 @@ impl BaryxWorld2d {
         character_tf: Transform2,
         (translation, remaining): (&mut Vec2, &mut Vec2),
         path: &mut SweepPath,
+        scratch: &mut CastScratch2d,
     ) -> Result<bool, PhysicsError2d> {
         let CharacterSweepCtx2d { config, up, .. } = ctx;
         let margin = config.margin;
@@ -597,13 +601,13 @@ impl BaryxWorld2d {
         let Some(horiz_dir) = (*remaining - up * remaining.dot(up)).try_normalize() else {
             return Ok(false);
         };
-        let cast_obs =
+        let mut cast_obs =
             |tf: Transform2, dir: Vec2, dist: f32| -> Result<Option<(f32, Vec2)>, PhysicsError2d> {
                 let probe = CharacterSweepCtx2d {
                     exclude_dynamic: exclude_dyn,
                     ..ctx
                 };
-                let solid = self.cast_solid_2d(probe, tf, dir, dist, margin, false)?;
+                let solid = self.cast_solid_2d(probe, tf, dir, dist, margin, false, scratch)?;
                 let one_way = self.cast_one_way_2d(probe, tf, dir, dist, margin, false)?;
                 Ok(self
                     .nearer_ground(up, solid, one_way)

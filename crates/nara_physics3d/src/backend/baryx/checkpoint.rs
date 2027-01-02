@@ -173,7 +173,6 @@ impl BaryxWorld3d {
         out.floats(self.state.gravity.to_array());
         out.flag(self.state.per_contact_friction);
         out.flag(self.state.initialized);
-        out.f32(self.state.last_step_dt);
 
         nara_physics::encode_pending_pushes(&self.state.pending_pushes, out, |v| v.to_array());
         nara_physics::encode_contact_transitions(&self.state.pending_rebase_contacts, out, |v| {
@@ -278,6 +277,7 @@ impl BaryxWorld3d {
                     entry.applied_gravity_scale,
                     entry.damping.0,
                     entry.damping.1,
+                    entry.damping_dt,
                     entry.applied_damping.0,
                     entry.applied_damping.1,
                     entry.cached_mass,

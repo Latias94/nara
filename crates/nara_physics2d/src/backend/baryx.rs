@@ -210,6 +210,9 @@ pub(super) struct BaryxStepScratch2d {
     consumed: Vec<(Entity, bool, crate::dynamics::ConsumedImpulses)>,
     area_events: Vec<PhysicsAreaEvent2d>,
     ordered: Vec<Entity>,
+    dirty_changes: Vec<(bool, Entity)>,
+    retired_joints: Vec<Entity>,
+    ordered_joints: Vec<Entity>,
     rollback_snapshot: World2dSnapshot,
     static_sync_backup: Option<BaryxWorldState2d>,
 }
@@ -230,6 +233,8 @@ pub(crate) struct BaryxWorld2d {
     pub(crate) written_back_last_tick: usize,
     #[cfg(test)]
     pub(crate) synced_last_tick: usize,
+    #[cfg(test)]
+    pub(crate) standalone_backups_captured: usize,
     pub(super) state: BaryxWorldState2d,
     scratch: BaryxStepScratch2d,
 }
@@ -239,26 +244,39 @@ impl BaryxWorld2d {
         self.storage.standalone().is_some()
     }
 
-    fn capture_standalone_backup(&mut self) -> Option<BaryxWorldState2d> {
-        self.scratch.static_sync_backup = None;
-        if let Some(w) = self.storage.standalone() {
-            let mut snapshot = std::mem::take(&mut self.scratch.rollback_snapshot);
-            let ok = w.capture_snapshot_read_only(&mut snapshot).is_ok();
-            self.scratch.rollback_snapshot = snapshot;
-            ok.then(|| self.state.clone())
-        } else {
-            None
+    fn reclaim_standalone_snapshot(&mut self) {
+        if let Some(w) = self.storage.standalone_mut() {
+            w.reclaim_snapshot(&mut self.scratch.rollback_snapshot);
         }
     }
 
-    fn restore_standalone_backup(&mut self, saved: Option<BaryxWorldState2d>, failed: bool) {
-        if failed
-            && let Some(saved_state) = saved
+    fn capture_standalone_backup(&mut self) -> Option<BaryxWorldState2d> {
+        self.scratch.static_sync_backup = None;
+        if let Some(w) = self.storage.standalone_mut() {
+            let mut snapshot = std::mem::take(&mut self.scratch.rollback_snapshot);
+            w.reclaim_snapshot(&mut snapshot);
+            let ok = w.capture_snapshot_read_only(&mut snapshot).is_ok();
+            self.scratch.rollback_snapshot = snapshot;
+            if ok {
+                #[cfg(test)]
+                {
+                    self.standalone_backups_captured += 1;
+                }
+                return Some(self.state.clone());
+            }
+        }
+        None
+    }
+
+    fn finish_standalone_backup(&mut self, saved: Option<BaryxWorldState2d>, failed: bool) {
+        if let Some(saved_state) = saved
             && let Some(w) = self.storage.standalone_mut()
-            && w.restore_snapshot(&self.scratch.rollback_snapshot).is_ok()
         {
-            let _ = w.sync_queries();
-            self.state = saved_state;
+            if failed && w.restore_snapshot(&self.scratch.rollback_snapshot).is_ok() {
+                let _ = w.sync_queries();
+                self.state = saved_state;
+            }
+            w.reclaim_snapshot(&mut self.scratch.rollback_snapshot);
         }
     }
 
@@ -298,6 +316,8 @@ impl BaryxWorld2d {
             written_back_last_tick: 0,
             #[cfg(test)]
             synced_last_tick: 0,
+            #[cfg(test)]
+            standalone_backups_captured: 0,
             scratch: Default::default(),
             state: BaryxWorldState2d {
                 posture_residuals: EntityHashMap::default(),
@@ -410,6 +430,8 @@ impl BaryxWorld2d {
                     scaled
                         .sync_queries()
                         .expect("empty world has a valid query epoch");
+                    self.reclaim_standalone_snapshot();
+                    self.scratch.static_sync_backup = None;
                     *self.storage.world_mut() = scaled;
                 }
             } else {

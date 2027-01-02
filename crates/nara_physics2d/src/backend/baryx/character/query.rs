@@ -22,18 +22,18 @@ impl CharacterSweepCtx2d<'_> {
         world: &BaryxWorld2d,
         pose: Transform2,
         margin: f32,
+        contacts: &mut Vec<WorldShapeCastHit2d>,
         mut visit: impl FnMut(Entity, ShapeId, Vec2, f32),
     ) -> Result<(), PhysicsError2d> {
-        let mut contacts = Vec::new();
         for part in &self.shape.parts {
             let (base, _) = castable_shape_2d(part);
             contacts.clear();
             world
                 .storage
                 .world()
-                .collide_shape(&base, pose, margin, self.qf, &mut contacts)
+                .collide_shape(&base, pose, margin, self.qf, contacts)
                 .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
-            for hit in &contacts {
+            for hit in contacts.iter() {
                 if let Some(&entity) = world.state.body_entities.get(&hit.body)
                     && self.solid(world, entity)
                 {

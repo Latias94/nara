@@ -33,6 +33,7 @@ pub(super) struct BaryxBodyEntry {
     pub(super) locked_axes: LockedAxes3d,
     pub(super) ccd: bool,
     pub(super) damping: (f32, f32),
+    pub(super) damping_dt: f32,
     pub(super) applied_damping: (f32, f32),
     pub(super) gravity_scale: f32,
     pub(super) applied_gravity_scale: f32,
@@ -119,7 +120,6 @@ struct BodySyncPlan {
     has_collider: bool,
     remount: bool,
     edit: bool,
-    init_damping: (f32, f32),
     user_data: u64,
     user_force: Vec3,
     user_torque: Vec3,
@@ -142,6 +142,7 @@ impl BaryxWorld3d {
         self.state
             .pending_pushes
             .retain(|push| push.target_entity != entity);
+        self.state.sensor_entities.remove(&entity);
         self.state.zero_mask_entities.remove(&entity);
         // Retire contacts together after all body edits have committed.
         self.scratch.contacts.retiring.insert(entity);
@@ -462,27 +463,10 @@ impl BaryxWorld3d {
         } else {
             (Vec3::ZERO, Vec3::ZERO)
         };
-        let damping = input.dynamics.damping_or_default();
         let order = EntityOrderKey::new(entity, input.identity);
         #[cfg(feature = "reelback")]
         let order = self.network.order(entity, order);
         let created = prior.is_none();
-        let init_damping = if self.state.last_step_dt > 0.0 && self.state.last_step_dt.is_finite() {
-            (
-                baryx_equivalent_damping(
-                    damping.linear,
-                    self.state.last_step_dt,
-                    DEFAULT_BARYX_SUBSTEPS,
-                ),
-                baryx_equivalent_damping(
-                    damping.angular,
-                    self.state.last_step_dt,
-                    DEFAULT_BARYX_SUBSTEPS,
-                ),
-            )
-        } else {
-            (damping.linear, damping.angular)
-        };
         let shape_changed = replacement.is_some();
         let type_changed = !created && prior.is_some_and(|e| e.motion != motion);
         let old_sensor = prior_collider.map(|c| c.sensor);
@@ -519,7 +503,6 @@ impl BaryxWorld3d {
             has_collider,
             remount,
             edit,
-            init_damping,
             user_data,
             user_force,
             user_torque,
@@ -633,6 +616,11 @@ impl BaryxWorld3d {
             }
         }
         let entry = self.state.bodies.get_mut(&entity).unwrap();
+        if entry.collider.as_ref().is_some_and(|c| c.sensor) {
+            self.state.sensor_entities.insert(entity);
+        } else {
+            self.state.sensor_entities.remove(&entity);
+        }
         if entry.collider.is_some() && (groups.memberships.0 == 0 || groups.filters.0 == 0) {
             self.state.zero_mask_entities.insert(entity);
         } else {
@@ -649,7 +637,6 @@ impl BaryxWorld3d {
         let BodySyncPlan {
             created,
             type_changed,
-            init_damping,
             user_force,
             user_torque,
             ..
@@ -764,13 +751,6 @@ impl BaryxWorld3d {
         }
         if entry.damping != (damping.linear, damping.angular) {
             entry.damping = (damping.linear, damping.angular);
-            checked_native!(
-                self,
-                self.storage
-                    .world_mut()
-                    .set_body_damping(body_id, init_damping.0, init_damping.1)
-            );
-            entry.applied_damping = init_damping;
             entry.vehicle_quiet_time = 0.0;
         }
         if entry.gravity_scale != gravity_scale {

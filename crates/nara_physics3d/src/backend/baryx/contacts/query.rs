@@ -132,10 +132,6 @@ impl BaryxWorld3d {
     }
 
     pub(in crate::backend::baryx) fn is_sensor_entity(&self, entity: Entity) -> bool {
-        self.state
-            .bodies
-            .get(&entity)
-            .and_then(|b| b.collider.as_ref())
-            .is_some_and(|c| c.sensor)
+        self.state.sensor_entities.contains(&entity)
     }
 }

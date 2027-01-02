@@ -50,7 +50,7 @@ impl BaryxWorld2d {
                 return Err(error);
             }
         }
-        self.restore_standalone_backup(standalone_backup, result.is_err());
+        self.finish_standalone_backup(standalone_backup, result.is_err());
         result?;
         context.translate_outputs(inputs, contacts, impacts);
         Ok(())
