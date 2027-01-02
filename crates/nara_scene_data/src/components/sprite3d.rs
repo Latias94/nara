@@ -152,6 +152,12 @@ pub struct Sprite3dSource {
     pub cast_local_shadows: bool,
     #[schema(alias = "Receive Shadows")]
     pub receive_shadows: bool,
+    #[schema(alias = "Directional Shadow Strength", range = 0.0..=1.0)]
+    pub directional_shadow_strength: f32,
+    #[schema(alias = "Min Diffuse Luminance", range(min_inclusive = 0.0))]
+    pub min_diffuse_luminance: f32,
+    #[schema(alias = "Max Diffuse Multiplier", range(min_inclusive = 0.0))]
+    pub max_diffuse_multiplier: f32,
     #[schema(alias = "Double Sided")]
     pub double_sided: bool,
     #[schema(alias = "Sort Mode")]
@@ -194,6 +200,9 @@ impl Default for Sprite3dSource {
             shadow_policy: Sprite3dShadowPolicySource::default(),
             cast_local_shadows: true,
             receive_shadows: true,
+            directional_shadow_strength: 1.0,
+            min_diffuse_luminance: 0.0,
+            max_diffuse_multiplier: 0.0,
             double_sided: true,
             sort_mode: Sprite3dSortModeSource::default(),
             sort_order: 0.0,
@@ -284,6 +293,26 @@ impl Sprite3dSource {
                 "bloom_contribution in 0..=1",
             ));
         }
+        if !self.directional_shadow_strength.is_finite()
+            || !(0.0..=1.0).contains(&self.directional_shadow_strength)
+        {
+            return Err(ComponentCodecError::invalid_field(
+                "directional_shadow_strength",
+                "directional_shadow_strength in 0..=1",
+            ));
+        }
+        if !self.min_diffuse_luminance.is_finite() || self.min_diffuse_luminance < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "min_diffuse_luminance",
+                "non-negative finite min_diffuse_luminance",
+            ));
+        }
+        if !self.max_diffuse_multiplier.is_finite() || self.max_diffuse_multiplier < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "max_diffuse_multiplier",
+                "non-negative finite max_diffuse_multiplier",
+            ));
+        }
         if !self.sort_order.is_finite() {
             return Err(ComponentCodecError::invalid_field(
                 "sort_order",
@@ -328,12 +357,40 @@ mod tests {
             let source = Sprite3dSource {
                 filter_mode,
                 bloom_contribution: 0.35,
+                directional_shadow_strength: 0.6,
+                min_diffuse_luminance: 0.15,
+                max_diffuse_multiplier: 2.2,
                 ..Default::default()
             };
             source.validate().unwrap();
             let encoded = source.encode_component().unwrap();
             let decoded = Sprite3dSource::decode_component((&encoded).into()).unwrap();
             assert_eq!(decoded, source);
+        }
+
+        for bad in [
+            Sprite3dSource {
+                directional_shadow_strength: -0.1,
+                ..Default::default()
+            },
+            Sprite3dSource {
+                directional_shadow_strength: 1.1,
+                ..Default::default()
+            },
+            Sprite3dSource {
+                min_diffuse_luminance: -0.05,
+                ..Default::default()
+            },
+            Sprite3dSource {
+                max_diffuse_multiplier: -0.5,
+                ..Default::default()
+            },
+            Sprite3dSource {
+                max_diffuse_multiplier: f32::NAN,
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().is_err());
         }
 
         let bad_bloom = Sprite3dSource {

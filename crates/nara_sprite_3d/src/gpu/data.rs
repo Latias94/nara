@@ -141,6 +141,7 @@ pub(super) struct SpriteInstanceGpu {
     silhouette: V,
     gap_width: V,
     depth_params: V,
+    lighting_guard: V,
 }
 
 impl SpriteInstanceGpu {
@@ -387,6 +388,12 @@ impl Item {
                 )),
             ],
             depth_params: [near_offset, far_offset, axis, s.bloom_contribution],
+            lighting_guard: [
+                s.directional_shadow_strength,
+                s.min_diffuse_luminance,
+                s.max_diffuse_multiplier,
+                0.,
+            ],
         }
         .checked()
     }

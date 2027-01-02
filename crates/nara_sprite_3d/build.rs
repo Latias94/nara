@@ -6,21 +6,37 @@ use nara_shader_build::build::{
 };
 
 #[cfg(feature = "wgpu")]
+const fn sprite_features(per_sample: bool, depth_map: bool) -> [(&'static str, bool); 10] {
+    [
+        ("PER_SAMPLE", per_sample),
+        ("DEPTH_MAP", depth_map),
+        ("PBR_LIT", true),
+        ("PBR_FULL", false),
+        ("BINDLESS_MATERIALS", false),
+        ("CUSTOM_MATERIAL", false),
+        ("MATERIAL_HOOKS", false),
+        ("VIEW_CLOUD_SHADOW", false),
+        ("VIEW_WIND_FIELD", false),
+        ("COOK_MATERIAL_ABI", false),
+    ]
+}
+
+#[cfg(feature = "wgpu")]
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
-        features: &[("PER_SAMPLE", false), ("DEPTH_MAP", false)],
+        features: &sprite_features(false, false),
         ..BuiltinShader::stock("SPRITE_3D", "sprite3d::sprite3d")
     },
     BuiltinShader {
-        features: &[("PER_SAMPLE", true), ("DEPTH_MAP", false)],
+        features: &sprite_features(true, false),
         ..BuiltinShader::stock("SPRITE_3D_MSAA", "sprite3d::sprite3d")
     },
     BuiltinShader {
-        features: &[("PER_SAMPLE", false), ("DEPTH_MAP", true)],
+        features: &sprite_features(false, true),
         ..BuiltinShader::stock("SPRITE_3D_DEPTH_MAP", "sprite3d::sprite3d")
     },
     BuiltinShader {
-        features: &[("PER_SAMPLE", true), ("DEPTH_MAP", true)],
+        features: &sprite_features(true, true),
         ..BuiltinShader::stock("SPRITE_3D_DEPTH_MAP_MSAA", "sprite3d::sprite3d")
     },
     BuiltinShader::stock("SPRITE_3D_LAYER_COMPOSITE", "sprite3d::layer_composite"),
