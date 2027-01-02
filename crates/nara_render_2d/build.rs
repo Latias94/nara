@@ -38,7 +38,7 @@ mod build_shaders {
     use nara_shader_build::wgsl::{parse_wgsl, validate_wgsl};
 
     const SPRITE_HOOKS: &[&str] = &["material_fragment"];
-    type Features = [(&'static str, bool); 8];
+    type Features = [(&'static str, bool); 9];
     const FLAT: &Features = &[
         ("NORMAL_LIGHTING", false),
         ("FORWARD_LIGHTING", false),
@@ -48,6 +48,7 @@ mod build_shaders {
         ("DISPLACED", false),
         ("MESH_NORMALS", false),
         ("TWO_COLOR", false),
+        ("CLIP_MASK", false),
     ];
 
     #[derive(Clone, Copy)]
@@ -61,6 +62,7 @@ mod build_shaders {
         Displaced,
         MeshNormals,
         TwoColor,
+        ClipMask,
     }
 
     const fn enable(mut features: Features, flag: ShaderFlag) -> Features {
@@ -200,6 +202,47 @@ mod build_shaders {
                 ShaderFlag::TwoColor,
             ),
         ),
+        dynamic(
+            "DYNAMIC_MASKED_FLAT",
+            &enable(
+                enable(quad_features(FLAT, true), ShaderFlag::TwoColor),
+                ShaderFlag::ClipMask,
+            ),
+        ),
+        dynamic(
+            "DYNAMIC_MASKED_FORWARD",
+            &enable(
+                enable(quad_features(FORWARD, true), ShaderFlag::TwoColor),
+                ShaderFlag::ClipMask,
+            ),
+        ),
+        dynamic(
+            "DYNAMIC_MASKED_FORWARD_RASTER",
+            &enable(
+                enable(quad_features(RASTER_FORWARD, true), ShaderFlag::TwoColor),
+                ShaderFlag::ClipMask,
+            ),
+        ),
+        dynamic(
+            "DYNAMIC_MASKED_NORMAL",
+            &enable(
+                enable(
+                    enable(quad_features(NORMAL, true), ShaderFlag::MeshNormals),
+                    ShaderFlag::TwoColor,
+                ),
+                ShaderFlag::ClipMask,
+            ),
+        ),
+        dynamic(
+            "DYNAMIC_MASKED_NORMAL_RASTER",
+            &enable(
+                enable(
+                    enable(quad_features(RASTER_NORMAL, true), ShaderFlag::MeshNormals),
+                    ShaderFlag::TwoColor,
+                ),
+                ShaderFlag::ClipMask,
+            ),
+        ),
         stock("LIGHTING_2D", "render2d::lighting"),
         BuiltinShader {
             features: RASTER,
@@ -323,7 +366,7 @@ mod build_shaders {
     ];
 
     #[cfg(feature = "wgpu")]
-    const fn tile_features(immediate: bool, normal: bool) -> [(&'static str, bool); 6] {
+    const fn tile_features(immediate: bool, normal: bool) -> [(&'static str, bool); 7] {
         [
             ("TILE_IMMEDIATE", immediate),
             ("NORMAL_LIGHTING", normal),
@@ -331,6 +374,7 @@ mod build_shaders {
             ("DISPLACED", false),
             ("MESH_NORMALS", false),
             ("TWO_COLOR", false),
+            ("CLIP_MASK", false),
         ]
     }
 

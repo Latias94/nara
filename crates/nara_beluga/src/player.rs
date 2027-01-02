@@ -1,8 +1,8 @@
 use crate::{BelugaAsset, BelugaError, BelugaRenderScratch, BelugaSocket2d};
 use beluga_core::{
-    AnimSnapshot, AnimationState, BlendMode, EventRecord, MixBlend, RigBounds, RigData,
-    RigInstance, RigSnapshot, SpringRigState, StateMachineInstance, StateMachineSnapshot,
-    TrackLifecycleEvent,
+    AnimSnapshot, AnimationState, BlendMode, EventRecord, ExpressionMixer, ExpressionSnapshot,
+    MixBlend, RigBounds, RigData, RigInstance, RigSnapshot, SpringRigState, StateMachineInstance,
+    StateMachineSnapshot, TrackLifecycleEvent,
 };
 use nara_app::{
     App, CoreStage, FixedBytes, FixedCheckpoint, FixedTime, Plugin, PluginCategory,
@@ -75,6 +75,10 @@ pub enum BelugaCommand {
         machine: u16,
         trigger: u16,
     },
+    SetExpression(u16),
+    AddExpression(u16),
+    ClearExpression(u16),
+    ClearExpressions,
 }
 
 impl BelugaCommand {
@@ -183,6 +187,30 @@ impl BelugaCommand {
                 }
                 sm.fire_trigger(trigger);
             }
+            Self::SetExpression(index) => {
+                let len = data.expressions.len();
+                if usize::from(index) >= len {
+                    return Err(BelugaError::InvalidExpression { index, len });
+                }
+                sim.expressions.set_expression(index);
+            }
+            Self::AddExpression(index) => {
+                let len = data.expressions.len();
+                if usize::from(index) >= len {
+                    return Err(BelugaError::InvalidExpression { index, len });
+                }
+                sim.expressions.add_expression(index);
+            }
+            Self::ClearExpression(index) => {
+                let len = data.expressions.len();
+                if usize::from(index) >= len {
+                    return Err(BelugaError::InvalidExpression { index, len });
+                }
+                sim.expressions.clear_expression(index);
+            }
+            Self::ClearExpressions => {
+                sim.expressions.clear_all();
+            }
         }
         Ok(())
     }
@@ -259,6 +287,21 @@ impl BelugaCommand {
                 out.tag(7);
                 out.u64(u64::from(*machine));
                 out.u64(u64::from(*trigger));
+            }
+            Self::SetExpression(index) => {
+                out.tag(8);
+                out.u64(u64::from(*index));
+            }
+            Self::AddExpression(index) => {
+                out.tag(9);
+                out.u64(u64::from(*index));
+            }
+            Self::ClearExpression(index) => {
+                out.tag(10);
+                out.u64(u64::from(*index));
+            }
+            Self::ClearExpressions => {
+                out.tag(11);
             }
         }
     }
@@ -352,19 +395,24 @@ impl BelugaCommand {
                     trigger: t1,
                 },
             ) => m0 == m1 && t0 == t1,
+            (Self::SetExpression(a), Self::SetExpression(b)) => a == b,
+            (Self::AddExpression(a), Self::AddExpression(b)) => a == b,
+            (Self::ClearExpression(a), Self::ClearExpression(b)) => a == b,
+            (Self::ClearExpressions, Self::ClearExpressions) => true,
             _ => false,
         }
     }
 }
 
 /// Complete Tier 1 rollback snapshot for [`BelugaSim`], including rig identity, queued commands,
-/// state machines, base parameters, and pose revision.
+/// state machines, expression mixer, base parameters, and pose revision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BelugaSimSnapshot {
     pub rig_data: Arc<RigData>,
     pub rig: RigSnapshot,
     pub anim: AnimSnapshot,
     pub state_machines: Vec<StateMachineSnapshot>,
+    pub expressions: ExpressionSnapshot,
     pub base_params: Vec<f32>,
     pub commands: VecDeque<BelugaCommand>,
     pub pose_revision: u64,
@@ -402,6 +450,7 @@ pub struct BelugaSim {
     rig: RigInstance,
     anim: AnimationState,
     state_machines: Vec<StateMachineInstance>,
+    expressions: ExpressionMixer,
     bounds: RigBounds,
     base_params: Vec<f32>,
     commands: VecDeque<BelugaCommand>,
@@ -420,6 +469,7 @@ impl BelugaSim {
             .iter()
             .map(StateMachineInstance::new)
             .collect();
+        let expressions = ExpressionMixer::new(&rig.data);
         let base_params = rig.params.clone();
         let mut anim = AnimationState::with_capacity(8, 32);
         anim.prewarm_inertializers(rig.data.bones.len());
@@ -433,6 +483,7 @@ impl BelugaSim {
             rig,
             anim,
             state_machines,
+            expressions,
             bounds,
             base_params,
             commands: VecDeque::new(),
@@ -492,6 +543,7 @@ impl BelugaSim {
                 .iter()
                 .map(StateMachineInstance::new)
                 .collect();
+            self.expressions = ExpressionMixer::new(&self.rig.data);
             self.base_params = self.rig.params.clone();
             self.bounds = RigBounds::new();
             self.bounds.update(&self.rig);
@@ -539,6 +591,11 @@ impl BelugaSim {
     /// Returns the deterministic Tier 1 state machine instances owned by this simulation.
     pub fn state_machines(&self) -> &[StateMachineInstance] {
         &self.state_machines
+    }
+
+    /// Returns the deterministic Tier 1 expression mixer owned by this simulation.
+    pub fn expressions(&self) -> &ExpressionMixer {
+        &self.expressions
     }
 
     /// Extracts a bone socket pose in rig-local space.
@@ -632,6 +689,22 @@ impl BelugaSim {
         self.queue(BelugaCommand::FireTrigger { machine, trigger });
     }
 
+    pub fn set_expression(&mut self, index: u16) {
+        self.queue(BelugaCommand::SetExpression(index));
+    }
+
+    pub fn add_expression(&mut self, index: u16) {
+        self.queue(BelugaCommand::AddExpression(index));
+    }
+
+    pub fn clear_expression(&mut self, index: u16) {
+        self.queue(BelugaCommand::ClearExpression(index));
+    }
+
+    pub fn clear_expressions(&mut self) {
+        self.queue(BelugaCommand::ClearExpressions);
+    }
+
     /// Captures authoritative Tier 1 state into a fresh [`BelugaSimSnapshot`].
     pub fn capture_tier1(&self) -> BelugaSimSnapshot {
         let mut rig = RigSnapshot::default();
@@ -647,11 +720,14 @@ impl BelugaSim {
                 snap
             })
             .collect();
+        let mut expressions = ExpressionSnapshot::default();
+        self.expressions.capture_snapshot(&mut expressions);
         BelugaSimSnapshot {
             rig_data: Arc::clone(&self.rig.data),
             rig,
             anim,
             state_machines,
+            expressions,
             base_params: self.base_params.clone(),
             commands: self.commands.clone(),
             pose_revision: self.pose_revision,
@@ -671,6 +747,7 @@ impl BelugaSim {
         for (sm, dst_sm) in self.state_machines.iter().zip(&mut dst.state_machines) {
             sm.capture_snapshot(dst_sm);
         }
+        self.expressions.capture_snapshot(&mut dst.expressions);
         dst.base_params.clear();
         dst.base_params.extend_from_slice(&self.base_params);
         dst.commands.clear();
@@ -683,9 +760,17 @@ impl BelugaSim {
     /// Returns `false` without mutating any state if `snap` belongs to a different rig or fails
     /// structural validation.
     pub fn restore_tier1(&mut self, snap: &BelugaSimSnapshot) -> bool {
+        let expr_len = self.rig.data.expressions.len();
         if !Arc::ptr_eq(&self.rig.data, &snap.rig_data)
             || snap.base_params.len() != self.base_params.len()
             || snap.state_machines.len() != self.state_machines.len()
+            || snap.expressions.weights.len() != expr_len
+            || snap.expressions.targets.len() != expr_len
+            || snap
+                .expressions
+                .weights
+                .iter()
+                .any(|&w| !w.is_finite() || !(0.0..=1.0).contains(&w))
             || self
                 .state_machines
                 .iter()
@@ -713,6 +798,8 @@ impl BelugaSim {
             let ok = sm.restore_snapshot(src);
             debug_assert!(ok);
         }
+        let expr_ok = self.expressions.restore_snapshot(&snap.expressions);
+        debug_assert!(expr_ok);
         self.base_params.clear();
         self.base_params.extend_from_slice(&snap.base_params);
         self.commands.clear();
@@ -795,6 +882,8 @@ impl BelugaSim {
         }
 
         self.anim.apply(&mut self.rig);
+        self.expressions.step(dt);
+        self.expressions.apply(&mut self.rig);
         self.rig.update_world_transforms();
         self.bounds.update(&self.rig);
         self.pose_revision = self.pose_revision.wrapping_add(1);
@@ -885,6 +974,15 @@ impl FixedCheckpoint for BelugaSim {
             }
         }
 
+        let mut expr_snap = ExpressionSnapshot::default();
+        self.expressions.capture_snapshot(&mut expr_snap);
+        out.len_prefix(expr_snap.weights.len());
+        out.floats(expr_snap.weights.iter().copied());
+        out.len_prefix(expr_snap.targets.len());
+        for &target in &expr_snap.targets {
+            out.flag(target);
+        }
+
         out.text(&format!("{:?}", self.anim));
     }
 
@@ -950,6 +1048,13 @@ impl FixedCheckpoint for BelugaSim {
                         && a.initialized == b.initialized
                         && a.triggers == b.triggers
                 })
+            && {
+                let mut a_expr = ExpressionSnapshot::default();
+                let mut b_expr = ExpressionSnapshot::default();
+                self.expressions.capture_snapshot(&mut a_expr);
+                saved.expressions.capture_snapshot(&mut b_expr);
+                same_f32_slice(&a_expr.weights, &b_expr.weights) && a_expr.targets == b_expr.targets
+            }
     }
 
     fn restore(&mut self, saved: &Self) {

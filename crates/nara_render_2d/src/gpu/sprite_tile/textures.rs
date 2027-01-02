@@ -23,6 +23,12 @@ pub(super) struct SpriteTextureCache {
         RETAIN_IMAGES,
         MAX_CACHED_IMAGES,
     >,
+    dynamic_masks: FrameCache<
+        (wgpu::TextureView, PhysicalImageRevision),
+        (Option<GpuAllocationId>, wgpu::BindGroup),
+        RETAIN_IMAGES,
+        MAX_CACHED_IMAGES,
+    >,
     flat_normal_linear: wgpu::TextureView,
     flat_normal_srgb: wgpu::TextureView,
     black_specular_linear: wgpu::TextureView,
@@ -42,6 +48,7 @@ impl SpriteTextureCache {
         Self {
             layout,
             bindings: FrameCache::default(),
+            dynamic_masks: FrameCache::default(),
             flat_normal_linear: create_flat_normal(device, queue, wgpu::TextureFormat::Rgba8Unorm),
             flat_normal_srgb: create_flat_normal(
                 device,
@@ -54,10 +61,13 @@ impl SpriteTextureCache {
 
     pub(super) fn prune(&mut self, frame: u64) {
         self.bindings.prune(frame, RETAIN_BINDING_FRAMES);
+        self.dynamic_masks.prune(frame, RETAIN_BINDING_FRAMES);
         // Immediately drop cached bind groups whose backing sampled texture retired after a
         // committed mip migration so old GPU views are not retained for extra TTL frames.
         self.bindings
             .retain(|_, entry, _| entry.allocation_id.is_none_or(GpuAllocationId::is_live));
+        self.dynamic_masks
+            .retain(|_, (id, _), _| id.is_none_or(GpuAllocationId::is_live));
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
@@ -212,6 +222,40 @@ impl SpriteTextureCache {
         }
     }
 
+    pub(super) fn bind_dynamic_mask(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        layout: &wgpu::BindGroupLayout,
+        texture: Option<&PreparedTexture2d>,
+        frame: u64,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let (view, allocation_id, revision) = match texture {
+            None => (ctx.white_image()?, None, PhysicalImageRevision::ZERO),
+            Some(texture) => Self::texture_view_with_residency(ctx, texture)?,
+        };
+        let key = (view, revision);
+        if let Some((cached_id, group)) = self.dynamic_masks.get_mut(&key, frame) {
+            *cached_id = allocation_id;
+            return Ok(group.clone());
+        }
+        let group = nara_render_core::gpu::GpuContext::create_bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("nara.2d.dynamic_mask"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&key.0),
+                }],
+            },
+        );
+        if self.dynamic_masks.has_room(frame) {
+            self.dynamic_masks
+                .insert(key, (allocation_id, group.clone()), frame);
+        }
+        Ok(group)
+    }
+
     pub(super) fn bind_texture(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
@@ -362,4 +406,8 @@ fn create_black_specular(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Te
 pub(super) fn sprite_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     LayoutEntries(wgpu::ShaderStages::VERTEX_FRAGMENT)
         .sequential([texture_layout_entry(0).ty, LayoutEntries::FILTERING])
+}
+
+pub(super) fn dynamic_mask_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [LayoutEntries(wgpu::ShaderStages::FRAGMENT).at(0, texture_layout_entry(0).ty)]
 }

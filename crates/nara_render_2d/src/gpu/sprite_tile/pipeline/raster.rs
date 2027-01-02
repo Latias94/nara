@@ -104,7 +104,13 @@ impl PipelineKey {
                 };
                 vec![vertex, transform, cutoff]
             }
-            Projection::Dynamic(_) => meshes::dynamic::LAYOUTS.to_vec(),
+            Projection::Dynamic(_) => {
+                if self.clip_masked {
+                    meshes::dynamic::MASKED_LAYOUTS.to_vec()
+                } else {
+                    meshes::dynamic::LAYOUTS.to_vec()
+                }
+            }
             Projection::Particles => vec![],
             Projection::MultiMesh => {
                 let [transform, tint, attributes] = MULTI_MESH_VERTEX_BUFFERS;

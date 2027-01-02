@@ -24,6 +24,7 @@ struct Instance {
     world_axes: [f32; 4],
     bounds: [f32; 4],
     flags: [u32; 2],
+    mask_bounds: [f32; 4],
 }
 pub(in super::super) const LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
     Some(wgpu::VertexBufferLayout {
@@ -35,6 +36,18 @@ pub(in super::super) const LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 
         array_stride: size_of::<Instance>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &wgpu::vertex_attr_array![4=>Float32x2,5=>Float32x2,6=>Float32x2,7=>Float32x4,8=>Float32x4,9=>Uint32x2],
+    }),
+];
+pub(in super::super) const MASKED_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
+    Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<DynamicVertex2d>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Float32x4,3=>Float32x4],
+    }),
+    Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<Instance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![4=>Float32x2,5=>Float32x2,6=>Float32x2,7=>Float32x4,8=>Float32x4,9=>Uint32x2,10=>Float32x4],
     }),
 ];
 
@@ -151,6 +164,13 @@ impl DynamicBatch {
             range: start..start + draw.index_count,
             encoding: draw.alpha_encoding,
         });
+        let mask_enabled = u32::from(draw.mask_texture.is_some());
+        let mask_invert = u32::from(draw.mask_invert);
+        let mask_local = u32::from(draw.mask_uv_bounds.is_some());
+        let draw_flags = u32::from(draw.two_color)
+            | (mask_enabled << 1)
+            | (mask_invert << 2)
+            | (mask_local << 3);
         self.instances.push(Instance {
             x: mapping
                 .world_vector_to_clip(affine.matrix2.x_axis)
@@ -161,7 +181,8 @@ impl DynamicBatch {
             origin: mapping.world_to_clip(affine.translation).to_array(),
             world_axes: affine.matrix2.to_cols_array(),
             bounds: draw.normal_uv_bounds,
-            flags: [draw.two_color as u32, normal_encoding(&resources.normal)],
+            flags: [draw_flags, normal_encoding(&resources.normal)],
+            mask_bounds: draw.mask_uv_bounds.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         });
         source
     }
@@ -218,6 +239,7 @@ impl DynamicBatch {
             queued.unlit,
         );
         key.premultiplied_texture = item.encoding == AlphaEncoding2d::Premultiplied;
+        key.clip_masked = resources.mask.is_some();
         key.normal_mapped = lighting.forward() && queued.normal_candidate;
         key.flat_lit = lighting.forward() && !key.normal_mapped;
         key.use_view_lighting(lighting);
@@ -234,6 +256,17 @@ impl DynamicBatch {
             SamplerDescriptor::LINEAR_CLAMP,
             native.frame,
         )?;
+        let mask = if key.clip_masked {
+            let mask_layout = native.pipelines.dynamic_mask_layout(ctx.device).clone();
+            Some(native.textures.bind_dynamic_mask(
+                ctx,
+                &mask_layout,
+                resources.mask.as_ref(),
+                native.frame,
+            )?)
+        } else {
+            None
+        };
         let surface = native.prepare_surface(
             ctx,
             key,
@@ -255,7 +288,7 @@ impl DynamicBatch {
             instances: instance..instance.checked_add(1).ok_or(LIMIT)?,
             cutoff_offset: 0,
             texture: Some(texture),
-            material: None,
+            material: mask,
             lighting: surface,
             view_binding: None,
             view_uniform_offset: None,

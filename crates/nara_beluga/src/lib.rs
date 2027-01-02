@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 
 pub use beluga_core;
+pub use beluga_core::{
+    BreathController, ExpressionBlend, EyeBlinkController, LipSyncController, LookAtController,
+};
 
 mod asset;
 mod mesh;

@@ -13,6 +13,9 @@ var sprite_texture: texture_2d<f32>;
 @group(0) @binding(1)
 var sprite_sampler: sampler;
 
+@if(TWO_COLOR && CLIP_MASK) @group(1) @binding(0)
+var nara_clip_mask: texture_2d<f32>;
+
 @if(NORMAL_LIGHTING) @group(3) @binding(6) var nara_normal_map: texture_2d<f32>;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(9) var nara_specular_roughness_map: texture_2d<f32>;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) @group(3) @binding(12) var nara_light_mask_map: texture_2d<f32>;
@@ -71,16 +74,38 @@ fn vs_dynamic(
     @location(7) world_axes: vec4f,
     @location(8) bounds: vec4f,
     @location(9) flags: vec2u,
+    @if(CLIP_MASK) @location(10) mask_bounds: vec4f,
 ) -> VertexOutput {
     var output: VertexOutput;
     output.position = vec4f(x * position.x + y * position.y + origin, 0.0, 1.0);
     output.uv = uv;
     output.color = light;
-    output.dark_color = select(vec4f(0.0), dark, flags.x != 0u);
+    let two_color = (flags.x & 1u) != 0u;
+    @if(CLIP_MASK) {
+        let mask_enabled = (flags.x & 2u) != 0u;
+        let mask_invert = (flags.x & 4u) != 0u;
+        let mask_local_bounds = (flags.x & 8u) != 0u;
+        let mask_mode = select(0.0, select(1.0, -1.0, mask_invert), mask_enabled);
+        output.dark_color = vec4f(select(vec3f(0.0), dark.rgb, two_color), mask_mode);
+        var mask_uv = uv;
+        if mask_local_bounds {
+            let span = max(mask_bounds.zw - mask_bounds.xy, vec2f(1e-6));
+            mask_uv = vec2f(
+                (position.x - mask_bounds.x) / span.x,
+                (mask_bounds.w - position.y) / span.y,
+            );
+        }
+        output.mask_and_tangent_uv = vec4f(mask_uv, uv - 0.5);
+    }
+    @else {
+        output.dark_color = select(vec4f(0.0), dark, two_color);
+    }
     output.surface_atlas_bounds = select(vec4f(0.0), bounds, any(bounds != vec4f(0.0, 0.0, 1.0, 1.0)));
     @if(NORMAL_LIGHTING) {
         let basis = tangent_frame(world_axes.xy, world_axes.zw, vec3f(1.0, 0.0, 1.0));
-        output.tangent_uv = uv - 0.5;
+        @if(!CLIP_MASK) {
+            output.tangent_uv = uv - 0.5;
+        }
         output.normal_basis = vec4f(basis, 1.0);
         output.normal_encoding = flags.y;
         output.normal_uv_bounds = bounds;
@@ -148,7 +173,22 @@ fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4f {
     let complement = select(1.0, texel.a, nara_premultiplied_texture) - texel.rgb;
     let tinted = texel.rgb * input.color.rgb + complement * input.dark_color.rgb;
     let alpha = texel.a * input.color.a;
-    return vec4f(tinted * select(alpha, input.color.a, nara_premultiplied_texture), alpha);
+    var color = vec4f(tinted * select(alpha, input.color.a, nara_premultiplied_texture), alpha);
+    @if(CLIP_MASK) {
+        let mask_mode = input.dark_color.a;
+        if mask_mode != 0.0 {
+            let mask_uv = input.mask_and_tangent_uv.xy;
+            let in_bounds = all(mask_uv >= vec2f(0.0)) && all(mask_uv <= vec2f(1.0));
+            let sampled_mask = select(
+                0.0,
+                textureSampleLevel(nara_clip_mask, sprite_sampler, mask_uv, 0.0).a,
+                in_bounds,
+            );
+            let mask_coverage = select(sampled_mask, 1.0 - sampled_mask, mask_mode < 0.0);
+            color *= mask_coverage;
+        }
+    }
+    return color;
 }
 
 // Fragment-local viewport coordinates for custom hooks. Keep mesh UVs independent.
@@ -252,9 +292,11 @@ fn nara_sample_normal(input: VertexOutput) -> vec3<f32> {
 fn nara_mesh_normal_basis(input: VertexOutput) -> vec3f {
     let dp_x = lighting.clip_to_world[0].xy * (2.0 / lighting.viewport.z);
     let dp_y = lighting.clip_to_world[1].xy * (-2.0 / lighting.viewport.w);
-    let centered = abs(input.tangent_uv) < abs(input.uv);
-    let uv_x = select(dpdx(input.uv), dpdx(input.tangent_uv), centered);
-    let uv_y = select(dpdy(input.uv), dpdy(input.tangent_uv), centered);
+    @if(TWO_COLOR && CLIP_MASK) let tangent_uv = input.mask_and_tangent_uv.zw;
+    @else let tangent_uv = input.tangent_uv;
+    let centered = abs(tangent_uv) < abs(input.uv);
+    let uv_x = select(dpdx(input.uv), dpdx(tangent_uv), centered);
+    let uv_y = select(dpdy(input.uv), dpdy(tangent_uv), centered);
     let du = vec2f(uv_x.x, uv_y.x);
     let dv = vec2f(uv_x.y, uv_y.y);
     let du_scale = axis_scale(du);

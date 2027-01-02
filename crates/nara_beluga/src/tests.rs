@@ -289,6 +289,8 @@ fn build_rich_rig() -> RigData {
             gravity_weight: 1.0,
             target_param: None,
             param_scale: 1.0,
+            extra_param_outputs: vec![],
+            translate_weight: 0.0,
         }],
         skins: vec![SkinData {
             name: "alt".into(),
@@ -305,6 +307,8 @@ fn build_rich_rig() -> RigData {
         clip_masks: vec![],
         state_machines: vec![],
         sub_rig_anchors: vec![],
+        expressions: vec![],
+        glues: vec![],
     }
 }
 
@@ -1463,4 +1467,208 @@ fn restore_tier1_rejects_invalid_state_machine_snapshot_atomically() {
         assert_eq!(sim.pose_revision(), expected_rev);
         assert_eq!(sim.state_machines(), expected_sm.as_slice());
     }
+}
+
+#[test]
+fn expression_mixer_commands_fade_rollback_and_reexports() {
+    use crate::{
+        BreathController, ExpressionBlend, EyeBlinkController, LipSyncController, LookAtController,
+    };
+    use beluga_core::{ExpressionData, ExpressionParamOp};
+
+    // Smoke-check re-exported portrait controllers compile directly from `nara_beluga`.
+    let _breath = BreathController::default();
+    let _blink = EyeBlinkController::default();
+    let _lip = LipSyncController::default();
+    let _look = LookAtController::default();
+
+    let mut rig = build_rich_rig();
+    rig.expressions = vec![
+        ExpressionData {
+            name: "smile".into(),
+            fade_in: 0.4,
+            fade_out: 0.2,
+            ops: vec![ExpressionParamOp {
+                param: 0,
+                value: 0.8,
+                blend: ExpressionBlend::Overwrite,
+            }],
+        },
+        ExpressionData {
+            name: "add_bump".into(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+            ops: vec![ExpressionParamOp {
+                param: 0,
+                value: 0.15,
+                blend: ExpressionBlend::Add,
+            }],
+        },
+    ];
+    let asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(asset.find_expression_index("smile"), Some(0));
+    assert_eq!(asset.find_expression_index("add_bump"), Some(1));
+    assert_eq!(asset.find_expression_index("missing"), None);
+
+    let mut sim = BelugaSim::new(asset);
+    sim.set_expression(0);
+    sim.step(0.2, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert!((sim.expressions().weight(0) - 0.5).abs() < 1e-5);
+    assert!((sim.rig().params[0] - 0.4).abs() < 1e-5);
+
+    // Invalid expression index reports BelugaError::InvalidExpression without aborting tick.
+    let mut errors = Vec::new();
+    sim.set_expression(9);
+    sim.step(0.0, |_| {}, |_| {}, |e| errors.push(e)).unwrap();
+    assert_eq!(
+        errors,
+        vec![BelugaError::InvalidExpression { index: 9, len: 2 }]
+    );
+
+    // Rollback snapshot + replay must reproduce bit-identical expression weights and params.
+    let snap = sim.capture_tier1();
+    sim.add_expression(1);
+    sim.step(0.2, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert!((sim.expressions().weight(0) - 1.0).abs() < 1e-5);
+    assert!((sim.expressions().weight(1) - 1.0).abs() < 1e-5);
+    assert!((sim.rig().params[0] - 0.95).abs() < 1e-5);
+    let expected_params = sim.rig().params.clone();
+
+    assert!(sim.restore_tier1(&snap));
+    assert!((sim.expressions().weight(0) - 0.5).abs() < 1e-5);
+    assert_eq!(sim.expressions().weight(1), 0.0);
+    sim.add_expression(1);
+    sim.step(0.2, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert_eq!(sim.rig().params, expected_params);
+
+    // ClearExpression / ClearExpressions fade out cleanly.
+    sim.clear_expression(1);
+    sim.step(0.0, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert_eq!(sim.expressions().weight(1), 0.0);
+    sim.clear_expressions();
+    sim.step(0.2, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert_eq!(sim.expressions().weight(0), 0.0);
+}
+
+#[test]
+fn expression_overwrite_overlays_clip_animated_param() {
+    use crate::ExpressionBlend;
+    use beluga_core::{ExpressionData, ExpressionParamOp};
+
+    let mut rig = build_rich_rig();
+    rig.clips.push(ClipData {
+        name: "param_anim".into(),
+        duration: 1.0,
+        tracks: vec![TrackData::Param {
+            param: 0,
+            curve: Curve1D {
+                keys: vec![
+                    Keyframe {
+                        time: 0.0,
+                        value: -0.6,
+                        interp: CurveInterp::Stepped,
+                    },
+                    Keyframe {
+                        time: 1.0,
+                        value: -0.6,
+                        interp: CurveInterp::Stepped,
+                    },
+                ],
+            },
+        }],
+        events: vec![],
+    });
+    let param_clip = (rig.clips.len() - 1) as u16;
+    rig.expressions = vec![ExpressionData {
+        name: "force_positive".into(),
+        fade_in: 0.0,
+        fade_out: 0.0,
+        ops: vec![ExpressionParamOp {
+            param: 0,
+            value: 0.75,
+            blend: ExpressionBlend::Overwrite,
+        }],
+    }];
+    let asset = BelugaAsset::new(
+        Arc::new(rig),
+        vec![
+            BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+            BelugaPageTextures::new(make_render_target_texture()),
+        ],
+    )
+    .unwrap();
+    let mut sim = BelugaSim::new(asset);
+    sim.set_clip(0, param_clip, true, 0.0, MixBlend::First);
+    sim.step(0.1, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert!((sim.rig().params[0] - (-0.6)).abs() < 1e-5);
+
+    // Activating an Overwrite expression must override the clip's TrackData::Param value.
+    sim.set_expression(0);
+    sim.step(0.1, |_| {}, |_| {}, |e| panic!("{e}")).unwrap();
+    assert!((sim.rig().params[0] - 0.75).abs() < 1e-5);
+}
+
+#[test]
+fn tier_c_masked_draw_binds_mask_texture_and_fails_closed_when_missing() {
+    let mut rig = build_rich_rig();
+    rig.slots[0].clip_scope = ClipScope::MaskedDraw {
+        mask_id: 0,
+        invert: true,
+    };
+    let pages = vec![
+        BelugaPageTextures::new(make_image_texture()).with_normal(make_normal_slot()),
+        BelugaPageTextures::new(make_render_target_texture()),
+    ];
+    let unbound_asset = BelugaAsset::new(Arc::new(rig.clone()), pages.clone()).unwrap();
+    let unbound_sim = BelugaSim::new(unbound_asset.clone());
+    let mut scratch = BelugaRenderScratch::new();
+    let mut mesh = DynamicMesh2d::default();
+    assert_eq!(
+        scratch.sync(unbound_sim.rig(), &unbound_asset, &mut mesh),
+        Err(BelugaError::MissingMask { mask_id: 0 })
+    );
+
+    let mask_tex = make_image_texture();
+    let bound_asset =
+        unbound_asset.with_mask_texture_bounds(0, mask_tex.clone(), [-10.0, -10.0, 10.0, 10.0]);
+    let bound_sim = BelugaSim::new(bound_asset.clone());
+    scratch
+        .sync(bound_sim.rig(), &bound_asset, &mut mesh)
+        .unwrap();
+    assert_eq!(mesh.draws[0].mask_texture, Some(mask_tex.clone()));
+    assert!(mesh.draws[0].mask_invert);
+    assert_eq!(
+        mesh.draws[0].mask_uv_bounds,
+        Some([-10.0, -10.0, 10.0, 10.0])
+    );
+
+    // Rebinding with `with_mask_texture` must clear stale `mask_uv_bounds`.
+    let rebound_asset = bound_asset.with_mask_texture(0, mask_tex.clone());
+    assert_eq!(rebound_asset.mask_uv_bounds(0), None);
+    let rebound_sim = BelugaSim::new(rebound_asset.clone());
+    scratch
+        .sync(rebound_sim.rig(), &rebound_asset, &mut mesh)
+        .unwrap();
+    assert_eq!(mesh.draws[0].mask_texture, Some(mask_tex));
+    assert_eq!(mesh.draws[0].mask_uv_bounds, None);
+
+    // IsolatedGroup remains fail-closed until full offscreen group compositing is added.
+    rig.slots[0].clip_scope = ClipScope::IsolatedGroup { group_id: 1 };
+    let iso_asset = BelugaAsset::new(Arc::new(rig), pages)
+        .unwrap()
+        .with_mask_texture(0, make_image_texture());
+    let iso_sim = BelugaSim::new(iso_asset.clone());
+    assert_eq!(
+        scratch.sync(iso_sim.rig(), &iso_asset, &mut mesh),
+        Err(BelugaError::UnsupportedClipScope(
+            ClipScope::IsolatedGroup { group_id: 1 }
+        ))
+    );
 }

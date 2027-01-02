@@ -32,6 +32,7 @@ pub(crate) struct DynamicSource {
 pub(crate) struct DynamicResources {
     pub ordinal: usize,
     pub texture: PreparedTexture2d,
+    pub mask: Option<PreparedTexture2d>,
     pub normal: NormalMapState,
     pub unlit: bool,
     pub surface: CapturedSurface2d,
@@ -88,6 +89,13 @@ pub(crate) fn extract(
             let Some(Some(texture)) = assets.texture(Some(&draw.texture)) else {
                 continue;
             };
+            let mask = match &draw.mask_texture {
+                Some(mask_ref) => match assets.texture(Some(mask_ref)) {
+                    Some(Some(prepared)) => Some(prepared),
+                    _ => continue,
+                },
+                None => None,
+            };
             let unlit = unlit || !draw.lit;
             let normal = if unlit {
                 NormalMapState::Absent
@@ -97,6 +105,7 @@ pub(crate) fn extract(
             scene.draws.push(DynamicResources {
                 ordinal,
                 texture,
+                mask,
                 normal,
                 unlit,
                 surface: surface.clone(),

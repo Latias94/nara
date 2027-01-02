@@ -61,12 +61,19 @@ impl BelugaRenderScratch {
 
         mesh.begin_write();
         for draw in &self.tape.draws {
-            match draw.clip_scope {
-                ClipScope::None | ClipScope::CpuConvex => {}
-                unsupported @ (ClipScope::MaskedDraw { .. } | ClipScope::IsolatedGroup { .. }) => {
+            let (mask_texture, mask_invert, mask_uv_bounds) = match draw.clip_scope {
+                ClipScope::None | ClipScope::CpuConvex => (None, false, None),
+                ClipScope::MaskedDraw { mask_id, invert } => {
+                    let mask = asset
+                        .mask_texture(mask_id)
+                        .ok_or(BelugaError::MissingMask { mask_id })?
+                        .clone();
+                    (Some(mask), invert, asset.mask_uv_bounds(mask_id))
+                }
+                unsupported @ ClipScope::IsolatedGroup { .. } => {
                     return Err(BelugaError::UnsupportedClipScope(unsupported));
                 }
-            }
+            };
 
             let page = asset
                 .page(draw.atlas_page)
@@ -106,6 +113,9 @@ impl BelugaRenderScratch {
             batch.two_color = draw.two_color;
             batch.normal_texture = normal_texture;
             batch.lit = draw.lit && batch.normal_texture.is_some();
+            batch.mask_texture = mask_texture;
+            batch.mask_invert = mask_invert;
+            batch.mask_uv_bounds = mask_uv_bounds;
             mesh.push_draw(batch);
         }
 

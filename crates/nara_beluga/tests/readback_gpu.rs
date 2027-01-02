@@ -154,6 +154,8 @@ fn build_lit_two_color_rig() -> RigData {
         clip_masks: Vec::new(),
         state_machines: Vec::new(),
         sub_rig_anchors: Vec::new(),
+        expressions: Vec::new(),
+        glues: Vec::new(),
     }
 }
 
@@ -627,6 +629,395 @@ fn beluga_blend_and_alpha_matrix_4x2_gpu_readback() {
             }
         }
     }
+
+    runner.finish().unwrap();
+}
+
+fn build_smooth_circle_mask_image(size: u32) -> ImageAsset {
+    // 128x128 RGBA8 Linear mask:
+    // - r <= 0.22 -> alpha 1.0 (255)
+    // - 0.22 < r < 0.42 -> smooth linear ramp (at r = 0.32, alpha ~= 0.5)
+    // - r >= 0.42 -> alpha 0.0 (0)
+    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        let v = (y as f32 + 0.5) / size as f32;
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            let r = (u - 0.5).hypot(v - 0.5);
+            let alpha = if r <= 0.22 {
+                1.0
+            } else if r >= 0.42 {
+                0.0
+            } else {
+                (0.42 - r) / (0.42 - 0.22)
+            };
+            let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            pixels.extend_from_slice(&[255, 255, 255, a]);
+        }
+    }
+    ImageAsset::new(
+        ImageExtent::new(size, size),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap()
+}
+
+fn build_vertical_gradient_mask_image(size: u32) -> ImageAsset {
+    // RGBA8 Linear mask: top row (v = 0) has alpha 1.0 (255), bottom row (v = 1) has alpha 0.0.
+    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        let v = (y as f32 + 0.5) / size as f32;
+        let a = ((1.0 - v).clamp(0.0, 1.0) * 255.0).round() as u8;
+        for _ in 0..size {
+            pixels.extend_from_slice(&[255, 255, 255, a]);
+        }
+    }
+    ImageAsset::new(
+        ImageExtent::new(size, size),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn beluga_tier_c_gpu_clipping_mask_readback() {
+    let backend = match std::env::var("WGPU_BACKEND").as_deref() {
+        Ok("dx12") => wgpu::Backends::DX12,
+        _ if cfg!(target_os = "macos") => wgpu::Backends::METAL,
+        _ => wgpu::Backends::VULKAN,
+    };
+    let gpu = OffscreenRunner::request_gpu(Some(backend), None)
+        .expect("beluga_tier_c_gpu_clipping_mask_readback requires a native WGPU adapter");
+    let info = gpu.adapter().get_info();
+    eprintln!(
+        "beluga_tier_c_gpu_clipping_mask_readback running on {:?} {}",
+        info.backend, info.name
+    );
+
+    let bg_lin = [0.05_f32, 0.08_f32, 0.14_f32];
+    let bg_color = Color::rgb(bg_lin[0], bg_lin[1], bg_lin[2]);
+    let fg_rgba = [240_u8, 96_u8, 48_u8, 255_u8];
+    let fg_lin = [
+        f32::from(fg_rgba[0]) / 255.0,
+        f32::from(fg_rgba[1]) / 255.0,
+        f32::from(fg_rgba[2]) / 255.0,
+    ];
+
+    let quad_size = 128.0_f32;
+    let half = quad_size * 0.5;
+    let left_cx = -76.0_f32;
+    let right_cx = 76.0_f32;
+    let top_cy = 76.0_f32;
+    let bot_cy = -76.0_f32;
+
+    let make_quad = |name: &str, cx: f32, cy: f32| AttachmentData::Region {
+        name: name.into(),
+        atlas_page: 0,
+        normal_page: None,
+        uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        corners: [
+            [cx - half, cy + half],
+            [cx + half, cy + half],
+            [cx + half, cy - half],
+            [cx - half, cy - half],
+        ],
+        sequence: None,
+    };
+
+    let rig_data = Arc::new(RigData {
+        canvas_width: WIDTH,
+        canvas_height: HEIGHT,
+        pixels_per_unit: 1.0,
+        origin_px: [0.0, 0.0],
+        bones: vec![BoneData {
+            name: "root".into(),
+            parent: None,
+            rest: LocalBonePose::IDENTITY,
+            length: 1.0,
+            inherit: InheritMode::Normal,
+            parent_cage: None,
+        }],
+        slots: vec![
+            // Top row: UV-space smooth circular mask (mask_id = 0).
+            SlotData {
+                name: "masked_normal".into(),
+                bone: 0,
+                default_attachment: Some(0),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+                clip_scope: ClipScope::MaskedDraw {
+                    mask_id: 0,
+                    invert: false,
+                },
+            },
+            SlotData {
+                name: "masked_inverted".into(),
+                bone: 0,
+                default_attachment: Some(1),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+                clip_scope: ClipScope::MaskedDraw {
+                    mask_id: 0,
+                    invert: true,
+                },
+            },
+            // Bottom row: asymmetric entity-local `mask_uv_bounds` vertical gradient mask.
+            SlotData {
+                name: "bounded_normal".into(),
+                bone: 0,
+                default_attachment: Some(2),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+                clip_scope: ClipScope::MaskedDraw {
+                    mask_id: 1,
+                    invert: false,
+                },
+            },
+            SlotData {
+                name: "bounded_inverted".into(),
+                bone: 0,
+                default_attachment: Some(3),
+                color: [1.0, 1.0, 1.0, 1.0],
+                dark_color: [0.0, 0.0, 0.0],
+                blend: BlendMode::Normal,
+                clip_scope: ClipScope::MaskedDraw {
+                    mask_id: 2,
+                    invert: true,
+                },
+            },
+        ],
+        atlas_pages: vec![AtlasPageData {
+            width: 16,
+            height: 16,
+            alpha_encoding: AlphaEncoding::Straight,
+            has_normal: false,
+        }],
+        attachments: vec![
+            make_quad("top_left_quad", left_cx, top_cy),
+            make_quad("top_right_quad", right_cx, top_cy),
+            make_quad("bot_left_quad", left_cx, bot_cy),
+            make_quad("bot_right_quad", right_cx, bot_cy),
+        ],
+        ..RigData::default()
+    });
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        RenderPlugin::default(),
+        FlatViewPlugin,
+        ImagePreparePlugin,
+        SpriteRenderPlugin,
+        BelugaPlugins,
+    ))
+    .unwrap();
+
+    let world = app.world_mut().unwrap();
+    world.insert_resource(FixedTime::from_hz(60.0).unwrap());
+
+    let target = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(WIDTH, HEIGHT).unwrap(),
+    )
+    .unwrap()
+    .with_post_process_mode(PostProcessMode::Disabled);
+
+    world.spawn(
+        Camera::default()
+            .with_target(RenderTarget::Image(target.image()))
+            .try_with_projection(CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.0,
+                near: 0.1,
+                far: 1000.0,
+            })
+            .unwrap()
+            .with_clear_color(bg_color),
+    );
+
+    let albedo_handle = add_asset(world, solid_linear_rgba8_image(fg_rgba)).unwrap();
+    let circle_mask_handle = add_asset(world, build_smooth_circle_mask_image(128)).unwrap();
+    let grad_mask_handle = add_asset(world, build_vertical_gradient_mask_image(64)).unwrap();
+
+    // Asymmetric entity-local sub-boxes inside each 128x128 bottom quad:
+    // x in [cx - 10, cx + 50], y in [bot_cy - 20, bot_cy + 40] (span 60x60).
+    let left_bounds = [left_cx - 10.0, bot_cy - 20.0, left_cx + 50.0, bot_cy + 40.0];
+    let right_bounds = [
+        right_cx - 10.0,
+        bot_cy - 20.0,
+        right_cx + 50.0,
+        bot_cy + 40.0,
+    ];
+
+    let asset = BelugaAsset::new(rig_data, vec![BelugaPageTextures::new(albedo_handle)])
+        .unwrap()
+        .with_mask_texture(0, circle_mask_handle)
+        .with_mask_texture_bounds(1, grad_mask_handle, left_bounds)
+        .with_mask_texture_bounds(2, grad_mask_handle, right_bounds);
+
+    let sim = BelugaSim::new(asset);
+    let pres = BelugaPresentation::from_sim(&sim);
+    world.spawn((sim, pres, Transform::default()));
+
+    let mut runner = OffscreenRunner::new(
+        gpu,
+        app,
+        Some(target),
+        OffscreenRunnerConfig {
+            warmup_frames: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut output = None;
+    for _ in 0..3 {
+        output = Some(runner.step(Duration::from_millis(16)).unwrap());
+    }
+    let output = output.unwrap();
+    let pixels = runner.readback_primary(&output).unwrap();
+
+    if let Some(out_path) = std::env::var_os("BELUGA_GPU_READBACK_MASK_OUT").map(PathBuf::from) {
+        if let Some(dir) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        runner.write_primary_png(&output, &out_path).unwrap();
+        eprintln!(
+            "Wrote Beluga Tier C clipping mask GPU readback PNG to {}",
+            out_path.display()
+        );
+    }
+
+    let expected_blend = |cov: f32| -> [u8; 3] {
+        std::array::from_fn(|c| linear_to_srgb_u8(fg_lin[c] * cov + bg_lin[c] * (1.0 - cov)))
+    };
+    let full_fg = expected_blend(1.0);
+    let half_fg = expected_blend(0.5);
+    let pure_bg = expected_blend(0.0);
+
+    let world_to_px = |wx: f32, wy: f32| -> (u32, u32) {
+        (
+            (WIDTH as f32 * 0.5 + wx).round() as u32,
+            (HEIGHT as f32 * 0.5 - wy).round() as u32,
+        )
+    };
+    let assert_px = |label: &str, wx: f32, wy: f32, expected: [u8; 3], tol: u8| {
+        let (sx, sy) = world_to_px(wx, wy);
+        let actual = sample_pixel(&pixels, sx, sy);
+        for c in 0..3 {
+            assert!(
+                actual[c].abs_diff(expected[c]) <= tol,
+                "{label} at ({sx},{sy}) ch {c}: actual={actual:?} expected={expected:?} (tol={tol})"
+            );
+        }
+    };
+
+    // Top-left quad (UV-space circular mask, invert = false):
+    assert_px(
+        "top-left center (invert=false)",
+        left_cx,
+        top_cy,
+        full_fg,
+        6,
+    );
+    assert_px(
+        "top-left edge 50% (invert=false)",
+        left_cx + 41.0,
+        top_cy,
+        half_fg,
+        10,
+    );
+    assert_px(
+        "top-left outer corner (invert=false)",
+        left_cx + 56.0,
+        top_cy + 56.0,
+        pure_bg,
+        6,
+    );
+
+    // Top-right quad (UV-space circular mask, invert = true):
+    assert_px(
+        "top-right center (invert=true)",
+        right_cx,
+        top_cy,
+        pure_bg,
+        6,
+    );
+    assert_px(
+        "top-right edge 50% (invert=true)",
+        right_cx + 41.0,
+        top_cy,
+        half_fg,
+        10,
+    );
+    assert_px(
+        "top-right outer corner (invert=true)",
+        right_cx + 56.0,
+        top_cy + 56.0,
+        full_fg,
+        6,
+    );
+
+    // Bottom-left quad (asymmetric entity-local mask_uv_bounds, invert = false):
+    // - Out-of-bounds left of sub-box (x = left_cx - 40 < left_cx - 10): mask alpha 0.0 -> pure_bg.
+    assert_px(
+        "bot-left out-of-bounds (invert=false)",
+        left_cx - 40.0,
+        bot_cy + 10.0,
+        pure_bg,
+        6,
+    );
+    // - Top of sub-box (y = bot_cy + 36 -> v = 4/60 ~= 0.067 -> alpha ~= 0.933): near-full fg.
+    assert_px(
+        "bot-left top of sub-box (Y-up -> v near 0)",
+        left_cx + 20.0,
+        bot_cy + 36.0,
+        expected_blend(56.0 / 60.0),
+        10,
+    );
+    // - Bottom of sub-box (y = bot_cy - 16 -> v = 56/60 ~= 0.933 -> alpha ~= 0.067): near-bg.
+    assert_px(
+        "bot-left bottom of sub-box (Y-up -> v near 1)",
+        left_cx + 20.0,
+        bot_cy - 16.0,
+        expected_blend(4.0 / 60.0),
+        10,
+    );
+
+    // Bottom-right quad (asymmetric entity-local mask_uv_bounds, invert = true):
+    // - Out-of-bounds left of sub-box: 1.0 - 0.0 = 1.0 -> full_fg.
+    assert_px(
+        "bot-right out-of-bounds (invert=true)",
+        right_cx - 40.0,
+        bot_cy + 10.0,
+        full_fg,
+        6,
+    );
+    // - Top of sub-box (alpha ~= 0.933 -> inverted ~= 0.067): near-bg.
+    assert_px(
+        "bot-right top of sub-box (invert=true)",
+        right_cx + 20.0,
+        bot_cy + 36.0,
+        expected_blend(4.0 / 60.0),
+        10,
+    );
+    // - Bottom of sub-box (alpha ~= 0.067 -> inverted ~= 0.933): near-full fg.
+    assert_px(
+        "bot-right bottom of sub-box (invert=true)",
+        right_cx + 20.0,
+        bot_cy - 16.0,
+        expected_blend(56.0 / 60.0),
+        10,
+    );
 
     runner.finish().unwrap();
 }

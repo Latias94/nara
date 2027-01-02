@@ -54,6 +54,14 @@ pub struct DynamicDraw2d {
     pub normal_texture: Option<AssetSlot<ImageAsset>>,
     /// Normal atlas region [min_u, min_v, max_u, max_v] in normalized coordinates.
     pub normal_uv_bounds: [f32; 4],
+    /// Optional 8-bit / RGBA8 clipping mask texture (alpha channel supplies smooth coverage).
+    pub mask_texture: Option<TextureRef>,
+    /// When `true`, inverts the sampled mask alpha (`1.0 - mask_alpha`).
+    pub mask_invert: bool,
+    /// Optional entity-local bounds `[min_x, min_y, max_x, max_y]` projecting vertex positions
+    /// into mask texture UV `[0, 1]^2` (Y-up to image Y-down; pixels outside `[0, 1]^2` have mask
+    /// alpha `0.0`). When `None`, the mask texture is sampled using the vertex's albedo `uv`.
+    pub mask_uv_bounds: Option<[f32; 4]>,
     pub first_index: u32,
     pub index_count: u32,
     pub blend: DynamicBlend2d,
@@ -72,6 +80,9 @@ impl DynamicDraw2d {
             texture,
             normal_texture: None,
             normal_uv_bounds: [0., 0., 1., 1.],
+            mask_texture: None,
+            mask_invert: false,
+            mask_uv_bounds: None,
             first_index,
             index_count,
             blend: DynamicBlend2d::Normal,
@@ -147,6 +158,21 @@ impl DynamicGeometry2d {
             let [u, v, s, t] = d.normal_uv_bounds;
             if !(0. <= u && u < s && s <= 1. && 0. <= v && v < t && t <= 1.) {
                 return Err(InvalidBounds(i));
+            }
+            if let Some([min_x, min_y, max_x, max_y]) = d.mask_uv_bounds {
+                let span_x = max_x - min_x;
+                let span_y = max_y - min_y;
+                if !(min_x.is_finite()
+                    && min_y.is_finite()
+                    && max_x.is_finite()
+                    && max_y.is_finite()
+                    && span_x.is_finite()
+                    && span_y.is_finite()
+                    && span_x >= 1e-6
+                    && span_y >= 1e-6)
+                {
+                    return Err(InvalidBounds(i));
+                }
             }
         }
         self.bounds = (!self.vertices.is_empty()).then_some(Aabb2d { min, max });

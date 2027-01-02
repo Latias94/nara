@@ -1,6 +1,6 @@
 use beluga_core::{
-    AlphaEncoding, AtlasPageData, Blg1Error, ClipScope, LoadLimits, RigData, SubRigAnchorData,
-    decode_blg1,
+    AlphaEncoding, AtlasPageData, Blg1Error, ClipMaskData, ClipScope, LoadLimits, RigData,
+    SubRigAnchorData, decode_blg1,
 };
 use nara_asset::{
     AssetError, AssetLoadContext, AssetLoader, AssetProductRef, AssetSlot, Handle, NpakEntryKind,
@@ -32,6 +32,8 @@ pub enum BelugaError {
     },
     #[error("unsupported clip scope for DynamicMesh2d publication: {0:?}")]
     UnsupportedClipScope(ClipScope),
+    #[error("missing mask texture binding for clip mask {mask_id}")]
+    MissingMask { mask_id: u16 },
     #[error(transparent)]
     Mesh(#[from] nara_render_data::DynamicMesh2dError),
     #[error("invalid animation delta {0}")]
@@ -52,6 +54,8 @@ pub enum BelugaError {
     InvalidStateMachine(u16),
     #[error("invalid trigger index {trigger} for state machine {machine}")]
     InvalidTrigger { machine: u16, trigger: u16 },
+    #[error("invalid expression index {index} (rig defines {len})")]
+    InvalidExpression { index: u16, len: usize },
     #[error("missing DynamicMesh2d for Beluga pose publication")]
     MissingMesh,
     #[error("BelugaAsset handle is not resident in Assets<BelugaAsset>")]
@@ -81,11 +85,14 @@ impl BelugaPageTextures {
     }
 }
 
-/// Immutable shared Beluga rig asset paired with its resolved atlas page textures.
+/// Immutable shared Beluga rig asset paired with its resolved atlas page textures and optional
+/// Tier C clipping mask textures.
 #[derive(Debug, Clone)]
 pub struct BelugaAsset {
     data: Arc<RigData>,
     pages: Vec<BelugaPageTextures>,
+    mask_textures: Vec<Option<TextureRef>>,
+    mask_uv_bounds: Vec<Option<[f32; 4]>>,
 }
 
 const _: fn() = || {
@@ -109,7 +116,12 @@ impl BelugaAsset {
                 return Err(BelugaError::RenderTargetStraightAlpha { index: idx as u16 });
             }
         }
-        Ok(Self { data, pages })
+        Ok(Self {
+            data,
+            pages,
+            mask_textures: Vec::new(),
+            mask_uv_bounds: Vec::new(),
+        })
     }
 
     /// Decodes a cooked `BLG1` payload under explicit [`LoadLimits`] and binds its atlas pages.
@@ -153,9 +165,17 @@ impl BelugaAsset {
                 page.normal = Some(AssetSlot::handle(resolve(product)?));
             }
         }
+        let mut mask_textures = self.mask_textures.clone();
+        for mask in mask_textures.iter_mut().flatten() {
+            if let Some(product) = mask.product_ref() {
+                *mask = TextureRef::handle(resolve(product)?);
+            }
+        }
         Ok(Self {
             data: Arc::clone(&self.data),
             pages,
+            mask_textures,
+            mask_uv_bounds: self.mask_uv_bounds.clone(),
         })
     }
 
@@ -177,6 +197,71 @@ impl BelugaAsset {
     /// Returns the texture binding for atlas page `index`, if present.
     pub fn page(&self, index: u16) -> Option<&BelugaPageTextures> {
         self.pages.get(index as usize)
+    }
+
+    /// Binds an 8-bit / RGBA8 clipping mask texture for Tier C `ClipScope::MaskedDraw { mask_id }`.
+    ///
+    /// Clears any previously bound entity-local `uv_bounds` for `mask_id` so the mask samples in
+    /// albedo UV space unless [`Self::with_mask_texture_bounds`] is used.
+    pub fn with_mask_texture(mut self, mask_id: u16, texture: impl Into<TextureRef>) -> Self {
+        let idx = usize::from(mask_id);
+        if self.mask_textures.len() <= idx {
+            self.mask_textures.resize(idx + 1, None);
+        }
+        self.mask_textures[idx] = Some(texture.into());
+        if let Some(bounds) = self.mask_uv_bounds.get_mut(idx) {
+            *bounds = None;
+        }
+        self
+    }
+
+    /// Binds an 8-bit / RGBA8 clipping mask texture along with entity-local projection bounds
+    /// `[min_x, min_y, max_x, max_y]` for Tier C `ClipScope::MaskedDraw { mask_id }`.
+    pub fn with_mask_texture_bounds(
+        mut self,
+        mask_id: u16,
+        texture: impl Into<TextureRef>,
+        uv_bounds: [f32; 4],
+    ) -> Self {
+        let idx = usize::from(mask_id);
+        if self.mask_textures.len() <= idx {
+            self.mask_textures.resize(idx + 1, None);
+        }
+        if self.mask_uv_bounds.len() <= idx {
+            self.mask_uv_bounds.resize(idx + 1, None);
+        }
+        self.mask_textures[idx] = Some(texture.into());
+        self.mask_uv_bounds[idx] = Some(uv_bounds);
+        self
+    }
+
+    /// Returns all bound Tier C clipping mask textures indexed by `mask_id`.
+    pub fn mask_textures(&self) -> &[Option<TextureRef>] {
+        &self.mask_textures
+    }
+
+    /// Returns the bound clipping mask texture for `mask_id`, if present.
+    pub fn mask_texture(&self, mask_id: u16) -> Option<&TextureRef> {
+        self.mask_textures
+            .get(usize::from(mask_id))
+            .and_then(Option::as_ref)
+    }
+
+    /// Returns the optional entity-local mask UV projection bounds for `mask_id`.
+    pub fn mask_uv_bounds(&self, mask_id: u16) -> Option<[f32; 4]> {
+        self.mask_uv_bounds
+            .get(usize::from(mask_id))
+            .copied()
+            .flatten()
+    }
+
+    /// Finds an expression index by name.
+    pub fn find_expression_index(&self, name: &str) -> Option<u16> {
+        self.data
+            .expressions
+            .iter()
+            .position(|e| e.name == name)
+            .and_then(|idx| u16::try_from(idx).ok())
     }
 
     /// Finds a bone index by name.
@@ -244,6 +329,34 @@ pub type BelugaPageResolver = Arc<
     dyn Fn(&AssetProductRef, usize, &AtlasPageData) -> Option<BelugaPageTextures> + Send + Sync,
 >;
 
+/// Resolved clipping mask binding returned by [`BelugaMaskResolver`] when loading a `.blg` payload.
+#[derive(Debug, Clone)]
+pub struct BelugaMaskBinding {
+    pub texture: TextureRef,
+    pub uv_bounds: Option<[f32; 4]>,
+}
+
+impl BelugaMaskBinding {
+    /// Creates a UV-space clipping mask binding.
+    pub fn new(texture: impl Into<TextureRef>) -> Self {
+        Self {
+            texture: texture.into(),
+            uv_bounds: None,
+        }
+    }
+
+    /// Attaches entity-local `[min_x, min_y, max_x, max_y]` projection bounds to this mask.
+    pub fn with_uv_bounds(mut self, uv_bounds: [f32; 4]) -> Self {
+        self.uv_bounds = Some(uv_bounds);
+        self
+    }
+}
+
+/// Optional Tier C clipping mask resolver callback invoked by [`BelugaBlg1Loader`] for each
+/// [`ClipMaskData`] entry in a cooked `.blg` payload.
+pub type BelugaMaskResolver =
+    Arc<dyn Fn(&AssetProductRef, &ClipMaskData) -> Option<BelugaMaskBinding> + Send + Sync>;
+
 /// Errors produced by [`BelugaBlg1Loader`].
 #[derive(Debug, thiserror::Error)]
 pub enum BelugaLoaderError {
@@ -256,12 +369,14 @@ pub enum BelugaLoaderError {
 /// [`AssetLoader`] for cooked `.blg` (`BLG1`) binary rig payloads.
 ///
 /// Decodes `BLG1` bytes under [`Self::limits`] (`LoadLimits::default()` by default), resolves
-/// declared atlas pages through the optional page resolver, and registers hard `Image` product
-/// dependencies on [`AssetLoadContext`] for any [`AssetProductRef`]-backed page textures.
+/// declared atlas pages through the optional page resolver, resolves optional Tier C clipping
+/// masks through [`Self::with_mask_resolver`], and registers hard `Image` product dependencies
+/// on [`AssetLoadContext`] for any [`AssetProductRef`]-backed textures.
 #[derive(Clone, Default)]
 pub struct BelugaBlg1Loader {
     pub limits: LoadLimits,
     resolver: Option<BelugaPageResolver>,
+    mask_resolver: Option<BelugaMaskResolver>,
 }
 
 impl std::fmt::Debug for BelugaBlg1Loader {
@@ -269,6 +384,7 @@ impl std::fmt::Debug for BelugaBlg1Loader {
         f.debug_struct("BelugaBlg1Loader")
             .field("limits", &self.limits)
             .field("has_resolver", &self.resolver.is_some())
+            .field("has_mask_resolver", &self.mask_resolver.is_some())
             .finish()
     }
 }
@@ -297,6 +413,19 @@ impl BelugaBlg1Loader {
         self.resolver = Some(Arc::new(resolver));
         self
     }
+
+    /// Attaches an optional Tier C clipping mask resolver mapping `(product_ref, clip_mask)` to
+    /// [`BelugaMaskBinding`] (either [`AssetProductRef`]-backed or handle/inline bindings).
+    pub fn with_mask_resolver(
+        mut self,
+        resolver: impl Fn(&AssetProductRef, &ClipMaskData) -> Option<BelugaMaskBinding>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.mask_resolver = Some(Arc::new(resolver));
+        self
+    }
 }
 
 impl AssetLoader for BelugaBlg1Loader {
@@ -313,16 +442,36 @@ impl AssetLoader for BelugaBlg1Loader {
         context: &mut AssetLoadContext<'_>,
     ) -> Result<BelugaAsset, Self::Error> {
         let product_ref = context.reference();
-        let asset = BelugaAsset::from_blg1_with_pages(bytes, self.limits, |idx, page| {
+        let mut asset = BelugaAsset::from_blg1_with_pages(bytes, self.limits, |idx, page| {
             self.resolver
                 .as_ref()
                 .and_then(|resolve| resolve(&product_ref, idx, page))
         })?;
+        if let Some(resolve_mask) = &self.mask_resolver {
+            let clip_masks = asset.data().clip_masks.clone();
+            for clip_mask in &clip_masks {
+                if let Some(binding) = resolve_mask(&product_ref, clip_mask) {
+                    asset = match binding.uv_bounds {
+                        Some(bounds) => asset.with_mask_texture_bounds(
+                            clip_mask.mask_id,
+                            binding.texture,
+                            bounds,
+                        ),
+                        None => asset.with_mask_texture(clip_mask.mask_id, binding.texture),
+                    };
+                }
+            }
+        }
         for page in asset.pages() {
             if let Some(product) = page.texture.product_ref() {
                 context.depend_on_product(product, NpakEntryKind::Image)?;
             }
             if let Some(product) = page.normal.as_ref().and_then(AssetSlot::product_ref) {
+                context.depend_on_product(product, NpakEntryKind::Image)?;
+            }
+        }
+        for mask in asset.mask_textures().iter().flatten() {
+            if let Some(product) = mask.product_ref() {
                 context.depend_on_product(product, NpakEntryKind::Image)?;
             }
         }

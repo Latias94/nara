@@ -165,6 +165,7 @@ fn normal_coverage_replay_uses_the_flat_cutoff_without_lighting() {
             flat_lit: draw.flat_lit,
             stencil: None,
             premultiplied_texture: false,
+            clip_masked: false,
             lighting_tier: LightingTier::Unlit,
             sample_count: 1,
         },
