@@ -1470,3 +1470,340 @@ fn non_grading_composite_and_history_passes_never_fuse_or_drop() {
     let names: Vec<_> = compiled.passes().iter().map(|p| p.id.0).collect();
     assert_eq!(names, ["test.view", "nara.composite", "test.non_grading"]);
 }
+
+#[test]
+fn reconstruct_only_multi_view_preserves_prior_view_and_avoids_read_only_write() {
+    use crate::gpu::{
+        HistoryTransactionHandle, HistoryTransactions, HistoryVersionPoolConfig,
+        ReconstructionBinding, ReconstructionContext, ReconstructionHistory, ReconstructionMode,
+        ReconstructionPass, ReconstructionRequirements, ReconstructionSources, RegionTexture,
+        RenderPassContext, RenderViewPass, ResolvedViewPlan, TemporalExposure, TemporalViewId,
+        ViewStepId,
+    };
+
+    struct SimpleView {
+        id: &'static str,
+        temporal: bool,
+    }
+    impl RenderViewPass for SimpleView {
+        fn plan(
+            &self,
+            g: &mut ViewGraph<'_>,
+            view: &crate::ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let prev = g.scene_color();
+            let next = g.next_version(prev);
+            let reads = if matches!(view.load, ViewLoadOp::Load) {
+                vec![prev]
+            } else {
+                Vec::new()
+            };
+            let mut writes = vec![next];
+            let mut sources = None;
+            if self.temporal {
+                let region = g.render_region();
+                let depth = RegionTexture {
+                    texture: g.transient(
+                        GraphResourceKey::new("test", "depth"),
+                        PooledTextureDescriptor::target(
+                            region.allocation,
+                            wgpu::TextureFormat::Depth32Float,
+                        ),
+                    ),
+                    region,
+                };
+                let motion = RegionTexture {
+                    texture: g.transient(
+                        GraphResourceKey::new("test", "motion"),
+                        PooledTextureDescriptor::target(
+                            region.allocation,
+                            crate::gpu::TEMPORAL_VELOCITY_FORMAT,
+                        ),
+                    ),
+                    region,
+                };
+                writes.push(depth.texture);
+                writes.push(motion.texture);
+                sources = Some(ReconstructionSources {
+                    depth,
+                    motion,
+                    exposure: TemporalExposure {
+                        scene_pre_exposure: 1.0,
+                        previous_pre_exposure: 1.0,
+                        display_exposure: None,
+                    },
+                    previous: None,
+                });
+            }
+            g.add_pass(PassId(self.id), ViewStepId::new(self.id), &reads, &writes);
+            g.set_scene_color(next);
+            if let Some(sources) = sources {
+                g.set_reconstruction_sources(sources)?;
+            }
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &crate::ExtractedView,
+            _: ViewStepId,
+            _: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    struct BuiltinReconstruct;
+    impl ReconstructionPass for BuiltinReconstruct {
+        fn requirements(
+            &self,
+            _: &ResolvedViewPlan,
+        ) -> Result<ReconstructionRequirements, WgpuRenderError> {
+            Ok(ReconstructionRequirements {
+                output: SceneComposite::FORMAT,
+                history: Some(ReconstructionHistory {
+                    color: SceneComposite::FORMAT,
+                    depth: wgpu::TextureFormat::R32Float,
+                    statistics: None,
+                }),
+                usage: wgpu::TextureUsages::empty(),
+            })
+        }
+        fn record(
+            &mut self,
+            _: ReconstructionContext<'_>,
+            _: ReconstructionBinding<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let full = crate::ViewportRect::from_extent(extent).unwrap();
+    let half = crate::ViewportRect::new(0, 0, 16, 32).unwrap();
+    let image = crate::RenderImage2d::allocate_handle().unwrap();
+    let mut world = World::new();
+
+    let make_view_2d = |world: &mut World, viewport, order, load| crate::ExtractedView {
+        view_layers: Default::default(),
+        id: crate::RenderViewId::try_acquire().unwrap(),
+        camera_entity: world.spawn_empty().id(),
+        target: crate::RenderTarget::Image(image),
+        viewport,
+        mapping: crate::ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+            .unwrap()
+            .into(),
+        order,
+        load,
+    };
+    let make_view_3d = |world: &mut World, viewport, order, load| crate::ExtractedView {
+        view_layers: Default::default(),
+        id: crate::RenderViewId::try_acquire().unwrap(),
+        camera_entity: world.spawn_empty().id(),
+        target: crate::RenderTarget::Image(image),
+        viewport,
+        mapping: crate::ViewMapping3d::new(nara_core::Mat4::IDENTITY)
+            .unwrap()
+            .into(),
+        order,
+        load,
+    };
+
+    let build_plan = |world: &World,
+                      passes: &mut RenderPassRegistry,
+                      views_list: &[crate::ExtractedView],
+                      temporal_views: &[crate::RenderViewId]| {
+        let mut extracted = crate::ExtractedViews::default();
+        for &v in views_list {
+            extracted.push(v);
+        }
+        let source = crate::RenderFrameSourceGeneration::try_acquire().unwrap();
+        let packet = crate::build_image_render_frame_packet(
+            source,
+            1,
+            &extracted,
+            crate::RenderImagePacket::new(image, extent)
+                .unwrap()
+                .with_hdr()
+                .with_post_process_mode(PostProcessMode::ReconstructOnly),
+        )
+        .unwrap()
+        .unwrap();
+        let mut input = RenderInput::capture(world, packet);
+        let mut tx_pool = HistoryTransactions::new(gpu.epoch());
+        for &v in views_list {
+            let mut plan = ResolvedViewPlan::native(
+                crate::ViewResolution::native(v.viewport, extent).unwrap(),
+            );
+            if temporal_views.contains(&v.id) {
+                let tv = TemporalViewId {
+                    epoch: gpu.epoch(),
+                    source,
+                    target: crate::RenderTarget::Image(image),
+                    view_id: v.id,
+                    registration_generation: 0,
+                };
+                let id = tx_pool
+                    .reserve(
+                        tv,
+                        HistoryVersionPoolConfig { max_in_flight: 1 },
+                        Vec::new(),
+                    )
+                    .unwrap();
+                let handle: HistoryTransactionHandle = tx_pool.handle(id).unwrap();
+                plan.reconstruction = ReconstructionMode::BuiltinTier0;
+                plan.transaction = Some(handle);
+            }
+            input = input.with_view_plan(v.id, plan).unwrap();
+        }
+        let requirements = FrameRequirements::inspect(world, &input, &gpu, passes);
+        FrameDeclaration::new(
+            world,
+            &input,
+            &gpu,
+            SceneComposite::FORMAT,
+            passes,
+            None,
+            requirements,
+        )
+        .unwrap()
+        .compile()
+    };
+
+    // (a) Prior view preserved via MergeView under ReconstructOnly when a second isolated view
+    // overlays it with ViewLoadOp::Load.
+    {
+        let mut passes = RenderPassRegistry::default();
+        passes
+            .register_view_pass(
+                ViewPipelineId::RENDER_2D,
+                SimpleView {
+                    id: "test.base_2d",
+                    temporal: false,
+                },
+            )
+            .unwrap();
+        passes
+            .register_view_pass(
+                ViewPipelineId::RENDER_3D,
+                SimpleView {
+                    id: "test.overlay_3d",
+                    temporal: false,
+                },
+            )
+            .unwrap();
+        let v0 = make_view_2d(&mut world, full, 0, ViewLoadOp::Clear(crate::Color::BLACK));
+        let v1 = make_view_3d(&mut world, full, 1, ViewLoadOp::Load);
+        let compiled = build_plan(&world, &mut passes, &[v0, v1], &[]).unwrap();
+        let merge = compiled
+            .graph
+            .passes()
+            .iter()
+            .find(|p| p.id == PassId("nara.post.camera_composite"))
+            .expect("MergeView must composite isolated ReconstructOnly view over prior view");
+        assert!(matches!(
+            merge.node,
+            FrameNode::PostProcess {
+                step: PostProcessStep::MergeView { blend: true },
+                view: Some(1),
+            }
+        ));
+        assert_eq!(merge.reads.len(), 2);
+        assert!(
+            compiled.pass_ids.contains(&PassId("test.base_2d")),
+            "prior view pass must remain live in the compiled graph"
+        );
+    }
+
+    // (b) ReconstructOnly View 0 ending on WriteOnce reconstruction history followed by a
+    // non-isolated Load View 1 writing `color` must copy to a mutable transient and compile
+    // without GraphError::ReadOnlyWrite.
+    {
+        let mut passes = RenderPassRegistry::default();
+        passes.register_reconstruction(BuiltinReconstruct).unwrap();
+        passes
+            .register_view_pass(
+                ViewPipelineId::RENDER_3D,
+                SimpleView {
+                    id: "test.main_3d",
+                    temporal: true,
+                },
+            )
+            .unwrap();
+        passes
+            .register_view_pass(
+                ViewPipelineId::RENDER_2D,
+                SimpleView {
+                    id: "test.hud_2d",
+                    temporal: false,
+                },
+            )
+            .unwrap();
+        let v0 = make_view_3d(&mut world, full, 0, ViewLoadOp::Clear(crate::Color::BLACK));
+        let v1 = make_view_2d(&mut world, full, 1, ViewLoadOp::Load);
+        let compiled = build_plan(&world, &mut passes, &[v0, v1], &[v0.id])
+            .expect("downstream view writing color after WriteOnce reconstruction must compile");
+        let names: Vec<_> = compiled.pass_ids.iter().map(|id| id.0).collect();
+        let reconstruct_pos = names
+            .iter()
+            .position(|&name| name == "nara.reconstruct")
+            .unwrap();
+        let copy_pos = names
+            .iter()
+            .position(|&name| name == "nara.reconstruct.copy")
+            .expect("must insert copy into mutable transient");
+        let hud_pos = names
+            .iter()
+            .position(|&name| name == "test.hud_2d")
+            .unwrap();
+        assert!(reconstruct_pos < copy_pos && copy_pos < hud_pos);
+    }
+
+    // (c) ReconstructOnly View 0 ending on WriteOnce followed by a partial-viewport Clear 3D
+    // View 1 must both copy to a mutable transient and merge View 1 cleanly.
+    {
+        let mut passes = RenderPassRegistry::default();
+        passes.register_reconstruction(BuiltinReconstruct).unwrap();
+        passes
+            .register_view_pass(
+                ViewPipelineId::RENDER_3D,
+                SimpleView {
+                    id: "test.split_3d",
+                    temporal: true,
+                },
+            )
+            .unwrap();
+        let v0 = make_view_3d(&mut world, full, 0, ViewLoadOp::Clear(crate::Color::BLACK));
+        let v1 = make_view_3d(&mut world, half, 1, ViewLoadOp::Clear(crate::Color::BLACK));
+        let compiled = build_plan(&world, &mut passes, &[v0, v1], &[v0.id, v1.id])
+            .expect("partial-viewport view after WriteOnce reconstruction must compile");
+        assert!(compiled.pass_ids.contains(&PassId("nara.reconstruct.copy")));
+        assert!(
+            compiled
+                .pass_ids
+                .contains(&PassId("nara.post.camera_composite"))
+        );
+    }
+
+    // (d) Single-view ReconstructOnly ending on WriteOnce does not emit a redundant copy pass.
+    {
+        let mut passes = RenderPassRegistry::default();
+        passes.register_reconstruction(BuiltinReconstruct).unwrap();
+        passes
+            .register_view_pass(
+                ViewPipelineId::RENDER_3D,
+                SimpleView {
+                    id: "test.solo_3d",
+                    temporal: true,
+                },
+            )
+            .unwrap();
+        let v0 = make_view_3d(&mut world, full, 0, ViewLoadOp::Clear(crate::Color::BLACK));
+        let compiled = build_plan(&world, &mut passes, &[v0], &[v0.id]).unwrap();
+        assert!(!compiled.pass_ids.contains(&PassId("nara.reconstruct.copy")));
+    }
+}

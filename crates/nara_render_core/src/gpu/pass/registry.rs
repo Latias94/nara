@@ -54,6 +54,41 @@ struct WindowPresentation {
 
 type ReconstructionFactory = fn() -> Box<dyn crate::gpu::ReconstructionPass>;
 
+struct OverlayMaskCache<P = wgpu::RenderPipeline> {
+    epoch: crate::gpu::GpuEpoch,
+    entries: HashMap<
+        wgpu::TextureFormat,
+        (
+            P,
+            crate::gpu::BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+        ),
+    >,
+}
+
+impl<P> OverlayMaskCache<P> {
+    fn get_or_insert_with(
+        slot: &mut Option<Self>,
+        epoch: crate::gpu::GpuEpoch,
+        format: wgpu::TextureFormat,
+        create: impl FnOnce() -> P,
+    ) -> &mut (
+        P,
+        crate::gpu::BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+    ) {
+        if slot.as_ref().is_some_and(|cache| cache.epoch != epoch) {
+            *slot = None;
+        }
+        let cache = slot.get_or_insert_with(|| Self {
+            epoch,
+            entries: HashMap::new(),
+        });
+        cache
+            .entries
+            .entry(format)
+            .or_insert_with(|| (create(), Default::default()))
+    }
+}
+
 /// Device-local world renderers, post-process effects, and overlays.
 ///
 /// A desktop plugin can initialize this registry as a `NonSend` during app configuration.
@@ -61,10 +96,7 @@ type ReconstructionFactory = fn() -> Box<dyn crate::gpu::ReconstructionPass>;
 /// renderer directly. Each overlay loads and updates the final color attachment.
 #[derive(Default)]
 pub struct RenderPassRegistry {
-    overlay_mask: Option<(
-        wgpu::RenderPipeline,
-        crate::gpu::BindingCache<wgpu::TextureView, wgpu::BindGroup>,
-    )>,
+    overlay_mask: Option<OverlayMaskCache>,
     pub(in crate::gpu) receipts: Vec<(WindowId, RenderPresentationStamp, bool)>,
     #[cfg(not(target_family = "wasm"))]
     adapters: native::Adapters,

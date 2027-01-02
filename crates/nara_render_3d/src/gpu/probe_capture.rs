@@ -400,7 +400,7 @@ impl DeviceData {
             for batch in &face.batches {
                 let command = self.command(
                     context,
-                    MeshDrawContext::new(scene, Some(pool), frame),
+                    MeshDrawContext::new(scene, Some(pool), frame, None),
                     batch.draw,
                     DrawPass::Probe,
                     (None, None),

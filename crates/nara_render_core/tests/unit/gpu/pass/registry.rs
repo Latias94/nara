@@ -159,3 +159,93 @@ fn external_image_history_retires_oldest_outputs_once() {
             .eq(handles[3..].iter().copied())
     );
 }
+
+#[test]
+fn overlay_coverage_pipeline_is_keyed_by_scene_format_and_epoch() {
+    use wgpu::TextureFormat;
+
+    let noop_gpu = || {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        GpuContext::request(wgpu::Instance::new(desc), None).unwrap()
+    };
+    let gpu1 = noop_gpu();
+    let gpu2 = noop_gpu();
+    let device = gpu1.device();
+    let mut registry = RenderPassRegistry::default();
+    let epoch1 = gpu1.epoch();
+    let epoch2 = gpu2.epoch();
+    assert_ne!(epoch1, epoch2);
+
+    for format in [
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Rgba16Float,
+    ] {
+        let targets = execution::coverage_color_targets(format);
+        assert_eq!(targets[0].as_ref().map(|t| t.format), Some(format));
+        assert_eq!(
+            targets[1].as_ref().map(|t| t.format),
+            Some(crate::gpu::REACTIVE_MASK_FORMAT)
+        );
+    }
+
+    let mut created = 0usize;
+    let p_rgba8 = OverlayMaskCache::get_or_insert_with(
+        &mut registry.overlay_mask,
+        epoch1,
+        TextureFormat::Rgba8Unorm,
+        || {
+            created += 1;
+            execution::coverage_pipeline(device, TextureFormat::Rgba8Unorm, None)
+        },
+    )
+    .0
+    .clone();
+    let p_bgra8 = OverlayMaskCache::get_or_insert_with(
+        &mut registry.overlay_mask,
+        epoch1,
+        TextureFormat::Bgra8Unorm,
+        || {
+            created += 1;
+            execution::coverage_pipeline(device, TextureFormat::Bgra8Unorm, None)
+        },
+    )
+    .0
+    .clone();
+    let p_rgba8_cached = OverlayMaskCache::get_or_insert_with(
+        &mut registry.overlay_mask,
+        epoch1,
+        TextureFormat::Rgba8Unorm,
+        || {
+            created += 1;
+            execution::coverage_pipeline(device, TextureFormat::Rgba8Unorm, None)
+        },
+    )
+    .0
+    .clone();
+    assert_eq!(created, 2);
+    assert_eq!(p_rgba8, p_rgba8_cached);
+    assert_ne!(p_rgba8, p_bgra8);
+    assert_eq!(registry.overlay_mask.as_ref().unwrap().entries.len(), 2);
+
+    // Epoch change invalidates cached format pipelines.
+    let p_rgba8_new_epoch = OverlayMaskCache::get_or_insert_with(
+        &mut registry.overlay_mask,
+        epoch2,
+        TextureFormat::Rgba8Unorm,
+        || {
+            created += 1;
+            execution::coverage_pipeline(device, TextureFormat::Rgba8Unorm, None)
+        },
+    )
+    .0
+    .clone();
+    assert_eq!(created, 3);
+    assert_ne!(p_rgba8, p_rgba8_new_epoch);
+    assert_eq!(registry.overlay_mask.as_ref().unwrap().entries.len(), 1);
+
+    registry.clear_caches(epoch2);
+    assert!(registry.overlay_mask.is_none());
+}

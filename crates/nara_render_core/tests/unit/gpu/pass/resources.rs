@@ -1430,3 +1430,305 @@ fn e01_e02_e03_oscillating_resolution_keeps_gpu_versions_and_all_domains() {
         assert_eq!(next.reset(previous), TemporalReset::ALL);
     }
 }
+
+#[test]
+fn mixed_view_journal_rollback_preserves_target_commit_and_prevents_underflow() {
+    use crate::{
+        ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
+        RenderImagePacket, ViewLoadOp, ViewMapping2d,
+        gpu::{HistoryVersionPoolConfig, RenderPassRegistry, TemporalReset, TemporalViewId},
+    };
+    use std::sync::atomic::AtomicU8;
+
+    let gpu = noop_gpu();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut passes = RenderPassRegistry::default();
+    let mut work = WgpuNativeWorkStats::default();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = crate::RenderImage2d::allocate_handle().unwrap();
+    let target = RenderTarget::Image(image);
+    let other_target = RenderTarget::PrimaryWindow;
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let desc = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm);
+
+    let view_a = RenderViewId::try_acquire().unwrap();
+    let view_b = RenderViewId::try_acquire().unwrap();
+    let make_packet = |frame_index: u64, views_ids: &[RenderViewId]| {
+        let mut views = ExtractedViews::default();
+        for (i, &id) in views_ids.iter().enumerate() {
+            views.push(ExtractedView {
+                view_layers: Default::default(),
+                id,
+                camera_entity: Entity::PLACEHOLDER,
+                target,
+                viewport,
+                mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                    .unwrap()
+                    .into(),
+                order: i as i32,
+                load: ViewLoadOp::Clear(crate::Color::BLACK),
+            });
+        }
+        let mut builder = RenderFrameBuilder::new(source, frame_index, &views);
+        builder.add_image(RenderImagePacket::new(image, extent).unwrap());
+        builder.build().unwrap().packets()[0].clone()
+    };
+    let make_sample = |seq: u64| TemporalSample {
+        target,
+        submission_sequence: seq,
+        ..manual_temporal_sample(Vec3::ZERO, Mat4::IDENTITY)
+    };
+
+    // Scenario 1: First submission on `target` has unjournaled View A + journaled View B.
+    // Aborting View B must NOT remove `target_commits[target]` while View A survived.
+    let packet1 = make_packet(1, &[view_a, view_b]);
+    let tv_b = TemporalViewId {
+        epoch: gpu.epoch(),
+        source,
+        target,
+        view_id: view_b,
+        registration_generation: 0,
+    };
+    resources.begin_frame(gpu.epoch());
+    let tx_b1 = resources
+        .journal
+        .transactions
+        .reserve(
+            tv_b,
+            HistoryVersionPoolConfig { max_in_flight: 2 },
+            Vec::new(),
+        )
+        .unwrap();
+    resources.journal.stage(
+        tx_b1,
+        tv_b,
+        None,
+        TemporalReset::ALL,
+        &packet1,
+        Arc::new(AtomicU8::new(0)),
+    );
+    let seq1 = resources.next_submission_sequence();
+    resources.prepare_temporal(view_a, make_sample(seq1));
+    resources.prepare_temporal(view_b, make_sample(seq1));
+    let key_a = PersistentTextureKey {
+        view: view_a,
+        slot: "history.a",
+        target,
+    };
+    let key_b = PersistentTextureKey {
+        view: view_b,
+        slot: "history.b",
+        target,
+    };
+    resources
+        .acquire_persistent_texture(&gpu, &mut work, key_a, desc, false)
+        .unwrap();
+    resources
+        .acquire_persistent_texture(&gpu, &mut work, key_b, desc, false)
+        .unwrap();
+    resources.journal.recorded();
+    let owner = gpu.owner().unwrap();
+    let (ticket1, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    resources
+        .journal
+        .submitted(&ticket1, [target].into_iter(), &mut passes);
+    resources.end_frame(&gpu, &owner, Some(&ticket1), None);
+    drop(owner);
+    wait_for_submission(&gpu, &ticket1, GPU_TIMEOUT);
+
+    // Abort View B only (View A is unjournaled on the same submission).
+    resources.journal.reject_submission(&ticket1);
+    resources.settle_views(&mut passes, false, false);
+    assert!(
+        resources.has_target_commit(target),
+        "surviving View A must retain target_commits[target]"
+    );
+    assert_eq!(resources.target_commits[&target].sequence, seq1);
+    assert!(resources.temporal.contains_key(&view_a));
+    assert!(resources.persistent.contains_key(&key_a));
+    assert!(!resources.temporal.contains_key(&view_b));
+    assert!(!resources.persistent.contains_key(&key_b));
+
+    // A subsequent submission on an unrelated target runs `finish_history` retention across all
+    // targets and must not panic or evict View A.
+    resources.begin_frame(gpu.epoch());
+    resources.stage_target(other_target, 0, 1);
+    commit(&gpu, &mut resources);
+    assert!(resources.temporal.contains_key(&view_a));
+    assert!(resources.persistent.contains_key(&key_a));
+
+    // Scenario 2: Subsequent submission on `target` (now `seq3 > seq1`) where View A survives and
+    // View B aborts. Rolling back View B must NOT regress `target_commits[target].sequence` below
+    // View A's `seq3` (which would otherwise underflow `sequence - last_written`).
+    let packet2 = make_packet(2, &[view_a, view_b]);
+    resources.begin_frame(gpu.epoch());
+    let tx_b2 = resources
+        .journal
+        .transactions
+        .reserve(
+            tv_b,
+            HistoryVersionPoolConfig { max_in_flight: 2 },
+            Vec::new(),
+        )
+        .unwrap();
+    resources.journal.stage(
+        tx_b2,
+        tv_b,
+        None,
+        TemporalReset::ALL,
+        &packet2,
+        Arc::new(AtomicU8::new(0)),
+    );
+    let seq3 = resources.next_submission_sequence();
+    assert!(seq3 > seq1);
+    resources.prepare_temporal(view_a, make_sample(seq3));
+    resources.prepare_temporal(view_b, make_sample(seq3));
+    resources
+        .acquire_persistent_texture(&gpu, &mut work, key_a, desc, false)
+        .unwrap();
+    resources
+        .acquire_persistent_texture(&gpu, &mut work, key_b, desc, false)
+        .unwrap();
+    resources.journal.recorded();
+    let owner = gpu.owner().unwrap();
+    let (ticket2, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    resources
+        .journal
+        .submitted(&ticket2, [target].into_iter(), &mut passes);
+    resources.end_frame(&gpu, &owner, Some(&ticket2), None);
+    drop(owner);
+    wait_for_submission(&gpu, &ticket2, GPU_TIMEOUT);
+
+    resources.journal.reject_submission(&ticket2);
+    resources.settle_views(&mut passes, false, false);
+    assert_eq!(resources.target_commits[&target].sequence, seq3);
+
+    // Another submission must not underflow and must retain View A.
+    resources.begin_frame(gpu.epoch());
+    resources.stage_target(other_target, 0, 1);
+    commit(&gpu, &mut resources);
+    assert!(resources.temporal.contains_key(&view_a));
+    assert!(resources.persistent.contains_key(&key_a));
+
+    // Scenario 3: Two journaled views on a fresh target; aborting both in sequence unwinds
+    // `target_commits` cleanly only once zero writers remain.
+    let image2 = crate::RenderImage2d::allocate_handle().unwrap();
+    let target2 = RenderTarget::Image(image2);
+    let view_c = RenderViewId::try_acquire().unwrap();
+    let view_d = RenderViewId::try_acquire().unwrap();
+    let mut views2 = ExtractedViews::default();
+    for (i, id) in [view_c, view_d].into_iter().enumerate() {
+        views2.push(ExtractedView {
+            view_layers: Default::default(),
+            id,
+            camera_entity: Entity::PLACEHOLDER,
+            target: target2,
+            viewport,
+            mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            order: i as i32,
+            load: ViewLoadOp::Clear(crate::Color::BLACK),
+        });
+    }
+    let mut builder2 = RenderFrameBuilder::new(source, 3, &views2);
+    builder2.add_image(RenderImagePacket::new(image2, extent).unwrap());
+    let packet3 = builder2.build().unwrap().packets()[0].clone();
+    let tv_c = TemporalViewId {
+        epoch: gpu.epoch(),
+        source,
+        target: target2,
+        view_id: view_c,
+        registration_generation: 0,
+    };
+    let tv_d = TemporalViewId {
+        epoch: gpu.epoch(),
+        source,
+        target: target2,
+        view_id: view_d,
+        registration_generation: 0,
+    };
+    resources.begin_frame(gpu.epoch());
+    let tx_c = resources
+        .journal
+        .transactions
+        .reserve(
+            tv_c,
+            HistoryVersionPoolConfig { max_in_flight: 2 },
+            Vec::new(),
+        )
+        .unwrap();
+    let tx_d = resources
+        .journal
+        .transactions
+        .reserve(
+            tv_d,
+            HistoryVersionPoolConfig { max_in_flight: 2 },
+            Vec::new(),
+        )
+        .unwrap();
+    resources.journal.stage(
+        tx_c,
+        tv_c,
+        None,
+        TemporalReset::ALL,
+        &packet3,
+        Arc::new(AtomicU8::new(0)),
+    );
+    resources.journal.stage(
+        tx_d,
+        tv_d,
+        None,
+        TemporalReset::ALL,
+        &packet3,
+        Arc::new(AtomicU8::new(0)),
+    );
+    let seq_cd = resources.next_submission_sequence();
+    for v in [view_c, view_d] {
+        resources.prepare_temporal(
+            v,
+            TemporalSample {
+                target: target2,
+                submission_sequence: seq_cd,
+                ..manual_temporal_sample(Vec3::ZERO, Mat4::IDENTITY)
+            },
+        );
+    }
+    resources.journal.recorded();
+    let owner = gpu.owner().unwrap();
+    let (ticket3, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    resources
+        .journal
+        .submitted(&ticket3, [target2].into_iter(), &mut passes);
+    resources.end_frame(&gpu, &owner, Some(&ticket3), None);
+    drop(owner);
+    wait_for_submission(&gpu, &ticket3, GPU_TIMEOUT);
+
+    // Abort View D first while retaining its undo snapshot: View C survives, so target2 stays
+    // committed and transfers commit writer ownership to View C.
+    resources.journal.transactions.abort(tx_d, &mut passes);
+    resources.settle_views(&mut passes, false, false);
+    assert!(resources.has_target_commit(target2));
+    assert!(resources.temporal.contains_key(&view_c));
+    assert!(!resources.temporal.contains_key(&view_d));
+
+    // Abort View C: now zero writers survive in that submission, so target2 unwinds completely.
+    resources.journal.reject_submission(&ticket3);
+    resources.settle_views(&mut passes, false, false);
+    assert!(!resources.has_target_commit(target2));
+    assert!(!resources.temporal.contains_key(&view_c));
+
+    // Scenario 4: `finish_history` retention tolerates missing or lagging target commits without
+    // panicking or underflowing.
+    resources.target_commits.get_mut(&target).unwrap().sequence = 0;
+    resources.begin_frame(gpu.epoch());
+    resources.stage_target(other_target, 0, 1);
+    commit(&gpu, &mut resources);
+    resources.target_commits.remove(&target);
+    resources.begin_frame(gpu.epoch());
+    resources.stage_target(other_target, 0, 1);
+    commit(&gpu, &mut resources);
+    assert!(!resources.temporal.contains_key(&view_a));
+    assert!(!resources.persistent.contains_key(&key_a));
+}

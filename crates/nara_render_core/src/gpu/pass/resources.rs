@@ -406,7 +406,7 @@ impl GpuFrameResources {
         let mut bytes = 0u64;
         let mut pixels = 0;
         for commit in self.target_commits.values() {
-            if self.committed_frames - commit.sequence
+            if self.committed_frames.saturating_sub(commit.sequence)
                 < crate::gpu::texture_cache::IDLE_EVICTION_FRAMES
             {
                 bytes = bytes.saturating_add(commit.demand.bytes);
@@ -609,11 +609,19 @@ impl GpuFrameResources {
         }
         self.temporal.extend(self.pending_temporal.drain());
         self.persistent.retain(|key, entry| {
-            self.target_commits[&key.target].sequence - entry.last_written <= HISTORY_IDLE_FRAMES
+            self.target_commits.get(&key.target).is_some_and(|commit| {
+                commit.sequence.saturating_sub(entry.last_written) <= HISTORY_IDLE_FRAMES
+            })
         });
         self.temporal.retain(|_, entry| {
-            self.target_commits[&entry.sample.target].sequence - entry.sample.submission_sequence
-                <= HISTORY_IDLE_FRAMES
+            self.target_commits
+                .get(&entry.sample.target)
+                .is_some_and(|commit| {
+                    commit
+                        .sequence
+                        .saturating_sub(entry.sample.submission_sequence)
+                        <= HISTORY_IDLE_FRAMES
+                })
         });
     }
 
