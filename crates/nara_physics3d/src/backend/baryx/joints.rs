@@ -40,10 +40,17 @@ fn validate_motor_and_cone(
     Ok(())
 }
 
-fn validate_axis_limits(limits: Option<[f32; 2]>) -> Result<Option<(f32, f32)>, PhysicsError3d> {
+fn validate_axis_limits(
+    limits: Option<[f32; 2]>,
+    angular: bool,
+) -> Result<Option<(f32, f32)>, PhysicsError3d> {
     match limits {
         Some([min, max]) => {
-            if !min.is_finite() || !max.is_finite() || min > max {
+            if !min.is_finite()
+                || !max.is_finite()
+                || min > max
+                || (angular && (min.abs() > PI || max.abs() > PI))
+            {
                 return Err(PhysicsError3d::InvalidJoint);
             }
             Ok(Some((min, max)))
@@ -290,7 +297,7 @@ impl BaryxWorld3d {
 
     // Preserve native JointId and PGS/TGS warm-start impulses when only motor, limits,
     // spring softness/rest-length, or collide-connected settings change.
-    fn update_joint(
+    pub(super) fn update_joint(
         &mut self,
         owner: Entity,
         joint: Joint3d,
@@ -375,7 +382,8 @@ impl BaryxWorld3d {
                     BxJointKind3d::Revolute(l, d) | BxJointKind3d::Prismatic(l, d) => (l, d),
                     _ => return Ok(false),
                 };
-                let desired_lim = validate_axis_limits(limits)?;
+                let angular = matches!(joint.kind, JointKind3d::Revolute { .. });
+                let desired_lim = validate_axis_limits(limits, angular)?;
                 let desired_drive = motor
                     .map(|m| {
                         self.compute_axis_motor_drive(
@@ -550,7 +558,7 @@ impl BaryxWorld3d {
                 }
             }
             JointKind3d::Revolute { limits } => {
-                let lim = validate_axis_limits(limits)?;
+                let lim = validate_axis_limits(limits, true)?;
                 let drive = motor
                     .map(|m| {
                         self.compute_axis_motor_drive(
@@ -561,7 +569,7 @@ impl BaryxWorld3d {
                 BxJointKind3d::Revolute(lim, drive)
             }
             JointKind3d::Prismatic { limits } => {
-                let lim = validate_axis_limits(limits)?;
+                let lim = validate_axis_limits(limits, false)?;
                 let drive = motor
                     .map(|m| {
                         self.compute_axis_motor_drive(

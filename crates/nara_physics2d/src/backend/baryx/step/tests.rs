@@ -607,3 +607,65 @@ fn steady_state_ticks_skip_standalone_backup_clone_and_leave_no_pinned_snapshot(
         assert_rollback_snapshot_reclaimed(&app, body_id);
     }
 }
+
+#[test]
+fn orphaned_standalone_snapshot_is_reclaimed_on_zero_dt_and_no_backup_step() {
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+    let body = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.5),
+            Transform::from_xy(0., 4.),
+            Velocity2d::default(),
+        ))
+        .id();
+    let dt = Duration::from_millis(16);
+    app.step_fixed(dt).unwrap();
+    let body_id = backend(&app).state.bodies[&body].body_id;
+
+    // 1. Simulate a pinned backup left behind before a zero-dt early-out tick.
+    {
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        let crate::backend::WorldInner2d::Baryx(bx) = &mut physics.inner else {
+            panic!("expected Baryx");
+        };
+        bx.scratch.static_sync_backup = bx.capture_standalone_backup();
+        assert!(bx.scratch.static_sync_backup.is_some());
+        assert!(
+            bx.scratch
+                .rollback_snapshot
+                .body_transform(body_id)
+                .is_some()
+        );
+    }
+    let world = app.world_mut().unwrap();
+    let zero_clock = FixedTime::default();
+    world.insert_resource(zero_clock);
+    let res: Result<(), _> = world.run_system_once(crate::simulation::step_physics);
+    res.unwrap();
+    assert!(backend(&app).scratch.static_sync_backup.is_none());
+    assert_rollback_snapshot_reclaimed(&app, body_id);
+
+    // 2. Simulate an orphaned rollback_snapshot (e.g. after a panic when static_sync_backup
+    //    was already taken) before a normal steady-state tick where standalone_backup is None.
+    {
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        let crate::backend::WorldInner2d::Baryx(bx) = &mut physics.inner else {
+            panic!("expected Baryx");
+        };
+        let _ = bx.capture_standalone_backup();
+        assert!(bx.scratch.static_sync_backup.is_none());
+        assert!(
+            bx.scratch
+                .rollback_snapshot
+                .body_transform(body_id)
+                .is_some()
+        );
+    }
+    app.step_fixed(dt).unwrap();
+    assert_rollback_snapshot_reclaimed(&app, body_id);
+}

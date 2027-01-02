@@ -157,6 +157,7 @@ impl BaryxStorage {
 pub(super) struct BaryxWorldState3d {
     gravity: Vec3,
     per_contact_friction: bool,
+    last_step_dt: f32,
     posture_residuals: EntityHashMap<[f64; 3]>,
     pending_pushes: Vec<PendingCharacterPush<Vec3>>,
     areas: BaryxAreaState,

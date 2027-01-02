@@ -15,6 +15,8 @@ impl BaryxWorld3d {
             type_changed,
             has_collider,
             edit,
+            eff_dt,
+            eff_damping,
             user_data,
             ..
         } = *plan;
@@ -37,6 +39,7 @@ impl BaryxWorld3d {
         let velocity_driven = motion == RigidBodyMode::KinematicVelocity;
         #[cfg(feature = "reelback")]
         let networked = self.storage.host().is_some();
+        let standalone = self.storage.standalone().is_some();
         let locks = input.dynamics.locked_axes_or_default();
         let damping = input.dynamics.damping_or_default();
         let gravity_scale = input.dynamics.gravity_scale_or_default();
@@ -53,8 +56,8 @@ impl BaryxWorld3d {
                     desc.position = pose_tf.p;
                     desc.rotation = pose_tf.q;
                     desc.locked_axes = to_bx_locked_axes(locks);
-                    desc.linear_damping = damping.linear;
-                    desc.angular_damping = damping.angular;
+                    desc.linear_damping = eff_damping.0;
+                    desc.angular_damping = eff_damping.1;
                     desc.gravity_scale = gravity_scale;
                     desc.is_bullet = ccd_enabled;
                     desc.user_data = user_data;
@@ -86,8 +89,12 @@ impl BaryxWorld3d {
                         locked_axes: locks,
                         ccd: ccd_enabled,
                         damping: (damping.linear, damping.angular),
-                        damping_dt: 0.0,
-                        applied_damping: (damping.linear, damping.angular),
+                        damping_dt: if standalone && body_type == BodyType::Dynamic {
+                            eff_dt.unwrap_or(0.0)
+                        } else {
+                            0.0
+                        },
+                        applied_damping: eff_damping,
                         gravity_scale,
                         applied_gravity_scale: gravity_scale,
                         user_force: Vec3::ZERO,
@@ -145,6 +152,21 @@ impl BaryxWorld3d {
                         entry.kinematic_vel = (Vec3::ZERO, Vec3::ZERO);
                         entry.vehicle_quiet_time = 0.0;
                         entry.was_awake = body_type == BodyType::Dynamic;
+                        if body_type != BodyType::Dynamic {
+                            entry.damping_dt = 0.0;
+                            entry.damping = (damping.linear, damping.angular);
+                            entry.applied_damping = (damping.linear, damping.angular);
+                            entry.gravity_scale = gravity_scale;
+                            entry.applied_gravity_scale = gravity_scale;
+                            entry.locked_axes = locks;
+                            entry.user_force = Vec3::ZERO;
+                            entry.user_torque = Vec3::ZERO;
+                            entry.step_force = StepForce3d::default();
+                            entry.last_velocity = None;
+                            if motion == RigidBodyMode::Static {
+                                entry.pose = PreviousPhysicsPose3d::new(local);
+                            }
+                        }
                     }
                     if type_changed || reposition {
                         world

@@ -189,6 +189,7 @@ impl BaryxWorld3d {
         transitions.sort_by_key(|(pair, _)| (key(pair.a), key(pair.b)));
         transitions.write(&mut w)?;
         self.state.per_contact_friction.write(&mut w)?;
+        self.state.last_step_dt.write(&mut w)?;
         self.state.initialized.write(&mut w)?;
         self.state.writeback.write(&mut w)?;
         let keys = self.ordered_keys();
@@ -221,7 +222,6 @@ impl BaryxWorld3d {
                 b.parented_position.write(&mut w)?;
                 b.sleeping.write(&mut w)?;
                 b.was_awake.write(&mut w)?;
-                b.damping_dt.write(&mut w)?;
                 b.applied_damping.write(&mut w)?;
                 b.applied_gravity_scale.write(&mut w)?;
                 b.step_force.force.write(&mut w)?;
@@ -312,6 +312,10 @@ impl BaryxWorld3d {
         self.state.moving_bodies = r.get()?;
         self.state.pending_rebase_contacts = r.get()?;
         self.state.per_contact_friction = r.get()?;
+        self.state.last_step_dt = r.get()?;
+        if !nonnegative_finite(self.state.last_step_dt) {
+            return Err(Invalid);
+        }
         self.state.initialized = r.get()?;
         self.state.writeback = r.get()?;
         self.state.visual_bodies.clear();
@@ -376,7 +380,7 @@ impl BaryxWorld3d {
                 b.parented_position = r.get()?;
                 b.sleeping = r.get()?;
                 b.was_awake = r.get()?;
-                b.damping_dt = r.get()?;
+                b.damping_dt = 0.0;
                 b.applied_damping = r.get()?;
                 b.applied_gravity_scale = r.get()?;
                 b.step_force.force = r.get()?;
@@ -392,7 +396,6 @@ impl BaryxWorld3d {
                 if ![
                     b.damping.0,
                     b.damping.1,
-                    b.damping_dt,
                     b.applied_damping.0,
                     b.applied_damping.1,
                     b.cached_mass,

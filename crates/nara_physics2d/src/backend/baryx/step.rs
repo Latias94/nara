@@ -104,13 +104,10 @@ impl BaryxWorld2d {
         if let Some(w) = self.storage.standalone() {
             let invalid = if !dt.is_finite() || !w.gravity().is_finite() {
                 Some(baryx_2d::PhysicsError::NonFinite)
-            } else if !(1.0e-8..=1.0e3).contains(&dt)
-                || w.config().validate().is_err()
-                || w.step_index().checked_add(1).is_none()
-            {
+            } else if !(1.0e-8..=1.0e3).contains(&dt) || w.step_index().checked_add(1).is_none() {
                 Some(baryx_2d::PhysicsError::InvalidParameter)
             } else {
-                None
+                w.config().validate().err()
             };
             if let Some(err) = invalid {
                 let backup = self.scratch.static_sync_backup.take();
@@ -140,6 +137,9 @@ impl BaryxWorld2d {
                 .then(|| self.capture_standalone_backup())
                 .flatten()
         });
+        if standalone_backup.is_none() {
+            self.reclaim_standalone_snapshot();
+        }
 
         self.state
             .one_way_passages

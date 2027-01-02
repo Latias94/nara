@@ -244,6 +244,11 @@ impl BaryxWorld2d {
         self.storage.standalone().is_some()
     }
 
+    pub(crate) fn discard_standalone_backup(&mut self) {
+        self.scratch.static_sync_backup = None;
+        self.reclaim_standalone_snapshot();
+    }
+
     fn reclaim_standalone_snapshot(&mut self) {
         if let Some(w) = self.storage.standalone_mut() {
             w.reclaim_snapshot(&mut self.scratch.rollback_snapshot);
@@ -269,10 +274,11 @@ impl BaryxWorld2d {
     }
 
     fn finish_standalone_backup(&mut self, saved: Option<BaryxWorldState2d>, failed: bool) {
-        if let Some(saved_state) = saved
-            && let Some(w) = self.storage.standalone_mut()
-        {
-            if failed && w.restore_snapshot(&self.scratch.rollback_snapshot).is_ok() {
+        if let Some(w) = self.storage.standalone_mut() {
+            if let Some(saved_state) = saved
+                && failed
+                && w.restore_snapshot(&self.scratch.rollback_snapshot).is_ok()
+            {
                 let _ = w.sync_queries();
                 self.state = saved_state;
             }
